@@ -15,7 +15,7 @@
       "documented": "The create-response reference sets minimum: 16 on max_output_tokens.",
       "kind": "by_design",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
-      "reason": "Accepted by design on ResponsesRequest (crates/protocols/src/responses.rs): the entry check enforces max_output_tokens >= 1 so self-hosted and non-OpenAI models can generate answers below 16 tokens.",
+      "reason": "Accepted by design on ResponsesRequest (crates/protocols/src/responses.rs): the doc comment notes vendors' Responses contracts accept small values (as max_tokens on chat), so the public API's floor of 16 is not imposed and the entry check enforces max_output_tokens >= 1.",
       "case_ids": ["request_max_output_tokens_below_16_accepted"]
     },
     {
@@ -45,7 +45,7 @@
       "documented": "The create-response schema sets no additionalProperties restriction and states no rule rejecting unknown top-level parameters.",
       "kind": "by_design",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
-      "reason": "Refused by design via the custom Deserialize implementation and #[serde(deny_unknown_fields)] on ResponsesRequest (crates/protocols/src/responses.rs) so misspelled or unsupported top-level parameters fail at extraction.",
+      "reason": "Refused by design via the custom Deserialize implementation on ResponsesRequest (crates/protocols/src/responses.rs), whose doc comment states the refusal mirrors the public API's unknown_parameter error; the reference page itself states no such rule.",
       "case_ids": ["request_unknown_top_level_parameter_refused"]
     },
     {
@@ -264,7 +264,7 @@
     {
       "id": "tool_choice_validation_omits_error_param",
       "field": "tool_choice",
-      "today": "Refusals from validate_tool_choice_with_tools for tool_choice without tools, an undeclared function tool_choice, and an invalid tool_choice.allowed_tools.mode report error.param as null (while their error messages name tool_choice).",
+      "today": "Refusals from validate_tool_choice_with_tools for tool_choice without tools, an undeclared function tool_choice, an invalid tool_choice.allowed_tools.mode, and an allowed_tools entry naming an undeclared function report error.param as null (while their error messages name tool_choice).",
       "documented": "The create-response schema declares tool_choice as a top-level parameter with allowed_tools.mode restricted to auto or required; the reference states no error.param path format for tool_choice refusals.",
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
@@ -272,7 +272,8 @@
       "case_ids": [
         "request_tool_choice_required_without_tools_refused",
         "request_tool_choice_undeclared_function_refused",
-        "request_tool_choice_allowed_tools_invalid_mode_refused"
+        "request_tool_choice_allowed_tools_invalid_mode_refused",
+        "request_tool_choice_allowed_tools_undeclared_function_refused"
       ]
     }
   ],
@@ -934,6 +935,33 @@
         "status": 400,
         "error_type": "invalid_request_error",
         "code": "tool_choice_invalid_mode",
+        "param": null
+      },
+      "note": "validate_tool_choice_with_tools in crates/protocols/src/responses.rs currently emits error.param as null for this refusal."
+    },
+    {
+      "id": "request_tool_choice_allowed_tools_undeclared_function_refused",
+      "page": "https://developers.openai.com/api/reference/resources/responses/methods/create",
+      "read_on": "2026-12-28",
+      "field": "tool_choice",
+      "departure": "tool_choice_validation_omits_error_param",
+      "body": {
+        "model": "gpt-5.4",
+        "input": "hi",
+        "tools": [
+          {"type": "function", "name": "f", "parameters": {"type": "object"}, "strict": false}
+        ],
+        "tool_choice": {
+          "type": "allowed_tools",
+          "mode": "required",
+          "tools": [{"type": "function", "name": "missing"}]
+        }
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "tool_choice_tool_not_found",
         "param": null
       },
       "note": "validate_tool_choice_with_tools in crates/protocols/src/responses.rs currently emits error.param as null for this refusal."

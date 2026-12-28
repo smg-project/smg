@@ -205,13 +205,30 @@ async fn responses_stream_emits_documented_events_in_order_with_typed_ids() {
     assert!(item_id.starts_with("msg_"), "{item_id}");
     assert_eq!(events[2]["item"]["type"], "message");
 
+    let mut delta_text = String::new();
+    let mut done_text: Option<&str> = None;
     for event in &events[3..events.len() - 1] {
         let carried_id = match event["type"].as_str() {
             Some("response.output_item.done") => event["item"]["id"].as_str(),
             _ => event["item_id"].as_str(),
         };
         assert_eq!(carried_id, Some(item_id), "{event}");
+        match event["type"].as_str() {
+            Some("response.output_text.delta") => {
+                delta_text.push_str(event["delta"].as_str().expect("string delta payload"));
+            }
+            Some("response.output_text.done") => {
+                done_text = Some(
+                    event["text"]
+                        .as_str()
+                        .expect("string output_text.done text"),
+                );
+            }
+            _ => {}
+        }
     }
+    assert_eq!(delta_text, "Hello world!");
+    assert_eq!(done_text, Some("Hello world!"));
 
     let completed = events.last().expect("terminal event");
     assert_eq!(completed["response"]["id"], response_id);
@@ -232,12 +249,14 @@ async fn responses_cancel_state_machine_and_repeat_delete() {
 
     seed_response(&context, "resp_done", "completed", false).await;
     seed_response(&context, "resp_bg_queued", "queued", true).await;
+    seed_response(&context, "resp_bg_running", "in_progress", true).await;
     seed_response(&context, "resp_bg_cancelled", "cancelled", true).await;
     seed_response(&context, "resp_failed", "failed", true).await;
     seed_response(&context, "resp_fg_running", "in_progress", false).await;
 
     for (uri, expected_id) in [
         ("/v1/responses/resp_bg_queued/cancel", "resp_bg_queued"),
+        ("/v1/responses/resp_bg_running/cancel", "resp_bg_running"),
         (
             "/v1/responses/resp_bg_cancelled/cancel",
             "resp_bg_cancelled",
@@ -248,6 +267,11 @@ async fn responses_cancel_state_machine_and_repeat_delete() {
         assert_eq!(body["id"], expected_id, "{uri}: {body}");
         assert_eq!(body["status"], "cancelled", "{uri}: {body}");
     }
+
+    let (status, body) = call_json(&app, Method::GET, "/v1/responses/resp_bg_running").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], "resp_bg_running", "{body}");
+    assert_eq!(body["status"], "cancelled", "{body}");
 
     for (uri, expected_code) in [
         (
