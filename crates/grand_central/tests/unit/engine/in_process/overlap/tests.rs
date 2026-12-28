@@ -1004,7 +1004,7 @@ fn a_lent_trees_walk_writes_its_decision_into_the_room_it_is_lent() {
             &bed.ids,
             &mut { *facts },
             None,
-            (Eligible::All, None),
+            ColumnFilter::Ignore,
             |_| key,
             || None,
             |_, _| true,
@@ -1502,22 +1502,57 @@ fn deepest_ignores_hard_excluded_holders_in_named_and_column_feeds() {
 
         // `Column::note` filters while populating, ignoring zero and excluded entries.
         let mut noted = Column::default();
-        noted.note(0, 256, None, excl);
-        noted.note(1, 0, None, excl);
-        noted.note(1, 64, None, excl);
-        noted.note(2, 32, None, excl);
+        noted.note(0, 256, NoteFilter::All, excl);
+        noted.note(1, 0, NoteFilter::All, excl);
+        noted.note(1, 64, NoteFilter::All, excl);
+        noted.note(2, 32, NoteFilter::All, excl);
         assert_eq!(noted.deepest(), 64);
         let mask = [0b01_u64];
         let mut masked = Column::default();
-        masked.note(0, 256, Some(&mask), excl);
-        masked.note(1, 64, Some(&mask), excl);
+        masked.note(0, 256, NoteFilter::Bits(&mask), excl);
+        masked.note(1, 64, NoteFilter::Bits(&mask), excl);
         assert_eq!(masked.deepest(), 0);
+        let mut by_places = Column::default();
+        by_places.note(0, 256, NoteFilter::Places(&[1]), excl);
+        by_places.note(1, 64, NoteFilter::Places(&[1]), excl);
+        assert_eq!(by_places.deepest(), 64);
+        let mut skipped = Column::default();
+        skipped.note(1, 64, NoteFilter::Skip, excl);
+        assert_eq!(skipped.deepest(), 0);
 
-        // `with_column_deepest` serves the precomputed value without reading `column` or `fixed`.
-        let from_noted = with_column_deepest(&column, noted.deepest(), || {
-            deepest(col, None, Some((&hard, &[])), 512)
-        });
-        assert_eq!(from_noted.blocks, 64);
+        // `FillNote::Direct` avoids allocating a pool-sized mask when tracking or ignoring.
+        let mut within = Vec::new();
+        let mut built = false;
+        let (ign, _) =
+            FillNote::Direct(ColumnFilter::Ignore).resolve(true, 512, &mut within, &mut built);
+        assert!(matches!(ign, NoteFilter::Skip));
+        assert!(within.is_empty() && !built);
+        let (trk, _) = FillNote::Direct(ColumnFilter::Track {
+            eligible: Eligible::Places(&[1]),
+            excluded: excl,
+        })
+        .resolve(true, 512, &mut within, &mut built);
+        assert!(matches!(trk, NoteFilter::Places([1])));
+        assert!(within.is_empty() && !built);
+
+        // `with_noted_column` hits only when `rows`, `places`, and `excluded` match.
+        let cached = NotedColumn {
+            key: noted_key(&column, None, excl),
+            blocks: 123,
+        };
+        let (matched, mismatch_places, mismatch_excl, cleared) =
+            with_noted_column(Some(cached), || {
+                (
+                    deepest(col, None, excl, 512).blocks,
+                    deepest(col, Some(&[1]), excl, 512).blocks,
+                    deepest(col, None, None, 512).blocks,
+                    with_noted_column(None, || deepest(col, None, excl, 512).blocks),
+                )
+            });
+        assert_eq!(
+            (matched, mismatch_places, mismatch_excl, cleared),
+            (123, 64, 256, 64)
+        );
     }
 
     // Direct `Feed::Column` skips `fixed` lookups for zero-overlap rows.

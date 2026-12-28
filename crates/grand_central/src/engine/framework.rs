@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     ops::{ControlFlow, Deref, Range},
-    sync::{atomic::AtomicU64, Arc},
+    sync::{atomic::AtomicU64, Arc, OnceLock},
 };
 
 use rustc_hash::FxHashMap;
@@ -4467,9 +4467,76 @@ fn run_drawn_written_four_alike(
 
 /// The seed's stream is continued, never restarted: a pass that read the refused draws' values
 /// again would skew the picker's law.
-/// Domain-separated turn key for hard-excluded turn-taking pickers so retries never consume
-/// [`RoundRobin`]'s shared pool turn or collide with its survivor-set keys.
+/// Whole-pass fallback for catalog `RoundRobin` profiles that started in `draw_turns_hard`,
+/// advancing the same cursor so probe exhaustion never repeats a primary on the next draw.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "whole-pass fallback sharing the hard-retry rotation cursor"
+)]
+fn run_whole_hard_turns(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    mut set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    retry_key: u64,
+) -> Decision {
+    let at = usize::from(index);
+    let profile = engine.planned_at(index);
+    set.fold = engine.row_tests[at].map(|t| if set.healthy { t.with_healthy() } else { t });
+    let candidates = set.candidates;
+    if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
+        return single_emptied(
+            profile, index, facts, pool, candidates, emptied_by, buf, None,
+        );
+    }
+    let turns = engine.hard_retry_turns();
+    let rows = candidates.len();
+    let mut targets = Targets::new();
+    score_and(
+        profile,
+        facts,
+        candidates,
+        buf,
+        &mut targets,
+        |kept, _, _, targets| {
+            if kept.is_empty() {
+                return;
+            }
+            debug_assert!(
+                kept.windows(2).all(|w| w[0] < w[1]),
+                "survivor indices must remain sorted ascending for retry-cursor lookup"
+            );
+            let chosen = turns.advance_to(retry_key, |cur| {
+                let at = (cur as usize) % rows;
+                let idx = kept.partition_point(|&pos| (pos as usize) < at) % kept.len();
+                let pos = kept[idx] as usize;
+                let step = (pos + rows - at) % rows + 1;
+                (idx, step as u64)
+            });
+            push_turn(candidates, kept, chosen, targets);
+        },
+    );
+    let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
+    if targets.is_empty() {
+        return shed(ShedReason::PolicyDeclined, profile.picker.name(), trace);
+    }
+    Decision::Pick(Pick {
+        targets,
+        trace,
+        session_verdict: SessionVerdict::None,
+    })
+}
+
+/// Domain-separated turn key for hard-excluded catalog `RoundRobin` retries so they never consume
+/// the shared pool turn or collide across profiles.
 fn hard_retry_turn_key(
+    index: u16,
+    turnless: bool,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
     rows: usize,
@@ -4481,6 +4548,8 @@ fn hard_retry_turn_key(
 
     let mut key = FxHasher::default();
     key.write_u64(0x6861_7264_7265_7472);
+    key.write_u16(index);
+    key.write_u8(u8::from(turnless));
     if facts.model_fingerprint == ModelFingerprint::NONE {
         key.write(facts.model.as_bytes());
     } else {
@@ -4501,32 +4570,29 @@ fn hard_retry_turn_key(
     key.finish()
 }
 
-/// Bounded draw for hard-excluded turn-taking pickers, advancing an isolated retry rotation and
-/// skipping excluded slots before probing live worker state.
+/// Bounded draw for hard-excluded catalog `RoundRobin` pickers, skipping excluded slots before
+/// probing live worker state while sharing one atomic cursor with [`run_whole_hard_turns`].
 fn draw_turns_hard(
-    picker: &dyn Picker,
-    facts: &RequestFacts<'_>,
-    pool: &PoolFacts<'_>,
+    turns: &RoundRobin,
+    retry_key: u64,
     candidates: &[Candidate],
     hard: &HardExclusions<'_>,
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
 ) -> bool {
     let rows = candidates.len();
-    if rows == 0 || !facts.tried.is_empty() {
-        return false;
-    }
-    let retry_key = hard_retry_turn_key(facts, pool, rows, hard);
     let probes = (DRAW_BOUND as usize).min(rows.saturating_sub(1));
-    let mut pick = None;
-    for _ in 0..=probes {
-        let at = picker.pick_among(retry_key, rows);
-        let row = &candidates[at];
-        if hard.admits(row.position, row.engine) {
-            pick = Some(at);
-            break;
+    let pick = turns.advance_to(retry_key, |cur| {
+        let start = (cur as usize) % rows;
+        for step in 0..=probes {
+            let at = (start + step) % rows;
+            let row = &candidates[at];
+            if hard.admits(row.position, row.engine) {
+                return (Some(at), (step + 1) as u64);
+            }
         }
-    }
+        (None, (probes + 1) as u64)
+    });
     let Some(pick) = pick else {
         return false;
     };
@@ -4567,17 +4633,28 @@ fn run_drawn(
     }
     buf.reserve_empty(candidates.len());
     buf.reserve_exclusions(rows, facts.tried, cx.excluded);
+    let retry_key = cx
+        .hard_excluded
+        .filter(|_| {
+            cx.places.is_none()
+                && engine.set_turns[at]
+                && facts.tried.is_empty()
+                && !candidates.is_empty()
+        })
+        .map(|hard| hard_retry_turn_key(index, buf.turnless, facts, pool, candidates.len(), hard));
     let mut draw = Draw::new(facts.seed);
     let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| match cx.hard_excluded {
-        Some(hard) if profile.picker.takes_turns() => draw_turns_hard(
-            &*profile.picker,
-            facts,
-            pool,
-            candidates,
-            hard,
-            ask,
-            &mut buf.kept,
-        ),
+        Some(hard) if engine.set_turns[at] => retry_key.is_some_and(|key| {
+            draw_turns_hard(
+                engine.hard_retry_turns(),
+                key,
+                candidates,
+                hard,
+                ask,
+                &mut buf.kept,
+            )
+        }),
+        Some(_) if profile.picker.takes_turns() => false,
         _ => buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw),
     };
     let hard = cx.has_hard_exclusions();
@@ -4656,7 +4733,10 @@ fn run_drawn(
             });
         }
     }
-    let mut decision = run_whole_behind_draw(engine, index, after, pool, set, cx, buf);
+    let mut decision = match retry_key {
+        Some(key) => run_whole_hard_turns(engine, index, after, pool, set, cx, buf, key),
+        None => run_whole_behind_draw(engine, index, after, pool, set, cx, buf),
+    };
     match &mut decision {
         Decision::Pick(pick) => pick.trace.seed = facts.seed,
         Decision::Shed(shed) => shed.trace.seed = facts.seed,
@@ -4749,6 +4829,11 @@ impl Engine {
         self.picks_in_order
             .get(usize::from(position))
             .is_some_and(|in_order| *in_order)
+    }
+
+    #[inline]
+    fn hard_retry_turns(&self) -> &RoundRobin {
+        self.hard_retry_turns.get_or_init(RoundRobin::new)
     }
 
     #[cfg(feature = "in-process")]
@@ -5107,6 +5192,10 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
         buf.reserve_exclusions(tests, facts.tried, cx.excluded);
         buf.before_soft.clear();
     }
+    let retry_key = cx
+        .hard_excluded
+        .filter(|_| engine.set_turns[at] && facts.tried.is_empty() && !fixed.is_empty())
+        .map(|hard| hard_retry_turn_key(index, buf.turnless, facts, pool, fixed.len(), hard));
     let mut draw = Draw::new(facts.seed);
     let masked = tests.is_some_and(|tests| tests.masked(cx));
     let hard = cx.has_hard_exclusions();
@@ -5208,9 +5297,10 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                     }
                 };
                 match cx.hard_excluded {
-                    Some(hard) if engine.takes_turns[at] => {
-                        draw_turns_hard(picker, facts, pool, fixed, hard, &mut ask, kept)
-                    }
+                    Some(hard) if engine.set_turns[at] => retry_key.is_some_and(|key| {
+                        draw_turns_hard(engine.hard_retry_turns(), key, fixed, hard, &mut ask, kept)
+                    }),
+                    Some(_) if engine.takes_turns[at] => false,
                     _ => picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw),
                 }
             }
@@ -5339,7 +5429,10 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
         healthy: IMPLICIT_HEALTHY && raw_tests.is_none_or(|t| !t.has_healthy()),
         vetoed,
     };
-    let mut decision = run_whole_behind_draw(engine, index, after, pool, set, cx, buf);
+    let mut decision = match retry_key {
+        Some(key) => run_whole_hard_turns(engine, index, after, pool, set, cx, buf, key),
+        None => run_whole_behind_draw(engine, index, after, pool, set, cx, buf),
+    };
     match &mut decision {
         Decision::Pick(pick) => pick.trace.seed = facts.seed,
         Decision::Shed(shed) => shed.trace.seed = facts.seed,
@@ -6087,6 +6180,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     held_masks: Vec<u64>,
     set_turns: Box<[bool]>,
+    hard_retry_turns: OnceLock<RoundRobin>,
     #[cfg(feature = "in-process")]
     turns_a_set: bool,
     #[cfg(feature = "in-process")]
@@ -7582,6 +7676,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
             held_masks: Vec::new(),
             set_turns,
+            hard_retry_turns: OnceLock::new(),
             #[cfg(feature = "in-process")]
             turns_a_set: false,
             #[cfg(feature = "in-process")]
@@ -9858,8 +9953,9 @@ impl Engine {
         let marks = self.marks[at];
         if !marks.asks_nothing_first()
             || (marks.first() & (Marks::ENGINES | Marks::OWNS) != 0 && !pool.engines.is_empty())
-            || (((facts.attempt != 0 && !hard) || !facts.tried.is_empty())
-                && (marks.turns() || self.set_turns[at]))
+            || ((facts.attempt != 0 || !facts.tried.is_empty())
+                && (marks.turns() || self.set_turns[at])
+                && !(hard && self.set_turns[at] && facts.tried.is_empty()))
         {
             return false;
         }

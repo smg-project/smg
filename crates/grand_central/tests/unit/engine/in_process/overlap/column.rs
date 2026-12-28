@@ -317,7 +317,7 @@ fn a_sides_column_tracks_deepest_overlap_within_eligible_places() {
                 table.fill(
                     facts,
                     None,
-                    (true, eligible, None),
+                    (true, FillNote::Masked(eligible)),
                     &mut buffers,
                     &mut col,
                     rows,

@@ -2283,3 +2283,242 @@ fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
         }
     }
 }
+
+#[test]
+fn round_robin_hard_exclusion_wraparound_shares_one_cursor() {
+    use crate::engine::view::HardExclusions;
+
+    let size = 16;
+    for canary in [false, true] {
+        for excluded_end in [9, 12] {
+            for by_engine in [false, true] {
+                let spec = if canary {
+                    let doc = PolicySpec::preset("round_robin").expect("a built-in preset");
+                    let own = doc
+                        .profiles
+                        .get("round_robin")
+                        .expect("preset profile")
+                        .clone();
+                    applied_of(with_second(doc, own, Some(100)))
+                } else {
+                    applied("round_robin")
+                };
+                let clock = DecisionClock::new();
+                let workers = fleet(size);
+                let pool = PoolRecords::new(&workers, &spec, &clock);
+                let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+                let places: Vec<u32> = (0..excluded_end as u32).collect();
+                let mut engines: Vec<u32> =
+                    (0..excluded_end).map(|i| pool.fixed()[i].engine).collect();
+                engines.sort_unstable();
+                engines.dedup();
+                let hard = if by_engine {
+                    HardExclusions {
+                        places: &[],
+                        engines: &engines,
+                    }
+                } else {
+                    HardExclusions {
+                        places: &places,
+                        engines: &[],
+                    }
+                };
+                let excl_cx = Constraints {
+                    hard_excluded: Some(&hard),
+                    ..Constraints::default()
+                };
+                let survivors = size - excluded_end;
+                let mut picks = Vec::with_capacity(survivors * 3);
+                let mut firsts = Vec::with_capacity(survivors * 3);
+                for i in 0..(survivors * 3) {
+                    let mut plain = single();
+                    plain.seed = i as u64 + 1;
+                    plain.now_micros = live.now_micros();
+                    let pp = if canary {
+                        decide_by_canary(
+                            spec.engine(),
+                            &pool,
+                            &workers,
+                            &live,
+                            &mut plain,
+                            &Constraints::default(),
+                        )
+                    } else {
+                        decide(
+                            spec.engine(),
+                            &pool,
+                            &workers,
+                            &live,
+                            &mut plain,
+                            &Constraints::default(),
+                        )
+                    };
+                    firsts.push(
+                        pp.pick()
+                            .expect("a pick")
+                            .targets
+                            .first()
+                            .expect("t")
+                            .position as usize,
+                    );
+
+                    let mut retry = single();
+                    retry.seed = i as u64 + 1;
+                    retry.now_micros = live.now_micros();
+                    let rp = if canary {
+                        decide_by_canary(
+                            spec.engine(),
+                            &pool,
+                            &workers,
+                            &live,
+                            &mut retry,
+                            &excl_cx,
+                        )
+                    } else {
+                        decide(spec.engine(), &pool, &workers, &live, &mut retry, &excl_cx)
+                    };
+                    let pos = rp
+                        .pick()
+                        .expect("a pick")
+                        .targets
+                        .first()
+                        .expect("t")
+                        .position as usize;
+                    assert!(
+                        (excluded_end..size).contains(&pos),
+                        "canary={canary} excluded_end={excluded_end} by_engine={by_engine}: bad pick {pos}"
+                    );
+                    picks.push(pos);
+                }
+                for w in firsts.windows(2) {
+                    assert_eq!(w[1], (w[0] + 1) % size);
+                }
+                for w in picks.windows(2) {
+                    let expected = excluded_end + ((w[0] - excluded_end + 1) % survivors);
+                    assert_eq!(
+                        w[1], expected,
+                        "canary={canary} excluded_end={excluded_end} by_engine={by_engine}: picks={picks:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{
+        document::spec::Needs,
+        engine::{
+            decision::{Target, Targets},
+            framework::{Binding, Picker, Plan, Profile, TieBand},
+            view::HardExclusions,
+        },
+        stages::lifecycle::Lifecycle,
+    };
+
+    #[derive(Debug)]
+    struct LastSurvivor(Arc<AtomicUsize>);
+
+    impl Lifecycle for LastSurvivor {}
+
+    impl Picker for LastSurvivor {
+        fn name(&self) -> &'static str {
+            "last-survivor"
+        }
+
+        fn draws_first(&self) -> bool {
+            true
+        }
+
+        fn takes_turns(&self) -> bool {
+            true
+        }
+
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            _: &[f32],
+            _: TieBand,
+            out: &mut Targets,
+        ) {
+            self.0.store(kept.len(), Ordering::SeqCst);
+            if let Some(&last) = kept.last() {
+                out.push(Target::of(&candidates[last as usize]));
+            }
+        }
+    }
+
+    let seen_len = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::new(
+        vec![Profile {
+            name: "p".to_owned(),
+            filters: Vec::new(),
+            scorers: Vec::new(),
+            picker: Box::new(LastSurvivor(Arc::clone(&seen_len))),
+        }],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::Single,
+            profile: 0,
+            decode_profile: None,
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    );
+    let (spec, clock) = (applied("least_load"), DecisionClock::new());
+    let workers = fleet(16);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(&engine, &clock, Instant::now(), None, None);
+    let hard = HardExclusions {
+        places: &[15],
+        engines: &[],
+    };
+    let cx = Constraints {
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+
+    let mut facts = single();
+    facts.now_micros = live.now_micros();
+    let pick = decide(&engine, &pool, &workers, &live, &mut facts, &cx);
+    assert_eq!(seen_len.load(Ordering::SeqCst), 15);
+    assert_eq!(
+        pick.pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("t")
+            .position,
+        14
+    );
+
+    seen_len.store(0, Ordering::SeqCst);
+    let mut rows = vec![Candidate::default(); workers.len()];
+    let (whole_rows, pool_facts) = pool.write(&workers, &live, &mut rows);
+    let direct = engine.decide(
+        &facts,
+        &pool_facts,
+        whole_rows,
+        &cx,
+        &mut Scratch::default(),
+    );
+    assert_eq!(seen_len.load(Ordering::SeqCst), 15);
+    assert_eq!(
+        direct
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("t")
+            .position,
+        14
+    );
+}

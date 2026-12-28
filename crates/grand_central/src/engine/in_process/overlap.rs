@@ -2244,8 +2244,7 @@ impl Table {
         &self,
         sent: &[TenantId],
         blocks: u32,
-        (workers, eligible): (&[Arc<dyn Worker>], Eligible<'_>),
-        excluded: Option<HardExclude<'_>>,
+        (workers, note): (&[Arc<dyn Worker>], FillNote<'_>),
         facts: &RequestFacts<'_>,
         column: &mut Column,
     ) {
@@ -2254,22 +2253,29 @@ impl Table {
         if blocks == 0 || sent.is_empty() {
             return;
         }
-        let mut run = |mask: Option<&[u64]>| {
+        let mut run = |filter: NoteFilter<'_>, excluded: Option<HardExclude<'_>>| {
             for address in sent {
                 self.by_address.rows_at(workers, address, |row| {
                     if let Some(entry) = column.write(row) {
                         entry.predicted_blocks = blocks;
-                        column.note(row, blocks, mask, excluded);
+                        column.note(row, blocks, filter, excluded);
                     }
                 });
             }
         };
-        match eligible {
-            Eligible::All => run(None),
-            Eligible::Bits(bits) => run(Some(bits)),
-            Eligible::Places([]) => run(Some(&[])),
-            Eligible::Places(_) => {
-                with_buffers(|b| run(eligible.mask(workers.len(), &mut b.within, &mut false)));
+        match note {
+            FillNote::Masked(Eligible::All) => run(NoteFilter::All, None),
+            FillNote::Masked(Eligible::Bits(bits)) => run(NoteFilter::Bits(bits), None),
+            FillNote::Masked(Eligible::Places([])) => run(NoteFilter::Skip, None),
+            FillNote::Masked(eligible @ Eligible::Places(_)) => {
+                with_buffers(|b| {
+                    let mask = eligible.mask(workers.len(), &mut b.within, &mut false);
+                    run(mask.map_or(NoteFilter::All, NoteFilter::Bits), None);
+                });
+            }
+            FillNote::Direct(ColumnFilter::Ignore) => run(NoteFilter::Skip, None),
+            FillNote::Direct(ColumnFilter::Track { eligible, excluded }) => {
+                run(NoteFilter::direct(eligible), excluded);
             }
         }
     }
@@ -2349,7 +2355,7 @@ impl Table {
         &self,
         facts: &RequestFacts<'_>,
         pred: Option<&[u64]>,
-        (side, eligible, excluded): (bool, Eligible<'_>, Option<HardExclude<'_>>),
+        (side, note): (bool, FillNote<'_>),
         buffers: &mut Buffers,
         column: &mut Column,
         rows: usize,
@@ -2383,14 +2389,12 @@ impl Table {
             if !self.numbered() {
                 kept.clear();
             }
-            let mask = (!kept.is_empty())
-                .then(|| eligible.mask(rows, within, &mut built))
-                .flatten();
+            let (filter, excluded) = note.resolve(!kept.is_empty(), rows, within, &mut built);
             for &(number, blocks) in kept.iter() {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
                 if let Some(entry) = column.write(row) {
                     entry.overlap_blocks = blocks;
-                    column.note(row, blocks, mask, excluded);
+                    column.note(row, blocks, filter, excluded);
                 }
             }
         }
@@ -2410,16 +2414,14 @@ impl Table {
             queued[..n].copy_from_slice(&extra[..n]);
             queued_len = n as u8;
         }
-        let mask = (!deepest.is_empty())
-            .then(|| eligible.mask(rows, within, &mut built))
-            .flatten();
+        let (filter, excluded) = note.resolve(!deepest.is_empty(), rows, within, &mut built);
         for &id in deepest.iter() {
             let Some(row) = self.spoken_row(id, facts.hash_kind, reader) else {
                 continue;
             };
             if let Some(entry) = column.write(row) {
                 entry.predicted_blocks = blocks;
-                column.note(row, blocks, mask, excluded);
+                column.note(row, blocks, filter, excluded);
             }
         }
         Some(PrefixRead {
@@ -2448,6 +2450,66 @@ fn among(places: Option<&[u32]>, row: u32) -> bool {
 pub(super) type HardExclude<'a> = (&'a HardExclusions<'a>, &'a [Candidate]);
 
 #[derive(Clone, Copy, Debug)]
+pub(super) enum ColumnFilter<'a> {
+    Ignore,
+    Track {
+        eligible: Eligible<'a>,
+        excluded: Option<HardExclude<'a>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FillNote<'a> {
+    Masked(Eligible<'a>),
+    Direct(ColumnFilter<'a>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NoteFilter<'a> {
+    Skip,
+    All,
+    Bits(&'a [u64]),
+    Places(&'a [u32]),
+}
+
+impl<'a> NoteFilter<'a> {
+    fn direct(eligible: Eligible<'a>) -> Self {
+        match eligible {
+            Eligible::All => Self::All,
+            Eligible::Bits(bits) => Self::Bits(bits),
+            Eligible::Places([]) => Self::Skip,
+            Eligible::Places(places) => Self::Places(places),
+        }
+    }
+}
+
+impl<'a> FillNote<'a> {
+    fn resolve(
+        self,
+        active: bool,
+        rows: usize,
+        within: &'a mut Vec<u64>,
+        built: &mut bool,
+    ) -> (NoteFilter<'a>, Option<HardExclude<'a>>) {
+        if !active {
+            return (NoteFilter::Skip, None);
+        }
+        match self {
+            Self::Masked(eligible) => {
+                let filter = eligible
+                    .mask(rows, within, built)
+                    .map_or(NoteFilter::All, NoteFilter::Bits);
+                (filter, None)
+            }
+            Self::Direct(ColumnFilter::Ignore) => (NoteFilter::Skip, None),
+            Self::Direct(ColumnFilter::Track { eligible, excluded }) => {
+                (NoteFilter::direct(eligible), excluded)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Eligible<'a> {
     All,
     Bits(&'a [u64]),
@@ -2460,14 +2522,6 @@ impl<'a> Eligible<'a> {
             None => Self::All,
             Some([]) => Self::Bits(&[]),
             Some(p) => records.bits_of(p).map_or(Self::Places(p), Self::Bits),
-        }
-    }
-
-    fn from_slice(places: Option<&'a [u32]>) -> Self {
-        match places {
-            None => Self::All,
-            Some([]) => Self::Bits(&[]),
-            Some(p) => Self::Places(p),
         }
     }
 
@@ -2566,11 +2620,19 @@ impl Column {
         &mut self,
         row: u32,
         blocks: u32,
-        mask: Option<&[u64]>,
+        filter: NoteFilter<'_>,
         excluded: Option<HardExclude<'_>>,
     ) {
-        if blocks > self.deepest
-            && mask.is_none_or(|bits| is_set(bits, row as usize))
+        if blocks <= self.deepest {
+            return;
+        }
+        let in_set = match filter {
+            NoteFilter::Skip => return,
+            NoteFilter::All => true,
+            NoteFilter::Bits(bits) => is_set(bits, row as usize),
+            NoteFilter::Places(places) => places.binary_search(&row).is_ok(),
+        };
+        if in_set
             && excluded.is_none_or(|(hard, fixed)| {
                 fixed
                     .get(row as usize)
@@ -5275,7 +5337,7 @@ pub(super) fn decide_hashed<'p, 'h, A: Again>(
         ids,
         facts,
         places,
-        (Eligible::from_slice(places), None),
+        ColumnFilter::Ignore,
         token_key,
         text_key,
         sends,
@@ -5295,7 +5357,7 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     ids: &[WorkerId],
     facts: &mut RequestFacts<'_>,
     places: Option<&[u32]>,
-    column_filter: (Eligible<'_>, Option<HardExclude<'_>>),
+    column_filter: ColumnFilter<'_>,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     text_key: impl FnOnce() -> Option<TextKey<'p>>,
     sends_to: impl Fn(&Target, &str) -> bool,
@@ -5310,10 +5372,14 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
         "a phase's needs hold the needs of each of its decisions"
     );
     if unread {
-        return decide(facts, false);
+        return if facts.affinity.is_empty() {
+            decide(facts, false)
+        } else {
+            with_noted_column(None, || decide(facts, false))
+        };
     }
     if !facts.affinity.is_empty() || facts.named.is_some() {
-        let mut decision = decide(facts, false);
+        let mut decision = with_noted_column(None, || decide(facts, false));
         if spec
             .engine()
             .profile_reads_affinity(facts.model, facts.phase)
@@ -5382,7 +5448,7 @@ pub(super) fn decide_behind<'p, 'h>(
         ids,
         facts,
         None,
-        (Eligible::All, None),
+        ColumnFilter::Ignore,
         token_key,
         text_key,
         |target, model| {
@@ -5451,7 +5517,7 @@ fn column(
         now: facts.now_micros,
     };
     with_buffers(|b| {
-        let all = (true, Eligible::All, None);
+        let all = (true, FillNote::Masked(Eligible::All));
         pool.with_table(&asked, |t| {
             t.fill(facts, None, all, b, column, workers.len())
         })
@@ -5534,7 +5600,13 @@ fn walk_side<'w>(
     sent.match_and_insert_with(&key.tokens, |found| {
         let (matched, _) = tokens_behind(sent, key, found);
         let blocks = table.blocks_of(matched, facts);
-        table.fill_sent(&found.matched_tenants, blocks, workers, None, facts, column);
+        table.fill_sent(
+            &found.matched_tenants,
+            blocks,
+            (workers.0, FillNote::Masked(workers.1)),
+            facts,
+            column,
+        );
         next(column, decided);
         decided.as_ref().and_then(&address)
     });
@@ -5629,7 +5701,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         let prefill_pred = prefill_hashes.as_deref();
         let fill = |table: Option<&Table>, list: Option<SideList<'_>>, c: &mut Column, (p, q)| {
             let (rows, table) = (list?.workers.len(), table?);
-            with_buffers(|b| table.fill(listed, p, (true, q, None), b, c, rows))
+            with_buffers(|b| table.fill(listed, p, (true, FillNote::Masked(q)), b, c, rows))
         };
         let (p, d) = ((prefill_pred, places), (None, Eligible::All));
         let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column, p);
@@ -5756,7 +5828,7 @@ pub(super) fn decide_by_columns<'a, 'p, S>(
                 prefill_hashes = table
                     .prefill_key(facts, &token_key)
                     .map(|key| table.prefill_hashes(&key, facts));
-                let (pred, side) = (prefill_hashes.as_deref(), (true, places, None));
+                let (pred, side) = (prefill_hashes.as_deref(), (true, FillNote::Masked(places)));
                 with_buffers(|b| {
                     table.fill(facts, pred, side, b, prefill_column, list.workers.len())
                 })
@@ -5824,20 +5896,53 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
     }
 }
 
-type NotedColumn = (*const AffinityFacts, usize, u32);
+type SliceId<T> = (*const T, usize);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NotedKey {
+    rows: SliceId<AffinityFacts>,
+    places: Option<SliceId<u32>>,
+    hard_places: Option<SliceId<u32>>,
+    hard_engines: Option<SliceId<u32>>,
+    fixed: Option<SliceId<Candidate>>,
+}
+
+#[derive(Clone, Copy)]
+struct NotedColumn {
+    key: NotedKey,
+    blocks: u32,
+}
+
+fn slice_id<T>(slice: &[T]) -> SliceId<T> {
+    (slice.as_ptr(), slice.len())
+}
+
+fn noted_key(
+    rows: &[AffinityFacts],
+    places: Option<&[u32]>,
+    excluded: Option<HardExclude<'_>>,
+) -> NotedKey {
+    NotedKey {
+        rows: slice_id(rows),
+        places: places.map(slice_id),
+        hard_places: excluded.map(|(hard, _)| slice_id(hard.places)),
+        hard_engines: excluded.map(|(hard, _)| slice_id(hard.engines)),
+        fixed: excluded.map(|(_, fixed)| slice_id(fixed)),
+    }
+}
 
 thread_local! {
     static COLUMN_DEEPEST: Cell<Option<NotedColumn>> = const { Cell::new(None) };
 }
 
-fn with_column_deepest<R>(rows: &[AffinityFacts], deepest: u32, f: impl FnOnce() -> R) -> R {
+fn with_noted_column<R>(next: Option<NotedColumn>, f: impl FnOnce() -> R) -> R {
     struct Guard(Option<NotedColumn>);
     impl Drop for Guard {
         fn drop(&mut self) {
             COLUMN_DEEPEST.with(|cell| cell.set(self.0));
         }
     }
-    let prev = COLUMN_DEEPEST.with(|cell| cell.replace(Some((rows.as_ptr(), rows.len(), deepest))));
+    let prev = COLUMN_DEEPEST.with(|cell| cell.replace(next));
     let _guard = Guard(prev);
     f()
 }
@@ -5872,10 +5977,10 @@ pub(super) fn deepest(
         }
         Feed::Column(column) => {
             if !column.is_empty() {
+                let want = noted_key(column, places, excluded);
                 let noted = COLUMN_DEEPEST.with(|cell| {
-                    cell.get().and_then(|(ptr, len, blocks)| {
-                        (ptr == column.as_ptr() && len == column.len()).then_some(blocks)
-                    })
+                    cell.get()
+                        .and_then(|entry| (entry.key == want).then_some(entry.blocks))
                 });
                 if let Some(blocks) = noted {
                     return Overlap::of(blocks, true, request_blocks, false);
@@ -6140,7 +6245,7 @@ impl Table {
         workers: &[Arc<dyn Worker>],
         facts: &mut RequestFacts<'_>,
         places: Option<&[u32]>,
-        column_filter: (Eligible<'_>, Option<HardExclude<'_>>),
+        column_filter: ColumnFilter<'_>,
         buffers: &mut Buffers,
         (token_key, text_key): (
             impl FnOnce(usize) -> Option<TokenKey<'p>>,
@@ -6165,6 +6270,7 @@ impl Table {
                         tree,
                         workers,
                         facts,
+                        places,
                         column_filter,
                         buffers,
                         sends_to,
@@ -6175,7 +6281,7 @@ impl Table {
             let whole = hashed().map(|hashes| hashes.over(facts));
             let facts = whole.as_ref().unwrap_or(facts);
             let decide = |facts: &mut RequestFacts<'_>| decide(facts, false);
-            return self.decide_by_column(facts, column_filter, buffers, sends_to, decide);
+            return self.decide_by_column(facts, places, column_filter, buffers, sends_to, decide);
         }
         if let Some(placed) = self.placed.as_ref() {
             let lent = token_key(1).map(|key| (placed, key));
@@ -6560,7 +6666,8 @@ impl Table {
     fn decide_by_column(
         &self,
         facts: &RequestFacts<'_>,
-        (eligible, excluded): (Eligible<'_>, Option<HardExclude<'_>>),
+        places: Option<&[u32]>,
+        column_filter: ColumnFilter<'_>,
         buffers: &mut Buffers,
         sends_to: impl Fn(&Target) -> bool,
         decide: impl FnOnce(&mut RequestFacts<'_>) -> Decision,
@@ -6570,18 +6677,30 @@ impl Table {
         let read = self.fill(
             facts,
             None,
-            (false, eligible, excluded),
+            (false, FillNote::Direct(column_filter)),
             buffers,
             &mut column,
             n,
         );
         let rows = column.rows();
-        let mut decision = with_column_deepest(rows, column.deepest(), || {
-            decide(&mut RequestFacts {
+        let mut decision = match column_filter {
+            ColumnFilter::Ignore => decide(&mut RequestFacts {
                 affinity: rows,
                 ..*facts
-            })
-        });
+            }),
+            ColumnFilter::Track { excluded, .. } => {
+                let entry = NotedColumn {
+                    key: noted_key(rows, places, excluded),
+                    blocks: column.deepest(),
+                };
+                with_noted_column(Some(entry), || {
+                    decide(&mut RequestFacts {
+                        affinity: rows,
+                        ..*facts
+                    })
+                })
+            }
+        };
         if self.states {
             state(
                 &mut decision,
@@ -6625,7 +6744,8 @@ impl Table {
         (sent, key): (&TokenTree, &TokenKey<'_>),
         workers: &[Arc<dyn Worker>],
         facts: &RequestFacts<'_>,
-        (eligible, excluded): (Eligible<'_>, Option<HardExclude<'_>>),
+        places: Option<&[u32]>,
+        column_filter: ColumnFilter<'_>,
         buffers: &mut Buffers,
         sends_to: impl Fn(&Target) -> bool,
         mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
@@ -6633,12 +6753,24 @@ impl Table {
         let mut column = mem::take(&mut buffers.column);
         let mut over = |column: &Column| {
             let rows = column.rows();
-            let mut decision = with_column_deepest(rows, column.deepest(), || {
-                decide(&mut RequestFacts {
+            let mut decision = match column_filter {
+                ColumnFilter::Ignore => decide(&mut RequestFacts {
                     affinity: rows,
                     ..*facts
-                })
-            });
+                }),
+                ColumnFilter::Track { excluded, .. } => {
+                    let entry = NotedColumn {
+                        key: noted_key(rows, places, excluded),
+                        blocks: column.deepest(),
+                    };
+                    with_noted_column(Some(entry), || {
+                        decide(&mut RequestFacts {
+                            affinity: rows,
+                            ..*facts
+                        })
+                    })
+                }
+            };
             if self.states {
                 state(
                     &mut decision,
@@ -6650,23 +6782,16 @@ impl Table {
             decision
         };
         let mut decided = None;
-        let w = (workers, eligible);
+        let w = (workers, FillNote::Direct(column_filter));
         sent.match_and_insert_with(&key.tokens, |found| {
             let (matched, _) = tokens_behind(sent, key, found);
             let blocks = self.blocks_of(matched, facts);
-            self.fill_sent(
-                &found.matched_tenants,
-                blocks,
-                w,
-                excluded,
-                facts,
-                &mut column,
-            );
+            self.fill_sent(&found.matched_tenants, blocks, w, facts, &mut column);
             let decision = decided.insert(over(&column));
             sent_address(workers, decision, &sends_to)
         });
         let decision = decided.unwrap_or_else(|| {
-            self.fill_sent(&[], 0, w, excluded, facts, &mut column);
+            self.fill_sent(&[], 0, w, facts, &mut column);
             over(&column)
         });
         buffers.column = column;

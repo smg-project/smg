@@ -432,6 +432,9 @@ pub(super) trait WholeDecision {
     /// [`records::decide_or_again`] in its place.
     const ASKS_AGAIN: bool = false;
 
+    /// Set only when sized admission reads the deepest eligible overlap from the affinity feed.
+    const TRACKS_DEEPEST: bool = false;
+
     #[inline(always)]
     fn rows(&self) -> u16 {
         1
@@ -613,6 +616,7 @@ where
     const KEYED: bool = false;
     const KEYED_BEHIND: bool = W::KEYED;
     const BY_REQUEST: bool = W::BY_REQUEST;
+    const TRACKS_DEEPEST: bool = true;
 
     #[inline(always)]
     fn rows(&self) -> u16 {
@@ -918,7 +922,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
         }
         None if W::KEYED_BEHIND && engine.may_key(facts) => {
             let mut ahead = *facts;
-            let named = (rows, W::BY_REQUEST);
+            let named = (rows, W::BY_REQUEST, W::TRACKS_DEEPEST);
             looked_up::<overlap::Never>(
                 own,
                 members,
@@ -944,7 +948,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
             )
         }
         None => {
-            let named = (rows, W::BY_REQUEST);
+            let named = (rows, W::BY_REQUEST, W::TRACKS_DEEPEST);
             looked_up::<(W, Road<RETRY>)>(
                 own,
                 members,
@@ -992,7 +996,7 @@ fn looked_up<A: overlap::Again>(
     maker: &(impl RequestMaker + ?Sized),
     late: Option<&Made<'_, '_>>,
     now: Instant,
-    (rows, by_request): (u16, bool),
+    (rows, by_request, tracks_deepest): (u16, bool, bool),
     decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
     lent: Option<Lent<'_>>,
 ) -> Decision {
@@ -1028,10 +1032,14 @@ fn looked_up<A: overlap::Again>(
         },
         room,
     );
-    let column_filter = (
-        overlap::Eligible::from_places(cx.places, records),
-        cx.hard_excluded.map(|hard| (hard, records.fixed())),
-    );
+    let column_filter = if tracks_deepest {
+        overlap::ColumnFilter::Track {
+            eligible: overlap::Eligible::from_places(cx.places, records),
+            excluded: cx.hard_excluded.map(|hard| (hard, records.fixed())),
+        }
+    } else {
+        overlap::ColumnFilter::Ignore
+    };
     let decision = overlap::decide_hashed_lent::<A>(
         &own.affinity,
         members.affinity().of_rows(rows, spec),
