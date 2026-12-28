@@ -441,10 +441,7 @@ impl CapturingMockEngine {
 
 #[cfg(test)]
 mod tests {
-    use zeromq::{
-        prelude::{Socket, SocketRecv, SocketSend},
-        PushSocket, RouterSocket, ZmqMessage,
-    };
+    use omq_tokio::{Message, Options, Socket, SocketType};
 
     use super::*;
     use crate::{
@@ -456,15 +453,15 @@ mod tests {
     async fn step_sglang_raw_propagates_decode_errors_and_skips_control() {
         let ns = IpcNamespace::new().unwrap();
         let input_ep = ns.input_endpoint();
-        let mut router = RouterSocket::new();
+        let router = Socket::new(SocketType::Router, Options::default());
         router.bind(&input_ep).await.unwrap();
 
         let id = EngineId::from_engine_index(0);
-        let mut mock_in = super::super::redial_input(&input_ep, id.clone())
+        let mock_in = super::super::redial_input(&input_ep, id.clone())
             .await
             .unwrap();
         // Send one frame so ROUTER registers the DEALER peer identity.
-        mock_in.socket.send(ZmqMessage::from("hi")).await.unwrap();
+        mock_in.socket.send(Message::single("hi")).await.unwrap();
         let _ = router.recv().await.unwrap();
 
         let capture = Arc::new(SubmissionCapture::new());
@@ -472,45 +469,41 @@ mod tests {
             0,
             mock_in,
             MockEngineOutput {
-                socket: PushSocket::new(),
+                socket: Socket::new(SocketType::Push, Options::default()),
             },
             Arc::clone(&capture),
         );
 
         async fn send_raw(
-            router: &mut RouterSocket,
+            router: &Socket,
             id: &EngineId,
             type_byte: &'static [u8],
             payload: &'static [u8],
         ) {
-            let mut msg = ZmqMessage::from(id.to_vec());
-            msg.push_back(Bytes::from_static(type_byte));
-            msg.push_back(Bytes::from_static(payload));
+            let msg = Message::multipart([
+                id.to_frame(),
+                Bytes::from_static(type_byte),
+                Bytes::from_static(payload),
+            ]);
             router.send(msg).await.unwrap();
         }
 
         // Control frame is returned verbatim without recording.
-        send_raw(
-            &mut router,
-            &id,
-            &[SglangRequestType::Control as u8],
-            b"\xc0",
-        )
-        .await;
+        send_raw(&router, &id, &[SglangRequestType::Control as u8], b"\xc0").await;
         let frames = capturing.step_sglang_raw().await.unwrap();
         assert_eq!(frames.len(), 2);
         assert!(capture.snapshot().is_empty());
 
         // Malformed Add payload (not a msgpack array/struct) must error.
-        send_raw(&mut router, &id, &[SglangRequestType::Add as u8], b"\x01").await;
+        send_raw(&router, &id, &[SglangRequestType::Add as u8], b"\x01").await;
         assert!(capturing.step_sglang_raw().await.is_err());
 
         // Malformed Abort payload must error.
-        send_raw(&mut router, &id, &[SglangRequestType::Abort as u8], b"\x01").await;
+        send_raw(&router, &id, &[SglangRequestType::Abort as u8], b"\x01").await;
         assert!(capturing.step_sglang_raw().await.is_err());
 
         // Unknown request type byte must error.
-        send_raw(&mut router, &id, &[0x7f], b"\xc0").await;
+        send_raw(&router, &id, &[0x7f], b"\xc0").await;
         assert!(capturing.step_sglang_raw().await.is_err());
         assert!(capture.snapshot().is_empty());
     }

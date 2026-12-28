@@ -2,12 +2,9 @@ use std::time::Duration;
 
 use engine_zmq_client::mock_engine::MOCK_DEADLINE;
 use futures::StreamExt;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use smg_grpc_client::common_proto::kv_cache_event;
 use tonic::Code;
-use zeromq::{
-    prelude::{Socket, SocketRecv, SocketSend},
-    PubSocket, RouterSocket, ZmqMessage,
-};
 
 use super::*;
 
@@ -57,15 +54,15 @@ async fn read_error(stream: &mut BoxStream<common::KvEventBatch>) -> Status {
 async fn bind_relay(
     history_batches: usize,
     with_replay: bool,
-) -> (PubSocket, Option<RouterSocket>, Arc<KvEventRelay>) {
-    let mut publisher = PubSocket::new();
+) -> (Socket, Option<Socket>, Arc<KvEventRelay>) {
+    let publisher = Socket::new(SocketType::Pub, Options::default());
     let endpoint = publisher
         .bind("tcp://127.0.0.1:0")
         .await
         .expect("publisher binds")
         .to_string();
     let (router, replay_endpoint) = if with_replay {
-        let mut router = RouterSocket::new();
+        let router = Socket::new(SocketType::Router, Options::default());
         let endpoint = router
             .bind("tcp://127.0.0.1:0")
             .await
@@ -102,32 +99,36 @@ async fn bind_relay(
     (publisher, router, relay)
 }
 
-async fn answer_replay(router: &mut RouterSocket, expected_from: u64, batches: &[(u64, &[u8])]) {
+async fn answer_replay(router: &Socket, expected_from: u64, batches: &[(u64, &[u8])]) {
     let request = tokio::time::timeout(MOCK_DEADLINE, router.recv())
         .await
         .expect("replay request arrived")
         .expect("router recv");
     assert_eq!(request.len(), 3, "[identity, empty, start]");
-    let identity = request.get(0).expect("identity frame").clone();
+    let identity = request.get(0).expect("identity frame").to_vec();
     assert!(request.get(1).expect("empty delimiter frame").is_empty());
-    let asked = request.get(2).expect("start sequence frame").as_ref();
+    let asked = request.get(2).expect("start sequence frame");
     assert_eq!(asked, expected_from.to_be_bytes());
     for &(seq, payload) in batches {
-        let mut msg = ZmqMessage::from(identity.clone());
-        msg.push_back(Vec::new().into());
-        msg.push_back(seq.to_be_bytes().to_vec().into());
-        msg.push_back(payload.to_vec().into());
+        let msg = Message::multipart([
+            identity.clone(),
+            Vec::new(),
+            seq.to_be_bytes().to_vec(),
+            payload.to_vec(),
+        ]);
         router.send(msg).await.expect("send replay batch");
     }
-    let mut end = ZmqMessage::from(identity);
-    end.push_back(Vec::new().into());
-    end.push_back(END_SEQUENCE.to_vec().into());
-    end.push_back(Vec::new().into());
+    let end = Message::multipart([
+        identity.to_vec(),
+        Vec::new(),
+        END_SEQUENCE.to_vec(),
+        Vec::new(),
+    ]);
     router.send(end).await.expect("send end marker");
 }
 
 async fn prime_at(
-    publisher: &mut PubSocket,
+    publisher: &Socket,
     stream: &mut BoxStream<common::KvEventBatch>,
     seq: u64,
     payload: &[u8],
@@ -317,7 +318,7 @@ fn counts_and_unknown_before_saturate_on_max_sequence_ranges() {
 #[tokio::test]
 async fn fill_computes_lost_and_unknown_before_without_overflow() {
     let payload = golden::bytes(golden::BATCH2);
-    let mut router = RouterSocket::new();
+    let router = Socket::new(SocketType::Router, Options::default());
     let replay_endpoint = router
         .bind("tcp://127.0.0.1:0")
         .await
@@ -393,8 +394,8 @@ async fn fill_computes_lost_and_unknown_before_without_overflow() {
     };
 
     let (partial, ()) = tokio::join!(relay2.fill(10..=15), async {
-        answer_replay(&mut router, 10, &[(12, &payload), (14, &payload)]).await;
-        answer_replay(&mut router, 13, &[(14, &payload)]).await;
+        answer_replay(&router, 10, &[(12, &payload), (14, &payload)]).await;
+        answer_replay(&router, 13, &[(14, &payload)]).await;
     });
     assert_eq!(partial.recovered, 2);
     assert_eq!(partial.lost, 4);
@@ -402,7 +403,7 @@ async fn fill_computes_lost_and_unknown_before_without_overflow() {
 
     shared2.restart_rank(0, Some(0));
     let (near_max, ()) = tokio::join!(relay2.fill((u64::MAX - 2)..=(u64::MAX - 1)), async {
-        answer_replay(&mut router, u64::MAX - 2, &[(u64::MAX - 1, &payload)]).await;
+        answer_replay(&router, u64::MAX - 2, &[(u64::MAX - 1, &payload)]).await;
     });
     assert_eq!(near_max.recovered, 1);
     assert_eq!(near_max.lost, 1);
@@ -411,7 +412,7 @@ async fn fill_computes_lost_and_unknown_before_without_overflow() {
 
     shared2.restart_rank(0, Some(0));
     let (at_zero, ()) = tokio::join!(relay2.fill(0..=1), async {
-        answer_replay(&mut router, 0, &[(0, &payload)]).await;
+        answer_replay(&router, 0, &[(0, &payload)]).await;
     });
     assert_eq!(at_zero.recovered, 1);
     assert_eq!(at_zero.lost, 1);
@@ -420,13 +421,13 @@ async fn fill_computes_lost_and_unknown_before_without_overflow() {
 
 #[tokio::test]
 async fn live_u64_max_duplicate_snapshot_resume_and_restart_end_to_end() {
-    let (mut publisher, _, relay) = bind_relay(8, false).await;
+    let (publisher, _, relay) = bind_relay(8, false).await;
     let payload = golden::bytes(golden::BATCH2);
     let mut stream = relay
         .subscribe(common::SubscribeKvEventsRequest::default())
         .expect("subscribe from zero");
 
-    let first = prime_at(&mut publisher, &mut stream, u64::MAX - 1, &payload).await;
+    let first = prime_at(&publisher, &mut stream, u64::MAX - 1, &payload).await;
     assert_eq!(first.sequence_number, u64::MAX - 1);
 
     publisher
@@ -510,10 +511,10 @@ async fn live_u64_max_duplicate_snapshot_resume_and_restart_end_to_end() {
 
 #[tokio::test]
 async fn live_gap_to_u64_max_recovers_u64_max_minus_one_from_replay() {
-    let (mut publisher, router, relay) = bind_relay(8, true).await;
-    let mut router = router.expect("replay router");
+    let (publisher, router, relay) = bind_relay(8, true).await;
+    let router = router.expect("replay router");
     let payload = golden::bytes(golden::BATCH2);
-    answer_replay(&mut router, 0, &[(u64::MAX - 2, &payload)]).await;
+    answer_replay(&router, 0, &[(u64::MAX - 2, &payload)]).await;
 
     tokio::time::timeout(MOCK_DEADLINE, async {
         while relay.counts().relayed < 1 {
@@ -558,7 +559,7 @@ async fn live_gap_to_u64_max_recovers_u64_max_minus_one_from_replay() {
             }
             batches
         },
-        answer_replay(&mut router, u64::MAX - 1, &reply),
+        answer_replay(&router, u64::MAX - 1, &reply),
     );
     assert_eq!(
         received

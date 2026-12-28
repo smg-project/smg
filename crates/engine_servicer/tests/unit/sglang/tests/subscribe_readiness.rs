@@ -1,11 +1,12 @@
 use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+use omq_tokio::{Options, Socket, SocketType};
 
 use super::*;
 use crate::testing::{bound_publisher, relay_takes_the_first_two_batches};
 
 #[tokio::test]
 async fn subscribe_kv_events_and_get_loads_wait_for_connect_and_warm_up() {
-    let (mut publisher, endpoint) = bound_publisher().await;
+    let (publisher, endpoint) = bound_publisher().await;
     let dir = tempfile::tempdir().expect("servicer directory");
     let handshake = handshake_address(dir.path());
     let mut model = model_info();
@@ -53,7 +54,7 @@ async fn subscribe_kv_events_and_get_loads_wait_for_connect_and_warm_up() {
         .shared
         .kv_relay()
         .expect("relay stays active during warm-up");
-    relay_takes_the_first_two_batches(&mut publisher, &relay).await;
+    relay_takes_the_first_two_batches(&publisher, &relay).await;
 
     for loads_only in [false, true] {
         let status = client
@@ -384,8 +385,6 @@ async fn open_subscribe_kv_events_streams_terminate_on_terminal_engine_disconnec
 
 #[tokio::test]
 async fn open_subscribe_kv_events_streams_survive_drain_and_kv_publisher_rebind() {
-    use zeromq::prelude::*;
-
     let (publisher, endpoint) = bound_publisher().await;
     let port = bound_port(&endpoint);
     let dir = tempfile::tempdir().expect("servicer directory");
@@ -434,8 +433,8 @@ async fn open_subscribe_kv_events_streams_survive_drain_and_kv_publisher_rebind(
     let drain_events_beat = next_batch(&mut events_stream).await;
     assert!(drain_events_beat.load.as_ref().is_some_and(|l| l.load_only));
 
-    publisher.close().await;
-    let mut rebound = zeromq::PubSocket::new();
+    publisher.close().await.expect("the publisher closes");
+    let rebound = Socket::new(SocketType::Pub, Options::default());
     rebound
         .bind(&format!("tcp://127.0.0.1:{port}"))
         .await
@@ -445,7 +444,7 @@ async fn open_subscribe_kv_events_streams_survive_drain_and_kv_publisher_rebind(
         .load
         .as_ref()
         .is_some_and(|l| l.load_only));
-    rebound.close().await;
+    rebound.close().await.expect("the publisher closes");
 
     drop((loads_stream, events_stream));
     server.stop(Duration::from_secs(5)).expect("clean stop");

@@ -7,17 +7,17 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     ops::Deref,
+    time::Duration,
 };
 
 use bytes::Bytes;
-use futures::channel::mpsc::Receiver as SocketEvents;
+#[cfg(test)]
+use omq_tokio::MonitorStream;
+use omq_tokio::{Message, Options, Payload, Socket, SocketType};
+#[cfg(test)]
+use tokio::sync::watch;
 use tokio::{sync::mpsc, time::Instant};
 use tracing::{debug, error, info, trace, warn};
-use zeromq::{
-    prelude::{Socket, SocketRecv, SocketSend},
-    util::PeerIdentity,
-    PullSocket, RouterRecvHalf, RouterSendHalf, RouterSocket, SocketEvent, ZmqError, ZmqMessage,
-};
 
 use crate::{
     codec::{decode_msgpack, encode_msgpack},
@@ -99,14 +99,6 @@ impl<const N: usize> From<&[u8; N]> for EngineId {
     }
 }
 
-impl TryFrom<EngineId> for PeerIdentity {
-    type Error = ZmqError;
-
-    fn try_from(value: EngineId) -> std::result::Result<Self, Self::Error> {
-        PeerIdentity::try_from(value.into_frame())
-    }
-}
-
 /// Per-engine handshake result collected while bootstrapping one shared transport.
 #[derive(Clone, Debug)]
 pub struct ConnectedEngine {
@@ -119,12 +111,96 @@ pub struct ConnectedTransport {
     pub input_address: String,
     pub output_address: String,
     pub engines: Vec<ConnectedEngine>,
-    pub input_send: RouterSendHalf,
-    /// Reports asynchronous disconnects after local send admission.
-    pub input_events: SocketEvents<SocketEvent>,
-    /// Drives read-side disconnect detection after the registration handshake.
-    pub input_recv: RouterRecvHalf,
-    pub output_socket: PullSocket,
+    pub input_socket: Socket,
+    pub(crate) input_connections: EngineConnections,
+    pub output_socket: Socket,
+}
+
+/// Which connection of the shared input socket holds each engine's identity.
+#[derive(Clone, Debug)]
+pub(crate) struct EngineConnections {
+    generation: u64,
+    held: BTreeMap<EngineId, Option<u64>>,
+}
+
+impl EngineConnections {
+    pub(crate) async fn snapshot(socket: &Socket, engines: &[ConnectedEngine]) -> Result<Self> {
+        // Read first: a change racing the snapshot then ends the next wait at once.
+        let generation = socket.connections_generation();
+        let holders = identity_holders(socket.connections().await?.into_iter().map(|connection| {
+            (
+                connection.identity,
+                connection.connection_id,
+                connection.ended,
+            )
+        }));
+        let engine_ids = engines.iter().map(|engine| &engine.engine_id);
+        Ok(Self::held_by(generation, engine_ids, &holders))
+    }
+
+    async fn admit(
+        socket: &Socket,
+        engines: &[ConnectedEngine],
+        registered_on: &BTreeMap<EngineId, u64>,
+    ) -> Result<Self> {
+        Ok(Self::snapshot(socket, engines)
+            .await?
+            .registered_on(registered_on))
+    }
+
+    /// An engine held by another connection than the one it registered on counts as held by none.
+    fn registered_on(mut self, registered_on: &BTreeMap<EngineId, u64>) -> Self {
+        for (engine_id, connection) in &mut self.held {
+            if connection.as_ref() != registered_on.get(engine_id) {
+                *connection = None;
+            }
+        }
+        self
+    }
+
+    fn held_by<'a>(
+        generation: u64,
+        engine_ids: impl IntoIterator<Item = &'a EngineId>,
+        holders: &BTreeMap<Bytes, u64>,
+    ) -> Self {
+        let held = engine_ids
+            .into_iter()
+            .map(|engine_id| (engine_id.clone(), holders.get(&engine_id[..]).copied()))
+            .collect();
+        Self { generation, held }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn missing(&self) -> Option<&EngineId> {
+        self.held
+            .iter()
+            .find(|(_, connection)| connection.is_none())
+            .map(|(engine_id, _)| engine_id)
+    }
+
+    /// The first engine whose connection in `admitted` went away or was taken over.
+    pub(crate) fn lost_since<'a>(&self, admitted: &'a Self) -> Option<&'a EngineId> {
+        admitted
+            .held
+            .iter()
+            .find(|(engine_id, connection)| self.held.get(*engine_id) != Some(*connection))
+            .map(|(engine_id, _)| engine_id)
+    }
+}
+
+/// The holder of each identity among (identity, connection ID, ended) entries. An ended connection
+/// can stay listed beside the one that took its identity over.
+fn identity_holders(
+    connections: impl IntoIterator<Item = (Bytes, u64, bool)>,
+) -> BTreeMap<Bytes, u64> {
+    connections
+        .into_iter()
+        .filter(|&(_, _, ended)| !ended)
+        .map(|(identity, connection_id, _)| (identity, connection_id))
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +214,9 @@ thread_local! {
     static STARTUP_STATES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static SEND_GATE: std::cell::Cell<Option<std::sync::Arc<tokio::sync::Barrier>>> =
         const { std::cell::Cell::new(None) };
+    /// Monitors the input socket the latest handshake on this thread bound.
+    pub(crate) static INPUT_MONITOR: watch::Sender<Option<MonitorStream>> =
+        watch::Sender::new(None);
 }
 
 #[cfg(test)]
@@ -243,10 +322,11 @@ pub async fn connect_handshake(
 
     // 1. Bind shared input/output sockets first so every engine receives the
     //    same data-plane addresses during handshake.
-    let (input_address, mut input_socket, output_address, output_socket) =
+    let (input_address, input_socket, output_address, output_socket) =
         bind_local_sockets(local_input_address, local_output_address).await?;
-    let input_events = input_socket.monitor();
     info!(%input_address, %output_address, "bound local transport sockets");
+    #[cfg(test)]
+    INPUT_MONITOR.with(|monitor| monitor.send_replace(Some(input_socket.monitor())));
 
     // Pre-encode INIT once so every rank (and any restarted rank sending a
     // second HELLO) receives the exact same addresses and parallel_config map.
@@ -262,7 +342,7 @@ pub async fn connect_handshake(
     };
     let payload = Bytes::from(encode_msgpack(&init_message)?);
 
-    let mut handshake_socket = RouterSocket::new();
+    let handshake_socket = handshake_socket();
     let handshake_bound = handshake_socket.bind(handshake_address).await?;
     #[cfg(any(test, feature = "test-util"))]
     notify_bound(&handshake_bound.to_string());
@@ -305,7 +385,7 @@ pub async fn connect_handshake(
             Some("HELLO") => match engines.get(&engine_id) {
                 None if awaiting_hello => {
                     debug!(?engine_id, "received HELLO from engine");
-                    send_init_message(&mut handshake_socket, &engine_id, &payload, &clock).await?;
+                    send_init_message(&handshake_socket, &engine_id, &payload, &clock).await?;
                     engines.insert(engine_id, EngineStartupState::HelloReceived);
                     ready_owed += 1;
                 }
@@ -321,7 +401,7 @@ pub async fn connect_handshake(
                         "received a second HELLO from an engine between INIT and READY: its \
                          process restarted while it was loading; greeting it again"
                     );
-                    send_init_message(&mut handshake_socket, &engine_id, &payload, &clock).await?;
+                    send_init_message(&handshake_socket, &engine_id, &payload, &clock).await?;
                 }
                 Some(EngineStartupState::ReadyReceived) => {
                     return Err(unexpected_handshake(format!(
@@ -364,33 +444,57 @@ pub async fn connect_handshake(
         }
     }
 
-    let engines =
-        wait_for_input_registrations(&mut input_socket, engines.into_keys(), &clock).await?;
+    let (engines, registered_on) =
+        wait_for_input_registrations(&input_socket, engines.into_keys(), &clock).await?;
+    let input_connections = clock
+        .wait(
+            "input connections",
+            EngineConnections::admit(&input_socket, &engines, &registered_on),
+        )
+        .await??;
     info!(engine_count = engines.len(), "engines connected");
-
-    let (input_send, input_recv) = input_socket.split();
 
     Ok(ConnectedTransport {
         input_address,
         output_address,
         engines,
-        input_send,
-        input_events,
-        input_recv,
+        input_socket,
+        input_connections,
         output_socket,
     })
+}
+
+/// How long the input socket keeps sending admitted frames once the client is dropped.
+const INPUT_LINGER: Duration = Duration::from_secs(10);
+
+/// An engine message carries one aux frame per tensor, so the part count has no cap.
+fn engine_socket_options() -> Options {
+    Options::default().max_message_parts(None)
+}
+
+/// `router_mandatory` fails the INIT to an engine that already left instead of dropping it.
+fn handshake_socket() -> Socket {
+    Socket::new(
+        SocketType::Router,
+        engine_socket_options().router_mandatory(true),
+    )
 }
 
 async fn bind_local_sockets(
     local_input_address: &str,
     local_output_address: &str,
-) -> Result<(String, RouterSocket, String, PullSocket)> {
-    let mut input_socket = RouterSocket::new();
+) -> Result<(String, Socket, String, Socket)> {
+    let input_socket = Socket::new(
+        SocketType::Router,
+        engine_socket_options()
+            .router_mandatory(true)
+            .linger(INPUT_LINGER),
+    );
     let input_address = input_socket.bind(local_input_address).await?.to_string();
     #[cfg(any(test, feature = "test-util"))]
     notify_bound(&input_address);
 
-    let mut output_socket = PullSocket::new();
+    let output_socket = Socket::new(SocketType::Pull, engine_socket_options());
     let output_address = output_socket.bind(local_output_address).await?.to_string();
     #[cfg(any(test, feature = "test-util"))]
     notify_bound(&output_address);
@@ -398,8 +502,8 @@ async fn bind_local_sockets(
     Ok((input_address, input_socket, output_address, output_socket))
 }
 
-fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessage)> {
-    let frames = message.into_vec();
+fn decode_handshake_message(message: Message) -> Result<(EngineId, ReadyMessage)> {
+    let frames: Vec<Bytes> = message.iter().collect();
     let [id_frame, payload] = frames.as_slice() else {
         return Err(unexpected_handshake(format!(
             "expected 2 frames, got {}",
@@ -411,30 +515,48 @@ fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessa
     Ok((engine_id, handshake_message))
 }
 
+/// Lets a test stand in a send that never ends.
+trait HandshakeSend {
+    fn send_init(
+        &self,
+        message: Message,
+    ) -> impl std::future::Future<Output = std::result::Result<(), omq_tokio::Error>> + Send;
+}
+
+impl HandshakeSend for Socket {
+    fn send_init(
+        &self,
+        message: Message,
+    ) -> impl std::future::Future<Output = std::result::Result<(), omq_tokio::Error>> + Send {
+        self.send(message)
+    }
+}
+
 /// The send waits under `clock`: a send that cannot end fails the handshake at its startup bound.
 async fn send_init_message(
-    handshake_socket: &mut impl SocketSend,
+    handshake_socket: &impl HandshakeSend,
     engine_id: &EngineId,
     payload: &Bytes,
     clock: &StartupClock,
 ) -> Result<()> {
-    let mut message = ZmqMessage::from(engine_id.to_frame());
-    message.push_back(payload.clone());
+    let message = Message::multipart([engine_id.to_frame(), payload.clone()]);
     clock
-        .wait("INIT send", handshake_socket.send(message))
+        .wait("INIT send", handshake_socket.send_init(message))
         .await??;
     debug!(?engine_id, "sent INIT to engine");
     Ok(())
 }
 
+/// Also returns the ID of the connection each engine registered on.
 async fn wait_for_input_registrations(
-    input_socket: &mut RouterSocket,
+    input_socket: &Socket,
     expected_engines: impl IntoIterator<Item = EngineId>,
     clock: &StartupClock,
-) -> Result<Vec<ConnectedEngine>> {
+) -> Result<(Vec<ConnectedEngine>, BTreeMap<EngineId, u64>)> {
     let expected_engines = expected_engines.into_iter().collect::<Vec<_>>();
     let mut pending = expected_engines.iter().cloned().collect::<BTreeSet<_>>();
     let mut ready_responses = BTreeMap::new();
+    let mut registered_on = BTreeMap::new();
 
     while !pending.is_empty() {
         let registration = clock
@@ -447,7 +569,7 @@ async fn wait_for_input_registrations(
                 other => other,
             })??;
 
-        let frames = registration.into_vec();
+        let frames: Vec<Bytes> = registration.iter().collect();
         let [id_frame, payload] = frames.as_slice() else {
             return Err(unexpected_handshake(format!(
                 "expected 2 frames for engine input registration, got {}",
@@ -466,11 +588,23 @@ async fn wait_for_input_registrations(
             )));
         }
         let ready_response: EngineCoreReadyResponse = decode_msgpack(payload)?;
-        debug!(?engine_id, "received input registration from engine");
+        let connection_id = registration
+            .sender_identity()
+            .map(|sender| sender.peer_info().connection_id)
+            .ok_or_else(|| {
+                unexpected_handshake(format!(
+                    "input registration from engine id {engine_id:?} names no connection"
+                ))
+            })?;
+        debug!(
+            ?engine_id,
+            connection_id, "received input registration from engine"
+        );
+        registered_on.insert(engine_id.clone(), connection_id);
         ready_responses.insert(engine_id, ready_response);
     }
 
-    expected_engines
+    let engines = expected_engines
         .into_iter()
         .map(|engine_id| {
             let ready_response = ready_responses.remove(&engine_id).ok_or_else(|| {
@@ -483,7 +617,8 @@ async fn wait_for_input_registrations(
                 ready_response,
             })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok((engines, registered_on))
 }
 
 /// Check every connected engine's declared positional layouts against what `P`'s encoders fill; a
@@ -505,18 +640,13 @@ pub fn check_engine_layouts<P: EngineProtocol>(transport: &ConnectedTransport) -
 
 /// Send an encoded request to one engine over the shared input ROUTER socket.
 pub async fn send_message(
-    input_send: &mut RouterSendHalf,
+    input_socket: &Socket,
     engine_id: &EngineId,
     request_type: Bytes,
     payload: Bytes,
     aux_frames: Vec<Bytes>,
 ) -> Result<()> {
-    let mut message = ZmqMessage::from(engine_id.to_frame());
-    message.push_back(request_type);
-    message.push_back(payload);
-    for frame in aux_frames {
-        message.push_back(frame);
-    }
+    let message = request_message(engine_id, request_type, payload, aux_frames);
     trace!(
         ?engine_id,
         frame_count = message.len(),
@@ -527,14 +657,29 @@ pub async fn send_message(
         gate.wait().await;
         gate.wait().await;
     }
-    input_send.send(message).await?;
+    input_socket.send(message).await?;
     Ok(())
+}
+
+/// Every frame keeps its owner, however short, since the client's input credit rides on it.
+fn request_message(
+    engine_id: &EngineId,
+    request_type: Bytes,
+    payload: Bytes,
+    aux_frames: Vec<Bytes>,
+) -> Message {
+    Message::multipart_payloads(
+        [engine_id.to_frame(), request_type, payload]
+            .into_iter()
+            .chain(aux_frames)
+            .map(Payload::from_bytes),
+    )
 }
 
 /// Receive engine outputs from the shared PULL socket, decode them with the engine's protocol `P`,
 /// and forward them on `tx`.
 pub async fn run_output_loop<P: EngineProtocol>(
-    output_socket: PullSocket,
+    output_socket: Socket,
     tx: mpsc::Sender<Result<EngineBatch<P::Output>>>,
     layout: P::Layout,
 ) {
@@ -548,7 +693,7 @@ pub async fn run_output_loop<P: EngineProtocol>(
 /// Each batch is stamped with the instant it was read so the dispatcher can tell whether an idle
 /// snapshot arrived before or after a local abort was admitted.
 pub(crate) async fn run_output_loop_stamped<P: EngineProtocol>(
-    output_socket: PullSocket,
+    output_socket: Socket,
     tx: mpsc::Sender<(Instant, Result<EngineBatch<P::Output>>)>,
     layout: P::Layout,
 ) {
@@ -560,7 +705,7 @@ pub(crate) async fn run_output_loop_stamped<P: EngineProtocol>(
 }
 
 async fn run_output_loop_with<P, F>(
-    mut output_socket: PullSocket,
+    output_socket: Socket,
     layout: P::Layout,
     mut forward: impl FnMut(Instant, Result<EngineBatch<P::Output>>) -> F,
 ) where
@@ -578,7 +723,7 @@ async fn run_output_loop_with<P, F>(
         };
         let received_at = Instant::now();
 
-        let frames = message.into_vec();
+        let frames: Vec<Bytes> = message.iter().collect();
         let Some(frame) = frames.first() else {
             warn!("received empty output message; skipping");
             continue;
@@ -606,9 +751,13 @@ async fn run_output_loop_with<P, F>(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use zeromq::{DealerSocket, SocketOptions};
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
 
     use super::*;
     use crate::{
@@ -676,7 +825,7 @@ mod tests {
         );
 
         let ConnectedTransport {
-            mut input_send,
+            input_socket,
             output_socket,
             engines,
             ..
@@ -690,7 +839,7 @@ mod tests {
         };
         let payload = encode_msgpack(&request).unwrap();
         send_message(
-            &mut input_send,
+            &input_socket,
             &engine_id,
             EngineCoreRequestType::Add.to_frame(),
             Bytes::from(payload),
@@ -769,18 +918,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_init_send_waits_under_the_startup_clock() {
-        struct StuckSendHalf;
+        struct StuckSend;
 
-        impl SocketSend for StuckSendHalf {
-            fn send<'life0, 'async_trait>(
-                &'life0 mut self,
-                _message: ZmqMessage,
-            ) -> futures::future::BoxFuture<'async_trait, std::result::Result<(), ZmqError>>
-            where
-                'life0: 'async_trait,
-                Self: 'async_trait,
+        impl HandshakeSend for StuckSend {
+            fn send_init(
+                &self,
+                _message: Message,
+            ) -> impl std::future::Future<Output = std::result::Result<(), omq_tokio::Error>> + Send
             {
-                Box::pin(std::future::pending())
+                std::future::pending()
             }
         }
 
@@ -788,7 +934,7 @@ mod tests {
         let engine_id = EngineId::from_engine_index(0);
         let outcome = tokio::time::timeout(
             Duration::from_secs(3600),
-            send_init_message(&mut StuckSendHalf, &engine_id, &Bytes::new(), &clock),
+            send_init_message(&StuckSend, &engine_id, &Bytes::new(), &clock),
         )
         .await;
         assert!(
@@ -797,6 +943,25 @@ mod tests {
                 Ok(Err(Error::HandshakeTimeout { stage: "INIT send", timeout }))
                     if timeout == TIMEOUT
             ),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_init_the_handshake_socket_cannot_route_fails() {
+        let ns = IpcNamespace::new().unwrap();
+        let socket = handshake_socket();
+        socket.bind(&ns.handshake_endpoint()).await.unwrap();
+        let clock = StartupClock::new(TIMEOUT);
+        let outcome = send_init_message(
+            &socket,
+            &EngineId::from_engine_index(0),
+            &Bytes::new(),
+            &clock,
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(Error::Transport(omq_tokio::Error::Unroutable))),
             "{outcome:?}"
         );
     }
@@ -1044,7 +1209,7 @@ mod tests {
                 status: Some(status.to_string()),
                 ..ReadyMessage::default()
             };
-            ZmqMessage::from(encode_msgpack(&message).expect("handshake message"))
+            Message::single(encode_msgpack(&message).expect("handshake message"))
         };
         for other_engine_greeted in [true, false] {
             let ns = IpcNamespace::new().unwrap();
@@ -1061,10 +1226,10 @@ mod tests {
                     None
                 };
                 wait_for_endpoint(&handshake).await.expect("endpoint");
-                let identity = PeerIdentity::try_from(first_engine.clone()).expect("identity");
-                let mut options = SocketOptions::default();
-                options.peer_identity(identity);
-                let mut first = DealerSocket::with_options(options);
+                let first = Socket::new(
+                    SocketType::Dealer,
+                    Options::default().identity(first_engine.to_frame()),
+                );
                 first.connect(&handshake).await.expect("dial");
                 first.send(say("HELLO")).await.expect("HELLO");
                 first.recv().await.expect("INIT");
@@ -1136,13 +1301,7 @@ mod tests {
 
         let (transport, engine) = tokio::join!(
             connect_handshake(&handshake, 1, &input, &output, TIMEOUT),
-            async {
-                engine
-                    .redial(&handshake)
-                    .await?
-                    .ready(default_ready_response())
-                    .await
-            },
+            engine.ready(default_ready_response()),
         );
         let transport = transport.expect("the second handshake takes the engine");
         engine.expect("mock engine connected");
@@ -1215,6 +1374,130 @@ mod tests {
             ],
             "(READY in falling order, the group, the startup states read)"
         );
+    }
+
+    /// `listed` holds (identity, connection ID, ended) entries.
+    fn holders_of(listed: &[(&EngineId, u64, bool)]) -> BTreeMap<Bytes, u64> {
+        identity_holders(
+            listed.iter().map(|&(engine_id, connection_id, ended)| {
+                (engine_id.0.clone(), connection_id, ended)
+            }),
+        )
+    }
+
+    /// An ended connection stays listed beside its replacement until it retires. Either can have
+    /// the higher ID, as IDs are given before the handshake takes the identity.
+    #[test]
+    fn an_ended_connection_listed_beside_its_replacement_holds_nothing() {
+        let engine = EngineId::from_engine_index(0);
+        let stranger = EngineId::from_engine_index(7);
+        for (ended, live) in [(3, 9), (9, 3)] {
+            for listed in [
+                [
+                    (&engine, ended, true),
+                    (&engine, live, false),
+                    (&stranger, 5, false),
+                ],
+                [
+                    (&engine, live, false),
+                    (&engine, ended, true),
+                    (&stranger, 5, false),
+                ],
+            ] {
+                let admitted = EngineConnections::held_by(1, [&engine], &holders_of(&listed));
+                assert_eq!(admitted.held.get(&engine), Some(&Some(live)), "{listed:?}");
+
+                let left: Vec<_> = listed.into_iter().filter(|&(_, _, end)| !end).collect();
+                let retired = EngineConnections::held_by(2, [&engine], &holders_of(&left));
+                assert_eq!(retired.lost_since(&admitted), None, "{listed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_takeover_or_an_ended_or_gone_connection_after_the_snapshot_is_a_loss() {
+        let engine = EngineId::from_engine_index(0);
+        let admitted =
+            EngineConnections::held_by(1, [&engine], &holders_of(&[(&engine, 3, false)]));
+
+        let taken_over = EngineConnections::held_by(
+            2,
+            [&engine],
+            &holders_of(&[(&engine, 3, true), (&engine, 9, false)]),
+        );
+        assert_eq!(taken_over.lost_since(&admitted), Some(&engine));
+
+        let ended = EngineConnections::held_by(2, [&engine], &holders_of(&[(&engine, 3, true)]));
+        assert_eq!(ended.lost_since(&admitted), Some(&engine));
+        assert_eq!(ended.missing(), Some(&engine));
+
+        let gone = EngineConnections::held_by(2, [&engine], &holders_of(&[]));
+        assert_eq!(gone.lost_since(&admitted), Some(&engine));
+    }
+
+    /// The connection now holding the identity never registered, so the admission finds none.
+    #[test]
+    fn an_engine_held_by_another_connection_than_it_registered_on_is_missing() {
+        let engine = EngineId::from_engine_index(0);
+        let other = EngineId::from_engine_index(1);
+        let holders = holders_of(&[(&engine, 3, true), (&engine, 9, false), (&other, 5, false)]);
+        let registered_on = BTreeMap::from([(engine.clone(), 3), (other.clone(), 5)]);
+
+        let admitted = EngineConnections::held_by(1, [&engine, &other], &holders)
+            .registered_on(&registered_on);
+
+        assert_eq!(admitted.missing(), Some(&engine));
+        assert_eq!(admitted.held.get(&other), Some(&Some(5)));
+    }
+
+    #[test]
+    fn a_request_message_keeps_every_frame_owner_until_it_goes() {
+        struct Owner {
+            bytes: &'static [u8],
+            dropped: Arc<AtomicUsize>,
+        }
+
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                self.bytes
+            }
+        }
+
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let frame = |bytes| {
+            Bytes::from_owner(Owner {
+                bytes,
+                dropped: dropped.clone(),
+            })
+        };
+        let engine_id = EngineId::from_engine_index(0);
+        let aux: &'static [u8] = &[7; 4096];
+        let message = request_message(&engine_id, frame(b"\x01"), frame(b"r"), vec![frame(aux)]);
+
+        let frames: Vec<Vec<u8>> = message.iter().map(|frame| frame.to_vec()).collect();
+        assert_eq!(
+            frames,
+            [
+                engine_id.to_frame().to_vec(),
+                b"\x01".to_vec(),
+                b"r".to_vec(),
+                aux.to_vec()
+            ]
+        );
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            0,
+            "an owner went with the message held"
+        );
+
+        drop(message);
+        assert_eq!(dropped.load(Ordering::Relaxed), 3);
     }
 }
 
