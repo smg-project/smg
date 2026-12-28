@@ -975,7 +975,7 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         {
             let Cow::Owned(live) = with_pool(&WIRE_POOL, || {
-                on_caller(|| proc.patch_pixels(&img, (32, 32)))
+                on_caller(|| proc.patch_pixels(&img_b, (32, 32)))
             }) else {
                 panic!("expected owned resized frame");
             };
