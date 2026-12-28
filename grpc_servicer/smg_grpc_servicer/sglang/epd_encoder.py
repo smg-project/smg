@@ -1541,7 +1541,6 @@ def _resolve_tp_cpu_sync(encoder, tp_size=None):
         import torch
     except ImportError:
         return None
-    dist_initialized = _is_dist_initialized(torch)
     tp_group = getattr(encoder, "_smg_tp_group", None)
     if tp_group is None:
         import importlib
@@ -1559,16 +1558,6 @@ def _resolve_tp_cpu_sync(encoder, tp_size=None):
             getter = getattr(mod, getter_name, None)
             if not callable(getter):
                 continue
-            if not dist_initialized:
-                if getter_name == "get_parallel":
-                    get_ctx = getattr(mod, "get_context", None)
-                    if callable(get_ctx):
-                        try:
-                            get_ctx()
-                        except ValueError:
-                            continue
-                elif getattr(mod, "_TP", _TP_CPU_SYNC_UNSET) is None:
-                    continue
             obj = getter()
             tp_group = getattr(obj, "tp_group", None) if getter_name == "get_parallel" else obj
             if tp_group is not None:

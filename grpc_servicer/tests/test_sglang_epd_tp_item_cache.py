@@ -498,23 +498,34 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
         assert a0._smg_item_cache_budget_bytes == a1._smg_item_cache_budget_bytes == 0
         assert a0._item_embedding_cache is n0 and a1._item_embedding_cache is n1
 
-    for budget_str in ("64", "0", "not-a-number"):
-        monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", budget_str)
-        _fake_torch(
-            monkeypatch,
-            broadcast=lambda *_a, **_kw: pytest.fail(
-                "must not broadcast without all_gather_object"
-            ),
-            is_initialized=False,
-            new_group=lambda *, backend: pytest.fail("must not create group when uninitialized"),
-        )
-        n0, n1 = object(), object()
-        u0, u1 = _tp_enc(0, group=tp_g, native=n0), _tp_enc(1, group=None, native=n1)
-        del u0._smg_tp_cpu_sync, u1._smg_tp_cpu_sync
-        assert _run_concurrent_install(u0, u1) == (None, None)
-        assert u0._smg_tp_cpu_sync is None and u1._smg_tp_cpu_sync is None
-        assert u0._smg_item_cache_budget_bytes == u1._smg_item_cache_budget_bytes == 0
-        assert u0._item_embedding_cache is n0 and u1._item_embedding_cache is n1
+    for is_init, gather_fn, budgets in (
+        (
+            False,
+            lambda *_a, **_kw: pytest.fail("must not gather when uninitialized"),
+            ("64", "0", "not-a-number"),
+        ),
+        (True, None, ("64", "0")),
+    ):
+        for budget_str in budgets:
+            monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", budget_str)
+            _fake_torch(
+                monkeypatch,
+                broadcast=lambda *_a, **_kw: pytest.fail(
+                    "must not broadcast when startup sync is unavailable"
+                ),
+                all_gather_object=gather_fn,
+                is_initialized=is_init,
+                new_group=lambda *, backend: pytest.fail(
+                    "must not create group when startup sync is unavailable"
+                ),
+            )
+            n0, n1 = object(), object()
+            u0, u1 = _tp_enc(0, group=tp_g, native=n0), _tp_enc(1, group=None, native=n1)
+            del u0._smg_tp_cpu_sync, u1._smg_tp_cpu_sync
+            assert _run_concurrent_install(u0, u1) == (None, None)
+            assert u0._smg_tp_cpu_sync is None and u1._smg_tp_cpu_sync is None
+            assert u0._smg_item_cache_budget_bytes == u1._smg_item_cache_budget_bytes == 0
+            assert u0._item_embedding_cache is n0 and u1._item_embedding_cache is n1
 
     # 5b. NCCL WORLD with is_gloo_available()=False uniformly skips TP group lookup and disables cache.
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "0")
