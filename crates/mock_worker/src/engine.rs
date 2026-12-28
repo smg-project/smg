@@ -456,6 +456,13 @@ impl KvCacheGroup {
         Self::MAIN_KINDS.contains(&self.kind.as_str())
     }
 
+    pub(crate) fn is_single_main(groups: &[Self]) -> bool {
+        matches!(
+            groups,
+            [group] if Self::MAIN_KINDS.contains(&group.kind.as_str())
+        )
+    }
+
     pub(crate) fn validate(groups: &[Self]) -> Result<(), String> {
         if !(1..=8).contains(&groups.len()) {
             return Err(format!("takes one to eight groups, got {}", groups.len()));
@@ -1582,6 +1589,10 @@ impl Engine {
 
     pub(crate) fn kv_groups(&self) -> &[KvCacheGroup] {
         &self.shared.kv_cache_groups
+    }
+
+    pub(crate) fn block_size(&self) -> u32 {
+        self.shared.block_size
     }
 
     /// Subscribing to the live channel before snapshotting the replay buffer leaves no batch
