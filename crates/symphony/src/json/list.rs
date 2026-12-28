@@ -10,7 +10,7 @@ use crate::{
 
 /// The events of a JSON list of calls, each call with its own index from `first` and its id from
 /// the engine's [`CallIds`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Assembler {
     next_index: u32,
     ids: CallIds,
@@ -61,7 +61,7 @@ impl Framing {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Stage {
     Deciding,
     Opening { matched: usize },
