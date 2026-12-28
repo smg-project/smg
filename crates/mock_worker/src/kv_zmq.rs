@@ -42,14 +42,12 @@
 //! with an `AllBlocksCleared` batch, as the scheduler does; replay replies
 //! are `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
-use std::{cmp::Ordering, collections::VecDeque, future::Future, io};
+use std::{cmp::Ordering, collections::VecDeque, future::Future, io, time::Duration};
 
 use futures::StreamExt;
+use omq_tokio::{Message, Socket};
 use smg_grpc_client::common_proto as common;
-use zeromq::{
-    prelude::{SocketRecv, SocketSend},
-    PubSocket, RouterSocket, ZmqError, ZmqMessage,
-};
+use tokio::task::JoinSet;
 
 mod bind;
 #[cfg(test)]
@@ -128,6 +126,23 @@ fn tcp_endpoint(host: &str, port: u16) -> String {
 pub(crate) type Bound = (KvZmqConfig, BoundPublisher);
 type OptCfg = Result<Option<KvZmqConfig>, String>;
 
+/// How many replays go out at once, and how long one may take. A request past the limit is dropped
+/// unanswered.
+#[derive(Clone, Copy, Debug)]
+struct ReplayLimits {
+    replays: usize,
+    deadline: Duration,
+}
+
+impl Default for ReplayLimits {
+    fn default() -> Self {
+        Self {
+            replays: 8,
+            deadline: Duration::from_secs(30),
+        }
+    }
+}
+
 pub(crate) async fn bind_checked(p: &EngineParams, cfg: OptCfg) -> Result<Option<Bound>, String> {
     let Some(c) = cfg? else { return Ok(None) };
     check_params(p, c.wire)?;
@@ -201,7 +216,7 @@ pub async fn run_until(
 async fn run_sub(
     engine: Engine,
     sub: Sub,
-    (cfg, mut bound): Bound,
+    (cfg, bound): Bound,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let (on, bs, gs) = (engine.kv_enabled(), engine.block_size(), engine.kv_groups());
@@ -223,7 +238,7 @@ async fn run_sub(
     tokio::select! {
         biased;
         () = shutdown => {}
-        () = run(sub, cfg, &mut bound.publisher, &mut bound.replay) => {}
+        () = run(sub, cfg, &bound.publisher, bound.replay.as_ref(), ReplayLimits::default()) => {}
     }
     // Synchronously unbind TCP listeners so immediate fixed-port restarts do not race.
     bound.close().await;
@@ -233,8 +248,9 @@ async fn run_sub(
 async fn run(
     (mut events, mut generation): Sub,
     cfg: KvZmqConfig,
-    publisher: &mut PubSocket,
-    replay: &mut Option<RouterSocket>,
+    publisher: &Socket,
+    replay: Option<&Socket>,
+    limits: ReplayLimits,
 ) {
     let mut state = Publisher::new(
         cfg.topic.into_bytes(),
@@ -249,7 +265,8 @@ async fn run(
             tracing::warn!("kv-events publish failed: {e}");
         }
     }
-    'outer: loop {
+    let mut replays = JoinSet::new();
+    loop {
         tokio::select! {
             item = events.next() => {
                 let Some(item) = item else { break };
@@ -257,34 +274,42 @@ async fn run(
             }
             request = recv_replay(replay) => {
                 let Ok(request) = request else { continue };
-                let Some(router) = replay.as_mut() else { continue };
-                'replies: for reply in state.replay(&request) {
-                    let mut send = std::pin::pin!(router.send(reply));
-                    #[cfg(test)]
-                    let mut send = std::pin::pin!(bind::replay_stall::watch(cfg.port, send.as_mut()));
-                    loop {
-                        tokio::select! {
-                            ev = events.next() => {
-                                let Some(item) = ev else { break 'outer };
-                                forward(&mut state, &mut generation, publisher, &item).await;
-                            }
-                            res = &mut send => {
-                                let Err(e) = res else { break };
-                                tracing::warn!("kv-events replay send failed: {e}");
-                                break 'replies;
-                            }
-                        }
-                    }
+                let Some(router) = replay else { continue };
+                // A task per replay: a client that does not read holds up only its own.
+                while replays.try_join_next().is_some() {}
+                if replays.len() >= limits.replays {
+                    tracing::warn!(
+                        "kv-events replay request dropped: {} replays are going out",
+                        replays.len()
+                    );
+                    continue;
                 }
+                let replies = state.replay(&request);
+                replays.spawn(send_replay(router.clone(), replies, limits.deadline));
             }
+            Some(_) = replays.join_next(), if !replays.is_empty() => {}
         }
+    }
+}
+
+async fn send_replay(router: Socket, replies: Vec<Message>, deadline: Duration) {
+    let sends = async {
+        for reply in replies {
+            router.send(reply).await?;
+        }
+        Ok::<(), omq_tokio::Error>(())
+    };
+    match tokio::time::timeout(deadline, sends).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("kv-events replay send failed: {e}"),
+        Err(_elapsed) => tracing::warn!("kv-events replay stopped at its {deadline:?} deadline"),
     }
 }
 
 async fn forward(
     state: &mut Publisher,
     generation: &mut u64,
-    publisher: &mut PubSocket,
+    publisher: &Socket,
     item: &Published,
 ) {
     if item.generation != *generation {
@@ -298,7 +323,7 @@ async fn forward(
 }
 
 /// The next replay request, or never when replay is off.
-async fn recv_replay(replay: &mut Option<RouterSocket>) -> Result<ZmqMessage, ZmqError> {
+async fn recv_replay(replay: Option<&Socket>) -> Result<Message, omq_tokio::Error> {
     match replay {
         Some(router) => router.recv().await,
         None => std::future::pending().await,
@@ -337,14 +362,14 @@ impl Publisher {
 
     /// Encode `batch`, assign it the next sequence, keep it for replay and
     /// return the PUB message.
-    fn publish(&mut self, batch: &common::KvEventBatch, spans: &[(usize, Vec<u32>)]) -> ZmqMessage {
+    fn publish(&mut self, batch: &common::KvEventBatch, spans: &[(usize, Vec<u32>)]) -> Message {
         let payload = encode_batch(batch, self.dp_rank, self.wire, spans);
         self.keep(payload)
     }
 
     /// Give `payload` the next sequence and keep it for replay: its PUB
     /// message.
-    fn keep(&mut self, payload: Vec<u8>) -> ZmqMessage {
+    fn keep(&mut self, payload: Vec<u8>) -> Message {
         let seq = self.seq;
         self.seq += 1;
         self.buffer.push_back((seq, payload.clone()));
@@ -356,7 +381,7 @@ impl Publisher {
 
     /// [`Self::keep`], the message going to `live` unless a drop hook lost
     /// the batch.
-    fn keep_into(&mut self, payload: Vec<u8>, lost: bool, live: &mut Vec<ZmqMessage>) {
+    fn keep_into(&mut self, payload: Vec<u8>, lost: bool, live: &mut Vec<Message>) {
         let message = self.keep(payload);
         if !lost {
             live.push(message);
@@ -372,7 +397,7 @@ impl Publisher {
     /// first follows, both are numbered and kept in the engine's order, and
     /// then the second goes out first. A batch a drop hook lost is numbered
     /// and kept, not sent.
-    fn released(&mut self, item: &Published) -> Vec<ZmqMessage> {
+    fn released(&mut self, item: &Published) -> Vec<Message> {
         let payload = encode_batch(&item.batch, self.dp_rank, self.wire, &item.spans);
         let mut live = Vec::with_capacity(2);
         match (item.place, self.ahead.take()) {
@@ -407,7 +432,7 @@ impl Publisher {
 
     /// Replies to a replay request as vLLM frames them (see the module doc);
     /// a request without an 8-byte start sequence gets no reply.
-    fn replay(&self, request: &ZmqMessage) -> Vec<ZmqMessage> {
+    fn replay(&self, request: &Message) -> Vec<Message> {
         let frames: Vec<Vec<u8>> = request.iter().map(|f| f.to_vec()).collect();
         let Some((start, routing)) = frames.split_last() else {
             return Vec::new();
@@ -421,41 +446,28 @@ impl Publisher {
         let first = self.buffer.partition_point(|(seq, _)| *seq < start);
         let mut replies = Vec::new();
         for (seq, payload) in self.buffer.range(first..) {
-            let mut message = routed(routing);
+            let mut frames = routing.to_vec();
             if self.wire == Wire::Vllm {
-                message.push_back(self.topic.clone().into());
+                frames.push(self.topic.clone());
             }
-            message.push_back(seq.to_be_bytes().to_vec().into());
-            message.push_back(payload.clone().into());
-            replies.push(message);
+            frames.push(seq.to_be_bytes().to_vec());
+            frames.push(payload.clone());
+            replies.push(Message::multipart(frames));
         }
-        let mut end = routed(routing);
+        let mut end = routing.to_vec();
         if self.wire == Wire::Vllm {
-            end.push_back(Vec::new().into());
+            end.push(Vec::new());
         }
-        end.push_back(END_SEQ.to_vec().into());
-        end.push_back(Vec::new().into());
-        replies.push(end);
+        end.push(END_SEQ.to_vec());
+        end.push(Vec::new());
+        replies.push(Message::multipart(end));
         replies
     }
 }
 
-/// A reply's routing prefix (the request's frames before the start sequence:
-/// the peer identity and the empty delimiter).
-fn routed(routing: &[Vec<u8>]) -> ZmqMessage {
-    let mut message = ZmqMessage::from(routing[0].clone());
-    for frame in &routing[1..] {
-        message.push_back(frame.clone().into());
-    }
-    message
-}
-
 /// A PUB message: `[topic, sequence (u64 big-endian), payload]`.
-fn frame(topic: &[u8], seq: u64, payload: Vec<u8>) -> ZmqMessage {
-    let mut message = ZmqMessage::from(topic.to_vec());
-    message.push_back(seq.to_be_bytes().to_vec().into());
-    message.push_back(payload.into());
-    message
+fn frame(topic: &[u8], seq: u64, payload: Vec<u8>) -> Message {
+    Message::multipart([topic.to_vec(), seq.to_be_bytes().to_vec(), payload])
 }
 
 fn startup_cleared() -> common::KvEventBatch {
@@ -789,13 +801,12 @@ fn write_cleared(buf: &mut Vec<u8>) {
 mod tests {
     use std::time::Duration;
 
-    use bytes::Bytes;
     use engine_servicer::kv_wire::{Normalizer, WireBatch};
     use rmpv::Value;
 
     type RelayedStore = (Option<u32>, Vec<(i64, usize)>);
+    use omq_tokio::{Options, SocketType};
     use tokio::{sync::mpsc, time::timeout};
-    use zeromq::{prelude::Socket, DealerSocket, SubSocket};
 
     use super::*;
     use crate::engine::{EngineParams, GenEvent, NewRequest};
@@ -2513,39 +2524,35 @@ mod tests {
         for _ in 0..5 {
             let message = publisher.publish(&sample_batch(), &[]);
             assert_eq!(message.len(), 3);
-            assert_eq!(message.get(0).map(|t| t.as_ref()), Some(&b"kv"[..]));
+            assert_eq!(message.get(0), Some(&b"kv"[..]));
         }
         assert_eq!(publisher.next_seq(), 5);
 
-        let mut request = ZmqMessage::from(b"peer".to_vec());
-        request.push_back(Vec::new().into());
-        request.push_back(1u64.to_be_bytes().to_vec().into());
+        let request =
+            Message::multipart([b"peer".to_vec(), Vec::new(), 1u64.to_be_bytes().to_vec()]);
         let replies = publisher.replay(&request);
         // The buffer keeps the last three (2, 3, 4); 1 is gone.
         let seqs: Vec<u64> = replies[..replies.len() - 1]
             .iter()
             .map(|m| {
                 assert_eq!(m.len(), 5, "[peer, empty, topic, seq, payload]");
-                assert_eq!(m.get(2).map(|t| t.as_ref()), Some(&b"kv"[..]));
+                assert_eq!(m.get(2), Some(&b"kv"[..]));
                 let seq = m.get(3).expect("seq");
-                u64::from_be_bytes(seq.as_ref().try_into().expect("8 bytes"))
+                u64::from_be_bytes(seq.try_into().expect("8 bytes"))
             })
             .collect();
         assert_eq!(seqs, [2, 3, 4]);
         let end = replies.last().expect("end marker");
         assert_eq!(end.len(), 5, "[peer, empty, empty, END, empty]");
-        assert_eq!(end.get(0).map(|t| t.as_ref()), Some(&b"peer"[..]));
+        assert_eq!(end.get(0), Some(&b"peer"[..]));
         assert!(end.get(2).is_some_and(|f| f.is_empty()));
-        assert_eq!(end.get(3).map(|t| t.as_ref()), Some(&END_SEQ[..]));
+        assert_eq!(end.get(3), Some(&END_SEQ[..]));
         assert!(end.get(4).is_some_and(|f| f.is_empty()));
 
-        let mut late = ZmqMessage::from(b"peer".to_vec());
-        late.push_back(Vec::new().into());
-        late.push_back(99u64.to_be_bytes().to_vec().into());
+        let late = Message::multipart([b"peer".to_vec(), Vec::new(), 99u64.to_be_bytes().to_vec()]);
         assert_eq!(publisher.replay(&late).len(), 1, "only the end marker");
 
-        let mut bad = ZmqMessage::from(b"peer".to_vec());
-        bad.push_back(vec![1, 2, 3, 4].into());
+        let bad = Message::multipart([b"peer".to_vec(), vec![1, 2, 3, 4]]);
         assert!(
             publisher.replay(&bad).is_empty(),
             "a malformed request is ignored"
@@ -2563,8 +2570,7 @@ mod tests {
     #[test]
     fn replay_answers_the_kept_batches_in_order_from_any_start() {
         let mut publisher = Publisher::new(b"kv".to_vec(), 4, None, Wire::Vllm);
-        let seq_of =
-            |frame: &Bytes| u64::from_be_bytes(frame.as_ref().try_into().expect("8 bytes"));
+        let seq_of = |frame: &[u8]| u64::from_be_bytes(frame.try_into().expect("8 bytes"));
         let sent: Vec<(u64, Vec<u8>)> = (0..7u8)
             .map(|i| {
                 let message = publisher.keep(vec![i; 3]);
@@ -2573,9 +2579,8 @@ mod tests {
             })
             .collect();
         let replayed = |start: u64| -> Vec<(u64, Vec<u8>)> {
-            let mut request = ZmqMessage::from(b"peer".to_vec());
-            request.push_back(Vec::new().into());
-            request.push_back(start.to_be_bytes().to_vec().into());
+            let request =
+                Message::multipart([b"peer".to_vec(), Vec::new(), start.to_be_bytes().to_vec()]);
             let replies = publisher.replay(&request);
             replies[..replies.len() - 1]
                 .iter()
@@ -2595,19 +2600,18 @@ mod tests {
 
     #[test]
     fn a_copy_repeats_its_sequence_and_a_swapped_pair_keeps_its_turns() {
-        fn seq_of(message: &ZmqMessage, frame: usize) -> u64 {
+        fn seq_of(message: &Message, frame: usize) -> u64 {
             let seq = message.get(frame).expect("seq");
-            u64::from_be_bytes(seq.as_ref().try_into().expect("8 bytes"))
+            u64::from_be_bytes(seq.try_into().expect("8 bytes"))
         }
         /// The sequences of the messages that went out, in their order.
-        fn sent(messages: &[ZmqMessage]) -> Vec<u64> {
+        fn sent(messages: &[Message]) -> Vec<u64> {
             messages.iter().map(|m| seq_of(m, 1)).collect()
         }
         /// What a replay from the start answers: each sequence and payload.
         fn replayed(publisher: &Publisher) -> Vec<(u64, Vec<u8>)> {
-            let mut request = ZmqMessage::from(b"peer".to_vec());
-            request.push_back(Vec::new().into());
-            request.push_back(0u64.to_be_bytes().to_vec().into());
+            let request =
+                Message::multipart([b"peer".to_vec(), Vec::new(), 0u64.to_be_bytes().to_vec()]);
             let replies = publisher.replay(&request);
             replies[..replies.len() - 1]
                 .iter()
@@ -2719,8 +2723,8 @@ mod tests {
                 Publisher::new(kv.topic.into_bytes(), kv.buffer_steps, kv.dp_rank, kv.wire);
             let payload = publisher
                 .publish(&sample_batch(), &[])
-                .into_vec()
-                .pop()
+                .iter()
+                .last()
                 .expect("the payload frame");
             let mut bytes: &[u8] = payload.as_ref();
             let Value::Array(batch) = rmpv::decode::read_value(&mut bytes).expect("msgpack") else {
@@ -2863,22 +2867,18 @@ mod tests {
         let mut publisher = Publisher::new(b"kv".to_vec(), 10, None, Wire::Sglang);
         publisher.publish(&startup_cleared(), &[]);
         publisher.publish(&sample_batch(), &[]);
-        let mut request = ZmqMessage::from(b"peer".to_vec());
-        request.push_back(Vec::new().into());
-        request.push_back(0u64.to_be_bytes().to_vec().into());
+        let request =
+            Message::multipart([b"peer".to_vec(), Vec::new(), 0u64.to_be_bytes().to_vec()]);
         let replies = publisher.replay(&request);
         assert_eq!(replies.len(), 3, "two batches and the end marker");
         assert_eq!(replies[0].len(), 4, "[peer, empty, seq, payload]");
-        assert_eq!(
-            replies[0].get(2).map(|f| f.as_ref()),
-            Some(&0u64.to_be_bytes()[..])
-        );
+        assert_eq!(replies[0].get(2), Some(&0u64.to_be_bytes()[..]));
         let first: WireBatch =
             rmp_serde::from_slice(replies[0].get(3).expect("payload")).expect("decodes");
         assert_eq!(first.events.len(), 1, "the startup clear comes first");
         let end = replies.last().expect("end");
         assert_eq!(end.len(), 4, "[peer, empty, END, empty]");
-        assert_eq!(end.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+        assert_eq!(end.get(2), Some(&END_SEQ[..]));
         assert!(end.get(3).is_some_and(|f| f.is_empty()));
     }
 
@@ -2900,13 +2900,12 @@ mod tests {
             reason = "the publisher ends with the engine when the test drops it"
         )]
         let _publisher = tokio::spawn(run_on(engine.clone(), cfg, bound));
-        let mut dealer = DealerSocket::new();
+        let dealer = Socket::new(SocketType::Dealer, Options::default());
         dealer
             .connect(&replay_endpoint)
             .await
             .expect("dealer connects");
-        let mut request = ZmqMessage::from(Vec::new());
-        request.push_back(0u64.to_be_bytes().to_vec().into());
+        let request = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
         // The publisher binds before the startup batch is buffered; ask until
         // the replay has it.
         let mut first = None;
@@ -2917,7 +2916,7 @@ mod tests {
                 .expect("replay answers")
                 .expect("reply");
             assert_eq!(reply.len(), 3, "[empty, seq, payload] on the SGLang wire");
-            if reply.get(1).map(|f| f.as_ref()) == Some(&END_SEQ[..]) {
+            if reply.get(1) == Some(&END_SEQ[..]) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             }
@@ -2925,10 +2924,7 @@ mod tests {
             break;
         }
         let first = first.expect("the startup batch is replayable");
-        assert_eq!(
-            first.get(1).map(|f| f.as_ref()),
-            Some(&0u64.to_be_bytes()[..])
-        );
+        assert_eq!(first.get(1), Some(&0u64.to_be_bytes()[..]));
         let batch: WireBatch =
             rmp_serde::from_slice(first.get(2).expect("payload")).expect("decodes");
         assert_eq!(batch.events.len(), 1);
@@ -2939,6 +2935,172 @@ mod tests {
             Some(common::kv_cache_event::Data::Cleared(_))
         ));
         let _ = timeout(Duration::from_secs(1), dealer.recv()).await;
+    }
+
+    async fn next_live(
+        engine: &Engine,
+        sub: &Socket,
+        receivers: &mut Vec<mpsc::UnboundedReceiver<GenEvent>>,
+    ) -> Message {
+        for _ in 0..200 {
+            let i = receivers.len() as u32;
+            let (tx, rx) = mpsc::unbounded_channel::<GenEvent>();
+            receivers.push(rx);
+            engine.submit(NewRequest {
+                request_id: format!("r{i}"),
+                prompt_token_ids: (0..64).map(|t| t + i * 64).collect(),
+                max_new: 1,
+                choice: 0,
+                events: tx,
+            });
+            if let Ok(Ok(message)) = timeout(Duration::from_millis(50), sub.recv()).await {
+                return message;
+            }
+        }
+        panic!("live publication goes on");
+    }
+
+    /// The sequences `dealer` reads up to the end marker, on the vLLM wire.
+    async fn replayed_sequences(dealer: &Socket) -> Vec<u64> {
+        let mut sequences = Vec::new();
+        loop {
+            let reply = timeout(Duration::from_secs(5), dealer.recv())
+                .await
+                .expect("the replay goes on")
+                .expect("reply");
+            let seq = reply.get(2).expect("seq");
+            if seq == END_SEQ {
+                return sequences;
+            }
+            sequences.push(u64::from_be_bytes(seq.try_into().expect("8 bytes")));
+        }
+    }
+
+    /// A publisher with at least 64 batches retained, whose replay queues hold only a few.
+    struct ShortQueues {
+        engine: Engine,
+        sub: Socket,
+        receivers: Vec<mpsc::UnboundedReceiver<GenEvent>>,
+        replay_endpoint: &'static str,
+        _publisher: tokio::task::JoinHandle<()>,
+    }
+
+    impl ShortQueues {
+        async fn start(replay_endpoint: &'static str, limits: ReplayLimits) -> Self {
+            let engine = Engine::spawn(EngineParams::default());
+            let bound = bind_ephemeral(false).await.expect("ephemeral bind");
+            let sub = Socket::new(SocketType::Sub, Options::default());
+            sub.subscribe("kv").await.expect("subscribe");
+            sub.connect(bound.endpoint()).await.expect("connect");
+            let router = Socket::new(SocketType::Router, bind::replay_options().send_hwm(4));
+            router.bind(replay_endpoint).await.expect("router binds");
+            let cfg = KvZmqConfig {
+                topic: "kv".to_string(),
+                buffer_steps: 1_000,
+                ..KvZmqConfig::default()
+            };
+            let events = subscribe(&engine);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the publisher ends with the engine when the test drops it"
+            )]
+            let publisher = tokio::spawn(async move {
+                run(events, cfg, &bound.publisher, Some(&router), limits).await;
+            });
+            let mut started = Self {
+                engine,
+                sub,
+                receivers: Vec::new(),
+                replay_endpoint,
+                _publisher: publisher,
+            };
+            started.live(64).await;
+            started
+        }
+
+        async fn live(&mut self, frames: usize) {
+            for _ in 0..frames {
+                next_live(&self.engine, &self.sub, &mut self.receivers).await;
+            }
+        }
+
+        /// A client that has asked for a replay from the start.
+        async fn client(&self) -> Socket {
+            let dealer = Socket::new(SocketType::Dealer, Options::default().recv_hwm(4));
+            dealer
+                .connect(self.replay_endpoint)
+                .await
+                .expect("dealer connects");
+            let request = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
+            dealer.send(request).await.expect("replay request");
+            dealer
+        }
+
+        /// A [`Self::client`] that took the first reply, so its replay is under way.
+        async fn stalled_client(&self) -> Socket {
+            let stalled = self.client().await;
+            let first = timeout(Duration::from_secs(5), stalled.recv())
+                .await
+                .expect("the replay starts")
+                .expect("reply");
+            assert_eq!(first.get(2), Some(&0u64.to_be_bytes()[..]));
+            stalled
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_replay_client_holds_up_neither_live_events_nor_other_replays() {
+        let endpoint = "inproc://kv-replay-stalled-client";
+        let mut kv = ShortQueues::start(endpoint, ReplayLimits::default()).await;
+        let stalled = kv.stalled_client().await;
+        kv.live(16).await;
+
+        let other = kv.client().await;
+        let replayed = replayed_sequences(&other).await;
+        assert!(replayed.len() >= 80, "{} batches", replayed.len());
+        assert!(replayed.iter().copied().eq(0..replayed.len() as u64));
+
+        let rest = replayed_sequences(&stalled).await;
+        assert!(rest.len() >= 63, "{} batches", rest.len());
+        assert!(rest.iter().copied().eq(1..=rest.len() as u64));
+    }
+
+    #[tokio::test]
+    async fn replays_past_the_limit_are_dropped_and_a_stalled_one_stops_at_its_deadline() {
+        let limits = ReplayLimits {
+            replays: 1,
+            deadline: Duration::from_secs(1),
+        };
+        let mut kv = ShortQueues::start("inproc://kv-replay-limits", limits).await;
+        let stalled = kv.stalled_client().await;
+        let dropped = kv.client().await;
+        kv.live(4).await;
+
+        let answered = timeout(Duration::from_secs(10), async {
+            loop {
+                let dealer = kv.client().await;
+                if let Ok(Ok(reply)) = timeout(Duration::from_millis(100), dealer.recv()).await {
+                    assert_eq!(reply.get(2), Some(&0u64.to_be_bytes()[..]));
+                    return dealer;
+                }
+            }
+        })
+        .await
+        .expect("the stalled replay frees its place");
+        let rest = replayed_sequences(&answered).await;
+        assert!(rest.len() >= 67, "{} batches", rest.len());
+        assert!(rest.iter().copied().eq(1..=rest.len() as u64));
+
+        // The stalled client still gets what was queued for it, without the end marker.
+        let mut cut = 0;
+        while let Ok(reply) = timeout(Duration::from_millis(200), stalled.recv()).await {
+            assert_ne!(reply.expect("reply").get(2), Some(&END_SEQ[..]));
+            cut += 1;
+        }
+        assert!(cut < rest.len(), "{cut} replies after the deadline");
+        assert!(timeout(Duration::from_millis(100), dropped.recv())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -2961,7 +3123,7 @@ mod tests {
         )]
         let _publisher = tokio::spawn(run_on(engine.clone(), cfg, bound));
 
-        let mut sub = SubSocket::new();
+        let sub = Socket::new(SocketType::Sub, Options::default());
         sub.subscribe("kv").await.expect("subscribe");
         sub.connect(&endpoint).await.expect("connect");
 
@@ -2984,27 +3146,19 @@ mod tests {
         }
         let first = first.expect("a live frame arrived");
         assert_eq!(first.len(), 3);
-        assert_eq!(first.get(0).map(|t| t.as_ref()), Some(&b"kv"[..]));
-        let live_seq = u64::from_be_bytes(
-            first
-                .get(1)
-                .expect("seq")
-                .as_ref()
-                .try_into()
-                .expect("8 bytes"),
-        );
+        assert_eq!(first.get(0), Some(&b"kv"[..]));
+        let live_seq = u64::from_be_bytes(first.get(1).expect("seq").try_into().expect("8 bytes"));
         let wire: WireBatch =
             rmp_serde::from_slice(first.get(2).expect("payload")).expect("decodes");
         assert!(!wire.events.is_empty());
 
         // Everything the subscriber missed is in the replay buffer, from 0.
-        let mut dealer = DealerSocket::new();
+        let dealer = Socket::new(SocketType::Dealer, Options::default());
         dealer
             .connect(&replay_endpoint)
             .await
             .expect("dealer connects");
-        let mut request = ZmqMessage::from(Vec::new());
-        request.push_back(0u64.to_be_bytes().to_vec().into());
+        let request = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
         dealer.send(request).await.expect("replay request");
         let mut replayed = Vec::new();
         loop {
@@ -3014,12 +3168,10 @@ mod tests {
                 .expect("reply");
             assert_eq!(reply.len(), 4, "[empty, topic, seq, payload]");
             let seq = reply.get(2).expect("seq");
-            if seq.as_ref() == END_SEQ {
+            if seq == END_SEQ {
                 break;
             }
-            replayed.push(u64::from_be_bytes(
-                seq.as_ref().try_into().expect("8 bytes"),
-            ));
+            replayed.push(u64::from_be_bytes(seq.try_into().expect("8 bytes")));
             let _: WireBatch =
                 rmp_serde::from_slice(reply.get(3).expect("payload")).expect("decodes");
         }
@@ -3042,14 +3194,8 @@ mod tests {
                 events: tx,
             });
             if let Ok(Ok(message)) = timeout(Duration::from_millis(50), sub.recv()).await {
-                let seq = u64::from_be_bytes(
-                    message
-                        .get(1)
-                        .expect("seq")
-                        .as_ref()
-                        .try_into()
-                        .expect("8 bytes"),
-                );
+                let seq =
+                    u64::from_be_bytes(message.get(1).expect("seq").try_into().expect("8 bytes"));
                 // Sequence 0 was consumed live (or missed) before the restart;
                 // seeing it again means the publisher started over.
                 if seq == 0 {
@@ -3461,7 +3607,7 @@ mod tests {
 
 #[cfg(test)]
 mod endpoint_tests {
-    use zeromq::{prelude::Socket, PubSocket};
+    use omq_tokio::{Options, Socket, SocketType};
 
     use super::tcp_endpoint;
 
@@ -3483,7 +3629,7 @@ mod endpoint_tests {
         if std::net::TcpListener::bind("[::1]:0").is_err() {
             return;
         }
-        let mut publisher = PubSocket::new();
+        let publisher = Socket::new(SocketType::Pub, Options::default());
         let bound = publisher.bind(&tcp_endpoint("::1", 0)).await.unwrap();
         assert_eq!(
             bound.to_string().split("]:").next(),

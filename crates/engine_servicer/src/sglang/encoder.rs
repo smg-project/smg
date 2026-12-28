@@ -14,6 +14,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::{future::BoxFuture, FutureExt, TryFutureExt};
+use omq_tokio::{Options, Socket, SocketType, TrySendError};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,7 +30,6 @@ use tokio::{
 };
 use tonic::{Request, Response, Status};
 use tonic_health::pb::health_server::HealthServer;
-use zeromq::{PullSocket, PushSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
 use crate::{health::HealthReporter, BoxStream, ServerThread, ServicerError};
 
@@ -47,6 +47,8 @@ const DEFAULT_HEARTBEAT: HeartbeatConfig = HeartbeatConfig {
     interval: Duration::from_secs(5),
     timeout: Duration::from_secs(20),
 };
+
+const COMMAND_PEER_WAIT: Duration = Duration::from_millis(100);
 
 /// Distinguishes pre-send failures (slot may be released) from ambiguous post-send outcomes.
 #[derive(Debug)]
@@ -70,7 +72,7 @@ type PendingReply = Result<Value, NativeCallError>;
 #[derive(Clone)]
 pub struct NativeEncoderLink {
     state: Arc<NativeState>,
-    commands: mpsc::Sender<(CommandKind, ZmqMessage)>,
+    commands: mpsc::Sender<(CommandKind, omq_tokio::Message)>,
 }
 
 enum CommandKind {
@@ -170,8 +172,8 @@ impl NativeEncoderLink {
                 "encoder heartbeat interval and timeout must be non-zero",
             ));
         }
-        let mut commands = PushSocket::new();
-        let mut events = PullSocket::new();
+        let commands = Socket::new(SocketType::Push, Options::default());
+        let events = Socket::new(SocketType::Pull, Options::default());
         commands.bind(commands_endpoint).await.map_err(wire_error)?;
         events.bind(events_endpoint).await.map_err(wire_error)?;
         let (tx, mut rx) = mpsc::channel(capacity);
@@ -195,7 +197,7 @@ impl NativeEncoderLink {
             reason = "server runtime owns the native IPC writer"
         )]
         tokio::spawn(async move {
-            while let Some((kind, mut message)) = rx.recv().await {
+            while let Some((kind, message)) = rx.recv().await {
                 if let CommandKind::Ping(sequence) = kind {
                     if let Ok(mut ledger) = writer.pending.lock() {
                         ledger.next_dispatch_order += 1;
@@ -203,45 +205,35 @@ impl NativeEncoderLink {
                         ledger.last_ping_dispatch = Some((sequence, order));
                     }
                 }
-                for attempt in 0..20 {
-                    match commands.send(message).await {
-                        Ok(()) => {
-                            if let CommandKind::Execute(sequence) = kind {
-                                if let Ok(mut ledger) = writer.pending.lock() {
-                                    ledger.next_dispatch_order += 1;
-                                    let order = ledger.next_dispatch_order;
-                                    if let Some(entry) = ledger.entries.get_mut(&sequence) {
-                                        entry.dispatch_order = Some(order);
-                                    }
+                match send_command(&commands, message).await {
+                    Ok(true) => {
+                        if let CommandKind::Execute(sequence) = kind {
+                            if let Ok(mut ledger) = writer.pending.lock() {
+                                ledger.next_dispatch_order += 1;
+                                let order = ledger.next_dispatch_order;
+                                if let Some(entry) = ledger.entries.get_mut(&sequence) {
+                                    entry.dispatch_order = Some(order);
                                 }
                             }
-                            break;
                         }
-                        Err(zeromq::ZmqError::ReturnToSender {
-                            message: returned, ..
-                        }) if attempt < 19 => {
-                            message = returned;
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                        Err(zeromq::ZmqError::ReturnToSender { .. }) => {
-                            if let CommandKind::Execute(sequence) = kind {
-                                if let Ok(mut ledger) = writer.pending.lock() {
-                                    if let Some(entry) = ledger.entries.remove(&sequence) {
-                                        let _ = entry.sender.send(Err(NativeCallError::NotSent(
-                                            Status::unavailable(
-                                                "native encoder IPC peer not connected",
-                                            ),
-                                        )));
-                                    }
+                    }
+                    Ok(false) => {
+                        if let CommandKind::Execute(sequence) = kind {
+                            if let Ok(mut ledger) = writer.pending.lock() {
+                                if let Some(entry) = ledger.entries.remove(&sequence) {
+                                    let _ = entry.sender.send(Err(NativeCallError::NotSent(
+                                        Status::unavailable(
+                                            "native encoder IPC peer not connected",
+                                        ),
+                                    )));
                                 }
                             }
-                            break;
                         }
-                        Err(error) => {
-                            writer.fail(wire_error(error));
-                            closed.send_replace(true);
-                            return;
-                        }
+                    }
+                    Err(error) => {
+                        writer.fail(wire_error(error));
+                        closed.send_replace(true);
+                        return;
                     }
                 }
             }
@@ -323,7 +315,7 @@ impl NativeEncoderLink {
                         } else {
                             let seq = state.sequence.fetch_add(1, Ordering::Relaxed);
                             match ping_commands.upgrade().map(|sender| {
-                                let frame = ZmqMessage::from(Bytes::from(format!(
+                                let frame = omq_tokio::Message::single(Bytes::from(format!(
                                     r#"{{"operation":"ping","sequence":{seq}}}"#
                                 )));
                                 sender.try_send((CommandKind::Ping(seq), frame))
@@ -374,10 +366,10 @@ impl NativeEncoderLink {
                 "native encoder connection failed",
             )));
         }
-        let mut message = ZmqMessage::from(header);
-        if let Some(artifact) = artifact {
-            message.push_back(artifact);
-        }
+        let message = match artifact {
+            Some(artifact) => omq_tokio::Message::multipart([header, artifact]),
+            None => omq_tokio::Message::single(header),
+        };
         let (tx, rx) = oneshot::channel();
         {
             let mut ledger = self.state.pending.lock().map_err(|_| {
@@ -433,7 +425,7 @@ impl NativeEncoderLink {
     }
 
     /// Build a JSON control frame for `rid` when the native IPC link is healthy and connected.
-    fn control_frame(&self, operation: &str, rid: &str) -> Option<ZmqMessage> {
+    fn control_frame(&self, operation: &str, rid: &str) -> Option<omq_tokio::Message> {
         if rid.is_empty()
             || rid.len() > 256
             || self.state.failed.load(Ordering::Acquire)
@@ -446,7 +438,7 @@ impl NativeEncoderLink {
             "rid": rid,
         }))
         .ok()?;
-        Some(ZmqMessage::from(Bytes::from(header)))
+        Some(omq_tokio::Message::single(Bytes::from(header)))
     }
 
     /// Tells the Python runtime, best effort, to forget `rid` when its encode fails before
@@ -493,12 +485,12 @@ impl NativeState {
     }
 
     /// Decode one JSON reply frame from Python and resolve the matching pending waiter.
-    fn receive(&self, message: ZmqMessage) -> Result<ReceiveOutcome, Status> {
-        let frames = message.into_vec();
-        if frames.len() != 1 || frames[0].len() > 4 * 1024 * 1024 {
-            return Err(Status::data_loss("invalid native encoder reply frames"));
-        }
-        let reply: NativeReply = serde_json::from_slice(&frames[0]).map_err(wire_error)?;
+    fn receive(&self, message: omq_tokio::Message) -> Result<ReceiveOutcome, Status> {
+        let frame = match message.get(0) {
+            Some(frame) if message.len() == 1 && frame.len() <= 4 * 1024 * 1024 => frame,
+            _ => return Err(Status::data_loss("invalid native encoder reply frames")),
+        };
+        let reply: NativeReply = serde_json::from_slice(frame).map_err(wire_error)?;
         if reply.ready {
             self.alive.store(true, Ordering::Release);
             self.connected.store(true, Ordering::Release);
@@ -547,6 +539,27 @@ impl NativeState {
                     .send(Err(NativeCallError::Ambiguous(error.clone())));
             }
         }
+    }
+}
+
+/// Returns `false` when no peer is connected within [`COMMAND_PEER_WAIT`]; a full peer queue waits.
+async fn send_command(
+    commands: &Socket,
+    mut message: omq_tokio::Message,
+) -> Result<bool, omq_tokio::Error> {
+    loop {
+        message = match commands.try_send(message) {
+            Ok(()) => return Ok(true),
+            Err(TrySendError::Full(message)) => message,
+            Err(TrySendError::Closed) => return Err(omq_tokio::Error::Closed),
+            Err(TrySendError::Error(error)) => return Err(error),
+        };
+        match commands.wait_connected(1, COMMAND_PEER_WAIT).await {
+            Ok(_) => {}
+            Err(omq_tokio::Error::Timeout) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let _ = tokio::time::timeout(COMMAND_PEER_WAIT, commands.wait_send_ready()).await;
     }
 }
 

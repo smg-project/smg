@@ -1,8 +1,8 @@
 use std::{net::IpAddr, sync::Arc};
 
 use engine_zmq_client::protocol::handshake::KvEventsConfig;
+use omq_tokio::{Options, Socket, SocketType};
 use tokio::{sync::Semaphore, task::JoinSet};
-use zeromq::{prelude::Socket, PubSocket, RouterSocket};
 
 use super::KvZmqConfig;
 use crate::engine::Engine;
@@ -11,8 +11,8 @@ use crate::engine::Engine;
 pub struct BoundPublisher {
     endpoint: String,
     replay_endpoint: Option<String>,
-    pub(super) publisher: PubSocket,
-    pub(super) replay: Option<RouterSocket>,
+    pub(super) publisher: Socket,
+    pub(super) replay: Option<Socket>,
 }
 
 fn tcp_host_port(ep: &str) -> Option<(&str, &str)> {
@@ -83,8 +83,14 @@ impl BoundPublisher {
     }
 }
 
+/// A send waits while a slow client's queue is full instead of dropping the reply, and fails once
+/// the client has gone.
+pub(super) fn replay_options() -> Options {
+    Options::default().router_mandatory(true)
+}
+
 async fn bind_endpoints(pub_ep: &str, rep_ep: Option<&str>) -> Result<BoundPublisher, String> {
-    let mut p = PubSocket::new();
+    let p = Socket::new(SocketType::Pub, Options::default());
     let ep = match p.bind(pub_ep).await {
         Ok(b) => b.to_string(),
         Err(e) => return Err(format!("kv-events publisher failed to bind {pub_ep}: {e}")),
@@ -97,7 +103,7 @@ async fn bind_endpoints(pub_ep: &str, rep_ep: Option<&str>) -> Result<BoundPubli
             replay: None,
         });
     };
-    let mut r = RouterSocket::new();
+    let r = Socket::new(SocketType::Router, replay_options());
     match r.bind(rep).await {
         Ok(b) => Ok(BoundPublisher {
             endpoint: ep,
@@ -158,85 +164,6 @@ impl KvPublisherGuard {
 }
 
 #[cfg(test)]
-pub(super) mod replay_stall {
-    use std::{
-        collections::HashMap,
-        sync::{
-            atomic::{AtomicU64, Ordering},
-            LazyLock, Mutex,
-        },
-    };
-
-    use tokio::sync::Notify;
-
-    static EPOCH: AtomicU64 = AtomicU64::new(1);
-    static ACTIVE: LazyLock<Mutex<HashMap<u16, u64>>> = LazyLock::new(Default::default);
-    static NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
-
-    struct Guard {
-        port: u16,
-        epoch: u64,
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let mut map = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-            if map.get(&self.port) == Some(&self.epoch) {
-                map.remove(&self.port);
-            }
-        }
-    }
-
-    fn enter(port: u16) -> Guard {
-        let epoch = EPOCH.fetch_add(1, Ordering::Relaxed);
-        ACTIVE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(port, epoch);
-        NOTIFY.notify_waiters();
-        Guard { port, epoch }
-    }
-
-    pub(super) fn active_epoch(port: u16) -> Option<u64> {
-        ACTIVE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&port)
-            .copied()
-    }
-
-    pub(super) async fn wait_pending(port: u16) -> u64 {
-        loop {
-            let notified = NOTIFY.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(epoch) = active_epoch(port) {
-                return epoch;
-            }
-            notified.await;
-        }
-    }
-
-    pub(in crate::kv_zmq) async fn watch<F: std::future::Future>(
-        port: u16,
-        mut inner: std::pin::Pin<&mut F>,
-    ) -> F::Output {
-        if port == 0 {
-            return inner.await;
-        }
-        let mut guard: Option<Guard> = None;
-        std::future::poll_fn(|cx| {
-            let poll = inner.as_mut().poll(cx);
-            if poll.is_pending() && guard.is_none() {
-                guard = Some(enter(port));
-            }
-            poll
-        })
-        .await
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn alloc_non_ephemeral_port(span: u16) -> u16 {
     use std::sync::{
         atomic::{AtomicU32, Ordering},
@@ -278,11 +205,8 @@ mod tests {
 
     use engine_servicer::kv_wire::{Normalizer, WireBatch};
     use futures::StreamExt;
+    use omq_tokio::{Message, Options, Socket, SocketType};
     use tokio::sync::mpsc;
-    use zeromq::{
-        prelude::{Socket, SocketRecv, SocketSend},
-        DealerSocket, SubSocket, ZmqMessage,
-    };
 
     use super::*;
     use crate::{
@@ -451,7 +375,7 @@ mod tests {
             let synth = BoundPublisher {
                 endpoint: endpoint.to_string(),
                 replay_endpoint: replay.map(str::to_string),
-                publisher: PubSocket::new(),
+                publisher: Socket::new(SocketType::Pub, Options::default()),
                 replay: None,
             };
             let hs = synth
@@ -480,7 +404,7 @@ mod tests {
             let synth = BoundPublisher {
                 endpoint: endpoint.to_string(),
                 replay_endpoint: replay.map(str::to_string),
-                publisher: PubSocket::new(),
+                publisher: Socket::new(SocketType::Pub, Options::default()),
                 replay: None,
             };
             for rewrite in [true, false] {
@@ -550,19 +474,18 @@ mod tests {
         )]
         let publisher = tokio::spawn(run_on(engine.clone(), cfg, bound));
 
-        let mut dealer = DealerSocket::new();
+        let dealer = Socket::new(SocketType::Dealer, Options::default());
         dealer
             .connect(&replay_endpoint)
             .await
             .expect("dealer connects");
-        let mut request = ZmqMessage::from(Vec::new());
-        request.push_back(0u64.to_be_bytes().to_vec().into());
+        let request = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
         dealer.send(request.clone()).await.expect("probe request");
         let probe = tokio::time::timeout(Duration::from_secs(5), dealer.recv())
             .await
             .expect("probe before timeout")
             .expect("probe reply");
-        assert_eq!(probe.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+        assert_eq!(probe.get(2), Some(&END_SEQ[..]));
 
         let (tx, mut rx) = mpsc::unbounded_channel::<GenEvent>();
         engine.submit(NewRequest {
@@ -584,7 +507,7 @@ mod tests {
                 dealer.send(request.clone()).await.expect("replay request");
                 let reply = dealer.recv().await.expect("reply");
                 assert_eq!(reply.len(), 4, "[empty, topic, seq, payload]");
-                if reply.get(2).map(|f| f.as_ref()) != Some(&END_SEQ[..]) {
+                if reply.get(2) != Some(&END_SEQ[..]) {
                     break reply;
                 }
                 tokio::task::yield_now().await;
@@ -592,11 +515,8 @@ mod tests {
         })
         .await
         .expect("replay batch before timeout");
-        assert_eq!(first.get(1).map(|f| f.as_ref()), Some(&b"kv"[..]));
-        assert_eq!(
-            first.get(2).map(|f| f.as_ref()),
-            Some(&0u64.to_be_bytes()[..])
-        );
+        assert_eq!(first.get(1), Some(&b"kv"[..]));
+        assert_eq!(first.get(2), Some(&0u64.to_be_bytes()[..]));
         let wire: WireBatch =
             rmp_serde::from_slice(first.get(3).expect("payload")).expect("decodes");
         assert_eq!(wire.dp_rank, Some(2));
@@ -605,7 +525,7 @@ mod tests {
         assert!(!relayed.events.is_empty());
 
         let end = dealer.recv().await.expect("end marker");
-        assert_eq!(end.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+        assert_eq!(end.get(2), Some(&END_SEQ[..]));
 
         drop(observed);
         drop(engine);
@@ -696,41 +616,36 @@ mod tests {
             observed.next().await.expect("published batch");
         }
 
-        let mut dealer = DealerSocket::new();
+        let dealer = Socket::new(SocketType::Dealer, Options::default());
         dealer
             .connect(&format!("tcp://127.0.0.1:{replay_port}"))
             .await
             .expect("dealer connects");
-        let mut tail_probe = ZmqMessage::from(Vec::new());
-        tail_probe.push_back(15u64.to_be_bytes().to_vec().into());
+        let tail_probe = Message::multipart([Vec::new(), 15u64.to_be_bytes().to_vec()]);
         timeout(Duration::from_secs(5), async {
             loop {
                 dealer.send(tail_probe.clone()).await.expect("tail probe");
                 let reply = dealer.recv().await.expect("tail probe reply");
-                if reply.get(2).map(|f| f.as_ref()) == Some(&15u64.to_be_bytes()[..]) {
+                if reply.get(2) == Some(&15u64.to_be_bytes()[..]) {
                     let end = dealer.recv().await.expect("tail probe end");
-                    assert_eq!(end.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+                    assert_eq!(end.get(2), Some(&END_SEQ[..]));
                     break;
                 }
-                assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+                assert_eq!(reply.get(2), Some(&END_SEQ[..]));
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("all 16 batches buffered before replay");
 
-        let mut req = ZmqMessage::from(Vec::new());
-        req.push_back(0u64.to_be_bytes().to_vec().into());
+        let req = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
         dealer.send(req.clone()).await.expect("first replay req");
         dealer.send(req).await.expect("queued replay req");
         let first = timeout(Duration::from_secs(2), dealer.recv())
             .await
             .expect("first replay frame before shutdown")
             .expect("first replay frame ok");
-        assert_eq!(
-            first.get(2).map(|f| f.as_ref()),
-            Some(&0u64.to_be_bytes()[..])
-        );
+        assert_eq!(first.get(2), Some(&0u64.to_be_bytes()[..]));
 
         let _ = stop_tx.send(());
         let (pub_free, replay_free) = timeout(Duration::from_secs(2), publisher)
@@ -994,10 +909,19 @@ mod tests {
         let mut observed = engine.subscribe_published();
         let cfg = KvZmqConfig {
             port: pub_port,
-            replay_port: Some(replay_port),
+            replay_port: None,
             ..KvZmqConfig::default()
         };
-        let bound = bind(&cfg).await.expect("bind fixed ports");
+        // Queues of four hold a small part of the replay, so an unread one is certain to stall.
+        let mut bound = bind(&cfg).await.expect("bind fixed ports");
+        let router = Socket::new(SocketType::Router, replay_options().send_hwm(4));
+        router
+            .bind(&format!("tcp://127.0.0.1:{replay_port}"))
+            .await
+            .expect("replay binds");
+        let replay_ep = "inproc://kv-replay-engine-drop";
+        router.bind(replay_ep).await.expect("inproc replay binds");
+        bound.replay = Some(router);
         let engine_for_pub = engine.clone();
         #[expect(
             clippy::disallowed_methods,
@@ -1027,19 +951,15 @@ mod tests {
             }
         }
 
-        // Batch 0 is large (~40 KB msgpack) to fill kernel TCP buffers quickly;
-        // batches 1..=250 are small so saturating zeromq's 100k peer send queue stays light.
-        submit_and_wait(&engine, "big".to_string(), (0..8_192).collect()).await;
-        observed.next().await.expect("big batch published");
-        for i in 1..=250u32 {
+        for i in 0..64u32 {
             let base = 100_000 + i * 16;
             submit_and_wait(&engine, format!("s-{i}"), (base..base + 16).collect()).await;
             observed.next().await.expect("small batch published");
         }
-        let mut published_count = 251u64;
+        let mut published_count = 64u64;
 
         let pub_ep = format!("tcp://127.0.0.1:{pub_port}");
-        let mut sub = SubSocket::new();
+        let sub = Socket::new(SocketType::Sub, Options::default());
         sub.subscribe("").await.expect("sub subscribes");
         sub.connect(&pub_ep).await.expect("sub connects");
 
@@ -1054,7 +974,6 @@ mod tests {
                 let seq = u64::from_be_bytes(
                     msg.get(1)
                         .expect("seq frame")
-                        .as_ref()
                         .try_into()
                         .expect("8-byte seq"),
                 );
@@ -1069,43 +988,17 @@ mod tests {
         }
         let last_seq = last_seq.expect("SUB socket must receive live frames before stall");
 
-        // Keep stalled as the sole ROUTER peer so zeromq's single-peer fast path only yields
-        // Poll::Pending when its 100,000-slot peer send queue is genuinely full.
-        let replay_ep = format!("tcp://127.0.0.1:{replay_port}");
-        let mut stalled = DealerSocket::new();
-        stalled.connect(&replay_ep).await.expect("stalled connects");
-        let mut req0 = ZmqMessage::from(Vec::new());
-        req0.push_back(0u64.to_be_bytes().to_vec().into());
-        let mut req1 = ZmqMessage::from(Vec::new());
-        req1.push_back(1u64.to_be_bytes().to_vec().into());
-        for _ in 0..256 {
-            stalled.send(req0.clone()).await.expect("flood start=0");
-        }
-
-        let mut stalled_epoch = None;
-        for _ in 0..200 {
-            for _ in 0..64 {
-                stalled.send(req1.clone()).await.expect("flood start=1");
-            }
-            if let Ok(ep) = timeout(
-                Duration::from_millis(50),
-                replay_stall::wait_pending(pub_port),
-            )
+        let stalled = Socket::new(SocketType::Dealer, Options::default().recv_hwm(4));
+        stalled.connect(replay_ep).await.expect("stalled connects");
+        let request = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
+        stalled.send(request).await.expect("replay request");
+        let first = timeout(Duration::from_secs(5), stalled.recv())
             .await
-            {
-                stalled_epoch = Some(ep);
-                break;
-            }
-        }
-        let stalled_epoch = stalled_epoch.expect("non-reading dealer must park router.send");
-        tokio::task::yield_now().await;
-        assert_eq!(
-            replay_stall::active_epoch(pub_port),
-            Some(stalled_epoch),
-            "router.send must remain pending on full peer queue"
-        );
+            .expect("the replay starts")
+            .expect("first reply");
+        assert_eq!(first.get(2), Some(&0u64.to_be_bytes()[..]));
 
-        // Live PUB delivery must continue with the exact next sequence while router.send is parked.
+        // Live PUB delivery must continue with the exact next sequence while the replay is stalled.
         submit_and_wait(
             &engine,
             "live-during-stall".to_string(),
@@ -1121,7 +1014,6 @@ mod tests {
         let live_seq = u64::from_be_bytes(
             live.get(1)
                 .expect("live seq")
-                .as_ref()
                 .try_into()
                 .expect("8-byte seq"),
         );
@@ -1129,11 +1021,6 @@ mod tests {
         let wire: WireBatch =
             rmp_serde::from_slice(live.get(2).expect("live payload")).expect("live batch decodes");
         assert!(!wire.events.is_empty());
-        assert_eq!(
-            replay_stall::active_epoch(pub_port),
-            Some(stalled_epoch),
-            "same router.send future must remain parked across live publication"
-        );
 
         drop((observed, engine));
         let (pub_free, replay_free) = timeout(Duration::from_secs(2), publisher)
@@ -1142,8 +1029,14 @@ mod tests {
             .expect("publisher task ok");
         assert!(pub_free, "PUB port must be released before yielding");
         assert!(replay_free, "ROUTER port must be released before yielding");
-        assert_eq!(replay_stall::active_epoch(pub_port), None);
-        drop((stalled, sub));
+        while let Ok(Ok(reply)) = timeout(Duration::from_millis(200), stalled.recv()).await {
+            assert_ne!(
+                reply.get(2),
+                Some(&END_SEQ[..]),
+                "the replay was still going out when the engine dropped"
+            );
+        }
+        drop(sub);
     }
 
     #[tokio::test]
@@ -1165,7 +1058,7 @@ mod tests {
         let publisher = tokio::spawn(serve(engine.clone(), cfg));
 
         let endpoint = format!("tcp://127.0.0.1:{replay_port}");
-        let mut dealer = DealerSocket::new();
+        let dealer = Socket::new(SocketType::Dealer, Options::default());
         timeout(Duration::from_secs(2), async {
             while dealer.connect(&endpoint).await.is_err() {
                 tokio::task::yield_now().await;
@@ -1173,14 +1066,13 @@ mod tests {
         })
         .await
         .expect("dealer connects to serve replay port");
-        let mut request = ZmqMessage::from(Vec::new());
-        request.push_back(0u64.to_be_bytes().to_vec().into());
+        let request = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
         dealer.send(request).await.expect("probe request");
         let reply = timeout(Duration::from_secs(2), dealer.recv())
             .await
             .expect("probe reply before timeout")
             .expect("probe reply ok");
-        assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+        assert_eq!(reply.get(2), Some(&END_SEQ[..]));
 
         drop(engine);
         timeout(Duration::from_secs(2), publisher)
@@ -1323,19 +1215,18 @@ mod tests {
             pairs.push((engine.clone(), (cfg, bound)));
         }
         let guard = KvPublisherGuard::spawn(pairs);
-        let mut dealer = DealerSocket::new();
+        let dealer = Socket::new(SocketType::Dealer, Options::default());
         dealer
             .connect(&format!("tcp://127.0.0.1:{}", base + 2))
             .await
             .expect("dealer connects");
-        let mut req = ZmqMessage::from(Vec::new());
-        req.push_back(0u64.to_be_bytes().to_vec().into());
+        let req = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
         dealer.send(req.clone()).await.expect("probe");
         let reply = timeout(Duration::from_secs(2), dealer.recv())
             .await
             .expect("probe reply before timeout")
             .expect("probe reply ok");
-        assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+        assert_eq!(reply.get(2), Some(&END_SEQ[..]));
 
         timeout(Duration::from_secs(2), guard.stop())
             .await
@@ -1354,7 +1245,7 @@ mod tests {
         };
         let drop_bound = bind(&drop_cfg).await.expect("bind drop test ports");
         let guard = KvPublisherGuard::spawn(vec![(engine.clone(), (drop_cfg, drop_bound))]);
-        let mut dealer = DealerSocket::new();
+        let dealer = Socket::new(SocketType::Dealer, Options::default());
         dealer
             .connect(&format!("tcp://127.0.0.1:{}", drop_base + 1))
             .await
@@ -1442,18 +1333,17 @@ mod tests {
         });
 
         pub_rt.block_on(async move {
-            let mut dealer = DealerSocket::new();
+            let dealer = Socket::new(SocketType::Dealer, Options::default());
             dealer
                 .connect(&format!("tcp://127.0.0.1:{replay_port}"))
                 .await
                 .expect("dealer connects");
-            let mut req = ZmqMessage::from(Vec::new());
-            req.push_back(0u64.to_be_bytes().to_vec().into());
+            let req = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
             let first = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     dealer.send(req.clone()).await.expect("replay req");
                     let reply = dealer.recv().await.expect("replay reply");
-                    if reply.get(2).map(|f| f.as_ref()) != Some(&END_SEQ[..]) {
+                    if reply.get(2) != Some(&END_SEQ[..]) {
                         break reply;
                     }
                     tokio::task::yield_now().await;
@@ -1461,10 +1351,7 @@ mod tests {
             })
             .await
             .expect("batch emitted before first publisher poll must be replayed");
-            assert_eq!(
-                first.get(2).map(|f| f.as_ref()),
-                Some(&0u64.to_be_bytes()[..])
-            );
+            assert_eq!(first.get(2), Some(&0u64.to_be_bytes()[..]));
             let wire: WireBatch =
                 rmp_serde::from_slice(first.get(3).expect("payload")).expect("decodes");
             let stored_tokens: Vec<u32> = wire
@@ -1482,7 +1369,7 @@ mod tests {
                 .collect();
             assert_eq!(stored_tokens, prompt);
             let end = dealer.recv().await.expect("end marker");
-            assert_eq!(end.get(2).map(|f| f.as_ref()), Some(&END_SEQ[..]));
+            assert_eq!(end.get(2), Some(&END_SEQ[..]));
             guard.stop().await;
             drop(dealer);
         });

@@ -20,6 +20,7 @@ use engine_servicer::{
     ReplayFrameStream, SubFrameStream, ZmqFrameTransport,
 };
 use futures::{future::BoxFuture, StreamExt};
+use omq_tokio::{Message, Options, Socket, SocketType};
 use serde_json::json;
 use smg_grpc_client::{
     common_proto as common,
@@ -32,7 +33,6 @@ use smg_grpc_client::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, Response, Status};
-use zeromq::{prelude::*, PubSocket, ZmqMessage};
 
 async fn connect_vllm(
     incoming_tx: mpsc::UnboundedSender<io::Result<tokio::io::DuplexStream>>,
@@ -67,11 +67,8 @@ fn kv_payload(seq: u64) -> Vec<u8> {
     rmp_serde::to_vec_named(&json!([1_700_000_000.0, events, 0])).expect("encode")
 }
 
-fn kv_frame(seq: u64) -> ZmqMessage {
-    let mut msg = ZmqMessage::from(b"kv".to_vec());
-    msg.push_back(seq.to_be_bytes().to_vec().into());
-    msg.push_back(kv_payload(seq).into());
-    msg
+fn kv_frame(seq: u64) -> Message {
+    Message::multipart([b"kv".to_vec(), seq.to_be_bytes().to_vec(), kv_payload(seq)])
 }
 
 struct ThreadCheckedLoads {
@@ -503,7 +500,7 @@ async fn load_sample_constructors_and_placeholder_default_preserve_queue_age() {
 async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq() {
     let dir = tempfile::tempdir().expect("tempdir");
     let kv_endpoint = format!("ipc://{}", dir.path().join("kv.ipc").display());
-    let mut publisher = PubSocket::new();
+    let publisher = Socket::new(SocketType::Pub, Options::default());
     timed("bind pub", publisher.bind(&kv_endpoint))
         .await
         .expect("bind pub");

@@ -1,5 +1,6 @@
 use std::sync::{atomic::AtomicUsize, mpsc};
 
+use omq_tokio::{Message, Options, Socket, SocketType};
 use smg_grpc_client::common_proto::EngineLoad;
 use tokio::sync::watch;
 
@@ -433,7 +434,7 @@ impl LoadSource for CountingLoadSource {
     }
 }
 
-fn kv_test_frame(seq: u64) -> zeromq::ZmqMessage {
+fn kv_test_frame(seq: u64) -> Message {
     let events = vec![serde_json::json!({
         "type": "BlockStored",
         "block_hashes": [i64::try_from(seq + 1).expect("hash")],
@@ -448,20 +449,16 @@ fn kv_test_frame(seq: u64) -> zeromq::ZmqMessage {
     })];
     let body =
         rmp_serde::to_vec_named(&serde_json::json!([1_700_000_000.0, events, 0])).expect("encode");
-    let mut msg = zeromq::ZmqMessage::from(b"kv".to_vec());
-    msg.push_back(seq.to_be_bytes().to_vec().into());
-    msg.push_back(body.into());
-    msg
+    Message::multipart([b"kv".to_vec(), seq.to_be_bytes().to_vec(), body])
 }
 
 #[tokio::test]
 async fn store_kv_relay_revokes_replaced_relay_load_source_and_progress() {
     use smg_grpc_client::common_proto::SubscribeKvEventsRequest;
-    use zeromq::{prelude::*, PubSocket};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let old_endpoint = format!("ipc://{}", dir.path().join("old.ipc").display());
-    let mut old_pub = PubSocket::new();
+    let old_pub = Socket::new(SocketType::Pub, Options::default());
     tokio::time::timeout(Duration::from_secs(5), old_pub.bind(&old_endpoint))
         .await
         .expect("bind timeout")
@@ -604,11 +601,10 @@ async fn store_kv_relay_revokes_replaced_relay_load_source_and_progress() {
 #[tokio::test]
 async fn disable_kv_relay_revokes_outgoing_relay_load_source_and_blocks_rebind() {
     use smg_grpc_client::common_proto::SubscribeKvEventsRequest;
-    use zeromq::{prelude::*, PubSocket};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let endpoint = format!("ipc://{}", dir.path().join("boot.ipc").display());
-    let mut pub_socket = PubSocket::new();
+    let pub_socket = Socket::new(SocketType::Pub, Options::default());
     tokio::time::timeout(Duration::from_secs(5), pub_socket.bind(&endpoint))
         .await
         .expect("bind timeout")
