@@ -335,13 +335,15 @@ mod tests {
                 glm53_flash::{WIRE_PATCHES_GRAIN as GG, WIRE_PATCHES_SPLIT_MIN_BYTES as GB},
                 qwen_vl_base::{PATCH_BLOCKS_GRAIN as QG, PATCH_BLOCKS_SPLIT_MIN_BYTES as QB},
             },
-            transforms::{pil_both_work_bytes, DEINTERLEAVE_MIN_PIXELS_PER_TASK as DP},
+            transforms::{
+                pil_both_work_bytes, DEINTERLEAVE_GRAIN as DG, DEINTERLEAVE_SPLIT_MIN_BYTES as DB,
+            },
         };
 
         const MIB2: usize = 2 << 20;
         const MIB4: usize = 4 << 20;
         const MIB5: usize = 5 << 20;
-        const DEINT: usize = 1 << 20;
+        const MIB12: usize = 12 << 20;
         const P: usize = PARALLEL_MIN_BYTES;
         let pil = |sw: usize, sh: usize, ow: usize, oh: usize, taps| {
             pil_both_work_bytes(sw * sh * 3, ow * oh * 3, taps)
@@ -369,8 +371,11 @@ mod tests {
             ("glm_at", GB, MIB4, 3136, GG, 8, 8),
             ("glm_grain_below", GB, MIB4, 63, GG, 8, 1),
             ("glm_grain_at", GB, MIB4, 96, GG, 8, 3),
-            ("deint_below", P, (DEINT - 1) * 12, DEINT - 1, DP, 8, 1),
-            ("deint_at", P, DEINT * 12, DEINT, DP, 8, 2),
+            ("deint_below", DB, MIB12 - 1, (1 << 20) - 1, DG, 8, 1),
+            ("deint_at", DB, MIB12, 1 << 20, DG, 8, 8),
+            ("deint_1344", DB, 1344 * 1344 * 12, 1344 * 1344, DG, 8, 8),
+            ("deint_grain_below", DB, MIB12, 63, DG, 8, 1),
+            ("deint_grain_at", DB, MIB12, 96, DG, 8, 3),
             (
                 "pil_llava_1mp",
                 P,

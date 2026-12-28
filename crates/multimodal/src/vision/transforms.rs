@@ -15,7 +15,7 @@ use image::{imageops::FilterType, DynamicImage, GenericImageView, Rgb, RgbImage}
 use ndarray::{s, Array3, Array4, Axis};
 
 use super::{
-    execution::{scope as parallel_scope, task_count},
+    execution::{scope as parallel_scope, task_count, task_count_above},
     scratch,
 };
 use crate::buffer_pool;
@@ -245,9 +245,13 @@ fn deinterleave_rgb_to_planes_by_table(
     });
 }
 
-/// Minimum pixels per pool task for AVX2 RGB-to-f32 deinterleave (~6 MiB output/task), keeping
-/// sub-millisecond 336x336/672x672 tile passes serial.
-pub(super) const DEINTERLEAVE_MIN_PIXELS_PER_TASK: usize = 1 << 19;
+/// Minimum output bytes for splitting RGB-to-f32 deinterleave across the pool (12 MiB,
+/// ~1,048,576 pixels), keeping sub-millisecond 336x336/672x672 tile passes serial across both
+/// SIMD and generic scalar/table kernels on all targets.
+pub(super) const DEINTERLEAVE_SPLIT_MIN_BYTES: usize = 12 << 20;
+
+/// Minimum pixels per pool task once RGB-to-f32 deinterleave crosses its byte gate.
+pub(super) const DEINTERLEAVE_GRAIN: usize = 32;
 
 fn deinterleave_banded<K>(
     rgb: &[u8],
@@ -263,7 +267,12 @@ fn deinterleave_banded<K>(
     debug_assert_eq!(pixels, b_plane.len());
     debug_assert!(rgb.len() >= pixels * 3);
 
-    let nthreads = task_count(pixels * 3 * 4, pixels, DEINTERLEAVE_MIN_PIXELS_PER_TASK);
+    let nthreads = task_count_above(
+        DEINTERLEAVE_SPLIT_MIN_BYTES,
+        pixels.saturating_mul(3 * 4),
+        pixels,
+        DEINTERLEAVE_GRAIN,
+    );
     if nthreads <= 1 {
         kernel(rgb, r_plane, g_plane, b_plane);
         return;
@@ -7005,9 +7014,40 @@ impl<const C: usize> BandedPasses<'_, C> {
 /// Reference tap count (4-tap bicubic) for scaling two-pass PIL resize work against the pool floor.
 pub(super) const PIL_RESAMPLE_REF_TAPS: usize = 4;
 
-/// Whole (floor) average taps per output pixel across both axes.
+/// Average taps per output pixel, rounded to the nearest whole tap, on the axis with more.
 fn pil_avg_taps(width: &FixedKernel, out_w: usize, height: &FixedKernel, out_h: usize) -> usize {
-    (width.taps.values.len() / out_w.max(1)).max(height.taps.values.len() / out_h.max(1))
+    let avg = |taps: usize, outputs: usize| {
+        let outputs = outputs.max(1);
+        (taps + outputs / 2) / outputs
+    };
+    avg(width.taps.values.len(), out_w).max(avg(height.taps.values.len(), out_h))
+}
+
+fn pil_retained_span(bounds: &[(usize, usize)], limit: usize) -> usize {
+    let Some(&(first, _)) = bounds.first() else {
+        return 0;
+    };
+    let Some(&(last_start, last_n)) = bounds.last() else {
+        return 0;
+    };
+    last_start
+        .saturating_add(last_n)
+        .min(limit)
+        .saturating_sub(first)
+}
+
+fn pil_retained_src_bytes(
+    width: &FixedKernel,
+    in_w: usize,
+    height: &FixedKernel,
+    in_h: usize,
+    channels: usize,
+    src_len: usize,
+) -> usize {
+    pil_retained_span(&height.bounds, in_h)
+        .saturating_mul(pil_retained_span(&width.bounds, in_w))
+        .saturating_mul(channels)
+        .min(src_len)
 }
 
 pub(super) fn pil_both_work_bytes(src_len: usize, out_len: usize, avg_taps: usize) -> usize {
@@ -7036,8 +7076,9 @@ fn pil_resample_both_into<const C: usize>(
         band_bytes,
         buffers,
     };
+    let src_bytes = pil_retained_src_bytes(width, in_w, height, in_h, C, src.len());
     let avg_taps = pil_avg_taps(width, out_w, height, out_h);
-    let tasks = par_threads(pil_both_work_bytes(src.len(), out.len(), avg_taps), out_h);
+    let tasks = par_threads(pil_both_work_bytes(src_bytes, out.len(), avg_taps), out_h);
     if tasks <= 1 {
         passes.rows(0, out, mid);
         return;
@@ -15147,12 +15188,13 @@ mod tests {
         use crate::vision::execution::PARALLEL_MIN_BYTES;
 
         let cases = [
-            (640, 480, 1344, 1008, PilResizeFilter::Bilinear, 1, false),
-            (512, 512, 896, 896, PilResizeFilter::Bicubic, 3, false),
-            (960, 720, 1440, 1080, PilResizeFilter::Bicubic, 3, true),
+            (640, 480, 1344, 1008, PilResizeFilter::Bilinear, 2, false),
+            (512, 512, 896, 896, PilResizeFilter::Bicubic, 4, false),
+            (768, 768, 1024, 1024, PilResizeFilter::Bicubic, 4, true),
+            (960, 720, 1440, 1080, PilResizeFilter::Bicubic, 4, true),
             (1024, 768, 1008, 756, PilResizeFilter::Bilinear, 2, false),
-            (1920, 1080, 1344, 756, PilResizeFilter::Bilinear, 2, true),
-            (1024, 768, 896, 896, PilResizeFilter::Bicubic, 4, true),
+            (1920, 1080, 1344, 756, PilResizeFilter::Bilinear, 3, true),
+            (1024, 768, 896, 896, PilResizeFilter::Bicubic, 5, true),
             (1024, 768, 672, 672, PilResizeFilter::Bicubic, 6, false),
         ];
         for (in_w, in_h, out_w, out_h, filter, want_taps, splits) in cases {
@@ -15163,6 +15205,45 @@ mod tests {
             let work = pil_both_work_bytes(in_w * in_h * 3, out_w * out_h * 3, taps);
             assert_eq!(work >= PARALLEL_MIN_BYTES, splits);
         }
+
+        let wk = FixedKernel::new(
+            400,
+            336,
+            PilResizeFilter::Bicubic,
+            KernelQuantization::TorchUint8,
+        );
+        let hk = FixedKernel::new(
+            4000,
+            3360,
+            PilResizeFilter::Bicubic,
+            KernelQuantization::TorchUint8,
+        )
+        .window(1512..1848);
+        let retained = pil_retained_src_bytes(&wk, 400, &hk, 4000, 3, 400 * 4000 * 3);
+        let taps = pil_avg_taps(&wk, 336, &hk, 336);
+        assert!(pil_both_work_bytes(retained, 336 * 336 * 3, taps) < PARALLEL_MIN_BYTES);
+        assert!(pil_both_work_bytes(400 * 4000 * 3, 336 * 336 * 3, taps) >= PARALLEL_MIN_BYTES);
+        let tall: Vec<u8> = (0..400 * 4000 * 3)
+            .map(|i| ((i * 29 + 7) % 251) as u8)
+            .collect();
+        let cropped = resize_pil_bytes_window::<3>(
+            &tall,
+            (400, 4000),
+            (336, 3360),
+            (0, 1512, 336, 336),
+            PilResizeFilter::Bicubic,
+            KernelQuantization::TorchUint8,
+        );
+        let whole = resize_pil_bytes::<3>(
+            &tall,
+            400,
+            4000,
+            336,
+            3360,
+            PilResizeFilter::Bicubic,
+            KernelQuantization::TorchUint8,
+        );
+        assert_eq!(cropped, crop_bytes::<3>(&whole, 336, (0, 1512, 336, 336)));
     }
 
     #[test]
