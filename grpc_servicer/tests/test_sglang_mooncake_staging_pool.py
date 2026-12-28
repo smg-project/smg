@@ -2626,7 +2626,8 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     gc.collect()
     assert slab_ref3c() is None
 
-    # 4. Teardown completing concurrently during _quarantine_slab() unpins without leaking.
+    # 4. Teardown completing after _quarantine_slab() appends but before its _deregistered re-check
+    #    must still unpin the slab via the should_unpin branch.
     pinned_before4 = len(epd_encoder._PINNED_FAILED_SLABS)
     engine4 = _FakeMooncakeEngine()
     pool4 = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine4)
@@ -2635,27 +2636,40 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     base4 = pool4.base
     slab_ref4 = weakref.ref(pool4._buffer)
     race_fired = {"count": 0}
+    orig_lock4 = pool4._lock
 
-    class _TeardownOnAppend(list):
-        def __init__(self, pool, slot_id):
-            super().__init__()
+    class _TeardownBeforeLock:
+        def __init__(self, pool, slot_id, real_lock):
             self._pool = pool
             self._slot_id = slot_id
+            self._real_lock = real_lock
 
-        def append(self, item):
-            super().append(item)
+        def acquire(self, *args, **kwargs):
             if race_fired["count"] == 0:
                 race_fired["count"] += 1
+                self._pool._lock = self._real_lock
                 self._pool.release(self._slot_id)
+            return self._real_lock.acquire(*args, **kwargs)
 
-    race_slabs = _TeardownOnAppend(pool4, slot4)
+        def release(self):
+            return self._real_lock.release()
+
+        def __enter__(self):
+            self._real_lock.acquire()
+            return self
+
+        def __exit__(self, *args):
+            self._real_lock.release()
+            return False
+
+    race_slabs = []
     with monkeypatch.context() as mp:
         mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", race_slabs)
+        pool4._lock = _TeardownBeforeLock(pool4, slot4, orig_lock4)
         pool4._quarantine_slab(pool4._buffer)
-    race_slabs._pool = None
     assert race_fired["count"] == 1
     assert engine4.deregister_calls == [base4]
-    assert len(race_slabs) == 0, "slab deregistered mid-quarantine must be unpinned"
+    assert len(race_slabs) == 0, "slab deregistered before _deregistered re-check must be unpinned"
     assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before4
     del pool4, race_slabs
     gc.collect()
@@ -2773,3 +2787,93 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     assert engine6c.deregister_calls == [pool6c.base]
     assert append_attempts == [], "healthy aclose() polls must not append to _PINNED_FAILED_SLABS"
     assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before6c
+
+    # 7. Post-registration __init__ failure (e.g. OOM in logger.info) rolls back by deregistering
+    #    and unpinning the unused slab before propagating the original error.
+    pinned_before7 = len(epd_encoder._PINNED_FAILED_SLABS)
+    engine7 = _FakeMooncakeEngine()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            epd_encoder.logger,
+            "info",
+            lambda *_a, **_k: (_ for _ in ()).throw(MemoryError("injected allocation log OOM")),
+        )
+        with pytest.raises(MemoryError, match="injected allocation log OOM"):
+            epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine7)
+    assert len(engine7.register_calls) == 1
+    assert engine7.deregister_calls == [engine7.register_calls[0][0]]
+    assert engine7.registered == {}
+    assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before7
+
+    # 8. Reentrant unpinning across three pools (simulating line-trace GC between check and del)
+    #    defers nested removals so another pool's slab is never shifted and unpinned by mistake,
+    #    and finalizer-claimed teardowns run strictly after _PINNED_FAILED_SLABS_LOCK is released.
+    pinned_before8 = len(epd_encoder._PINNED_FAILED_SLABS)
+    engine8_a = _FakeMooncakeEngine()
+    engine8_b = _FakeMooncakeEngine()
+    engine8_c = _FakeMooncakeEngine()
+    dereg_lock_owned = []
+    orig_dereg8_a = engine8_a.deregister
+
+    def _check_dereg8_a(ptr):
+        dereg_lock_owned.append(epd_encoder._PINNED_FAILED_SLABS_LOCK._is_owned())
+        return orig_dereg8_a(ptr)
+
+    engine8_a.deregister = _check_dereg8_a
+    pool8_a = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine8_a)
+    pool8_b = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine8_b)
+    pool8_c = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine8_c)
+    _, _, slot8_a = pool8_a.try_alloc(256)
+    lease8_a = pool8_a.acquire_lease(slot8_a, event=None)
+    pool8_a.close()
+    cyc8_a = [lease8_a]
+    cyc8_a.append(cyc8_a)
+    del lease8_a, cyc8_a
+    slab_ref8_a = weakref.ref(pool8_a._buffer)
+    slab_ref8_b = weakref.ref(pool8_b._buffer)
+    slab_ref8_c = weakref.ref(pool8_c._buffer)
+    base8_a, base8_b, base8_c = pool8_a.base, pool8_b.base, pool8_c.base
+    reenter_unpin = [pool8_a._unpin_registered_slab]
+    reentered_unpin = {"done": False}
+    target_idx = pinned_before8 + 1
+
+    def _trace_reenter(frame, event, _arg):
+        if (
+            event == "line"
+            and frame.f_code.co_name == "_unpin_registered_slab"
+            and not reentered_unpin["done"]
+            and frame.f_locals.get("idx") == target_idx
+            and epd_encoder._PINNED_FAILED_SLABS_LOCK._is_owned()
+        ):
+            line_src = inspect.getsourcelines(frame.f_code)
+            rel_idx = frame.f_lineno - line_src[1]
+            if 0 <= rel_idx < len(line_src[0]) and "del reg_slabs[idx]" in line_src[0][rel_idx]:
+                reentered_unpin["done"] = True
+                gc.collect()
+                reenter_unpin.pop()(slab_ref8_a())
+        return _trace_reenter
+
+    try:
+        sys.settrace(_trace_reenter)
+        pool8_b.close()
+    finally:
+        sys.settrace(None)
+    assert reentered_unpin["done"]
+    assert dereg_lock_owned == [False], (
+        "finalizer teardown triggered under quarantine lock must run after lock release"
+    )
+    assert engine8_a.deregister_calls == [base8_a]
+    assert engine8_b.deregister_calls == [base8_b]
+    assert engine8_c.deregister_calls == []
+    del pool8_a, pool8_b, pool8_c
+    gc.collect()
+    assert slab_ref8_a() is None
+    assert slab_ref8_b() is None
+    assert slab_ref8_c() is not None, (
+        "reentrant unpin must not shift and delete pool8_c's registered slab"
+    )
+    assert base8_c in engine8_c.registered
+    with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+        del epd_encoder._PINNED_FAILED_SLABS[pinned_before8:]
+    gc.collect()
+    assert slab_ref8_c() is None
