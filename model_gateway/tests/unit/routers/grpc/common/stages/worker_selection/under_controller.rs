@@ -1399,6 +1399,7 @@ fn routing_of(rid: &str) -> RoutingSnapshot {
         language_model_reads_grids: true,
         cache_partition: CachePartitionDemand::default(),
         runtime_pin: None,
+        compiled_reading: false,
     }
 }
 
