@@ -29,6 +29,7 @@ pub(super) struct Ranked {
     pub(super) tables: Arc<KvTables>,
     pub(super) host: KvHost<Members>,
     pub(super) sink: Arc<KvAdapter>,
+    pub(super) first: Arc<KvAdapter>,
     pub(super) lower: WorkerId,
 }
 
@@ -47,15 +48,17 @@ impl Ranked {
             .registry()
             .get_by_url(URL)
             .expect("the rank 0 row's object");
-        let (sink, row) = host
+        let (first, row) = host
             .open(host.enroll(&worker, MODEL), &worker, MODEL)
             .expect("the rank 0 row's feed");
         assert_eq!(row, lower);
+        let sink = Arc::clone(&host.sink);
         Self {
             store,
             tables,
             host,
             sink,
+            first,
             lower,
         }
     }
@@ -113,12 +116,29 @@ impl Ranked {
         assert!(self.host.objects.watch_from(&self.store, cut));
     }
 
+    pub(super) fn move_engine(&self, upper: WorkerId) {
+        let mut cut = self.host.objects.checkpoint(&self.store);
+        for row in &mut cut.rows {
+            if row.id == self.lower {
+                row.facts = rank_facts(OTHER, OTHER, 0);
+            } else if row.id == upper {
+                row.facts = rank_facts(FOURTH, OTHER, 1);
+            }
+        }
+        assert!(self.host.objects.watch_from(&self.store, cut));
+    }
+
     fn open_at(&self, address: &str) {
+        let _ = self.feed_at(address);
+    }
+
+    pub(super) fn feed_at(&self, address: &str) -> Arc<KvAdapter> {
         let object = self.host.objects.registry().get_by_url(address);
         let object = object.expect("the object at the address");
         let ticket = self.host.enroll(&object, MODEL);
         assert_eq!(ticket, Ok(self.lower));
-        assert!(self.host.open(ticket, &object, MODEL).is_some());
+        let feed = self.host.open(ticket, &object, MODEL);
+        feed.expect("the row's feed").0
     }
 
     fn feed(&self) -> Arc<Feed> {
@@ -1499,4 +1519,225 @@ fn a_take_publishes_its_written_snapshot_only_after_clearing_the_lane() {
     );
     assert_eq!(f.admit(0, 1, store(2)), BatchOutcome::Applied);
     assert_eq!(sink.held(lower), 2);
+}
+
+/// An engine of two ranks moved to another address: its new stream has filled both rows, and its
+/// old one is still open.
+fn moved() -> (Ranked, WorkerId, Arc<KvAdapter>) {
+    let f = Ranked::new();
+    let upper = f.upper();
+    for rank in [0, 1] {
+        let sent = wide(i64::from(rank) + 1, 16);
+        let outcome = f.first.admit(f.lower, rank, facts(1), &sent);
+        assert_eq!(outcome, BatchOutcome::Applied);
+    }
+    f.move_engine(upper);
+    let new = f.feed_at(OTHER);
+    new.resync(f.lower, None, ResyncReason::OutOfRange);
+    assert_eq!(f.blocks(upper), (0, 0));
+    for rank in [0, 1] {
+        let sent = wide(i64::from(rank) + 11, 16);
+        let outcome = new.admit(f.lower, rank, facts(10), &sent);
+        assert_eq!(outcome, BatchOutcome::Applied);
+    }
+    assert_eq!(f.blocks(upper), (1, 1));
+    (f, upper, new)
+}
+
+fn places(f: &Ranked) -> [Option<u64>; 2] {
+    [0, 1].map(|rank| f.sink.cursor(f.lower, rank).map(|cursor| cursor.applied))
+}
+
+#[test]
+fn a_late_reset_of_an_older_feed_leaves_what_the_newer_one_stored() {
+    for reason in [
+        ResyncReason::OutOfRange,
+        ResyncReason::DataLoss,
+        ResyncReason::Snapshot,
+        ResyncReason::SnapshotAbandoned,
+    ] {
+        let (f, upper, new) = moved();
+        f.first.resync(f.lower, None, reason);
+        assert_eq!(f.blocks(upper), (1, 1), "{reason:?}");
+        assert_eq!(places(&f), [Some(10), Some(10)], "{reason:?}");
+        new.resync(f.lower, None, reason);
+        assert_eq!(places(&f), [Some(0), Some(0)], "{reason:?}");
+    }
+}
+
+#[test]
+fn a_rank_row_the_newer_feed_took_is_closed_to_the_older() {
+    let f = Ranked::new();
+    f.cut_to(OTHER);
+    let new = f.feed_at(OTHER);
+    let upper = f.write(rank_facts(FOURTH, OTHER, 1));
+    let late = f.first.admit(f.lower, 1, facts(1), &wide(1, 16));
+    assert_eq!(late, BatchOutcome::Skipped);
+    assert_eq!(f.stream_of(upper), None, "the older feed takes no row");
+
+    let sent = new.admit(f.lower, 1, facts(10), &wide(2, 16));
+    assert_eq!(sent, BatchOutcome::Applied);
+    f.first.resync(f.lower, None, ResyncReason::DataLoss);
+    assert_eq!(f.blocks(upper), (0, 1));
+}
+
+struct Parked {
+    upper: WorkerId,
+    asks: AtomicU32,
+    entered: mpsc::Sender<()>,
+    go: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Ranks for Parked {
+    fn row_of(&self, _: WorkerId, _: u16) -> Option<WorkerId> {
+        if self.asks.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.entered.send(()).expect("the case waits for the ask");
+            let _ = self.go.lock().recv();
+        }
+        Some(self.upper)
+    }
+
+    fn rows_of(&self, row: WorkerId) -> Vec<WorkerId> {
+        vec![row, self.upper]
+    }
+}
+
+#[test]
+fn a_reset_under_way_while_a_newer_feed_opens_clears_none_of_its_blocks() {
+    let store = MemoryStore::new();
+    let tables = Arc::new(KvTables::default());
+    let lower = store.upsert(rank_facts(URL, URL, 0)).id();
+    let upper = store.upsert(rank_facts(UPPER, URL, 1)).id();
+    for id in [lower, upper] {
+        tables.member(&store.row(id).expect("the row"));
+    }
+    let ((entered, at_ask), (release, go)) = (mpsc::channel(), mpsc::channel());
+    let ranks = Arc::new(Parked {
+        upper,
+        asks: AtomicU32::new(0),
+        entered,
+        go: Mutex::new(go),
+    });
+    let sink = Arc::new(KvAdapter::over(Arc::clone(&tables), Some(ranks)));
+    let old = feed_of(&sink, lower, URL);
+    std::thread::scope(|scope| {
+        // Owned by this scope, so a failure in it drops the sender and lets the reset go.
+        let release = release;
+        let reset = scope.spawn(|| old.resync(lower, Some(1), ResyncReason::OutOfRange));
+        let asked = at_ask.recv_timeout(std::time::Duration::from_secs(10));
+        asked.expect("the reset asks for its row");
+        let new = feed_of(&sink, lower, OTHER);
+        let outcome = new.admit(lower, 1, facts(10), &wide(1, 16));
+        assert_eq!(outcome, BatchOutcome::Applied);
+        release.send(()).expect("the reset waits");
+        reset.join().expect("the reset ends");
+    });
+    assert_eq!(tables.indexed_blocks(upper, 1), 1);
+}
+
+#[test]
+fn an_opening_waits_for_an_older_feeds_call_while_another_engines_stream_goes_on() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let sent = f.first.admit(f.lower, 1, facts(1), &wide(1, 16));
+    assert_eq!(sent, BatchOutcome::Applied);
+    let other = f.other(OTHER);
+    let beside = f.write(rank_facts(FOURTH, OTHER, 1));
+    for row in [f.lower, upper] {
+        let cell = Arc::clone(&f.sink.rows.lock().written[&row].applied);
+        let before = f.feed().generation;
+        std::thread::scope(|scope| {
+            // Stands for a call of the older feed; a failure in this scope lets it go too.
+            let call = cell.state.lock();
+            let opening = scope.spawn(|| f.feed_at(URL));
+            let begun = || f.sink.feeds.lock()[&f.lower].generation > before;
+            assert!(within(begun), "the opening writes its record");
+            // A rank row's take needs the rows' lock.
+            let taken = scope.spawn(|| f.sink.applied(other, (beside, 1)).is_some());
+            assert!(within(|| taken.is_finished()), "the other stream goes on");
+            assert!(taken.join().expect("the take ends"));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!opening.is_finished(), "the opening waits");
+            drop(call);
+            opening.join().expect("the opening ends");
+        });
+        assert_eq!(cell.state.lock().feed, f.feed().generation);
+    }
+}
+
+#[test]
+fn an_opening_that_waited_past_a_newer_one_leaves_the_newer_ones_mark() {
+    let state = Mutex::new(Applied::default());
+    for generation in [1, 3, 2] {
+        Applied::fed_by(&state, generation);
+    }
+    assert_eq!(state.lock().feed, 3);
+}
+
+#[test]
+fn a_late_batch_of_an_older_feed_is_passed_over() {
+    let (f, upper, new) = moved();
+    let late = wide(21, 16);
+    for (rank, row) in [(0, f.lower), (1, upper)] {
+        let outcome = f.first.admit(f.lower, rank, facts(11), &late);
+        assert_eq!(outcome, BatchOutcome::Skipped);
+        // The road of a batch that had read its row's state when the newer feed opened.
+        let held = new.applied(f.lower, (row, rank)).expect("the row's state");
+        let feed = f.feed();
+        let outcome = f
+            .first
+            .admit_under(f.lower, (row, rank), &feed, held, facts(11), &late);
+        assert_eq!(outcome, BatchOutcome::Skipped);
+    }
+    assert_eq!((f.blocks(upper), places(&f)), ((1, 1), [Some(10); 2]));
+}
+
+#[test]
+fn a_late_reconnect_of_an_older_feed_restarts_no_rank() {
+    let (f, upper, new) = moved();
+    for rank in [0, 1] {
+        let next = new.admit(f.lower, rank, facts(11), &wide(i64::from(rank) + 21, 16));
+        assert_eq!(next, BatchOutcome::Applied);
+    }
+    f.first.reconnected(f.lower);
+    for rank in [0, 1] {
+        let again = new.admit(f.lower, rank, facts(10), &wide(i64::from(rank) + 11, 16));
+        assert_eq!(again, BatchOutcome::Skipped, "a batch sent twice");
+    }
+    assert_eq!(f.blocks(upper), (2, 2));
+}
+
+#[test]
+fn an_older_feed_reads_no_cursor_and_its_close_takes_nothing() {
+    let (f, upper, new) = moved();
+    assert_eq!(f.first.cursor(f.lower, 0), None);
+    let read = new.cursor(f.lower, 0).map(|cursor| cursor.applied);
+    assert_eq!(read, Some(10));
+    f.first.removed(f.lower);
+    assert_eq!(f.blocks(upper), (1, 1));
+    new.removed(f.lower);
+    assert_eq!(f.blocks(upper), (0, 0));
+}
+
+#[test]
+fn an_older_feed_stays_shut_out_behind_the_newer_ones_close_and_its_own_takes_the_rows() {
+    let (f, upper, new) = moved();
+    new.removed(f.lower);
+    let late = f.first.admit(f.lower, 0, facts(11), &wide(21, 16));
+    assert_eq!(late, BatchOutcome::Skipped);
+    f.first.resync(f.lower, None, ResyncReason::DataLoss);
+    assert_eq!(f.blocks(upper), (1, 1));
+    f.first.removed(f.lower);
+    assert_eq!(f.blocks(upper), (0, 0));
+}
+
+#[test]
+fn a_reset_behind_its_feeds_own_close_leaves_a_later_feed() {
+    let f = Ranked::new();
+    f.first.removed(f.lower);
+    let later = f.feed_at(URL);
+    let outcome = later.admit(f.lower, 0, facts(10), &wide(1, 16));
+    assert_eq!(outcome, BatchOutcome::Applied);
+    f.first.resync(f.lower, None, ResyncReason::OutOfRange);
+    assert_eq!(f.tables.indexed_blocks(f.lower, 0), 1);
 }

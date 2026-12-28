@@ -711,6 +711,27 @@ fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
 }
 
 #[test]
+fn a_late_reset_of_an_older_feed_is_counted_under_neither_address() {
+    use super::ranks::{Ranked, OTHER};
+
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Ranked::new();
+        let upper = f.upper();
+        f.move_engine(upper);
+        let new = f.feed_at(OTHER);
+        let counted = |url| {
+            let reason = &["reason=\"data_loss\""];
+            series.read_for(url, "smg_kv_event_resyncs_total", reason)
+        };
+        f.first.resync(f.lower, None, ResyncReason::DataLoss);
+        assert_eq!((counted(URL), counted(OTHER)), (None, None));
+        new.resync(f.lower, None, ResyncReason::DataLoss);
+        assert_eq!((counted(URL), counted(OTHER)), (None, Some(1.0)));
+    });
+}
+
+#[test]
 fn a_delayed_resync_skips_a_rank_claimed_by_another_stream() {
     use super::ranks::{rank_facts, Ranked, OTHER, UPPER};
 

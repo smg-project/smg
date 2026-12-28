@@ -250,6 +250,7 @@ impl EngineConnector for FakeEngine {
 }
 
 struct PartitionBed {
+    store: MemoryStore,
     tables: Arc<KvTables>,
     objects: Arc<Objects<Members>>,
     indexes: EventIndexes<Members>,
@@ -295,6 +296,7 @@ impl PartitionBed {
         Some((
             feed,
             Self {
+                store,
                 tables,
                 objects,
                 indexes,
@@ -309,6 +311,13 @@ impl PartitionBed {
             .await
             .map_err(|_| "collector did not subscribe within virtual wait bound")?
             .ok_or("subscribe channel closed unexpectedly")
+    }
+
+    async fn tell(&self, feed: &KvFeed<Members>, url: &str) -> Option<()> {
+        let registry = self.objects.registry();
+        let (id, worker) = (registry.get_id_by_url(url)?, registry.get_by_url(url)?);
+        feed.tell(&id, &worker).await;
+        Some(())
     }
 
     async fn wait_applied(&self, expected_seq: u64) {
@@ -971,4 +980,54 @@ async fn publisher_incarnation_resumes_on_match_and_clears_old_life_on_restart()
     };
 
     tokio::join!(biased; feed.run(stopped), driver);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_engine_that_moved_keeps_its_new_streams_blocks_when_its_old_stream_fails() {
+    const MOVED_URL: &str = "grpc://127.0.0.1:41002";
+
+    let (feed, mut bed) = PartitionBed::new().expect("partition bed");
+    let chunk = KvSnapshotChunk {
+        index: 0,
+        count: 1,
+        blocks: 2,
+        unknown_before: 0,
+    };
+    let stored = |id: u32| stored_event(None, vec![kv_block(i64::from(id), id)]);
+
+    bed.tell(&feed, WORKER_URL).await.expect("the worker");
+    let first = bed.next_subscribe().await.expect("the first stream");
+    let old = first.open_stream();
+    old.send(Ok(live_batch(1, vec![stored(1)]))).expect("send");
+    bed.wait_applied(1).await;
+
+    let mut cut = bed.objects.checkpoint(&bed.store);
+    let row = cut.rows.iter_mut().find(|row| row.id == bed.row);
+    let facts = &mut row.expect("the row").facts;
+    facts.key = MOVED_URL.to_owned();
+    facts.engine = MOVED_URL.to_owned();
+    assert!(bed.objects.watch_from(&bed.store, cut));
+    // A feed that reconciles opens the new address before it ends the old one.
+    bed.tell(&feed, MOVED_URL).await.expect("the moved worker");
+    let refused = bed.next_subscribe().await.expect("the second stream");
+    refused.refuse(Status::out_of_range("another publisher"));
+    let second = bed.next_subscribe().await.expect("the second stream again");
+    assert_eq!(second.start_seq, 0);
+    let new = second.open_stream();
+    let sent = snapshot_batch(10, chunk, vec![stored(2), stored(3)]);
+    new.send(Ok(sent)).expect("send");
+    bed.wait_applied(10).await;
+    bed.assert_lane_state(10, 2, false);
+
+    old.send(Err(Status::data_loss("fell behind")))
+        .expect("send");
+    let again = bed.next_subscribe().await.expect("the old stream again");
+    assert_eq!((again.start_seq, again.publisher_incarnation), (0, 0));
+    let old = again.open_stream();
+    old.send(Ok(live_batch(11, vec![stored(4)]))).expect("send");
+    new.send(Ok(live_batch(11, vec![stored(5)]))).expect("send");
+    bed.wait_applied(11).await;
+    bed.assert_lane_state(11, 3, false);
+    assert_eq!(bed.tables.overlaps(MODEL, &[content_hash(4).0]), Vec::new());
+    feed.collector().stop().await;
 }
