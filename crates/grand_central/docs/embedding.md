@@ -1138,7 +1138,9 @@ These calls belong to a host's own code, not to a spec.
   The host keeps a `PeerGroups` beside that index, and `CacheIndex::peers` hands it out: with the trait's default, no peer is named.
 
 - The host indexes the cache events of each worker that `AppliedSpec::peer_groups` answers a group for.
-  It joins the worker to those groups as it numbers it (`PeerGroups::join`), and again after an edit of the spec.
+
+- It joins the worker to those groups as it numbers it (`PeerGroups::join`).
+  It joins it again when the worker's status or its labels change, and after an edit of the spec.
   It takes the worker out ahead of its number being taken back (`PeerGroups::leave`).
 
 **A session id the engine issues.**

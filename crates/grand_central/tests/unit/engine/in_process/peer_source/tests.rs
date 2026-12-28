@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    slice::from_ref,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -9,13 +10,15 @@ use kv_index::{
 };
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    identity::builder::BasicWorkerBuilder, test_support::no_health_check, worker::WorkerType,
+    identity::builder::BasicWorkerBuilder,
+    test_support::no_health_check,
+    worker::{WorkerStatus, WorkerType},
 };
 
 use super::*;
 use crate::{
     document::spec::{AppliedSpec, IndexSpec, PeerReadSpec, PolicySpec},
-    engine::{overlap::deepest_within_groups, CacheIndex, CacheIndexes, PeerGroups},
+    engine::{overlap::deepest_within_groups, CacheIndex, CacheIndexes, PeerGroup, PeerGroups},
     stages::StageRegistry,
 };
 
@@ -29,8 +32,7 @@ struct Index {
     chain: ChainIndex,
     groups: GroupViews,
     peers: PeerGroups,
-    /// Its first worker's number.
-    first: u32,
+    first_number: u32,
     /// The address whose worker has no number yet when the lookup asks for it.
     unnumbered: Option<&'static str>,
     /// Numbers are taken back while a lookup runs.
@@ -42,7 +44,7 @@ impl CacheIndex for Index {
     fn worker_number(&self, address: &str) -> Option<u32> {
         let numbered = self.unnumbered != Some(address);
         let number = numbered.then(|| self.chain.worker_id(address))??;
-        Some(self.first + number)
+        Some(self.first_number + number)
     }
 
     fn peers(&self) -> Option<&PeerGroups> {
@@ -54,7 +56,7 @@ impl CacheIndex for Index {
     }
 
     fn worker_blocks(&self, number: u32) -> usize {
-        self.chain.worker_block_count(number - self.first)
+        self.chain.worker_block_count(number - self.first_number)
     }
 
     fn deepest_into(
@@ -69,10 +71,12 @@ impl CacheIndex for Index {
         self.reused
             .fetch_add(self.renumbers.into(), Ordering::Relaxed);
         let (chain, groups) = (&self.chain, &self.groups);
-        let words = within.get(self.first as usize / 64..).unwrap_or_default();
+        let words = within
+            .get(self.first_number as usize / 64..)
+            .unwrap_or_default();
         deepest_within_groups(chain, groups, hashes, size, words, cap, below, kept);
         kept.iter_mut()
-            .for_each(|(number, _)| *number += self.first);
+            .for_each(|(number, _)| *number += self.first_number);
     }
 }
 
@@ -147,13 +151,8 @@ impl Bed {
         }
     }
 
-    fn worker(
-        index: &Index,
-        spec: &AppliedSpec,
-        Holds(name, blocks, labels): &Holds,
-    ) -> Arc<dyn Worker> {
-        let url = address(name);
-        let mut built = <BasicWorkerBuilder>::new(&url)
+    fn built(name: &str, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
+        let mut built = <BasicWorkerBuilder>::new(address(name))
             .models(vec![
                 ModelCard::new(MODEL),
                 ModelCard::new(SECOND).with_alias("b"),
@@ -161,7 +160,7 @@ impl Bed {
             .health_config(no_health_check())
             .label("peer_prefix_endpoints", format!(r#"["{name}:7100"]"#))
             .label("peer_prefix_identity", "aa");
-        for (key, value) in *labels {
+        for (key, value) in labels {
             built = match *key {
                 "role" => built.worker_type(WorkerType::Decode),
                 key => built.label(key, *value),
@@ -169,6 +168,15 @@ impl Bed {
         }
         let worker = built.build();
         worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    }
+
+    fn worker(
+        index: &Index,
+        spec: &AppliedSpec,
+        Holds(name, blocks, labels): &Holds,
+    ) -> Arc<dyn Worker> {
+        let worker = Self::built(name, labels);
         let held = &prompt()[..(blocks * BLOCK) as usize];
         let contents = compute_request_content_hashes(held, BLOCK as usize);
         let sequences = request_prefix_hashes(&contents);
@@ -180,18 +188,26 @@ impl Bed {
                 content_hash,
             })
             .collect();
-        let number = index.chain.intern_worker(&url).expect("a number");
+        let number = index.chain.intern_worker(worker.url()).expect("a number");
         index
             .chain
             .apply_stored(number, &blocks, None, &mut ChainBlockMap::new())
             .expect("the blocks are stored");
-        let groups = || spec.peer_groups(&worker);
-        index.peers.join(index.first + number, &url, groups);
-        Arc::new(worker)
+        let groups = || spec.peer_groups(&*worker);
+        index
+            .peers
+            .join(index.first_number + number, &*worker, groups);
+        worker
     }
 
     fn stands(&self, name: &str, status: WorkerStatus) {
-        self.workers[&address(name)].set_status(status);
+        let worker = &*self.workers[&address(name)];
+        worker.set_status(status);
+        let number = self.index.worker_number(worker.url()).expect("a number");
+        let spec = &self.engine.in_force().spec;
+        self.index
+            .peers
+            .join(number, worker, || spec.peer_groups(worker));
     }
 
     fn peer_under(&self, model: &str, reader: &str, tokens: &[u32]) -> Option<(String, u32)> {
@@ -299,9 +315,7 @@ fn deeper_holders_of_another_group_hide_no_peer() {
         domain_label: Some("rack".to_owned()),
         ..PeerReadSpec::default()
     };
-    let far: Vec<String> = (0..KEPT * LOOKUPS + 1)
-        .map(|at| format!("far-{at}"))
-        .collect();
+    let far: Vec<String> = (0..40).map(|at| format!("far-{at}")).collect();
     let mut holds = vec![
         Holds("reader", 0, &[("rack", "one")]),
         Holds("near", 40, &[("rack", "one")]),
@@ -332,41 +346,57 @@ fn a_worker_reads_in_a_group_for_each_way_its_models_tell_peers_apart() {
     let index = Index::default();
     let in_rack = Bed::worker(&index, &spec, &Holds("in-rack", 1, &[("rack", "one")]));
     let bare = Bed::worker(&index, &spec, &Holds("bare", 1, &[]));
-    assert_eq!(spec.peer_groups(&*in_rack), ["aa", "aa rack=one"]);
-    assert_eq!(
-        spec.peer_groups(&*bare),
-        ["aa"],
-        "it lacks the second's label"
-    );
+    let [plain, racked] = [None, Some(("rack".to_owned(), "one".to_owned()))].map(|domain| {
+        let (identity, inference_pool) = ("aa".into(), None);
+        PeerGroup {
+            identity,
+            inference_pool,
+            domain,
+        }
+    });
+    assert_eq!(spec.peer_groups(&*in_rack), [plain.clone(), racked.clone()]);
+    let groups = spec.peer_groups(&*bare);
+    assert_eq!(groups, from_ref(&plain), "it lacks the second's label");
 
-    let of = |group: &str| index.peers.read().numbers(group).map(<[u64]>::to_vec);
-    assert_eq!(of("aa"), Some(vec![0b11]));
-    assert_eq!(of("aa rack=one"), Some(vec![0b01]));
+    let of = |group: &PeerGroup| index.peers.read().numbers(group).map(<[u64]>::to_vec);
+    assert_eq!(of(&plain), Some(vec![0b11]));
+    assert_eq!(of(&racked), Some(vec![0b01]));
     document.index.insert(MODEL.into(), by(None, false));
     let edited = applied(&document);
     index
         .peers
-        .join(0, "in-rack", || edited.peer_groups(&*in_rack));
-    index.peers.join(1, "bare", || edited.peer_groups(&*bare));
-    assert_eq!(of("aa"), None, "the first's reads are off");
-    assert_eq!(of("aa rack=one"), Some(vec![0b01]));
+        .join(0, &*in_rack, || edited.peer_groups(&*in_rack));
+    index.peers.join(1, &*bare, || edited.peer_groups(&*bare));
+    assert_eq!(of(&plain), None, "the first's reads are off");
+    assert_eq!(of(&racked), Some(vec![0b01]));
     index.peers.leave(0);
-    assert_eq!(of("aa rack=one"), None);
+    assert_eq!(of(&racked), None);
+
+    // A label may have any name and value, and still puts nobody into an `InferencePool`.
+    document.index.insert(MODEL.into(), by(None, true));
+    document.index.insert(SECOND.into(), by(Some("pool"), true));
+    let spec = applied(&document);
+    let labelled = Bed::worker(&index, &spec, &Holds("labelled", 1, &[("pool", "ns/one")]));
+    let pooled = Bed::worker(&index, &spec, &Holds("pooled", 1, &POOLED));
+    let pools = spec.peer_groups(&*pooled);
+    let mut apart = spec.peer_groups(&*labelled).into_iter();
+    assert!(apart.all(|group| !pools.contains(&group)));
 }
+
+const POOLED: [(&str, &str); 2] = [
+    ("smg.ai/discovery-provider", "inference-pool"),
+    ("smg.ai/inference-pool", "ns/one"),
+];
 
 #[test]
 fn the_workers_of_an_inference_pool_read_from_each_other_alone() {
-    let pooled = [
-        ("smg.ai/discovery-provider", "inference-pool"),
-        ("smg.ai/inference-pool", "ns/one"),
-    ];
-    let other = [pooled[0], ("smg.ai/inference-pool", "ns/two")];
-    let labelled = [("smg.ai/inference-pool", "ns/one")];
+    let other = [POOLED[0], ("smg.ai/inference-pool", "ns/two")];
+    let labelled = [POOLED[1]];
     let bed = Bed::new(
         None,
         &[
-            Holds("reader", 0, &pooled),
-            Holds("beside", 40, &pooled),
+            Holds("reader", 0, &POOLED),
+            Holds("beside", 40, &POOLED),
             Holds("elsewhere", 60, &other),
             Holds("by-hand", 60, &labelled),
         ],
@@ -376,7 +406,7 @@ fn the_workers_of_an_inference_pool_read_from_each_other_alone() {
 }
 
 #[test]
-fn a_draining_holder_is_read_and_one_that_is_down_is_passed_over() {
+fn a_draining_holder_is_read_and_one_that_is_down_is_not() {
     let holds = [
         Holds("reader", 0, &[]),
         Holds("shallow", 40, &[]),
@@ -389,17 +419,46 @@ fn a_draining_holder_is_read_and_one_that_is_down_is_passed_over() {
         bed.stands("deep", down);
         assert_eq!(bed.peer(), named("shallow:7100", 40));
     }
+    bed.stands("deep", WorkerStatus::Ready);
+    assert_eq!(bed.peer(), named("deep:7100", 60));
 }
 
 #[test]
-fn deeper_holders_that_are_down_hide_no_readable_one() {
-    let down: Vec<String> = (0..KEPT * 2 + 1).map(|at| format!("down-{at}")).collect();
+fn any_number_of_deeper_holders_that_are_down_hide_no_peer() {
+    let down: Vec<String> = (0..40).map(|at| format!("down-{at}")).collect();
     let mut holds = vec![Holds("reader", 0, &[]), Holds("up", 40, &[])];
     holds.extend(down.iter().map(|name| Holds(name, 60, &[])));
     let bed = Bed::new(None, &holds);
     down.iter()
         .for_each(|name| bed.stands(name, WorkerStatus::NotReady));
     assert_eq!(bed.peer(), named("up:7100", 40));
+}
+
+#[test]
+fn a_holder_that_changed_since_it_joined_is_not_named() {
+    let reads = PeerReadSpec {
+        domain_label: Some("rack".to_owned()),
+        ..PeerReadSpec::default()
+    };
+    let holds = [
+        Holds("reader", 0, &[("rack", "one")]),
+        Holds("holder", 40, &[("rack", "one")]),
+    ];
+    let mut bed = Bed::new(Some(reads), &holds);
+    assert_eq!(bed.peer(), named("holder:7100", 40));
+    for changed in [
+        [("rack", "two"), ("peer_prefix_identity", "aa")],
+        [("rack", "one"), ("peer_prefix_identity", "bb")],
+        [("rack", "one"), ("peer_prefix_endpoints", "[]")],
+    ] {
+        let again = Bed::built("holder", &changed);
+        bed.workers.insert(address("holder"), again);
+        assert_eq!(bed.peer(), None, "{changed:?}");
+    }
+    let again = Bed::built("holder", &[("rack", "one")]);
+    again.set_status(WorkerStatus::NotReady);
+    bed.workers.insert(address("holder"), again);
+    assert_eq!(bed.peer(), None, "it is down");
 }
 
 #[test]
@@ -432,30 +491,28 @@ fn a_worker_that_the_index_numbers_meanwhile_is_no_peer_of_itself() {
         ..Index::default()
     };
     let holds = [Holds("reader", 60, &[]), Holds("peer", 40, &[])];
-    assert_eq!(
-        Bed::over(index, None, &holds).peer(),
-        named("peer:7100", 40)
-    );
+    assert_eq!(Bed::over(index, None, &holds).peer(), None);
 }
 
 #[test]
 fn an_index_may_number_its_workers_past_the_first_thousand() {
     let index = Index {
-        first: 64_000,
+        first_number: 64_000,
         ..Index::default()
     };
     let holds = [Holds("reader", 30, &[]), Holds("peer", 60, &[])];
     let bed = Bed::over(index, None, &holds);
     assert_eq!(bed.peer(), None, "30 blocks are too few");
-    let holds = [Holds("reader", 10, &[]), Holds("peer", 60, &[])];
-    let index = Index {
-        first: 64_000,
-        ..Index::default()
-    };
-    assert_eq!(
-        Bed::over(index, None, &holds).peer(),
-        named("peer:7100", 50)
-    );
+    // A number past the bound of the affinity table reads as no number at all.
+    for (first_number, blocks) in [(64_000, 50), (1 << 16, 0), (u32::MAX - 8, 0)] {
+        let index = Index {
+            first_number,
+            ..Index::default()
+        };
+        let holds = [Holds("reader", 10, &[]), Holds("peer", 60, &[])];
+        let bed = Bed::over(index, None, &holds);
+        assert_eq!(bed.peer(), named("peer:7100", blocks), "{first_number}");
+    }
 }
 
 #[test]

@@ -219,7 +219,7 @@ A pattern is an exact id, `prefix*`, `*suffix` or `*`.
 | `ttl_s` | How many seconds a placement lives in a placement map a host lends under `hash`. No placement of the crate's own record expires. | 180 |
 | `max_size` | The size bound of a `tree`. The crate's engine bounds its record by it under either kind. | 67108864 |
 | `sweep_s` | How many seconds pass between sweeps. | 120 |
-| `peer_reads` | How a request names a peer: the worker that its own worker reads a cached prefix from. | On, from 2048 tokens |
+| `peer_reads` | How a request names a peer: the worker that its own worker reads a cached prefix from. The workers of an `InferencePool` read from each other alone. | On, from 2048 tokens |
 
 Each number is above zero.
 `max_size` counts a tree in one of two ways, summed over the workers, so a prefix that several workers hold counts once for each of them:

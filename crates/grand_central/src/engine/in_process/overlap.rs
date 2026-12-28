@@ -62,7 +62,7 @@ const TABLE_STANDS_MICROS: u64 = 1_000_000;
 
 /// The index numbers a table maps. An index hands numbers out from zero and
 /// takes them back, so a number at or past this one is read as not indexed.
-const NUMBERS: usize = 1 << 16;
+pub(super) const NUMBERS: usize = 1 << 16;
 
 const HOLDERS_STREAM: u64 = 0x3c6e_f372_fe94_f82b;
 
@@ -495,7 +495,6 @@ impl Affinity {
         self.mode.fetch_or(Self::ASKS_CONTROLLER, Ordering::Release);
     }
 
-    /// The host's index of the cache events of `model`'s workers.
     pub(super) fn index(&self, model: &str) -> Option<Arc<dyn CacheIndex>> {
         self.indexes.get()?.index(model)
     }
@@ -1250,19 +1249,6 @@ fn rows_by_id(ids: &[WorkerId]) -> FxHashMap<WorkerId, u32> {
     ascending.iter().filter_map(found).collect()
 }
 
-/// The id under which `worker` lists `model`, which a request may name by an alias.
-pub(super) fn listed_id(worker: &dyn Worker, model: &str) -> Option<String> {
-    let mut listed = None;
-    worker.any_model(&mut |card| {
-        let id = card.id == model;
-        if id || (listed.is_none() && card.matches(model)) {
-            listed = Some(card.id.clone());
-        }
-        id
-    });
-    listed
-}
-
 pub(super) fn set(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
         *word |= 1 << (at % 64);
@@ -1342,7 +1328,7 @@ impl Table {
         // The index is its workers' model's, by the id they registered
         // under: a request may name the model by another.
         let registered = first.model_id();
-        let named = listed_id(first.as_ref(), model);
+        let named = first.canonical_model_id(model);
         let named = named.as_deref().unwrap_or(registered);
         table.canonical = (named != model).then(|| named.into());
         let settings = spec.index_for(named);

@@ -780,7 +780,7 @@ pub struct PeerReadSpec {
     #[schemars(range(min = 1))]
     pub min_tokens: u32,
     /// A worker label: only workers of one value of it read from each other.
-    /// Absent, all workers of one cache identity do.
+    /// Absent, all workers of one cache identity and one `InferencePool` do.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub domain_label: Option<String>,
