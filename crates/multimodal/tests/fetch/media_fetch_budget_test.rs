@@ -9,7 +9,8 @@ use std::{
 };
 
 use llm_multimodal::{
-    ImageFetchConfig, MediaConnector, MediaConnectorConfig, MediaSource, VideoFetchConfig,
+    ImageFetchConfig, MediaConnector, MediaConnectorConfig, MediaConnectorError, MediaSource,
+    Modality, VideoFetchConfig,
 };
 use tokio::process::Command;
 
@@ -178,4 +179,41 @@ async fn late_headers_fail_at_the_budget_naming_the_url() {
         message.contains(&url) && message.contains("timed out after 1s"),
         "{message}"
     );
+}
+
+#[tokio::test]
+async fn fetch_url_bytes_enforces_credentials_modality_and_byte_budget() {
+    let connector = connector(MediaConnectorConfig::default());
+    for (url, modality) in [
+        ("not a url", Modality::Image),
+        ("http://user:pass@127.0.0.1:8080/a.png", Modality::Image),
+        ("http://user@127.0.0.1:8080/a.png", Modality::Image),
+        ("http://127.0.0.1:8080/a.wav", Modality::Audio),
+    ] {
+        let err = connector.fetch_url_bytes(url, modality, 1024).await;
+        assert!(
+            matches!(err, Err(MediaConnectorError::InvalidUrl(_))),
+            "{url}: {err:?}"
+        );
+    }
+    let cases = [
+        (Modality::Image, "image/png"),
+        (Modality::Video, "video/mp4"),
+    ];
+    for (modality, ct) in cases {
+        let payload = vec![0xAB; 128];
+        let ok_url = serve_once(payload.clone(), ct, 64, Duration::ZERO, Duration::ZERO);
+        let bytes = connector
+            .fetch_url_bytes(&ok_url, modality, 128)
+            .await
+            .expect("within budget");
+        assert_eq!(bytes.as_ref(), payload.as_slice());
+
+        let over_url = serve_once(vec![0xCD; 256], ct, 64, Duration::ZERO, Duration::ZERO);
+        let err = connector.fetch_url_bytes(&over_url, modality, 128).await;
+        assert!(
+            matches!(err, Err(MediaConnectorError::PayloadTooLarge { .. })),
+            "{modality}: {err:?}"
+        );
+    }
 }

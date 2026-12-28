@@ -525,6 +525,34 @@ impl MediaConnector {
         self.reserve_bytes.as_deref().filter(|_| media != "audio")
     }
 
+    /// Fetch a remote image or video within the caller's remaining byte budget.
+    /// Enforce the smaller limit while streaming, before buffering the response.
+    pub async fn fetch_url_bytes(
+        &self,
+        source: &str,
+        modality: crate::Modality,
+        remaining: usize,
+    ) -> Result<Bytes, MediaConnectorError> {
+        let url = Url::parse(source)
+            .map_err(|_| MediaConnectorError::InvalidUrl("invalid media URL".into()))?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(MediaConnectorError::InvalidUrl(
+                "unexpected URL credentials".into(),
+            ));
+        }
+        let (timeout, limit, media) = match modality {
+            crate::Modality::Image => (self.fetch_timeout, image_max_input_bytes(), "image"),
+            crate::Modality::Video => (self.video_fetch_timeout, video_max_input_bytes(), "video"),
+            _ => {
+                return Err(MediaConnectorError::InvalidUrl(
+                    "expected image or video".into(),
+                ))
+            }
+        };
+        self.fetch_http_bytes(&url, timeout, limit.min(remaining), media)
+            .await
+    }
+
     /// Fetch encoded image bytes without parsing the image header or pixels.
     pub async fn fetch_image_bytes(
         &self,

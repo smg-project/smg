@@ -37,6 +37,7 @@ pub use media::{
     MediaConnector, MediaConnectorConfig, MediaFetchRetryConfig, MediaSource, RawMedia,
     VideoFetchConfig,
 };
+pub use mp4_metadata::{admission_tracks, AdmissionTrack};
 pub use registry::{
     mistral3_config_from_tekken_file, mistral3_config_from_tekken_json, EncoderInputFormat,
     MediaItemInfo, MediaPartOrder, ModelMetadata, ModelProcessorSpec, ModelRegistry, Tokenizer,

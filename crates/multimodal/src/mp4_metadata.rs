@@ -194,6 +194,186 @@ fn sole_audio_handler(trak: &[u8]) -> bool {
     hdlr.get(8..12) == Some(b"soun")
 }
 
+/// Bounded video track summary parsed from an ISO BMFF `moov` box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionTrack {
+    pub width: u32,
+    pub height: u32,
+    pub frames: usize,
+    timescale: u32,
+    durations: [u64; 3],
+}
+
+impl AdmissionTrack {
+    /// Deduplicated candidate FPS from `stts`, `stts`+`ctts` span, and `mdhd`.
+    pub fn frame_rates(&self) -> impl Iterator<Item = f64> + '_ {
+        self.durations
+            .iter()
+            .enumerate()
+            .filter(|&(i, ticks)| !self.durations[..i].contains(ticks))
+            .map(|(_, &ticks)| self.frames as f64 / (ticks as f64 / f64::from(self.timescale)))
+    }
+}
+
+fn sample_runs(table: &[u8]) -> Option<std::slice::Iter<'_, [u8; 8]>> {
+    let entries = be_u32(table, 4)? as usize;
+    let (runs, tail) = table.get(8..)?.as_chunks::<8>();
+    (entries != 0 && entries == runs.len() && tail.is_empty()).then(|| runs.iter())
+}
+
+// Walk the intersections of the decode-time and composition-offset runs.
+// No allocation or loop is proportional to a declared sample count.
+fn track_timing(stts: &[u8], ctts: Option<&[u8]>, frames: usize) -> Option<(u64, u64, u64)> {
+    let (mut offsets, signed) = match ctts {
+        Some(table) if matches!(table.first(), Some(0 | 1)) => {
+            (Some(sample_runs(table)?), table[0] == 1)
+        }
+        Some(_) => return None,
+        None => (None, false),
+    };
+    let mut left = 0;
+    let mut offset = 0i64;
+    let mut count = 0usize;
+    let mut ticks = 0u64;
+    let mut max_delta = 0;
+    let mut first = i128::MAX;
+    let mut last = i128::MIN;
+    for run in sample_runs(stts)? {
+        let mut n = be_u32(run, 0)? as usize;
+        let delta = u64::from(be_u32(run, 4)?);
+        count = count.checked_add(n)?;
+        if n == 0 || count > frames || delta == 0 || delta > i32::MAX as u64 {
+            return None;
+        }
+        max_delta = max_delta.max(delta);
+        while n > 0 {
+            if left == 0 {
+                if let Some(runs) = &mut offsets {
+                    let entry = runs.next()?;
+                    left = be_u32(entry, 0)? as usize;
+                    if left == 0 {
+                        return None;
+                    }
+                    let raw = be_u32(entry, 4)?;
+                    offset = if signed {
+                        i64::from(raw as i32)
+                    } else {
+                        i64::from(raw)
+                    };
+                } else {
+                    left = n;
+                }
+            }
+            let len = n.min(left);
+            first = first.min(i128::from(ticks) + i128::from(offset));
+            ticks = ticks.checked_add((len as u64).checked_mul(delta)?)?;
+            last = last.max(i128::from(ticks) + i128::from(offset));
+            n -= len;
+            left -= len;
+        }
+    }
+    if count != frames || left != 0 || offsets.is_some_and(|mut it| it.next().is_some()) {
+        return None;
+    }
+    Some((ticks, u64::try_from(last - first).ok()?, max_delta))
+}
+
+fn sample_count(stsz: Option<&[u8]>, stz2: Option<&[u8]>) -> Option<usize> {
+    let (table, bits) = match (stsz, stz2) {
+        (Some(table), None) => (table, if be_u32(table, 4)? == 0 { 32 } else { 0 }),
+        (None, Some(table)) => (
+            table,
+            match table.get(7)? {
+                4 | 8 | 16 => usize::from(table[7]),
+                _ => return None,
+            },
+        ),
+        _ => return None,
+    };
+    let frames = be_u32(table, 8)? as usize;
+    // The 1 MiB movie header limit fits at most two 4-bit sizes per byte.
+    // Bound even a fixed-size count before a worker materialises timestamps.
+    (frames > 0 && frames <= 2 * 1024 * 1024 && table.len() == 12 + (frames * bits).div_ceil(8))
+        .then_some(frames)
+}
+
+/// Parse all H.264/HEVC/AV1 video tracks from a `moov` box for pre-decode admission.
+pub fn admission_tracks(moov: &[u8]) -> Option<Vec<AdmissionTrack>> {
+    let top = boxes(moov)?;
+    let (movie_scale, movie_ticks) = header_timescale_duration(sole_child(&top, *b"mvhd")??)?;
+    if !time_scale_kept(movie_scale) || movie_ticks == 0 || child(&top, *b"mvex").is_some() {
+        return None;
+    }
+    let mut tracks = Vec::new();
+    for (_, trak) in top.iter().filter(|(kind, _)| kind == b"trak") {
+        let trak = boxes(trak)?;
+        if child(&trak, *b"trak").is_some() {
+            return None;
+        }
+        let mdia = boxes(sole_child(&trak, *b"mdia")??)?;
+        match sole_child(&mdia, *b"hdlr")??.get(8..12)? {
+            b"soun" => continue,
+            // Bound repeated sampling and grid calculation per clip.
+            b"vide" if tracks.len() < 16 => {}
+            _ => return None,
+        }
+        let (timescale, duration) = header_timescale_duration(sole_child(&mdia, *b"mdhd")??)?;
+        if !time_scale_kept(timescale) || duration == 0 {
+            return None;
+        }
+        let minf = boxes(sole_child(&mdia, *b"minf")??)?;
+        let stbl = boxes(sole_child(&minf, *b"stbl")??)?;
+        let stsd = sole_child(&stbl, *b"stsd")??;
+        let (width, height, _) = sample_entry_info(stsd)?;
+        if be_u32(stsd, 4)? != 1
+            || be_u32(stsd, 8)? as usize != stsd.len() - 8
+            || !matches!(
+                &stsd[12..16],
+                b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01"
+            )
+        {
+            return None;
+        }
+        let frames = sample_count(sole_child(&stbl, *b"stsz")?, sole_child(&stbl, *b"stz2")?)?;
+        let (samples, span, max_delta) = track_timing(
+            sole_child(&stbl, *b"stts")??,
+            sole_child(&stbl, *b"ctts")?,
+            frames,
+        )?;
+        let durations = [samples, span, duration];
+        let reorder = max_delta * MAX_REORDER_FRAMES;
+        if durations.iter().any(|d| d.abs_diff(samples) > reorder) {
+            return None;
+        }
+        if let Some(edts) = sole_child(&trak, *b"edts")? {
+            let (segment, start) = single_edit(sole_child(&boxes(edts)?, *b"elst")??)?;
+            // Muxers round the whole track to a movie tick. A cut, a rate
+            // change or several edits cannot be priced from whole-track FPS.
+            if segment == 0
+                || segment > movie_ticks
+                || u64::try_from(start).ok()? > reorder
+                || !durations.iter().any(|&ticks| {
+                    let scaled = u128::from(ticks) * u128::from(movie_scale);
+                    scaled.abs_diff(u128::from(segment) * u128::from(timescale))
+                        < u128::from(timescale)
+                })
+            {
+                return None;
+            }
+        } else if duration != samples && duration != span {
+            return None;
+        }
+        tracks.push(AdmissionTrack {
+            width,
+            height,
+            frames,
+            timescale,
+            durations,
+        });
+    }
+    (!tracks.is_empty()).then_some(tracks)
+}
+
 fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
     let top = boxes(moov)?;
     let (movie_timescale, movie_duration_ts) = header_timescale_duration(child(&top, *b"mvhd")?)?;
@@ -292,40 +472,28 @@ fn edit_list_is_whole_track(
     movie_timescale: u32,
     delta: u64,
 ) -> bool {
-    let Some(entries) = be_u32(elst, 4) else {
+    let Some((segment_duration, media_time)) = single_edit(elst) else {
         return false;
-    };
-    if entries != 1 {
-        return false;
-    }
-    // The rate is 16.16 fixed point: its integer part and its fraction.
-    let (segment_duration, media_time, rate, fraction) = match elst.first() {
-        Some(0) => match (
-            be_u32(elst, 8),
-            be_u32(elst, 12),
-            be_u16(elst, 16),
-            be_u16(elst, 18),
-        ) {
-            (Some(d), Some(t), Some(r), Some(f)) => (u64::from(d), i64::from(t as i32), r, f),
-            _ => return false,
-        },
-        Some(1) => match (
-            be_u64(elst, 8),
-            be_u64(elst, 16),
-            be_u16(elst, 24),
-            be_u16(elst, 26),
-        ) {
-            (Some(d), Some(t), Some(r), Some(f)) => (d, t as i64, r, f),
-            _ => return false,
-        },
-        _ => return false,
     };
     // The edit's duration is in the movie time scale, the track's in the media time scale.
     is_codec_reorder_delay(media_time, delta)
-        && rate == 1
-        && fraction == 0
         && u128::from(segment_duration) * u128::from(timescale)
             == u128::from(duration_ts) * u128::from(movie_timescale)
+}
+
+fn single_edit(elst: &[u8]) -> Option<(u64, i64)> {
+    if be_u32(elst, 4)? != 1 {
+        return None;
+    }
+    // The rate is 16.16 fixed point.
+    match *elst.first()? {
+        0 if be_u32(elst, 16)? == 1 << 16 => Some((
+            u64::from(be_u32(elst, 8)?),
+            i64::from(be_u32(elst, 12)? as i32),
+        )),
+        1 if be_u32(elst, 24)? == 1 << 16 => Some((be_u64(elst, 8)?, be_u64(elst, 16)? as i64)),
+        _ => None,
+    }
 }
 
 fn sample_entry_info(stsd: &[u8]) -> Option<(u32, u32, bool)> {
@@ -923,5 +1091,112 @@ mod tests {
             assert_eq!((info.width, info.height), (320, 240), "{label}");
             assert!(!info.single_h264_track, "{label}: expected hint disabled");
         }
+    }
+
+    fn admission_movie(codec: [u8; 4], side: u16, runs: Vec<(u32, u32)>) -> Vec<u8> {
+        let file = movie(8, 2, 12, side, side, Some(whole_track_edit(3000)), runs);
+        let mut moov = child(&boxes(&file).unwrap(), *b"moov").unwrap().to_vec();
+        let sample = moov.windows(4).position(|k| k == b"avc1").unwrap();
+        moov[sample..sample + 4].copy_from_slice(&codec);
+        // Constant-size samples require no per-sample array in the movie.
+        let sz = moov.windows(4).position(|k| k == b"stsz").unwrap();
+        moov[sz + 8..sz + 12].copy_from_slice(&1u32.to_be_bytes());
+        moov
+    }
+
+    #[test]
+    fn admission_parses_codecs_vfr_multitrack_and_reorder_rates() {
+        for codec in [*b"avc1", *b"avc3", *b"hvc1", *b"hev1", *b"av01"] {
+            for runs in [vec![(12, 2)], vec![(6, 1), (6, 3)]] {
+                let tracks = admission_tracks(&admission_movie(codec, 448, runs)).unwrap();
+                assert_eq!(tracks.len(), 1);
+                let t = tracks[0];
+                assert_eq!((t.width, t.height, t.frames), (448, 448, 12));
+                assert_eq!(t.frame_rates().collect::<Vec<_>>(), [4.0]);
+            }
+        }
+        let small = admission_movie(*b"avc1", 224, vec![(12, 2)]);
+        let large = admission_movie(*b"hvc1", 448, vec![(6, 1), (6, 3)]);
+        for (a, b, sides) in [
+            (&small, &large, [224u32, 448]),
+            (&large, &small, [448, 224]),
+        ] {
+            let mut combined = a.clone();
+            let track = boxed(*b"trak", child(&boxes(b).unwrap(), *b"trak").unwrap());
+            combined.extend_from_slice(&track);
+            let tracks = admission_tracks(&combined).unwrap();
+            assert_eq!(tracks.iter().map(|t| t.width).collect::<Vec<_>>(), sides);
+            for _ in 2..17 {
+                combined.extend_from_slice(&track);
+            }
+            assert!(admission_tracks(&combined).is_none());
+        }
+        let unknown = admission_movie(*b"xxxx", 224, vec![(12, 2)]);
+        let bad_trak = boxed(
+            *b"trak",
+            child(&boxes(&unknown).unwrap(), *b"trak").unwrap(),
+        );
+        let mut with_unknown = large;
+        with_unknown.extend_from_slice(&bad_trak);
+        assert!(admission_tracks(&with_unknown).is_none());
+        let mut tailed = admission_movie(*b"hev1", 448, vec![(6, 1), (6, 3)]);
+        let mdhd = tailed.windows(4).position(|k| k == b"mdhd").unwrap();
+        tailed[mdhd + 20..mdhd + 24].copy_from_slice(&28u32.to_be_bytes());
+        let tracks = admission_tracks(&tailed).unwrap();
+        assert_eq!(
+            tracks[0].frame_rates().collect::<Vec<_>>(),
+            [4.0, 12.0 / 3.5]
+        );
+    }
+
+    #[test]
+    fn admission_vfr_ctts_and_malformed_table_rejection() {
+        let table = |version, entries: &[u32]| {
+            let mut data = ((entries.len() / 2) as u32).to_be_bytes().to_vec();
+            data.extend(entries.iter().flat_map(|v| v.to_be_bytes()));
+            full(version, &data)
+        };
+        let times = table(0, &[2, 1, 1, 2]);
+        let u_ctts = table(0, &[1, 0, 2, 1]);
+        let s_ctts = table(1, &[1, u32::MAX, 2, 0]);
+        assert_eq!(track_timing(&times, Some(&u_ctts), 3), Some((4, 5, 2)));
+        assert_eq!(track_timing(&times, Some(&s_ctts), 3), Some((4, 5, 2)));
+        let bad_ctts = [
+            table(0, &[2, 1]),
+            table(0, &[4, 1]),
+            table(0, &[0, 1, 3, 1]),
+            table(2, &[3, 1]),
+        ];
+        assert!(bad_ctts
+            .iter()
+            .all(|b| track_timing(&times, Some(b), 3).is_none()));
+        assert_eq!(track_timing(&times[..times.len() - 1], None, 3), None);
+        let bad_runs = [
+            vec![],
+            vec![(12, 0)],
+            vec![(11, 2)],
+            vec![(6, 2), (0, 4)],
+            vec![(u32::MAX, u32::MAX)],
+        ];
+        for runs in bad_runs {
+            assert!(admission_tracks(&admission_movie(*b"av01", 448, runs)).is_none());
+        }
+        let moov = admission_movie(*b"hev1", 448, vec![(12, 2)]);
+        let corruptions = [
+            (*b"stsd", 8, 2u32),
+            (*b"stsz", 8, 0),
+            (*b"stsz", 12, u32::MAX),
+            (*b"stts", 8, 2),
+            (*b"elst", 12, 1500),
+            (*b"elst", 16, u32::MAX),
+            (*b"elst", 20, 0),
+        ];
+        for (name, offset, val) in corruptions {
+            let mut bad = moov.clone();
+            let start = bad.windows(4).position(|k| k == name).unwrap() + offset;
+            bad[start..start + 4].copy_from_slice(&val.to_be_bytes());
+            assert!(admission_tracks(&bad).is_none(), "{name:?} at {offset}");
+        }
+        assert!((0..moov.len()).all(|n| admission_tracks(&moov[..n]).is_none()));
     }
 }
