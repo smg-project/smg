@@ -11,7 +11,7 @@ use smg_worker::{
 };
 
 use super::{
-    tests::{prepared_ctx, regular_stage},
+    tests::{prepared_ctx, prompt_rows, regular_stage},
     *,
 };
 use crate::{
@@ -28,11 +28,20 @@ use crate::{
 const MODEL: &str = "test-model";
 
 fn grpc_worker(url: &str, pool: Option<&str>) -> Arc<dyn Worker> {
+    worker_on(url, pool, RuntimeType::Vllm, ConnectionMode::Grpc)
+}
+
+fn worker_on(
+    url: &str,
+    pool: Option<&str>,
+    runtime: RuntimeType,
+    connection: ConnectionMode,
+) -> Arc<dyn Worker> {
     let mut b = BasicWorkerBuilder::new(url)
         .model(ModelCard::new(MODEL))
         .worker_type(WorkerType::Regular)
-        .connection_mode(ConnectionMode::Grpc)
-        .runtime_type(RuntimeType::Vllm)
+        .connection_mode(connection)
+        .runtime_type(runtime)
         .health_config(no_health_check());
     if let Some(pool) = pool {
         b = b
@@ -92,6 +101,57 @@ async fn regular_grpc_selection_restricts_to_scoped_inference_pool_and_fails_clo
         extract_error_code_from_response(&err),
         "inference_pool_unavailable"
     );
+}
+
+#[tokio::test]
+async fn prompt_rows_need_a_direct_worker_in_the_scoped_inference_pool() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let direct = |url, pool| {
+        worker_on(
+            url,
+            Some(pool),
+            RuntimeType::TokenSpeed,
+            ConnectionMode::Zmq,
+        )
+    };
+    for worker in [
+        direct("ipc:///rows-a", "ml/pool-a"),
+        direct("ipc:///rows-b", "ml/pool-b"),
+        grpc_worker("grpc://127.0.0.1:9104", Some("ml/pool-b")),
+        grpc_worker("grpc://127.0.0.1:9105", Some("ml/pool-c")),
+    ] {
+        registry.register(worker).unwrap();
+    }
+    let stage = regular_stage(Arc::clone(&registry));
+    let scoped = |pool| {
+        let mut ctx = prompt_rows(&registry);
+        let key = InferencePoolKey::new("ml", pool).unwrap();
+        ctx.input.tenant_request_meta =
+            Some(scoped_meta(Arc::new(InferencePoolScope::new(key, None))));
+        ctx
+    };
+
+    let mut ctx = scoped("pool-b");
+    stage.execute(&mut ctx).await.unwrap();
+    let selected = ctx.state.workers.as_ref().unwrap().single().unwrap();
+    assert_eq!(selected.url(), "ipc:///rows-b");
+
+    for (pool, status, code) in [
+        (
+            "pool-c",
+            StatusCode::BAD_REQUEST,
+            "token_ids_logprob_rows_not_supported",
+        ),
+        (
+            "pool-empty",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inference_pool_unavailable",
+        ),
+    ] {
+        let err = stage.execute(&mut scoped(pool)).await.unwrap_err();
+        assert_eq!(err.status(), status, "{pool}");
+        assert_eq!(extract_error_code_from_response(&err), code, "{pool}");
+    }
 }
 
 #[tokio::test]

@@ -44,10 +44,7 @@ impl GenerateRequestBuildingStage {
             && !matches!(clients, ClientSelection::Single { client }
                 if client.is_zmq() && client.runtime_type() == RuntimeType::TokenSpeed)
         {
-            return Err(error::bad_request(
-                "token_ids_logprob_rows_not_supported",
-                "token_ids_logprob_rows requires a direct TokenSpeed ZMQ worker with prompt row support.",
-            ));
+            return Err(crate::routers::prompt_rows_not_supported());
         }
         if generate_request.return_prompt_token_ids
             || generate_request.token_ids_logprob_rows.is_some()
