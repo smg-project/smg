@@ -4218,14 +4218,28 @@ fn merged_fast_handover_resumes_both_automata_at_relative_offset() {
         ],
         &[Added::plain("<y0>".into(), 902)],
     );
-    let added_ids = |text: &str| -> Vec<u32> {
-        let units = enc.units(text, false, true);
+    #[derive(Debug, PartialEq)]
+    enum Seg<'t> {
+        Text(&'t str),
+        Added(u32),
+    }
+    fn segments<'t>(e: &NativeEncoder, text: &'t str) -> Vec<Seg<'t>> {
+        let units = e.units(text, false, true);
         units
             .as_slice()
             .iter()
-            .filter_map(|seg| match *seg {
-                Segment::Added(id) => Some(id),
-                Segment::Text(_) => None,
+            .map(|seg| match *seg {
+                Segment::Text(s) => Seg::Text(s),
+                Segment::Added(id) => Seg::Added(id),
+            })
+            .collect()
+    }
+    let added_ids = |text: &str| -> Vec<u32> {
+        segments(&enc, text)
+            .into_iter()
+            .filter_map(|seg| match seg {
+                Seg::Added(id) => Some(id),
+                Seg::Text(_) => None,
             })
             .collect()
     };
@@ -4236,9 +4250,15 @@ fn merged_fast_handover_resumes_both_automata_at_relative_offset() {
     assert_eq!(added_ids(&format!("{miss15}<n0><n1><r1>")), vec![259, 257]);
     assert_eq!(added_ids(&format!("{miss15}<<r1>")), vec![257]);
     assert_eq!(added_ids(&format!("{miss15}<<n1>")), vec![259]);
+    let with_cursor = format!("<z0>{miss15}<<r1><n1>");
     assert_eq!(
-        added_ids(&format!("<z0>{miss15}<<r1><n1>")),
-        vec![900, 257, 259]
+        segments(&enc, &with_cursor),
+        vec![
+            Seg::Added(900),
+            Seg::Text(&with_cursor[4..35]),
+            Seg::Added(257),
+            Seg::Added(259),
+        ]
     );
 
     // Late handover after a long plain prefix preserves the full text gap and exact literal IDs.
@@ -4249,6 +4269,10 @@ fn merged_fast_handover_resumes_both_automata_at_relative_offset() {
     );
     assert!(enc_late.merged_fast.is_some());
     let late = format!("{}{}<r><n>", "a".repeat(200), "<x".repeat(16));
+    assert_eq!(
+        segments(&enc_late, &late),
+        vec![Seg::Text(&late[..232]), Seg::Added(256), Seg::Added(258)]
+    );
     let mut want_late = vec![b'a' as u32; 200];
     for _ in 0..16 {
         want_late.extend_from_slice(&[b'<' as u32, b'x' as u32]);
