@@ -1053,7 +1053,9 @@ class Normalizer:
         tier, locality, main = admitted
         proto = common_pb2.KvCacheEvent(
             event_id=event_id,
-            removed=common_pb2.KvBlocksRemoved(tier=tier, locality=locality),
+            removed=common_pb2.KvBlocksRemoved(
+                block_hashes=event.block_hashes, tier=tier, locality=locality
+            ),
         )
         removed = proto.removed
         cache_level = _CACHE_LEVEL[tier]
@@ -1079,8 +1081,9 @@ class Normalizer:
             if not block_hashes:
                 self._drop("non_main_attention_group", event_id)
                 return None
-        # Cannot raise after a credit was taken: a hash with a credit is a forwarded store's.
-        removed.block_hashes.extend(block_hashes)
+            # Cannot raise after a credit was taken: the message already accepted every hash.
+            del removed.block_hashes[:]
+            removed.block_hashes.extend(block_hashes)
         if state is not None:
             if main and event.group_idx is not None and state.kindless_copies:
                 for block_hash in block_hashes:
