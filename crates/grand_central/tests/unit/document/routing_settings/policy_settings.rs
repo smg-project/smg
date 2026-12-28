@@ -299,6 +299,7 @@ fn a_hash_index_the_configuration_never_sweeps_keeps_its_size() {
             ttl_s: 180,
             max_size: 67_108_864,
             sweep_s: u32::MAX,
+            peer_reads: None,
         })
     );
     assert_eq!(validated(&document).err(), None);

@@ -516,6 +516,158 @@ fn host_tier_stream_scores_as_the_reference_and_predicts_the_engine_hit() {
     replayed.assert_coverage();
 }
 
+#[test]
+fn salted_mock_events_match_engine_cached_blocks_under_namespace_seed() {
+    use std::time::Duration;
+
+    use engine_servicer::kv_wire::{Normalizer, WireBatch};
+    use engine_zmq_client::codec::TrailingTolerant;
+    use futures::StreamExt;
+    use kv_index::salt::namespaced_request_content_hashes;
+    use mock_worker::{
+        engine::{Engine, EngineParams, GenEvent, NewRequest},
+        kv_zmq::{encode_batch, Wire},
+    };
+    use tokio::{runtime::Builder, sync::mpsc, time::timeout};
+
+    let block_size = mock_streams::BLOCK;
+    let prompt_a: Vec<u32> = (10_000..10_068).collect();
+    let prompt_b: Vec<u32> = (20_000..20_068).collect();
+    let runtime = Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("current-thread runtime");
+
+    for wire in [Wire::Vllm, Wire::Sglang] {
+        let worker = format!("zmq://salted-{wire:?}");
+        runtime.block_on(async {
+            let params = EngineParams {
+                kv_capacity_tokens: 256 * block_size as u64,
+                block_size: block_size as u32,
+                max_running: 4,
+                kv_broadcast_capacity: 256,
+                ..Default::default()
+            };
+            let engine = Engine::spawn_named(params, worker.clone(), false);
+            let mut kv = engine.subscribe_kv(0);
+            let mut normalizer = Normalizer::new();
+            let mut event_id = 0u64;
+            let mut received = 0u64;
+            let mut seq = 0u64;
+            let mut pair = Pair::new();
+            pair.add_worker(&worker);
+
+            let run = |engine: &Engine, id: &str, prompt: &[u32], salt: Option<&str>| {
+                let (tx, rx) = mpsc::unbounded_channel();
+                engine.submit_salted(
+                    NewRequest {
+                        request_id: id.to_string(),
+                        prompt_token_ids: prompt.to_vec(),
+                        max_new: 1,
+                        choice: 0,
+                        events: tx,
+                    },
+                    salt.map(str::to_string),
+                );
+                rx
+            };
+
+            let score = |pair: &Pair, prompt: &[u32], salt: Option<&str>| -> u32 {
+                let hashes = namespaced_request_content_hashes(prompt, block_size, None, salt);
+                let ref_score = pair.backends[0]
+                    .scores(&hashes, false)
+                    .get(&worker)
+                    .copied()
+                    .unwrap_or(0);
+                let chain_score = pair.backends[1]
+                    .scores(&hashes, false)
+                    .get(&worker)
+                    .copied()
+                    .unwrap_or(0);
+                assert_eq!(ref_score, chain_score, "{wire:?} salt={salt:?}");
+                chain_score
+            };
+
+            let steps: &[(&str, &[u32], Option<&str>, u32)] = &[
+                ("a-cold", &prompt_a, Some("tenant-a"), 0),
+                ("a-warm", &prompt_a, Some("tenant-a"), 64),
+                ("b-cold", &prompt_a, Some("tenant-b"), 0),
+                ("plain-b-cold", &prompt_b, None, 0),
+                ("plain-b-warm", &prompt_b, None, 64),
+                ("plain-a-cold", &prompt_a, None, 0),
+                ("empty-a-warm", &prompt_a, Some(""), 64),
+            ];
+
+            for &(id, prompt, salt, want_cached) in steps {
+                let mut rx = run(&engine, id, prompt, salt);
+                let mut cached = None;
+                while let Some(ev) = timeout(Duration::from_secs(60), rx.recv())
+                    .await
+                    .expect("engine completes")
+                {
+                    if let GenEvent::Done { cached_tokens, .. } = ev {
+                        cached = Some(cached_tokens);
+                        break;
+                    }
+                }
+                assert_eq!(cached, Some(want_cached), "{wire:?} {id}");
+
+                let target = u64::try_from(engine.load().num_kv_batches).unwrap_or(0);
+                while received < target {
+                    let batch = timeout(Duration::from_secs(60), kv.next())
+                        .await
+                        .expect("kv batch")
+                        .expect("open")
+                        .expect("ok");
+                    received = batch.sequence_number;
+                    let bytes = encode_batch(&batch, None, wire, &[]);
+                    let decoded = rmp_serde::from_slice::<TrailingTolerant<WireBatch>>(&bytes)
+                        .expect("wire batch")
+                        .0;
+                    let norm = normalizer.normalize_batch(decoded, seq, &mut event_id);
+                    seq += 1;
+                    pair.apply(&worker, &norm);
+                }
+
+                match id {
+                    "a-cold" => {
+                        assert_eq!(score(&pair, &prompt_a, Some("tenant-a")), 4, "{wire:?}");
+                        assert_eq!(score(&pair, &prompt_a, None), 0, "{wire:?}");
+                        assert_eq!(score(&pair, &prompt_a, Some("tenant-b")), 0, "{wire:?}");
+                    }
+                    "b-cold" => {
+                        assert_eq!(score(&pair, &prompt_a, Some("tenant-a")), 4, "{wire:?}");
+                        assert_eq!(score(&pair, &prompt_a, Some("tenant-b")), 4, "{wire:?}");
+                        assert_eq!(score(&pair, &prompt_a, None), 0, "{wire:?}");
+                    }
+                    "plain-b-cold" => {
+                        assert_eq!(score(&pair, &prompt_b, None), 4, "{wire:?}");
+                        assert_eq!(score(&pair, &prompt_b, Some("")), 4, "{wire:?}");
+                        assert_eq!(score(&pair, &prompt_b, Some("tenant-a")), 0, "{wire:?}");
+                    }
+                    "plain-a-cold" => {
+                        assert_eq!(score(&pair, &prompt_a, None), 4, "{wire:?}");
+                        assert_eq!(score(&pair, &prompt_a, Some("tenant-a")), 4, "{wire:?}");
+                        assert_eq!(score(&pair, &prompt_a, Some("tenant-b")), 4, "{wire:?}");
+                    }
+                    _ => {}
+                }
+            }
+
+            assert_eq!(normalizer.counts().dropped, [0; 9], "{wire:?}");
+            let queries = vec![
+                namespaced_request_content_hashes(&prompt_a, block_size, None, Some("tenant-a")),
+                namespaced_request_content_hashes(&prompt_a, block_size, None, Some("tenant-b")),
+                compute_request_content_hashes(&prompt_a, block_size),
+                compute_request_content_hashes(&prompt_b, block_size),
+                namespaced_request_content_hashes(&prompt_b, block_size, None, Some("tenant-a")),
+            ];
+            pair.check(&queries, &format!("salted-{wire:?}"));
+        });
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {

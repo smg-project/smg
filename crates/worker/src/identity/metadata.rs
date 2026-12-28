@@ -7,6 +7,7 @@ use crate::{
         endpoint::Scheme,
         error::{WorkerError, WorkerResult},
     },
+    labels::PeerPrefix,
     model_card::ModelCard,
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
@@ -80,6 +81,8 @@ pub struct WorkerMetadata {
     /// pair placement asks the decode workers of the model for it on every
     /// request, so nothing on a request path looks a label up.
     pub running_window: Option<u16>,
+    /// The peer the labels name, parsed once at construction: a request's path reads it.
+    pub peer_prefix: Option<PeerPrefix>,
     /// Effective bootstrap port for PD/EPD mode: the explicitly configured
     /// `spec.bootstrap_port`, else a non-zero `disaggregation_bootstrap_port`
     /// label on `Prefill` / `Encode` workers. Resolved once at construction so

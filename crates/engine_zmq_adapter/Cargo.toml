@@ -18,6 +18,7 @@ smg-grpc-client.workspace = true
 llm-tokenizer.workspace = true
 openai-protocol.workspace = true
 
+base64 = "0.23"
 bytes.workspace = true
 half.workspace = true
 lru.workspace = true

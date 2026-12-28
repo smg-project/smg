@@ -1,3 +1,5 @@
+use tokio::sync::{mpsc, oneshot};
+
 use super::*;
 
 #[test]
@@ -347,13 +349,103 @@ fn the_encoders_copy_takes_the_ids_and_media_without_copying_them() {
     assert_eq!(original.kv_transfer_params_json.as_deref(), Some("{}"));
 }
 
+fn frame_vllm(resp: &vllm::GenerateResponse) -> bytes::Bytes {
+    use prost::Message as _;
+    let payload = resp.encode_to_vec();
+    let mut framed = Vec::with_capacity(5 + payload.len());
+    framed.push(0);
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&payload);
+    bytes::Bytes::from(framed)
+}
+
+async fn start_vllm_encoder(
+    reply: vllm::GenerateResponse,
+) -> (
+    String,
+    mpsc::UnboundedSender<()>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use smg_grpc_client::h2;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("grpc://{}", listener.local_addr().expect("addr"));
+    let (drop_tx, mut drop_rx) = mpsc::unbounded_channel::<()>();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only vllm encoder peer")]
+    let task = tokio::spawn(async move {
+        let framed = frame_vllm(&reply);
+        loop {
+            let io = tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((io, _)) => io,
+                    Err(_) => break,
+                },
+            };
+            let Ok(mut conn) = h2::server::handshake(io).await else {
+                continue;
+            };
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => return,
+                    Some(()) = drop_rx.recv() => break,
+                    next = conn.accept() => {
+                        let Some(Ok((_req, mut respond))) = next else { break };
+                        let head = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("response");
+                        let mut send = respond.send_response(head, false).expect("headers");
+                        send.send_data(framed.clone(), false).expect("data");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("trailers");
+                    }
+                }
+            }
+        }
+    });
+    (url, drop_tx, stop_tx, task)
+}
+
+fn complete_reply(
+    tokens: Vec<u32>,
+    hash: &str,
+    offset: u32,
+    length: u32,
+    port: u16,
+) -> vllm::GenerateResponse {
+    vllm::GenerateResponse {
+        response: Some(vllm::generate_response::Response::Complete(
+            vllm::GenerateComplete {
+                finish_reason: "stop".into(),
+                media_identity: Some(vllm::MediaIdentity {
+                    prompt_token_ids: tokens,
+                    mm_inputs: Some(vllm::MultimodalInputs {
+                        mm_hashes: vec![hash.into()],
+                        mm_placeholders: vec![vllm::PlaceholderRange { offset, length }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ec_transfer_params_json: Some(
+                    json!({ hash: { "peer_host": "127.0.0.1", "peer_port": port } }).to_string(),
+                ),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
 #[tokio::test]
 async fn push_encoder_redial_decoded_completion_clears_transport_failure_including_fanout() {
     use std::time::Duration;
 
-    use bytes::Bytes;
-    use prost::Message as _;
-    use smg_grpc_client::{common_proto::Modality, h2};
+    use smg_grpc_client::common_proto::Modality;
     use smg_worker::{
         health::{
             circuit_breaker::{CircuitBreakerConfig, CircuitState},
@@ -362,70 +454,8 @@ async fn push_encoder_redial_decoded_completion_clears_transport_failure_includi
         runtime::StallReason,
         worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
     };
-    use tokio::sync::{mpsc, oneshot};
 
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
-
-    fn frame_vllm(resp: &vllm::GenerateResponse) -> Bytes {
-        let payload = resp.encode_to_vec();
-        let mut framed = Vec::with_capacity(5 + payload.len());
-        framed.push(0);
-        framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        framed.extend_from_slice(&payload);
-        Bytes::from(framed)
-    }
-
-    async fn start_vllm_encoder(
-        reply: vllm::GenerateResponse,
-    ) -> (
-        String,
-        mpsc::UnboundedSender<()>,
-        oneshot::Sender<()>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let url = format!("grpc://{}", listener.local_addr().expect("addr"));
-        let (drop_tx, mut drop_rx) = mpsc::unbounded_channel::<()>();
-        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-        #[expect(clippy::disallowed_methods, reason = "test-only vllm encoder peer")]
-        let task = tokio::spawn(async move {
-            let framed = frame_vllm(&reply);
-            loop {
-                let io = tokio::select! {
-                    _ = &mut stop_rx => break,
-                    accepted = listener.accept() => match accepted {
-                        Ok((io, _)) => io,
-                        Err(_) => break,
-                    },
-                };
-                let Ok(mut conn) = h2::server::handshake(io).await else {
-                    continue;
-                };
-                loop {
-                    tokio::select! {
-                        _ = &mut stop_rx => return,
-                        Some(()) = drop_rx.recv() => break,
-                        next = conn.accept() => {
-                            let Some(Ok((_req, mut respond))) = next else { break };
-                            let head = http::Response::builder()
-                                .status(200)
-                                .header("content-type", "application/grpc")
-                                .body(())
-                                .expect("response");
-                            let mut send = respond.send_response(head, false).expect("headers");
-                            send.send_data(framed.clone(), false).expect("data");
-                            let mut trailers = http::HeaderMap::new();
-                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-                            send.send_trailers(trailers).expect("trailers");
-                        }
-                    }
-                }
-            }
-        });
-        (url, drop_tx, stop_tx, task)
-    }
 
     fn encoder_worker(url: &str) -> Arc<dyn Worker> {
         Arc::new(
@@ -444,36 +474,6 @@ async fn push_encoder_redial_decoded_completion_clears_transport_failure_includi
                 })
                 .build(),
         )
-    }
-
-    fn complete_reply(
-        tokens: Vec<u32>,
-        hash: &str,
-        offset: u32,
-        length: u32,
-        port: u16,
-    ) -> vllm::GenerateResponse {
-        vllm::GenerateResponse {
-            response: Some(vllm::generate_response::Response::Complete(
-                vllm::GenerateComplete {
-                    finish_reason: "stop".into(),
-                    media_identity: Some(vllm::MediaIdentity {
-                        prompt_token_ids: tokens,
-                        mm_inputs: Some(vllm::MultimodalInputs {
-                            mm_hashes: vec![hash.into()],
-                            mm_placeholders: vec![vllm::PlaceholderRange { offset, length }],
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                    ec_transfer_params_json: Some(
-                        json!({ hash: { "peer_host": "127.0.0.1", "peer_port": port } })
-                            .to_string(),
-                    ),
-                    ..Default::default()
-                },
-            )),
-        }
     }
 
     async fn wait_for_pending(rt: &smg_worker::runtime::WorkerRuntime) {
@@ -660,4 +660,167 @@ async fn push_encoder_redial_decoded_completion_clears_transport_failure_includi
     let _ = stop_b.send(());
     let _ = peer_a.await;
     let _ = peer_b.await;
+}
+
+#[tokio::test]
+async fn push_encode_counts_single_and_fanout_dispatches_and_skips_unconnected_encoders() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_grpc_client::common_proto::Modality;
+    use smg_worker::worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType};
+
+    use crate::{
+        observability::metrics::test_support::worker_requests_total,
+        routers::grpc::backend_client::BasicWorkerBuilder,
+    };
+
+    const MODEL: &str = "push-encode-counter-model";
+    let push_req = |id: &str, input_ids: Vec<u32>, images: usize| {
+        ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+            request_id: id.into(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    input_ids,
+                    ..Default::default()
+                },
+            )),
+            media_refs: (images > 0).then(|| vllm::MediaRefs {
+                items: (0..images)
+                    .map(|_| vllm::MediaRef {
+                        modality: Modality::Image as i32,
+                        ..Default::default()
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
+        }))
+    };
+
+    let (url_a, _drop_a, stop_a, peer_a) =
+        start_vllm_encoder(complete_reply(vec![1, 100, 101, 2, 3], "ha", 1, 2, 9001)).await;
+    let (url_b, _drop_b, stop_b, peer_b) =
+        start_vllm_encoder(complete_reply(vec![1, 2, 200, 201, 3], "hb", 2, 2, 9002)).await;
+    let (url_err, _drop_err, stop_err, peer_err) = start_vllm_encoder(vllm::GenerateResponse {
+        response: Some(vllm::generate_response::Response::Complete(
+            vllm::GenerateComplete {
+                finish_reason: "error".into(),
+                ..Default::default()
+            },
+        )),
+    })
+    .await;
+
+    let make_encoder = |url: &str, mode: ConnectionMode| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Encode)
+                .connection_mode(mode)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new(MODEL))
+                .label("ec_connector", "ECCPUConnector")
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let enc_a = make_encoder(&url_a, ConnectionMode::Grpc);
+    let enc_b = make_encoder(&url_b, ConnectionMode::Grpc);
+    let enc_err = make_encoder(&url_err, ConnectionMode::Grpc);
+    let unconnected = make_encoder("http://push-unconnected:30000", ConnectionMode::Http);
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let guard = metrics::set_default_local_recorder(&recorder);
+
+    PushEncodePlan {
+        encoder: Arc::clone(&enc_a),
+        destination: None,
+        fanout: None,
+    }
+    .encode(
+        &mut push_req("push-single", vec![1, 99, 2, 3], 1),
+        CountAtSend::default(),
+    )
+    .await
+    .expect("single push encode succeeds");
+
+    PushEncodePlan {
+        encoder: Arc::clone(&enc_a),
+        destination: None,
+        fanout: Some(ImageFanout {
+            anchor: 99,
+            assignments: vec![
+                EncodeWorkerAssignment {
+                    item_index: 0,
+                    worker: Arc::clone(&enc_a),
+                },
+                EncodeWorkerAssignment {
+                    item_index: 1,
+                    worker: Arc::clone(&enc_b),
+                },
+            ],
+        }),
+    }
+    .encode(
+        &mut push_req("push-fanout", vec![1, 99, 2, 99, 3], 2),
+        CountAtSend::default(),
+    )
+    .await
+    .expect("fanout push encode succeeds");
+
+    let err_res = PushEncodePlan {
+        encoder: Arc::clone(&enc_err),
+        destination: None,
+        fanout: None,
+    }
+    .encode(
+        &mut push_req("push-error", vec![1, 99, 2], 1),
+        CountAtSend::default(),
+    )
+    .await;
+    assert!(err_res.is_err(), "error reply from push encoder must fail");
+
+    let unconn_res = PushEncodePlan {
+        encoder: Arc::clone(&unconnected),
+        destination: None,
+        fanout: None,
+    }
+    .encode(
+        &mut push_req("push-unconn", vec![1, 99, 2], 0),
+        CountAtSend::default(),
+    )
+    .await;
+    assert!(unconn_res.is_err(), "unconnected push encoder must fail");
+
+    let rendered = handle.render();
+    drop(guard);
+
+    assert_eq!(
+        worker_requests_total(&rendered, enc_a.url(), MODEL),
+        2,
+        "enc_a must count 1 single-E + 1 fanout push:\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, enc_b.url(), MODEL),
+        1,
+        "enc_b must count 1 fanout push:\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, enc_err.url(), MODEL),
+        1,
+        "enc_err must still count a dispatched push RPC that completes with finish_reason=error:\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, unconnected.url(), MODEL),
+        0,
+        "unconnected push encoder must stay zero:\n{rendered}"
+    );
+
+    let _ = stop_a.send(());
+    let _ = stop_b.send(());
+    let _ = stop_err.send(());
+    let _ = peer_a.await;
+    let _ = peer_b.await;
+    let _ = peer_err.await;
 }

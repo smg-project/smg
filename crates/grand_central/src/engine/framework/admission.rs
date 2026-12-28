@@ -641,6 +641,7 @@ pub(crate) struct LoadLimits {
     queue_pools: u8,
     request_pools: u8,
     queue_rules: u64,
+    request_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
@@ -684,12 +685,15 @@ impl LoadLimits {
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
-        let (mut request_pools, mut report_rules) = (0, 0);
+        let (mut request_pools, mut request_rules, mut report_rules) = (0, 0, 0);
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
             if rule.reads_request() {
                 request_pools |= pool;
+                if !rule.reads_sends() {
+                    request_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
+                }
             }
             if rule.reads_report() && !rule.reads_sends() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
@@ -727,6 +731,7 @@ impl LoadLimits {
             queue_pools,
             request_pools,
             queue_rules,
+            request_rules,
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
@@ -1006,6 +1011,21 @@ impl LoadLimits {
 
     fn sizing(&self, pool: usize) -> Option<&Sizing> {
         self.pools.get(pool).and_then(|room| room.sizing.as_deref())
+    }
+
+    /// Masks `over` to queue rules plus active report-only `request.*` rules, preserving the
+    /// no-report bypass when unreported or under `hear_no_report`.
+    #[inline(always)]
+    pub(super) fn usable_word(&self, over: u64) -> u64 {
+        if self.request_rules == 0 {
+            return over & self.queue_rules;
+        }
+        let keep = if over & UNREPORTED != 0 || self.hears_no_report() {
+            !self.report_rules
+        } else {
+            !0
+        };
+        over & (self.queue_rules | (self.request_rules & keep))
     }
 
     fn sized_pool(&self, pool: usize) -> bool {
@@ -1687,7 +1707,7 @@ type Key = (WorkerId, u16);
 
 /// Panic payloads caught under `kept`; declare before the `kept` guard so destructors run unlocked.
 #[derive(Default)]
-pub(super) struct DeferredPayloads {
+pub(crate) struct DeferredPayloads {
     pub(super) payloads: Vec<Box<dyn Any + Send>>,
     pub(super) faults: u64,
 }
@@ -1707,13 +1727,13 @@ thread_local! {
 }
 
 /// Defers `Worker::load` panic payloads caught under `kept`; declare before `kept.lock()`.
-pub(super) struct LoadDefer<'a> {
+pub(crate) struct LoadDefer<'a> {
     active: bool,
     sink: &'a mut DeferredPayloads,
 }
 
 impl<'a> LoadDefer<'a> {
-    pub(super) fn enter(sink: &'a mut DeferredPayloads) -> Self {
+    pub(crate) fn enter(sink: &'a mut DeferredPayloads) -> Self {
         let active = LOAD_DEFER
             .try_with(|s| {
                 let (d, l) = s.get();
