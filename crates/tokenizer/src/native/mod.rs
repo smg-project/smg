@@ -327,6 +327,8 @@ struct Walks {
 #[cfg(test)]
 thread_local! {
     static WALKS: Cell<Walks> = const { Cell::new(Walks::NONE_YET) };
+    static CASED_ASCII_UNITS: Cell<usize> = const { Cell::new(0) };
+    static CASED_GENERAL_UNITS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -3716,6 +3718,52 @@ impl NativeEncoder {
 
     #[inline(never)]
     #[expect(clippy::too_many_arguments)]
+    fn encode_single_stage_cased_ascii(
+        &self,
+        model: Option<&ModelWrapper>,
+        stage: &Stage,
+        lean: pattern::CasedAscii<'_>,
+        text: &str,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        CASED_ASCII_UNITS.with(|n| n.set(n.get() + 1));
+        let gaps = matches!(stage.pieces.walk(), Walk::Apart { gaps: true, .. });
+        let mut cursor = 0;
+        let mut fallback = None;
+        lean.for_each_match(
+            text,
+            #[inline(always)]
+            |start, end| {
+                if gaps && cursor < start {
+                    if let Err(declined) =
+                        self.tokenize_gap(model, text, cursor..start, mapped, ids, cache)
+                    {
+                        fallback = Some(declined);
+                    }
+                }
+                if let Err(declined) =
+                    self.tokenize_piece_at_folded(model, text, start..end, mapped, ids, cache)
+                {
+                    fallback = Some(declined);
+                }
+                cursor = end;
+            },
+        );
+        if gaps && cursor < text.len() {
+            if let Err(declined) =
+                self.tokenize_piece_at_folded(model, text, cursor..text.len(), mapped, ids, cache)
+            {
+                fallback = Some(declined);
+            }
+        }
+        fallback.map_or(Ok(()), Err)
+    }
+
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
     fn encode_single_stage<const ASCII: bool>(
         &self,
         model: Option<&ModelWrapper>,
@@ -3731,6 +3779,10 @@ impl NativeEncoder {
         if ASCII && !stage.pattern.has_lean_scan() {
             if let Some(blocks) = stage.pattern.by_cased_blocks(text) {
                 return self.encode_unit_by_blocks(model, blocks, text, words, mapped, ids, cache);
+            }
+            if let Some(lean) = stage.pattern.cased_ascii() {
+                return self
+                    .encode_single_stage_cased_ascii(model, stage, lean, text, mapped, ids, cache);
             }
             return self
                 .encode_single_stage::<false>(model, stage, text, words, mapped, ids, cache);

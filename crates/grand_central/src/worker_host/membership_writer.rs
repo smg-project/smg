@@ -212,7 +212,7 @@ fn asks_events(facts: &WorkerFacts, engine: &Engine) -> bool {
             .is_some_and(|model| engine.needs_for(model, phase_of(facts.role)).events)
 }
 
-const fn phase_of(role: Role) -> Phase {
+pub(super) const fn phase_of(role: Role) -> Phase {
     match role {
         Role::Single => Phase::Single,
         Role::Prefill => Phase::Prefill,

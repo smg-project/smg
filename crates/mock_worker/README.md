@@ -56,7 +56,17 @@ Two modes:
   and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
   realistic answers always return one choice)
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
-  message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
+  message, or the `message_start` … `message_stop` event stream (no `[DONE]`).
+  On a realistic worker, ending a generation response early on any of the four
+  routes — a client dropping a streamed body or disconnecting before a
+  non-streamed answer, or an injected `after_tokens` failure cutting the answer
+  — aborts the request on the engine at once under its engine id (including
+  while the engine is paused), freeing its slot and KV references immediately
+  and updating `/v1/loads` before the next pass. A request that finishes
+  normally sends no abort. Known limits: engines that let an aborted running
+  request run one more decode pass (such as SGLang's
+  `Scheduler.abort_request`) or delay route-level aborts are not modeled, and
+  a bare gRPC stream drop without an `Abort` RPC is unchanged.
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
 - `GET /model_info` · `/get_model_info` → the model path (the model id) and
   `is_generation: true`, which the gateway keeps as labels of the worker
@@ -111,15 +121,16 @@ and SGLang wires, with `disaggregation_transfer_backend` mooncake, and
 `kv_role` behind `kv_connector` MooncakeConnector on the vLLM one, whose info
 is a struct of named fields the admin API's info patch sets by name: the mock
 moves no KV cache and names Mooncake as its transport on every wire). On the
-TokenSpeed wire a `shm_namespace_id` or `cache_trace_epochs` the info patch
-states is answered in the scheduler map of the server info too, and a
+TokenSpeed wire a `shm_namespace_id`, `cache_trace_epochs`,
+`peer_prefix_identity` or `peer_prefix_endpoints` the info patch states is
+answered in the scheduler map of the server info too, and a
 `constrained_decoding` text in the field of that name, spelled as the patch
 spells it (`requested` and `always` are the policies a gateway accepts),
-where the gateway reads the three; each stays in the server args. Epochs
-stated as a text (an entry of the library's `Config::server_args` is always
-one) enter the scheduler map as a list where the text is a JSON array of
-strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any other
-text stays a text there, and the gateway makes no label of it. The
+where the gateway reads them; each stays in the server args. Epochs or peer
+endpoints stated as a text (an entry of the library's `Config::server_args`
+is always one) enter the scheduler map as a list where the text is a JSON
+array of strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any
+other text stays a text there, and the gateway makes no label of it. The
 encode role (`--worker-type encode`) is the TokenSpeed, vLLM and SGLang
 wires'. On each of them an admitted request's media count in the admin API's
 `encode_references` by modality (`image`, `video`, `audio`), and
@@ -329,14 +340,37 @@ scripted answer reports `prefill_stats` on its first output by the same rule:
 `num_prompt_tokens` from `"prompt_tokens"` or the request prompt,
 `num_cached_tokens` from `"cached_tokens"`, and `num_computed_tokens` as the
 saturating difference (or `0` when it has no output tokens and finishes with
-`abort` or `error`).
+`abort` or `error`). A realistic ZMQ rank (including a prefill rank under
+`--prefill-engine true`) keys its prefix cache by the request's `cache_salt` as
+opaque bytes and stamps it on stored KV events; no salt and an empty salt share
+the unsalted cache, and `POST /admin/truth/{worker}` queries the unsalted
+cache.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
 of one message per token;
 `GET /admin/zmq/zmq:<index>` reads what the rank pushed since it connected,
 the messages that carried request outputs and the outputs in them
-(cumulative; a reset does not clear them). A rank waits for the frontend to
+(cumulative; a reset does not clear them). A frontend `Abort` frame cancels
+each live request's forwarder, drops its outputs still waiting under
+`--zmq-step-ms`, ends it in a canned rank's open-request count, and — for a
+non-scripted realistic request — aborts it on the simulated engine at once
+(including while paused, or stopping submission during `--zmq-add-delay-ms`).
+Matching vLLM's `EngineCore.abort_requests`, a frontend abort publishes no
+`Abort` output and no `finished_requests` entry on the wire (and ignores
+unknown, already-finished, and repeated ids); a terminal that left before the
+abort stays the only one. Engine-decided aborts (an `Add` refused during
+shutdown, or an internal `Engine::abort`) still publish one `Abort` terminal
+output. Scheduler-driven terminal batches (normal finishes on realistic, canned,
+and prefill short-circuit ranks, and scripted answers ending with `stop`,
+`length`, or `error`) carry `EngineCoreOutputs.finished_requests` only when the
+startup handshake named a `coordinator_output` without
+`data_parallel_external_lb: true`, matching vLLM's `include_finished_set` rule
+(so this repository's default frontend handshake omits the field).
+Engine-decided finishes outside a scheduler step (an `Add` refused while
+stopping, a script error on `Add`, an internal `Engine::abort`, or a scripted
+`abort`) always carry `finished_requests`, matching vLLM's
+`_send_finish_outputs_to_client`. A rank waits for the frontend to
 bind its handshake endpoint in three rounds of 30 s, each round it misses
 logged (a gateway binds the handshake of a worker it was started with at that
 worker's first health probe, up to one check interval after its own start),
@@ -389,7 +423,12 @@ experiments against it transfer to engines:
   and a sequence cap (`--max-running`, 256). Running requests go first, each
   taking one decode token or a prefill chunk; then, unless a running request
   was preempted in this pass (matching vLLM's scheduler), the queue is admitted
-  FCFS while budget and KV room remain. A queued request whose client has gone
+  FCFS while budget and KV room remain. Between passes the engine handles
+  every message that has arrived (a cold-shape hold and the pass it precedes
+  count as one pass), and if it is then idle (nothing running, nothing
+  waiting, no reset pending) it runs no pass and waits for the next message,
+  so a stale abort or publisher restart on an idle engine leaves
+  `gen_throughput` and the other averages unchanged. A queued request whose client has gone
   (its stream closed with no abort) leaves the queue at the next pass, without
   a prefill, as a running one does. With `--prefill-first true` (SGLang) a pass
   that contains prefill runs prefill only. Adding `--prefill-plan-ahead true`
@@ -415,12 +454,17 @@ experiments against it transfer to engines:
   hit on an idle block references it again.
 - **KV events** (`SubscribeKvEvents`) — per request within a pass, `Removed`
   for the blocks evicted by its allocation, then one `Stored` per contiguous
-  run of blocks it completed (parent-chained, with token ids). `Removed` fires
-  only when the last copy of a hash leaves the pool, `Stored` only when a hash
-  first appears; completion and preemption emit nothing. Every event of a pass
-  becomes visible at the pass end, so a request arriving mid-pass cannot see
-  that pass's blocks. A reset (`POST /admin/reset`) publishes
-  `AllBlocksCleared`.
+  run of blocks it completed (parent-chained, with token ids). Prompt blocks
+  store in the prefill pass that finishes them; a block completed by an output
+  token (including the first output token) is registered and stored by the next
+  pass that computes a token for the same request, and a block completed by a
+  request's last output token (or before an abort or disconnect) is never
+  stored, while one still unstored at a preemption is dropped and computed
+  again on resume, where the resumed prefill stores it. `Removed` fires only
+  when the last copy of a hash leaves the pool, `Stored` only when a hash first
+  appears; completion and preemption emit nothing. Every event of a pass becomes
+  visible at the pass end, so a request arriving mid-pass cannot see that pass's
+  blocks. A reset (`POST /admin/reset`) publishes `AllBlocksCleared`.
 - **timing** — `--timing polynomial` (default) uses AISimulate's baseline:
   prefill `16.50142 + 1.518344e-2·T + 4.209989e-7·T²` ms over the uncached
   tokens `T` of the pass, decode `max(1, 5.74 + 54.01·u − 25.74·u²)` ms over
@@ -460,7 +504,8 @@ experiments against it transfer to engines:
   the complete prompt token sequence, including its partial last block. Equal
   token inputs then produce equal output regardless of transport request ID,
   worker placement, cache warmth, or preemption. Repeated prompts can share
-  decode blocks too. Request IDs still identify cancellation and records.
+  decode blocks too (stored on the next pass for that request, never for the
+  last output token). Request IDs still identify cancellation and records.
   The default `request-id` mode preserves existing stress workloads. This option
   applies to the realistic engine; canned and scripted responses are unchanged.
   Synthetic output remains in the existing token range 100–30099. Where
@@ -510,7 +555,7 @@ experiments against it transfer to engines:
 | `--prefill-engine` | false | a gRPC prefill worker or ZMQ prefill rank runs each prompt on its engine as a request of no output, so the engine's prefix cache, its request records, its KV events and its load record see the prompt, and the prompt side's completion carries the engine's cached count once the prompt is prefilled (on ZMQ, one terminal output carrying `prefill_stats` and scheduling events); such a worker runs its engine's passes, so it takes `--worker-kv-tokens`, `--worker-pass-time-scale` and `--global-l3-blocks` as a generating worker does; `false` answers without the engine (below) |
 | `--kv-events-zmq-base-port` | off | ZMQ KV-event publishers on vLLM's or SGLang's wire; requires `--prefix-cache true`; alone uses stride-2 (`base+2i` PUB, `base+2i+1` ROUTER) (below) |
 | `--kv-events-zmq-replay-base-port` | off | paired with `--kv-events-zmq-base-port`, switches to contiguous DP layout (`pub_base+i` PUB, `replay_base+i` ROUTER) matching `engine_servicer` (below) |
-| `--kv-cache-groups` | `full_attention` | the KV cache groups a realistic engine publishes, `kind[:window],...`, one to eight of `full_attention`, `mla_attention`, `sink_full_attention`, `sliding_window:<tokens>`, `sliding_window_mla:<tokens>` and `mamba` (at most one of them one of the three main-attention kinds, at any index, and a model without one starts with a window kind; a window kind with its window, the others without): every group's events carry its index, kind and window, a window group stores only the window tail ending at the prompt's aligned replay boundary and a Mamba group the one state block there (vLLM 0.31.0's default retention), a sparse store's `token_ids` on the vLLM wire spanning the whole step as the engine writes it, and an eviction is published once per group, every group's in one batch from the mock's one pool where the engine's per-group pools may stagger them; one main-attention group only on the SGLang wire. The gRPC stream carries every group's events unfiltered (a servicer's relay forwards every group, a sparse group's store as its hashes; the gateway indexes the main group and keeps the other groups' blocks in a per-worker view that bounds its overlap the way the engine does), and the mock's own prefix hit and `cached_tokens` are the engine's fixed point over its groups (a window group's tail ending at the hit or its leading run, a Mamba group's rightmost state block, iterated until nothing moves) |
+| `--kv-cache-groups` | `full_attention` | the KV cache groups a realistic engine publishes, `kind[:window],...`, one to eight of `full_attention`, `mla_attention`, `sink_full_attention`, `sliding_window:<tokens>`, `sliding_window_mla:<tokens>` and `mamba` (at most one of them one of the three main-attention kinds, at any index, and a model without one starts with a window kind; a window kind with its window, the others without): every group's events carry its index, kind and window, a window group stores the window tails and a Mamba group the state blocks ending at both prompt replay boundaries — resend at prompt length minus one and extension at prompt length, floored to the block (vLLM 0.35.0's default retention at the prompt's boundaries; the decode state that vLLM also caches for a Mamba group when a request is freed is not modeled) — a sparse store's `token_ids` on the vLLM wire spanning the step's prompt blocks and ending no later than the prompt's last full block (a chunk that does not finish prefill ends at its own last completed block; never carrying a block completed by the first output token; dense when every prompt block of the step is retained), and an eviction is published once per group, every group's in one batch from the mock's one pool where the engine's per-group pools may stagger them; one main-attention group only on the SGLang wire. On a request resumed after a preemption, a sparse store's span still ends no later than the prompt's last full block, where vLLM's would also cover the full blocks of the replayed output (all masked for a sparse group). A full prompt block computed in prefill gains a sparse group's bit and store even when an earlier request already registered the block without that group; a block a group already holds (including any already-registered block in a main-attention group) gets no second store, where vLLM's non-deduplicating pool would emit a duplicate. When a request's computed blocks start with already-registered blocks, a sparse store's span begins at the first computed block and its parent is the block before it (none from block 0), matching vLLM's `cache_full_blocks` over the step's new full blocks. The gRPC stream carries every group's events unfiltered (a servicer's relay forwards every group, a sparse group's store as its hashes; the gateway indexes the main group and keeps the other groups' blocks in a per-worker view that bounds its overlap the way the engine does), and the mock's own prefix hit and `cached_tokens` are the engine's fixed point over its groups (a window group's tail ending at the hit or its leading run, a Mamba group's rightmost state block, iterated until nothing moves). When any sparse group is configured, the last-block rule caps the lookup to blocks within prompt length minus one token before the per-group match at every hit step (including the default step of one block), matching vLLM's `max_cache_hit_length`. A sliding window of `N` tokens needs `ceil((N - 1) / block_size)` contiguous blocks with no floor of one block, so a window of one token retains nothing and matches nothing |
 
 ```bash
 cargo run --release -p mock-worker -- \
@@ -624,12 +669,21 @@ cancellation.
 - Payload: vLLM's `EventBatch`, `[ts, events, data_parallel_rank]`; events are
   tagged maps in vLLM's field order with its `omit_defaults`: `BlockStored`
   (`type`, `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`,
-  `lora_id`, `medium: "GPU"`, `lora_name`, `group_idx`,
+  `lora_id`, `medium: "GPU"`, `lora_name`, `extra_keys` when any block carries
+  extra keys (on a salted request, sequence block 0 alone carries `[salt]` as
+  its extra key and later blocks in that store carry `nil`; stores without
+  sequence block 0 omit `extra_keys`, so the relay takes a child store's salt
+  from its parent and forwards a parentless store without block 0 unsalted),
+  `group_idx`,
   `kv_cache_spec_kind` and, for a window group, `kv_cache_spec_sliding_window`;
-  one store per cache group of `--kv-cache-groups`, a sparse group's store
-  carrying the step's whole `token_ids` span while its `block_hashes` name
-  only the blocks the group retains, as the engine's `cache_full_blocks`
-  writes a masked group), `BlockRemoved` (`type`,
+  one store per cache group of `--kv-cache-groups` (split when a sparse group
+  already holds a block in the middle of a run), a sparse group's store
+  carrying the run's prompt full-block `token_ids` span (ending at the last
+  stored block and no later than the prompt's last full block, including on a
+  request resumed after preemption where vLLM's span also covers full blocks of
+  replayed output that are masked for a sparse group) while its `block_hashes`
+  name only the retained blocks the group does not yet hold, as the engine's
+  `cache_full_blocks` writes a masked group), `BlockRemoved` (`type`,
   `block_hashes`, `medium`, `group_idx`), `AllBlocksCleared` (`type`). Block
   hashes are unsigned 64-bit integers (vLLM's int form of the same bits the
   gRPC stream carries signed).
@@ -642,6 +696,7 @@ cancellation.
 `--kv-events-wire sglang` speaks SGLang's publisher instead: signed 64-bit
 hashes (SGLang takes the first eight digest bytes signed), `BlockStored` with
 only `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`
+and, when salted, `cache_salt`
 (one per radix node: here one per contiguous run a request completed),
 `BlockRemoved` with one node's hashes (here one per evicted block), an
 `attn_dp_rank` that names the rank of a multi-rank gRPC worker
@@ -704,7 +759,9 @@ engines do not expose:
   256 `request_ids`, oldest first. Each id a gRPC `Abort` names counts
   once, whether or not the worker still serves it. An HTTP request counts
   when its client closes the connection before the answer's end, under the
-  body's `rid`, else its `x-request-id` header, else an empty string.
+  body's `rid`, else its `x-request-id` header, else an empty string (on a
+  realistic worker this also aborts the request on the engine at once, as an
+  injected `after_tokens` worker cut does without incrementing `aborts`).
   `calls` counts the calls for the worker's data as they arrive, answered
   or refused (on gRPC, the API-key check's refusals too), one key a method
   and zero until called. On gRPC they are `get_loads`, `get_tokenizer`,
@@ -755,7 +812,7 @@ carries its stats, the stated fields over its own counts, also after
 output states what stands as it goes out, on a rank that sends in steps as
 each step does. A canned rank counts a request as running from the moment
 its add reaches the rank (behind `--zmq-add-delay-ms`, if set) through its
-last output. A prefill rank answers as it reads the add, so its answer
+last output or frontend abort. A prefill rank answers as it reads the add, so its answer
 counts the request only where it goes out behind that delay. The gateway's
 ZMQ client zeroes a rank's running and waiting counts once none of its
 requests is open there, so a test reads those two while a request is still
@@ -788,7 +845,7 @@ path has no engine to hook.
 | `POST /admin/fault/{worker}/delay?ms=D` | every batch is published D ms after its pass ends (0 clears) |
 | `POST /admin/fault/{worker}/admit-delay?ms=D` | every new gRPC request is held D ms before the engine sees it (0 clears): the gateway has dispatched it, the load record does not count it yet, as a backlog in transit between the two would behave |
 | `POST /admin/fault/{worker}/admit-rate?per_sec=R` | at most R new gRPC requests per second enter the engine (0 clears); the rest wait their turn, unseen by the load record: a throttled input path whose backlog grows while the gateway keeps sending |
-| `POST /admin/fault/{worker}/cold-shape?ms=D` | the engine holds D ms before the pass that first runs a prompt longer than any it has run (0 clears): a kernel built for a new shape. It produces nothing meanwhile, its load record keeps flowing with its silence growing; paid once per new longest prompt, and the lengths run before the hook was set count as run |
+| `POST /admin/fault/{worker}/cold-shape?ms=D` | the engine holds D ms before the pass that first runs a prompt longer than any it has run (0 clears): a kernel built for a new shape. It produces nothing meanwhile, its load record keeps flowing with its silence growing; paid once per new longest prompt, and the lengths run before the hook was set count as run. The hold and the pass it precedes are one step; what arrives during the hold is read after that pass |
 | `POST /admin/fault/{worker}/load-lag?ms=D` | every load report of the worker (`GetLoads`, `/v1/loads`, the pushed load record, a ZMQ rank's scheduler stats) states the counts the engine published D ms before the report is read (0 clears; a minute at most, a larger D is taken as 60000): an engine whose counters trail its intake. The requests are served on time, and what a servicer counts itself (the pushed record's silence and pending prefill tokens) does not trail, and `GET /admin/fleet` keeps stating the engine's own counts. The report that stood when the lag was set is stated for the first D ms; a lag set over a set one keeps its history |
 | `POST /admin/fault/{worker}/load-freeze?on=true` | every load report of the worker (`GetLoads`, `/v1/loads`, the pushed load record, a ZMQ rank's scheduler stats) states what a report read when the hook was set, until `on=false`: an engine that serves its requests while its counters stand still. The requests are served, what a servicer counts itself (the pushed record's silence and pending prefill tokens) moves on, and `GET /admin/fleet` keeps stating the engine's own counts. Set under a `load-lag`, the trailing report of that moment stands, and a `load-lag` set while the hook is on starts from the engine's own counts of that moment, which a report states once the hook is off; set again while it is set, the report that stands stays |
 | `POST /admin/fault/{worker}/restart-publisher` | the publisher restarts: gRPC sequence numbers start over at 1 and the ZMQ sequence at 0, the replay buffers are emptied, the cache is kept (no `AllBlocksCleared`); `generation` increments; until the rank publishes again, a new gRPC subscription first gets an empty batch at sequence 0 with the rank's new `publisher_incarnation`; a resume carrying the old one is refused with `OUT_OF_RANGE` |
@@ -804,7 +861,7 @@ path has no engine to hook.
 
 | Endpoint | Answer |
 |----------|--------|
-| `POST /admin/truth/{worker}` with `{"token_ids": [...]}` | what the worker would serve from cache for that prompt right now: `cached_tokens`, `cached_blocks`, `restored_tokens`, `block_size` (the engine's own prefix match and, with the shared KV tier on, the run the tier holds after it, as `restored_tokens`; last-block rule included); the ids are read as sent, with no media item beside them, so of a prompt with media it reads only the blocks in front of the first item, and nothing of a prompt its hashes salt |
+| `POST /admin/truth/{worker}` with `{"token_ids": [...]}` | what the worker would serve from cache for that prompt right now: `cached_tokens`, `cached_blocks`, `restored_tokens`, `block_size` (the engine's own prefix match and, with the shared KV tier on, the run the tier holds after it, as `restored_tokens`; last-block rule included); queries the unsalted cache — the ids are read as sent, with no media item or `cache_salt` beside them, so of a prompt with media it reads only the blocks in front of the first item, and nothing of a prompt salted by hashes or `cache_salt` |
 | `GET /admin/truth` | per worker, over every admitted request: `requests`, `prompt_tokens`, `cached_tokens`, `oracle_tokens`, `restored_tokens` (the shared tier's share of `cached_tokens`), so a gateway's hit-rate claim can be checked against what the engines actually served; `injected_failures` and `cut_streams` count what the `fail` hook refused before admission and cut after output |
 | `GET /admin/zmq/{worker}` | a ZMQ rank's output counts since it connected: `batch_messages`, the messages that carried request outputs, and `outputs`, the outputs in them (one per message without a step period, several with one; a utility reply is neither); cumulative, `POST /admin/reset` does not clear them; a rank name, not `all` |
 
@@ -1344,8 +1401,8 @@ Keys are the field names in
 - `return_logprob`, `logprob_start_len`, `top_logprobs_num` and
   `token_ids_logprob`.
 - `has_custom_params`, `has_mm_inputs`, `has_encode_bootstrap_info`,
-  `has_kv_bootstrap_info` and `has_data_parallel_rank`: those fields are
-  recorded only as present or absent.
+  `has_kv_bootstrap_info`, `has_data_parallel_rank` and
+  `has_peer_prefix_hint`: those fields are recorded only as present or absent.
 
 Each line is in the file before the worker sends the first frame of its
 response, so killing the worker loses no line. A capture path that cannot be
@@ -1428,7 +1485,8 @@ distribution, e2e latency, goodput at the SLO `--slo-ttft-ms` / `--slo-itl-ms`
 (default 500 ms TTFT and 50 ms per-request mean ITL; a strict variant uses the
 per-request p99), prefix reuse = cached / prompt tokens, oracle prefix reuse,
 hit-over-oracle, per-worker request and uncached-token counts, balance,
-`unstated_completion_token_requests`) and
+`unstated_completion_token_requests`, `unstated_finish_reason_requests`,
+`missing_done_requests`, `cached_above_prompt_requests`) and
 `requests.csv` with one row per request (ending with `trace_row`, the 0-based
 index in the trace file including `--skip`, while `row` stays the 0-based index
 inside the replayed window used by `--warmup`).
@@ -1445,6 +1503,21 @@ the scored `ok` rows that used the fallback as
 `unstated_completion_token_requests` (the `--warmup` rows are left out, as in
 `invisible_token_requests`), and `replay` prints one notice on stderr with the
 count over every `ok` row of `requests.csv` when that is above `0`.
+Three additive `summary.json` counters track stream-shape and usage anomalies
+across scored `ok` rows in the same way (leaving `--warmup` and non-`ok` rows
+out, with one stderr notice per counter over every `ok` row of `requests.csv`
+when above `0`; a single row may increment more than one counter):
+`unstated_finish_reason_requests` (no chunk carried a non-null
+`choices[0].finish_reason` of any JSON type), `missing_done_requests` (the
+stream ended without a `data: [DONE]` payload; spaces around `[DONE]` are
+ignored, as around a JSON payload, and a final `data: [DONE]` line not closed
+by the blank line ending an SSE event is not seen because the reader drops an
+unclosed final event, JSON or not), and `cached_above_prompt_requests` (the
+stream stated a positive `prompt_tokens` and a `cached_tokens` strictly above
+it, evaluated before any `--admin` `cached_tokens` fill-in; rows whose stream
+stated no prompt count are not counted). None of the three
+changes `status` or adds a `requests.csv` column, and the counts say nothing
+about why a stream omitted a signal or stated that count.
 `prompt_tokens` reads `usage.prompt_tokens` (positive 32-bit unsigned integers
 only) and `cached_tokens` reads the first of
 `usage.prompt_tokens_details.cached_tokens` and `usage.cached_tokens` that holds
@@ -1456,16 +1529,26 @@ gives `0`. With `--admin`, a `cached_tokens` of `0` takes the fleet record's
 count when that is above `0`.
 
 The `status` column takes, in precedence order, `send-error: ...`,
-`http-<code>`, `stream-error: ...`, `sse-error[: ...]`, `no-tokens`, or `ok`.
+`http-<code>`, `stream-error: ...`, `sse-error[: ...]`, `finish-abort` /
+`finish-error` / `finish-failed`, `no-tokens`, or `ok`.
 A `data:` JSON frame with a non-null top-level `error` is an error frame: the
 first one in a stream marks the row `sse-error` (with `: <code>` or `: <type>`
-when the error object states a non-empty string), keeps the columns seen before
-it, counts the row in `errors`, and leaves it out of the `ok`-only figures,
-`t4.md`, and `unstated_completion_token_requests`.
+when the error object states a non-empty string). Otherwise, when the stream's
+last non-null string `choices[0].finish_reason` is `abort`, `error`, or
+`failed`, the row is marked `finish-abort`, `finish-error`, or `finish-failed`.
+Both keep the observed columns, count the row in `errors`, and leave it out of
+the `ok`-only figures, `t4.md`, `unstated_completion_token_requests`, and the
+three stream-shape counters. An `ok` status does not say that the stream stated
+a non-null `choices[0].finish_reason`, ended with `data: [DONE]`, stated a final
+`usage.completion_tokens`, or kept `cached_tokens <= prompt_tokens`; read those
+four `summary.json` counters instead.
 The SSE stream reader accepts `\n`, `\r\n`, and bare `\r` line ends, joins a
 frame's `data:` lines with a line feed (falling back to parsing each `data:`
 line individually when the joined payload is not one JSON value), and ignores
-non-`data:` lines. A final frame that no empty line closes is dropped.
+non-`data:` lines. A final frame that no empty line closes is dropped. An SSE
+line or assembled frame above 1 MiB (counted across a frame's trimmed `data:`
+lines as each line's bytes plus one) stops reading that stream and marks the row
+`stream-error: ...` while keeping observations seen before the overflow.
 
 ```bash
 replay --trace mooncake_trace.jsonl --gateway http://127.0.0.1:31000 \

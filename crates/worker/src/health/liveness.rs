@@ -725,8 +725,18 @@ fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerR
 /// Record freshness from a sibling transport without clearing primary transport failures or vetoes.
 pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
     if let Some(state) = worker.runtime_state() {
-        state.note_sibling_contact();
+        with_live_worker(&state, worker, false, |_| {
+            state.note_sibling_contact();
+        });
     }
+}
+
+/// Whether the worker has an unresolved primary transport failure or `Unreachable` veto.
+pub(crate) fn needs_recovery(worker: &Arc<dyn Worker>) -> bool {
+    worker.stall_reason() == Some(StallReason::Unreachable)
+        || worker
+            .runtime_state()
+            .is_some_and(|state| state.transport_failure_pending())
 }
 
 fn with_live_worker(
@@ -2278,6 +2288,32 @@ mod tests {
             w.circuit_breaker_can_execute(),
             "primary contact clears failure, lifts Unreachable, and resets the breaker"
         );
+
+        {
+            use crate::worker::RuntimeType;
+            let replacement: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://w1:8000")
+                    .runtime_type(RuntimeType::Sglang)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig::default())
+                    .build(),
+            );
+            assert!(replacement.inherit_shared_state_from(w.as_ref()));
+            let shared_rt = replacement.runtime_state().unwrap();
+            shared_rt.note_load_record();
+            thread::sleep(Duration::from_millis(35));
+            on_sibling_contact(&w);
+            assert!(
+                shared_rt.latest_contact_age() >= stale,
+                "retired worker sibling contact must not refresh replacement liveness"
+            );
+            sweep_with(&replacement, stall, DEFAULT_WEDGE, stale);
+            assert_eq!(
+                replacement.stall_reason(),
+                Some(StallReason::Unreachable),
+                "silent replacement still vetoes despite late retired sibling reply"
+            );
+        }
     }
 
     #[test]

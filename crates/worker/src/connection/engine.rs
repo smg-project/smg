@@ -166,6 +166,14 @@ pub trait EngineConnection: Any + Send + Sync {
     /// The labels the engine reports of itself, its server info.
     async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status>;
 
+    /// Native gRPC Realtime capabilities probed once during metadata discovery.
+    /// `Ok(None)` means the worker does not support or advertise native realtime.
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<crate::realtime::NativeRealtimeCapabilities>, tonic::Status> {
+        Ok(None)
+    }
+
     /// The KV transfer engine id among [`Self::server_labels`]; `None` when the engine reports
     /// none.
     async fn kv_engine_id(&self) -> Result<Option<String>, tonic::Status> {
