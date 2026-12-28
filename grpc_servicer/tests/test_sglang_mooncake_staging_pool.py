@@ -24,15 +24,6 @@ def _clear_mooncake_pool_env(monkeypatch):
     yield
     with epd_encoder._PINNED_FAILED_SLABS_LOCK:
         epd_encoder._PINNED_FAILED_SLABS.clear()
-        epd_staging_pool = sys.modules.get("smg_grpc_servicer.sglang.epd_staging_pool")
-        if epd_staging_pool is not None:
-            cur = epd_staging_pool._PINNED_FALLBACK_HEAD
-            epd_staging_pool._PINNED_FALLBACK_HEAD = None
-            while cur is not None:
-                nxt = cur[1]
-                cur[0] = None
-                cur[1] = None
-                cur = nxt
 
 
 class _FakeMooncakeEngine:
@@ -801,6 +792,7 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     assert pool_aclose.in_flight_slots == 0
 
     # Stalled event exceeding aclose(timeout=0.03) must return promptly instead of blocking 200 ms.
+    pinned_before_st = len(epd_encoder._PINNED_FAILED_SLABS)
     engine_stalled = _FakeMooncakeEngine()
     enc_stalled = _make_fake_encoder(engine_stalled, device="cuda:0")
     enc_stalled._stage_embedding_batch = lambda batch: batch
@@ -824,7 +816,6 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
     base_st = pool_stalled.base
     slab_ref_st = weakref.ref(pool_stalled._buffer)
     pool_ref_st = weakref.ref(pool_stalled)
-    pinned_before_st = len(epd_encoder._PINNED_FAILED_SLABS)
 
     async def _run_aclose_timeout(pool):
         start = asyncio.get_running_loop().time()
@@ -2385,8 +2376,9 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     fake_torch.get_device_module = lambda _t: cuda_mod
     monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 512)
 
-    # 1. Timed-out aclose() pins pending orphan across timeout; late completion deregisters & unpins.
+    # 1. Timed-out aclose() retains pending orphan slab across timeout; late completion deregisters & unpins.
     ready_state["done"] = False
+    pinned_before1 = len(epd_encoder._PINNED_FAILED_SLABS)
     engine1 = _FakeMooncakeEngine()
     enc1 = _make_fake_encoder(engine1, device="cuda:0")
     enc1._stage_embedding_batch = lambda batch: batch
@@ -2400,7 +2392,6 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
 
     base1 = pool1.base
     slab_ref1 = weakref.ref(pool1._buffer)
-    pinned_before1 = len(epd_encoder._PINNED_FAILED_SLABS)
     asyncio.run(pool1.aclose(timeout=0.02))
     assert engine1.deregister_calls == []
     assert any(s is slab_ref1() for s in epd_encoder._PINNED_FAILED_SLABS)
@@ -2413,8 +2404,10 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     gc.collect()
     assert slab_ref1() is None, "slab must collect once late deregistration succeeds"
 
-    # 2. Cancelled aclose() with pending orphan keeps slab pinned; queued release does not stall cancel.
+    # 2. Cancelled aclose() keeps slab pinned across GC and never stalls the event loop (even with
+    #    a queued release or another thread holding pool._lock during a slow call).
     ready_state["done"] = False
+    pinned_before2 = len(epd_encoder._PINNED_FAILED_SLABS)
     engine2 = _FakeMooncakeEngine()
     enc2 = _make_fake_encoder(engine2, device="cuda:0")
     enc2._stage_embedding_batch = lambda batch: batch
@@ -2429,7 +2422,6 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     base2 = pool2.base
     slab_ref2 = weakref.ref(pool2._buffer)
     pool_ref2 = weakref.ref(pool2)
-    pinned_before2 = len(epd_encoder._PINNED_FAILED_SLABS)
 
     async def _cancel_aclose(pool):
         task = asyncio.create_task(pool.aclose(timeout=1.0))
@@ -2455,6 +2447,7 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     gc.collect()
     assert slab_ref2() is None
 
+    pinned_before2b = len(epd_encoder._PINNED_FAILED_SLABS)
     engine2b = _FakeMooncakeEngine()
     orig_dereg2b = engine2b.deregister
 
@@ -2468,12 +2461,22 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     base2b = pool2b.base
     slab_ref2b = weakref.ref(pool2b._buffer)
     pool_ref2b = weakref.ref(pool2b)
-    pinned_before2b = len(epd_encoder._PINNED_FAILED_SLABS)
 
-    async def _cancel_with_queued_release(pool, slot_id):
+    async def _cancel_with_queued_and_contended_lock(pool, slot_id):
         task = asyncio.create_task(pool.aclose(timeout=1.0))
         await asyncio.sleep(0.015)
         pool._deferred_releases.append((slot_id, None))
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_lock():
+            with pool._lock:
+                lock_held.set()
+                release_lock.wait(timeout=2.0)
+
+        holder = threading.Thread(target=_hold_lock, daemon=True)
+        holder.start()
+        assert lock_held.wait(timeout=2.0)
         loop = asyncio.get_running_loop()
         timer_lag = []
 
@@ -2482,22 +2485,26 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
             await asyncio.sleep(0.01)
             timer_lag.append(loop.time() - t0)
 
-        timer_task = asyncio.create_task(_timer())
-        t0 = loop.time()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        cancel_dt = loop.time() - t0
-        await timer_task
-        return cancel_dt, timer_lag[0]
+        try:
+            timer_task = asyncio.create_task(_timer())
+            t0 = loop.time()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            cancel_dt = loop.time() - t0
+            await timer_task
+            return cancel_dt, timer_lag[0]
+        finally:
+            release_lock.set()
+            holder.join(timeout=2.0)
 
     try:
-        cancel_dt, timer_dt = asyncio.run(_cancel_with_queued_release(pool2b, slot2b))
+        cancel_dt, timer_dt = asyncio.run(_cancel_with_queued_and_contended_lock(pool2b, slot2b))
         assert cancel_dt < 0.05, f"aclose cancellation stalled event loop ({cancel_dt:.3f}s)"
         assert timer_dt < 0.08, f"sibling event-loop timer stalled ({timer_dt:.3f}s)"
         assert engine2b.deregister_calls == []
         assert any(s is slab_ref2b() for s in epd_encoder._PINNED_FAILED_SLABS), (
-            "cancelled aclose must retain registered slab in global quarantine"
+            "cancelled aclose must retain registered slab in global pin storage"
         )
         del pool2b
         gc.collect()
@@ -2512,10 +2519,10 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     gc.collect()
     assert slab_ref2b() is None
 
-    # 3. Synchronous close() pins an already-pending orphan; a live lease pins only on GC if
-    #    still pending; raw try_alloc() without a lease is pinned by timed-out aclose() and
-    #    unpinned on late release.
+    # 3. Synchronous close() retains slab across GC for pending orphans, contended releases,
+    #    raw try_alloc() slots, and raising event.query descriptors; late release unpins cleanly.
     ready_state["done"] = False
+    pinned_before3_o = len(epd_encoder._PINNED_FAILED_SLABS)
     engine3_orphan = _FakeMooncakeEngine()
     enc3_orphan = _make_fake_encoder(engine3_orphan, device="cuda:0")
     enc3_orphan._stage_embedding_batch = lambda batch: batch
@@ -2529,7 +2536,6 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     base3_o = pool3_orphan.base
     slab_ref3_o = weakref.ref(pool3_orphan._buffer)
     pool_ref3_o = weakref.ref(pool3_orphan)
-    pinned_before3_o = len(epd_encoder._PINNED_FAILED_SLABS)
     try:
         pool3_orphan.close()
         assert any(s is slab_ref3_o() for s in epd_encoder._PINNED_FAILED_SLABS)
@@ -2546,28 +2552,27 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     gc.collect()
     assert slab_ref3_o() is None
 
+    pinned_before3 = len(epd_encoder._PINNED_FAILED_SLABS)
     engine3 = _FakeMooncakeEngine()
-    enc3 = _make_fake_encoder(engine3, device="cuda:0")
-    enc3._stage_embedding_batch = lambda batch: batch
-    pool3 = epd_encoder._install_mooncake_staging_pool(enc3)
-    assert pool3 is not None
-    src3 = _FakeByteTensor(bytearray(b"C" * 256), 0, 256, dev, dtype="f32")
-    mm3 = SimpleNamespace(req_id="close-live-then-orphan", embedding=src3, _mr_ptr=None)
-    enc3._register_shared_mr(mm3, src3)
+    pool3 = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine3)
+    _, _, slot3_a = pool3.try_alloc(256)
+    _, _, slot3_b = pool3.try_alloc(256)
+    lease3_a = pool3.acquire_lease(slot3_a, event=_ToggleEvent())
+    lease3_b = pool3.acquire_lease(slot3_b, event=None)
     base3 = pool3.base
     slab_ref3 = weakref.ref(pool3._buffer)
     pool_ref3 = weakref.ref(pool3)
-    pinned_before3 = len(epd_encoder._PINNED_FAILED_SLABS)
     try:
         pool3.close()
-        assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before3, (
-            "close() with only live leases must not touch global quarantine"
-        )
-        del enc3, pool3, mm3
+        with pool3._lock:
+            del lease3_a
+            gc.collect()
+        lease3_b.release_now()
+        del lease3_b, pool3
         gc.collect()
         assert pool_ref3() is None
         assert slab_ref3() is not None, (
-            "dropped pending lease after close() must pin slab before pool collects"
+            "pending orphan drained via release() after close() must retain slab across GC"
         )
         assert base3 in engine3.registered
     finally:
@@ -2576,12 +2581,12 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     gc.collect()
     assert slab_ref3() is None
 
+    pinned_before3b = len(epd_encoder._PINNED_FAILED_SLABS)
     engine3b = _FakeMooncakeEngine()
     pool3b = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine3b)
     view3b, _, slot3b = pool3b.try_alloc(256)
     base3b = pool3b.base
     slab_ref3b = weakref.ref(pool3b._buffer)
-    pinned_before3b = len(epd_encoder._PINNED_FAILED_SLABS)
     asyncio.run(pool3b.aclose(timeout=0.02))
     assert any(s is slab_ref3b() for s in epd_encoder._PINNED_FAILED_SLABS)
     del view3b
@@ -2592,10 +2597,41 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     gc.collect()
     assert slab_ref3b() is None
 
+    class _BadDescriptorEvent:
+        @property
+        def query(self):
+            raise RuntimeError("injected query descriptor lookup failure")
+
+    pinned_before3c = len(epd_encoder._PINNED_FAILED_SLABS)
+    engine3c = _FakeMooncakeEngine()
+    pool3c = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine3c)
+    _, _, slot3c = pool3c.try_alloc(256)
+    pool3c._pending_event_releases.append((slot3c, _BadDescriptorEvent(), 0, None, 0.0))
+    base3c = pool3c.base
+    slab_ref3c = weakref.ref(pool3c._buffer)
+    pool_ref3c = weakref.ref(pool3c)
+    try:
+        with pytest.raises(RuntimeError, match="injected query descriptor lookup failure"):
+            pool3c.close()
+        del pool3c
+        gc.collect()
+        assert pool_ref3c() is None
+        assert slab_ref3c() is not None, (
+            "registered slab must survive GC even when close() raises during initial drain"
+        )
+        assert base3c in engine3c.registered
+    finally:
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            del epd_encoder._PINNED_FAILED_SLABS[pinned_before3c:]
+    gc.collect()
+    assert slab_ref3c() is None
+
     # 4. Teardown completing concurrently during _quarantine_slab() unpins without leaking.
+    pinned_before4 = len(epd_encoder._PINNED_FAILED_SLABS)
     engine4 = _FakeMooncakeEngine()
     pool4 = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine4)
     _, _, slot4 = pool4.try_alloc(256)
+    pool4.close()
     base4 = pool4.base
     slab_ref4 = weakref.ref(pool4._buffer)
     race_fired = {"count": 0}
@@ -2615,17 +2651,19 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     race_slabs = _TeardownOnAppend(pool4, slot4)
     with monkeypatch.context() as mp:
         mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", race_slabs)
-        asyncio.run(pool4.aclose(timeout=0.01))
+        pool4._quarantine_slab(pool4._buffer)
     race_slabs._pool = None
     assert race_fired["count"] == 1
     assert engine4.deregister_calls == [base4]
     assert len(race_slabs) == 0, "slab deregistered mid-quarantine must be unpinned"
+    assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before4
     del pool4, race_slabs
     gc.collect()
     assert slab_ref4() is None
 
     # 5. Concurrent aclose(timeout=0.01) during slow deregister does not wait on quarantine lock,
-    #    and _quarantine_slab() on plain list does not trigger cyclic GC.
+    #    and _quarantine_slab() / _unpin_registered_slab() do not trigger GC under the lock.
+    pinned_before5 = len(epd_encoder._PINNED_FAILED_SLABS)
     engine5 = _FakeMooncakeEngine()
     dereg_entered = threading.Event()
     dereg_release = threading.Event()
@@ -2650,13 +2688,14 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
         dereg_release.set()
         t_close.join(timeout=2.0)
     assert engine5.deregister_calls == [pool5.base]
+    assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before5
 
+    pinned_before5b = len(epd_encoder._PINNED_FAILED_SLABS)
     engine5b = _FakeMooncakeEngine()
     pool5b = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine5b)
     _, _, slot5b = pool5b.try_alloc(256)
     lease5b = pool5b.acquire_lease(slot5b, event=None)
     pool5b.close()
-    pinned_before5b = len(epd_encoder._PINNED_FAILED_SLABS)
     cyc5b = [lease5b]
     cyc5b.append(cyc5b)
     del lease5b, cyc5b
@@ -2681,9 +2720,29 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     assert engine5b.deregister_calls == [pool5b.base]
     assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before5b
 
-    # 6. Pending orphan that completes within aclose() timeout never touches _PINNED_FAILED_SLABS
-    #    (so transient quarantine append OOM cannot abort healthy polling), and aclose() clears
-    #    its local pinned_slab reference outside self._lock before sleeping.
+    # 6. Startup safety: register failure unpins slab immediately, append OOM prevents register,
+    #    and healthy multi-poll aclose() never appends to _PINNED_FAILED_SLABS during polling.
+    pinned_before6a = len(epd_encoder._PINNED_FAILED_SLABS)
+    engine6a = _FakeMooncakeEngine(fail_register_on={0})
+    with pytest.raises(RuntimeError, match="injected register failure"):
+        epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine6a)
+    assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before6a
+
+    append_attempts = []
+
+    class _FailAppendList(list):
+        def append(self, item):
+            append_attempts.append(type(item).__name__)
+            raise MemoryError("injected pin-list append OOM")
+
+    engine6b = _FakeMooncakeEngine()
+    with monkeypatch.context() as mp:
+        mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", _FailAppendList())
+        with pytest.raises(MemoryError, match="injected pin-list append OOM"):
+            epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine6b)
+    assert engine6b.register_calls == [], "append OOM must abort before engine.register()"
+
+    append_attempts.clear()
     poll_seq = iter([False, False, True])
 
     class _ThreePollEvent:
@@ -2697,89 +2756,20 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
             raise AssertionError("aclose must not call synchronize()")
 
     cuda_mod.Event = _ThreePollEvent
-    engine6 = _FakeMooncakeEngine()
-    enc6 = _make_fake_encoder(engine6, device="cuda:0")
-    enc6._stage_embedding_batch = lambda batch: batch
-    pool6 = epd_encoder._install_mooncake_staging_pool(enc6)
-    assert pool6 is not None
-    src6 = _FakeByteTensor(bytearray(b"F" * 256), 0, 256, dev, dtype="f32")
-    mm6 = SimpleNamespace(req_id="three-poll-ok", embedding=src6, _mr_ptr=None)
-    enc6._register_shared_mr(mm6, src6)
-    del mm6
-    gc.collect()
-
-    class _FailAppendList(list):
-        def append(self, _item):
-            raise MemoryError("injected quarantine append OOM")
-
-    with monkeypatch.context() as mp:
-        mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", _FailAppendList())
-        asyncio.run(pool6.aclose(timeout=0.05))
-    assert engine6.deregister_calls == [pool6.base]
-
-    # 6b. Quarantine append MemoryError on timed-out aclose() falls back without allocating,
-    #     retains slab across pool GC, and unlinks cleanly once late deregistration succeeds.
-    ready_state["done"] = False
-    cuda_mod.Event = _ToggleEvent
-    engine6b = _FakeMooncakeEngine()
-    pool6b = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine6b)
-    _, _, slot6b = pool6b.try_alloc(256)
-    base6b = pool6b.base
-    slab_ref6b = weakref.ref(pool6b._buffer)
-    with monkeypatch.context() as mp:
-        mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", _FailAppendList())
-        asyncio.run(pool6b.aclose(timeout=0.01))
-        assert engine6b.deregister_calls == []
-        pool6b.release(slot6b)
-    assert engine6b.deregister_calls == [base6b]
-    del pool6b
-    gc.collect()
-    assert slab_ref6b() is None, "OOM fallback pin must unlink after late deregistration"
-
+    pinned_before6c = len(epd_encoder._PINNED_FAILED_SLABS)
     engine6c = _FakeMooncakeEngine()
-    pool6c = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine6c)
-    _, _, _slot6c = pool6c.try_alloc(256)
-    base6c = pool6c.base
-    slab_ref6c = weakref.ref(pool6c._buffer)
-    pool_ref6c = weakref.ref(pool6c)
+    enc6c = _make_fake_encoder(engine6c, device="cuda:0")
+    enc6c._stage_embedding_batch = lambda batch: batch
+    pool6c = epd_encoder._install_mooncake_staging_pool(enc6c)
+    assert pool6c is not None
+    src6c = _FakeByteTensor(bytearray(b"F" * 256), 0, 256, dev, dtype="f32")
+    mm6c = SimpleNamespace(req_id="three-poll-ok", embedding=src6c, _mr_ptr=None)
+    enc6c._register_shared_mr(mm6c, src6c)
+    del mm6c
+    gc.collect()
     with monkeypatch.context() as mp:
         mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", _FailAppendList())
-        asyncio.run(pool6c.aclose(timeout=0.01))
-    del pool6c
-    gc.collect()
-    assert pool_ref6c() is None
-    assert slab_ref6c() is not None, "OOM fallback must retain registered slab across pool GC"
-    assert base6c in engine6c.registered
-
-    # 7. Timeout branch does not run synchronous deregistration after shutdown budget expires.
-    engine7 = _FakeMooncakeEngine()
-    orig_dereg7 = engine7.deregister
-
-    def _slow_dereg7(ptr):
-        time.sleep(0.15)
-        return orig_dereg7(ptr)
-
-    engine7.deregister = _slow_dereg7
-    pool7 = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine7)
-    _, _, slot7 = pool7.try_alloc(256)
-    pinned_before7 = len(epd_encoder._PINNED_FAILED_SLABS)
-    orig_quarantine7 = pool7._quarantine_slab
-    queued_once = {"done": False}
-
-    def _queue_on_quarantine(slab):
-        orig_quarantine7(slab)
-        if slab is not None and not queued_once["done"]:
-            queued_once["done"] = True
-            pool7._deferred_releases.append((slot7, None))
-
-    pool7._quarantine_slab = _queue_on_quarantine
-    try:
-        t0 = time.monotonic()
-        asyncio.run(pool7.aclose(timeout=0.01))
-        dt = time.monotonic() - t0
-        assert queued_once["done"]
-        assert dt < 0.08, f"timed-out aclose ran synchronous teardown past budget ({dt:.3f}s)"
-        assert engine7.deregister_calls == []
-    finally:
-        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
-            del epd_encoder._PINNED_FAILED_SLABS[pinned_before7:]
+        asyncio.run(pool6c.aclose(timeout=0.05))
+    assert engine6c.deregister_calls == [pool6c.base]
+    assert append_attempts == [], "healthy aclose() polls must not append to _PINNED_FAILED_SLABS"
+    assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before6c

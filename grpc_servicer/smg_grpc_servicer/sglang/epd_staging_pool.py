@@ -42,7 +42,6 @@ _STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS = 0.05
 MOONCAKE_POOL_MB_ENV = "SMG_SGLANG_ENCODER_MOONCAKE_POOL_MB"
 _PINNED_FAILED_SLABS_LOCK = threading.RLock()
 _PINNED_FAILED_SLABS = []
-_PINNED_FALLBACK_HEAD = None
 _PINNED_UNCONFIRMED_COPY_REFS_LOCK = threading.RLock()
 _PINNED_UNCONFIRMED_COPY_REFS = []
 
@@ -332,16 +331,25 @@ class MooncakeStagingPool:
         self._deregistered = False
         self._deregister_failed = False
         self._slab_pinned_globally = False
-        self._fallback_node = [None, None]
         self._lock = threading.Lock()
         self._last_fallback_warn = -math.inf
         self.hits = 0
         self.direct_hits = 0
         self.fallbacks = 0
+        reg_slabs = _epd_global("_PINNED_FAILED_SLABS")
+        self._registered_slabs_list = reg_slabs
+        _PINNED_FAILED_SLABS_LOCK.acquire()
+        try:
+            reg_slabs.append(self._buffer)
+        finally:
+            _PINNED_FAILED_SLABS_LOCK.release()
         try:
             engine.register(self.base, size_bytes)
         except BaseException:
+            buf = self._buffer
             self._buffer = None
+            self._unpin_registered_slab(buf)
+            del buf
             raise
         logger.info(
             "Mooncake encoder staging pool allocated: device=%s, size=%.1f MiB, base=0x%x",
@@ -579,7 +587,7 @@ class MooncakeStagingPool:
         self._quarantine_slab(pinned_buffer)
         self._drain_deferred_nonblocking()
 
-    def _drain_deferred_locked(self, *, quarantine_pending=False):
+    def _drain_deferred_locked(self):
         """Drain GC-deferred slot releases whose device copies have completed."""
         pending = self._pending_event_releases
         self._pending_event_releases = []
@@ -670,8 +678,6 @@ class MooncakeStagingPool:
             if next_idx < len(pending):
                 still_pending.extend(pending[next_idx:])
             self._pending_event_releases = still_pending
-        if quarantine_pending and self._closing and still_pending and pinned_slab is None:
-            pinned_slab = self._slab_to_quarantine_locked()
         return query_errors, newly_parked, permanently_pinned, pinned_slab
 
     def _log_drain_events(self, query_errors, newly_parked, permanently_pinned, pinned_slab=None):
@@ -715,14 +721,10 @@ class MooncakeStagingPool:
             if not self._lock.acquire(blocking=False):
                 return
             teardown_base = None
-            query_errors = []
-            parked = []
-            pinned = []
+            query_errors = parked = pinned = ()
             pinned_slab = None
             try:
-                query_errors, parked, pinned, pinned_slab = self._drain_deferred_locked(
-                    quarantine_pending=True
-                )
+                query_errors, parked, pinned, pinned_slab = self._drain_deferred_locked()
                 teardown_base = self._check_teardown_locked()
             finally:
                 self._lock.release()
@@ -739,11 +741,9 @@ class MooncakeStagingPool:
 
     def _quarantine_slab(self, slab):
         """Insert ``slab`` into global quarantine once, strictly outside ``self._lock``."""
-        global _PINNED_FALLBACK_HEAD
         if slab is None:
             return
         slabs = _epd_global("_PINNED_FAILED_SLABS")
-        node = self._fallback_node
         _PINNED_FAILED_SLABS_LOCK.acquire()
         try:
             idx = 0
@@ -752,13 +752,7 @@ class MooncakeStagingPool:
                     break
                 idx += 1
             else:
-                try:
-                    slabs.append(slab)
-                except MemoryError:
-                    if node[0] is not slab:
-                        node[0] = slab
-                        node[1] = _PINNED_FALLBACK_HEAD
-                        _PINNED_FALLBACK_HEAD = node
+                slabs.append(slab)
         finally:
             _PINNED_FAILED_SLABS_LOCK.release()
         should_unpin = False
@@ -771,37 +765,27 @@ class MooncakeStagingPool:
         finally:
             self._lock.release()
         if should_unpin:
-            self._unpin_quarantined_slab(slab)
+            self._unpin_registered_slab(slab)
 
-    def _unpin_quarantined_slab(self, slab):
-        """Remove ``slab`` from global quarantine by identity once safely deregistered."""
-        global _PINNED_FALLBACK_HEAD
+    def _unpin_registered_slab(self, slab):
+        """Remove ``slab`` from global pin storage by identity once safely deregistered."""
         if slab is None:
             return
-        slabs = _epd_global("_PINNED_FAILED_SLABS")
-        node = self._fallback_node
+        reg_slabs = self._registered_slabs_list
+        cur_slabs = _epd_global("_PINNED_FAILED_SLABS")
         _PINNED_FAILED_SLABS_LOCK.acquire()
         try:
-            idx = len(slabs) - 1
+            idx = len(reg_slabs) - 1
             while idx >= 0:
-                if idx < len(slabs) and slabs[idx] is slab:
-                    del slabs[idx]
+                if idx < len(reg_slabs) and reg_slabs[idx] is slab:
+                    del reg_slabs[idx]
                 idx -= 1
-            if node[0] is slab:
-                prev = None
-                cur = _PINNED_FALLBACK_HEAD
-                while cur is not None:
-                    nxt = cur[1]
-                    if cur is node:
-                        if prev is None:
-                            _PINNED_FALLBACK_HEAD = nxt
-                        else:
-                            prev[1] = nxt
-                        node[0] = None
-                        node[1] = None
-                        break
-                    prev = cur
-                    cur = nxt
+            if cur_slabs is not reg_slabs:
+                idx = len(cur_slabs) - 1
+                while idx >= 0:
+                    if idx < len(cur_slabs) and cur_slabs[idx] is slab:
+                        del cur_slabs[idx]
+                    idx -= 1
         finally:
             _PINNED_FAILED_SLABS_LOCK.release()
 
@@ -830,22 +814,19 @@ class MooncakeStagingPool:
             )
         finally:
             released_buffer = None
-            unpin_buffer = None
             pinned_buffer = None
             with self._lock:
                 if succeeded:
                     self._deregistered = True
                     released_buffer = self._buffer
                     self._buffer = None
-                    if self._slab_pinned_globally:
-                        self._slab_pinned_globally = False
-                        unpin_buffer = released_buffer
+                    self._slab_pinned_globally = False
                 else:
                     self._deregister_failed = True
                     pinned_buffer = self._slab_to_quarantine_locked()
-            self._unpin_quarantined_slab(unpin_buffer)
+            if released_buffer is not None:
+                self._unpin_registered_slab(released_buffer)
             self._quarantine_slab(pinned_buffer)
-            del unpin_buffer
             del released_buffer
             self._drain_deferred_nonblocking()
 
@@ -895,9 +876,7 @@ class MooncakeStagingPool:
         """Stop accepting allocations and deregister once all in-flight slots drain (non-blocking)."""
         with self._lock:
             self._closing = True
-            query_errors, parked, pinned, pinned_slab = self._drain_deferred_locked(
-                quarantine_pending=True
-            )
+            query_errors, parked, pinned, pinned_slab = self._drain_deferred_locked()
             teardown_base = self._check_teardown_locked()
             if (
                 pinned_slab is None
@@ -906,7 +885,6 @@ class MooncakeStagingPool:
             ):
                 pinned_slab = self._slab_to_quarantine_locked()
         self._log_drain_events(query_errors, parked, pinned, pinned_slab)
-        pinned_slab = None
         if teardown_base is not None:
             self._teardown_registered_buffer(teardown_base)
         self._drain_deferred_nonblocking()
@@ -915,104 +893,86 @@ class MooncakeStagingPool:
         """Close the pool and poll live/pending slots asynchronously within ``timeout`` seconds."""
         budget = max(0.0, float(timeout))
         deadline = time.monotonic() + budget
-        try:
-            while True:
+        while True:
+            with self._lock:
+                self._closing = True
+                query_errors, parked, pinned, pinned_slab = self._drain_deferred_locked()
+                active_reclaimable = set(self._inflight) - self._pinned_failed_slots
+                pinned_remaining = len(self._pinned_failed_slots & set(self._inflight))
+                teardown_base = self._check_teardown_locked()
+                teardown_in_flight = (
+                    teardown_base is None
+                    and self._deregister_started
+                    and not self._deregistered
+                    and not self._deregister_failed
+                )
+                deregister_failed = self._deregister_failed
+                done = (
+                    self._deregistered
+                    or self._deregister_failed
+                    or (
+                        not active_reclaimable
+                        and not self._deferred_releases
+                        and not teardown_in_flight
+                    )
+                )
+                if pinned_slab is None and teardown_base is None and pinned_remaining:
+                    pinned_slab = self._slab_to_quarantine_locked()
+            self._log_drain_events(query_errors, parked, pinned, pinned_slab)
+            pinned_slab = None
+            if teardown_base is not None:
+                self._teardown_registered_buffer(teardown_base)
                 with self._lock:
-                    self._closing = True
-                    query_errors, parked, pinned, pinned_slab = self._drain_deferred_locked()
-                    teardown_base = self._check_teardown_locked()
-                    active_reclaimable = set(self._inflight) - self._pinned_failed_slots
-                    pinned_remaining = len(self._pinned_failed_slots & set(self._inflight))
-                    teardown_in_flight = (
-                        teardown_base is None
-                        and self._deregister_started
+                    deregister_failed = self._deregister_failed
+                    done = self._deregistered or self._deregister_failed
+            self._drain_deferred_nonblocking()
+            if done:
+                if teardown_base is None and deregister_failed:
+                    logger.warning(
+                        "Mooncake encoder staging pool closing after failed deregistration; "
+                        "slab will stay pinned until process exit"
+                    )
+                elif teardown_base is None and pinned_remaining:
+                    logger.warning(
+                        "Mooncake encoder staging pool closing with %d permanently pinned "
+                        "slot(s); slab will stay registered until process exit",
+                        pinned_remaining,
+                    )
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                with self._lock:
+                    pending_count = len(self._pending_event_releases)
+                    inflight_count = len(self._inflight)
+                    still_tearing_down = (
+                        self._deregister_started
                         and not self._deregistered
                         and not self._deregister_failed
                     )
                     deregister_failed = self._deregister_failed
-                    done = (
-                        self._deregistered
-                        or self._deregister_failed
-                        or (
-                            not active_reclaimable
-                            and not self._deferred_releases
-                            and not teardown_in_flight
-                        )
-                    )
-                    if pinned_slab is None and teardown_base is None and pinned_remaining:
-                        pinned_slab = self._slab_to_quarantine_locked()
-                self._log_drain_events(query_errors, parked, pinned, pinned_slab)
-                pinned_slab = None
-                if teardown_base is not None:
-                    self._teardown_registered_buffer(teardown_base)
-                    with self._lock:
-                        deregister_failed = self._deregister_failed
-                        done = self._deregistered or self._deregister_failed
                 self._drain_deferred_nonblocking()
-                if done:
-                    if teardown_base is None and deregister_failed:
-                        logger.warning(
-                            "Mooncake encoder staging pool closing after failed deregistration; "
-                            "slab will stay pinned until process exit"
-                        )
-                    elif teardown_base is None and pinned_remaining:
-                        logger.warning(
-                            "Mooncake encoder staging pool closing with %d permanently pinned "
-                            "slot(s); slab will stay registered until process exit",
-                            pinned_remaining,
-                        )
-                    break
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    timeout_pinned_slab = None
-                    with self._lock:
-                        pending_count = len(self._pending_event_releases)
-                        inflight_count = len(self._inflight)
-                        still_tearing_down = (
-                            self._deregister_started
-                            and not self._deregistered
-                            and not self._deregister_failed
-                        )
-                        deregister_failed = self._deregister_failed
-                        if not still_tearing_down and not deregister_failed and inflight_count:
-                            timeout_pinned_slab = self._slab_to_quarantine_locked()
-                    self._quarantine_slab(timeout_pinned_slab)
-                    timeout_pinned_slab = None
-                    if still_tearing_down:
-                        logger.warning(
-                            "Mooncake encoder staging pool close timed out after %.3fs while "
-                            "deregistration was still in flight; keeping slab pinned",
-                            budget,
-                        )
-                    elif deregister_failed:
-                        logger.warning(
-                            "Mooncake encoder staging pool closing after failed deregistration; "
-                            "slab will stay pinned until process exit"
-                        )
-                    elif inflight_count:
-                        logger.warning(
-                            "Mooncake encoder staging pool close timed out after %.3fs with "
-                            "%d slot(s) still in flight (%d pending orphan event(s)); "
-                            "keeping slab pinned",
-                            budget,
-                            inflight_count,
-                            pending_count,
-                        )
-                    break
-                await asyncio.sleep(min(_STAGING_POOL_POLL_INTERVAL_SECONDS, rem))
-        except BaseException:
-            cancel_pinned_slab = None
-            with self._lock:
-                still_tearing_down = (
-                    self._deregister_started
-                    and not self._deregistered
-                    and not self._deregister_failed
-                )
-                if not still_tearing_down and not self._deregistered and self._inflight:
-                    cancel_pinned_slab = self._slab_to_quarantine_locked()
-            self._quarantine_slab(cancel_pinned_slab)
-            cancel_pinned_slab = None
-            raise
+                if still_tearing_down:
+                    logger.warning(
+                        "Mooncake encoder staging pool close timed out after %.3fs while "
+                        "deregistration was still in flight; keeping slab pinned",
+                        budget,
+                    )
+                elif deregister_failed:
+                    logger.warning(
+                        "Mooncake encoder staging pool closing after failed deregistration; "
+                        "slab will stay pinned until process exit"
+                    )
+                elif inflight_count:
+                    logger.warning(
+                        "Mooncake encoder staging pool close timed out after %.3fs with "
+                        "%d slot(s) still in flight (%d pending orphan event(s)); "
+                        "keeping slab pinned",
+                        budget,
+                        inflight_count,
+                        pending_count,
+                    )
+                break
+            await asyncio.sleep(min(_STAGING_POOL_POLL_INTERVAL_SECONDS, rem))
 
 
 def _install_mooncake_staging_pool(encoder):
