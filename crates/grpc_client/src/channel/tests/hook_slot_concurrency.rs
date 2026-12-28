@@ -237,7 +237,7 @@ async fn sustained_failures_leave_a_successful_call_its_own_callback_only() {
             })
             .collect();
         until("a failure is pending", || {
-            ch.shared.hook_slot.lock().expect("slot").pending.is_some()
+            ch.shared.hook_slot.lock().expect("slot").failed.is_some()
         })
         .await;
         drop(stall);
@@ -258,7 +258,12 @@ async fn sustained_failures_leave_a_successful_call_its_own_callback_only() {
 async fn a_confirmation_that_falls_leaves_the_failure_it_replaced() {
     let peer = OkPeer::start("127.0.0.1:0").await;
     let recorder = Recorder::default();
-    let (ch, mut end) = connected(&peer, &recorder.dial()).await;
+    let hook_recorder = recorder.clone();
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        hook_recorder.record(state);
+        assert_ne!(state, TransportState::Failed, "a hook that panics");
+    })));
+    let (ch, mut end) = connected(&peer, &dial).await;
     for _ in 0..200 {
         let mut stall = recorder.stall_next();
         let busy = confirm(&ch, &end);
@@ -270,12 +275,110 @@ async fn a_confirmation_that_falls_leaves_the_failure_it_replaced() {
         end = ch.shared.dial().await.expect("replacement").end;
 
         drop(stall);
+        let (busy_id, failing_id) = (busy.thread().id(), failing.thread().id());
+        busy.join().expect("busy caller");
+        confirming
+            .join()
+            .expect("the failure is not the confirming caller's");
+        assert!(failing.join().is_err(), "the panic reaches its own caller");
+        assert_eq!(
+            recorder.take_calls(),
+            [
+                (TransportState::Connected, busy_id),
+                (TransportState::Failed, failing_id),
+            ]
+        );
+        assert_idle(&ch);
+    }
+    peer.stop().await;
+}
+
+#[tokio::test]
+async fn a_failure_is_heard_when_the_confirmation_after_it_falls_later() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let recorder = Recorder::default();
+    let (ch, mut live) = connected(&peer, &recorder.dial()).await;
+    for _ in 0..200 {
+        let mut stall = recorder.stall_next();
+        let busy = confirm(&ch, &live);
+        stall.entered().await;
+        let shared = Arc::clone(&ch.shared);
+        let failing =
+            thread::spawn(move || shared.notify(TransportNotice::ConnectionFailed(&live)));
+        until_pending(&ch, &failing).await;
+        let second = ch.shared.dial().await.expect("second connection").end;
+        let confirming = confirm(&ch, &second);
+        until_pending(&ch, &confirming).await;
+        let (aside, third) = connected(&peer, &EngineDial::default()).await;
+        let replacement = aside.shared.live();
+
+        // The second connection is replaced as soon as the failure has had its turn.
+        drop(stall);
+        until("the failure's turn", || {
+            ch.shared.hook_slot.lock().expect("slot").failed.is_none()
+        })
+        .await;
+        *ch.shared.live.lock().expect("live") = replacement;
+        live = third;
+
+        let failure = (TransportState::Failed, failing.thread().id());
+        let confirmation = (TransportState::Connected, confirming.thread().id());
         for caller in [busy, failing, confirming] {
             caller.join().expect("caller");
         }
-        let states: Vec<_> = recorder.take_calls().iter().map(|call| call.0).collect();
-        assert_eq!(states, [TransportState::Connected, TransportState::Failed]);
+        let heard = recorder.take_calls().split_off(1);
+        assert!(
+            heard == [failure] || heard == [failure, confirmation] || heard == [confirmation],
+            "{heard:?}"
+        );
         assert_idle(&ch);
+    }
+    peer.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_read_after_its_connection_ended_neither_waits_nor_takes_the_failure() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let recorder = Recorder::default();
+    let (ch, _) = connected(&peer, &recorder.dial()).await;
+    let runtime = tokio::runtime::Handle::current();
+    for _ in 0..200 {
+        let mut stall = recorder.stall_next();
+        let busy = fail_dial(&ch);
+        stall.entered().await;
+        let business = request("/s/m", tonic::body::Body::empty());
+        let answered = call(&mut ch.clone(), business).await.expect("answer");
+        // The whole answer is here once a later call on the connection ended.
+        let later = request("/grpc.health.v1.Health/Check", tonic::body::Body::empty());
+        let later = call(&mut ch.clone(), later).await.expect("later answer");
+        drain_recv_body(later.into_body()).await;
+        let end = ch.shared.live().expect("live").end;
+        until("the peer keeps the connection", || peer.connections() == 1).await;
+        let connection = peer.connections.lock().expect("connections").pop();
+        connection.expect("the peer's connection").abort();
+        until("the driver stored its failure", || {
+            end.failed_reported.load(Ordering::Acquire)
+        })
+        .await;
+
+        let runtime = runtime.clone();
+        let reading =
+            thread::spawn(move || runtime.block_on(drain_recv_body(answered.into_body())));
+        let reading_id = reading.thread().id();
+        until("the reply is read while the hook runs", || {
+            reading.is_finished()
+        })
+        .await;
+        reading.join().expect("reading caller");
+        assert_eq!(recorder.states(), [TransportState::Failed]);
+
+        drop(stall);
+        busy.join().expect("busy caller");
+        until("the driver's failure", || recorder.states().len() == 2).await;
+        let (state, thread) = recorder.take_calls()[1];
+        assert_eq!(state, TransportState::Failed);
+        assert_ne!(thread, reading_id);
+        ch.shared.dial().await.expect("replacement");
     }
     peer.stop().await;
 }

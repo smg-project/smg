@@ -5,7 +5,9 @@ use std::{
     cell::Cell,
 };
 
-use kv_index::{ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock, TokenTree};
+use kv_index::{
+    ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock, TokenTree, Tree,
+};
 
 const MATCHED_TENANTS_CAP: usize = 8;
 
@@ -560,4 +562,104 @@ fn removing_few_held_blocks_in_a_large_batch_stays_bounded() {
     assert!(!index.is_held(&map, held[1].seq_hash));
     assert!(index.is_held(&map, held[2].seq_hash));
     assert!(!index.is_held(&map, held[3].seq_hash));
+}
+
+#[test]
+fn a_string_tree_fused_hit_allocates_no_map_shard_guards() {
+    let tree = Tree::new();
+    let shared = "system prompt shared across tenants ";
+    let leaf = format!("{shared}unique turn suffix");
+    for i in 0..(MATCHED_TENANTS_CAP + 4) {
+        tree.insert_text(shared, &format!("http://str-pin-{i}:8000"));
+    }
+    let owner = "http://str-pin-0:8000";
+    tree.insert_text(&leaf, owner);
+    let _ = tree.match_and_insert_with(&leaf, |_| Some(owner));
+    let _ = tree.match_and_insert_with(shared, |_| Some(owner));
+
+    let single = counted(|| {
+        let res = tree.match_and_insert_with(&leaf, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), 1);
+    })
+    .0;
+    let capped = counted(|| {
+        let res = tree.match_and_insert_with(shared, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    })
+    .0;
+    assert!(
+        single <= 3 && capped <= 3,
+        "string fused hit asked the heap ({single}, {capped}) times, expected <= 3"
+    );
+
+    let cached = tree.match_prefix_with_counts(shared).tenant;
+    tree.remove_tenant_all(&cached);
+    let stale_hit = counted(|| {
+        let res = tree.match_prefix_with_counts(shared);
+        assert_ne!(res.tenant, cached);
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    })
+    .0;
+    let cached_root = tree.match_prefix_with_counts("").tenant;
+    tree.remove_tenant_all(&cached_root);
+    let stale_root = counted(|| {
+        let res = tree.match_prefix_with_counts("");
+        assert_ne!(res.tenant, cached_root);
+    })
+    .0;
+    assert!(
+        stale_hit <= 1 && stale_root == 0,
+        "string stale cached owner asked the heap ({stale_hit}, {stale_root}) times, expected (<= 1, 0)"
+    );
+}
+
+#[test]
+fn a_string_tree_multi_owner_split_allocates_only_the_cloned_tenant_map() {
+    let setup = |owners: usize, prefix: &str| {
+        let tree = Tree::new();
+        let edge = format!("{prefix}-shared-edge-tail-a");
+        for i in 0..owners {
+            tree.insert_text(&edge, &format!("http://split-pin-{i}:8000"));
+        }
+        tree
+    };
+
+    let single_tree = setup(1, "s");
+    let split_s = "s-shared-edge-tail-b";
+    let (single_calls, single_large) =
+        counted(|| single_tree.insert_text(split_s, "http://split-pin-0:8000"));
+
+    let owners = 64usize;
+    let multi_tree = setup(owners, "m");
+    let before_owner = multi_tree.get_used_size_per_tenant()["http://split-pin-1:8000"];
+    let split_m = "m-shared-edge-tail-b";
+    let (multi_calls, multi_large) =
+        counted(|| multi_tree.insert_text(split_m, "http://split-pin-0:8000"));
+
+    assert_eq!(
+        multi_calls,
+        single_calls + 1,
+        "64-owner split asked the heap {multi_calls} times vs {single_calls} for 1 owner (expected +1 for cloned map only)"
+    );
+    assert_eq!(
+        multi_large,
+        single_large + 1,
+        "64-owner split made {multi_large} large allocs vs {single_large} for 1 owner (expected +1 for cloned map only)"
+    );
+    let after_multi = multi_tree.get_used_size_per_tenant();
+    assert_eq!(after_multi.len(), owners);
+    assert!(after_multi["http://split-pin-1:8000"] > before_owner);
+
+    let merge_local = setup(owners, "g");
+    let before_merge_owner = merge_local.get_used_size_per_tenant()["http://split-pin-1:8000"];
+    let merge_remote = Tree::new();
+    merge_remote.insert_text("g-shared-edge-tail-b", "http://split-pin-0:8000");
+    let (_, merge_large) = counted(|| merge_local.merge_tree(&merge_remote));
+    assert_eq!(
+        merge_large, 1,
+        "64-owner merge split made {merge_large} large allocs, expected 1 for cloned map only"
+    );
+    let after_merge = merge_local.get_used_size_per_tenant();
+    assert_eq!(after_merge.len(), owners);
+    assert!(after_merge["http://split-pin-1:8000"] > before_merge_owner);
 }

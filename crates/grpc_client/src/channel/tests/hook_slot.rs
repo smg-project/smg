@@ -120,18 +120,19 @@ pub(super) async fn until_pending<T>(ch: &Channel, caller: &JoinHandle<T>) {
     let id = caller.thread().id();
     until("the caller's notice is pending", || {
         let slot = ch.shared.hook_slot.lock().expect("slot");
-        slot.pending.as_ref().is_some_and(|n| n.thread == id)
+        slot.failed == Some(id) || slot.confirmed.as_ref().is_some_and(|at| at.thread == id)
     })
     .await;
 }
 
 pub(super) fn assert_idle(ch: &Channel) {
     let slot = ch.shared.hook_slot.lock().expect("slot");
-    assert!(slot.pending.is_none(), "a notice was left undelivered");
+    assert!(slot.failed.is_none(), "a failure was left undelivered");
+    assert!(slot.confirmed.is_none(), "a confirmation was left");
     assert!(slot.running.is_none(), "the slot still names a hook thread");
 }
 
-async fn rpc(ch: &Channel) {
+pub(super) async fn rpc(ch: &Channel) {
     let response = call(&mut ch.clone(), request("/s/m", tonic::body::Body::empty()))
         .await
         .expect("rpc");
@@ -453,10 +454,7 @@ async fn an_unconfirmed_replacement_keeps_the_pending_failure() {
         stall.entered().await;
 
         let addr = peer.stop().await;
-        let pending = || {
-            let slot = ch.shared.hook_slot.lock().expect("slot");
-            slot.pending.as_ref().map(|n| (n.thread, n.failed))
-        };
+        let pending = || ch.shared.hook_slot.lock().expect("slot").failed;
         until("the driver's failure is pending", || pending().is_some()).await;
         let mut redial = None;
         if refused_redial {
@@ -490,23 +488,75 @@ async fn an_unconfirmed_replacement_keeps_the_pending_failure() {
 async fn a_confirmed_replacement_settles_the_pending_failure() {
     let peer = OkPeer::start("127.0.0.1:0").await;
     let recorder = Recorder::default();
-    let (ch, first) = connected(&peer, &recorder.dial()).await;
-    let mut stall = recorder.stall_next();
-    let busy = confirm(&ch, &first);
-    stall.entered().await;
-    let shared = Arc::clone(&ch.shared);
-    let failing = thread::spawn(move || shared.notify(TransportNotice::ConnectionFailed(&first)));
-    until_pending(&ch, &failing).await;
-    ch.shared.dial().await.expect("replacement");
-    let confirming = confirm(&ch, &ch.shared.live().expect("live").end);
-    until_pending(&ch, &confirming).await;
+    let (ch, mut live) = connected(&peer, &recorder.dial()).await;
+    for _ in 0..50 {
+        let mut stall = recorder.stall_next();
+        let busy = fail_dial(&ch);
+        stall.entered().await;
+        let shared = Arc::clone(&ch.shared);
+        let failing =
+            thread::spawn(move || shared.notify(TransportNotice::ConnectionFailed(&live)));
+        until_pending(&ch, &failing).await;
+        live = ch.shared.dial().await.expect("replacement").end;
+        let confirming = confirm(&ch, &live);
+        until_pending(&ch, &confirming).await;
 
-    drop(stall);
-    for caller in [busy, failing, confirming] {
-        caller.join().expect("caller");
+        drop(stall);
+        for caller in [busy, failing, confirming] {
+            caller.join().expect("caller");
+        }
+        let states: Vec<_> = recorder.take_calls().iter().map(|call| call.0).collect();
+        // The failure may have its turn before the confirmation, never after it.
+        let (failed, connected) = (TransportState::Failed, TransportState::Connected);
+        assert!(
+            states == [failed, connected] || states == [failed, failed, connected],
+            "{states:?}"
+        );
+        assert_idle(&ch);
     }
-    assert_eq!(recorder.states(), [TransportState::Connected; 2]);
-    assert_idle(&ch);
+    peer.stop().await;
+}
+
+#[tokio::test]
+async fn a_confirmation_from_inside_the_hook_settles_a_waiting_failure_while_it_stands() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    for stands in [true, false] {
+        let recorder = Recorder::default();
+        let watched = Arc::new(Mutex::new(None::<(Channel, Arc<End>)>));
+        let (hook_recorder, hook_watched) = (recorder.clone(), Arc::clone(&watched));
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+            hook_recorder.record(state);
+            let live = hook_watched.lock().expect("watched").take();
+            if let Some((ch, end)) = live {
+                let epoch = end.unconfirmed_epoch().expect("unconfirmed");
+                ch.shared
+                    .notify(TransportNotice::ConnectionConfirmed { end: &end, epoch });
+                end.closed.store(!stands, Ordering::Release);
+            }
+        })));
+        let (ch, end) = connected(&peer, &dial).await;
+        *watched.lock().expect("watched") = Some((ch.clone(), end));
+        let mut stall = recorder.stall_next();
+        let confirming = fail_dial(&ch);
+        stall.entered().await;
+        let failing = fail_dial(&ch);
+        until_pending(&ch, &failing).await;
+
+        drop(stall);
+        let (confirming_id, failing_id) = (confirming.thread().id(), failing.thread().id());
+        confirming.join().expect("confirming caller");
+        failing.join().expect("failing caller");
+        let last = if stands {
+            (TransportState::Connected, confirming_id)
+        } else {
+            (TransportState::Failed, failing_id)
+        };
+        assert_eq!(
+            recorder.take_calls(),
+            [(TransportState::Failed, confirming_id), last]
+        );
+        assert_idle(&ch);
+    }
     peer.stop().await;
 }
 
@@ -526,6 +576,10 @@ async fn notices_about_another_connection_and_repeats_are_ignored() {
     confirmed(&other, 0);
     assert_eq!(other.unconfirmed_epoch(), Some(0));
     confirmed(&live, 2);
+    live.closed.store(true, Ordering::Release);
+    confirmed(&live, 0);
+    assert_eq!(live.unconfirmed_epoch(), Some(0), "it had ended");
+    live.closed.store(false, Ordering::Release);
     assert_eq!(recorder.states(), []);
 
     confirmed(&live, 0);
@@ -539,47 +593,63 @@ async fn notices_about_another_connection_and_repeats_are_ignored() {
     peer.stop().await;
 }
 
-#[test]
-fn a_panicking_hook_gets_its_own_notices_first_and_unwinds_with_the_first_panic() {
-    struct PanicsOnDrop;
-    impl Drop for PanicsOnDrop {
-        fn drop(&mut self) {
-            panic!("dropped payload");
+/// A panic payload whose drop panics with another one, `more` times over.
+struct PanicsOnDrop {
+    more: usize,
+    held: Arc<()>,
+}
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        if let Some(more) = self.more.checked_sub(1) {
+            let held = Arc::clone(&self.held);
+            panic_any(Self { more, held });
         }
     }
+}
 
-    let recorder = Recorder::default();
-    let watched = Arc::new(Mutex::new(None::<Channel>));
-    let (hook_recorder, hook_watched) = (recorder.clone(), Arc::clone(&watched));
-    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
-        hook_recorder.record(state);
-        let calls = hook_recorder.states().len();
-        if calls <= 2 {
-            let ch = hook_watched.lock().expect("watched").clone();
-            ch.expect("channel")
-                .shared
-                .notify(TransportNotice::DialFailed);
-        }
-        match calls {
-            1 => panic_any("first"),
-            2 => panic_any(PanicsOnDrop),
-            _ => {}
-        }
-    })));
-    let ch = unconnected(&dial);
-    *watched.lock().expect("watched") = Some(ch.clone());
+#[test]
+fn a_panicking_hook_gets_its_own_notices_first_and_unwinds_with_the_first_panic() {
+    for (more, kept) in [(0, 0), (3, 0), (usize::MAX, 1)] {
+        let recorder = Recorder::default();
+        let held = Arc::new(());
+        let watched = Arc::new(Mutex::new(None::<Channel>));
+        let (hook_recorder, hook_watched) = (recorder.clone(), Arc::clone(&watched));
+        let hook_held = Arc::downgrade(&held);
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+            hook_recorder.record(state);
+            let calls = hook_recorder.states().len();
+            if calls <= 2 {
+                let ch = hook_watched.lock().expect("watched").clone();
+                ch.expect("channel")
+                    .shared
+                    .notify(TransportNotice::DialFailed);
+            }
+            match calls {
+                1 => panic_any("first"),
+                2 => panic_any(PanicsOnDrop {
+                    more,
+                    held: hook_held.upgrade().expect("held"),
+                }),
+                _ => {}
+            }
+        })));
+        let ch = unconnected(&dial);
+        *watched.lock().expect("watched") = Some(ch.clone());
 
-    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            ch.shared.notify(TransportNotice::DialFailed);
+        }))
+        .expect_err("the hook's panic reaches its caller");
+        assert_eq!(unwound.downcast_ref(), Some(&"first"));
+        assert_eq!(recorder.states(), [TransportState::Failed; 3]);
+        assert_idle(&ch);
+        assert_eq!(Arc::strong_count(&held), 1 + kept, "more={more}");
+
         ch.shared.notify(TransportNotice::DialFailed);
-    }))
-    .expect_err("the hook's panic reaches its caller");
-    assert_eq!(unwound.downcast_ref(), Some(&"first"));
-    assert_eq!(recorder.states(), [TransportState::Failed; 3]);
-    assert_idle(&ch);
-
-    ch.shared.notify(TransportNotice::DialFailed);
-    assert_eq!(recorder.states().len(), 4, "the panic released the hook");
-    *watched.lock().expect("watched") = None;
+        assert_eq!(recorder.states().len(), 4, "the panic released the hook");
+        *watched.lock().expect("watched") = None;
+    }
 }
 
 #[tokio::test]

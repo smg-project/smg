@@ -33,6 +33,7 @@ mod tests;
 #[cfg(feature = "test-util")]
 use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
+    any::Any,
     fmt,
     future::{poll_fn, Future},
     net::SocketAddr,
@@ -524,22 +525,33 @@ enum TransportNotice<'a> {
     DialFailed,
 }
 
-/// A transport state the hook has not been given yet.
-struct HookNotice {
-    /// The thread that stored the notice, and the only one that delivers it.
+/// A reply that confirmed `end`, in the confirmed `epoch` it opened.
+struct Confirmation {
     thread: ThreadId,
-    /// The connection a reply confirmed and its confirmed epoch; `None` for a failure.
-    confirmed: Option<(Arc<End>, u64)>,
-    /// This notice is a failure or replaced one, which stands unless the confirmation does.
-    failed: bool,
+    end: Arc<End>,
+    epoch: u64,
 }
 
+/// What the hook has not been given yet: the latest failure and a confirmation that followed it.
+/// The thread that stored either one delivers it.
 #[derive(Default)]
 struct HookSlot {
-    /// The latest notice; a newer one replaces it.
-    pending: Option<HookNotice>,
+    /// The thread that stored the failure; a newer failure replaces both notices.
+    failed: Option<ThreadId>,
+    /// Settles `failed` if it is delivered first.
+    confirmed: Option<Confirmation>,
     /// The thread that is running the hook.
     running: Option<ThreadId>,
+}
+
+/// Drops a hook's panic payload. The drop can panic too, so it gives up after four attempts.
+fn release_panic_payload(payload: Box<dyn Any + Send>) {
+    let mut next = Some(payload);
+    for _ in 0..4 {
+        let Some(payload) = next.take() else { return };
+        next = catch_unwind(AssertUnwindSafe(|| drop(payload))).err();
+    }
+    std::mem::forget(next);
 }
 
 fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -943,9 +955,9 @@ impl Shared {
         }))
     }
 
-    /// Stores `notice` as the latest state, then gives the hook that state under `notify_lock`. A
-    /// notice from inside the hook waits for the call that runs the hook, and one that another
-    /// thread replaced is left to that thread, so a caller runs the hook for its own notices only.
+    /// Stores `notice` in the slot, then runs the hook for it under `notify_lock`. A notice from
+    /// inside the hook is left to the call that runs the hook, and one that a newer notice replaced
+    /// or settled is not delivered, so a caller runs the hook for its own notices only.
     fn notify(&self, notice: TransportNotice<'_>) {
         let Some(hook) = &self.transport_hook else {
             return;
@@ -953,57 +965,46 @@ impl Shared {
         let current = std::thread::current().id();
         {
             let mut slot = lock_ignoring_poison(&self.hook_slot);
-            let live = self.live();
-            let is_live = |end| {
-                live.as_ref()
-                    .is_some_and(|live| Arc::ptr_eq(&live.end, end))
-            };
             let confirmed = match notice {
                 TransportNotice::ConnectionFailed(end) => {
-                    if !is_live(end) || end.failed_reported.swap(true, Ordering::AcqRel) {
+                    if !self.is_live(end) || end.failed_reported.swap(true, Ordering::AcqRel) {
                         return;
                     }
                     None
                 }
                 TransportNotice::ConnectionConfirmed { end, epoch } => {
-                    if !is_live(end) || !end.try_confirm(epoch) {
+                    if !self.stands(end, epoch) || !end.try_confirm(epoch) {
                         return;
                     }
-                    Some((Arc::clone(end), epoch + 1))
+                    Some(Confirmation {
+                        thread: current,
+                        end: Arc::clone(end),
+                        epoch: epoch + 1,
+                    })
                 }
                 TransportNotice::DialFailed => {
-                    if let Some(live) = &live {
+                    if let Some(live) = self.live() {
                         live.end.advance_unconfirmed_epoch();
                     }
                     None
                 }
             };
-            let failed = confirmed.is_none() || slot.pending.as_ref().is_some_and(|p| p.failed);
-            slot.pending = Some(HookNotice {
-                thread: current,
-                confirmed,
-                failed,
-            });
+            if confirmed.is_none() {
+                slot.failed = Some(current);
+            }
+            slot.confirmed = confirmed;
             if slot.running == Some(current) {
                 return;
             }
         }
         let turn = lock_ignoring_poison(&self.notify_lock);
         let mut panic = None;
-        while let Some(notice) = self.take_notice(current) {
-            let state = if notice.confirmed.is_some_and(|at| self.still_confirmed(&at)) {
-                TransportState::Connected
-            } else if notice.failed {
-                TransportState::Failed
-            } else {
-                continue;
-            };
+        while let Some(state) = self.take_notice(current) {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| hook(state))) {
                 if panic.is_none() {
                     panic = Some(payload);
                 } else {
-                    // Dropping a payload can panic too, and only one panic can unwind.
-                    std::mem::forget(payload);
+                    release_panic_payload(payload);
                 }
             }
         }
@@ -1013,19 +1014,34 @@ impl Shared {
         }
     }
 
-    /// The pending notice if `thread` stored it; `thread` runs the hook until this returns `None`.
-    fn take_notice(&self, thread: ThreadId) -> Option<HookNotice> {
+    /// The state that `thread` has to give the hook, which it runs until this returns `None`. Only
+    /// a delivered confirmation settles the failure before it: a waiting one can still fall.
+    fn take_notice(&self, thread: ThreadId) -> Option<TransportState> {
         let mut slot = lock_ignoring_poison(&self.hook_slot);
-        let notice = slot.pending.take_if(|notice| notice.thread == thread);
-        slot.running = notice.is_some().then_some(thread);
-        notice
+        let confirmed = slot
+            .confirmed
+            .take_if(|at| at.thread == thread)
+            .is_some_and(|at| self.stands(&at.end, at.epoch));
+        let failed = slot.failed.take_if(|failed| confirmed || *failed == thread);
+        let state = if confirmed {
+            Some(TransportState::Connected)
+        } else {
+            failed.map(|_| TransportState::Failed)
+        };
+        slot.running = state.is_some().then_some(thread);
+        state
     }
 
-    fn still_confirmed(&self, (end, epoch): &(Arc<End>, u64)) -> bool {
+    fn is_live(&self, end: &Arc<End>) -> bool {
         self.live().is_some_and(|live| Arc::ptr_eq(&live.end, end))
+    }
+
+    /// Whether `end` is the live connection, has not ended, and is still in `epoch`.
+    fn stands(&self, end: &Arc<End>, epoch: u64) -> bool {
+        self.is_live(end)
             && !end.closed.load(Ordering::Acquire)
             && !end.failed_reported.load(Ordering::Acquire)
-            && end.is_at_epoch(*epoch)
+            && end.is_at_epoch(epoch)
     }
 
     fn new_pinned(&self, conn: Connection) -> Arc<Self> {

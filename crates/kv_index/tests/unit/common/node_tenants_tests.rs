@@ -1,7 +1,7 @@
 use std::{
     hash::BuildHasher,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Barrier,
     },
     thread,
@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::super::{
-    ensure_root_node_rows, intern_tenant, NodeTenants, SizeKey, SizeMap, TenantBitset,
+    ensure_root_rows, intern_tenant, NodeTenants, SizeKey, SizeMap, TenantBitset,
     TenantHashBuilder, TenantId, BITSET_INLINE_SLOTS, TENANT_ROW_WRITES,
 };
 
@@ -114,19 +114,19 @@ fn ensure_root_node_rows_populates_once_and_allows_shared_lock_updates() {
         .expect("overflow slot");
 
     let before = written();
-    ensure_root_node_rows(&bitset, &root_map, &counts, &key);
+    ensure_root_rows(&bitset, &root_map, &counts, &key);
     assert_eq!(written() - before, 2);
     assert!(bitset.contains(key.slot()));
     assert_eq!(root_map.get(&key), Some(0));
     assert_eq!(counts.get(&key).map(|v| *v), Some(0));
 
-    ensure_root_node_rows(&bitset, &root_map, &counts, &key);
+    ensure_root_rows(&bitset, &root_map, &counts, &key);
     assert_eq!(written() - before, 2);
 
     let preset_counts = intern_tenant("http://ensure-root-nt-preset-counts:8000");
     counts.insert(SizeKey::from(preset_counts.clone()), 42);
     let before_preset = written();
-    ensure_root_node_rows(&bitset, &root_map, &counts, &preset_counts);
+    ensure_root_rows(&bitset, &root_map, &counts, &preset_counts);
     assert_eq!(written() - before_preset, 1);
     assert_eq!(counts.get(&preset_counts).map(|v| *v), Some(42));
     assert_eq!(root_map.get(&preset_counts), Some(0));
@@ -135,7 +135,7 @@ fn ensure_root_node_rows_populates_once_and_allows_shared_lock_updates() {
     let preset_root = intern_tenant("http://ensure-root-nt-preset-root:8000");
     root_map.insert(preset_root.clone(), 99);
     let before_root = written();
-    ensure_root_node_rows(&bitset, &root_map, &counts, &preset_root);
+    ensure_root_rows(&bitset, &root_map, &counts, &preset_root);
     assert_eq!(written() - before_root, 1);
     assert_eq!(root_map.get(&preset_root), Some(99));
     assert_eq!(counts.get(&preset_root).map(|v| *v), Some(0));
@@ -144,7 +144,7 @@ fn ensure_root_node_rows_populates_once_and_allows_shared_lock_updates() {
     let gated = intern_tenant("http://ensure-root-nt-gated:8000");
     bitset.insert(gated.slot());
     let before_gated = written();
-    ensure_root_node_rows(&bitset, &root_map, &counts, &gated);
+    ensure_root_rows(&bitset, &root_map, &counts, &gated);
     assert_eq!(written() - before_gated, 0);
     assert!(!root_map.contains_key(&gated));
     assert!(!counts.contains_key(&gated));
@@ -181,6 +181,13 @@ fn ensure_root_node_rows_populates_once_and_allows_shared_lock_updates() {
             assert_eq!(inline_map.get(&t1), Some(41));
             assert!(!inline_map.upsert_max(&t1, 10));
             assert_eq!(inline_map.get(&t1), Some(41));
+            inline_map.store_existing(&t1, 17);
+            assert_eq!(inline_map.get(&t1), Some(17));
+            inline_map.restamp(&t1, || 19);
+            assert_eq!(inline_map.get(&t1), Some(19));
+            let mut contended = [15_u64, 20].into_iter();
+            inline_map.restamp(&t1, || contended.next().expect("draw"));
+            assert_eq!(inline_map.get(&t1), Some(19));
             assert!(inline_map.first_key().is_some());
             let touched = inline_map.touch_first(53).expect("touch_first");
             assert_eq!(inline_map.get(&touched), Some(53));
@@ -193,6 +200,12 @@ fn ensure_root_node_rows_populates_once_and_allows_shared_lock_updates() {
     });
     worker_result.expect("shared-lock updates panicked");
     recv_result.expect("shared-lock updates blocked on a held read guard");
+
+    let t3 = intern_tenant("http://node-tenants-race-3:8000");
+    inline_map.store_existing(&t3, 88);
+    assert!(!inline_map.contains_key(&t3));
+    assert_eq!(inline_map.insert(t3.clone(), 88), None);
+    assert_eq!(inline_map.get(&t3), Some(88));
 
     for _ in 0..64 {
         assert!(inline_map.insert(t1.clone(), 5).is_some());
@@ -294,4 +307,220 @@ fn promotion_demotion_preserves_stamps_and_single_visibility() {
         upserter.join().unwrap();
     });
     assert!(map.get(&t0).expect("t0 final") >= rounds);
+}
+
+#[test]
+fn for_each_key_mut_visits_empty_inline_and_many_entries() {
+    let mut map = NodeTenants::new();
+    let t1 = intern_tenant("http://nt-foreach-1:8000");
+    let t2 = intern_tenant("http://nt-foreach-2:8000");
+    let t3 = intern_tenant("http://nt-foreach-3:8000");
+
+    let mut keys = Vec::new();
+    map.for_each_key_mut(|key| keys.push(key.to_string()));
+    assert!(keys.is_empty());
+
+    map.insert(t1.clone(), 1);
+    map.for_each_key_mut(|key| keys.push(key.to_string()));
+    assert_eq!(keys, ["http://nt-foreach-1:8000"]);
+    keys.clear();
+
+    map.insert(t2.clone(), 2);
+    map.insert(t3.clone(), 3);
+    map.for_each_key_mut(|key| keys.push(key.to_string()));
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "http://nt-foreach-1:8000",
+            "http://nt-foreach-2:8000",
+            "http://nt-foreach-3:8000",
+        ]
+    );
+}
+
+#[test]
+fn restamp_keeps_the_newest_draw_and_lowers_a_stamp_ahead_of_the_clock() {
+    let key = intern_tenant("http://restamp:8000");
+    let other = intern_tenant("http://restamp:8001");
+    let absent = intern_tenant("http://restamp:8002");
+    // Each case: the stamp before, the draws in order, the stamp after, the draws taken.
+    let cases: [(u64, &[u64], u64, usize); 6] = [
+        (5, &[10], 10, 1),                // an older stamp: one draw, stored
+        (10, &[10], 10, 1),               // an equal stamp: one draw, nothing to lower
+        (12, &[10, 13], 12, 2),           // a later draw landed first: it stands
+        (u64::MAX, &[10, 11, 12], 12, 3), // ahead of the clock: lowered, the last draw stands
+        (11, &[10, 11, 12], 12, 3),       // level with the second draw: no draw of this clock
+        (u64::MAX - 1, &[0, 1, 2], 2, 3),
+    ];
+    for many in [false, true] {
+        for (before, draws, after, taken) in cases {
+            let map = NodeTenants::new();
+            map.insert(key.clone(), before);
+            if many {
+                map.insert(other.clone(), 1);
+            }
+            assert_eq!(map.capacity() > 0, many);
+            let mut drawn = 0;
+            let mut next = || {
+                drawn += 1;
+                draws[drawn - 1]
+            };
+            map.restamp(&absent, &mut next);
+            map.restamp(&key, &mut next);
+            assert_eq!(
+                (map.get(&key), drawn),
+                (Some(after), taken),
+                "{before} {draws:?}"
+            );
+            assert!(!map.contains_key(&absent));
+            assert_eq!(map.get(&other), many.then_some(1));
+        }
+    }
+
+    // While a lowering lookup is parked between read and write, the stamp is lowered and raised
+    // back to `u64::MAX` (ABA). The stalled lookup never writes its stale first draw: once it
+    // acquires the write lock it draws again and stores that later draw.
+    let map = NodeTenants::new();
+    map.insert(key.clone(), u64::MAX);
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let guard = map.read_lock();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut drawn = 0_usize;
+            map.restamp(&key, || {
+                drawn += 1;
+                if drawn == 2 {
+                    seen_tx.send(()).expect("notify");
+                }
+                [10, 11, 30][drawn - 1]
+            });
+            assert_eq!(drawn, 3);
+        });
+        seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker reached lowering path");
+        for _ in 0..1_000_000 {
+            if map.is_write_locked() {
+                break;
+            }
+            thread::yield_now();
+        }
+        assert!(map.is_write_locked(), "worker never waited for write lock");
+        let slot = guard.get(&key).expect("slot");
+        slot.store(22, Ordering::Relaxed);
+        slot.fetch_max(u64::MAX, Ordering::Relaxed);
+        assert_eq!(slot.load(Ordering::Relaxed), u64::MAX);
+        drop(guard);
+        worker.join().expect("worker panicked");
+    });
+    assert_eq!(map.get(&key), Some(30));
+}
+
+#[test]
+fn restamp_race_with_promote_demote_and_removal() {
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let t0 = intern_tenant("http://nt-restamp-race-0:8000");
+    let t1 = intern_tenant("http://nt-restamp-race-1:8000");
+    let t2 = intern_tenant("http://nt-restamp-race-2:8000");
+
+    // Foreign restamp sees `u64::MAX` under the read lock while another thread queues on the write
+    // lock to remove `t0` and demote `Many -> Inline`: restamp must not re-insert `t0` or drop `t1`.
+    let map = NodeTenants::new();
+    map.insert(t0.clone(), u64::MAX);
+    map.insert(t1.clone(), 77);
+    let (tx, rx) = mpsc::channel();
+    thread::scope(|scope| {
+        let (map_ref, t0_ref) = (&map, &t0);
+        let remover = scope.spawn(move || {
+            rx.recv_timeout(Duration::from_secs(2)).expect("notified");
+            assert_eq!(map_ref.remove(t0_ref).map(|(_, v)| v), Some(u64::MAX));
+        });
+        let worker = scope.spawn(|| {
+            let mut draws = 0usize;
+            map.restamp(&t0, || {
+                draws += 1;
+                if draws == 2 {
+                    tx.send(()).expect("notify remover");
+                    for _ in 0..1_000_000 {
+                        if map.is_write_locked() {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                }
+                [10, 11, 12][draws - 1]
+            });
+            draws
+        });
+        remover.join().expect("remover panicked");
+        let draws = worker.join().expect("worker panicked");
+        assert!(draws == 2 || draws == 3, "unexpected draws {draws}");
+    });
+    assert!(!map.contains_key(&t0), "restamp re-inserted removed t0");
+    assert_eq!(map.get(&t1), Some(77), "t1 lost during demote+restamp race");
+    assert_eq!(map.capacity(), 0, "did not demote to inline");
+
+    // Concurrent restamps with periodic foreign `u64::MAX` injections racing promote/demote churn.
+    let map2 = NodeTenants::new();
+    map2.insert(t0.clone(), u64::MAX);
+    let clock = AtomicU64::new(100);
+    let iters = if cfg!(miri) { 30 } else { 10_000 };
+    let stop = AtomicBool::new(false);
+    let start = Barrier::new(3);
+    thread::scope(|scope| {
+        let r1 = scope.spawn(|| {
+            let _stop = StopOnDrop(&stop);
+            start.wait();
+            for _ in 0..iters {
+                let before = clock.load(Ordering::Relaxed);
+                map2.restamp(&t0, || clock.fetch_add(1, Ordering::Relaxed));
+                let after = map2.get(&t0).expect("t0 present");
+                assert!(
+                    after >= before,
+                    "restamp regressed: after={after} < before={before}"
+                );
+            }
+        });
+        let r2 = scope.spawn(|| {
+            let _stop = StopOnDrop(&stop);
+            start.wait();
+            while !stop.load(Ordering::Acquire) {
+                let before = clock.load(Ordering::Relaxed);
+                map2.restamp(&t0, || clock.fetch_add(1, Ordering::Relaxed));
+                let after = map2.get(&t0).expect("t0 present");
+                assert!(
+                    after >= before,
+                    "restamp r2 regressed: after={after} < before={before}"
+                );
+            }
+        });
+        let churn = scope.spawn(|| {
+            let _stop = StopOnDrop(&stop);
+            start.wait();
+            let mut step = 0u32;
+            while !stop.load(Ordering::Acquire) {
+                map2.insert(t1.clone(), 1);
+                map2.insert(t2.clone(), 2);
+                if step.is_multiple_of(16) {
+                    map2.touch_existing(&t0, u64::MAX);
+                }
+                map2.remove(&t2);
+                map2.remove(&t1);
+                step = step.wrapping_add(1);
+            }
+        });
+        r1.join().unwrap();
+        r2.join().unwrap();
+        churn.join().unwrap();
+    });
+    map2.restamp(&t0, || clock.fetch_add(1, Ordering::Relaxed));
+    let final_ts = map2.get(&t0).expect("t0 final");
+    assert!((100..u64::MAX).contains(&final_ts));
 }
