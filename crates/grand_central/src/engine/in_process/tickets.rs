@@ -3599,12 +3599,16 @@ impl Tickets {
 
     /// Leaves the charge of a held request with its ticket. The first one stays whole for a turn
     /// behind a pushed spec, unless it or a later ask's has a cached part: that part stands alone.
+    /// A word made again charged nothing, so the ticket keeps what it has.
     #[cold]
     pub(crate) fn charged(&self, id: u64, word: Charged) {
+        if !word.is_first() {
+            return;
+        }
         let cached = word.cached();
         if cached != 0 {
             self.charged_cached(id, cached);
-        } else if word.is_first() && !put_back(id) {
+        } else if !put_back(id) {
             let mut file = self.file.lock();
             let ticket = file.tickets.get_mut(&id);
             if let Some(ticket) = ticket.filter(|t| t.charged_cached == 0 && !t.charged.any()) {

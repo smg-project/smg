@@ -217,7 +217,8 @@ A prefill-decode pair is corrected at its decode's end, and so is an encode requ
 
 Some requests are never given tokens back by that correction, and still pay what they used beyond their stated size.
 A request that the gateway retried is one.
-A request that waited in the hold across a change of the spec is another where the change added or replaced the limit, where a part of its prompt was charged as cached, or where it was put out and queued again.
+A request that waited in the hold across a change of the spec is another, on a limit that the change added or replaced.
+So is such a request where a part of its prompt was charged as cached, or where it was put out and queued again.
 [The design's counter](rate-limit.md#the-counter) names each.
 
 ## A budget for one kind of token

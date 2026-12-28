@@ -25,7 +25,7 @@ use crate::{
     },
     stages::registry::StageRegistry,
     tracking::{
-        lease::{Outcome, ReleaseReason, TransportClass},
+        lease::{Outcome, ReleaseReason, TransportClass, DISPATCH_TTL},
         Placement,
     },
 };
@@ -594,6 +594,115 @@ async fn a_ticket_asked_again_with_an_estimate_gives_nothing_back_behind_a_push(
         [inputs(engine), added()],
         [[charged[0] + 1_000.0, charged[1]], [1_000.0, 1_000.0]]
     );
+}
+
+/// Fills the workers with sends that no queue holds, so a ticket at its turn is held once more.
+fn refilled(engine: &'static InProcess, members: &PublishedList) -> Vec<Placement<'static>> {
+    let mut sends = Vec::new();
+    for worker in members.workers().iter() {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        let bare = PlaceRequest {
+            admits: Some(&admits),
+            ..request(0, 0, None, WorkerLists::Single(members.lent()))
+        };
+        for _ in 0..2 {
+            let mut send = engine.place(&bare).expect("no queue holds it").kept();
+            send.sent(Side::Single);
+            sends.push(send);
+        }
+    }
+    sends
+}
+
+#[tokio::test]
+async fn a_turn_that_waits_again_with_a_smaller_body_leaves_its_tickets_estimate() {
+    let members = PublishedList::new(pool(2));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+    let whole = f64::from(PROMPT);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let sends = refilled(engine, &members);
+    let smaller = PlaceRequest {
+        body_tokens: 1_000,
+        ..stating(-100, Some(ticket), &members, &entry)
+    };
+    let Err(Unplaced::Held(again)) = engine.place(&smaller).map(|_| ()) else {
+        panic!("the workers took other sends since its turn came");
+    };
+    assert_eq!(again.id, ticket.id, "it keeps its ticket");
+    assert_eq!(inputs(engine), [whole, whole], "and is charged once");
+
+    drop(sends);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
+    let mut placed = placed.expect("its second turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(PROMPT));
+    assert_eq!(inputs(engine), [whole, whole], "the estimate was right");
+}
+
+#[tokio::test]
+async fn a_ticket_swept_inside_its_turns_decision_hands_no_estimate_to_the_next_one() {
+    use crate::engine::in_process::tickets::tests::at_the_file;
+
+    let members = PublishedList::new(pool(2));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+    let whole = f64::from(PROMPT);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = holding(stock("cache_aware"), 1, load_limits, 8);
+    let mut limits = by_kind(12_000);
+    let added = by_kind(24_000)[0].clone();
+    limits.as_array_mut().expect("a list").push(added);
+    let mut next = limited_by(document, &limits);
+    next.generation = 2;
+    engine.apply(validated(&next)).expect("gen 2");
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted();
+    let added = &admitted.expect("an admission is on").limits_of(0)[1];
+    added.freeze_refill();
+    let spent = || {
+        [LimitAmount::UncachedTokens, LimitAmount::CachedTokens]
+            .map(|amount| added.spent_of(0, amount).expect("a kind"))
+    };
+    let small = PlaceRequest {
+        body_tokens: 1_000,
+        ..stating(0, None, &members, &entry)
+    };
+    let mut other = engine.place(&small).expect("no queue holds it");
+    other.sent(Side::Single);
+    let charged = [[whole, whole + 1_000.0], [0.0, 1_000.0]];
+    assert_eq!([inputs(engine), spent()], charged);
+
+    let sends = refilled(engine, &members);
+    at_the_file(move || engine.sweep(Instant::now() + DISPATCH_TTL));
+    let waits = engine.place(&stating(-100, Some(ticket), &members, &entry));
+    let Err(Unplaced::Held(next)) = waits.map(|_| ()) else {
+        panic!("the workers took other sends since its turn came");
+    };
+    assert_ne!(next.id, ticket.id, "the sweep took its ticket");
+    let paid = "the look-up found its turn ahead of the sweep";
+    assert_eq!([inputs(engine), spent()], charged, "{paid}");
+
+    drop(sends);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(next).await, Turn::Now);
+    let placed = engine.place(&stating(-100, Some(next), &members, &entry));
+    let mut placed = placed.expect("its turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(0));
+    assert_eq!([inputs(engine), spent()], charged, "it gives nothing back");
 }
 
 #[test]

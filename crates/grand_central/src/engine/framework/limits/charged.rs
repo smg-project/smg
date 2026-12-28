@@ -155,6 +155,10 @@ impl Charged {
     /// Not for a word of [`Self::turned`], whose charge had no cached part.
     #[must_use]
     pub(crate) fn holding(self, cached: u32) -> Self {
+        debug_assert!(
+            !self.is(Again::Carried),
+            "`cached` has this word's budget marks"
+        );
         Self {
             cached: Held::of(self.tokens, cached).units,
             ..self

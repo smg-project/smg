@@ -125,14 +125,17 @@ fn a_ticket_keeps_the_first_charge_of_its_request_until_one_has_a_cached_part() 
     let kept = || kept_by(id);
     tickets.charged(back, charge(10));
     assert_eq!(kept_by(back), (Charged::NONE, 0), "a put-back keeps none");
-    tickets.charged(id, Charged::again(&limits, 0, 0, 10, true));
+    let again = Charged::again(&limits, 0, 0, 10, true).holding(3);
+    tickets.charged(id, again);
     assert_eq!(kept(), (Charged::NONE, 0), "a word made again is no charge");
     tickets.charged(id, charge(10));
+    tickets.charged(id, again);
     tickets.charged(id, charge(20));
     assert_eq!(kept(), (charge(10), 0), "a later ask's is not kept");
     tickets.charged(id, charge(20).holding(5));
     assert_eq!(kept(), (Charged::NONE, 5), "an estimate stands alone");
     tickets.charged(id, charge(20));
+    tickets.charged(id, again);
     assert_eq!(kept(), (Charged::NONE, 5));
 }
 
