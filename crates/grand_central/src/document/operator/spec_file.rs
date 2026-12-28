@@ -530,14 +530,14 @@ impl SpecFile {
             Some(Pending::File { unread, .. }),
         ) = (state.identity(), &document, &mut self.pending)
         {
-            (self.unsettled, self.restless_told) = (0, false);
-            self.door.restless(false);
             // Keep the last state and the door's verdict only at the same identity.
             // Otherwise a return to the old file must count as a change.
             if self.recorded.state().and_then(FileState::identity) != Some(identity) {
                 self.recorded = Recorded::None;
                 self.door.shown(None, self.format);
             }
+            (self.unsettled, self.restless_told) = (0, false);
+            self.door.restless(false);
             let failed = SpecRejected::Unreadable(error.clone());
             let Some(leading) = lead else {
                 if unread.standby.as_ref() != Some(error) {
