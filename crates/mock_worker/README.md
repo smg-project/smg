@@ -386,9 +386,21 @@ requests and is cancelled silently by a frontend `Abort`; a status without
 that limit (never computing or caching beyond token `K + 1`), while the wire
 forwards `K` tokens and replaces the finish with one empty `Error` terminal
 carrying `finished_requests` under `include_finished_set` (both give the same
-wire frames). Known limits: prefill ranks do not read `fail`, and
-structured `RequestError` causes (`validation_error`, `engine_paused`) and the
-raw `ENGINE_CORE_DEAD` frame are not emitted. A rank waits for the frontend to
+wire frames). `POST /admin/zmq/zmq:<index>/engine-dead` (on either a realistic
+or a canned rank; a single rank name, not `all`) stops that rank from taking
+new requests, aborts its in-flight work with no per-request output, sends one
+raw 16-byte `ENGINE_CORE_DEAD` frame on its output socket after any batches
+already handed over, keeps the output socket open briefly before closing the
+input socket, leaves its lockstep group, stops its KV publisher, and ends that
+rank's task (other ranks, workers and the admin API keep serving; when it was
+the process's last worker, the process exits with status 1, as for any last
+worker that stops). The route knows a rank from the moment its task starts:
+called before the rank has connected, it answers `200`, the rank still
+completes its handshake when a frontend binds, and then sends the frame as its
+first message and ends (`GET /admin/zmq/{worker}` still answers `404` for that
+rank until it has connected). Known limits: prefill ranks do not read `fail`,
+and structured `RequestError` causes (`validation_error`, `engine_paused`) are
+not emitted. A rank waits for the frontend to
 bind its handshake endpoint in three rounds of 30 s, each round it misses
 logged (a gateway binds the handshake of a worker it was started with at that
 worker's first health probe, up to one check interval after its own start),
@@ -880,6 +892,7 @@ path has no engine to hook.
 | `POST /admin/fault/{worker}/load-fail?status=S` | every load poll of the worker is answered with status S (400-599) instead of a report, until `status=0`: `/v1/loads` answers S with the `fail` hook's body, `GetLoads` the status code the `fail` hook maps S to (501 `unimplemented`, a worker that does not implement the call; 502/503 `unavailable`; 422 the code alone, with no constraint trailer). A data-parallel rank under the hook has no row in the worker's answer, and a poll the hook leaves with no row is answered with S. The requests are served, and what the worker pushes (the load record, a ZMQ rank's scheduler stats) is no poll and keeps flowing: a worker whose load call fails or is missing, and once cleared one that reports again. A gateway's load monitor takes a `/v1/loads` answered 404, 405 or 501 as a route the worker does not have and asks it no more until the worker leaves the ready state, is replaced or is removed: 503 is the status for a poll that is to come back |
 | `POST /admin/fault/{worker}/load-mute?on=true\|false` | while `on=true` the worker pushes no load report: a batch of its KV events goes out without a load record (its sequence still counts as the rank's last), no `load_only` batch of it is sent on an event stream or on a `loads_only` subscription, and a ZMQ rank's request outputs carry no scheduler stats (a rank that sends in steps, `--zmq-step-ms`, may still send the stats it took before the hook was set with the step under way). Its load polls (`/v1/loads`, `GetLoads`) are answered and its requests are served: a worker whose pushed reports stop, so that the last one a gateway holds ages. An HTTP worker pushes none and the hook changes nothing there. `on=false` and the worker reports as before, on the batches that carry a report: its next batch of events, its next `load_only` batch once the record moved from the last one sent or the rank's heartbeat is due, and a ZMQ rank's next request output that carries stats |
 | `GET /admin/fault/{worker}` | the hooks' current state (pending drops, delay, restarts, paused, generation, the request fault and its counts) |
+| `POST /admin/zmq/{worker}/engine-dead` | ends the named ZMQ rank (`zmq:<index>`, realistic or canned; not `all`, `404` once gone) with vLLM's single raw 16-byte `ENGINE_CORE_DEAD` frame on its output socket, after any already-sent batches and with no per-request `Error`/`Abort` output, leaving other ranks, workers and the admin API running (when it was the process's last worker, the process exits with status 1); knows the rank from the moment its task starts, so called before the rank has connected it answers `200` and the rank completes its handshake and sends the frame as its first message (`GET /admin/zmq/{worker}` still answers `404` until the rank has connected) |
 | `POST /admin/reset/{worker}` | (already there) clear the cache and publish `AllBlocksCleared` |
 
 ### Truth endpoints
