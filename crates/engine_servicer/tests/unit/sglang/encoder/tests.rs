@@ -4177,3 +4177,147 @@ async fn encoder_server_health_transitions_on_heartbeat_loss_and_recovery() {
     drop(watch);
     server.stop(Duration::from_secs(2)).unwrap();
 }
+
+#[tokio::test]
+async fn tp_greater_than_one_uses_pre_decode_cache_when_item_cache_bytes_is_positive() {
+    let seen_urls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen_proc = seen_urls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, items, _| {
+        seen_proc
+            .lock()
+            .unwrap()
+            .push(items.iter().map(|i| i.url.clone()).collect());
+        Box::pin(async move {
+            let count = items.len();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: vec!["aa".repeat(32); count],
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    });
+
+    let mut cfg = test_config();
+    cfg.capabilities.tp_size = 2;
+    cfg.item_cache_bytes = Some(16_777_216);
+    cfg.partial_cache_hit = true;
+    let mut h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+    let key_a = "11".repeat(32);
+
+    let mut seed_req = encode_request("tp2-seed");
+    seed_req.mm_items = vec![img_a.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(seed_req, Duration::from_secs(5)).await }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        seed_cmd["artifact_v2"]["kind"], "compact",
+        "cold TP=2 request must decode via compact artifact"
+    );
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+
+    let mut hit_req = encode_request("tp2-all-hit");
+    hit_req.mm_items = vec![img_a.into()];
+    let hit = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(hit_req, Duration::from_secs(5)).await }
+    });
+    let hit_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        hit_cmd["artifact_v2"]["kind"], "cache_hit",
+        "warm TP=2 request with positive item_cache_bytes must serve cache_hit"
+    );
+    h.send_reply(json!({"sequence": hit_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    hit.await.unwrap().unwrap();
+
+    let mut partial_req = encode_request("tp2-partial");
+    partial_req.mm_items = vec![img_a.into(), img_b.into()];
+    let partial = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(partial_req, Duration::from_secs(5)).await }
+    });
+    let partial_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        partial_cmd["artifact_v2"]["kind"], "partial_cache_hit",
+        "mixed TP=2 request with positive item_cache_bytes must serve partial_cache_hit"
+    );
+    assert_eq!(partial_cmd["artifact_v2"]["hit_indices"], json!([0]));
+    assert_eq!(partial_cmd["artifact_v2"]["miss_indices"], json!([1]));
+    h.send_reply(json!({"sequence": partial_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    partial.await.unwrap().unwrap();
+
+    let recorded = seen_urls.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![vec![img_a.to_string()], vec![img_b.to_string()]],
+        "TP=2 pre-decode cache must skip decoding hit images on both all-hit and partial-hit"
+    );
+}
+
+#[tokio::test]
+async fn tp_greater_than_one_keeps_pre_decode_cache_off_when_budget_is_none_or_zero() {
+    for budget in [None, Some(0)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let processor = counting_compact_processor(calls.clone());
+        let mut cfg = test_config();
+        cfg.capabilities.tp_size = 2;
+        cfg.item_cache_bytes = budget;
+        cfg.partial_cache_hit = true;
+        let mut h =
+            EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor))
+                .await;
+        h.mark_ready().await;
+
+        for (rid, expected_calls) in [("tp2-off-1", 1), ("tp2-off-2", 2)] {
+            let task = tokio::spawn({
+                let rt = h.runtime.clone();
+                async move { rt.encode(encode_request(rid), Duration::from_secs(5)).await }
+            });
+            let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+            assert_eq!(
+                cmd["artifact_v2"]["kind"], "compact",
+                "TP=2 with item_cache_bytes={budget:?} must stay on compact decode"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                expected_calls,
+                "TP=2 with item_cache_bytes={budget:?} must not populate pre-decode cache"
+            );
+            h.send_reply(json!({
+                "sequence": cmd["sequence"],
+                "result": {"released": true, "cache_resident": ["11".repeat(32)]}
+            }))
+            .await;
+            task.await.unwrap().unwrap();
+        }
+    }
+}
