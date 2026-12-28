@@ -819,6 +819,335 @@ async fn a_conditional_object_update_whose_answer_is_lost_has_written_its_output
     assert!(record.found_by(&record.msg_id).await.is_none());
 }
 
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn a_closing_write_of_an_unstored_record_whose_answer_is_lost_has_set_its_window() {
+    let Some(url) = test_redis_url() else {
+        return;
+    };
+    let (relay, relayed_url) = Relay::in_front_of(&url, 6379).expect("start the relay");
+    let mut server = redis::Client::open(url)
+        .expect("a client for the test's own commands")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect");
+    let full = RETENTION_MS - 10_000..=RETENTION_MS;
+    for (retention_days, retained, denied) in [
+        (Some(RETENTION_DAYS), full, vec![]),
+        (None, -1..=-1, vec![]),
+        (None, -1..=-1, vec!["-expire", "-setex"]),
+    ] {
+        // The first run of a script loads it; the answer cut below has to be that of the write.
+        let first = restricted_record(&relayed_url, false, retention_days).await;
+        let loaded = first.close().await;
+        assert!(matches!(loaded, Ok(ConditionalStore::Stored)), "{loaded:?}");
+        let storage = &first.storage;
+        let deleted = storage.delete_response(&first.id).await;
+        deleted.expect("delete response");
+
+        let (mut record, msg_id, rs_id) = response_with_output_items();
+        let id = record.id.clone();
+        let mut closed = record.raw_response.clone();
+        closed["status"] = json!("completed");
+        closed["store"] = json!(false);
+        let open = json!({"id": id.0, "status": "in_progress", "store": false, "output": []});
+        record.raw_response = open.clone();
+        record.safety_identifier = Some(format!("sid_{}", id.0));
+        let index_key = format!("safety:sid_{}:responses", id.0);
+        let keys = [
+            format!("response:{}", id.0),
+            format!("output_item:{msg_id}"),
+            format!("output_item:{rs_id}"),
+        ];
+        storage.store_response(record).await.expect("store");
+        let moved = storage.update_response_object_if_open(&id, open).await;
+        assert!(matches!(moved, Ok(ConditionalStore::Stored)), "{moved:?}");
+        let left = pttl(&mut server, &keys[0]).await;
+        assert!(retained.contains(&left), "an open record: {left} ms");
+
+        first.user.rules(&denied).expect("refuse the commands");
+        relay.cut_after("EVALSHA");
+        let lost = storage
+            .update_response_object_if_open(&id, closed.clone())
+            .await;
+        assert!(lost.is_err(), "the answer is lost: {lost:?}");
+        for key in &keys {
+            let left = pttl(&mut server, key).await;
+            assert!((590_000..=600_000).contains(&left), "{key}: {left} ms");
+            let _: () = redis::cmd("EXPIRE")
+                .arg(key)
+                .arg(300)
+                .query_async(&mut server)
+                .await
+                .expect("shorten the window");
+        }
+
+        let second = storage.update_response_object_if_open(&id, closed).await;
+        assert!(
+            matches!(second, Ok(ConditionalStore::Closed(_))),
+            "{second:?}"
+        );
+        storage
+            .expire_response(&id, Duration::from_secs(600))
+            .await
+            .expect("expire");
+        for key in &keys {
+            let left = pttl(&mut server, key).await;
+            assert!((290_000..=300_000).contains(&left), "{key}: {left} ms");
+        }
+        let left = pttl(&mut server, &index_key).await;
+        assert!(retained.contains(&left), "the identifier index: {left} ms");
+        storage.delete_response(&id).await.expect("delete response");
+    }
+}
+
+/// A user of the server for one case; it goes with the value, also when an assertion fails.
+struct ServerUser {
+    client: redis::Client,
+    name: String,
+}
+
+impl ServerUser {
+    fn acl<T: redis::FromRedisValue>(&self, action: &str, rules: &[&str]) -> redis::RedisResult<T> {
+        redis::cmd("ACL")
+            .arg(action)
+            .arg(&self.name)
+            .arg(rules)
+            .query(&mut self.client.get_connection()?)
+    }
+
+    fn rules(&self, rules: &[&str]) -> redis::RedisResult<()> {
+        self.acl("SETUSER", rules)
+    }
+
+    /// Denies `command`, a command with its arguments, and has the server refuse it to this user.
+    #[expect(
+        clippy::expect_used,
+        reason = "a helper of the tests below: a failure in one fails the test"
+    )]
+    fn deny(&self, command: &[&str]) {
+        let rule = format!("-{}", command[0]);
+        self.rules(&[&rule]).expect("deny the command");
+        let mut connection = self.client.get_connection().expect("connect");
+        let _: () = redis::cmd("AUTH")
+            .arg(&self.name)
+            .arg("pw")
+            .query(&mut connection)
+            .expect("become the user");
+        let answer: redis::RedisResult<redis::Value> = redis::cmd(command[0])
+            .arg(&command[1..])
+            .query(&mut connection);
+        assert!(
+            matches!(&answer, Err(e) if e.code() == Some("NOPERM")),
+            "{rule} denies nothing: {answer:?}"
+        );
+    }
+}
+
+/// Whether a script failed on a denied command: the words of Redis 7, then those of Redis 6. Only a
+/// command outside a script answers `NOPERM`.
+fn is_refusal<T: std::fmt::Debug>(
+    answer: &Result<T, data_connector::ResponseStorageError>,
+) -> bool {
+    answer.as_ref().is_err_and(|e| {
+        let text = e.to_string();
+        text.contains("has no permissions to run") || text.contains("can't run this command")
+    })
+}
+
+impl Drop for ServerUser {
+    #[expect(
+        clippy::print_stderr,
+        reason = "a second panic here would hide the failed assertion"
+    )]
+    fn drop(&mut self) {
+        let removed: redis::RedisResult<usize> = self.acl("DELUSER", &[]);
+        if !matches!(removed, Ok(1)) {
+            let left = format!("the user {} was not removed: {removed:?}", self.name);
+            assert!(std::thread::panicking(), "{left}");
+            eprintln!("{left}");
+        }
+    }
+}
+
+/// An open record behind a store that connects as a user of its own.
+struct RestrictedRecord {
+    user: ServerUser,
+    storage: Arc<dyn ResponseStorage>,
+    id: ResponseId,
+    closed: serde_json::Value,
+    key: String,
+    item_key: String,
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "a helper of the tests below: a failure in one fails the test"
+)]
+async fn restricted_record(
+    url: &str,
+    store: bool,
+    retention_days: Option<u64>,
+) -> RestrictedRecord {
+    let (mut record, msg_id, _) = response_with_output_items();
+    let id = record.id.clone();
+    let user = ServerUser {
+        client: redis::Client::open(url).expect("a client for the rules"),
+        name: format!("user_{}", id.0),
+    };
+    user.rules(&["on", ">pw", "~*", "+@all"])
+        .expect("add a user");
+    let mut user_url = url::Url::parse(url).expect("the server's URL");
+    user_url
+        .set_username(&user.name)
+        .expect("a user in the URL");
+    user_url.set_password(Some("pw")).expect("its password");
+    let redis_cfg = RedisConfig {
+        url: user_url.to_string(),
+        pool_max: 1,
+        op_timeout_secs: RedisConfig::default_op_timeout_secs(),
+        schema: None,
+        retention_days,
+    };
+    let storage = create_storage(StorageFactoryConfig {
+        backend: &HistoryBackend::Redis,
+        oracle: None,
+        postgres: None,
+        redis: Some(&redis_cfg),
+        memory: None,
+        hook: None,
+    })
+    .await
+    .expect("failed to initialize Redis storage")
+    .response_storage;
+    let mut closed = record.raw_response.clone();
+    closed["status"] = json!("completed");
+    closed["store"] = json!(store);
+    record.raw_response =
+        json!({"id": id.0, "status": "in_progress", "store": store, "output": []});
+    storage.store_response(record).await.expect("store");
+    RestrictedRecord {
+        user,
+        storage,
+        closed,
+        key: format!("response:{}", id.0),
+        item_key: format!("output_item:{msg_id}"),
+        id,
+    }
+}
+
+impl RestrictedRecord {
+    async fn close(&self) -> Result<ConditionalStore, data_connector::ResponseStorageError> {
+        let closed = self.closed.clone();
+        self.storage
+            .update_response_object_if_open(&self.id, closed)
+            .await
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a helper of the tests below: a failure in one fails the test"
+    )]
+    async fn status(&self) -> serde_json::Value {
+        let current = self.storage.get_response(&self.id).await.expect("read");
+        current.expect("the record").raw_response["status"].clone()
+    }
+}
+
+/// `store: true` runs the plain conditional write, so it shows how a refused command ends without
+/// the expiry in the same run.
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn a_refused_command_ends_an_unstored_close_as_it_ends_any_other_write() {
+    let Some(url) = test_redis_url() else {
+        return;
+    };
+    let mut server = redis::Client::open(url.as_str())
+        .expect("a client for the test's own commands")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect");
+    // Whole minutes left; -1 is no expiry, -2 no key.
+    let mut left = async |record: &RestrictedRecord| {
+        let mut left = [0; 2];
+        for (left, key) in left.iter_mut().zip([&record.key, &record.item_key]) {
+            let ms = pttl(&mut server, key).await;
+            *left = if ms < 0 { ms } else { (ms + 59_999) / 60_000 };
+        }
+        left
+    };
+    const DAYS: Option<u64> = Some(RETENTION_DAYS);
+    let hset = ["hset", "probe", "field", "value"].as_slice();
+    let setex = ["setex", "probe", "1", "value"].as_slice();
+    let set = ["set", "probe", "value"].as_slice();
+    let expire = ["expire", "probe", "1"].as_slice();
+    let pttl_command = ["pttl", "probe"].as_slice();
+    let pexpire = ["pexpire", "probe", "1"].as_slice();
+    // What refuses the command, the status, and what is left of the record and of the item key.
+    for (retention_days, denied, refused_by, status, end) in [
+        (DAYS, hset, "write", "in_progress", [1440, -2]),
+        (DAYS, setex, "write", "completed", [1440, -2]),
+        (DAYS, set, "nothing", "completed", [10, 10]),
+        (DAYS, expire, "write", "completed", [1440, 1440]),
+        (DAYS, pttl_command, "second call", "completed", [1440, 1440]),
+        (DAYS, pexpire, "second call", "completed", [1440, 1440]),
+        (None, hset, "write", "in_progress", [-1, -2]),
+        (None, setex, "nothing", "completed", [10, 10]),
+        (None, set, "write", "completed", [-1, -2]),
+        (None, expire, "nothing", "completed", [10, 10]),
+        (None, pttl_command, "second call", "completed", [-1, -1]),
+        (None, pexpire, "second call", "completed", [-1, -1]),
+    ] {
+        for store in [true, false] {
+            let case = format!(
+                "store {store}, retention {retention_days:?}, {} denied",
+                denied[0]
+            );
+            let record = restricted_record(&url, store, retention_days).await;
+            record.user.deny(denied);
+
+            let answer = record.close().await;
+            if refused_by == "write" {
+                assert!(is_refusal(&answer), "{case}: {answer:?}");
+            } else {
+                assert!(
+                    matches!(answer, Ok(ConditionalStore::Stored)),
+                    "{case}: {answer:?}"
+                );
+            }
+            assert_eq!(record.status().await, status, "{case}");
+            let after_write = if store && refused_by == "nothing" {
+                retention_days.map_or([-1, -1], |_| [1440, 1440])
+            } else {
+                end
+            };
+            assert_eq!(left(&record).await, after_write, "{case}: after the write");
+
+            if refused_by != "write" {
+                let window = Duration::from_secs(600);
+                let second = record.storage.expire_response(&record.id, window).await;
+                if refused_by == "second call" {
+                    assert!(is_refusal(&second), "{case}: {second:?}");
+                } else {
+                    assert!(second.is_ok(), "{case}: {second:?}");
+                }
+                assert_eq!(left(&record).await, end, "{case}: after the second call");
+            }
+
+            record.user.rules(&["+@all"]).expect("allow the command");
+            if status == "in_progress" {
+                let retried = record.close().await;
+                assert!(
+                    matches!(retried, Ok(ConditionalStore::Stored)),
+                    "{case}: {retried:?}"
+                );
+            }
+            let deleted = record.storage.delete_response(&record.id).await;
+            deleted.expect("delete response");
+        }
+    }
+}
+
 #[expect(
     clippy::expect_used,
     reason = "a helper of the tests below: a failure in one fails the test"

@@ -1482,7 +1482,7 @@ fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
 
 /// `block_in_place` is used only on a multi-thread runtime, where this loop runs as a spawned task;
 /// a single-thread runtime admits in place.
-/// A batch that opens a snapshot resyncs the sink first: either call may drop the rank's blocks.
+/// A batch that opens a snapshot resyncs the sink first: either call may drop the stream's blocks.
 fn admit_batch<S: KvEventSink<Batch = KvEventBatch>>(
     sink: &S,
     id: S::Id,

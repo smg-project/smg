@@ -8,6 +8,8 @@ const STAYS: Duration = Duration::from_millis(100);
 /// Inside each call it spawns a task and waits for it, and notes whether the task ran meanwhile.
 struct ProbingSink {
     wait: Duration,
+    /// Without it `resync` returns at once and is noted as `false`, so only `admit` is probed.
+    probes_resync: bool,
     calls: Mutex<Vec<(&'static str, bool)>>,
 }
 
@@ -34,7 +36,11 @@ impl KvEventSink for ProbingSink {
     }
 
     fn resync(&self, _: u8, _: Option<u16>, _: ResyncReason) {
-        self.probe("resync");
+        if self.probes_resync {
+            self.probe("resync");
+        } else {
+            self.calls.lock().unwrap().push(("resync", false));
+        }
     }
 
     fn reconnected(&self, _: u8) {}
@@ -55,8 +61,17 @@ impl KvEventSink for ProbingSink {
 /// The sink's calls for `batch` on a stream of its own, each with whether a task ran meanwhile. A
 /// later chunk of a snapshot finds the snapshot open.
 async fn probed_calls(batch: KvEventBatch, wait: Duration) -> Vec<(&'static str, bool)> {
+    calls_of(batch, wait, true).await
+}
+
+async fn calls_of(
+    batch: KvEventBatch,
+    wait: Duration,
+    probes_resync: bool,
+) -> Vec<(&'static str, bool)> {
     let sink = Arc::new(ProbingSink {
         wait,
+        probes_resync,
         calls: Mutex::default(),
     });
     let mut open = open_before(&batch);
@@ -143,6 +158,12 @@ async fn a_task_runs_while_a_snapshots_first_chunk_is_resynced_and_admitted() {
         let calls = probed_calls(batch, RUNS).await;
         assert_eq!(calls, [("resync", true), ("admit", true)], "{label}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_task_runs_while_a_first_chunk_is_admitted_after_a_resync_that_returns_at_once() {
+    let calls = calls_of(chunk_batch(0, 1, &[]), RUNS, false).await;
+    assert_eq!(calls, [("resync", false), ("admit", true)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
