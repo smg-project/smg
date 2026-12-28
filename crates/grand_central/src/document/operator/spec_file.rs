@@ -555,12 +555,13 @@ impl SpecFile {
             return Look::Unread(self.door.reject(failed));
         }
         self.pending = None;
-        self.rests();
+        self.unsettled = 0;
         let Some(leading) = lead else {
             if let Err(unread) = &document {
                 warn!(%unread, "policy spec file not read on a standby: a takeover will refuse it");
             }
             self.door.shown(document.as_deref().ok(), self.format);
+            self.rests();
             self.recorded = Recorded::Shown(state);
             return Look::Shown;
         };
@@ -574,6 +575,7 @@ impl SpecFile {
         if let Ok(ApplyOutcome::Waits(standing)) = outcome {
             return Look::Waits(standing);
         }
+        self.rests();
         self.recorded = Recorded::Read {
             state,
             took: takes,
@@ -590,6 +592,7 @@ impl SpecFile {
         matches!(self.poll_looking(look), Look::Same | Look::Read(_))
     }
 
+    /// Call where the door has its word on what the look found, or had it before.
     fn rests(&mut self) {
         (self.unsettled, self.restless_told) = (0, false);
         self.door.restless(false);

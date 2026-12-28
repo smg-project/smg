@@ -616,7 +616,7 @@ impl Generations {
             .lag
             .read(Instant::now())
             .is_some_and(|(_, lapse)| lapse.synced());
-        if self.lead().is_some() || !synced {
+        if self.lead().is_some() || !synced || self.file_restless.load(Ordering::Relaxed) {
             return;
         }
         let differing = self
@@ -842,7 +842,10 @@ impl Door for Generations {
     }
 
     fn restless(&self, moves: bool) {
-        self.file_restless.store(moves, Ordering::Relaxed);
+        // The comparison that a moving file put off.
+        if self.file_restless.swap(moves, Ordering::Relaxed) && !moves {
+            self.compare_now();
+        }
     }
 
     fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected> {

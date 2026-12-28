@@ -305,3 +305,18 @@ fn a_lead_lost_one_look_short_still_tells_a_file_that_moves() {
     assert_eq!(faulted(&bed, &lines, MOVES), (1, true));
     assert_eq!(bed.rejected(), 0);
 }
+
+#[test]
+fn a_standby_warns_again_of_a_file_that_moves_again_after_it_rested() {
+    const MOVES: &str = "policy spec file moves at each look of a standby";
+    let (bed, mut file, _elector) = standby(LEAST_LOAD.as_bytes());
+    let (lines, _kept) = debug_lines();
+    for run in 1..=2 {
+        for _ in 0..RESTLESS_LOOKS {
+            assert_eq!(moved(&mut file), Look::Settling);
+        }
+        assert_eq!(faulted(&bed, &lines, MOVES), (run, true), "run {run}");
+        assert_eq!(file.poll(), Look::Same, "at rest, as it was");
+        assert!(!bed.generations.file_faulted());
+    }
+}

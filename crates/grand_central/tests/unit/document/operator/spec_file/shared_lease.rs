@@ -343,6 +343,36 @@ fn a_read_behind_a_take_applies_the_bytes_its_look_read() {
 }
 
 #[test]
+fn a_fault_of_a_moving_file_stands_until_a_look_has_judged_what_came_to_rest() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(file.poll(), Look::Same);
+    for nth in 0..RESTLESS_LOOKS {
+        let _ = file.poll_looking(|_| Seen::Unreadable(format!("moved {nth}")));
+    }
+    assert_eq!((bed.generations.file_faulted(), bed.rejected()), (true, 1));
+
+    replace(&bed.path, b"{ no policy");
+    assert_eq!(file.poll(), Look::Settling);
+    let mut looks = 0;
+    let retaken = file.poll_looking(|path| {
+        looks += 1;
+        if looks == 2 {
+            assert!(elector.release().expect("a release"), "it held the lease");
+            elector.tick(Instant::now()).expect("a second take");
+        }
+        look(path)
+    });
+    assert_eq!(retaken, Look::Waits(1));
+    assert!(bed.generations.file_faulted(), "nobody has read it yet");
+    assert!(settle(&mut file).is_err());
+    assert!(bed.generations.file_faulted(), "it does not pass");
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(2)));
+    assert!(!bed.generations.file_faulted());
+}
+
+#[test]
 fn a_look_whose_lead_changed_under_its_read_applies_nothing_and_reads_again() {
     let mut elector = election();
     let bed = bed_under(LEAST_LOAD.as_bytes(), elector.fence());
