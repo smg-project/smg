@@ -1,6 +1,8 @@
 //! A standby logs a read that fails once for each state of the file: its identity and the
 //! error. What a leader tells stays the door's, once under each lead.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use tracing::Level;
 
 use super::{
@@ -258,4 +260,48 @@ fn a_file_that_moves_at_each_look_is_told_until_it_rests() {
         );
         assert!(!bed.generations.file_faulted(), "{leads}");
     }
+}
+
+/// A look that finds another state each time, with the file left as it is.
+fn moved(file: &mut SpecFile) -> Look {
+    static MOVES: AtomicUsize = AtomicUsize::new(0);
+    file.poll_looking(|_| {
+        let nth = MOVES.fetch_add(1, Ordering::Relaxed);
+        Seen::Unreadable(format!("moved {nth}"))
+    })
+}
+
+#[test]
+fn a_file_that_rests_as_it_was_ends_the_fault_and_is_not_applied_at_a_take() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    follow(&bed, &[LEAST_LOAD]);
+    follow(&bed, &[LEAST_LOAD, RANDOM]);
+    for _ in 0..RESTLESS_LOOKS {
+        assert_eq!(moved(&mut file), Look::Settling);
+    }
+    assert!(bed.generations.file_faulted(), "it moved at each look");
+    assert_eq!(file.poll(), Look::Same);
+    assert!(!bed.generations.file_faulted(), "at rest, as it passed");
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(file.poll(), Look::Same, "an older document of its leader's");
+    assert_eq!((bed.generation(), bed.rejected()), (2, 0));
+}
+
+#[test]
+fn a_lead_lost_one_look_short_still_tells_a_file_that_moves() {
+    const MOVES: &str = "policy spec file moves at each look of a standby";
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    let (lines, _kept) = debug_lines();
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(file.poll(), Look::Same);
+    for _ in 1..RESTLESS_LOOKS {
+        assert_eq!(moved(&mut file), Look::Settling);
+    }
+    assert_eq!(faulted(&bed, &lines, MOVES), (0, true), "a leader rejects");
+    assert!(elector.release().expect("a release"), "it held the lease");
+    for _ in 0..RESTLESS_LOOKS {
+        assert_eq!(moved(&mut file), Look::Settling);
+    }
+    assert_eq!(faulted(&bed, &lines, MOVES), (1, true));
+    assert_eq!(bed.rejected(), 0);
 }

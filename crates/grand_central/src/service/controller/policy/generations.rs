@@ -103,6 +103,7 @@ pub(crate) struct Generations {
     deferred: Mutex<Option<(Vec<u8>, Format)>>,
     handing: Mutex<()>,
     file_sourced: AtomicBool,
+    file_restless: AtomicBool,
     fence: Option<Arc<Fence>>,
     takes: watch::Sender<u64>,
     /// A replica that follows writes it under the lock of the door's `held`, which entries also
@@ -263,6 +264,7 @@ impl Generations {
             deferred: Mutex::new(None),
             handing: Mutex::new(()),
             file_sourced: AtomicBool::new(false),
+            file_restless: AtomicBool::new(false),
             fence,
             takes: watch::Sender::new(0),
             handed: Mutex::new(Handed::Stood),
@@ -540,10 +542,12 @@ impl Generations {
         differs
     }
 
-    /// Whether the last reading of the spec file failed or did not pass: it passed at the start, and
-    /// only such a reading leaves none behind. A file refused for its `generation` line differs.
+    /// Whether the last reading of the spec file failed or did not pass, or no look finds the file at
+    /// rest: it passed at the start, and only such a reading leaves none behind. A file refused for
+    /// its `generation` line differs.
     pub(crate) fn file_faulted(&self) -> bool {
-        self.file_sourced.load(Ordering::Relaxed) && self.file.lock().is_none()
+        self.file_restless.load(Ordering::Relaxed)
+            || (self.file_sourced.load(Ordering::Relaxed) && self.file.lock().is_none())
     }
 
     fn differing_file(
@@ -835,6 +839,10 @@ impl Door for Generations {
 
     fn shown(&self, document: Option<&[u8]>, format: Format) {
         Self::shown(self, document, format);
+    }
+
+    fn restless(&self, moves: bool) {
+        self.file_restless.store(moves, Ordering::Relaxed);
     }
 
     fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected> {

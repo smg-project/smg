@@ -61,6 +61,9 @@ pub(crate) trait Door: Send + Sync {
     /// read, including on a leader.
     fn shown(&self, document: Option<&[u8]>, format: Format);
 
+    /// Whether the file moved at each of the last looks, too many to call it settling.
+    fn restless(&self, _moves: bool) {}
+
     #[cfg(feature = "controller")]
     fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected>;
 
@@ -348,6 +351,7 @@ pub(crate) struct SpecFile {
     recorded: Recorded,
     pending: Option<Pending>,
     unsettled: u32,
+    restless_told: bool,
 }
 
 #[cfg(feature = "controller")]
@@ -383,6 +387,7 @@ impl Staged {
             },
             pending: None,
             unsettled: 0,
+            restless_told: false,
         })
     }
 }
@@ -419,6 +424,7 @@ impl SpecFile {
             recorded: Recorded::None,
             pending: None,
             unsettled: 0,
+            restless_told: false,
         }
     }
 
@@ -503,7 +509,7 @@ impl SpecFile {
         let state = FileState::of(now, digest);
         if !failed && self.recorded.state() == Some(&state) && !again {
             self.pending = None;
-            self.unsettled = 0;
+            self.rests();
             return Look::Same;
         }
         if self.pending.as_ref().is_none_or(|p| !p.matches(&state)) {
@@ -524,7 +530,8 @@ impl SpecFile {
             Some(Pending::File { unread, .. }),
         ) = (state.identity(), &document, &mut self.pending)
         {
-            self.unsettled = 0;
+            (self.unsettled, self.restless_told) = (0, false);
+            self.door.restless(false);
             // Keep the last state and the door's verdict only at the same identity.
             // Otherwise a return to the old file must count as a change.
             if self.recorded.state().and_then(FileState::identity) != Some(identity) {
@@ -548,7 +555,7 @@ impl SpecFile {
             return Look::Unread(self.door.reject(failed));
         }
         self.pending = None;
-        self.unsettled = 0;
+        self.rests();
         let Some(leading) = lead else {
             if let Err(unread) = &document {
                 warn!(%unread, "policy spec file not read on a standby: a takeover will refuse it");
@@ -583,21 +590,30 @@ impl SpecFile {
         matches!(self.poll_looking(look), Look::Same | Look::Read(_))
     }
 
-    /// Followers stop incrementing one short of [`RESTLESS_LOOKS`], where they warn, so only a
-    /// leader can reject it. Either way the file counts as unread until it rests.
+    fn rests(&mut self) {
+        (self.unsettled, self.restless_told) = (0, false);
+        self.door.restless(false);
+    }
+
+    /// Followers stop incrementing one short of [`RESTLESS_LOOKS`] so only a leader can reject the
+    /// file. From there on it is a fault under either role; what was last read of it stands.
     fn settling(&mut self, leads: bool) -> Look {
-        let most = RESTLESS_LOOKS - u32::from(!leads);
-        if self.unsettled >= most {
-            return Look::Settling;
+        if self.unsettled >= RESTLESS_LOOKS - 2 {
+            self.door.restless(true);
+            if !leads && !std::mem::replace(&mut self.restless_told, true) {
+                warn!(
+                    "policy spec file moves at each look of a standby: a takeover will refuse it"
+                );
+            }
         }
-        self.unsettled += 1;
-        if self.unsettled < most {
-            return Look::Settling;
-        }
-        self.recorded = Recorded::None;
-        self.door.shown(None, self.format);
         if !leads {
-            warn!("policy spec file moves at each look of a standby: a takeover will refuse it");
+            if self.unsettled < RESTLESS_LOOKS - 1 {
+                self.unsettled += 1;
+            }
+            return Look::Settling;
+        }
+        self.unsettled = self.unsettled.saturating_add(1);
+        if self.unsettled != RESTLESS_LOOKS {
             return Look::Settling;
         }
         self.door.reject(SpecRejected::Unreadable(format!(
