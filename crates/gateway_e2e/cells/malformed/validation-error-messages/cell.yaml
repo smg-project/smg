@@ -1,4 +1,4 @@
-shows: Validation refusals without an explicit message return plain sentences across routes rather than validator debug renderings, and reach no worker.
+shows: Validation refusals without an explicit message return plain sentences across routes rather than validator debug renderings, and the chat sends reach no worker.
 
 workers:
   - name: a
