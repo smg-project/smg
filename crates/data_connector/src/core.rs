@@ -477,6 +477,10 @@ impl StoredResponse {
 pub const TERMINAL_RESPONSE_STATUSES: [&str; 4] =
     ["completed", "incomplete", "failed", "cancelled"];
 
+/// How long a closed [unstored](is_unstored) response stays for polling: roughly the public API's
+/// ten minutes.
+pub const UNSTORED_RETENTION: Duration = Duration::from_secs(10 * 60);
+
 pub(crate) fn sql_string_list(values: &[&str]) -> String {
     values
         .iter()
@@ -765,6 +769,7 @@ pub trait ResponseStorage: Send + Sync {
 
     /// Overrides write only the object, so hook columns survive a transition outside a request.
     /// When the schema skips `raw_response`, remote stores can report `Stored` without writing.
+    /// Redis keeps an [unstored](is_unstored) record this closes for [`UNSTORED_RETENTION`] at most.
     async fn update_response_object_if_open(
         &self,
         id: &ResponseId,

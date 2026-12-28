@@ -25,6 +25,7 @@ use crate::{
         ConversationStorage, ConversationStorageError, ListParams, NewConversation,
         NewConversationItem, ResponseId, ResponseResult, ResponseStorage, ResponseStorageError,
         SortOrder, StoreContactError, StoredResponse, TERMINAL_RESPONSE_STATUSES,
+        UNSTORED_RETENTION,
     },
     schema::SchemaConfig,
 };
@@ -87,6 +88,20 @@ impl RedisStore {
     /// In seconds; `None` when records are kept for good.
     fn retention_seconds(&self) -> Option<u64> {
         self.retention_days.map(|days| days * 24 * 60 * 60)
+    }
+
+    /// In seconds, for a write of `raw_response` over an open record. The write that closes an
+    /// unstored one sets its window: a caller that loses the answer never calls `expire_response`.
+    fn retention_seconds_of(&self, raw_response: &Value) -> Option<u64> {
+        let retention = self.retention_seconds();
+        let closes = raw_response["status"]
+            .as_str()
+            .is_some_and(|status| TERMINAL_RESPONSE_STATUSES.contains(&status));
+        if !closes || raw_response["store"] != false {
+            return retention;
+        }
+        let window = UNSTORED_RETENTION.as_secs();
+        Some(retention.map_or(window, |seconds| seconds.min(window)))
     }
 
     fn expire_index(&self, pipe: &mut redis::Pipeline, key: &str) {
@@ -1120,6 +1135,7 @@ impl RedisResponseStorage {
         fields: &[(&str, String)],
         writer: Option<Option<&str>>,
         identifier: Option<(String, f64)>,
+        retention: Option<u64>,
     ) -> ResponseResult<String> {
         let sr = &self.store.schema.responses;
         let mut invocation = script.key(key);
@@ -1131,9 +1147,7 @@ impl RedisResponseStorage {
         if let Some((index, _)) = &identifier {
             invocation.key(index);
         }
-        let retention = self
-            .store
-            .retention_seconds()
+        let retention = retention
             .map(|seconds| seconds.to_string())
             .unwrap_or_default();
         let tenant_field = match writer {
@@ -1392,6 +1406,7 @@ impl ResponseStorage for RedisResponseStorage {
                 &fields,
                 Some(response.tenant.as_deref()),
                 self.identifier_entry(&response),
+                self.store.retention_seconds(),
             )
             .await?;
         if outcome == "held" {
@@ -1422,6 +1437,7 @@ impl ResponseStorage for RedisResponseStorage {
                 &fields,
                 Some(response.tenant.as_deref()),
                 None,
+                self.store.retention_seconds(),
             )
             .await?;
         match outcome.as_str() {
@@ -1475,6 +1491,7 @@ impl ResponseStorage for RedisResponseStorage {
                 &[(sr.col("raw_response"), json_raw_response)],
                 None,
                 None,
+                self.store.retention_seconds_of(&raw_response),
             )
             .await?;
         match outcome.as_str() {

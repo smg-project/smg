@@ -819,6 +819,96 @@ async fn a_conditional_object_update_whose_answer_is_lost_has_written_its_output
     assert!(record.found_by(&record.msg_id).await.is_none());
 }
 
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn a_closing_write_of_an_unstored_record_whose_answer_is_lost_has_set_its_window() {
+    let Some(url) = test_redis_url() else {
+        return;
+    };
+    let (relay, relayed_url) = Relay::in_front_of(&url, 6379).expect("start the relay");
+    let mut server = redis::Client::open(url)
+        .expect("a client for the test's own commands")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect");
+    for (retention_days, retained) in [
+        (Some(RETENTION_DAYS), RETENTION_MS - 10_000..=RETENTION_MS),
+        (None, -1..=-1),
+    ] {
+        let redis_cfg = RedisConfig {
+            url: relayed_url.clone(),
+            pool_max: 1,
+            op_timeout_secs: RedisConfig::default_op_timeout_secs(),
+            schema: None,
+            retention_days,
+        };
+        let storage = create_storage(StorageFactoryConfig {
+            backend: &HistoryBackend::Redis,
+            oracle: None,
+            postgres: None,
+            redis: Some(&redis_cfg),
+            memory: None,
+            hook: None,
+        })
+        .await
+        .expect("failed to initialize Redis storage")
+        .response_storage;
+
+        let (mut record, msg_id, rs_id) = response_with_output_items();
+        let id = record.id.clone();
+        let mut closed = record.raw_response.clone();
+        closed["status"] = json!("completed");
+        closed["store"] = json!(false);
+        let open = json!({"id": id.0, "status": "in_progress", "store": false, "output": []});
+        record.raw_response = open.clone();
+        record.safety_identifier = Some(format!("sid_{}", id.0));
+        let index_key = format!("safety:sid_{}:responses", id.0);
+        let keys = [
+            format!("response:{}", id.0),
+            format!("output_item:{msg_id}"),
+            format!("output_item:{rs_id}"),
+        ];
+        storage.store_response(record).await.expect("store");
+        let moved = storage.update_response_object_if_open(&id, open).await;
+        assert!(matches!(moved, Ok(ConditionalStore::Stored)), "{moved:?}");
+        let left = pttl(&mut server, &keys[0]).await;
+        assert!(retained.contains(&left), "an open record: {left} ms");
+
+        relay.cut_after("EVALSHA");
+        let lost = storage
+            .update_response_object_if_open(&id, closed.clone())
+            .await;
+        assert!(lost.is_err(), "the answer is lost: {lost:?}");
+        for key in &keys {
+            let left = pttl(&mut server, key).await;
+            assert!((590_000..=600_000).contains(&left), "{key}: {left} ms");
+            let _: () = redis::cmd("EXPIRE")
+                .arg(key)
+                .arg(300)
+                .query_async(&mut server)
+                .await
+                .expect("shorten the window");
+        }
+
+        let second = storage.update_response_object_if_open(&id, closed).await;
+        assert!(
+            matches!(second, Ok(ConditionalStore::Closed(_))),
+            "{second:?}"
+        );
+        storage
+            .expire_response(&id, Duration::from_secs(600))
+            .await
+            .expect("expire");
+        for key in &keys {
+            let left = pttl(&mut server, key).await;
+            assert!((290_000..=300_000).contains(&left), "{key}: {left} ms");
+        }
+        let left = pttl(&mut server, &index_key).await;
+        assert!(retained.contains(&left), "the identifier index: {left} ms");
+        storage.delete_response(&id).await.expect("delete response");
+    }
+}
+
 #[expect(
     clippy::expect_used,
     reason = "a helper of the tests below: a failure in one fails the test"

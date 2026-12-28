@@ -1837,6 +1837,28 @@ impl FakeRedisState {
             0
         }
     }
+
+    /// The store script without its tenant check and identifier entry.
+    fn run_store_if_open(&mut self, keys: &[String], argv: &[String]) -> &'static str {
+        assert_eq!(argv[5], "", "no index takes the expiry of the record");
+        let Some(raw) = self.hashes.get(&keys[0]) else {
+            return "missing";
+        };
+        let raw: Value = serde_json::from_str(raw).unwrap();
+        let status = raw["status"].as_str().unwrap_or("");
+        if TERMINAL_RESPONSE_STATUSES.contains(&status) {
+            return "closed";
+        }
+        self.hashes.insert(keys[0].clone(), argv[7].clone());
+        for key in keys {
+            if let Ok(seconds) = argv[4].parse::<i64>() {
+                self.pttls.insert(key.clone(), seconds * 1000);
+            } else if key != &keys[0] {
+                self.pttls.insert(key.clone(), -1);
+            }
+        }
+        "stored"
+    }
 }
 
 async fn read_resp_array<R: tokio::io::AsyncBufRead + Unpin>(
@@ -1891,6 +1913,17 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
                     let reply = match cmd.as_str() {
                         "CLIENT" => "+OK\r\n".to_string(),
                         "PING" => "+PONG\r\n".to_string(),
+                        "HGET" if args[2] == "safety_identifier" => "$3\r\nsid\r\n".to_string(),
+                        "HGETALL" => {
+                            let raw = conn_state.lock().hashes[&args[1]].clone();
+                            let fields =
+                                ["created_at", "2026-01-01T00:00:00Z", "raw_response", &raw];
+                            let mut reply = format!("*{}\r\n", fields.len());
+                            for field in fields {
+                                reply.push_str(&format!("${}\r\n{field}\r\n", field.len()));
+                            }
+                            reply
+                        }
                         "HGET" => {
                             let guard = conn_state.lock();
                             match guard.hashes.get(&args[1]) {
@@ -1935,6 +1968,10 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
                                 || guard.fail_key.as_deref() == Some(args[3].as_str())
                             {
                                 "-ERR script failed\r\n".to_string()
+                            } else if args[1] == STORE_IF_OPEN.get_hash() {
+                                let (keys, argv) =
+                                    args[3..].split_at(args[2].parse::<usize>().unwrap());
+                                format!("+{}\r\n", guard.run_store_if_open(keys, argv))
                             } else if args[2] != "1" {
                                 "-ERR CROSSSLOT multi-key script\r\n".to_string()
                             } else if let Some(script) = guard.scripts.get(&args[1]).cloned() {
@@ -2015,16 +2052,100 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
 }
 
 fn fake_redis_storage(url: String) -> RedisResponseStorage {
+    fake_redis_storage_keeping(url, Some(30))
+}
+
+fn fake_redis_storage_keeping(url: String, retention_days: Option<u64>) -> RedisResponseStorage {
     RedisResponseStorage::new(
         RedisStore::new(RedisConfig {
             url,
             pool_max: 2,
             op_timeout_secs: 5,
             schema: None,
-            retention_days: Some(30),
+            retention_days,
         })
         .expect("pool builds without connecting"),
     )
+}
+
+#[tokio::test]
+async fn a_closing_write_of_an_unstored_record_sets_its_window_though_its_answer_is_lost() {
+    for (retention_days, standing, window) in [
+        (Some(30), 2_592_000_000, 600_000),
+        (None, -1, 600_000),
+        (Some(0), 1, 0),
+    ] {
+        let (url, state) = spawn_fake_redis().await;
+        let storage = fake_redis_storage_keeping(url, retention_days);
+        let id = ResponseId::from("resp_1");
+        let open = json!({"status": "in_progress", "store": false, "output": []});
+        state.lock().put_response("resp_1", &open, standing);
+        state.lock().drop_after_evalsha = Some(1);
+
+        let closed = json!({"status": "completed", "store": false,
+            "output": [{"id": "rs_1"}, {"id": "msg_1"}]});
+        let lost = storage.update_response_object_if_open(&id, closed).await;
+        assert!(
+            matches!(lost, Err(ResponseStorageError::Unavailable(_))),
+            "the answer went with the connection: {lost:?}"
+        );
+        let keys = ["response:resp_1", "output_item:rs_1", "output_item:msg_1"];
+        for key in keys {
+            let left = state.lock().pttls[key];
+            assert_eq!(left, window, "{key}, retention {retention_days:?}");
+        }
+
+        state.lock().drop_after_evalsha = None;
+        for key in keys {
+            state.lock().pttls.insert(key.into(), 300_000);
+        }
+        let cancelled = json!({"status": "cancelled", "store": false, "output": []});
+        let second = storage.update_response_object_if_open(&id, cancelled).await;
+        assert!(
+            matches!(&second, Ok(ConditionalStore::Closed(current)) if current.raw_response["status"] == "completed"),
+            "the record was closed already: {second:?}"
+        );
+        storage
+            .expire_response(&id, Duration::from_secs(600))
+            .await
+            .unwrap();
+        for key in keys {
+            let left = state.lock().pttls[key];
+            assert_eq!(left, 300_000, "{key}: neither call moves it later");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_closing_write_of_an_unstored_record_gives_less_than_the_retention() {
+    for (written, kept) in [
+        (json!({"status": "in_progress", "store": false}), 2_592_000),
+        (json!({"status": "expired", "store": false}), 2_592_000),
+        (json!({"store": false}), 2_592_000),
+        (json!({"status": "completed", "store": true}), 2_592_000),
+        (json!({"status": "completed"}), 2_592_000),
+        (json!({"status": "completed", "store": "false"}), 2_592_000),
+        (json!({"status": "completed", "store": false}), 600),
+        (json!({"status": "incomplete", "store": false}), 600),
+        (json!({"status": "failed", "store": false}), 600),
+        (json!({"status": "cancelled", "store": false}), 600),
+    ] {
+        let (url, state) = spawn_fake_redis().await;
+        let storage = fake_redis_storage(url);
+        let open = json!({"status": "queued"});
+        state.lock().put_response("resp_1", &open, 1_000);
+        let stored = storage
+            .update_response_object_if_open(&ResponseId::from("resp_1"), written.clone())
+            .await;
+        assert!(matches!(stored, Ok(ConditionalStore::Stored)), "{stored:?}");
+        let guard = state.lock();
+        assert_eq!(guard.pttls["response:resp_1"], kept * 1000, "{written}");
+        assert_eq!(
+            guard.commands,
+            [("EXPIRE".into(), "safety:sid:responses".into(), 2_592_000)],
+            "the identifier index keeps the retention: {written}"
+        );
+    }
 }
 
 #[tokio::test]
