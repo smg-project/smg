@@ -240,6 +240,7 @@ async fn unset_optionals_are_null_and_set_values_come_back_as_sent() {
     });
     set.kv_bootstrap_info = Some(ts::KvBootstrapInfo::default());
     set.data_parallel_rank = Some(0);
+    set.peer_prefix_hint = Some(ts::PeerPrefixHint::default());
     generate(&client, set).await.expect("the worker answers");
 
     let lines = captured(&path).expect("the capture file reads");
@@ -279,6 +280,7 @@ async fn unset_optionals_are_null_and_set_values_come_back_as_sent() {
             "has_encode_bootstrap_info": false,
             "has_kv_bootstrap_info": false,
             "has_data_parallel_rank": false,
+            "has_peer_prefix_hint": false,
         })
     );
     assert_eq!(
@@ -316,6 +318,7 @@ async fn unset_optionals_are_null_and_set_values_come_back_as_sent() {
             "has_encode_bootstrap_info": true,
             "has_kv_bootstrap_info": true,
             "has_data_parallel_rank": true,
+            "has_peer_prefix_hint": true,
         })
     );
 }

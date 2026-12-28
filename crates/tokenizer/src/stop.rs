@@ -192,10 +192,6 @@ pub trait StopContext: Send + Sync {
     fn advance(&mut self, text: &str) -> Result<Option<bool>>;
     /// Restore the prompt's state.
     fn reset(&mut self);
-    /// Markers besides the close that may end the inside region; `advance` reads through each.
-    fn ends(&self) -> &[Arc<str>] {
-        &[]
-    }
 }
 
 struct Rest {
@@ -211,18 +207,6 @@ struct Rest {
     matched_at: Option<usize>,
     min_tokens: usize,
     bytes_before_min: usize,
-}
-
-/// The marker that ends first in `text`, as its start and end, and the longest beginning of one
-/// that `text` ends with.
-fn first_marker(text: &str, marker: &str, others: &[Arc<str>]) -> (Option<(usize, usize)>, usize) {
-    let others = others.iter().map(|other| &**other);
-    let markers = std::iter::once(marker).chain(others.filter(|other| !other.is_empty()));
-    markers.fold((None, 0), |(first, partial), marker| {
-        let found = text.find(marker).map(|at| (at, at + marker.len()));
-        let first = first.into_iter().chain(found).min_by_key(|&(_, end)| end);
-        (first, partial.max(partial_marker(text, marker)))
-    })
 }
 
 fn partial_marker(text: &str, marker: &str) -> usize {
@@ -287,27 +271,6 @@ impl StopSequenceDecoder {
     /// does not change.
     pub fn token_to_id(&self, text: &str) -> Option<TokenIdType> {
         self.sequence.token_to_id(text)
-    }
-
-    /// The id of the vocabulary token `text` where that text is released with it: the token
-    /// decodes to `text` alone, and no stop sequence contains it, which could hold it back.
-    pub fn id_released_with(&self, text: &str) -> Option<TokenIdType> {
-        let mut stops = self.rules.matcher.iter().flat_map(|m| m.patterns.iter());
-        if stops.any(|pattern| pattern.contains(text)) {
-            return None;
-        }
-        let id = self.token_to_id(text)?;
-        match self.sequence.decode_token(id) {
-            Ok(own) => (own == text).then_some(id),
-            Err(error) => {
-                tracing::warn!(
-                    token_id = id,
-                    %error,
-                    "Could not decode a tag's token. Tags are read by their text."
-                );
-                None
-            }
-        }
     }
 
     /// How many decode steps of this stream found the decoder had rewritten
@@ -618,18 +581,12 @@ impl StopSequenceDecoder {
         let mut text = rest.pending.as_str();
         loop {
             let marker: &str = if rest.inside { &rest.close } else { &rest.open };
-            // A thought also ends at each marker its parser names, as at its close.
-            let others = match &rest.context {
-                Some(context) if rest.inside => context.ends(),
-                _ => &[],
-            };
-            let (found, partial) = first_marker(text, marker, others);
+            let found = text.find(marker);
             let end = match found {
-                Some((_, end)) => end,
+                Some(at) => at + marker.len(),
                 None if finish => text.len(),
-                None => text.len() - partial,
+                None => text.len() - partial_marker(text, marker),
             };
-            let found = found.map(|(at, _)| at);
             let piece = &text[..end];
             let inside_after = match &mut rest.context {
                 Some(context) if !piece.is_empty() => {
@@ -910,41 +867,11 @@ mod tests {
             ("<|close|>Hello", 5007),
             ("<", 5008),
             ("Hi<", 5009),
-            ("Hi!", 5010),
-            ("Hi<|open|>Hello", 5011),
-            ("Hi<|close|>", 5012),
         ]);
         StopSequenceDecoder::new(Arc::new(tokenizer), config, false)
     }
 
     mod rest;
-
-    #[test]
-    fn a_text_is_released_with_its_token_unless_a_stop_or_the_decoder_changes_it() {
-        let id = |config, text| origin_decoder(config).id_released_with(text);
-        let stops = StopSequenceConfig::default;
-        assert_eq!(id(stops(), "<|close|>"), Some(5000));
-        assert_eq!(
-            id(stops().with_stop_sequence("<|open|>"), "<|close|>"),
-            Some(5000)
-        );
-        assert_eq!(
-            id(stops().with_stop_sequence("a<|close|>"), "<|close|>"),
-            None
-        );
-        let visible = stops().with_visible_stop_sequence("<|close|>b");
-        assert_eq!(id(visible, "<|close|>"), None);
-        assert_eq!(id(stops(), "no such token"), None);
-        for (hides_special_tokens, expected) in [(false, true), (true, false)] {
-            let tokenizer = Arc::new(MockTokenizer::new());
-            let decoder = StopSequenceDecoder::new(tokenizer, stops(), hides_special_tokens);
-            assert_eq!(decoder.id_released_with("<eos>").is_some(), expected);
-        }
-        let adds_a_newline = MockTokenizer::new().with_tokens(&[("<tag>", 7), ("<tag>\n", 7)]);
-        let decoder = StopSequenceDecoder::new(Arc::new(adds_a_newline), stops(), false);
-        assert_eq!(decoder.token_to_id("<tag>"), Some(7));
-        assert_eq!(decoder.id_released_with("<tag>"), None);
-    }
 
     #[test]
     fn a_structural_origin_is_retained_before_stop_jail_release() {

@@ -129,6 +129,12 @@ pub struct EngineCoreReadyResponse {
     pub vision_patch_size: Option<u64>,
     #[serde(default)]
     pub vision_downsample_ratio: Option<u64>,
+    /// The name a request's `peer_holder` gives this engine; absent where it shares no prefix.
+    #[serde(default)]
+    pub peer_prefix_endpoint: Option<String>,
+    /// The digest an engine compares before it reads a prefix from a peer.
+    #[serde(default)]
+    pub peer_prefix_identity: Option<String>,
 }
 
 /// Role, layout, and optional envelope encoding advertised by the opt-in SMG scheduler plugin.
