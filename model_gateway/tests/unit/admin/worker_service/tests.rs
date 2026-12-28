@@ -1,11 +1,15 @@
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{identity::basic::WorkerType, jobs::queue::testing::QueueTest};
+use wfaas::{FunctionStep, StepDefinition, WorkflowContext, WorkflowDefinition, WorkflowId};
 
 use super::*;
 use crate::{
-    app_context::testing::app_context_for_tests,
+    app_context::{testing::app_context_for_tests, AppContext},
     routers::grpc::backend_client::BasicWorkerBuilder,
-    workflow::{job_queue::recording_for_tests, JobQueueConfig},
+    workflow::{
+        create_worker_workflow_data, job_queue::recording_for_tests, JobQueueConfig,
+        WorkerWorkflowData, WorkflowEngines,
+    },
 };
 
 fn make_service(registry: Arc<WorkerRegistry>) -> WorkerService {
@@ -480,6 +484,127 @@ async fn a_patch_of_a_completed_data_parallel_group_by_its_post_id_reaches_every
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+}
+
+fn context_with_recorded_jobs() -> (Arc<AppContext>, impl FnMut() -> Option<Job>) {
+    let config = RouterConfig::default();
+    let context = app_context_for_tests(config.clone(), Arc::new(WorkerRegistry::new()));
+    context
+        .workflow_engines
+        .set(WorkflowEngines::new(&config))
+        .ok();
+    let (queue, next) = QueueTest::recording(&context);
+    context.worker_job_queue.set(queue).ok();
+    (context, next)
+}
+
+/// Deletes `id`. Before the DELETE reads the workers at `url`, the id is released and a retry
+/// registers a worker there, whose id is returned.
+async fn delete_as_a_retry_registers(
+    context: &AppContext,
+    id: &WorkerId,
+    url: &str,
+) -> (Result<DeleteWorkerResult, WorkerServiceError>, WorkerId) {
+    let hold = registration_hold::place(id.as_str());
+    let registry = &context.worker_registry;
+    let retry = async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached.notified())
+            .await
+            .expect("the DELETE reads the workers at the URL");
+        registry.remove(id);
+        registry.release_reservation_if_id(url, id);
+        register_worker(registry, url, Some("served"));
+        hold.release.notify_one();
+        registry.get_id_by_url(url).expect("the retry's worker")
+    };
+    tokio::join!(context.worker_service.delete_worker(id.as_str()), retry)
+}
+
+#[tokio::test]
+async fn a_delete_of_a_released_id_leaves_the_worker_a_retry_registered() {
+    for live in [false, true] {
+        let (context, mut next) = context_with_recorded_jobs();
+        let url = "http://10.0.0.12:8000";
+        let id = context.worker_registry.reserve_id_for_url(url);
+        if live {
+            register_worker(&context.worker_registry, url, Some("served"));
+        }
+        let (answer, retry) = delete_as_a_retry_registers(&context, &id, url).await;
+        assert_ne!(retry, id);
+        if let Some(Job::RemoveWorker {
+            expected_revisions, ..
+        }) = next()
+        {
+            panic!("DELETE of {id:?} removes {expected_revisions:?}, the retry's is {retry:?}");
+        }
+        assert!(
+            matches!(answer, Err(WorkerServiceError::NotFound { .. })),
+            "{answer:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_delete_that_ended_a_registration_is_accepted_when_the_id_is_released_meanwhile() {
+    let (context, mut next) = context_with_recorded_jobs();
+    let url = "http://10.0.0.13:8000";
+    let id = context.worker_registry.reserve_id_for_url(url);
+    let engine = &context
+        .workflow_engines
+        .get()
+        .expect("set above")
+        .worker_registration;
+    let never_ends = FunctionStep::new(|_: &mut WorkflowContext<WorkerWorkflowData>| {
+        Box::pin(std::future::pending())
+    });
+    engine
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "Never ends").add_step(
+                StepDefinition::new("never_ends", "Never ends", Arc::new(never_ends)),
+            ),
+        )
+        .unwrap();
+    let registration = create_worker_workflow_data(
+        worker_spec(url),
+        WorkerRegistrationMode::CreateOnly,
+        Arc::clone(&context),
+        WorkerJobAsker::Api,
+    );
+    engine
+        .start_workflow(WorkflowId::new("worker_registration"), registration)
+        .await
+        .expect("the registration starts");
+    let (answer, _retry) = delete_as_a_retry_registers(&context, &id, url).await;
+    assert_eq!(answer.expect("the DELETE is accepted").worker_id, id);
+    assert!(next().is_none(), "the retry's worker stays");
+}
+
+#[tokio::test]
+async fn a_delete_by_the_id_of_a_data_parallel_groups_post_names_every_rank() {
+    let (context, mut next) = context_with_recorded_jobs();
+    let registry = &context.worker_registry;
+    let url = "grpc://10.0.0.14:8000";
+    let id = registry.reserve_id_for_url(url);
+    let mut expected = HashMap::from([(id.as_str().to_string(), None)]);
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new(url).dp_config(rank, 2).build();
+        let rank_id = registry
+            .register(Arc::new(worker))
+            .expect("a rank registers");
+        expected.insert(rank_id.as_str().to_string(), None);
+    }
+    context
+        .worker_service
+        .delete_worker(id.as_str())
+        .await
+        .expect("the DELETE is admitted");
+    let Some(Job::RemoveWorker {
+        expected_revisions, ..
+    }) = next()
+    else {
+        panic!("the DELETE queues a removal");
+    };
+    assert_eq!(expected_revisions, Some(expected));
 }
 
 #[tokio::test]
