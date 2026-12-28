@@ -476,7 +476,7 @@ Its answers may hold 400,000 tokens.
   A new token budget on a limit counts as added, whatever the limit's other budgets do.
 
 - **Such a turn gets nothing back** on a limit that the push added or replaced, for another tenant or size, or under a controller's later term.
-  So it is on every limit where an ask of it was charged with a cached part, or where it was put out and queued again.
+  So it is on every limit if an ask of it was charged with a cached part, or if it was put out and queued again.
 
 - **The ticket keeps the charge**, for one more take of the ticket file's lock where the request is held.
 
