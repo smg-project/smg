@@ -1193,6 +1193,7 @@ impl Router {
                     missed: None,
                     paid_admission,
                     paid_admission_kept: None,
+                    one_decode_room: false,
                 };
                 place(inputs, view.request)
             })
@@ -1881,6 +1882,7 @@ impl Router {
                 missed: None,
                 paid_admission: None,
                 paid_admission_kept: None,
+                one_decode_room: false,
             })
         })
     }

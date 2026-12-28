@@ -71,6 +71,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "engine",
                 "decode_slot",
                 "load_publication",
+                "running_window",
             ],
             wire_only: affinity_record(),
             wire: &[
