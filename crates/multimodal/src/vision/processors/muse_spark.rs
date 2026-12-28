@@ -45,6 +45,8 @@ fn split_patch(
 ) {
     let first = (top * width + left) * CHANNELS;
     if (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch) {
+        // Pass the rest of the frame so 14-pixel rows with 48 bytes
+        // remaining run a single 16-pixel vector step per row.
         splitter.split_rows_short(&frame[first..], width, r_buf, g_buf, b_buf, patch);
     } else if patch >= rgb_runs::WHOLE_RUN {
         let end = ((top + patch - 1) * width + left + patch) * CHANNELS;
@@ -2991,10 +2993,16 @@ mod tests {
         let default_proc = MuseSparkVisionProcessor::new();
         let hd = crate::test_support::lcg_rgb_image(1920, 1080, 37);
         let hd_two = default_proc.preprocess(&[&hd]).unwrap();
+        let one_pass_before = one_pass_wire_probe::count();
         let hd_wire = default_proc
             .preprocess_wire(&[&hd], EncoderDtype::BFloat16)
             .unwrap()
             .unwrap();
+        assert_eq!(
+            one_pass_wire_probe::count() - one_pass_before,
+            1,
+            "hd_1080p: one-pass road"
+        );
         let hd_want = hd_two.encoder_input.write_as(EncoderDtype::BFloat16);
         assert!(hd_want.len() > TWIN_MAX_WIRE_BYTES);
         assert_eq!(hd_wire.encoder_input.shape(), hd_two.encoder_input.shape());
