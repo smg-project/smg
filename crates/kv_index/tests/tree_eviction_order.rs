@@ -1684,7 +1684,6 @@ fn string_tree_match_prefix_with_counts_samples_every_eighth_epoch() {
     };
     let init_ts = ts_of();
     let mut prev = init_ts;
-    let (mut refreshed, mut skipped) = (0usize, 0usize);
     for step in 0..(8 * STRING_MATCH_SAMPLE_PERIOD) {
         let drawn = init_ts + 1 + step as u64;
         let _ = tree.match_prefix_with_counts("stamp-rate-probe");
@@ -1694,15 +1693,11 @@ fn string_tree_match_prefix_with_counts_samples_every_eighth_epoch() {
                 now, drawn,
                 "sampled touch did not store drawn multiple-of-8 epoch {drawn}"
             );
-            refreshed += 1;
             prev = now;
         } else {
             assert_eq!(now, prev, "unsampled touch modified stamp on epoch {drawn}");
-            skipped += 1;
         }
     }
-    assert_eq!(refreshed, 8);
-    assert_eq!(skipped, 8 * (STRING_MATCH_SAMPLE_PERIOD - 1));
 
     // A sampled lookup must also lower a far-future imported timestamp.
     let snapshot = TreeSnapshot {
@@ -1713,18 +1708,15 @@ fn string_tree_match_prefix_with_counts_samples_every_eighth_epoch() {
         ],
     };
     let restored = Tree::from_snapshot(&snapshot);
+    let alpha_ts = || restored.snapshot().nodes[1].tenants[0].1;
+    let imported = alpha_ts();
     for _ in 0..STRING_MATCH_SAMPLE_PERIOD {
         let _ = restored.match_prefix_with_counts("alpha");
     }
-    let alpha_ts = restored
-        .iter_entries()
-        .find(|(path, _)| path == "alpha")
-        .and_then(|(_, tenants)| tenants.into_iter().find(|(t, _)| t.as_ref() == "t1"))
-        .expect("alpha entry")
-        .1;
+    let stamp = alpha_ts();
     assert!(
-        alpha_ts < u64::MAX - 1,
-        "sampled lookup did not lower imported u64::MAX stamp: {alpha_ts}"
+        stamp != imported && stamp < u64::MAX - 1,
+        "sampled lookup left the imported stamp {imported} at {stamp}"
     );
 }
 
