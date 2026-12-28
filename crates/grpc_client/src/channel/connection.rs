@@ -96,8 +96,8 @@ pub(super) struct Connection {
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
-    /// Confirmation epoch: even values (`0, 2, ...`) are unconfirmed; odd values (`1, 3, ...`)
-    /// are confirmed. A failed dial steps to the next even epoch so older calls cannot confirm.
+    /// The confirmation epoch: even until a reply confirms the connection, then odd. A failed dial
+    /// opens the next even epoch, which a reply to an earlier call cannot confirm.
     pub(super) confirm_gen: AtomicU64,
     pub(super) closed: AtomicBool,
     pub(super) failed_reported: AtomicBool,
@@ -114,12 +114,11 @@ impl End {
         self.confirm_gen.load(Ordering::Acquire) == epoch
     }
 
+    /// Confirms the connection if it is still in the even `epoch`.
     pub(super) fn try_confirm(&self, epoch: u64) -> bool {
-        epoch & 1 == 0
-            && self
-                .confirm_gen
-                .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+        self.confirm_gen
+            .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     pub(super) fn advance_unconfirmed_epoch(&self) {

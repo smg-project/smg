@@ -58,12 +58,15 @@ pub(crate) enum ConversionError {
     NoMessages,
     #[error("No tool call found for function call output with call_id '{0}'")]
     UnansweredToolResult(String),
+    #[error("{0}")]
+    ReasoningEffortNotAllowed(String),
 }
 
 impl ConversionError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::UnsupportedContentPart { .. } => "unsupported_content_part",
+            Self::ReasoningEffortNotAllowed(_) => "reasoning_effort_not_allowed",
             Self::UnsupportedItem | Self::NoMessages | Self::UnansweredToolResult(_) => {
                 "convert_request_failed"
             }
@@ -269,14 +272,29 @@ fn chat_request_over(
         return Err(ConversionError::UnansweredToolResult(call_id.to_string()));
     }
 
-    let reasoning_effort = profile.prompt_effort.map(str::to_string).or_else(|| {
-        req.reasoning.as_ref().and_then(|r| r.effort).map(|effort| {
-            profile
-                .provider
-                .responses_reasoning_effort(&req.model, None, effort.as_str())
-                .to_string()
-        })
-    });
+    let reasoning_effort = match profile.prompt_effort {
+        Some(effort) => Some(effort.to_string()),
+        None => match req.reasoning.as_ref().and_then(|r| r.effort) {
+            Some(effort) => {
+                profile
+                    .provider
+                    .validate_responses_reasoning_effort(&req.model, None, effort.as_str())
+                    .map_err(|err| {
+                        ConversionError::ReasoningEffortNotAllowed(
+                            err.message
+                                .map_or_else(|| err.code.into_owned(), Cow::into_owned),
+                        )
+                    })?;
+                Some(
+                    profile
+                        .provider
+                        .responses_reasoning_effort(&req.model, None, effort.as_str())
+                        .to_string(),
+                )
+            }
+            None => None,
+        },
+    };
     Ok(chat_request(
         req,
         model,

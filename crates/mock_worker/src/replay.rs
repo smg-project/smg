@@ -94,6 +94,7 @@ fn capture_json(req: &ts::GenerateRequest) -> Value {
         "has_encode_bootstrap_info": req.encode_bootstrap_info.is_some(),
         "has_kv_bootstrap_info": req.kv_bootstrap_info.is_some(),
         "has_data_parallel_rank": req.data_parallel_rank.is_some(),
+        "has_peer_prefix_hint": req.peer_prefix_hint.is_some(),
     })
 }
 

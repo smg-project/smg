@@ -10,6 +10,7 @@ This package provides pre-compiled Python gRPC stubs for:
 - **SGLang** encoder service (`sglang_encoder.proto`)
 - **vLLM** engine service (`vllm_engine.proto`)
 - **TensorRT-LLM** service (`trtllm_service.proto`)
+- **Realtime** optional bidirectional service (`realtime.proto`)
 
 ## Installation
 

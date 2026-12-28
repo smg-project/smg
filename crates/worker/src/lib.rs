@@ -26,6 +26,7 @@ pub mod models;
 pub mod pd;
 #[cfg(feature = "runtime")]
 pub mod periodic_task;
+pub mod realtime;
 #[cfg(feature = "runtime")]
 pub mod registry;
 #[cfg(feature = "runtime")]

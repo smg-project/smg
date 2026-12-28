@@ -58,7 +58,14 @@ class BenchmarkRunner:
         compare_baseline: str | None = None,
     ) -> str:
         """Run benchmarks with specified options."""
-        bench_args = ["cargo", "bench", "--bench", "request_processing"]
+        bench_args = [
+            "cargo",
+            "bench",
+            "-p",
+            "smg-gateway-benches",
+            "--bench",
+            "request_processing",
+        ]
 
         if quick_mode:
             bench_args.append("benchmark_summary")
