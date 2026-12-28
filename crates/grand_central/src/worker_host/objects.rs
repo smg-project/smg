@@ -1184,13 +1184,12 @@ impl<G: Generation> Objects<G> {
             .collect();
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
         let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
-        let lane = |row: &WorkerRow| {
-            let model = indexed_under(row).filter(|_| self.dials_row(row.facts.reachable_from));
-            model.map(|model| (model.clone(), row.facts.dp_rank))
-        };
+        let tables = self.held.read().tables.clone();
         let moved = rows.iter().filter(|row| {
-            let before = self.row_before(row.id);
-            before.is_some_and(|before| lane(&before) != lane(row))
+            let model = indexed_under(row).filter(|_| self.dials_row(row.facts.reachable_from));
+            let (model, rank) = (model.map(String::as_str), row.facts.dp_rank);
+            let holds = |tables: &Arc<KvTables>| tables.holds_lane_of(row.id, model, rank);
+            tables.as_ref().and_then(holds) == Some(false)
         });
         let vacated: Vec<_> = moved.map(|row| row.id).chain(replaced.clone()).collect();
         let mutations: usize = rows

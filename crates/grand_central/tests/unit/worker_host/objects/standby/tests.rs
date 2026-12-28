@@ -6,8 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        overload::OverloadThresholds,
+    },
     identity::basic::Worker,
     kv_events::port::BatchOutcome,
     load::inflight::WorkerLoadGuard,
@@ -1528,6 +1532,15 @@ fn a_cut_laid_whole_leaves_a_lane_for_each_row_that_asks_for_events() {
     }
 }
 
+/// Takes `count` lanes of the model of `like` for rows that no cut names.
+fn fill(tables: &KvTables, like: &WorkerRow, count: usize) {
+    for id in (0..=u64::MAX).rev().take(count) {
+        let id = WorkerId(id);
+        let row = WorkerRow { id, ..like.clone() };
+        assert!(tables.member(&row).is_none(), "the index has room");
+    }
+}
+
 #[test]
 fn a_cut_frees_each_lane_that_it_ends_before_a_row_takes_one() {
     type Change = fn(&mut WorkerRow);
@@ -1551,11 +1564,10 @@ fn a_cut_frees_each_lane_that_it_ends_before_a_row_takes_one() {
         for key in first {
             leader.upsert(asking(key, false));
         }
-        for n in 1..INDEX_WORKERS {
-            leader.upsert(asking(&format!("http://z-{n}:8000"), true));
-        }
+        leader.upsert(asking("http://z:8000", true));
         let mut cut = leader.objects.checkpoint(&leader.store);
         assert!(lay(&standby.objects, &standby.store, cut.clone()));
+        fill(&tables, &cut.rows[2], INDEX_WORKERS - 2);
         assert_eq!(tables.lanes(), INDEX_WORKERS - 1, "{way}: {name}");
 
         for row in &mut cut.rows {
@@ -1572,6 +1584,79 @@ fn a_cut_frees_each_lane_that_it_ends_before_a_row_takes_one() {
         assert_eq!(lanes, [true, true], "{way}: {name}");
         #[cfg(feature = "controller")]
         assert!(tables.refused_rows().is_empty(), "{way}: {name}");
+    }
+}
+
+#[test]
+fn a_cut_that_builds_a_row_again_keeps_its_lane_and_its_blocks() {
+    for (way, lay) in LAYS {
+        let (leader, standby, tables) = tabled();
+        leader.upsert(asking(A, true));
+        let mut cut = leader.objects.checkpoint(&leader.store);
+        assert!(lay(&standby.objects, &standby.store, cut.clone()), "{way}");
+        let id = cut.rows[0].id;
+        let heard = stored_chain(&tables, id, 1, &[1]);
+        assert_eq!(heard, BatchOutcome::Applied, "{way}");
+        let stood = standby.objects.object_of(id).expect("the row's object");
+
+        cut.rows[0].revision += 1;
+        assert!(lay(&standby.objects, &standby.store, cut), "{way}");
+        let built = standby.objects.object_of(id).expect("the row's object");
+        assert!(!Arc::ptr_eq(&stood, &built), "{way}: built again");
+        assert_eq!(tables.indexed_blocks(id, 0), 1, "{way}: the block");
+    }
+}
+
+/// A card refresh and then an overload switch leave a row's lane under a model that its record
+/// does not name.
+#[test]
+fn a_cut_frees_a_lane_by_the_model_it_stands_under() {
+    const Z: &str = "http://z:8000";
+    let served = |key: &str, model: &str, events| WorkerFacts {
+        models: vec![model.to_owned()],
+        ..asking(key, events)
+    };
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    for (stated, kept) in [("late", true), ("m", false)] {
+        for (way, lay) in LAYS {
+            let (leader, mut standby, tables) = tabled();
+            let objects = Objects::new(Arc::new(WorkerRegistry::new()));
+            let objects = objects.with_kv_tables(Arc::clone(&tables));
+            standby.objects = objects.with_overload_thresholds(defaults);
+            leader.upsert(served(A, "late", false));
+            leader.upsert(served(Z, "m", true));
+            let mut cut = leader.objects.checkpoint(&leader.store);
+            let (objects, store) = (&standby.objects, &standby.store);
+            assert!(lay(objects, store, cut.clone()), "{way}: {stated}");
+            let at = |key: &str| cut.rows.iter().position(|row| row.facts.key == key);
+            let (first, moved) = (at(A).expect("a row"), at(Z).expect("a row"));
+            let (first_id, id) = (cut.rows[first].id, cut.rows[moved].id);
+
+            let object = objects.object_of(id).expect("the row's object");
+            let registry = objects.registry();
+            assert!(registry.refresh_models(&object, vec![ModelCard::new("late")]));
+            assert!(objects.state_overload_switch(store, false, &|| true) > 0);
+            let heard = stored_chain(&tables, id, 1, &[1]);
+            assert_eq!(heard, BatchOutcome::Applied, "{way}: {stated}");
+            let mut late = cut.rows[moved].clone();
+            late.facts.models = vec!["late".to_owned()];
+            fill(&tables, &late, INDEX_WORKERS - 1);
+            let recorded = objects.row_before(id).expect("the row").facts.models;
+            assert_eq!(recorded, ["m"], "the record keeps the first model");
+
+            cut.rows[moved].revision += 1;
+            cut.rows[moved].facts.models = vec![stated.to_owned()];
+            cut.rows[first].revision += 1;
+            cut.rows[first].facts.signals.events = !kept;
+            assert!(lay(objects, store, cut), "{way}: {stated}");
+            let blocks = tables.indexed_blocks(id, 0);
+            let lanes = [first_id, id].map(|id| tables.holds_lane(id, 0));
+            let wanted = (usize::from(kept), [!kept, true]);
+            assert_eq!((blocks, lanes), wanted, "{way}: {stated}");
+        }
     }
 }
 
