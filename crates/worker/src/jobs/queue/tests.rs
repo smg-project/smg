@@ -1107,6 +1107,159 @@ async fn a_registration_whose_job_panics_is_no_longer_counted() {
     }
 }
 
+/// Its "panics" job waits for its release and panics, "post" registers a worker, and "delete" takes
+/// out the worker under the id it is pinned to.
+struct PanicHost {
+    registry: crate::test_support::WorkerRegistry,
+    pinned: WorkerId,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+    started: mpsc::UnboundedSender<&'static str>,
+}
+
+#[async_trait]
+impl JobHost for PanicHost {
+    type Job = Work;
+    const NAME: &'static str = "PanicHost";
+
+    async fn execute(self: &Arc<Self>, job: &Work, _run: &JobRun<'_>) -> Result<String, String> {
+        let (Work::Other(name) | Work::Removal(name)) = job;
+        self.started.send(*name).unwrap();
+        match *name {
+            "panics" => {
+                let release = self.release.lock().unwrap().take();
+                release.expect("one job waits").await.unwrap();
+                panic!("planted");
+            }
+            "post" => {
+                let worker = crate::test_support::BasicWorkerBuilder::new(job.key()).build();
+                self.registry.register(Arc::new(worker));
+            }
+            "delete" => {
+                self.registry.remove(&self.pinned);
+            }
+            _ => {}
+        }
+        Ok("done".to_string())
+    }
+}
+
+struct PanicQueue {
+    host: Arc<PanicHost>,
+    queue: Arc<JobQueue<PanicHost>>,
+    started: mpsc::UnboundedReceiver<&'static str>,
+    release: oneshot::Sender<()>,
+}
+
+impl PanicQueue {
+    /// A registration runs, as a job of its own or as a kept one, a late plain job has taken its
+    /// entry and ended, and its count alone keeps a removal back.
+    async fn with_a_removal_kept_by_the_count(kept_turn: bool) -> Self {
+        let (events, mut started) = mpsc::unbounded_channel();
+        let (release, released) = oneshot::channel();
+        let registry = crate::test_support::WorkerRegistry::new();
+        let url = Work::Other("panics").key();
+        let host = Arc::new(PanicHost {
+            pinned: registry.reserve_id_for_url(url),
+            registry,
+            release: Mutex::new(Some(released)),
+            started: events,
+        });
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+        if kept_turn {
+            JobQueue::<PanicHost>::keep(&queue.kept, url, Work::Other("panics"));
+            queue.start_kept_turn("Removal", url);
+        } else {
+            queue.submit(Work::Other("panics")).await.unwrap();
+        }
+        assert_eq!(next(&mut started).await, "panics");
+        let late = queue.submit_and_wait(Work::Removal("late"), Duration::from_secs(5));
+        late.await.expect("the plain job ended");
+        assert_eq!(next(&mut started).await, "late");
+        assert!(queue.get_status(url).is_none());
+        assert_eq!(
+            queue.submit_or_defer(Work::Removal("delete")).await,
+            Ok(false)
+        );
+        Self {
+            host,
+            queue,
+            started,
+            release,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_kept_by_the_count_alone_runs_when_the_registration_panics() {
+    for kept_turn in [false, true] {
+        let PanicQueue {
+            host: _host,
+            queue,
+            mut started,
+            release,
+        } = PanicQueue::with_a_removal_kept_by_the_count(kept_turn).await;
+        release.send(()).unwrap();
+        let ran = tokio::time::timeout(Duration::from_secs(5), started.recv()).await;
+        assert_eq!(
+            ran,
+            Ok(Some("delete")),
+            "the kept removal has its turn (the registration a kept job: {kept_turn})"
+        );
+        assert!(queue.kept.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_after_a_registrations_panic_keeps_its_worker() {
+    let PanicQueue {
+        host,
+        queue,
+        started: _started,
+        release,
+    } = PanicQueue::with_a_removal_kept_by_the_count(false).await;
+    let post = Work::Other("post");
+    let url = Work::Other("post").key();
+    let idle = || async {
+        let idle = async {
+            while !queue.kept.is_empty() || queue.any_in_flight(url) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), idle).await
+    };
+    release.send(()).unwrap();
+    let _ = idle().await;
+
+    assert!(queue.claim_if_idle(&post), "the POST is admitted");
+    let id = host.registry.reserve_id_for_url(url);
+    assert_eq!(id, host.pinned, "it adopts the id that the panic left");
+    queue.submit_claimed(post).await.unwrap();
+    assert!(idle().await.is_ok(), "the POST's job ended");
+    assert!(
+        host.registry.get(&id).is_some(),
+        "the removal kept before the POST took its worker out"
+    );
+}
+
+#[test]
+fn a_panic_that_takes_the_runtime_down_starts_no_endless_turns() {
+    let mut held = None;
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            held = Some(PanicQueue::with_a_removal_kept_by_the_count(false).await);
+            panic!("the runtime goes down with this panic");
+        });
+    }));
+    assert!(ended.is_err());
+    let held = held.expect("the queue outlives its runtime");
+    let url = Work::Other("panics").key();
+    assert!(!held.queue.has_registration_in_flight(url));
+}
+
 struct CountAtFailure {
     queue: OnceLock<Weak<JobQueue<Self>>>,
     counted: mpsc::UnboundedSender<bool>,

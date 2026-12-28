@@ -95,6 +95,7 @@ impl Default for JobQueueConfig {
 
 /// Queues jobs for a host and tracks their status and outcomes.
 pub struct JobQueue<H: JobHost> {
+    this: Weak<Self>,
     tx: mpsc::Sender<Queued<H::Job>>,
     host: Weak<H>,
     status_map: Arc<DashMap<String, JobStatus>>,
@@ -290,6 +291,22 @@ impl<H: JobHost> Drop for Claim<'_, H> {
     }
 }
 
+/// Held by a task around the jobs it runs. When one of them panics, its count is gone before this
+/// drops, and the jobs that the count alone kept back get a turn.
+struct TurnOnPanic<H: JobHost> {
+    queue: Weak<JobQueue<H>>,
+    job_type: &'static str,
+    url: String,
+}
+
+impl<H: JobHost> Drop for TurnOnPanic<H> {
+    fn drop(&mut self) {
+        if let (true, Some(queue)) = (std::thread::panicking(), self.queue.upgrade()) {
+            queue.start_kept_turn(self.job_type, &self.url);
+        }
+    }
+}
+
 /// Dropped while its caller waits for a slot, the kept job goes back to the front of the kept jobs.
 struct Taken<'a, H: JobHost> {
     queue: &'a JobQueue<H>,
@@ -323,7 +340,8 @@ impl<H: JobHost> JobQueue<H> {
         let kept: Arc<DashMap<String, Kept<H::Job>>> = Arc::new(DashMap::new());
         let cancelled_before_start = Arc::new(DashSet::new());
 
-        let queue = Arc::new(Self {
+        let queue = Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             tx,
             host: host.clone(),
             status_map: status_map.clone(),
@@ -344,6 +362,7 @@ impl<H: JobHost> JobQueue<H> {
         let sem = concurrency_limit.clone();
         let waiters = outcomes.clone();
         let marks = cancelled_before_start.clone();
+        let this = queue.this.clone();
 
         #[expect(
             clippy::disallowed_methods,
@@ -361,12 +380,18 @@ impl<H: JobHost> JobQueue<H> {
                 let waiters_clone = waiters.clone();
                 let kept_clone = kept.clone();
                 let marks_clone = marks.clone();
+                let on_panic = TurnOnPanic {
+                    queue: this.clone(),
+                    job_type: queued.job.job_type(),
+                    url: queued.job.key().to_string(),
+                };
 
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "The dispatcher hands a permit to each task and the task releases it before running the job"
                 )]
                 tokio::spawn(async move {
+                    let _on_panic = on_panic;
                     Self::process_job(
                         queued,
                         host_clone,
@@ -532,14 +557,21 @@ impl<H: JobHost> JobQueue<H> {
         let url = url.to_string();
         let host = self.host.clone();
         let status_map = self.status_map.clone();
-        let active_registrations = self.active_registrations.clone();
+        let counts = self.active_registrations.clone();
         let kept = self.kept.clone();
         let marks = self.cancelled_before_start.clone();
+        let queue = self.this.clone();
         // Like a job's task, this one is not waited for at shutdown.
         runtime.spawn(async move {
             if let Some(host) = host.upgrade() {
-                let counts = &active_registrations;
-                Self::run_kept(&url, &host, &status_map, counts, &kept, &marks).await;
+                // Not made before the task runs: a runtime that a panic takes down drops a new
+                // task at once, and with this in it that drop would start the next one.
+                let _on_panic = TurnOnPanic {
+                    queue,
+                    job_type,
+                    url: url.clone(),
+                };
+                Self::run_kept(&url, &host, &status_map, &counts, &kept, &marks).await;
             }
         });
     }
@@ -573,11 +605,10 @@ impl<H: JobHost> JobQueue<H> {
         worker_url: &str,
         host: &Arc<H>,
         status_map: &Arc<DashMap<String, JobStatus>>,
-        active_registrations: &Arc<DashMap<String, usize>>,
+        counts: &Arc<DashMap<String, usize>>,
         kept: &DashMap<String, Kept<H::Job>>,
         cancelled_before_start: &DashSet<WorkerId>,
     ) {
-        let counts = active_registrations;
         while let Some(job) = Self::take_next(kept, worker_url, |next| {
             Self::claim_entry(status_map, counts, worker_url, None, next.job_type())
         }) {
