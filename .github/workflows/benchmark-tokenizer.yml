@@ -10,6 +10,7 @@ on:
       - 'scripts/bench_gate.py'
       - 'Cargo.toml'
       - 'model_gateway/Cargo.toml'
+      - 'model_gateway/benches/Cargo.toml'
       - 'model_gateway/benches/tokenizer_benchmark.rs'
       - 'crates/tokenizer/Cargo.toml'
       - 'crates/tokenizer/src/**'
@@ -29,6 +30,7 @@ on:
       - 'scripts/bench_gate.py'
       - 'Cargo.toml'
       - 'model_gateway/Cargo.toml'
+      - 'model_gateway/benches/Cargo.toml'
       - 'model_gateway/benches/tokenizer_benchmark.rs'
       - 'crates/tokenizer/Cargo.toml'
       - 'crates/tokenizer/src/**'
@@ -74,7 +76,7 @@ jobs:
           # this bench's encodes, and the encoder a default build ships is not
           # measured.
           - bench: tokenizer_benchmark
-            package: smg
+            package: smg-gateway-benches
             features: ''
             gates: tokenizer.toml
             cwd: model_gateway
@@ -137,9 +139,16 @@ jobs:
           source "$HOME/.cargo/env"
           head=$(git rev-parse HEAD)
           git -c advice.detachedHead=false checkout --quiet "$(git rev-parse HEAD^1)"
-          python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/$GATES" \
-            --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
-            cargo bench -p "$PACKAGE" --features "$FEATURES" --bench "$BENCH" --no-run
+          if [ "$PACKAGE" = smg-gateway-benches ] && [ ! -f model_gateway/benches/Cargo.toml ]; then
+            echo "::notice::Base checkout lacks model_gateway/benches/Cargo.toml; building legacy smg package (dev-dependencies differ from smg-gateway-benches)."
+            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/$GATES" \
+              --out "$RUNNER_TEMP/bench-gate/base" -- \
+              cargo bench -p smg --features "$FEATURES" --bench "$BENCH" --no-run
+          else
+            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/$GATES" \
+              --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
+              cargo bench -p "$PACKAGE" --features "$FEATURES" --bench "$BENCH" --no-run
+          fi
           git checkout --quiet "$head"
 
       - name: Run the benchmark gate

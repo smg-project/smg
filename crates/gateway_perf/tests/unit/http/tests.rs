@@ -1,8 +1,10 @@
 use std::{
     collections::BTreeMap,
+    io::ErrorKind,
     net::TcpListener,
     sync::{Arc, Mutex},
     thread,
+    time::Instant,
 };
 
 use super::*;
@@ -14,6 +16,21 @@ pub(crate) struct FakeServer {
 }
 
 pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> FakeServer {
+    serve_with(
+        move |key| {
+            answers
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| (404, "unknown".to_string()))
+        },
+        chunked,
+    )
+}
+
+pub(crate) fn serve_with(
+    mut answer: impl FnMut(&str) -> (u16, String) + Send + 'static,
+    chunked: bool,
+) -> FakeServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -67,10 +84,7 @@ pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> 
                 .unwrap_or_default();
             seen_in.lock().unwrap().push(key.clone());
             bodies_in.lock().unwrap().push(req_body);
-            let (status, body) = answers
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| (404, "unknown".to_string()));
+            let (status, body) = answer(&key);
             let reply = if chunked {
                 format!(
                     "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
@@ -121,16 +135,42 @@ fn get_post_and_delete_round_trip_with_content_length_and_chunked_bodies() {
     }
 }
 
+fn close_listener(listener: TcpListener) {
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    // A child forked by another test holds a copy until its exec; probe with short
+    // timeouts so a full accept queue cannot stall on SYN retransmits past the close.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "listener port {addr} did not refuse within 10s"
+        );
+        match TcpStream::connect_timeout(&addr, remaining.min(Duration::from_millis(50))) {
+            Ok(_) => thread::sleep(Duration::from_millis(1).min(remaining)),
+            Err(err) if err.kind() == ErrorKind::ConnectionRefused => return,
+            // A copy that closes mid-handshake resets the probe rather than refusing it.
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::ConnectionReset) => {}
+            Err(err) => panic!("probing closed listener {addr}: {err}"),
+        }
+    }
+}
+
 #[test]
 fn a_closed_port_is_an_error_not_a_hang() {
+    // Keep both streams so the bound port stays reserved without anything listening on it.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    close_listener(listener);
     let err = get(
         &format!("http://127.0.0.1:{port}/x"),
         Duration::from_millis(500),
     )
     .unwrap_err();
+    drop((client, peer));
     assert!(err.to_string().contains("connecting"), "{err:#}");
 }
 

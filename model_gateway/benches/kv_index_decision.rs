@@ -1,4 +1,4 @@
-//! Run: `taskset -c 100 cargo bench -p smg --features test-util --bench kv_index_decision`.
+//! Run: `taskset -c 100 cargo bench -p smg-gateway-benches --features kv-index-bench --bench kv_index_decision`.
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,

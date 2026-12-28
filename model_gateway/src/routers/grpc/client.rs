@@ -89,6 +89,16 @@ impl GrpcClient {
         }
     }
 
+    pub fn channel(&self) -> &smg_grpc_client::Channel {
+        match self {
+            Self::Sglang(c) => c.channel(),
+            Self::Vllm(c) => c.channel(),
+            Self::Trtllm(c) => c.channel(),
+            Self::Mlx(c) => c.channel(),
+            Self::TokenSpeed(c) => c.channel(),
+        }
+    }
+
     /// Whether the client has a wire for `runtime`: [`Self::connect`] takes its name.
     pub fn has_wire(runtime: RuntimeType) -> bool {
         match runtime {
