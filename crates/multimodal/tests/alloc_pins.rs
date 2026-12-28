@@ -1510,9 +1510,8 @@ fn gemma4_retried_malformed_clip_evicts_no_kept_kernels() {
     }
 }
 
-/// The Inkling processor's rescaled path walks the resized image where the resize left it:
-/// it allocates what the resize and the plain preprocess of the resized image allocate,
-/// less the one copy the plain path takes of an RGB8 image, three bytes a pixel.
+/// The Inkling processor's rescaled path walks the resized image where the resize left it,
+/// matching the resize plus the plain zero-copy borrow of the 640x480 RGB8 image.
 #[test]
 fn an_inkling_rescale_copies_no_resized_image() {
     use llm_multimodal::vision::processors::InklingImageProcessor;
@@ -1530,18 +1529,20 @@ fn an_inkling_rescale_copies_no_resized_image() {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
     let resized = resize_lanczos_pil(&small, 640, 480);
-    drop(rescaled.preprocess(&[&small]).expect("warm"));
-    drop(plain.preprocess(&[&resized]).expect("warm"));
-    let whole = counted(|| rescaled.preprocess(&[&small]).expect("preprocess")).1;
+    sent(rescaled.preprocess(&[&small]).expect("warm"));
+    let (whole_out, whole) = counted(|| rescaled.preprocess(&[&small]).expect("preprocess"));
+    sent(whole_out);
     let resize = counted(|| resize_lanczos_pil(&small, 640, 480)).1;
-    let walk = counted(|| plain.preprocess(&[&resized]).expect("preprocess")).1;
+    let (walk_out, walk) = counted(|| plain.preprocess(&[&resized]).expect("preprocess"));
+    sent(walk_out);
     assert_eq!(
-        (
-            resize.calls + walk.calls - whole.calls,
-            resize.bytes + walk.bytes - whole.bytes
-        ),
-        (1, 3 * 640 * 480),
-        "the rescaled preprocess allocates no copy of the resized image"
+        walk.large, 0,
+        "plain 640x480 RGB8 walk must borrow without large allocation: {walk:?}"
+    );
+    assert_eq!(
+        (whole.calls, whole.bytes),
+        (resize.calls + walk.calls, resize.bytes + walk.bytes),
+        "neither the rescaled nor the plain path allocates a copy of the resized RGB8 image"
     );
 }
 
@@ -3437,6 +3438,82 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
             );
         }
     }
+}
+
+#[test]
+fn llava_next_overview_reuse_buffer_oom_behavior_by_dtype() {
+    use llm_multimodal::vision::{LlavaNextProcessor, TransformError};
+
+    let _window = window();
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
+    let processor = LlavaNextProcessor::default();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(256, 256, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    }));
+    let canvas_cap = buffer_pool::allocation_capacity(336 * 672 * 3);
+    let overview_cap = buffer_pool::allocation_capacity(336 * 336 * 3);
+    let mut checked = 0usize;
+    for dtype in [
+        EncoderDtype::BFloat16,
+        EncoderDtype::Float16,
+        EncoderDtype::Float32,
+    ] {
+        if llava_next_wire_large(dtype) != 4 {
+            continue;
+        }
+        checked += 1;
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let res = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _refuse = common::counting_alloc::refuse(canvas_cap);
+                    processor.preprocess_wire(&[&image], dtype)
+                })
+                .join()
+                .expect("the call's thread")
+        });
+        if dtype == EncoderDtype::BFloat16 {
+            // The placed bfloat16 road writes overview tiles directly into the wire without
+            // allocating the padded 336x672 RGB canvas; refusing the overview buffer still fails.
+            assert!(
+                matches!(res, Some(Ok(_))),
+                "{dtype}: placed road must not allocate canvas_cap ({canvas_cap}), got {res:?}"
+            );
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            let ov_res = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _refuse = common::counting_alloc::refuse(overview_cap);
+                        processor.preprocess_wire(&[&image], dtype)
+                    })
+                    .join()
+                    .expect("the call's thread")
+            });
+            assert!(
+                matches!(
+                    ov_res,
+                    Some(Err(TransformError::ReserveRefused(ref msg)))
+                        if msg.contains("cannot reserve LLaVA-NeXT overview:")
+                ),
+                "{dtype}: expected ReserveRefused for overview, got {ov_res:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    res,
+                    Some(Err(TransformError::ReserveRefused(ref msg)))
+                        if msg.contains("cannot reserve LLaVA-NeXT canvas:")
+                ),
+                "{dtype}: expected ReserveRefused for canvas, got {res:?}"
+            );
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(row_path(), "avx2" | "avx512") {
+        let want = if runtime_f16c_dispatch_active() { 3 } else { 2 };
+        assert_eq!(checked, want, "expected direct float dtypes checked");
+    }
+    let _ = checked;
 }
 
 #[test]

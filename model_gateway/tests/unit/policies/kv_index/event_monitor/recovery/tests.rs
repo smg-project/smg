@@ -1,5 +1,7 @@
 use super::*;
 
+mod max_sequence;
+
 #[test]
 fn first_batch_sets_the_cursor_wherever_it_is() {
     let mut rank = RankState::default();
@@ -392,69 +394,55 @@ fn a_new_nonzero_incarnation_restarts_at_any_sequence() {
 fn a_new_incarnation_lifts_degraded_only_for_an_indexed_batch() {
     let mut rank = RankState::default();
     assert_eq!(rank.admit_with(5, false, false, true, 7), Admission::Apply);
-    rank.mark_degraded();
     assert_eq!(
         rank.admit_with(6, false, false, false, 8),
         Admission::Restart
     );
-    assert!(rank.is_degraded());
+    assert!(!rank.is_degraded());
     assert_eq!(rank.incarnation(), 8);
-    assert_eq!(rank.cursor(), Cursor::Live(6));
+
+    rank.mark_degraded();
+    assert_eq!(
+        rank.admit_with(7, false, false, false, 9),
+        Admission::Restart
+    );
+    assert!(rank.is_degraded());
+    assert_eq!(rank.incarnation(), 9);
+    assert_eq!(rank.cursor(), Cursor::Live(7));
 
     assert_eq!(
-        rank.admit_with(7, false, false, true, 9),
+        rank.admit_with(8, false, false, true, 10),
         Admission::Restart
     );
     assert!(!rank.is_degraded());
-    assert_eq!(rank.incarnation(), 9);
-    assert_eq!(rank.cursor(), Cursor::Live(7));
+    assert_eq!(rank.incarnation(), 10);
+    assert_eq!(rank.cursor(), Cursor::Live(8));
 }
 
 #[test]
-fn an_emptied_index_marks_a_rank_that_stored_unless_its_own_batch_emptied_it() {
+fn a_sibling_gap_reset_keeps_incarnation_and_marks_counted_live_or_degraded_ranks() {
     let mut rank = RankState::default();
-    rank.index_emptied(false);
+    rank.reset_after_sibling_gap(true);
+    assert_eq!(rank.cursor(), Cursor::Initial);
     assert!(!rank.is_degraded());
 
-    rank.note_stored();
-    rank.index_emptied(true);
-    rank.index_emptied(false);
-    assert!(!rank.is_degraded());
-
-    rank.note_stored();
-    rank.reset_sequence();
-    rank.index_emptied(false);
-    assert!(rank.is_degraded());
-
-    rank.note_stored();
-    rank.reset();
-    rank.index_emptied(false);
-    assert!(!rank.is_degraded());
-}
-
-#[test]
-fn a_sibling_gap_reset_keeps_incarnation_and_marks_only_counted_ranks_that_stored_or_degraded() {
-    let mut rank = RankState::default();
     assert_eq!(rank.admit(5, false, 7), Admission::Apply);
     rank.reset_after_sibling_gap(true);
     assert_eq!(rank.cursor(), Cursor::Initial);
     assert_eq!(rank.incarnation(), 7);
-    assert!(!rank.is_degraded());
+    assert!(rank.is_degraded());
 
-    rank.note_stored();
     rank.reset_after_sibling_gap(true);
     assert!(rank.is_degraded());
     assert_eq!(rank.incarnation(), 7);
-    rank.reset_after_sibling_gap(true);
-    assert!(rank.is_degraded());
-    assert_eq!(rank.incarnation(), 7);
+
     rank.reset_after_sibling_gap(false);
     assert!(!rank.is_degraded());
     assert_eq!(rank.incarnation(), 7);
 
-    rank.note_stored();
+    assert_eq!(rank.admit(5, false, 7), Admission::Apply);
     rank.reset_after_sibling_gap(false);
-    rank.index_emptied(false);
+    assert_eq!(rank.cursor(), Cursor::Initial);
     assert!(!rank.is_degraded());
     assert_eq!(rank.incarnation(), 7);
 
@@ -476,23 +464,4 @@ fn a_sibling_gap_reset_keeps_incarnation_and_marks_only_counted_ranks_that_store
 
     rank.reset();
     assert_eq!(rank.incarnation(), 0);
-}
-
-#[test]
-fn clear_holds_retires_held_blocks_without_clearing_degraded() {
-    let mut rank = RankState::default();
-    rank.note_stored();
-    rank.clear_holds();
-    rank.index_emptied(false);
-    assert!(!rank.is_degraded());
-
-    rank.note_stored();
-    rank.clear_holds();
-    rank.reset_after_sibling_gap(true);
-    assert!(!rank.is_degraded());
-
-    rank.mark_degraded();
-    rank.note_stored();
-    rank.clear_holds();
-    assert!(rank.is_degraded());
 }

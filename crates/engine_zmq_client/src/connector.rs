@@ -1834,7 +1834,9 @@ fn connection_layout<P: EngineProtocol>(layouts: &[P::Layout]) -> P::Layout {
     } else {
         warn!(
             "the engines of this connection declare different layouts: each is sent its \
-             requests in the form it declared, and the optional output columns are not read"
+             requests in the form it declared, and every output is read in the default form, \
+             without the optional columns; an engine whose outputs are laid out otherwise is \
+             not read"
         );
         P::Layout::default()
     }

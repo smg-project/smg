@@ -36,6 +36,11 @@ impl Room for LoadLimits {
         }
     }
 
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+        let level = band.map_or(0, |b| self.entries().level_of(b));
+        Self::turn_stands(self, pools, level)
+    }
+
     fn arrives(&self, part: Part, _: u8, band: i32) -> bool {
         let level = self.entries().level_of(band);
         Self::candidate(self, Under { part, level }) && self.pass_first()
@@ -47,6 +52,10 @@ impl Room for LoadLimits {
 
     fn unbook(&self, _: Part, pools: u8) {
         Self::unbook(self, pools);
+    }
+
+    fn unbook_quiet(&self, _: Part, pools: u8) {
+        let _ = Self::unbook_quiet(self, pools);
     }
 
     fn begin_unbook_hold(&self) -> bool {
@@ -63,6 +72,10 @@ impl Room for LoadLimits {
 
     fn unbooking_closed(&self) -> bool {
         Self::unbooking_closed(self)
+    }
+
+    fn needs_unobservable_refresh(&self) -> bool {
+        Self::needs_unobservable_recheck(self)
     }
 
     fn unstaffed(&self) -> bool {

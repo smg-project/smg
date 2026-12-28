@@ -42,8 +42,6 @@ pub(crate) struct RankState {
     replay: Option<PendingReplay>,
     degraded: bool,
     fresh: bool,
-    /// The rank placed blocks in its worker's index since that index was last empty.
-    holds: bool,
 }
 
 impl RankState {
@@ -73,30 +71,13 @@ impl RankState {
         self.degraded
     }
 
-    pub(crate) fn note_stored(&mut self) {
-        self.holds = true;
-    }
-
-    pub(crate) fn clear_holds(&mut self) {
-        self.holds = false;
-    }
-
-    /// The index this rank stores into was emptied. Unless the rank's `own` batch did it, a rank
-    /// that held blocks there is now degraded.
-    pub(crate) fn index_emptied(&mut self, own: bool) {
-        if std::mem::take(&mut self.holds) && !own {
-            self.degraded = true;
-        }
-    }
-
     /// Starts the rank over after a sibling's large gap emptied the index. Keeps `incarnation` so
-    /// a later restart still fires, and marks a `counted` rank degraded if it held blocks, had a
-    /// pending replay, or was already degraded.
+    /// a later restart still fires, and marks a `counted` rank degraded if it was live or already
+    /// degraded.
     pub(crate) fn reset_after_sibling_gap(&mut self, counted: bool) {
-        let degraded = counted && (self.holds || self.degraded || self.replay.is_some());
+        let was_active = matches!(self.cursor, Cursor::Live(_)) || self.degraded;
         self.reset_sequence();
-        self.holds = false;
-        self.degraded = degraded;
+        self.degraded = counted && was_active;
     }
 
     pub(crate) fn clear_pending_replay(&mut self) {
@@ -127,8 +108,9 @@ impl RankState {
     }
 
     /// What to do with the batch numbered `seq`. `restart_clear`: it has an unowned clear, so at
-    /// or below the cursor it is a restart. `clears_cache`: it has a clear the index applies (any
-    /// owner but `kvcr`). `indexed`: the worker's index takes the batch; no other lifts `degraded`.
+    /// or below the cursor it is a restart. `clears_cache`: it has an effective clear (any owner
+    /// but `kvcr`) on an exclusive index. `indexed`: the worker's index takes the batch; no other
+    /// lifts `degraded`.
     pub(crate) fn admit_with(
         &mut self,
         seq: u64,
@@ -154,7 +136,7 @@ impl RankState {
                 }
                 Admission::Apply
             }
-            Cursor::Live(last) if seq == last + 1 => {
+            Cursor::Live(last) if last.checked_add(1) == Some(seq) => {
                 self.cursor = Cursor::Live(seq);
                 self.track_incarnation(incarnation);
                 self.replay = None;
@@ -169,7 +151,7 @@ impl RankState {
                 let restarted = restart_clear
                     || (fresh && seq < last)
                     || (seq <= 1 && seq < last)
-                    || seq + RESTART_WINDOW <= last;
+                    || last.saturating_sub(seq) >= RESTART_WINDOW;
                 if restarted {
                     self.cursor = Cursor::Live(seq);
                     self.track_incarnation(incarnation);
@@ -230,7 +212,6 @@ impl RankState {
         self.incarnation = 0;
         self.replay = None;
         self.degraded = false;
-        self.holds = false;
     }
 }
 

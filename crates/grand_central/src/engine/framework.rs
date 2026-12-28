@@ -7590,7 +7590,7 @@ impl Engine {
         self.sent_credits[at].settings
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     fn sent_counts_ended_at(&self, at: usize) -> bool {
         self.sent_counts_ended
             .get(at)

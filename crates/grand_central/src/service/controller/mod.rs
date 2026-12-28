@@ -75,7 +75,10 @@ use crate::{
     document::{operator::spec_file::SpecFile, spec::PolicySpec},
     service::{
         elector::{Elector, Fence},
-        protocol::{ANSWER_WAIT, KEEPALIVE},
+        protocol::{
+            ANSWER_WAIT, HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW,
+            KEEPALIVE,
+        },
     },
     stages::registry::StageRegistry,
     store::MemoryStore,
@@ -282,7 +285,10 @@ impl Controller {
             let name = listener.name.clone();
             let mut server = Server::builder()
                 .http2_keepalive_interval(Some(KEEPALIVE))
-                .http2_keepalive_timeout(Some(ANSWER_WAIT));
+                .http2_keepalive_timeout(Some(ANSWER_WAIT))
+                .initial_stream_window_size(Some(HTTP2_STREAM_WINDOW))
+                .initial_connection_window_size(Some(HTTP2_CONNECTION_WINDOW))
+                .max_frame_size(Some(HTTP2_MAX_FRAME_SIZE));
             let tls = if let Some(tls) = &listener.tls {
                 let material = tls::Material::read(tls)
                     .await

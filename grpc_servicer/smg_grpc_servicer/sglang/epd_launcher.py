@@ -35,6 +35,9 @@ _CGROUP_V1_MEMORY_LIMIT = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
 _PROC_MEMINFO = Path("/proc/meminfo")
 _CGROUP_UNLIMITED_SENTINEL = 1 << 60
 _DTYPE_ALIASES = {"half": "float16", "float": "float32"}
+_SUPPORTED_VISUAL_DTYPES = frozenset({"float16", "bfloat16", "float32"})
+_PREFERRED_VISUAL_DTYPES = ("bfloat16", "float16")
+_VISUAL_MODULE_ATTRS = ("visual", "vision_model", "vision_tower", "vision")
 
 
 def _parse_positive_int_arg(raw, flag_name):
@@ -144,6 +147,35 @@ def _normalize_dtype(value):
     return _DTYPE_ALIASES.get(dtype, dtype)
 
 
+def _resolve_visual_dtype(model, fallback_dtype):
+    """Resolve a supported floating wire dtype for the vision encoder across VLM layouts."""
+    fallback = _normalize_dtype(fallback_dtype)
+    for attr in _VISUAL_MODULE_ATTRS:
+        module = getattr(model, attr, None)
+        if module is None:
+            continue
+        dtype = getattr(module, "dtype", None)
+        if dtype is not None:
+            normalized = _normalize_dtype(dtype)
+            if normalized in _SUPPORTED_VISUAL_DTYPES:
+                return normalized
+        params = getattr(module, "parameters", None)
+        if callable(params):
+            seen = {
+                _normalize_dtype(param.dtype)
+                for param in params()
+                if getattr(param, "dtype", None) is not None
+            }
+            if fallback in _PREFERRED_VISUAL_DTYPES and fallback in seen:
+                return fallback
+            for preferred in _PREFERRED_VISUAL_DTYPES:
+                if preferred in seen:
+                    return preferred
+            if seen == {"float32"}:
+                return "float32"
+    return fallback
+
+
 def available_cpus():
     """Respect CPU affinity and cgroup v2 quota when deriving preprocessing capacity."""
     count = (
@@ -218,6 +250,7 @@ def complete(args, role):
             max_control_bytes=256 * 1024**2,
             max_images=1024,
             mm_item_limits=mm_item_limits,
+            partial_cache_hit=True,
             max_http_connections=max_active * (max_receivers + 1) + 16,
             processor_options={
                 "model_id": args.model_path,
@@ -226,6 +259,8 @@ def complete(args, role):
             },
             shutdown_timeout_seconds=env_float(DRAIN_SECS_ENV, DEFAULT_DRAIN_SECS, positive=True),
         )
+        if getattr(args, "enable_metrics", None) is not None:
+            config["enable_metrics"] = bool(args.enable_metrics)
     else:
         config.update(max_records=16384, max_duration_ms=122000)
     return config
@@ -351,6 +386,47 @@ async def wait_encoder_shutdown(server, stopped):
             pass
 
 
+def _init_encoder_tracing(args=None) -> bool:
+    """Initialize SGLang's tracer in the managed encoder process when --enable-trace is on."""
+    requested = bool(getattr(args, "enable_trace", False))
+    try:
+        from sglang.srt.runtime_context import get_observability
+    except ImportError as exc:
+        if requested:
+            logger.warning("Encoder request tracing unavailable in this SGLang: %s", exc)
+        return False
+    try:
+        observability = get_observability()
+    except (RuntimeError, ValueError) as exc:
+        if requested:
+            logger.warning("Encoder request tracing not started: %s", exc)
+        return False
+    if not getattr(observability, "enable_trace", False):
+        return False
+    try:
+        from sglang.srt.observability.trace import (
+            get_global_tracing_enabled,
+            process_tracing_init,
+            trace_set_thread_info,
+        )
+    except ImportError as exc:
+        logger.warning("Encoder request tracing unavailable in this SGLang: %s", exc)
+        return False
+    if get_global_tracing_enabled():
+        return True
+    try:
+        process_tracing_init(
+            observability.otlp_traces_endpoint,
+            observability.otlp_service_name,
+            trace_modules=observability.trace_modules,
+        )
+    except RuntimeError as exc:
+        logger.warning("Encoder request tracing not started: %s", exc)
+        return False
+    trace_set_thread_info("Encoder")
+    return True
+
+
 async def serve(config, args):
     """Rust owns the E gRPC control plane; Python runs TP/GPU work and the P->E HTTP facade."""
     from smg.smg_rs import ManagedEncoderServer
@@ -369,15 +445,24 @@ async def serve(config, args):
     previous = {}
     loop = asyncio.get_running_loop()
     try:
+        if _init_encoder_tracing(args):
+            logger.info("Encoder request tracing enabled: encoder spans join the Router's trace")
         if not hasattr(backend.encoder.preprocessor, "max_artifact_bytes"):
             raise RuntimeError("native rank zero did not install the managed Rust bridge")
 
-        visual = getattr(backend.encoder.model, "visual", None)
         vision_dtype = encoder_dtype(
             os.environ.get("SMG_SGLANG_MM_DTYPE"),
-            lambda: _normalize_dtype(getattr(visual, "dtype", config["embedding_dtype"])),
+            lambda: _resolve_visual_dtype(backend.encoder.model, config["embedding_dtype"]),
         )
         hf_config = backend.encoder.model_config.hf_config
+        from .config_view import v41_vision
+
+        vision_geom = v41_vision(hf_config)
+        if getattr(hf_config, "model_type", None) == "deepseek_v41" and vision_geom is None:
+            raise ValueError(
+                "managed DeepSeek-V4.1 encoder requires positive vision_patch_size and "
+                "vision_downsample_ratio on the served model config"
+            )
         config.setdefault("max_context_bytes", resolve_max_context_bytes())
         config["item_cache_bytes"] = backend.encoder._smg_item_cache_budget_bytes
         config["native_host_cache_bytes"] = native_host_cache_bytes(backend.encoder)
@@ -393,6 +478,11 @@ async def serve(config, args):
         config["processor_options"].update(
             model_dir=model_dir, max_inflight=config["max_cpu"], encoder_dtype=vision_dtype
         )
+        if vision_geom is not None:
+            config["processor_options"].update(
+                vision_patch_size=vision_geom[0],
+                vision_downsample_ratio=vision_geom[1],
+            )
         config.update(
             model_path=args.model_path,
             tokenizer_path=tokenizer_dir,
@@ -400,6 +490,8 @@ async def serve(config, args):
             model_type=hf_config.model_type,
             http_listen=host_port(args.host or "0.0.0.0", args.port),
         )
+        if getattr(args, "enable_metrics", None) is not None:
+            config["enable_metrics"] = bool(args.enable_metrics)
         socket_dir = prepare_socket_dir(default_socket_dir())
         with tempfile.TemporaryDirectory(prefix="smg-encoder-", dir=socket_dir) as directory:
             config["native_commands"] = f"ipc://{directory}/commands.sock"
@@ -476,6 +568,9 @@ async def serve(config, args):
                 await asyncio.wait_for(
                     asyncio.gather(native_task, return_exceptions=True), timeout=remaining()
                 )
+            staging_pool = getattr(backend.encoder, "_smg_mooncake_staging_pool", None)
+            if staging_pool is not None:
+                await staging_pool.aclose(timeout=max(0.0, shutdown_deadline - loop.time()))
             await asyncio.wait_for(backend.stop(), timeout=remaining())
             if pending_warmup:
                 tasks = list(pending_warmup)
