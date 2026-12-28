@@ -11,7 +11,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use smg::{
-    config::{RouterConfig, RoutingKeyOverrideConfig},
+    config::{HistoryBackend, RouterConfig, RouterConfigBuilder, RoutingKeyOverrideConfig},
     routers::gateway::Gateway,
     server::ServerConfig,
 };
@@ -456,9 +456,10 @@ fn test_v1_messages_thread_turn_is_buffered_on_the_raw_body_path() {
     );
 }
 
-#[tokio::test]
-async fn test_v1_messages_thread_store_follows_the_operator_memory_bounds() {
-    let mut config = RouterConfig::builder()
+/// The app of a gateway made from `config` alone, over one mock worker at `port`.
+#[expect(clippy::expect_used, reason = "test helper: failures should panic")]
+async fn app_from_config(config: RouterConfigBuilder, port: u16) -> (Router, AppTestContext) {
+    let mut config = config
         .regular_mode(vec![])
         .random_policy()
         .host("127.0.0.1")
@@ -469,16 +470,12 @@ async fn test_v1_messages_thread_store_follows_the_operator_memory_bounds() {
         .worker_startup_check_interval_secs(1)
         .max_concurrent_requests(64)
         .queue_timeout_secs(60)
-        .memory_config(MemoryConfig {
-            max_responses: 1,
-            ..MemoryConfig::default()
-        })
         .build_unchecked();
     config.health_check.disable_health_check = true;
     let ctx = AppTestContext::new_with_config(
         config,
         vec![MockWorkerConfig {
-            port: 18308,
+            port,
             worker_type: WorkerType::Regular,
             health_status: HealthStatus::Healthy,
             response_delay_ms: 0,
@@ -507,7 +504,23 @@ async fn test_v1_messages_thread_store_follows_the_operator_memory_bounds() {
     let gateway = Gateway::from_config(&server_config, &ctx.app_context)
         .await
         .expect("a gateway from the config");
-    let app = create_test_app_with_context(gateway, Arc::clone(&ctx.app_context));
+    (
+        create_test_app_with_context(gateway, Arc::clone(&ctx.app_context)),
+        ctx,
+    )
+}
+
+#[tokio::test]
+async fn test_v1_messages_thread_store_follows_the_operator_memory_bounds() {
+    let memory = MemoryConfig {
+        max_responses: 1,
+        ..MemoryConfig::default()
+    };
+    let (app, ctx) = Box::pin(app_from_config(
+        RouterConfig::builder().memory_config(memory),
+        18308,
+    ))
+    .await;
 
     let (status, created) = post(
         &app,
@@ -532,6 +545,32 @@ async fn test_v1_messages_thread_store_follows_the_operator_memory_bounds() {
     let (status, second) = post(&app, "/v1/messages", &continued(&created["id"])).await;
     assert_eq!(status, StatusCode::OK, "{second}");
     let (status, refused) = post(&app, "/v1/messages", &continued(&second["id"])).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_eq!(
+        refused["error"]["details"]["error_code"],
+        "thread_not_found"
+    );
+
+    ctx.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v1_messages_thread_is_answered_and_not_kept_under_history_backend_none() {
+    let config = RouterConfig::builder().history_backend(HistoryBackend::None);
+    let (app, ctx) = Box::pin(app_from_config(config, 18309)).await;
+    let turn = |thread: Value| {
+        json!({
+            "model": "mock-model",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "first"}],
+            "thread": thread
+        })
+    };
+
+    let (status, created) = post(&app, "/v1/messages", &turn(json!({"type": "create"}))).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let next = turn(json!({"type": "continue", "previous_message_id": created["id"]}));
+    let (status, refused) = post(&app, "/v1/messages", &next).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
     assert_eq!(
         refused["error"]["details"]["error_code"],

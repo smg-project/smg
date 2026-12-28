@@ -3134,7 +3134,10 @@ class RouterArgs:
             type=str,
             default=RouterArgs.history_backend,
             choices=["memory", "none", "oracle", "postgres", "redis"],
-            help="History storage backend for conversations and responses (default: memory)",
+            help=(
+                "History storage backend for conversations and responses. With none, the"
+                " Messages route keeps no message threads either (default: memory)"
+            ),
         )
         backend_group.add_argument(
             f"--{prefix}history-memory-max-responses",
@@ -3144,7 +3147,7 @@ class RouterArgs:
                 "Most stored responses the memory history backend keeps; the oldest go"
                 " first, on every write (a stored response takes about 12 KB). The"
                 " Messages thread store keeps that many turns under every history"
-                " backend, the oldest evicted first."
+                " backend but `none`, the oldest evicted first."
             ),
         )
         backend_group.add_argument(
@@ -3167,7 +3170,7 @@ class RouterArgs:
                 " conversation is kept that long after its last use (created, read or"
                 " updated); a background response still running is not dropped by a"
                 " count bound. The Messages thread store keeps a turn that long after it"
-                " was written, under every history backend."
+                " was written, under every history backend but `none`."
             ),
         )
 

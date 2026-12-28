@@ -241,6 +241,7 @@ impl TurnRecord {
 
 pub(crate) struct MessageThreads {
     store: MemoryResponseStorage,
+    keeps_turns: bool,
     max_turns: usize,
     answer_limit: usize,
 }
@@ -254,8 +255,17 @@ impl MessageThreads {
     pub(crate) fn from_config(config: &MemoryConfig) -> Self {
         Self {
             store: MemoryResponseStorage::with_config(config),
+            keeps_turns: true,
             max_turns: config.max_responses,
             answer_limit: ANSWER_LIMIT,
+        }
+    }
+
+    /// Each turn is answered and none is stored, so a continuation gets 404 `thread_not_found`.
+    pub(crate) fn keeping_none() -> Self {
+        Self {
+            keeps_turns: false,
+            ..Self::new()
         }
     }
 
@@ -432,7 +442,7 @@ impl MessageThreads {
             response.headers_mut().entry(&REQUEST_ID).or_insert(value);
         }
         let op = turn.op;
-        if response.status() != StatusCode::OK {
+        if response.status() != StatusCode::OK || !self.keeps_turns {
             Metrics::record_message_thread_turn(op, "unstored");
             return response;
         }
