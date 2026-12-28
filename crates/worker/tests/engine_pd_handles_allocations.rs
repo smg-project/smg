@@ -186,7 +186,7 @@ fn alternating_pd_roles_on_one_rank_keep_handles_without_allocating() {
             "missing {expected} in:\n{rendered}"
         );
     }
-    assert_eq!(warmup_regs, 10, "5 core + 1 kv_capacity + 4 PD gauges");
+    assert_eq!(warmup_regs, 11, "6 core + 1 kv_capacity + 4 PD gauges");
     assert_eq!(rebuilds, 0, "alternating PD roles rebuilt kept handles");
     assert_eq!(calls, 0, "alternating PD roles allocated after warmup");
     assert_eq!(
@@ -264,6 +264,6 @@ fn mixed_role_rollup_keeps_pd_handles_without_rebuilding() {
             "missing {expected} in:\n{rendered}"
         );
     }
-    assert_eq!(warmup_regs, 9, "5 core + 1 kv_capacity + 3 PD gauges");
+    assert_eq!(warmup_regs, 10, "6 core + 1 kv_capacity + 3 PD gauges");
     assert_eq!(rebuilds, 0, "mixed-role rollup rebuilt kept PD handles");
 }

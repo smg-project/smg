@@ -135,7 +135,8 @@ A spec source adds the three spec series.
 | `smg_policy_shadow_decisions_total` | Shadow decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
 | `smg_engine_running_requests` | Running requests by `worker`, `model`, `dp_rank` and `role`. All engine load gauges require the registered worker's own report. |
-| `smg_engine_waiting_requests` | Waiting requests with the same labels. For a gateway registered as a worker, request counts and KV capacity sum by rank. |
+| `smg_engine_waiting_requests` | Waiting requests with the same labels. For a gateway registered as a worker, request counts, waiting uncached tokens and KV capacity sum by rank. |
+| `smg_engine_waiting_uncached_tokens` | Prompt tokens of the waiting requests not served from the prefix cache, with the same labels. 0 also where the engine does not report them. |
 | `smg_engine_token_usage` | KV token usage ratio (0.0–1.0) with the same labels. For a gateway rollup, capacity-weighted when every rank row reports capacity; plain mean otherwise. |
 | `smg_engine_cache_hit_rate` | Prefix cache hit rate (0.0–1.0) with the same labels. Averages across downstream rows sharing a rank. |
 | `smg_engine_kv_capacity_tokens` | KV cache capacity in tokens with the same labels. Absent until every row of the rank reports a positive token capacity. |
@@ -163,7 +164,7 @@ A replacement at the same URL has no engine load gauges until it reports its own
 Per-worker KV series leave the page when their worker leaves the registry.
 For a data-parallel engine, each rank row exports its own `smg_kv_index_blocks` and `smg_kv_event_degraded_ranks`, while the shared event stream's counters and availability gauge sit under rank 0.
 
-All six gauges and `smg_kv_index_entries` share the gateway's limit of 1,024 distinct model IDs per process.
+All seven gauges and `smg_kv_index_entries` share the gateway's limit of 1,024 distinct model IDs per process.
 New IDs beyond that limit and IDs longer than 256 bytes share the label `other`.
 
 **`smg_worker_health_checks_total`.**

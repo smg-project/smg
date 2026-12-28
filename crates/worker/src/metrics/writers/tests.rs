@@ -26,6 +26,7 @@ fn record_engine_load_sets_core_gauges_per_dp_rank() {
             dp_rank: 2,
             num_running_reqs: 7,
             num_waiting_reqs: 3,
+            num_waiting_uncached_tokens: 900,
             token_usage: 0.5,
             gen_throughput: 42.0,
             cache_hit_rate: 0.25,
@@ -42,6 +43,12 @@ fn record_engine_load_sets_core_gauges_per_dp_rank() {
     // metric line's components rather than a fixed label ordering.
     assert_metric(&rendered, "smg_engine_running_requests", &CORE_LABELS, "7");
     assert_metric(&rendered, "smg_engine_waiting_requests", &CORE_LABELS, "3");
+    assert_metric(
+        &rendered,
+        "smg_engine_waiting_uncached_tokens",
+        &CORE_LABELS,
+        "900",
+    );
     assert_metric(&rendered, "smg_engine_gen_throughput", &CORE_LABELS, "42");
     assert!(
         !rendered.contains("smg_engine_pd_"),
@@ -152,6 +159,7 @@ fn record_engine_load_sums_running_and_waiting_per_rank_for_annotated_rollups() 
         dp_rank,
         num_running_reqs: running,
         num_waiting_reqs: waiting,
+        num_waiting_uncached_tokens: 100 * waiting,
         ..Default::default()
     };
     let rollup = |loads: Vec<SchedulerLoadSnapshot>| WorkerLoadResponse {
@@ -180,8 +188,10 @@ fn record_engine_load_sums_running_and_waiting_per_rank_for_annotated_rollups() 
             for expected in [
                 "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 12",
                 "smg_engine_waiting_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 5",
+                "smg_engine_waiting_uncached_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 500",
                 "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 4",
                 "smg_engine_waiting_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 1",
+                "smg_engine_waiting_uncached_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 100",
             ] {
                 assert!(
                     rendered.lines().any(|line| line == expected),
@@ -202,6 +212,7 @@ fn record_engine_load_sums_running_and_waiting_per_rank_for_annotated_rollups() 
     for expected in [
         "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 5",
         "smg_engine_waiting_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 2",
+        "smg_engine_waiting_uncached_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 200",
     ] {
         assert!(
             rendered.lines().any(|line| line == expected),
@@ -1255,6 +1266,7 @@ fn set_engine_rank_gauges_keeps_pd_handles_per_role_up_to_cap() {
         RankMetricsView {
             num_running_reqs: 1,
             num_waiting_reqs: 0,
+            num_waiting_uncached_tokens: 0,
             token_usage: 0.5,
             gen_throughput: 10.0,
             cache_hit_rate: 0.25,
@@ -1287,7 +1299,7 @@ fn set_engine_rank_gauges_keeps_pd_handles_per_role_up_to_cap() {
             );
         }
         let after_warmup = recorder.gauge_registrations.load(Ordering::Relaxed);
-        assert_eq!(after_warmup, 6 + handles::MAX_KEPT_PD_ROLES);
+        assert_eq!(after_warmup, 7 + handles::MAX_KEPT_PD_ROLES);
 
         let mixed = [
             RankPdLoad {

@@ -99,6 +99,7 @@ pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisi
 pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_total";
 pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
 pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";
+pub(crate) const ENGINE_WAITING_UNCACHED_TOKENS: &str = "smg_engine_waiting_uncached_tokens";
 pub(crate) const ENGINE_TOKEN_USAGE: &str = "smg_engine_token_usage";
 pub(crate) const ENGINE_CACHE_HIT_RATE: &str = "smg_engine_cache_hit_rate";
 pub(crate) const ENGINE_KV_CAPACITY_TOKENS: &str = "smg_engine_kv_capacity_tokens";
@@ -166,6 +167,10 @@ impl HeldLoads {
             (
                 ENGINE_WAITING_REQUESTS,
                 "Engine-reported waiting requests by worker, model, dp_rank, role",
+            ),
+            (
+                ENGINE_WAITING_UNCACHED_TOKENS,
+                "Engine-reported prompt tokens of waiting requests not served from the prefix cache, by worker, model, dp_rank, role: 0 also where the engine does not report them",
             ),
             (
                 ENGINE_TOKEN_USAGE,
@@ -252,6 +257,10 @@ impl HeldLoads {
                     sample(
                         Key::from_parts(ENGINE_WAITING_REQUESTS, labels.clone()),
                         agg.num_waiting_reqs as f64,
+                    );
+                    sample(
+                        Key::from_parts(ENGINE_WAITING_UNCACHED_TOKENS, labels.clone()),
+                        agg.num_waiting_uncached_tokens as f64,
                     );
                     sample(
                         Key::from_parts(ENGINE_TOKEN_USAGE, labels.clone()),

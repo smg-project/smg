@@ -196,6 +196,7 @@ mod handles {
         pub(super) registered: &'static str,
         pub(super) running: Gauge,
         pub(super) waiting: Gauge,
+        pub(super) waiting_uncached_tokens: Gauge,
         pub(super) token_usage: Gauge,
         pub(super) gen_throughput: Gauge,
         pub(super) cache_hit_rate: Gauge,
@@ -232,6 +233,11 @@ mod handles {
             Self {
                 running: engine_gauge("smg_engine_running_requests", labels, &role),
                 waiting: engine_gauge("smg_engine_waiting_requests", labels, &role),
+                waiting_uncached_tokens: engine_gauge(
+                    "smg_engine_waiting_uncached_tokens",
+                    labels,
+                    &role,
+                ),
                 token_usage: engine_gauge("smg_engine_token_usage", labels, &role),
                 gen_throughput: engine_gauge("smg_engine_gen_throughput", labels, &role),
                 cache_hit_rate: engine_gauge("smg_engine_cache_hit_rate", labels, &role),
@@ -732,6 +738,10 @@ pub fn describe_series() {
     describe_gauge!(
         "smg_engine_waiting_requests",
         "Engine-reported waiting requests by worker, model, dp_rank, role"
+    );
+    describe_gauge!(
+        "smg_engine_waiting_uncached_tokens",
+        "Engine-reported prompt tokens of waiting requests not served from the prefix cache, by worker, model, dp_rank, role: 0 also where the engine does not report them"
     );
     describe_gauge!(
         "smg_engine_token_usage",
@@ -1529,6 +1539,7 @@ impl Metrics {
             let view = RankMetricsView {
                 num_running_reqs: agg.num_running_reqs,
                 num_waiting_reqs: agg.num_waiting_reqs,
+                num_waiting_uncached_tokens: agg.num_waiting_uncached_tokens,
                 token_usage: agg.token_usage,
                 gen_throughput: agg.gen_throughput,
                 cache_hit_rate: agg.cache_hit_rate,
@@ -1563,6 +1574,7 @@ impl Metrics {
         let view = RankMetricsView {
             num_running_reqs: i64::from(load.num_running_reqs),
             num_waiting_reqs: i64::from(load.num_waiting_reqs),
+            num_waiting_uncached_tokens: i64::from(load.num_waiting_uncached_tokens),
             token_usage: load.token_usage,
             gen_throughput: load.gen_throughput,
             cache_hit_rate: load.cache_hit_rate,
@@ -1628,6 +1640,8 @@ impl Metrics {
         });
         core.running.set(view.num_running_reqs as f64);
         core.waiting.set(view.num_waiting_reqs as f64);
+        core.waiting_uncached_tokens
+            .set(view.num_waiting_uncached_tokens as f64);
         core.token_usage.set(view.token_usage);
         core.gen_throughput.set(view.gen_throughput);
         core.cache_hit_rate.set(view.cache_hit_rate);
@@ -1776,6 +1790,7 @@ impl Metrics {
             for name in [
                 "smg_engine_running_requests",
                 "smg_engine_waiting_requests",
+                "smg_engine_waiting_uncached_tokens",
                 "smg_engine_token_usage",
                 "smg_engine_gen_throughput",
                 "smg_engine_cache_hit_rate",
@@ -1834,6 +1849,7 @@ impl Metrics {
 struct RankMetricsView<'a> {
     num_running_reqs: i64,
     num_waiting_reqs: i64,
+    num_waiting_uncached_tokens: i64,
     token_usage: f64,
     gen_throughput: f64,
     cache_hit_rate: f64,

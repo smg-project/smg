@@ -23,7 +23,7 @@ fn gauge_line<'a>(rendered: &'a str, name: &str, url: &str, rank: i32) -> Option
     })
 }
 
-fn assert_core_gauges(rendered: &str, url: &str, rank: i32, expected: [(&str, &str); 4]) {
+fn assert_core_gauges(rendered: &str, url: &str, rank: i32, expected: [(&str, &str); 5]) {
     for (name, suffix) in expected {
         let line = gauge_line(rendered, name, url, rank)
             .unwrap_or_else(|| panic!("missing {name} rank {rank}:\n{rendered}"));
@@ -63,6 +63,7 @@ async fn a_failed_poll_clears_engine_gauges_when_a_report_leaves_scoring() {
     for name in [
         "smg_engine_running_requests",
         "smg_engine_waiting_requests",
+        "smg_engine_waiting_uncached_tokens",
         "smg_engine_token_usage",
         "smg_engine_cache_hit_rate",
     ] {
@@ -81,9 +82,10 @@ async fn kept_report_holds_gauges_until_expiry_and_partial_push_restores_all_ran
     let worker = ready_worker("http://w:1", "m");
     registry.register(Arc::clone(&worker)).expect("registered");
 
-    let busy = PushedRecord::requests(4, 2)
+    let mut busy = PushedRecord::requests(4, 2)
         .token_usage(0.5)
         .cache_hit_rate(0.75);
+    busy.snapshot.num_waiting_uncached_tokens = 900;
     let kept_rendered = render_with_recorder(|| {
         monitor.apply_pushed_load(&worker, 0, &busy, Instant::now());
         monitor.apply_pushed_load(&worker, 3, &PushedRecord::requests(1, 0), Instant::now());
@@ -102,6 +104,7 @@ async fn kept_report_holds_gauges_until_expiry_and_partial_push_restores_all_ran
         [
             ("smg_engine_running_requests", " 4"),
             ("smg_engine_waiting_requests", " 2"),
+            ("smg_engine_waiting_uncached_tokens", " 900"),
             ("smg_engine_token_usage", " 0.5"),
             ("smg_engine_cache_hit_rate", " 0.75"),
         ],
@@ -126,6 +129,7 @@ async fn kept_report_holds_gauges_until_expiry_and_partial_push_restores_all_ran
             [
                 ("smg_engine_running_requests", " -1"),
                 ("smg_engine_waiting_requests", " -1"),
+                ("smg_engine_waiting_uncached_tokens", " -1"),
                 ("smg_engine_token_usage", " -1"),
                 ("smg_engine_cache_hit_rate", " -1"),
             ],
