@@ -1,4 +1,4 @@
-# Regression gate for `cargo bench -p smg --bench request_processing`, run by
+# Regression gate for `cargo bench -p smg-gateway-benches --bench request_processing`, run by
 # .github/workflows/benchmark-request-processing.yml on pull requests through scripts/bench_gate.py.
 #
 # The gate runs the four criterion groups behind the push-to-main job's `benchmark_summary` lines
@@ -33,7 +33,7 @@ filter = "^(json_serialization|json_deserialization|bootstrap_injection|full_rou
 # pull request has them (bench_gate.py build --sources-from), so a row added here cannot move the
 # gated rows through the binary's inlining (symphony.toml records the case). A new row goes to a
 # bench target of its own.
-sources = ["model_gateway/benches/request_processing.rs"]
+sources = ["model_gateway/benches/request_processing.rs", "model_gateway/benches/Cargo.toml"]
 
 [[gate]]
 pattern = "^(json_serialization|json_deserialization|bootstrap_injection|full_round_trip)/"

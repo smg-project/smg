@@ -12,6 +12,22 @@ fn blk(h: u64, c: ContentHash) -> StoredBlock {
     }
 }
 
+/// Leave exactly `slots` run ids to take.
+fn leave_slots(index: &ChainIndex, slots: u32) {
+    assert_eq!(index.stats().runs_free, 0);
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32 - slots, Ordering::Relaxed);
+}
+
+fn holds(index: &ChainIndex, worker: u32, content: ContentHash) -> bool {
+    index
+        .debug_blocks()
+        .iter()
+        .any(|&(holder, _, held, _)| holder == worker && held == content)
+}
+
 #[test]
 fn multi_run_removal_does_not_evict_unrelated_block_from_self_recycled_run() {
     let ca = content(701, 0);
@@ -144,11 +160,7 @@ fn multi_run_removal_reclaims_vacated_leaf_before_split_at_full_slab() {
     index
         .apply_stored(w, &[blk(3, cc), blk(4, cd)], None, &mut map)
         .expect("R2");
-    assert_eq!(index.stats().runs_free, 0);
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    leave_slots(&index, 0);
     index.apply_removed(w, &[SequenceHash(2), SequenceHash(3)], &mut map);
     assert_eq!(index.worker_block_count(w), 1);
     assert_eq!(map.len(), 1);
@@ -164,10 +176,7 @@ fn multi_run_removal_reclaims_vacated_leaf_before_split_at_full_slab() {
     no_leaf
         .apply_stored(wn, &[blk(3, cc), blk(4, cd)], None, &mut mn)
         .expect("CD");
-    no_leaf
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    leave_slots(&no_leaf, 0);
     no_leaf.apply_removed(wn, &[SequenceHash(1), SequenceHash(3)], &mut mn);
     assert_eq!(no_leaf.worker_block_count(wn), 0);
     assert!(mn.is_empty());
@@ -198,10 +207,7 @@ fn multi_run_removal_reclaims_vacated_leaf_before_split_at_full_slab() {
     fwd.apply_removed(vf, &[SequenceHash(20)], &mut mvf);
     fwd.apply_removed(vf, &[SequenceHash(22)], &mut mvf);
     fwd.apply_removed(vf, &[SequenceHash(23), SequenceHash(24)], &mut mvf);
-    assert_eq!(fwd.stats().runs_free, 0);
-    fwd.slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    leave_slots(&fwd, 0);
     // wf removes cb (hole in R2 -> needs split) and cd,ce (vacates leaf R3) via stale R1 refs.
     fwd.apply_removed(
         wf,
@@ -256,11 +262,7 @@ fn four_thread_full_slab_move_with_concurrent_split_never_clears_worker() {
         index
             .apply_stored(u, &[blk(201, ca), blk(202, cb)], None, &mut mu)
             .expect("U AB");
-        assert_eq!(index.stats().runs_free, 0);
-        index
-            .slab
-            .next
-            .store((RUN_DIR * RUN_CHUNK) as u32 - 1, Ordering::Relaxed);
+        leave_slots(&index, 1);
 
         let barrier = Arc::new(Barrier::new(4));
         let spin = (trial % 32) * 8;
@@ -358,4 +360,322 @@ fn hop_returns_here_for_live_prefix_offsets_without_scanning_forwards() {
     index.apply_stored(w, &moved, None, &mut map).expect("move");
     reference.apply_stored(w, &moved, None).expect("ref move");
     assert_eq!(index.debug_blocks(), reference.blocks());
+}
+
+#[test]
+fn deferral_along_a_forwarding_chain_retains_linear_memory() {
+    let n = 256usize;
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let v = index.intern_worker("v").expect("v");
+    let (mut mw, mut mv) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<StoredBlock> = (0..2 * n)
+        .map(|i| blk(1_000 + i as u64, content(706, i)))
+        .collect();
+    index.apply_stored(w, &chain, None, &mut mw).expect("w");
+    // `v` cuts the chain into `n` runs of two, each reached from the one before it.
+    let v_blk = |i: usize| blk(5_000 + i as u64, content(706, i));
+    index
+        .apply_stored(v, &[v_blk(0)], None, &mut mv)
+        .expect("v head");
+    for at in (0..2 * n - 2).step_by(2) {
+        let parent = Some(v_blk(at).seq_hash);
+        index
+            .apply_stored(v, &[v_blk(at + 1), v_blk(at + 2)], parent, &mut mv)
+            .expect("v next");
+        let passed = [v_blk(at).seq_hash, v_blk(at + 1).seq_hash];
+        index.apply_removed(v, &passed, &mut mv);
+    }
+    assert_eq!(index.stats().runs_live, n);
+    leave_slots(&index, 0);
+
+    let head = mw.get(chain[0].seq_hash).expect("head").run;
+    let generation = index.slab.run(head).generation();
+    let mut offsets: Vec<u32> = (0..2 * n as u32).step_by(2).collect();
+    let (mut work, mut freed) = (RemovalWork::default(), FreedRuns::Empty);
+    assert!(!index.remove_from_run(
+        w,
+        head,
+        Some(generation),
+        &mut offsets,
+        &mut work,
+        &mut freed
+    ));
+    assert!(!index.drain_forwarded(w, &mut work, &mut freed));
+    assert!(work.holes == Holes::Defer);
+    assert_eq!(work.deferred.len(), n);
+    assert!(work.deferred.iter().all(|removal| removal.offsets == [0]));
+    let retained: usize = work
+        .deferred
+        .iter()
+        .map(|removal| removal.offsets.capacity())
+        .sum();
+    assert_eq!(retained, n);
+}
+
+#[test]
+fn deferral_after_an_applied_higher_range_does_not_reapply_it() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut reference = ReferenceIndexer::new();
+    let leaf = [blk(2, content(707, 0))];
+    let chain: Vec<StoredBlock> = (0..5)
+        .map(|i| blk(30 + i as u64, content(707, 1 + i)))
+        .collect();
+    for blocks in [&leaf[..], &chain] {
+        index.apply_stored(w, blocks, None, &mut map).expect("w");
+        reference.apply_stored(w, blocks, None).expect("ref");
+    }
+    // The split after offset 3 takes the one slot; the split after offset 1 waits for the leaf.
+    leave_slots(&index, 1);
+    let removed = [2, 31, 33].map(SequenceHash);
+    index.apply_removed(w, &removed, &mut map);
+    reference.apply_removed(w, &removed);
+    assert_eq!(index.worker_block_count(w), 3);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+}
+
+#[test]
+fn deferral_after_an_applied_higher_range_keeps_only_the_offsets_below_it() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let chain: Vec<StoredBlock> = (0..6).map(|i| blk(1 + i as u64, content(717, i))).collect();
+    index.apply_stored(w, &chain, None, &mut map).expect("w");
+    let run = map.get(chain[0].seq_hash).expect("run").run;
+    let generation = Some(index.slab.run(run).generation());
+    // Offset 4 takes the one slot; the split after offset 2 is refused.
+    leave_slots(&index, 1);
+    let (mut work, mut freed) = (RemovalWork::default(), FreedRuns::Empty);
+    let mut offsets = vec![1, 2, 4];
+    assert!(!index.remove_from_run(w, run, generation, &mut offsets, &mut work, &mut freed));
+    assert_eq!(index.worker_block_count(w), 5);
+    assert_eq!(work.deferred.len(), 1);
+    assert_eq!(work.deferred[0].offsets, [1, 2]);
+}
+
+/// `w` holds `[A, B, C, D]` and a one-block leaf. It maps one of B and C straight to `[B, C, D]`,
+/// and the other still forwards there through `[A]`.
+fn split_chain_and_leaf(
+    index: &ChainIndex,
+    leaf_first: bool,
+    maps_c: bool,
+    [ca, cb, cc, cd, leaf]: [ContentHash; 5],
+) -> (u32, ChainBlockMap) {
+    let w = index.intern_worker("w").expect("w");
+    let v = index.intern_worker("v").expect("v");
+    let (mut mw, mut mv) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain = [blk(1, ca), blk(2, cb), blk(3, cc), blk(4, cd)];
+    let leaf = [blk(90, leaf)];
+    let order = if leaf_first {
+        [&leaf[..], &chain]
+    } else {
+        [&chain[..], &leaf]
+    };
+    for blocks in order {
+        index.apply_stored(w, blocks, None, &mut mw).expect("w");
+    }
+    let v_chain = [blk(11, ca), blk(12, cb), blk(13, cc), blk(14, cd)];
+    index.apply_stored(v, &v_chain, None, &mut mv).expect("v");
+    index.apply_removed(v, &[SequenceHash(11)], &mut mv);
+    let (replayed, parent) = if maps_c {
+        (blk(4, cd), SequenceHash(3))
+    } else {
+        (blk(2, cb), SequenceHash(1))
+    };
+    index
+        .apply_stored(w, &[replayed], Some(parent), &mut mw)
+        .expect("replay");
+    (w, mw)
+}
+
+#[test]
+fn deferred_removals_of_one_range_share_one_slot() {
+    let contents = [0, 1, 2, 3, 4].map(|i| content(708, i));
+    // The leaf is reclaimed after both removals are deferred, or between them; either block of the
+    // range is deferred first.
+    for (leaf_first, maps_c) in [(true, true), (true, false), (false, true), (false, false)] {
+        let index = ChainIndex::with_max_workers(8);
+        let (w, mut map) = split_chain_and_leaf(&index, leaf_first, maps_c, contents);
+        leave_slots(&index, 0);
+        index.apply_removed(w, &[3, 2, 90].map(SequenceHash), &mut map);
+        let case = format!("leaf_first={leaf_first} maps_c={maps_c}");
+        assert_eq!(index.worker_block_count(w), 2, "{case}");
+        assert!(holds(&index, w, contents[0]) && holds(&index, w, contents[3]));
+
+        // The same range takes no more than the last free slot where the batch reclaims none.
+        let index = ChainIndex::with_max_workers(8);
+        let (w, mut map) = split_chain_and_leaf(&index, leaf_first, maps_c, contents);
+        leave_slots(&index, 1);
+        index.apply_removed(w, &[3, 2].map(SequenceHash), &mut map);
+        assert_eq!(index.worker_block_count(w), 3, "{case}");
+    }
+}
+
+#[test]
+fn a_batch_merges_its_ranges_before_any_split_only_in_the_last_chunk_of_runs() {
+    let contents = [0, 1, 2, 3, 4].map(|i| content(716, i));
+    let chunk = RUN_CHUNK as u32;
+    for (slots, splits) in [(chunk + 1, 2), (chunk, 1)] {
+        let index = ChainIndex::with_max_workers(8);
+        let (w, mut map) = split_chain_and_leaf(&index, true, false, contents);
+        leave_slots(&index, slots);
+        let before = index.splits_hole.load(Ordering::Relaxed);
+        index.apply_removed(w, &[3, 2].map(SequenceHash), &mut map);
+        assert_eq!(index.worker_block_count(w), 3);
+        assert_eq!(index.splits_hole.load(Ordering::Relaxed) - before, splits);
+    }
+}
+
+#[test]
+fn deferred_removals_reclaim_a_run_they_vacate_together_before_any_split() {
+    let [ca, cb, cc, cx, cy] = [0, 1, 2, 3, 4].map(|i| content(709, i));
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let v = index.intern_worker("v").expect("v");
+    let (mut mw, mut mv) = (ChainBlockMap::default(), ChainBlockMap::default());
+    index
+        .apply_stored(w, &[blk(1, ca), blk(2, cb), blk(3, cc)], None, &mut mw)
+        .expect("ABC");
+    index
+        .apply_stored(v, &[blk(11, ca)], None, &mut mv)
+        .expect("v A");
+    index
+        .apply_stored(v, &[blk(12, cb)], Some(SequenceHash(11)), &mut mv)
+        .expect("v B");
+    index.apply_removed(v, &[SequenceHash(11)], &mut mv);
+    index.apply_removed(v, &[SequenceHash(12)], &mut mv);
+    // B maps straight to `[B, C]`, C forwards there: B is deferred before C leaves it alone.
+    index
+        .apply_stored(w, &[blk(2, cb)], Some(SequenceHash(1)), &mut mw)
+        .expect("replay B under A");
+    index
+        .apply_stored(w, &[blk(20, cx), blk(21, cy)], None, &mut mw)
+        .expect("XY");
+    leave_slots(&index, 0);
+    index.apply_removed(w, &[2, 3, 20].map(SequenceHash), &mut mw);
+    assert_eq!(index.worker_block_count(w), 2);
+    assert!(holds(&index, w, ca) && holds(&index, w, cy));
+}
+
+#[test]
+fn drain_deferred_keeps_forwarded_removals_already_pending() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let one = [blk(1, content(718, 0)), blk(2, content(718, 1))];
+    let two = [blk(3, content(719, 0)), blk(4, content(719, 1))];
+    for run in [&one, &two] {
+        index.apply_stored(w, run, None, &mut map).expect("w");
+    }
+    let removal = |block: &StoredBlock| {
+        let at = map.get(block.seq_hash).expect("mapped");
+        Removal {
+            run: at.run,
+            generation: Some(index.slab.run(at.run).generation()),
+            offsets: vec![at.offset],
+        }
+    };
+    let mut work = RemovalWork {
+        forwarded: vec![removal(&one[1])],
+        deferred: vec![removal(&two[1])],
+        ..RemovalWork::default()
+    };
+    assert!(!index.drain_deferred(w, &mut work, &mut FreedRuns::Empty));
+    assert_eq!(index.worker_block_count(w), 2);
+    assert!(holds(&index, w, one[0].content_hash) && holds(&index, w, two[0].content_hash));
+}
+
+#[test]
+fn prefix_holder_splits_leave_the_reclaimed_slots_to_deferred_removals() {
+    let part = |stream: u64, i: usize| blk(10 * stream + i as u64, content(stream, i));
+    let index = ChainIndex::with_max_workers(32);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    // `low`, two leaves, `middle` and `high`: a batch visits them from the last to the first.
+    let low = [part(711, 0), part(711, 1)];
+    let leaves = [[part(712, 0)], [part(713, 0)]];
+    let middle = [part(714, 0), part(714, 1)];
+    let high = [part(715, 0), part(715, 1), part(715, 2)];
+    for run in [&low[..], &leaves[0], &leaves[1], &middle, &high] {
+        index.apply_stored(w, run, None, &mut map).expect("w");
+    }
+    for holder in 0..PARTIAL_CAP {
+        let holder = index.intern_worker(&format!("h{holder}")).expect("h");
+        let mut held = ChainBlockMap::default();
+        for run in [&low[..1], &high[..1]] {
+            index.apply_stored(holder, run, None, &mut held).expect("h");
+        }
+    }
+    // Every block of `low` stays held, so cutting it takes a slot.
+    let whole = index.intern_worker("whole").expect("whole");
+    index
+        .apply_stored(whole, &low, None, &mut ChainBlockMap::default())
+        .expect("whole");
+    leave_slots(&index, 0);
+    // `w` becomes one prefix holder too many of `low` while the holes in `high` and `middle` wait,
+    // and of `high` before the hole in `middle` is cut.
+    let removed = [&low[1], &leaves[0][0], &leaves[1][0], &middle[0], &high[1]];
+    index.apply_removed(w, &removed.map(|block| block.seq_hash), &mut map);
+    assert_eq!(index.worker_block_count(w), 4);
+    for kept in [&low[0], &middle[1], &high[0], &high[2]] {
+        assert!(holds(&index, w, kept.content_hash));
+    }
+}
+
+#[test]
+fn four_thread_deferred_removals_of_one_range_share_one_slot() {
+    let contents = [0, 1, 2, 3, 4].map(|i| content(710, i));
+    let [ca, cb, cc, cd, leaf] = contents;
+    let (ce, cf) = (content(710, 5), content(710, 6));
+    for trial in 0..300usize {
+        let index = ChainIndex::with_max_workers(8);
+        let (w, mut mw) = split_chain_and_leaf(&index, trial % 2 == 0, trial % 4 < 2, contents);
+        let u = index.intern_worker("u").expect("u");
+        let x = index.intern_worker("x").expect("x");
+        let (mut mu, mut mx) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let u_chain = [blk(21, ca), blk(22, cb), blk(23, cc)];
+        let x_chain = [blk(31, ce), blk(32, cf)];
+        index.apply_stored(u, &u_chain, None, &mut mu).expect("u");
+        index.apply_stored(x, &x_chain, None, &mut mx).expect("x");
+        // In every third trial `x` races `w` for a slot; in the others only the leaf's is left.
+        let races = trial % 3 == 0;
+        leave_slots(&index, u32::from(races));
+
+        let barrier = Barrier::new(4);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..(trial % 32) * 8 {
+                    std::hint::spin_loop();
+                }
+                if races {
+                    index.apply_removed(x, &[SequenceHash(31)], &mut mx);
+                } else {
+                    index.apply_stored(x, &x_chain, None, &mut mx).expect("x");
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..8 {
+                    let _ = index.find_matches(&[ca, cb, cc, cd], false);
+                    let _ = index.find_matches(&[leaf], false);
+                }
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..4 {
+                    index.apply_stored(u, &u_chain, None, &mut mu).expect("u");
+                }
+            });
+            barrier.wait();
+            index.apply_removed(w, &[3, 2, 90].map(SequenceHash), &mut mw);
+        });
+        assert_eq!(index.worker_block_count(w), 2, "trial={trial}");
+        assert!(
+            holds(&index, w, ca) && holds(&index, w, cd),
+            "trial={trial}"
+        );
+    }
 }

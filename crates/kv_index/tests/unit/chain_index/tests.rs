@@ -4083,7 +4083,7 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
     let live_gen = index.slab.run(run_id).generation();
 
-    let mut work = RemovalWork::new(false);
+    let mut work = RemovalWork::default();
     let mut freed = FreedRuns::Empty;
     let mut wrong_gen_offsets = vec![0];
     assert!(!index.remove_from_run(
@@ -5714,6 +5714,7 @@ fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
         std::mem::offset_of!(ChainIndex, worker_to_id) / pad,
         std::mem::offset_of!(ChainIndex, ids_reused) / pad,
         std::mem::offset_of!(ChainIndex, root_nonempty) / pad,
+        std::mem::offset_of!(ChainIndex, shared_nonempty) / pad,
         (arena_base + std::mem::offset_of!(WordArena, dir)) / pad,
         (arena_base + std::mem::offset_of!(WordArena, free_arrays)) / pad,
         (arena_base + std::mem::offset_of!(WordArena, free_tables)) / pad,
@@ -5750,6 +5751,25 @@ fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
     assert_eq!(align_of::<CachePadded<WorkerCounters>>(), pad);
     assert_eq!(size_of::<CachePadded<AtomicU64>>(), pad);
     assert_eq!(align_of::<CachePadded<AtomicU64>>(), pad);
+}
+
+#[test]
+fn clear_stripe_bit_reports_real_transitions_only() {
+    let mask = 1u64 << 3;
+    let stripe = AtomicU64::new(mask);
+    assert!(ChainIndex::clear_stripe_bit(&stripe, mask));
+    assert_eq!(stripe.load(Ordering::SeqCst), 0);
+    assert!(!ChainIndex::clear_stripe_bit(&stripe, mask));
+
+    // Bit `mask` clear while sequence counter and a sibling stripe bit are set.
+    let sibling = ROOT_NONEMPTY_SEQ | (mask << 1);
+    stripe.store(sibling, Ordering::SeqCst);
+    assert!(!ChainIndex::clear_stripe_bit(&stripe, mask));
+    assert_eq!(stripe.load(Ordering::SeqCst), sibling);
+
+    stripe.store(sibling | mask, Ordering::SeqCst);
+    assert!(ChainIndex::clear_stripe_bit(&stripe, mask));
+    assert_eq!(stripe.load(Ordering::SeqCst), sibling);
 }
 
 #[test]

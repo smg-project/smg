@@ -141,6 +141,8 @@ const TOMB: u64 = u64::MAX;
 const RUN_CHUNK_BITS: u32 = 10;
 const RUN_CHUNK: usize = 1 << RUN_CHUNK_BITS;
 const RUN_DIR: usize = 1 << 16;
+/// With this many runs allocated only the last chunk is left: a removal batch saves its splits.
+const RUNS_NEAR_CAP: usize = (RUN_DIR - 1) * RUN_CHUNK;
 const WORD_CHUNK_BITS: u32 = 20;
 const WORD_CHUNK: usize = 1 << WORD_CHUNK_BITS;
 const WORD_DIR: usize = 1 << 12;
@@ -151,6 +153,7 @@ const ARRAY_FIT_SPAN: usize = 4;
 const MIN_TABLE_SLOTS: usize = 2;
 const TABLE_CLASSES: usize = 27;
 const MAX_WORDS: usize = 16;
+pub(crate) const DEFAULT_MAX_WORKERS: usize = 256;
 const MAX_PARTIAL: usize = MAX_WORDS * 64;
 const PARTIAL_CAP: usize = 16;
 
@@ -207,6 +210,8 @@ struct WorkerRegistry {
     free: Vec<u32>,
 }
 
+pub(crate) type SharedNonempty = CachePadded<AtomicUsize>;
+
 /// `blocks` is this worker's own count; `distinct` and `runs_died` track acting-lane deltas and
 /// carry across id reuse, so only sums across workers are meaningful.
 #[derive(Default)]
@@ -232,6 +237,8 @@ pub struct ChainIndex {
     ids_reused: AtomicU64,
     /// Stripes of 32 root shards: low 32 bits are occupancy, high 32 bits count 0->1 transitions.
     root_nonempty: Box<[CachePadded<AtomicU64>; ROOT_NONEMPTY_WORDS]>,
+    /// Shared across a `ShardedChainIndex` (`None` standalone): counts non-empty root shards.
+    shared_nonempty: Option<Arc<SharedNonempty>>,
     registry: CachePadded<Mutex<WorkerRegistry>>,
     engine_conflicts: AtomicUsize,
     cap_refusals: AtomicUsize,
@@ -408,26 +415,26 @@ struct Removal {
     offsets: Vec<u32>,
 }
 
+/// What a removal does with a range that only a split can cut out of its run.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Holes {
+    #[default]
+    SplitOrDefer,
+    Defer,
+    SplitOrForget,
+}
+
+#[derive(Default)]
 struct RemovalWork {
     forwarded: Vec<Removal>,
     deferred: Vec<Removal>,
-    allow_defer: bool,
-}
-
-impl RemovalWork {
-    fn new(allow_defer: bool) -> Self {
-        Self {
-            forwarded: Vec::new(),
-            deferred: Vec::new(),
-            allow_defer,
-        }
-    }
+    holes: Holes,
 }
 
 impl ChainIndex {
     /// An index for up to 256 workers.
     pub fn new() -> Self {
-        Self::with_max_workers(256)
+        Self::with_max_workers(DEFAULT_MAX_WORKERS)
     }
 
     #[cfg(test)]
@@ -435,8 +442,20 @@ impl ChainIndex {
         self.arena.cap_words = words;
     }
 
+    #[cfg(test)]
+    pub(crate) fn nonempty_root_count(&self) -> usize {
+        self.root_nonempty
+            .iter()
+            .map(|word| (word.load(Ordering::SeqCst) as u32).count_ones() as usize)
+            .sum()
+    }
+
     /// An index for up to `max_workers` interned workers (at most 1024).
     pub fn with_max_workers(max_workers: usize) -> Self {
+        Self::with_nonempty(max_workers, None)
+    }
+
+    pub(crate) fn with_nonempty(max_workers: usize, nonempty: Option<Arc<SharedNonempty>>) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
@@ -460,6 +479,7 @@ impl ChainIndex {
             worker_to_id: DashMap::with_hasher(FxBuildHasher),
             ids_reused: AtomicU64::new(0),
             root_nonempty: Box::new(std::array::from_fn(|_| CachePadded::new(AtomicU64::new(0)))),
+            shared_nonempty: nonempty,
             registry: CachePadded::new(Mutex::new(WorkerRegistry::default())),
             engine_conflicts: AtomicUsize::new(0),
             cap_refusals: AtomicUsize::new(0),
@@ -828,6 +848,10 @@ impl ChainIndex {
                         );
                         let prev = stripe.fetch_add(ROOT_NONEMPTY_SEQ + mask, Ordering::SeqCst);
                         debug_assert_eq!(prev & mask, 0, "root stripe bit already set");
+                        if let Some(shared) = &self.shared_nonempty {
+                            // Before `end_update`: Release orders `begin_update` for weak memory.
+                            shared.fetch_add(1, Ordering::Release);
+                        }
                         run.end_update();
                         return Ok(None);
                     }
@@ -873,6 +897,10 @@ impl ChainIndex {
         }
     }
 
+    fn clear_stripe_bit(stripe: &AtomicU64, mask: u64) -> bool {
+        (stripe.fetch_and(!mask, Ordering::SeqCst) & mask) != 0
+    }
+
     fn unlink_child(&self, run_id: u32, run: &Run, writer: &RunWriter, child: u32) {
         let table = run.children.load(Ordering::Relaxed);
         if table == NONE {
@@ -883,8 +911,15 @@ impl ChainIndex {
                     run.begin_update();
                     root.single_key.store(0, Ordering::Relaxed);
                     root.single_val.store(0, Ordering::Relaxed);
-                    stripe.fetch_and(!mask, Ordering::SeqCst);
+                    let was_set = Self::clear_stripe_bit(stripe, mask);
+                    debug_assert!(was_set, "root stripe bit already clear");
                     run.end_update();
+                    if was_set {
+                        if let Some(shared) = &self.shared_nonempty {
+                            // After `end_update`: Release pairs with `is_empty` Acquire on weak memory.
+                            shared.fetch_sub(1, Ordering::Release);
+                        }
+                    }
                 }
             }
             return;
@@ -901,10 +936,17 @@ impl ChainIndex {
             writer.wait_inflight();
             if self.arena.word(table + 1).load(Ordering::Relaxed) == 0 {
                 run.children.store(NONE, Ordering::Relaxed);
-                if let Some((stripe, mask)) = root_bit {
-                    stripe.fetch_and(!mask, Ordering::SeqCst);
-                }
+                let was_set = root_bit.is_some_and(|(stripe, mask)| {
+                    let set = Self::clear_stripe_bit(stripe, mask);
+                    debug_assert!(set, "root stripe bit already clear");
+                    set
+                });
                 run.end_update();
+                if was_set {
+                    if let Some(shared) = &self.shared_nonempty {
+                        shared.fetch_sub(1, Ordering::Release);
+                    }
+                }
                 self.arena.free_table(table);
             } else {
                 run.end_update();
@@ -2028,7 +2070,7 @@ impl ChainIndex {
 
     /// Forget the named blocks of `worker`; unknown hashes are ignored.
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len());
+        let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len().min(map.len()));
         map.remove_all(hashes, |at| refs.push(at));
         if self.apply_removals(worker, refs) {
             self.apply_cleared(worker, map);
@@ -2050,9 +2092,7 @@ impl ChainIndex {
             let generation = if run == GONE {
                 0
             } else {
-                let target = self.slab.run(run);
-                prefetch_read(std::ptr::from_ref(target));
-                target.generation()
+                self.slab.run(run).generation()
             };
             let (same, next) = if tail.last().is_none_or(|at| at.run == run) {
                 (tail, &[][..])
@@ -2064,7 +2104,11 @@ impl ChainIndex {
             rest = next;
         }
         let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
-        let mut work = RemovalWork::new(true);
+        let mut work = RemovalWork::default();
+        if self.slab.allocated() >= RUNS_NEAR_CAP {
+            // Blocks next to each other can arrive through different runs: merged, they take one split.
+            work.holes = Holes::Defer;
+        }
         let mut freed = FreedRuns::Empty;
         let mut forgot = false;
         for &(first, generation, same) in groups.as_slice().iter().rev() {
@@ -2090,12 +2134,29 @@ impl ChainIndex {
         forgot
     }
 
+    /// Retry the deferred removals, merged by run: the first round reclaims every run they vacate
+    /// together, the second makes one split for each range that still needs it.
     #[cold]
     #[inline(never)]
     fn drain_deferred(&self, worker: u32, work: &mut RemovalWork, freed: &mut FreedRuns) -> bool {
-        work.allow_defer = false;
-        work.forwarded = std::mem::take(&mut work.deferred);
-        self.drain_forwarded(worker, work, freed)
+        let mut forgot = false;
+        for holes in [Holes::Defer, Holes::SplitOrForget] {
+            work.holes = holes;
+            work.deferred
+                .sort_unstable_by_key(|removal| (removal.run, removal.generation));
+            for removal in work.deferred.drain(..) {
+                match work.forwarded.last_mut() {
+                    Some(last)
+                        if (last.run, last.generation) == (removal.run, removal.generation) =>
+                    {
+                        last.offsets.extend(removal.offsets);
+                    }
+                    _ => work.forwarded.push(removal),
+                }
+            }
+            forgot |= self.drain_forwarded(worker, work, freed);
+        }
+        forgot
     }
 
     #[cold]
@@ -2151,15 +2212,25 @@ impl ChainIndex {
         if current.held(state.len) == 0 {
             return false;
         }
-        let (forgot, has_holders) = self.remove_ranges(
-            worker, run_id, state, current, &mut meta, offsets, generation, work,
+        let ranges = self.remove_ranges(
+            worker, run_id, state, current, &mut meta, offsets, work.holes,
         );
+        let (forgot, has_holders) = match ranges {
+            Ok(removed) => removed,
+            Err(through) => {
+                // Until the retry merges ranges by run, no split may take a slot this batch reclaims.
+                work.holes = Holes::Defer;
+                defer_removal(&mut work.deferred, run_id, generation, offsets, through);
+                return false;
+            }
+        };
         if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(worker, run_id, meta, freed);
         }
         forgot
     }
 
+    /// `Err` holds the last offset of the first range left to a retry; those above it are removed.
     #[expect(clippy::too_many_arguments)]
     fn remove_ranges(
         &self,
@@ -2168,26 +2239,13 @@ impl ChainIndex {
         state: RunState<'_>,
         current: Holding,
         meta: &mut RunMeta,
-        offsets: &mut Vec<u32>,
-        generation: Option<u32>,
-        work: &mut RemovalWork,
-    ) -> (bool, bool) {
-        offsets.sort_unstable();
+        offsets: &mut [u32],
+        holes: Holes,
+    ) -> Result<(bool, bool), u32> {
         let mut held = current.held(state.len);
         // Contiguous ranges, highest first, so earlier ranges keep their offsets after the splits
         // a later range causes.
-        // Sorted offsets: stop at `held`; `offset <= *high + 1` absorbs repeats too.
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for &offset in &*offsets {
-            let offset = offset as usize;
-            if offset >= held {
-                break;
-            }
-            match ranges.last_mut() {
-                Some((_, high)) if offset <= *high + 1 => *high = offset,
-                _ => ranges.push((offset, offset)),
-            }
-        }
+        let ranges = removal_ranges(offsets, held);
         let mut forgot = false;
         let mut has_holders = true;
         let mut live_partials = state.partials;
@@ -2195,15 +2253,14 @@ impl ChainIndex {
         for (low, high) in ranges.into_iter().rev() {
             let mut end = high + 1;
             if end < held {
-                if self.split_locked(run_id, meta, end).is_ok() {
+                if holes != Holes::Defer && self.split_locked(run_id, meta, end).is_ok() {
                     self.count_split(SplitCause::Hole);
                     known = None;
-                } else if work.allow_defer {
-                    defer_removal(&mut work.deferred, run_id, generation, offsets);
-                    return (forgot, true);
-                } else {
+                } else if holes == Holes::SplitOrForget {
                     end = held;
                     forgot = true;
+                } else {
+                    return Err(high as u32);
                 }
             }
             let (cur_state, cur_holding) = match known.take() {
@@ -2230,8 +2287,11 @@ impl ChainIndex {
                 break;
             }
         }
-        self.cap_prefix_holders(run_id, state.run, meta, live_partials);
-        (forgot, has_holders)
+        // This split only bounds the cost of a lookup: it takes no slot a deferred range waits for.
+        if holes == Holes::SplitOrDefer {
+            self.cap_prefix_holders(run_id, state.run, meta, live_partials);
+        }
+        Ok((forgot, has_holders))
     }
 
     /// Forget every block of `worker` (the engine cleared its cache); the map is emptied.
@@ -2468,18 +2528,41 @@ impl ChainIndex {
     }
 }
 
+/// Out of line: inside `remove_ranges` its loop spills a register for every offset.
+#[inline(never)]
+fn removal_ranges(offsets: &mut [u32], held: usize) -> Vec<(usize, usize)> {
+    offsets.sort_unstable();
+    // Sorted offsets: stop at `held`; `offset <= *high + 1` absorbs repeats too.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &offset in &*offsets {
+        let offset = offset as usize;
+        if offset >= held {
+            break;
+        }
+        match ranges.last_mut() {
+            Some((_, high)) if offset <= *high + 1 => *high = offset,
+            _ => ranges.push((offset, offset)),
+        }
+    }
+    ranges
+}
+
 #[cold]
 #[inline(never)]
 fn defer_removal(
     deferred: &mut Vec<Removal>,
     run: u32,
     generation: Option<u32>,
-    offsets: &mut Vec<u32>,
+    offsets: &[u32],
+    through: u32,
 ) {
+    // A copy, not the caller's vector: along a forwarding chain each run would keep the capacity
+    // of every offset that passed through it.
+    let count = offsets.partition_point(|&offset| offset <= through);
     deferred.push(Removal {
         run,
         generation,
-        offsets: std::mem::take(offsets),
+        offsets: offsets[..count].to_vec(),
     });
 }
 

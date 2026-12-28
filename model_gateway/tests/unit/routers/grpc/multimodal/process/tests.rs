@@ -1695,6 +1695,18 @@ fn prepared_video_part_propagates_timestamps_to_compact_sglang_batches() {
         5.0 / 2.7,
     ));
 
+    let glm_sampled_clip = Arc::new(
+        VideoClip::new(
+            frames.clone(),
+            Bytes::from_static(b"clip-glm"),
+            VideoSource::InlineBytes,
+            "video-hash-glm".to_string(),
+        )
+        .with_sampling(Some(VideoSamplingInfo {
+            source_fps: 4.0,
+            frame_indices: vec![0, 2, 4, 6],
+        })),
+    );
     let qwen3_tokens: &[(&str, u32)] = &[
         ("<|image_pad|>", 32000),
         ("<|vision_start|>", 32001),
@@ -1761,6 +1773,28 @@ fn prepared_video_part_propagates_timestamps_to_compact_sglang_batches() {
             expected_timestamps: Some(vec![Some(vec![0.0, 4.0 / 8.0]), None]),
             expected_placeholder_lengths: &[36, 36, 36, 36],
             expected_embedding_tokens: 144,
+        },
+        Case {
+            label: "glm5_next",
+            raw_config: serde_json::json!({
+                "model_type": "glm5_next",
+                "image_token_id": 32000,
+                "video_token_id": 32003
+            }),
+            tokens: &[
+                ("<|image|>", 32000),
+                ("<|begin_of_image|>", 32001),
+                ("<|end_of_image|>", 32002),
+                ("<|video|>", 32003),
+                ("seconds", 32005),
+            ],
+            clips: vec![
+                Arc::clone(&glm_sampled_clip),
+                Arc::clone(&rate_fallback_clip),
+            ],
+            expected_timestamps: Some(vec![Some(vec![0.0, 1.0]), Some(vec![0.0, 0.5])]),
+            expected_placeholder_lengths: &[9, 9, 9, 9],
+            expected_embedding_tokens: 36,
         },
         Case {
             label: "qwen2_5_vl",

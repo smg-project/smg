@@ -2248,6 +2248,39 @@ fn responses_to_chat_converts_plaintext_agent_message_and_rejects_encrypted() {
     assert_eq!(err.code(), "unsupported_content_part");
 }
 
+#[test]
+fn glm54_responses_conversion_refuses_effort_none_and_maps_other_levels() {
+    for model in ["zai-org/GLM-5.4", "org/GLM_LOOP"] {
+        let none_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        }))
+        .unwrap();
+        let err = responses_to_chat(&none_req).expect_err("GLM-5.4 must reject effort none");
+        assert_eq!(err.code(), "reasoning_effort_not_allowed", "{model}");
+        assert!(
+            err.to_string().contains("invalid reasoning.effort"),
+            "{model}: {err}"
+        );
+
+        for (effort, expected) in [("minimal", "low"), ("medium", "high"), ("xhigh", "max")] {
+            let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": model,
+                "input": "hi",
+                "reasoning": {"effort": effort}
+            }))
+            .unwrap();
+            let chat = responses_to_chat(&req).expect("mapped GLM-5.4 effort converts");
+            assert_eq!(
+                chat.reasoning_effort.as_deref(),
+                Some(expected),
+                "{model} {effort}"
+            );
+        }
+    }
+}
+
 fn tool_loop_requests(images: bool, part_bytes: usize, turns: usize) -> Vec<ResponsesRequest> {
     tool_loop_requests_with(false, images, part_bytes, turns)
 }
