@@ -106,16 +106,21 @@ fn sources_under(dir: &Path, found: &mut Vec<PathBuf>) {
 /// can lose a line that a parallel test meets first.
 #[test]
 fn every_unit_test_installs_its_subscriber_through_this_module() {
-    const INSTALLS: [&str; 6] = [
+    const INSTALLS: [&str; 7] = [
         "set_default(",
         "set_global_default(",
         "with_default(",
         "with_subscriber(",
         "try_init(",
         ".init()",
+        "fmt::init()",
     ];
     let installs = |line: &str| {
-        let code = line.split("//").next().unwrap_or_default();
+        // A comment starts the line or follows a space; the slashes of a URL do neither.
+        let code = line.trim_start().split(" //").next().unwrap_or_default();
+        if code.starts_with("//") {
+            return false;
+        }
         INSTALLS.iter().any(|install| {
             code.match_indices(install).any(|(at, _)| {
                 let before = code[..at].chars().next_back();
@@ -123,6 +128,17 @@ fn every_unit_test_installs_its_subscriber_through_this_module() {
             })
         })
     };
+    for (line, expected) in [
+        ("    tracing_subscriber::fmt::init();", true),
+        (
+            r#"probe("http://worker").with_subscriber(subscriber)"#,
+            true,
+        ),
+        ("    // by `set_default(subscriber)`", false),
+        ("let kept = 1; // not `try_init()`", false),
+    ] {
+        assert_eq!(installs(line), expected, "{line}");
+    }
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     let this_file = package.join("tests/unit/logs.rs");
     let mut sources = Vec::new();
