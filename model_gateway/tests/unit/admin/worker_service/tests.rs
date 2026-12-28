@@ -1621,7 +1621,7 @@ async fn a_late_patch_over_a_queued_post_still_blocks_a_duplicate_and_get_shows_
     assert!(held.set(Arc::clone(&queue)).is_ok());
     let service = WorkerService::new(Arc::clone(&registry), held, router_config);
 
-    let url = "grpc://10.0.0.52:8000";
+    let url = "grpc://user:secret@10.0.0.52:8000";
     register_worker(&registry, url, Some("m"));
     let old_id = registry.get_id_by_url(url).expect("live worker id");
 
@@ -1669,15 +1669,23 @@ async fn a_late_patch_over_a_queued_post_still_blocks_a_duplicate_and_get_shows_
         // Polled once: the queue is full, so a POST that is let in would wait here for good.
         let mut second_post = Box::pin(service.create_worker(worker_spec(url)));
         let answer = poll_fn(|cx| Poll::Ready(second_post.as_mut().poll(cx))).await;
+        let Poll::Ready(Err(refusal)) = answer else {
+            panic!("with {ranks} ranks, a second POST is let in over the queued one");
+        };
         assert!(
             matches!(
-                &answer,
-                Poll::Ready(Err(WorkerServiceError::CreateInProgress {
+                &refusal,
+                WorkerServiceError::CreateInProgress {
                     worker_id: Some(id),
                     ..
-                })) if *id == first_id
+                } if *id == first_id
             ),
-            "with {ranks} ranks, a second POST meets the queued one: {answer:?}"
+            "with {ranks} ranks, a second POST meets the queued one: {refusal:?}"
+        );
+        let said = refusal.to_string();
+        assert!(
+            said.contains("grpc://***@10.0.0.52:8000") && !said.contains("secret"),
+            "the refusal masks the address: {said}"
         );
     }
 

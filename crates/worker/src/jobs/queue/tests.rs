@@ -8,7 +8,6 @@ use dashmap::{mapref::one::Ref, try_result::TryResult};
 use super::*;
 use crate::{
     jobs::{WorkerJob, WorkerJobs, WorkerRegistrationMode},
-    test_support::WorkerRegistry,
     worker::WorkerSpec,
 };
 
@@ -826,6 +825,8 @@ async fn a_dropped_queue_ends_its_status_cleanup() {
 
 #[tokio::test]
 async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation() {
+    use crate::test_support::WorkerRegistry;
+
     struct ReservationHost {
         registry: Arc<WorkerRegistry>,
         retry_id: Mutex<Option<WorkerId>>,
@@ -1013,6 +1014,97 @@ async fn a_counted_registration_is_a_job_in_flight_without_a_status_entry() {
     .await
     .expect("the registration ended");
     drop(host);
+}
+
+#[tokio::test]
+async fn job_in_flight_sees_a_registration_that_takes_its_slot_during_the_read() {
+    let ScriptQueue {
+        host: _host, queue, ..
+    } = ScriptQueue::<WorkerJob>::new(false);
+    let url = "http://worker:8000";
+    assert!(!queue.job_in_flight(url));
+    assert!(queue.status_map.is_empty(), "the read leaves no entry");
+
+    // A PATCH's entry stands over a waiting registration. During the read the registration gets
+    // its slot, then the PATCH ends.
+    queue
+        .status_map
+        .insert(url.to_string(), JobStatus::processing("UpdateWorker", url));
+    let Entry::Occupied(patch) = queue.status_map.entry(url.to_string()) else {
+        panic!("the PATCH's entry");
+    };
+    let (seen, counted) = std::thread::scope(|scope| {
+        let read = scope.spawn(|| queue.job_in_flight(url));
+        std::thread::sleep(Duration::from_millis(100));
+        let counted = ActiveRegGuard::acquire(&queue.active_registrations, url);
+        patch.remove();
+        (read.join().unwrap(), counted)
+    });
+    assert!(seen, "a job was in flight all along");
+
+    // The entry stays locked while the count is read.
+    let failed = JobStatus::failed("UpdateWorker", url, "refused".to_string());
+    queue.status_map.insert(url.to_string(), failed);
+    let count = queue.active_registrations.get_mut(url).expect("counted");
+    let (locked, seen) = std::thread::scope(|scope| {
+        let read = scope.spawn(|| queue.job_in_flight(url));
+        let locked = wait_for_locked_status(&queue.status_map, url, &["failed"]);
+        drop(count);
+        (locked, read.join().unwrap())
+    });
+    assert!(locked.is_ok(), "the count is read apart: {locked:?}");
+    assert!(seen, "the counted registration is a job in flight");
+    drop(counted);
+    assert!(!queue.job_in_flight(url));
+}
+
+#[tokio::test]
+async fn a_registration_whose_job_panics_is_no_longer_counted() {
+    use futures::FutureExt;
+
+    struct Panics;
+    #[async_trait]
+    impl JobHost for Panics {
+        type Job = Work;
+        const NAME: &'static str = "Panics";
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            panic!("planted");
+        }
+    }
+
+    for kept_turn in [false, true] {
+        let host = Arc::new(Panics);
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+        let url = Work::Other("panics").key();
+        if kept_turn {
+            JobQueue::<Panics>::keep(&queue.kept, url, Work::Other("panics"));
+            let (counts, marks) = (&queue.active_registrations, &queue.cancelled_before_start);
+            let turn =
+                JobQueue::run_kept(url, &host, &queue.status_map, counts, &queue.kept, marks);
+            let ended = std::panic::AssertUnwindSafe(turn).catch_unwind().await;
+            assert!(ended.is_err(), "the panic leaves the kept turn");
+        } else {
+            queue.submit(Work::Other("panics")).await.unwrap();
+            assert!(queue.has_registration_in_flight(url));
+        }
+        let gone = async {
+            while queue.has_registration_in_flight(url) {
+                tokio::task::yield_now().await;
+            }
+        };
+        let gone = tokio::time::timeout(Duration::from_secs(5), gone).await;
+        assert!(gone.is_ok(), "still counted (kept turn: {kept_turn})");
+
+        // Its own entry blocks the URL still; under a late PATCH there is none.
+        assert!(!queue.claim_if_idle(&Work::Other("retry")));
+        queue.status_map.remove(url);
+        assert!(queue.claim_if_idle(&Work::Other("retry")));
+    }
 }
 
 struct CountAtFailure {
@@ -1513,237 +1605,4 @@ async fn retirement_when_host_dropped_drops_count_under_status_lock() {
         queue.get_status(&url).map(|s| s.status),
         Some("failed".to_string())
     );
-}
-
-/// Its own drop panics.
-struct Bomb;
-
-impl Drop for Bomb {
-    fn drop(&mut self) {
-        panic!("the payload's drop panics");
-    }
-}
-
-/// A job named "panics" waits for its release and panics; one named "bomb" panics at once with a
-/// payload that panics again when dropped.
-struct PanicHost {
-    registry: WorkerRegistry,
-    release: Mutex<Option<oneshot::Receiver<()>>>,
-    started: mpsc::UnboundedSender<(&'static str, Option<WorkerId>)>,
-}
-
-#[async_trait]
-impl JobHost for PanicHost {
-    type Job = Work;
-    const NAME: &'static str = "PanicHost";
-
-    fn mark_id(&self, job: &Work) -> Option<WorkerId> {
-        let registers = matches!(job, Work::Other(_));
-        registers
-            .then(|| self.registry.get_id_by_url_or_reservation(job.key()))
-            .flatten()
-    }
-
-    async fn execute(self: &Arc<Self>, job: &Work, _run: &JobRun<'_>) -> Result<String, String> {
-        let (Work::Other(name) | Work::Removal(name)) = job;
-        let id = self.registry.get_id_by_url_or_reservation(job.key());
-        self.started.send((*name, id)).unwrap();
-        match *name {
-            "panics" => {
-                let release = self.release.lock().unwrap().take();
-                release.expect("one job waits").await.unwrap();
-                panic!("planted");
-            }
-            "bomb" => std::panic::panic_any(Bomb),
-            _ => Ok("done".to_string()),
-        }
-    }
-
-    fn failed_with_id(&self, job: &Work, own_id: Option<&WorkerId>) {
-        if let Some(id) = own_id {
-            self.registry.release_reservation_if_id(job.key(), id);
-        }
-    }
-}
-
-struct PanicQueue {
-    host: Arc<PanicHost>,
-    queue: Arc<JobQueue<PanicHost>>,
-    started: mpsc::UnboundedReceiver<(&'static str, Option<WorkerId>)>,
-    release: oneshot::Sender<()>,
-}
-
-impl PanicQueue {
-    fn new() -> Self {
-        let (events, started) = mpsc::unbounded_channel();
-        let (release, released) = oneshot::channel();
-        let host = Arc::new(PanicHost {
-            registry: WorkerRegistry::new(),
-            release: Mutex::new(Some(released)),
-            started: events,
-        });
-        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
-        Self {
-            host,
-            queue,
-            started,
-            release,
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_removal_kept_behind_a_registration_that_panics_runs_before_a_retry() {
-    let PanicQueue {
-        host,
-        queue,
-        mut started,
-        release,
-    } = PanicQueue::new();
-    let url = Work::Other("panics").key();
-    let first_id = host.registry.reserve_id_for_url(url);
-    queue.submit(Work::Other("panics")).await.unwrap();
-    assert_eq!(next(&mut started).await, ("panics", Some(first_id.clone())));
-
-    // A late plain job takes the registration's entry and ends; then a `DELETE` comes.
-    let late = queue.submit_and_wait(Work::Removal("late"), Duration::from_secs(5));
-    late.await.expect("the plain job ended");
-    assert_eq!(next(&mut started).await.0, "late");
-    assert_eq!(
-        queue.submit_or_defer(Work::Removal("delete")).await,
-        Ok(false)
-    );
-
-    release.send(()).unwrap();
-    assert_eq!(
-        next(&mut started).await,
-        ("delete", None),
-        "the kept removal has its turn, and the id it names is given back"
-    );
-    let retry = Work::Other("retry");
-    assert!(queue.claim_if_idle(&retry), "the retry is admitted");
-    let retry_id = host.registry.reserve_id_for_url(url);
-    assert_ne!(retry_id, first_id, "the retry has an id of its own");
-    queue.submit_claimed(retry).await.unwrap();
-    assert_eq!(next(&mut started).await, ("retry", Some(retry_id)));
-}
-
-#[tokio::test]
-async fn a_registration_that_panics_ends_as_a_failed_one() {
-    for (kept_turn, deleted) in [(false, false), (false, true), (true, false), (true, true)] {
-        let case = format!("kept turn: {kept_turn}, deleted: {deleted}");
-        let PanicQueue {
-            host,
-            queue,
-            mut started,
-            release,
-        } = PanicQueue::new();
-        let add = Work::Other("panics");
-        let url = Work::Other("panics").key();
-        let id = host.registry.reserve_id_for_url(url);
-        let run = async {
-            if kept_turn {
-                JobQueue::<PanicHost>::keep(&queue.kept, url, add);
-                let (counts, marks) = (&queue.active_registrations, &queue.cancelled_before_start);
-                JobQueue::run_kept(url, &host, &queue.status_map, counts, &queue.kept, marks).await;
-            } else {
-                let outcome = queue.submit_and_wait(add, Duration::from_secs(5)).await;
-                assert!(
-                    matches!(&outcome, Err(JobOutcomeError::Failed(why)) if why.contains("panicked")),
-                    "{case}: the waiter is told: {outcome:?}"
-                );
-            }
-        };
-        let events = async {
-            assert_eq!(next(&mut started).await.0, "panics", "{case}");
-            if deleted {
-                queue.set_cancel_mark(&id);
-            }
-            assert_eq!(
-                queue.submit_or_defer(Work::Removal("after")).await,
-                Ok(false),
-                "{case}"
-            );
-            release.send(()).unwrap();
-            assert_eq!(
-                next(&mut started).await,
-                ("after", None),
-                "{case}: the kept job has its turn, with the id given back"
-            );
-        };
-        tokio::join!(run, events);
-
-        let failure = queue.get_status(id.as_str()).map(|status| status.status);
-        let shown = (!deleted).then(|| "failed".to_string());
-        assert_eq!(failure, shown, "{case}: the status under the id");
-        assert!(!queue.cancelled_before_start.contains(&id), "{case}");
-        assert!(!queue.has_registration_in_flight(url), "{case}");
-        let retry = Work::Other("retry");
-        assert!(queue.claim_if_idle(&retry), "{case}: a retry is admitted");
-    }
-}
-
-#[tokio::test]
-async fn a_job_that_panics_frees_its_url_whatever_its_payload_does() {
-    let PanicQueue {
-        host,
-        queue,
-        mut started,
-        ..
-    } = PanicQueue::new();
-    let url = Work::Other("bomb").key();
-    for job in [Work::Removal("bomb"), Work::Other("bomb")] {
-        let outcome = queue.submit_and_wait(job, Duration::from_secs(5)).await;
-        assert_eq!(next(&mut started).await.0, "bomb");
-        assert!(
-            matches!(&outcome, Err(JobOutcomeError::Failed(why)) if why.contains("panicked")),
-            "{outcome:?}"
-        );
-        let status = queue.get_status(url).map(|status| status.status);
-        assert_eq!(status.as_deref(), Some("failed"));
-    }
-    assert_eq!(
-        queue.submit_unless_in_flight(Work::Removal("next")).await,
-        Ok(true)
-    );
-    drop(host);
-}
-
-#[tokio::test]
-#[tracing_test::traced_test]
-async fn a_jobs_panic_is_logged_once_without_its_raw_address() {
-    struct Panics;
-    #[async_trait]
-    impl JobHost for Panics {
-        type Job = WorkerJob;
-        const NAME: &'static str = "Panics";
-
-        async fn execute(
-            self: &Arc<Self>,
-            _job: &WorkerJob,
-            _run: &JobRun<'_>,
-        ) -> Result<String, String> {
-            panic!("planted");
-        }
-    }
-    let job = WorkerJob::RefreshLabels {
-        url: "http://user:secret@worker:8000".to_string(),
-        asker: WorkerJobAsker::Health,
-    };
-    let run = JobRun {
-        cancelled_before_start: &DashSet::new(),
-        own_id: None,
-        ended_by_delete: &AtomicBool::new(false),
-    };
-    let result = JobQueue::execute_job(&Arc::new(Panics), &job, &run).await;
-    assert!(result.is_err_and(|why| !why.contains("planted")));
-    logs_assert(|lines| match lines {
-        [line]
-            if line.contains("planted")
-                && line.contains("type=RefreshWorkerLabels, worker=http://***@worker:8000") =>
-        {
-            Ok(())
-        }
-        lines => Err(format!("{lines:?}")),
-    });
 }

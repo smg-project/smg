@@ -674,7 +674,7 @@ impl WorkerService {
                     || queue.has_registration_in_flight(&worker_url) =>
                 {
                     return Err(WorkerServiceError::CreateInProgress {
-                        url: worker_url,
+                        url: config.redacted_url(),
                         worker_id: Some(id),
                     });
                 }
@@ -893,7 +893,8 @@ impl WorkerService {
                 status.job_type == Job::REGISTRATION_TYPE
                     && matches!(status.status.as_str(), "pending" | "processing")
             });
-            // Another job's entry, or none, can stand there while the registration is counted.
+            // Another job's entry, or none, can stand there while the registration is counted. The
+            // count is read last: read first, it can miss one that takes its slot meanwhile.
             if !own && job_queue.has_registration_in_flight(worker_url) {
                 return Some(JobStatus::pending(Job::REGISTRATION_TYPE, worker_url));
             }

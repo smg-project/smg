@@ -1,6 +1,5 @@
 use std::{
     collections::VecDeque,
-    panic::AssertUnwindSafe,
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -11,7 +10,6 @@ use std::{
 
 use async_trait::async_trait;
 use dashmap::{mapref::entry::Entry, DashMap, DashSet};
-use futures::FutureExt;
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot, Semaphore},
@@ -20,7 +18,7 @@ use tracing::{debug, error, field, warn};
 
 use self::slots::{Kept, Outcomes, Waiter, WaiterSlot};
 use super::WorkerJobAsker;
-use crate::{registry::WorkerId, runtime::WorkerRuntime, worker::JobStatus};
+use crate::{registry::WorkerId, worker::JobStatus};
 
 #[cfg(feature = "test-util")]
 pub mod testing;
@@ -428,9 +426,30 @@ impl<H: JobHost> JobQueue<H> {
         Self::claim_entry(&self.status_map, counts, url, guard_type, job_type)
     }
 
-    /// Claims the URL's entry for a job of `job_type` unless a job of `guard_type` (of any type
-    /// for `None`) is in flight there. A claim guarded on registrations or on any job also yields
-    /// to a counted registration, read under the status entry's lock.
+    /// Whether a job of any type is in flight for `url`. [`DashMap::entry`] locks an absent entry
+    /// too: read apart, the two maps can both miss a registration that takes its slot meanwhile.
+    pub(super) fn any_in_flight(&self, url: &str) -> bool {
+        let entry = self.status_map.entry(url.to_string());
+        Self::holds(&entry, &self.active_registrations, None)
+    }
+
+    /// Whether a job of `guard_type` (of any type for `None`) is in flight at the locked `entry`; a
+    /// counted registration is, whatever the entry says.
+    fn holds(
+        entry: &Entry<'_, String, JobStatus>,
+        active_registrations: &DashMap<String, usize>,
+        guard_type: Option<&'static str>,
+    ) -> bool {
+        let by_entry = matches!(entry, Entry::Occupied(e)
+            if matches!(e.get().status.as_str(), "pending" | "processing")
+                && guard_type.is_none_or(|guarded| e.get().job_type == guarded));
+        by_entry
+            || (guard_type.is_none_or(|guarded| guarded == H::Job::REGISTRATION_TYPE)
+                && active_registrations.contains_key(entry.key()))
+    }
+
+    /// Claims the URL's entry for a job of `job_type` unless [`Self::holds`] finds one of
+    /// `guard_type` there.
     fn claim_entry(
         status_map: &DashMap<String, JobStatus>,
         active_registrations: &DashMap<String, usize>,
@@ -438,18 +457,8 @@ impl<H: JobHost> JobQueue<H> {
         guard_type: Option<&'static str>,
         job_type: &'static str,
     ) -> bool {
-        let entry = match status_map.entry(url.to_string()) {
-            Entry::Occupied(e)
-                if matches!(e.get().status.as_str(), "pending" | "processing")
-                    && guard_type.is_none_or(|guarded| e.get().job_type == guarded) =>
-            {
-                return false;
-            }
-            entry => entry,
-        };
-        if guard_type.is_none_or(|guarded| guarded == H::Job::REGISTRATION_TYPE)
-            && active_registrations.contains_key(url)
-        {
+        let entry = status_map.entry(url.to_string());
+        if Self::holds(&entry, active_registrations, guard_type) {
             return false;
         }
         entry.insert(JobStatus::pending(job_type, url));
@@ -596,7 +605,7 @@ impl<H: JobHost> JobQueue<H> {
                 own_id: own_id.as_ref(),
                 ended_by_delete: &ended_by_delete,
             };
-            let result = Self::execute_job(host, &job, &run).await;
+            let result = host.execute(&job, &run).await;
             if let (Some(id), Err(error)) = (&own_id, &result) {
                 Self::keep_own_failure(
                     status_map,
@@ -623,29 +632,6 @@ impl<H: JobHost> JobQueue<H> {
                 Self::end_mark(status_map, cancelled_before_start, &id);
             }
         }
-    }
-
-    /// A panic of the host comes back as an ordinary failure, so the one failure path releases what
-    /// the job held and starts the jobs kept behind it.
-    async fn execute_job(host: &Arc<H>, job: &H::Job, run: &JobRun<'_>) -> Result<String, String> {
-        let caught = AssertUnwindSafe(async { host.execute(job, run).await })
-            .catch_unwind()
-            .await;
-        caught.unwrap_or_else(|payload| {
-            let message = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("(non-string panic)");
-            error!(
-                panic.message = %message,
-                "Job panicked: type={}, worker={}",
-                job.job_type(),
-                H::Job::shown_key(job.job_type(), job.key())
-            );
-            WorkerRuntime::release_panic_payload(payload);
-            Err("the job panicked; the log holds its message".to_string())
-        })
     }
 
     /// Submits a job without first claiming its key.
@@ -855,7 +841,7 @@ impl<H: JobHost> JobQueue<H> {
                     own_id: own_id.as_ref(),
                     ended_by_delete: &ended_by_delete,
                 };
-                let result = Self::execute_job(&host, &job, &run).await;
+                let result = host.execute(&job, &run).await;
                 let duration = start.elapsed();
                 if let (Some(id), Err(error)) = (&own_id, &result) {
                     Self::keep_own_failure(

@@ -282,9 +282,6 @@ where
     }
 
     fn job_in_flight(&self, url: &str) -> bool {
-        self.has_registration_in_flight(url)
-            || self
-                .get_status(url)
-                .is_some_and(|status| status.status == "pending" || status.status == "processing")
+        self.any_in_flight(url)
     }
 }
