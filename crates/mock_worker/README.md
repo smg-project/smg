@@ -343,11 +343,11 @@ answer reports `prefill_stats` on its first output by the same rule:
 `num_prompt_tokens` from `"prompt_tokens"` or the request prompt,
 `num_cached_tokens` from `"cached_tokens"`, and `num_computed_tokens` as the
 saturating difference, and omits `prefill_stats` when it has no output tokens
-and finishes with `abort` or `error`. A realistic ZMQ rank (including a prefill rank under
-`--prefill-engine true`) keys its prefix cache by the request's `cache_salt` as
-opaque bytes and stamps it on stored KV events; no salt and an empty salt share
-the unsalted cache, and `POST /admin/truth/{worker}` queries the unsalted
-cache.
+and finishes with `abort` or `error`. A realistic ZMQ rank (including a prefill
+rank under `--prefill-engine true`) keys its prefix cache by the request's
+`cache_salt` as opaque bytes and stamps it on stored KV events; no salt and an
+empty salt share the unsalted cache, and `POST /admin/truth/{worker}` queries
+the unsalted cache.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -944,9 +944,9 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   carrying no tokens, `Stop` where the engine reached its zero-token limit
   (`Abort` or `Error` unchanged), `prefill_stats` (omitted on `Abort` or
   `Error`), the scheduling events, and `scheduler_stats`; without the flag it
-  short-circuits without the engine. The flag needs `--engine realistic` and `--worker-type
-  prefill` on gRPC workers or ZMQ ranks: an HTTP worker in the prefill role
-  answers without the engine.
+  short-circuits without the engine. The flag needs `--engine realistic` and
+  `--worker-type prefill` on gRPC workers or ZMQ ranks: an HTTP worker in the
+  prefill role answers without the engine.
 - A **decode** worker generates as a regular worker (canned, realistic or
   scripted: the answers a test states go to the decode side) and advertises
   `disaggregation_mode: decode`.
@@ -1090,9 +1090,10 @@ an empty list among them, stream a `Chunk` of no ids each and leave the
 output to the `Complete`) and ends with the `Complete`
 (`output_ids`, `finish_reason`, `matched_stop`, `cached_tokens`,
 `output_logprobs` when `return_logprob` is set), or with the `status` of an
-answer that states one; a ZMQ rank
-pushes one `EngineCoreOutputs` batch per frame, the prompt's prefill stats
-on the first, the finish reason and `stop_reason` on the last; an HTTP worker
+answer that states one; a ZMQ rank pushes one `EngineCoreOutputs` batch per
+frame, the prompt's prefill stats on the first (none on an answer of no tokens
+that finishes with `abort` or `error`), the finish reason and `stop_reason` on
+the last; an HTTP worker
 answers `/v1/chat/completions`, `/v1/completions`, `/generate` and `/v1/messages` with the
 `output_text` pieces (on chat and text completions: one SSE frame per
 `chunk_tokens` pieces, the finish frame with `matched_stop`, under

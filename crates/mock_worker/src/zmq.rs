@@ -3242,7 +3242,12 @@ mod tests {
             drop(_dir);
         }
 
-        async fn send(client: &mut VllmClient, id: &str, prompt: &[u32], max_tokens: u32) {
+        async fn send(
+            client: &mut VllmClient,
+            id: &str,
+            prompt: &[u32],
+            max_tokens: u32,
+        ) -> Vec<vllm::GenerateResponse> {
             let req = vllm::GenerateRequest {
                 request_id: id.to_string(),
                 input: Some(vllm::generate_request::Input::Tokenized(
@@ -3259,14 +3264,18 @@ mod tests {
                 ..Default::default()
             };
             let mut stream = client.generate(req).await.expect("generate").into_inner();
-            while stream.message().await.expect("frame").is_some() {}
+            let mut frames = Vec::new();
+            while let Some(frame) = stream.message().await.expect("frame") {
+                frames.push(frame);
+            }
+            frames
         }
 
         async fn generate(&mut self, id: &str, prompt: &[u32], max_tokens: u32) {
-            Self::send(&mut self.client, id, prompt, max_tokens).await;
+            let _ = Self::send(&mut self.client, id, prompt, max_tokens).await;
         }
 
-        async fn prefill_throughput(&mut self) -> Option<f64> {
+        async fn load(&mut self) -> vllm::SchedulerLoad {
             let loads = self
                 .client
                 .get_loads(vllm::GetLoadsRequest::default())
@@ -3274,7 +3283,15 @@ mod tests {
                 .expect("get_loads")
                 .into_inner();
             assert_eq!(loads.loads.len(), 1);
-            loads.loads[0].prefill_throughput
+            loads.loads.into_iter().next().expect("one rank load")
+        }
+
+        async fn prefill_throughput(&mut self) -> Option<f64> {
+            self.load().await.prefill_throughput
+        }
+
+        async fn cache_hit_rate(&mut self) -> f64 {
+            self.load().await.cache_hit_rate
         }
     }
 
@@ -3618,7 +3635,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_engine_abort_mid_prefill_with_warm_cache_omits_prefill_stats() {
-        use smg_grpc_client::vllm_proto::generate_response::Response as GenResp;
+        use vllm::generate_response::Response as GenResp;
 
         let mut cfg = prefill_cfg(true);
         cfg.engine.max_batched_tokens = 16;
@@ -3666,33 +3683,22 @@ mod tests {
 
         let mut servicer = ServicerRank::start(cfg, 4_344).await;
         let srv_engine = find_rank_engine("zmq:4344").await;
-        servicer.generate("srv-warm-prefill", &warm_prompt, 1).await;
+        servicer.generate("srv-warm-1", &warm_prompt, 1).await;
+        servicer.generate("srv-warm-2", &warm_prompt, 1).await;
+        let cached_prefix = 32usize;
+        let warm_prompts = 2 * warm_prompt.len();
+        let want_before = cached_prefix as f64 / warm_prompts as f64;
+        let before_rate = servicer.cache_hit_rate().await;
+        assert!(
+            (before_rate - want_before).abs() < 1e-6,
+            "before abort: got {before_rate}, want {want_before} ({cached_prefix}/{warm_prompts})"
+        );
 
         let mut client = servicer.client.clone();
         let req_prompt = long_prompt.clone();
         #[expect(clippy::disallowed_methods, reason = "joined before returning")]
         let call = tokio::spawn(async move {
-            let req = vllm::GenerateRequest {
-                request_id: "srv-abort-warm".to_string(),
-                input: Some(vllm::generate_request::Input::Tokenized(
-                    vllm::TokenizedInput {
-                        input_ids: req_prompt,
-                        ..Default::default()
-                    },
-                )),
-                sampling_params: Some(vllm::SamplingParams {
-                    max_tokens: Some(4),
-                    ..Default::default()
-                }),
-                stream: true,
-                ..Default::default()
-            };
-            let mut stream = client.generate(req).await.expect("generate").into_inner();
-            let mut frames = Vec::new();
-            while let Some(frame) = stream.message().await.expect("frame") {
-                frames.push(frame);
-            }
-            frames
+            ServicerRank::send(&mut client, "srv-abort-warm", &req_prompt, 4).await
         });
         within(
             async {
@@ -3723,14 +3729,13 @@ mod tests {
         assert!(complete.output_ids.is_empty());
         assert_eq!(complete.prompt_tokens, long_prompt.len() as u32);
         assert_eq!(complete.cached_tokens, 0, "{complete:?}");
-        let loads = servicer
-            .client
-            .get_loads(vllm::GetLoadsRequest::default())
-            .await
-            .expect("get_loads")
-            .into_inner();
-        assert_eq!(loads.loads.len(), 1);
-        assert_eq!(loads.loads[0].cache_hit_rate, 0.0, "{:?}", loads.loads[0]);
+        let total_prompts = warm_prompts + long_prompt.len();
+        let want_after = cached_prefix as f64 / total_prompts as f64;
+        let after_rate = servicer.cache_hit_rate().await;
+        assert!(
+            (after_rate - want_after).abs() < 1e-6,
+            "after abort: got {after_rate}, want {want_after} ({cached_prefix}/{total_prompts})"
+        );
         servicer.shutdown().await;
     }
 
