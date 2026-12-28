@@ -20,6 +20,7 @@ use super::{
 use crate::{
     document::{
         operator::{
+            spec_file::Door,
             test_support::{faulting, standing, stock, with_line, Logged, LEAST_LOAD, RANDOM},
             ApplyOutcome, Format, SpecRejected,
         },
@@ -366,6 +367,21 @@ fn following_with(elector: &Elector, leader: &Generations, file: &[u8]) -> Gener
     followed(&door, &sent(leader)).expect("above no generation");
     synced(&door, 9);
     door
+}
+
+#[test]
+fn a_file_that_moves_is_compared_with_the_leaders_spec_once_it_rests() {
+    let (_journal, door, lag) = synced_door();
+    lag.of_one_take();
+    let (said, _kept) = warnings();
+    Door::restless(&door, true);
+    lag.applied(Instant::now());
+    synced(&door, 3);
+    assert_eq!(said(), 0, "its last document may be gone");
+    Door::restless(&door, false);
+    assert_eq!(said(), 1, "at rest, it is the one that differs");
+    Door::restless(&door, false);
+    assert_eq!(said(), 1);
 }
 
 #[test]
