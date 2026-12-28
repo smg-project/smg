@@ -345,6 +345,12 @@ fn patchify_group(
     }
 }
 
+fn planned_pair_rows(images: &[&DynamicImage], plans: &[ResizePlan]) -> usize {
+    images.iter().zip(plans).fold(0usize, |acc, (_, plan)| {
+        acc.saturating_add(plan.grid_h.saturating_mul(plan.grid_w))
+    })
+}
+
 fn frame_byte_len(plan: ResizePlan) -> Result<usize, TransformError> {
     plan.width
         .checked_mul(plan.height)
@@ -535,39 +541,36 @@ impl MuseSparkVisionProcessor {
         ))
     }
 
-    fn plan_images(
-        &self,
-        images: &[&DynamicImage],
-    ) -> Result<(Vec<ResizePlan>, usize), TransformError> {
+    fn plan_images(&self, images: &[&DynamicImage]) -> Result<Vec<ResizePlan>, TransformError> {
         TransformError::if_empty(images)?;
         let mut plans = Vec::with_capacity(images.len());
-        let mut total_rows = 0usize;
         for image in images {
-            let plan = self
-                .image
-                .plan(image.height() as usize, image.width() as usize)?;
-            total_rows = total_rows.saturating_add(plan.grid_h.saturating_mul(plan.grid_w));
-            plans.push(plan);
+            plans.push(
+                self.image
+                    .plan(image.height() as usize, image.width() as usize)?,
+            );
         }
-        Ok((plans, total_rows))
+        Ok(plans)
     }
 
     fn preprocess_with_plans(
         &self,
         images: &[&DynamicImage],
         plans: &[ResizePlan],
-        total_rows: usize,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        debug_assert_eq!(plans.len(), images.len());
         let settings = self.image;
         let do_resize = self.do_resize;
         let features = settings.patch_features();
+        let total_rows = planned_pair_rows(images, plans);
+        let pair_count = images.len().min(plans.len());
         let mut out = PooledFrame(
             buffer_pool::try_take(total_rows.saturating_mul(features)).map_err(refused)?,
         );
-        let mut tokens = Vec::with_capacity(images.len());
-        let mut sizes = Vec::with_capacity(images.len());
-        let mut grids = Vec::with_capacity(images.len() * 3);
-        let mut rows = Vec::with_capacity(images.len());
+        let mut tokens = Vec::with_capacity(pair_count);
+        let mut sizes = Vec::with_capacity(pair_count);
+        let mut grids = Vec::with_capacity(pair_count * 3);
+        let mut rows = Vec::with_capacity(pair_count);
         let mut written = 0;
         #[derive(Default)]
         struct RunScratch {
@@ -629,6 +632,7 @@ impl MuseSparkVisionProcessor {
             grids.extend([1, plan.grid_h as i64, plan.grid_w as i64]);
             rows.push(item_rows as i64);
         }
+        debug_assert_eq!(written, total_rows);
         let encoder_input =
             Array2::from_shape_vec((total_rows, features), out.take()).map_err(|error| {
                 TransformError::ShapeError(format!(
@@ -642,7 +646,7 @@ impl MuseSparkVisionProcessor {
         )
         .with_extra(
             "image_grid_thw",
-            ModelSpecificValue::int_2d(grids, images.len(), 3),
+            ModelSpecificValue::int_2d(grids, pair_count, 3),
         )
         .with_extra("patches_per_image", ModelSpecificValue::int_1d(rows)))
     }
@@ -705,8 +709,8 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        let (plans, total_rows) = self.plan_images(images)?;
-        self.preprocess_with_plans(images, &plans, total_rows)
+        let plans = self.plan_images(images)?;
+        self.preprocess_with_plans(images, &plans)
     }
 
     fn preprocess_video(
@@ -1915,7 +1919,8 @@ mod tests {
         let unaligned = DynamicImage::ImageRgb8(RgbImage::from_fn(315, 300, |x, y| {
             Rgb([x as u8, y as u8, (x ^ y) as u8])
         }));
-        let (plans, total_rows) = proc.plan_images(&[&aligned, &unaligned]).unwrap();
+        let plans = proc.plan_images(&[&aligned, &unaligned]).unwrap();
+        let total_rows = planned_pair_rows(&[&aligned, &unaligned], &plans);
         let out_bytes = total_rows * proc.image.patch_features();
         let expected_cap = buffer_pool::allocation_capacity(out_bytes);
         assert_eq!(plans.len(), 2);
@@ -2017,5 +2022,48 @@ mod tests {
             assert_eq!(VIDEO_ERR_POOL.trim_if_quiet(), 0);
             assert_eq!(VIDEO_ERR_POOL.held(), 0);
         });
+    }
+
+    #[test]
+    fn planned_pair_rows_counts_only_zipped_image_plan_pairs() {
+        let proc = MuseSparkVisionProcessor::new();
+        let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(280, 280, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let img_b = DynamicImage::ImageRgb8(RgbImage::from_fn(336, 308, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let plans = proc.plan_images(&[&img_a, &img_b]).unwrap();
+        let rows_a = plans[0].grid_h * plans[0].grid_w;
+        let rows_b = plans[1].grid_h * plans[1].grid_w;
+        assert_eq!(
+            planned_pair_rows(&[&img_a, &img_b], &plans),
+            rows_a + rows_b
+        );
+        assert_eq!(planned_pair_rows(&[&img_a, &img_b], &plans[..1]), rows_a);
+        assert_eq!(planned_pair_rows(&[&img_a], &plans), rows_a);
+        assert_eq!(planned_pair_rows(&[], &plans), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn preprocess_with_plans_rejects_fewer_plans_than_images() {
+        let proc = MuseSparkVisionProcessor::new();
+        let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(28, 28, |_, _| Rgb([1, 2, 3])));
+        let img_b = DynamicImage::ImageRgb8(RgbImage::from_fn(56, 28, |_, _| Rgb([4, 5, 6])));
+        let plans = proc.plan_images(&[&img_a, &img_b]).unwrap();
+        let _ = proc.preprocess_with_plans(&[&img_a, &img_b], &plans[..1]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn preprocess_with_plans_rejects_more_plans_than_images() {
+        let proc = MuseSparkVisionProcessor::new();
+        let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(28, 28, |_, _| Rgb([1, 2, 3])));
+        let img_b = DynamicImage::ImageRgb8(RgbImage::from_fn(56, 28, |_, _| Rgb([4, 5, 6])));
+        let plans = proc.plan_images(&[&img_a, &img_b]).unwrap();
+        let _ = proc.preprocess_with_plans(&[&img_a], &plans);
     }
 }
