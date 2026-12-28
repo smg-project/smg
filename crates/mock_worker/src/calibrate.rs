@@ -2925,7 +2925,7 @@ mod tests {
         const SLOW_TOKENS: usize = 5;
         const SLOW_REPEATS: usize = 5;
         const FAST_MS: u64 = 15;
-        const SLOW_MS: u64 = 200;
+        const SLOW_MS: u64 = 250;
         let decode_wave = Arc::new(AtomicUsize::new(0));
         let decode_wave_srv = Arc::clone(&decode_wave);
         let (slow_rep, slow_log) = run_with_concurrent_sse_stub(
@@ -2956,18 +2956,17 @@ mod tests {
         let slow_rep = slow_rep.expect("slow repeat absorbed by median across 5 repeats");
         let slow_rows = decode_table_from_fit(&slow_rep);
         assert_eq!(slow_rows.len(), 2);
-        let slow_floor = 0.5
-            * ((SLOW_REPEATS - 1) as f64 + SLOW_MS as f64 / FAST_MS as f64)
-            * (SLOW_TOKENS - 1) as f64;
         for &(b, ms) in &slow_rows {
             assert!(
                 ms >= 12.0,
                 "one {SLOW_MS}ms slow repeat of {SLOW_REPEATS} below fast-step lower bound at batch={b}, got {ms:.2}ms"
             );
-            let (_, batch_wall_ms) = slow_log.decode_wall(b as usize);
+            let (valid, batch_wall_ms) = slow_log.decode_wall(b as usize);
+            let min_ms = (((valid - 1) / 2) * (SLOW_TOKENS - 1)) as f64 * ms
+                + ((SLOW_TOKENS - 1) as u64 * SLOW_MS) as f64;
             assert!(
-                slow_floor * ms <= batch_wall_ms,
-                "slow repeat leaked into median at batch={b}: step={ms:.2}ms batch_wall={batch_wall_ms:.2}ms rows={slow_rows:?}"
+                min_ms <= batch_wall_ms + 1e-3,
+                "slow repeat leaked into median at batch={b}: step={ms:.2}ms implies >= {min_ms:.2}ms, batch_wall={batch_wall_ms:.2}ms rows={slow_rows:?}"
             );
         }
 
