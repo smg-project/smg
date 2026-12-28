@@ -196,25 +196,22 @@ impl NativeEncoderLink {
         )]
         tokio::spawn(async move {
             while let Some((kind, mut message)) = rx.recv().await {
+                if let CommandKind::Ping(sequence) = kind {
+                    if let Ok(mut ledger) = writer.pending.lock() {
+                        ledger.next_dispatch_order += 1;
+                        let order = ledger.next_dispatch_order;
+                        ledger.last_ping_dispatch = Some((sequence, order));
+                    }
+                }
                 for attempt in 0..20 {
                     match commands.send(message).await {
                         Ok(()) => {
-                            match kind {
-                                CommandKind::Control => {}
-                                CommandKind::Execute(sequence) => {
-                                    if let Ok(mut ledger) = writer.pending.lock() {
-                                        ledger.next_dispatch_order += 1;
-                                        let order = ledger.next_dispatch_order;
-                                        if let Some(entry) = ledger.entries.get_mut(&sequence) {
-                                            entry.dispatch_order = Some(order);
-                                        }
-                                    }
-                                }
-                                CommandKind::Ping(sequence) => {
-                                    if let Ok(mut ledger) = writer.pending.lock() {
-                                        ledger.next_dispatch_order += 1;
-                                        let order = ledger.next_dispatch_order;
-                                        ledger.last_ping_dispatch = Some((sequence, order));
+                            if let CommandKind::Execute(sequence) = kind {
+                                if let Ok(mut ledger) = writer.pending.lock() {
+                                    ledger.next_dispatch_order += 1;
+                                    let order = ledger.next_dispatch_order;
+                                    if let Some(entry) = ledger.entries.get_mut(&sequence) {
+                                        entry.dispatch_order = Some(order);
                                     }
                                 }
                             }

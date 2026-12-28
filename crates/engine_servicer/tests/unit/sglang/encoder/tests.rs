@@ -92,6 +92,7 @@ async fn recv_cmd(pull: &mut PullSocket) -> Value {
 
 struct EncoderHarness {
     _dir: tempfile::TempDir,
+    commands_endpoint: String,
     runtime: Arc<EncoderRuntime>,
     pull: Option<PullSocket>,
     push: PushSocket,
@@ -148,6 +149,7 @@ impl EncoderHarness {
         assert!(!runtime.ready());
         Self {
             _dir: dir,
+            commands_endpoint: commands,
             runtime,
             pull,
             push,
@@ -3649,16 +3651,30 @@ async fn writer_dispatch_order_handles_inverted_sequence_allocation() {
     assert_eq!(got_exec["sequence"].as_u64(), Some(exec_seq));
     assert_eq!(got_ping["sequence"].as_u64(), Some(ping_seq));
     h.wait_for(|| {
-        h.runtime
-            .native
-            .state
-            .pending
-            .lock()
-            .unwrap()
-            .last_ping_dispatch
-            .is_some_and(|(seq, _)| seq == ping_seq)
+        let ledger = h.runtime.native.state.pending.lock().unwrap();
+        ledger
+            .entries
+            .get(&exec_seq)
+            .and_then(|e| e.dispatch_order)
+            .is_some()
+            && ledger
+                .last_ping_dispatch
+                .is_some_and(|(seq, _)| seq == ping_seq)
     })
     .await;
+    {
+        let ledger = h.runtime.native.state.pending.lock().unwrap();
+        let exec_order = ledger.entries.get(&exec_seq).and_then(|e| e.dispatch_order);
+        let ping_dispatch = ledger.last_ping_dispatch;
+        assert!(
+            exec_order.is_some(),
+            "execute dispatch order must be recorded"
+        );
+        assert!(
+            ping_dispatch.is_some_and(|(seq, _)| seq == ping_seq),
+            "ping dispatch order must be recorded"
+        );
+    }
     assert!(
         h.runtime
             .native
@@ -3701,14 +3717,181 @@ async fn writer_dispatch_order_handles_inverted_sequence_allocation() {
     let got_exec2 = recv_cmd(h.pull.as_mut().unwrap()).await;
     assert_eq!(got_ping2["sequence"].as_u64(), Some(ping2_seq));
     assert_eq!(got_exec2["sequence"].as_u64(), Some(exec2_seq));
-    h.wait_for(|| h.runtime.native.state.has_dispatched_pending())
-        .await;
+    h.wait_for(|| {
+        let ledger = h.runtime.native.state.pending.lock().unwrap();
+        ledger
+            .last_ping_dispatch
+            .is_some_and(|(seq, _)| seq == ping2_seq)
+            && ledger
+                .entries
+                .get(&exec2_seq)
+                .and_then(|e| e.dispatch_order)
+                .is_some()
+    })
+    .await;
+    {
+        let ledger = h.runtime.native.state.pending.lock().unwrap();
+        assert!(
+            ledger
+                .last_ping_dispatch
+                .is_some_and(|(seq, _)| seq == ping2_seq),
+            "second ping dispatch order must be recorded"
+        );
+        assert!(
+            ledger
+                .entries
+                .get(&exec2_seq)
+                .and_then(|e| e.dispatch_order)
+                .is_some(),
+            "second execute dispatch order must be recorded"
+        );
+    }
     assert!(
         !h.runtime
             .native
             .state
             .has_dispatched_pending_before_ping(ping2_seq),
         "execute dispatched behind ping must not suppress ping timeout"
+    );
+}
+
+#[tokio::test]
+async fn dropped_ping_followed_by_reconnected_execute_still_times_out() {
+    let hb = HeartbeatConfig {
+        interval: Duration::from_millis(30),
+        timeout: Duration::from_millis(600),
+    };
+    let mut h =
+        EncoderHarness::start_with_heartbeat(test_config(), false, CANCEL_RECEIPT_GRACE, None, hb)
+            .await;
+    h.send_reply(json!({"ready": true, "heartbeat": true}))
+        .await;
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(h.runtime.ready());
+
+    // Wait for the single writer to dequeue the idle ping (with no PULL peer connected).
+    h.wait_for(|| {
+        h.runtime
+            .native
+            .state
+            .pending
+            .lock()
+            .unwrap()
+            .last_ping_dispatch
+            .is_some()
+    })
+    .await;
+    let dropped_ping_seq = h
+        .runtime
+        .native
+        .state
+        .pending
+        .lock()
+        .unwrap()
+        .last_ping_dispatch
+        .expect("writer must record ping dispatch order on dequeue")
+        .0;
+
+    // A sentinel execute queued behind the ping returns NotSent only after the single FIFO writer
+    // has exhausted ReturnToSender retries for the dropped ping.
+    let sentinel_seq = h.runtime.native.next_sequence();
+    let sentinel_header = Bytes::from(
+        serde_json::to_vec(&json!({
+            "operation": "execute",
+            "rid": "sentinel-unsent",
+            "sequence": sentinel_seq,
+        }))
+        .unwrap(),
+    );
+    let (_pending_sentinel, sentinel_rx) = h
+        .runtime
+        .native
+        .enqueue(sentinel_seq, sentinel_header, None)
+        .await
+        .expect("enqueue sentinel");
+    let sentinel_err = tokio::time::timeout(Duration::from_secs(2), sentinel_rx)
+        .await
+        .expect("sentinel must finish")
+        .expect("sentinel reply channel")
+        .expect_err("sentinel must fail without PULL peer");
+    assert!(
+        matches!(sentinel_err, NativeCallError::NotSent(_)),
+        "expected NotSent for sentinel, got {sentinel_err:?}"
+    );
+    assert!(
+        h.runtime.ready(),
+        "ready must remain true before the dropped ping deadline"
+    );
+
+    // Reconnect PULL before the dropped ping's deadline and dispatch a new execute.
+    let mut pull = PullSocket::new();
+    pull.connect(&h.commands_endpoint).await.unwrap();
+    let exec_seq = h.runtime.native.next_sequence();
+    let exec_header = Bytes::from(
+        serde_json::to_vec(&json!({
+            "operation": "execute",
+            "rid": "after-reconnect",
+            "sequence": exec_seq,
+        }))
+        .unwrap(),
+    );
+    let (_pending_exec, _exec_rx) = h
+        .runtime
+        .native
+        .enqueue(exec_seq, exec_header, None)
+        .await
+        .expect("enqueue execute after reconnect");
+    let got_exec = recv_cmd(&mut pull).await;
+    assert_eq!(got_exec["operation"], "execute");
+    assert_eq!(got_exec["sequence"].as_u64(), Some(exec_seq));
+
+    h.wait_for(|| {
+        h.runtime
+            .native
+            .state
+            .pending
+            .lock()
+            .unwrap()
+            .entries
+            .get(&exec_seq)
+            .and_then(|e| e.dispatch_order)
+            .is_some()
+    })
+    .await;
+    assert!(
+        h.runtime
+            .native
+            .state
+            .pending
+            .lock()
+            .unwrap()
+            .entries
+            .get(&exec_seq)
+            .and_then(|e| e.dispatch_order)
+            .is_some(),
+        "post-reconnect execute dispatch order must be recorded"
+    );
+    assert!(
+        h.runtime.ready(),
+        "ready must still be true when the post-reconnect execute enters flight"
+    );
+    assert!(
+        !h.runtime
+            .native
+            .state
+            .has_dispatched_pending_before_ping(dropped_ping_seq),
+        "execute dispatched after a dropped ping must not count as preceding it"
+    );
+
+    for _ in 0..150 {
+        if !h.runtime.ready() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !h.runtime.ready(),
+        "reconnected execute must not mask the dropped heartbeat timeout"
     );
 }
 
