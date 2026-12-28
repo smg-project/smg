@@ -5350,6 +5350,7 @@ pub(super) fn decide_hashed<'p, 'h, A: Again>(
     )
 }
 
+#[inline(always)]
 #[expect(clippy::too_many_arguments, reason = "what `decide_hashed` takes")]
 pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     affinity: &Affinity,
@@ -5374,6 +5375,7 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
 }
 
 #[cold]
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "same arguments as `decide_hashed_lent` plus the direct column eligibility filter"

@@ -279,14 +279,29 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         buffers: &mut Buffers,
     ) -> Decision {
-        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() {
-            buffers.write_for_hard(engine, self, workers, live, facts, cx)
-        } else {
-            match cx.places {
-                Some(places) => buffers.write_held(self, workers, live, places),
-                None => buffers.write_whole(self, workers, live),
-            }
+        if cx.has_hard_exclusions() {
+            return self.pass_hard::<ASKED>(engine, workers, live, facts, cx, buffers);
+        }
+        let (rows, pool_facts, scratch) = match cx.places {
+            Some(places) => buffers.write_held(self, workers, live, places),
+            None => buffers.write_whole(self, workers, live),
         };
+        self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pass_hard<const ASKED: bool>(
+        &self,
+        engine: &Engine,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        buffers: &mut Buffers,
+    ) -> Decision {
+        let (rows, pool_facts, scratch) =
+            buffers.write_for_hard(engine, self, workers, live, facts, cx);
         self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     }
 
@@ -500,20 +515,19 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             if engine.folds(drawn) {
                 return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
             }
-        } else if !cx.is_restricted() {
-            if let Some(decision) = drawn.and_then(|drawn| {
-                pool.claim(
+        } else if let Some(drawn) = drawn {
+            if !cx.is_restricted() {
+                if let Some(decision) = pool.claim(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-                )
-            }) {
-                return decision;
+                ) {
+                    return decision;
+                }
             }
         }
-        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() {
-            buffers.write_for_hard(engine, pool, workers, live, facts, cx)
-        } else {
-            buffers.write_whole(pool, workers, live)
-        };
+        if cx.has_hard_exclusions() {
+            return pool.pass_hard::<ASKED>(engine, workers, live, facts, cx, buffers);
+        }
+        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     };
     with_buffers(decide)
@@ -626,28 +640,53 @@ fn by_canary_as<const VETOED: bool>(
                 }
             }
         }
-        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() {
-            buffers.write_for_hard(engine, pool, workers, live, facts, cx)
-        } else {
-            buffers.write_whole(pool, workers, live)
-        };
+        if cx.has_hard_exclusions() {
+            return by_canary_hard::<VETOED>(engine, pool, workers, live, facts, cx, buffers);
+        }
+        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }
-        let mut written_hard;
         let written;
         let cx = if VETOED {
-            let mut next = vetoes::written(engine, facts.model, facts.phase, rows, cx);
-            if next.stalled.is_empty() && cx.has_hard_exclusions() {
-                written_hard = HardExclusions::default();
-                next.hard_excluded =
-                    vetoes::preserve_hard(engine, facts, pool.fixed(), cx, &mut written_hard);
-            }
-            written = next;
+            written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
             &written
         } else {
             cx
         };
         engine.decide_by_canary(facts, &pool_facts, rows, cx, scratch)
     })
+}
+
+#[cold]
+#[inline(never)]
+fn by_canary_hard<const VETOED: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    buffers: &mut Buffers,
+) -> Decision {
+    let (rows, pool_facts, scratch) =
+        buffers.write_for_hard(engine, pool, workers, live, facts, cx);
+    if engine.turns_a_set() {
+        pool.say_whole(rows, scratch);
+    }
+    let mut written_hard;
+    let written;
+    let cx = if VETOED {
+        let mut next = vetoes::written(engine, facts.model, facts.phase, rows, cx);
+        if next.stalled.is_empty() && cx.has_hard_exclusions() {
+            written_hard = HardExclusions::default();
+            next.hard_excluded =
+                vetoes::preserve_hard(engine, facts, pool.fixed(), cx, &mut written_hard);
+        }
+        written = next;
+        &written
+    } else {
+        cx
+    };
+    engine.decide_by_canary(facts, &pool_facts, rows, cx, scratch)
 }

@@ -125,10 +125,9 @@ pub(super) fn held<'a>(
 
 #[inline]
 pub(super) fn open(kept: &mut Vec<u32>, candidates: &[Candidate], cx: &Constraints<'_>) {
-    if cx.is_restricted() {
-        open_restricted(kept, candidates, cx);
-    } else {
-        kept.extend(0..candidates.len() as u32);
+    match (cx.places, cx.hard_excluded) {
+        (None, None) => kept.extend(0..candidates.len() as u32),
+        _ => open_restricted(kept, candidates, cx),
     }
 }
 
