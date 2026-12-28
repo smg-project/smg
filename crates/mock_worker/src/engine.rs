@@ -962,13 +962,33 @@ pub(crate) fn global_l3_stats() -> (usize, u64) {
     l3.stats()
 }
 
+#[cfg(test)]
 fn publish_to_global_l3(p: &EngineParams, inserted: &[(u64, u8)], restored_tokens: u32) {
+    publish_to_global_l3_in(p, inserted, restored_tokens, global_l3());
+}
+
+fn publish_to_global_l3_in(
+    p: &EngineParams,
+    inserted: &[(u64, u8)],
+    restored_tokens: u32,
+    tier: &Mutex<GlobalL3>,
+) {
     if !(p.prefix_cache && p.global_l3_blocks > 0) {
         return;
     }
     let keys: Vec<u64> = inserted.iter().map(|(key, _)| *key).collect();
-    let mut l3 = global_l3().lock().unwrap_or_else(|p| p.into_inner());
+    let mut l3 = tier.lock().unwrap_or_else(|p| p.into_inner());
     l3.write_pass(&keys, restored_tokens, p.global_l3_blocks);
+}
+
+fn publish_pass_l3(state: &mut SchedulerState, step: &mut Step, params: &EngineParams) {
+    if !(params.prefix_cache && params.global_l3_blocks > 0) {
+        return;
+    }
+    publish_to_global_l3_in(params, &step.inserted, step.restored_tokens, state.l3);
+    if !step.inserted.is_empty() && state.refresh_requeued_uncached(params) {
+        step.snapshot.num_waiting_uncached_tokens = state.waiting_uncached_tokens();
+    }
 }
 
 fn apply_mirror(mirror: &mut KeyMap<u8>, cleared: bool, evicted: &[u64], inserted: &[(u64, u8)]) {
@@ -1019,13 +1039,16 @@ thread_local! {
 }
 
 fn l3_match_prefix(keys: &[u64], local: usize, on: bool) -> usize {
+    l3_match_prefix_in(keys, local, on, global_l3())
+}
+
+fn l3_match_prefix_in(keys: &[u64], local: usize, on: bool, tier: &Mutex<GlobalL3>) -> usize {
     if !on {
         return 0;
     }
     #[cfg(test)]
     L3_PREFIX_SCANS.set(L3_PREFIX_SCANS.get() + 1);
-    global_l3()
-        .lock()
+    tier.lock()
         .unwrap_or_else(|p| p.into_inner())
         .match_prefix(&keys[local..])
 }
@@ -1770,7 +1793,7 @@ async fn run(
         // Publish every state of the pass (shared tier, cache mirror, records,
         // replay held across load publish) before releasing its KV batch and
         // delivering its events, so no woken or replaying reader sees older state.
-        publish_to_global_l3(&params, &step.inserted, step.restored_tokens);
+        publish_pass_l3(&mut state, &mut step, &params);
         if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
             let mut mirror = shared
                 .cache_mirror
@@ -2364,6 +2387,7 @@ struct SchedulerState {
     next_arrival_seq: u64,
     planned_cutoff: Option<u64>,
     spare_sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
+    l3: &'static Mutex<GlobalL3>,
 }
 
 struct Step {
@@ -2437,6 +2461,7 @@ impl SchedulerState {
             next_arrival_seq: 1,
             planned_cutoff: None,
             spare_sends: Vec::new(),
+            l3: global_l3(),
         }
     }
 
@@ -2619,7 +2644,7 @@ impl SchedulerState {
         if aligned {
             return (local, 0);
         }
-        let restorable = l3_match_prefix(keys, local, p.global_l3_blocks > 0);
+        let restorable = l3_match_prefix_in(keys, local, p.global_l3_blocks > 0, self.l3);
         reuse_blocks(
             local,
             restorable,
@@ -2627,6 +2652,33 @@ impl SchedulerState {
             p.block_size,
             p.prefix_hit_step,
         )
+    }
+
+    fn uncached_tokens(&self, keys: &[u64], len: u32, p: &EngineParams) -> u32 {
+        let (cached_blocks, restored_blocks) = self.match_reusable(keys, len, p);
+        len - ((cached_blocks + restored_blocks) as u32 * p.block_size).min(len)
+    }
+
+    fn waiting_uncached_tokens(&self) -> i32 {
+        let waiting_uncached: i64 = self
+            .waiting
+            .iter()
+            .map(|w| i64::from(w.uncached_tokens))
+            .sum();
+        waiting_uncached.min(i64::from(i32::MAX)) as i32
+    }
+
+    fn refresh_requeued_uncached(&mut self, p: &EngineParams) -> bool {
+        let mut refreshed = false;
+        for i in 0..self.waiting.len() {
+            if self.waiting[i].resume.is_some() {
+                let len = self.waiting[i].req.prompt_token_ids.len() as u32;
+                let uncached = self.uncached_tokens(&self.waiting[i].keys, len, p);
+                self.waiting[i].uncached_tokens = uncached;
+                refreshed = true;
+            }
+        }
+        refreshed
     }
 
     fn enqueue_with_oracle(
@@ -2640,8 +2692,7 @@ impl SchedulerState {
     ) {
         let prompt_tokens = req.prompt_token_ids.len() as u32;
         let (keys, rolling_hash) = blocks;
-        let (cached_blocks, restored_blocks) = self.match_reusable(&keys, prompt_tokens, p);
-        let cached = ((cached_blocks + restored_blocks) as u32 * p.block_size).min(prompt_tokens);
+        let uncached_tokens = self.uncached_tokens(&keys, prompt_tokens, p);
         *self
             .held_ids
             .entry(fnv_hash_str(&req.request_id))
@@ -2656,7 +2707,7 @@ impl SchedulerState {
             keys,
             rolling_hash,
             prompt_tokens,
-            uncached_tokens: prompt_tokens - cached,
+            uncached_tokens,
             oracle_tokens,
             enqueued_at,
             arrival_seq,
@@ -2683,15 +2734,10 @@ impl SchedulerState {
 
     fn snapshot(&self, p: &EngineParams) -> LoadSnapshot {
         let used = self.active_tokens(p);
-        let waiting_uncached: i64 = self
-            .waiting
-            .iter()
-            .map(|w| i64::from(w.uncached_tokens))
-            .sum();
         LoadSnapshot {
             num_running_reqs: self.running.len() as i32,
             num_waiting_reqs: self.waiting.len() as i32,
-            num_waiting_uncached_tokens: waiting_uncached.min(i64::from(i32::MAX)) as i32,
+            num_waiting_uncached_tokens: self.waiting_uncached_tokens(),
             num_used_tokens: used.min(i32::MAX as u64) as i32,
             max_total_num_tokens: p.kv_capacity_tokens.min(i32::MAX as u64) as i32,
             max_running_requests: p.max_running.min(i32::MAX as usize) as i32,
@@ -3075,19 +3121,12 @@ impl SchedulerState {
         // Reconcile against the post-pass pool so a key inserted and evicted in
         // one pass never appears in both mirror deltas.
         let inserted = self.reconcile_inserted(inserted, p);
+        let had_eviction = !evicted.is_empty();
         #[cfg(test)]
         let raw_evicted = evicted.clone();
         evicted.retain(|key| !self.pool.refs.contains_key(key));
-        if cleared || !evicted.is_empty() {
-            for i in 0..self.waiting.len() {
-                if self.waiting[i].resume.is_some() {
-                    let len = self.waiting[i].req.prompt_token_ids.len() as u32;
-                    let (cached_blocks, restored_blocks) =
-                        self.match_reusable(&self.waiting[i].keys, len, p);
-                    let cached = ((cached_blocks + restored_blocks) as u32 * bs).min(len);
-                    self.waiting[i].uncached_tokens = len - cached;
-                }
-            }
+        if cleared || had_eviction {
+            self.refresh_requeued_uncached(p);
         }
         Step {
             duration,
@@ -3227,8 +3266,7 @@ impl SchedulerState {
             seed,
         );
         let len = seq.len() as u32;
-        let (cached_blocks, restored_blocks) = self.match_reusable(&keys, len, p);
-        let cached = ((cached_blocks + restored_blocks) as u32 * p.block_size).min(len);
+        let uncached_tokens = self.uncached_tokens(&keys, len, p);
         self.waiting.push_front(WaitingReq {
             req: NewRequest {
                 request_id: r.request_id,
@@ -3242,7 +3280,7 @@ impl SchedulerState {
             keys,
             rolling_hash,
             prompt_tokens: r.prompt_tokens,
-            uncached_tokens: len - cached,
+            uncached_tokens,
             oracle_tokens: 0,
             enqueued_at: at,
             arrival_seq: 0,
@@ -9729,6 +9767,89 @@ mod tests {
             "never-admitted waiter keeps queued uncached_tokens (5, not 9) after eviction"
         );
         assert_eq!(p5.snapshot.num_waiting_uncached_tokens, 5);
+    }
+
+    #[test]
+    fn mamba_refresh_runs_when_evicted_block_is_reinserted_without_mamba_bit() {
+        let p = EngineParams {
+            block_size: 2,
+            kv_capacity_tokens: 12,
+            kv_cache_groups: vec![KvCacheGroup::full_attention(), test_group("mamba", 0)],
+            output_prefix: vec![9; 4],
+            ..Default::default()
+        };
+        let shared_key = Engine::block_keys(&[3, 4, 9, 9], 2)[1];
+        let unrec = unrecorded_mask(&p.kv_cache_groups);
+        let mut st = SchedulerState::new();
+        let (r1, _rx1) = req("r1", vec![1, 2], 3);
+        let (r2, _rx2) = req("r2", vec![3, 4], 4);
+        let (r3, _rx3) = req("r3", vec![3, 4, 9], 4);
+        st.enqueue(r1, &p);
+        st.enqueue(r2, &p);
+        st.enqueue(r3, &p);
+        let _ = st.step(&p);
+        let _ = st.step(&p);
+        let p3 = st.step(&p);
+        assert_eq!(st.preemptions, 1);
+        assert_eq!(st.waiting.len(), 1);
+        assert!(
+            p3.raw_evicted.contains(&shared_key) && p3.evicted.is_empty(),
+            "precondition: shared block evicted then reinserted in pass 3"
+        );
+        assert_eq!(
+            st.pool.groups_of(shared_key, unrec),
+            0b01,
+            "precondition: reinserted block holds main-attention bit only"
+        );
+        assert_eq!(
+            st.waiting[0].uncached_tokens, 3,
+            "requeued r3 refreshed from 1 to 3 after raw eviction stripped mamba bit"
+        );
+        assert_eq!(p3.snapshot.num_waiting_uncached_tokens, 3);
+        verify_pool(&st, &p, "shared-prefix-reinsert");
+    }
+
+    #[test]
+    fn l3_write_refreshes_requeued_uncached_tokens_before_snapshot() {
+        let p = EngineParams {
+            block_size: 2,
+            kv_capacity_tokens: 4,
+            global_l3_blocks: 1,
+            max_batched_tokens: 2,
+            reserve_full_isl: false,
+            ..Default::default()
+        };
+        let tier: &'static Mutex<GlobalL3> = Box::leak(Box::new(Mutex::new(GlobalL3::default())));
+        let mut st = SchedulerState::new();
+        st.l3 = tier;
+        let (r1, _rx1) = req("l3-r1", vec![1], 3);
+        let (r2, _rx2) = req("l3-r2", vec![2; 4], 0);
+        st.enqueue(r1, &p);
+        st.enqueue(r2, &p);
+        for _ in 0..2 {
+            let mut step = st.step(&p);
+            publish_pass_l3(&mut st, &mut step, &p);
+        }
+        let peer_key = Engine::block_keys(&[2, 2], 2)[0];
+        tier.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(&[peer_key], p.global_l3_blocks);
+        st.reset();
+        let mut reset_step = st.step(&p);
+        assert_eq!(st.waiting.len(), 1);
+        assert_eq!(
+            reset_step.snapshot.num_waiting_uncached_tokens, 2,
+            "precondition: before L3 write peer block [2,2] still looks restorable"
+        );
+        publish_pass_l3(&mut st, &mut reset_step, &p);
+        assert_eq!(
+            st.waiting[0].uncached_tokens, 4,
+            "post-L3-write refresh updates requeued waiter from 2 to 4"
+        );
+        assert_eq!(
+            reset_step.snapshot.num_waiting_uncached_tokens, 4,
+            "published snapshot reflects L3 eviction of [2,2]"
+        );
     }
 
     #[tokio::test(start_paused = true)]
