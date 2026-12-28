@@ -22,6 +22,7 @@ mod overriding;
 mod pair;
 mod prompt_entry;
 mod refusal;
+mod removed_worker;
 mod request;
 mod request_match;
 mod ring_owner;
