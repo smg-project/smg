@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, OnceLock,
     },
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll, Waker},
     thread,
     time::Duration,
 };
@@ -4528,18 +4528,6 @@ async fn shared_worker_promoted_head_looks_once_while_the_turn_is_open() {
     drop((p1, v0, w0));
 }
 
-struct CountWaker(AtomicUsize);
-
-impl Wake for CountWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 #[tokio::test]
 async fn owed_handoff_arms_only_head_it_promoted_not_waiter_exposed_by_ordinary_wake() {
     use crate::engine::{
@@ -4692,21 +4680,19 @@ async fn owed_handoff_arms_only_head_it_promoted_not_waiter_exposed_by_ordinary_
             "{mode:?}: v0 must survive because v_h2's room is still on its way to h3"
         );
 
-        // Pin h3's turn future and confirm it is still waiting before v_h2 drops.
-        let probe = Arc::new(CountWaker(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&probe));
+        // Only a poll before the drop shows a wait: a missing waiter also reads `Turn::Now`.
+        let (woke, waker) = in_flight::recording_waker();
         let mut cx = Context::from_waker(&waker);
         let mut h3_turn = pin!(engine.turn(h3));
         assert!(
-            matches!(h3_turn.as_mut().poll(&mut cx), Poll::Pending),
+            h3_turn.as_mut().poll(&mut cx).is_pending(),
             "{mode:?}: h3 must still wait before v_h2 drops"
         );
-        assert_eq!(probe.0.load(Ordering::SeqCst), 0);
+        assert!(!woke.0.load(Ordering::SeqCst));
 
-        // v_h2 ends and wakes the parked h3 future with Turn::Now while v0 keeps running.
         drop((v_h2, w_h2));
         assert!(
-            probe.0.load(Ordering::SeqCst) > 0,
+            woke.0.load(Ordering::SeqCst),
             "{mode:?}: v_h2 ending must notify h3's parked turn future"
         );
         assert_eq!(
@@ -4886,21 +4872,19 @@ async fn handed_room_taking_behind_head_does_not_arm_unchanged_head() {
         "v_bystander must survive while v_pending's room is on its way to h_big"
     );
 
-    // Pin h_big's turn future and confirm it is still waiting before v_pending drops.
-    let probe = Arc::new(CountWaker(AtomicUsize::new(0)));
-    let waker = Waker::from(Arc::clone(&probe));
+    // Only a poll before the drop shows a wait: a missing waiter also reads `Turn::Now`.
+    let (woke, waker) = in_flight::recording_waker();
     let mut cx = Context::from_waker(&waker);
     let mut h_big_turn = pin!(engine.turn(h_big));
     assert!(
-        matches!(h_big_turn.as_mut().poll(&mut cx), Poll::Pending),
+        h_big_turn.as_mut().poll(&mut cx).is_pending(),
         "h_big must still wait before v_pending drops"
     );
-    assert_eq!(probe.0.load(Ordering::SeqCst), 0);
+    assert!(!woke.0.load(Ordering::SeqCst));
 
-    // v_pending ends and wakes the parked h_big future with Turn::Now while v_bystander runs.
     drop((v_pending, w_pending));
     assert!(
-        probe.0.load(Ordering::SeqCst) > 0,
+        woke.0.load(Ordering::SeqCst),
         "v_pending ending must notify h_big's parked turn future"
     );
     assert_eq!(
