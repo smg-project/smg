@@ -3433,6 +3433,11 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
             break cmd;
         }
         assert_eq!(cmd["operation"], "ping");
+        h.send_reply(json!({
+            "sequence": cmd["sequence"].as_u64().unwrap(),
+            "result": {"pong": true},
+        }))
+        .await;
     };
     let exec_seq = exec_cmd["sequence"].as_u64().unwrap();
     tokio::time::sleep(Duration::from_millis(160)).await;
@@ -3448,18 +3453,27 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
         .unwrap()
         .expect("in-flight execute must succeed");
 
-    // Once idle, a missed pong flips ready() to false without poisoning fatal_error.
-    let missed_ping = loop {
+    // An execute dispatched AFTER an unanswered idle ping must not cancel that ping's timeout.
+    let unanswered_ping = loop {
         let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
         if cmd["operation"] == "ping" {
             break cmd;
         }
     };
-    assert_eq!(missed_ping["operation"], "ping");
+    let post_ping_rt = h.runtime.clone();
+    let post_ping_encode = tokio::spawn(async move {
+        post_ping_rt
+            .encode(encode_request("after-ping-hb"), Duration::from_secs(5))
+            .await
+    });
+    let post_exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(post_exec["operation"], "execute");
+    let post_exec_seq = post_exec["sequence"].as_u64().unwrap();
+    assert!(post_exec_seq > unanswered_ping["sequence"].as_u64().unwrap());
     h.wait_for(|| !h.runtime.ready()).await;
     assert!(
         !h.runtime.ready(),
-        "missed pong while idle must flip EncoderRuntime::ready to false"
+        "encode dispatched after an unanswered ping must not mask idle liveness timeout"
     );
     assert!(
         h.runtime.fatal_error().is_none(),
@@ -3475,7 +3489,21 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
         .unwrap_err();
     assert_eq!(rejected.code(), tonic::Code::Unavailable);
 
-    // Malformed, unmatched, and unknown-sequence pong frames must not restore liveness.
+    // Completing the post-ping execute succeeds and restores liveness immediately.
+    h.send_reply(json!({"sequence": post_exec_seq, "result": {"released": true}}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), post_ping_encode)
+        .await
+        .expect("post-ping execute must finish")
+        .unwrap()
+        .expect("post-ping execute must succeed despite ping timeout");
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(
+        h.runtime.ready(),
+        "peer reply must immediately restore EncoderRuntime::ready"
+    );
+
+    // Malformed, unmatched, and unknown-sequence pong frames are deterministically rejected.
     assert_eq!(
         h.runtime
             .native
@@ -3514,19 +3542,31 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
             .unwrap(),
         ReceiveOutcome::Pong(999)
     );
-    // An unrelated pong sequence never sent as a ping must not restore readiness on the reader.
-    h.send_reply(json!({"sequence": 999_999, "result": {"pong": true}}))
-        .await;
+    let mut tracked = VecDeque::from([10, 20, 30]);
+    assert!(!accept_pong(&mut tracked, 999));
+    assert_eq!(tracked, VecDeque::from([10, 20, 30]));
+    assert!(accept_pong(&mut tracked, 20));
+    assert_eq!(tracked, VecDeque::from([30]));
+    assert!(!accept_pong(&mut tracked, 10));
+    assert!(!accept_pong(&mut tracked, 20));
+    assert!(accept_pong(&mut tracked, 30));
+    assert!(tracked.is_empty());
+
+    // Idle wedge again -> recovery via a valid pong matching a sent ping.
+    let _missed = loop {
+        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        if cmd["operation"] == "ping" {
+            break cmd;
+        }
+    };
+    h.wait_for(|| !h.runtime.ready()).await;
+    assert!(!h.runtime.ready());
     let recovery_ping = loop {
         let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
         if cmd["operation"] == "ping" {
             break cmd;
         }
     };
-    assert!(
-        !h.runtime.ready(),
-        "unrelated pong sequence must not restore liveness"
-    );
     h.send_reply(json!({
         "sequence": recovery_ping["sequence"].as_u64().unwrap(),
         "result": {"pong": true},
@@ -3567,43 +3607,90 @@ async fn overlapping_unsent_encodes_without_pull_peer_do_not_mask_idle_liveness(
     h.wait_for(|| h.runtime.ready()).await;
     assert!(h.runtime.ready());
 
-    // Keep overlapping unsent encodes continuously entering pending while heartbeat runs.
-    let rt = h.runtime.clone();
-    let driver = tokio::spawn(async move {
-        let mut idx = 0u64;
-        while rt.ready() && idx < 40 {
-            let a = rt.clone();
-            let b = rt.clone();
-            let r1 = tokio::spawn(async move {
-                a.encode(
-                    encode_request(&format!("unsent-a-{idx}")),
-                    Duration::from_secs(2),
-                )
-                .await
-            });
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let r2 = tokio::spawn(async move {
-                b.encode(
-                    encode_request(&format!("unsent-b-{idx}")),
-                    Duration::from_secs(2),
-                )
-                .await
-            });
-            let _ = tokio::join!(r1, r2);
-            idx += 1;
-        }
-    });
+    // Run two staggered continuous callers so two undispatched waiters overlap while probing runs.
+    let spawn_caller = |rt: Arc<EncoderRuntime>, prefix: &'static str, delay: Duration| {
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let mut statuses = Vec::new();
+            let mut idx = 0u64;
+            while rt.ready() && idx < 40 {
+                let err = rt
+                    .encode(
+                        encode_request(&format!("{prefix}-{idx}")),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .expect_err("encode without PULL peer must fail");
+                statuses.push(err);
+                idx += 1;
+            }
+            statuses
+        })
+    };
+    let c1 = spawn_caller(h.runtime.clone(), "unsent-a", Duration::ZERO);
+    let c2 = spawn_caller(h.runtime.clone(), "unsent-b", Duration::from_millis(45));
 
+    let mut overlap_observed = false;
+    let mut dropped_while_pending = false;
     let deadline = Instant::now() + Duration::from_secs(3);
     while h.runtime.ready() {
         assert!(
             Instant::now() < deadline,
             "overlapping unsent encodes must not mask a disconnected encoder from idle liveness"
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        let pending_len = h.runtime.native.state.pending.lock().unwrap().len();
+        if pending_len >= 2 {
+            assert!(
+                !h.runtime.native.state.has_dispatched_pending(),
+                "unsent encodes without PULL peer must never be marked dispatched"
+            );
+            overlap_observed = true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if !h.runtime.ready() && !h.runtime.native.state.pending.lock().unwrap().is_empty() {
+            dropped_while_pending = true;
+        }
     }
-    driver.abort();
+
+    let (s1, s2) = tokio::time::timeout(Duration::from_secs(2), async {
+        (c1.await.unwrap(), c2.await.unwrap())
+    })
+    .await
+    .expect("callers must exit promptly after liveness drops");
+    let mut disconnected_errors = 0usize;
+    for status in s1.into_iter().chain(s2) {
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        if status
+            .message()
+            .contains("native encoder IPC peer not connected")
+        {
+            disconnected_errors += 1;
+        } else {
+            assert!(
+                status.message().contains("encoder is not ready"),
+                "unexpected error status: {status}"
+            );
+        }
+    }
+    assert!(
+        overlap_observed,
+        "test must observe two overlapping undispatched waiters in pending"
+    );
+    assert!(
+        dropped_while_pending,
+        "liveness must drop while at least one undispatched waiter remains pending"
+    );
+    assert!(
+        disconnected_errors >= 2,
+        "expected >=2 disconnected-peer NotSent errors, got {disconnected_errors}"
+    );
     assert!(!h.runtime.ready());
+    assert!(
+        h.runtime.fatal_error().is_none(),
+        "disconnected-peer NotSent retries and ping timeout must not poison fatal_error"
+    );
 }
 
 #[tokio::test]

@@ -34,6 +34,7 @@ use zeromq::{PullSocket, PushSocket, Socket, SocketRecv, SocketSend, ZmqMessage}
 use crate::{health::HealthReporter, BoxStream, ServerThread, ServicerError};
 
 const CANCEL_RECEIPT_GRACE: Duration = Duration::from_secs(30);
+const MAX_TRACKED_PINGS: usize = 8;
 
 /// Timing parameters for optional idle native-IPC liveness probing.
 #[derive(Clone, Copy)]
@@ -230,8 +231,8 @@ impl NativeEncoderLink {
         tokio::spawn(async move {
             let mut heartbeat_enabled = false;
             let mut last_reply = Instant::now();
-            let mut ping_deadline: Option<Instant> = None;
-            let mut sent_pings: VecDeque<u64> = VecDeque::with_capacity(8);
+            let mut pending_ping: Option<(u64, Instant)> = None;
+            let mut sent_pings: VecDeque<u64> = VecDeque::with_capacity(MAX_TRACKED_PINGS);
             loop {
                 tokio::select! {
                     biased;
@@ -240,13 +241,13 @@ impl NativeEncoderLink {
                         match message.map_err(wire_error).and_then(|m| state.receive(m)) {
                             Ok(ReceiveOutcome::Ready { heartbeat }) => {
                                 last_reply = Instant::now();
-                                ping_deadline = None;
+                                pending_ping = None;
                                 sent_pings.clear();
                                 heartbeat_enabled |= heartbeat;
                             }
                             Ok(ReceiveOutcome::Activity) => {
                                 last_reply = Instant::now();
-                                ping_deadline = None;
+                                pending_ping = None;
                                 if state.connected.load(Ordering::Acquire)
                                     && !state.failed.load(Ordering::Acquire)
                                     && !state.alive.swap(true, Ordering::AcqRel)
@@ -255,10 +256,9 @@ impl NativeEncoderLink {
                                 }
                             }
                             Ok(ReceiveOutcome::Pong(seq)) => {
-                                if let Some(pos) = sent_pings.iter().position(|&s| s == seq) {
-                                    sent_pings.drain(..=pos);
+                                if accept_pong(&mut sent_pings, seq) {
                                     last_reply = Instant::now();
-                                    ping_deadline = None;
+                                    pending_ping = None;
                                     if state.connected.load(Ordering::Acquire)
                                         && !state.failed.load(Ordering::Acquire)
                                         && !state.alive.swap(true, Ordering::AcqRel)
@@ -275,18 +275,25 @@ impl NativeEncoderLink {
                         }
                     }
                     () = tokio::time::sleep_until(
-                        ping_deadline.unwrap_or_else(|| last_reply + heartbeat.interval)
+                        pending_ping.map_or_else(
+                            || last_reply + heartbeat.interval,
+                            |(_, deadline)| deadline,
+                        )
                     ), if heartbeat_enabled => {
-                        if state.has_dispatched_pending() {
+                        let reason = if let Some((ping_seq, _)) = pending_ping.take() {
+                            if state.has_dispatched_pending_before(ping_seq) {
+                                // Only a dispatched execute predating this ping can block it on
+                                // the FIFO command stream; newer executes must not mask a wedge.
+                                last_reply = Instant::now();
+                                None
+                            } else {
+                                Some("liveness probe timed out")
+                            }
+                        } else if state.has_dispatched_pending() {
                             // Dispatched requests are bounded by their own deadline and
-                            // cancel_grace quarantine; avoid false NOT_SERVING while a
-                            // synchronous GPU forward occupies Python's event loop.
-                            ping_deadline = None;
+                            // cancel_grace quarantine; skip emitting new idle pings while busy.
                             last_reply = Instant::now();
-                            continue;
-                        }
-                        let reason = if ping_deadline.take().is_some() {
-                            Some("liveness probe timed out")
+                            None
                         } else {
                             let seq = state.sequence.fetch_add(1, Ordering::Relaxed);
                             match ping_commands.upgrade().map(|sender| {
@@ -296,11 +303,11 @@ impl NativeEncoderLink {
                                 sender.try_send((seq, frame))
                             }) {
                                 Some(Ok(())) => {
-                                    if sent_pings.len() == 8 {
+                                    if sent_pings.len() == MAX_TRACKED_PINGS {
                                         sent_pings.pop_front();
                                     }
                                     sent_pings.push_back(seq);
-                                    ping_deadline = Some(Instant::now() + heartbeat.timeout);
+                                    pending_ping = Some((seq, Instant::now() + heartbeat.timeout));
                                     None
                                 }
                                 Some(Err(mpsc::error::TrySendError::Full(_))) => {
@@ -427,11 +434,27 @@ impl NativeEncoderLink {
     }
 }
 
+fn accept_pong(sent_pings: &mut VecDeque<u64>, seq: u64) -> bool {
+    let Some(pos) = sent_pings.iter().position(|&s| s == seq) else {
+        return false;
+    };
+    sent_pings.drain(..=pos);
+    true
+}
+
 impl NativeState {
     fn has_dispatched_pending(&self) -> bool {
         self.pending
             .lock()
             .is_ok_and(|pending| pending.values().any(|entry| entry.dispatched))
+    }
+
+    fn has_dispatched_pending_before(&self, seq: u64) -> bool {
+        self.pending.lock().is_ok_and(|pending| {
+            pending
+                .iter()
+                .any(|(&s, entry)| entry.dispatched && s < seq)
+        })
     }
 
     /// Decode one JSON reply frame from Python and resolve the matching pending waiter.
