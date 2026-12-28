@@ -189,7 +189,8 @@ async fn every_duty_ends_with_the_body() {
 }
 
 #[tokio::test]
-async fn a_body_the_client_dropped_mid_stream_releases_every_duty_and_logs_the_close_once() {
+async fn issue_9777_a_body_the_client_dropped_mid_stream_releases_every_duty_and_logs_the_close_once(
+) {
     let sink = ResponseLines::default();
     let _subscriber = test_subscriber(sink.clone());
     let tracker = InFlightRequestTracker::new();
@@ -206,6 +207,8 @@ async fn a_body_the_client_dropped_mid_stream_releases_every_duty_and_logs_the_c
         .expect("send");
     let mut body = response.into_body();
     body.frame().await.expect("a frame").expect("frame ok");
+    assert_eq!(gate.state(), Stopped);
+    assert!(body.frame().now_or_never().is_none());
     assert_eq!(gate.state(), Stopped);
     drop(body);
     assert_eq!(gate.state(), Drained);
@@ -295,31 +298,21 @@ async fn issue_9777_edge_unpolled_drop_and_declared_length() {
 }
 
 #[tokio::test]
-async fn issue_9777_edge_body_error_and_client_drop_release_the_worker() {
-    for fail in [false, true] {
-        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
-        tx.try_send(Ok(Bytes::from_static(b"first"))).unwrap();
-        let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
-        let gate = attach_worker_drain(&mut response);
-        let mut body = at_the_edge(response).into_body();
-        let first = tokio::time::timeout(Duration::from_secs(1), body.frame())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.into_data().unwrap(), "first");
-        assert_eq!(gate.state(), Stopped);
-        assert!(body.frame().now_or_never().is_none());
-        assert_eq!(gate.state(), Stopped);
-        if fail {
-            tx.try_send(Err(std::io::Error::other("broken stream")))
-                .unwrap();
-            assert!(body.frame().now_or_never().unwrap().unwrap().is_err());
-            assert_eq!(gate.state(), Drained, "the error itself is terminal");
-        }
-        drop(body);
-        assert_eq!(gate.state(), Drained);
-    }
+async fn issue_9777_edge_body_error_releases_the_worker_without_another_poll() {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+    tx.try_send(Ok(Bytes::from_static(b"first"))).unwrap();
+    let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    let gate = attach_worker_drain(&mut response);
+    let mut body = at_the_edge(response).into_body();
+    let first = body.frame().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(first.into_data().unwrap(), "first");
+    assert_eq!(gate.state(), Stopped);
+    assert!(body.frame().now_or_never().is_none());
+    assert_eq!(gate.state(), Stopped);
+    tx.try_send(Err(std::io::Error::other("broken stream")))
+        .unwrap();
+    assert!(body.frame().now_or_never().unwrap().unwrap().is_err());
+    assert_eq!(gate.state(), Drained, "the error itself is terminal");
 }
 
 #[tokio::test]

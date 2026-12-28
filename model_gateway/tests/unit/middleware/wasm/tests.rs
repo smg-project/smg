@@ -15,11 +15,14 @@ use super::{
     super::request_start::RequestStarted, apply_modify, frame_body, frame_decoded, is_streaming,
     rebuild_response, run_request_hook, run_response_hook, RequestHook,
 };
-use crate::wasm::{
-    module::{MiddlewareAttachPoint, WasmModule, WasmModuleAttachPoint, WasmModuleMeta},
-    module_manager::WasmModuleManager,
-    spec::smg::gateway::middleware_types::{Header, ModifyAction},
-    WasmRuntimeConfig,
+use crate::{
+    middleware::edge_body::{attach_worker_drain, read_buffered_at_edge},
+    wasm::{
+        module::{MiddlewareAttachPoint, WasmModule, WasmModuleAttachPoint, WasmModuleMeta},
+        module_manager::WasmModuleManager,
+        spec::smg::gateway::middleware_types::{Header, ModifyAction},
+        WasmRuntimeConfig,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,14 +228,15 @@ async fn the_response_hook_leaves_an_event_stream_alone_however_its_type_is_spel
 }
 
 #[tokio::test]
-async fn the_response_hook_rebuilds_a_plain_response_unchanged() {
-    let manager = manager_with_an_inert_module();
-    let response = Response::builder()
+async fn issue_9777_the_response_hook_rebuilds_a_plain_response_unchanged() {
+    let manager = manager_with_an_inert_module_under(small_cap());
+    let mut response = Response::builder()
         .status(StatusCode::CREATED)
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-kept", "yes")
         .body(Body::from("{\"ok\":true}"))
         .expect("a response");
+    let gate = attach_worker_drain(&mut response);
     let response = run_response_hook(&manager, response).await;
     assert_eq!(manager.get_metrics().0, 1, "the module ran once");
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -240,7 +244,7 @@ async fn the_response_hook_rebuilds_a_plain_response_unchanged() {
         response.headers().get("x-kept").map(|v| v.as_bytes()),
         Some(&b"yes"[..])
     );
-    assert_eq!(body_of(response.into_body()).await, b"{\"ok\":true}");
+    assert_eq!(read_buffered_at_edge(response, &gate), r#"{"ok":true}"#);
 }
 
 #[test]
@@ -314,20 +318,36 @@ async fn the_request_hook_answers_an_unreadable_body_with_the_error_envelope() {
     );
 }
 
-#[tokio::test]
-async fn the_response_hook_answers_an_unreadable_body_with_the_error_envelope() {
-    let manager = manager_with_an_inert_module();
-    let response = Response::builder()
-        .status(StatusCode::OK)
+async fn delivered_hook_error(
+    manager: &WasmModuleManager,
+    body: Body,
+    code: &str,
+) -> serde_json::Value {
+    let mut response = Response::builder()
         .header(header::CONTENT_TYPE, "application/json")
-        .body(unreadable_body())
-        .expect("a response");
-    let response = run_response_hook(&manager, response).await;
-    let (status, code, body) = envelope_of(response).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(code, "wasm_response_body_unreadable");
+        .body(body)
+        .unwrap();
+    let gate = attach_worker_drain(&mut response);
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_response_hook(manager, response),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.headers()["x-smg-error-code"], code);
+    let bytes = read_buffered_at_edge(response, &gate);
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], code);
+    body
+}
+
+#[tokio::test]
+async fn issue_9777_the_response_hook_answers_an_unreadable_body_with_the_error_envelope() {
+    let manager = manager_with_an_inert_module();
+    let body =
+        delivered_hook_error(&manager, unreadable_body(), "wasm_response_body_unreadable").await;
     assert_eq!(body["error"]["type"], "server_error");
-    assert_eq!(body["error"]["code"], "wasm_response_body_unreadable");
     assert_eq!(body["error"]["message"], "Failed to read response body");
 }
 
@@ -541,38 +561,7 @@ async fn the_response_hook_passes_an_in_memory_body_over_the_cap_through() {
 }
 
 #[tokio::test]
-async fn issue_9777_wasm_rebuilt_and_error_responses_keep_the_worker_until_delivery() {
-    use crate::middleware::edge_body::{attach_worker_drain, read_buffered_at_edge};
-
-    let manager = manager_with_an_inert_module_under(small_cap());
-    for (body, error) in [
-        (Body::from("plain"), None),
-        (unreadable_body(), Some("wasm_response_body_unreadable")),
-        (unsized_body(1025), Some("wasm_response_body_too_large")),
-    ] {
-        let mut response = Response::new(body);
-        let gate = attach_worker_drain(&mut response);
-        let response = tokio::time::timeout(
-            Duration::from_secs(10),
-            run_response_hook(&manager, response),
-        )
-        .await
-        .unwrap();
-        let status = response.status();
-        let bytes = read_buffered_at_edge(response, &gate);
-        if let Some(code) = error {
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(envelope["error"]["code"], code);
-        } else {
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(bytes, "plain");
-        }
-    }
-}
-
-#[tokio::test]
-async fn the_response_hook_names_a_streamed_body_over_the_cap() {
+async fn issue_9777_the_response_hook_names_a_streamed_body_over_the_cap() {
     let manager = manager_with_an_inert_module_under(small_cap());
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
     for _ in 0..3 {
@@ -580,16 +569,12 @@ async fn the_response_hook_names_a_streamed_body_over_the_cap() {
             .expect("the channel takes the chunks");
     }
     drop(tx);
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from_stream(ReceiverStream::new(rx)))
-        .expect("a response");
-    let response = run_response_hook(&manager, response).await;
-    let (status, code, body) = envelope_of(response).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(code, "wasm_response_body_too_large");
-    assert_eq!(body["error"]["code"], "wasm_response_body_too_large");
+    for body in [
+        unsized_body(1025),
+        Body::from_stream(ReceiverStream::new(rx)),
+    ] {
+        delivered_hook_error(&manager, body, "wasm_response_body_too_large").await;
+    }
 }
 
 const CHAT: &[u8] = br#"{"model":"mock-model","messages":[{"role":"user","content":"hi"}]}"#;

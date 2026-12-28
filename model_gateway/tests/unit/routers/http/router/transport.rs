@@ -24,7 +24,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::{
     super::{
         build_transcription_form,
-        holds::with_rows,
+        holds::{rows_of, with_rows},
         is_pre_response_transport_error,
         selection::gate,
         tests::{plain_worker, streaming_router},
@@ -366,37 +366,40 @@ async fn issue_9777_transport_failure_before_rebuilt_send_keeps_first_error() {
 
 #[tokio::test]
 async fn issue_9777_transport_does_not_replay_a_deferred_or_unretained_upload() {
-    let client = client();
     for payload in [Payload::OneShot, Payload::Capped, Payload::Opaque] {
         let wire = Wire::bind().await;
-        let (router, dispatch, gate) = selected(&wire.url);
+        let router = router_with_client(&wire.url, client());
+        let winner = typed_selection(&router);
+        let gate = gate(&winner);
+        let post = winner
+            .admit()
+            .unwrap()
+            .bind(&router, "/generate", None, None)
+            .unwrap();
         let starts = Cell::new(0);
         let rebuilt = Cell::new(false);
         let start = || starts.set(starts.get() + 1);
         let send = async {
-            if matches!(payload, Payload::Opaque | Payload::OneShot) {
-                let winner = typed_selection(&router);
-                let post = winner
-                    .admit()
-                    .unwrap()
-                    .bind(&router, "/generate", None, None)
-                    .unwrap();
-                if matches!(payload, Payload::Opaque) {
-                    return post
-                        .send_form(form(), start, || {
-                            rebuilt.set(true);
-                            None
-                        })
-                        .await;
+            match payload {
+                Payload::Opaque => {
+                    post.send_form(form(), start, || {
+                        rebuilt.set(true);
+                        None
+                    })
+                    .await
                 }
-                return post.send(vec![42; STREAM_UPSTREAM_BODY_OVER], start).await;
+                Payload::Capped => {
+                    post.send_streamed(
+                        Body::from("abc"),
+                        router.max_payload_size,
+                        Arc::new(StreamProgress::new()),
+                        CountAtSend::default(),
+                    )
+                    .await
+                }
+                Payload::OneShot => post.send(vec![42; STREAM_UPSTREAM_BODY_OVER], start).await,
+                Payload::Inline => unreachable!("inline bytes are replayable"),
             }
-            let reserved = payload.reserve(
-                client.post(&wire.url),
-                Bytes::from_static(b"abc"),
-                &dispatch,
-            );
-            execute_reserved(reserved, start).await
         };
         let server = async {
             let incoming = wire.read().await;
@@ -409,7 +412,7 @@ async fn issue_9777_transport_does_not_replay_a_deferred_or_unretained_upload() 
                 assert_form(&incoming);
             }
         };
-        let (result, rows) = with_rows(RESENDS, wire.drive(pin!(send), server)).await;
+        let (result, rows) = with_rows("smg_", wire.drive(pin!(send), server)).await;
         let error = result.unwrap_err();
         assert!(
             is_pre_response_transport_error(&error),
@@ -418,8 +421,18 @@ async fn issue_9777_transport_does_not_replay_a_deferred_or_unretained_upload() 
         assert!(!error.is_builder());
         assert_eq!(rebuilt.get(), matches!(payload, Payload::Opaque));
         assert_eq!(wire.requests.get(), 1);
-        assert_eq!(starts.get(), 1);
-        assert_resends(&rows, 0);
+        if matches!(payload, Payload::Capped) {
+            // send_streamed records the logical start itself, not via a callback.
+            let requests = rows_of(&rows, "smg_worker_requests_total{");
+            assert_eq!(requests.len(), 1, "{rows:?}");
+            assert!(
+                requests[0].contains(&wire.url) && requests[0].ends_with(" 1"),
+                "{rows:?}"
+            );
+        } else {
+            assert_eq!(starts.get(), 1);
+        }
+        assert_resends(&rows_of(&rows, RESENDS), 0);
         router.worker_registry.remove_by_url(&wire.url).unwrap();
         assert_eq!(gate.state(), Drained);
     }

@@ -136,6 +136,12 @@ fn http_dispatch_refuses_reservations_during_both_status_writes() {
     let dispatch = Dispatch::Http(gate.clone());
     let check_paused = || assert!(gate.clone().try_reserve().is_none());
     assert!(dispatch.apply_transition(WorkerStatus::Draining, check_paused));
+    assert_eq!(
+        gate.state(),
+        HttpDrainState::Pending,
+        "an idle pause isn't a fence"
+    );
+    check_paused();
     assert!(dispatch.apply_transition(WorkerStatus::Ready, check_paused));
     assert!(gate.try_reserve().is_some());
 }

@@ -103,9 +103,9 @@ fn stop_at_done() -> ChunkMode {
 }
 
 #[tokio::test]
-async fn issue_9777_relay_hook_releases_reader_before_queued_tail() {
+async fn issue_9777_the_hooks_last_chunk_ends_the_relay_before_the_edge_drains() {
     let (gate, permit) = fenced_response_permit();
-    let (sender, rx) = mpsc::channel(2);
+    let (sender, rx) = mpsc::channel(3);
     let expected = [
         Bytes::from_static(b"data: a\n\n"),
         Bytes::from_static(b"data: [DONE]\n\n"),
@@ -113,6 +113,9 @@ async fn issue_9777_relay_hook_releases_reader_before_queued_tail() {
     for frame in &expected {
         sender.try_send(Ok(frame.clone())).unwrap();
     }
+    sender
+        .try_send(Ok(Bytes::from_static(b"data: after\n\n")))
+        .unwrap();
     let upstream = GuardedStream::new(ReceiverStream::new(rx), permit.fork());
     let mut answer = relay_of(upstream, stop_at_done());
     BodyDuties::hand(&mut answer, |duties| duties.http_drain = Some(permit));
@@ -126,22 +129,6 @@ async fn issue_9777_relay_hook_releases_reader_before_queued_tail() {
     })
     .await
     .expect("hook must stop the open upstream and deliver the queued tail");
-}
-
-#[tokio::test]
-async fn the_hooks_last_chunk_ends_the_relay() {
-    let frames = frames_through(
-        vec![b"data: a\n\n", b"data: [DONE]\n\n", b"data: after\n\n"],
-        stop_at_done(),
-    )
-    .await;
-    assert_eq!(
-        frames,
-        [
-            Bytes::from_static(b"data: a\n\n"),
-            Bytes::from_static(b"data: [DONE]\n\n")
-        ]
-    );
 }
 
 #[tokio::test]

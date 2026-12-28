@@ -4177,8 +4177,9 @@ mod tests {
             circuit_breaker::{CircuitBreakerConfig, CircuitState},
             resilience::ResolvedResilience,
         },
+        http_dispatch::HttpDrainState::{Drained, Stopped},
         identity::{basic::WorkerMetadata, error::WorkerResult},
-        test_support::{no_health_check, RefusedAddress},
+        test_support::{no_health_check, tracked_http_gate, RefusedAddress},
     };
 
     use super::*;
@@ -4320,31 +4321,6 @@ mod tests {
                 UNKNOWN_MODEL_ID,
             )
             .await
-    }
-
-    #[tokio::test]
-    async fn issue_9777_transcription_keeps_the_registration_until_the_answer_ends() {
-        use smg_worker::http_dispatch::HttpDrainState::{Drained, Stopped};
-
-        for stream in [false, true] {
-            let (url, _) = spawn_capture_stub_on(
-                "/v1/audio/transcriptions",
-                "application/json",
-                r#"{"text":"ok"}"#,
-            )
-            .await;
-            let router =
-                streaming_router(least_load_policy(), 1024 * 1024, vec![plain_worker(&url)]);
-            let selected = router.select_first_worker(None).unwrap();
-            let gate = selection::gate(&selected);
-            let answer = transcribe_clip_as(&router, stream).await;
-            assert_eq!(answer.status(), StatusCode::OK);
-            router.worker_registry.remove_by_url(&url).unwrap();
-            assert_eq!(gate.state(), Stopped);
-            drop(answer);
-            placement::hold::until("transcription owners released", || gate.state() == Drained)
-                .await;
-        }
     }
 
     #[tokio::test]
@@ -5071,14 +5047,33 @@ mod tests {
     }
 
     #[test]
-    fn test_select_first_worker_regular() {
+    fn issue_9777_test_select_first_worker_regular_and_cancel_bind_the_same_registration() {
         let router = create_test_regular_router();
-        let result = router.select_first_worker(None);
+        let registry = &router.worker_registry;
+        let fleet = registry.global_generation();
+        let get = router.select_first_worker(None).unwrap();
+        let url = get.target().url();
+        assert!(matches!(url, "http://worker1:8080" | "http://worker2:8080"));
 
-        assert!(result.is_ok());
-        let url = result.unwrap().target().url().to_string();
-        // DashMap doesn't guarantee order, so just check we get one of the workers
-        assert!(url == "http://worker1:8080" || url == "http://worker2:8080");
+        // Compare against the published order, not registration order.
+        let targets = cancellation_targets(&fleet, None).unwrap();
+        let [CancelTarget::Regular(first), CancelTarget::Regular(other)] = targets.as_slice()
+        else {
+            panic!("both regular workers should receive cancellation");
+        };
+        assert!(Arc::ptr_eq(get.target(), first.target()));
+        assert!(Arc::ptr_eq(selection::gate(&get), selection::gate(first)));
+        for target in [first, other] {
+            assert!(Arc::ptr_eq(
+                selection::gate(target),
+                tracked_http_gate(fleet.routing(), target.target()),
+            ));
+        }
+        drop(fleet);
+        registry.remove_by_url(url).unwrap();
+        assert!(get.reserve().is_err());
+        assert!(first.reserve().is_err());
+        assert!(matches!(other.reserve(), Ok(Some(_))));
     }
 
     #[test]
@@ -8614,8 +8609,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_upstream_cut_on_a_messages_stream_ends_it_with_the_api_s_error_event() {
-        use smg_worker::http_dispatch::HttpDrainState::{Drained, Stopped};
-
         let url = spawn_cut_stub(
             "/v1/messages",
             "text/event-stream",
@@ -9912,7 +9905,7 @@ mod tests {
     const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
 
     #[tokio::test]
-    async fn the_engine_hears_the_status_a_transcriptions_worker_answered() {
+    async fn issue_9777_the_engine_hears_the_status_a_transcriptions_worker_answered() {
         for (status, word) in [
             (StatusCode::OK, "completed Ok 200"),
             (StatusCode::BAD_REQUEST, "completed ClientError 400"),
@@ -9925,9 +9918,14 @@ mod tests {
             let router = breaker_router(&[&url], fast_retry_config(1), 5);
             let heard = hearing_engine_on(&router.policy_registry);
 
+            let selected = router.select_first_worker(None).unwrap();
+            let gate = selection::gate(&selected);
             let response = transcribe_clip(&router).await;
             assert_eq!(response.status(), status);
+            router.worker_registry.remove_by_url(&url).unwrap();
+            assert_eq!(gate.state(), Stopped);
             drop(response);
+            assert_eq!(gate.state(), Drained);
 
             assert_eq!(hits.load(AtomicOrdering::SeqCst), 1, "{status}");
             assert_eq!(
@@ -9983,7 +9981,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_engine_hears_a_streamed_transcriptions_end_from_its_relay() {
+    async fn issue_9777_the_engine_hears_a_streamed_transcriptions_end_from_its_relay() {
         for (status, word) in [
             (StatusCode::OK, "completed Ok 200"),
             (StatusCode::SERVICE_UNAVAILABLE, "completed ServerError 503"),
@@ -9992,9 +9990,15 @@ mod tests {
             let router = breaker_router(&[&url], fast_retry_config(1), 5);
             let heard = hearing_engine_on(&router.policy_registry);
 
+            let selected = router.select_first_worker(None).unwrap();
+            let gate = selection::gate(&selected);
             let response = transcribe_clip_as(&router, true).await;
             assert_eq!(response.status(), status);
-            drop(to_bytes(response.into_body(), usize::MAX).await);
+            router.worker_registry.remove_by_url(&url).unwrap();
+            let body = at_the_edge(response).into_body();
+            assert_eq!(gate.state(), Stopped);
+            to_bytes(body, usize::MAX).await.unwrap();
+            assert_eq!(gate.state(), Drained);
 
             assert_eq!(
                 heard_after(&heard, 3).await,
@@ -10005,7 +10009,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_engine_hears_a_transcriptions_client_that_left_as_cancelled() {
+    async fn issue_9777_the_engine_hears_a_transcriptions_client_that_left_as_cancelled() {
         #[expect(
             clippy::disallowed_methods,
             reason = "test stub server lives for the duration of the test process"
@@ -10034,9 +10038,14 @@ mod tests {
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
         let heard = hearing_engine_on(&router.policy_registry);
 
+        let selected = router.select_first_worker(None).unwrap();
+        let gate = selection::gate(&selected);
         let response = transcribe_clip_as(&router, true).await;
         assert_eq!(response.status(), StatusCode::OK);
+        router.worker_registry.remove_by_url(&url).unwrap();
+        assert_eq!(gate.state(), Stopped);
         drop(response);
+        placement::hold::until("transcription owners released", || gate.state() == Drained).await;
 
         assert_eq!(
             heard_after(&heard, 3).await,

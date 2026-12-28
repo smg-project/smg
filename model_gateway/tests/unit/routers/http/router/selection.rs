@@ -278,35 +278,6 @@ fn external() -> BasicWorker {
     worker
 }
 
-#[test]
-fn issue_9777_selection_get_and_cancel_keep_each_registration_until_send() {
-    let router = streaming_router(
-        PolicyConfig::RoundRobin,
-        1024,
-        vec![ready("http://a:8000"), ready("http://b:8000")],
-    );
-    let registry = &router.worker_registry;
-    let fleet = registry.global_generation();
-    let get = router.select_first_worker(None).unwrap();
-    let targets = cancellation_targets(&fleet, None).unwrap();
-    let [CancelTarget::Regular(first), CancelTarget::Regular(other)] = targets.as_slice() else {
-        panic!("both regular workers should receive cancellation");
-    };
-    assert!(Arc::ptr_eq(get.target(), first.target()));
-    assert!(Arc::ptr_eq(gate(&get), gate(first)));
-    for target in [first, other] {
-        assert!(Arc::ptr_eq(
-            gate(target),
-            tracked_http_gate(fleet.routing(), target.target()),
-        ));
-    }
-    drop(fleet);
-    registry.remove_by_url(get.target().url()).unwrap();
-    assert!(Arc::clone(gate(&get)).try_reserve().is_none());
-    assert!(Arc::clone(gate(first)).try_reserve().is_none());
-    assert!(Arc::clone(gate(other)).try_reserve().is_some());
-}
-
 fn decode() -> BasicWorker {
     BasicWorkerBuilder::new("http://decode:8000")
         .worker_type(WorkerType::Decode)

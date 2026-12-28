@@ -498,34 +498,24 @@ async fn a_reused_root_id_is_refused_not_spliced() {
 }
 
 #[tokio::test]
-async fn issue_9777_thread_reissue_and_read_error_keep_the_worker_until_delivery() {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let threads = MessageThreads::new().limited(1024);
-        let reply = |text: &str| answer("msg_taken", json!([{"type": "text", "text": text}]));
-        let (_, first) = accepted(threads.resolve(create("first", false), None).await);
-        let original = threads.stored(first.unwrap(), reply("one")).await;
-        assert_eq!(body_of(original).await["id"], "msg_taken");
-
-        for (mut response, expected) in [
-            (reply("two"), StatusCode::OK),
-            (reply(&"x".repeat(1024)), StatusCode::INTERNAL_SERVER_ERROR),
-        ] {
-            let (_, turn) = accepted(threads.resolve(create("next", false), None).await);
-            let gate = attach_worker_drain(&mut response);
-            let response = threads.stored(turn.unwrap(), response).await;
-            assert_eq!(response.status(), expected);
-            let bytes = read_buffered_at_edge(response, &gate);
-            let value: Value = serde_json::from_slice(&bytes).unwrap();
-            if expected == StatusCode::OK {
-                assert_ne!(value["id"].as_str().unwrap(), "msg_taken");
-                assert_eq!(value["content"][0]["text"], "two");
-            } else {
-                assert_eq!(value["error"]["code"], "thread_answer_unreadable");
-            }
-        }
-    })
+async fn issue_9777_thread_read_error_keeps_the_worker_until_delivery() {
+    let threads = MessageThreads::new().limited(1024);
+    let (_, turn) = accepted(threads.resolve(create("hi", false), None).await);
+    let mut reply = answer(
+        "msg_big",
+        json!([{"type": "text", "text": "x".repeat(1024)}]),
+    );
+    let gate = attach_worker_drain(&mut reply);
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        threads.stored(turn.unwrap(), reply),
+    )
     .await
     .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = read_buffered_at_edge(response, &gate);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["code"], "thread_answer_unreadable");
 }
 
 #[tokio::test]
@@ -602,7 +592,7 @@ async fn an_evicted_create_turn_ends_the_thread() {
 }
 
 #[tokio::test]
-async fn an_answer_under_a_stored_id_leaves_the_first_turn() {
+async fn issue_9777_an_answer_under_a_stored_id_leaves_the_first_turn() {
     let threads = MessageThreads::new();
     let create = |system: &str| {
         request(json!({
@@ -619,14 +609,14 @@ async fn an_answer_under_a_stored_id_leaves_the_first_turn() {
                 .resolve(create(system), Some(tenant.to_string()))
                 .await,
         );
-        let answered = threads.stored(turn.expect("a turn"), reply(system)).await;
+        let mut response = reply(system);
+        let gate = attach_worker_drain(&mut response);
+        let answered = threads.stored(turn.expect("a turn"), response).await;
         assert_eq!(answered.status(), StatusCode::OK);
-        ids.push(
-            body_of(answered).await["id"]
-                .as_str()
-                .expect("an id")
-                .to_string(),
-        );
+        let bytes = read_buffered_at_edge(answered, &gate);
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["content"][0]["text"], system);
+        ids.push(value["id"].as_str().expect("an id").to_string());
     }
     assert_eq!(ids[0], "msg_taken");
     assert_ne!(ids[1], "msg_taken", "the second answer is reissued");

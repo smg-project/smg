@@ -18,16 +18,6 @@ fn http_dispatch_idle_fence_is_final() {
 }
 
 #[test]
-fn http_dispatch_idle_pause_is_reversible_but_never_proves_a_drain() {
-    let gate = HttpDispatchGate::new(1);
-    gate.pause();
-    assert_eq!(gate.state(), Pending);
-    assert!(gate.clone().try_reserve().is_none());
-    assert!(gate.resume_after(|| assert!(gate.clone().try_reserve().is_none())));
-    assert!(gate.try_reserve().is_some());
-}
-
-#[test]
 fn http_dispatch_pause_and_recovery_preserve_existing_owners() {
     let gate = HttpDispatchGate::new(1);
     let first = gate.clone().try_reserve().unwrap();
