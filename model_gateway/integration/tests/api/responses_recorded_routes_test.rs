@@ -1,12 +1,10 @@
-//! Recorded Responses API gateway contract cases not covered by other tests:
-//! - SSE `event:` framing, contiguous 0-based `sequence_number`, 9-event text
-//!   lifecycle order, and `resp_`/`msg_` id continuity against
-//!   `https://developers.openai.com/api/reference/resources/responses/streaming-events`
-//!   (read 2026-12-28).
-//! - `POST /v1/responses/{id}/cancel` state transitions and refusals plus repeat
-//!   `DELETE /v1/responses/{id}` 404 against
-//!   `https://developers.openai.com/api/reference/resources/responses/methods/{cancel,delete}`
-//!   (read 2026-12-28).
+//! Responses API gateway cases not covered by other tests, against pages read 2026-12-28:
+//! - SSE `event:` framing, contiguous 0-based `sequence_number`, the 9-event text order,
+//!   and `resp_`/`msg_` id continuity:
+//!   `https://developers.openai.com/api/reference/resources/responses/streaming-events`.
+//! - The gRPC router's cancel transitions and refusals, and a repeat delete answering 404:
+//!   `https://developers.openai.com/api/reference/resources/responses/methods/cancel` and
+//!   `https://developers.openai.com/api/reference/resources/responses/methods/delete`.
 
 use std::sync::Arc;
 
@@ -22,6 +20,7 @@ use smg::{
     config::{RouterConfig, RoutingMode},
 };
 use smg_data_connector::{ResponseId, StoredResponse};
+use smg_external_router::sse::SseDecoder;
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
@@ -142,31 +141,29 @@ async fn responses_stream_emits_documented_events_in_order_with_typed_ids() {
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("read SSE stream");
-    let raw_stream = std::str::from_utf8(&bytes).expect("SSE stream is UTF-8");
-    assert!(
-        !raw_stream.contains("data: [DONE]"),
-        "Responses SSE stream ends with a JSON terminal event, not [DONE]: {raw_stream}"
-    );
 
+    let mut decoder = SseDecoder::new();
+    decoder.push(&bytes).expect("push SSE bytes");
     let mut events = Vec::new();
-    let mut pending_event: Option<&str> = None;
-    for line in raw_stream.lines() {
-        if let Some(event_name) = line.strip_prefix("event: ") {
-            pending_event = Some(event_name);
-        } else if let Some(data) = line.strip_prefix("data: ") {
-            let event: Value =
-                serde_json::from_str(data).expect("every SSE data frame is valid JSON");
-            let event_name = pending_event
-                .take()
-                .expect("every SSE data frame has a preceding event: header");
-            assert_eq!(
-                event["type"].as_str(),
-                Some(event_name),
-                "SSE event header must match data.type: {event}"
-            );
-            events.push(event);
-        }
+    while let Some(frame) = decoder.next_frame() {
+        let frame = frame.expect("valid SSE frame");
+        assert!(
+            !frame.is_done(),
+            "Responses SSE stream must not emit [DONE]"
+        );
+        let event: Value = frame.decode_data().expect("valid SSE JSON payload");
+        assert_eq!(
+            frame.event_type.as_deref(),
+            event["type"].as_str(),
+            "SSE event header must match data.type: {event}"
+        );
+        events.push(event);
     }
+    assert_eq!(
+        decoder.buffered_len(),
+        0,
+        "unterminated trailing bytes in SSE stream"
+    );
     assert!(!events.is_empty(), "expected at least one SSE event");
 
     for (expected_seq, event) in events.iter().enumerate() {
@@ -180,7 +177,7 @@ async fn responses_stream_emits_documented_events_in_order_with_typed_ids() {
     let mut collapsed_types: Vec<&str> = Vec::new();
     for event in &events {
         let kind = event["type"].as_str().expect("string event type");
-        if collapsed_types.last() != Some(&kind) {
+        if kind != "response.output_text.delta" || collapsed_types.last() != Some(&kind) {
             collapsed_types.push(kind);
         }
     }

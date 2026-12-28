@@ -4,7 +4,7 @@ use openai_protocol::{
     chat::{
         ChatChoice, ChatCompletionMessage, ChatCompletionResponse, ChatCompletionStreamResponse,
     },
-    common::{ConversationRef, FunctionCallResponse, ToolCall, Usage},
+    common::{to_value_exact, ConversationRef, FunctionCallResponse, ToolCall, Usage},
     messages::{ContentBlock, Message, StopReason, Usage as MessagesUsage},
     responses::{
         IncompleteDetails, IncompleteReason, InputTokensDetails, OutputTokensDetails,
@@ -26,6 +26,7 @@ const SUITES: &[(&str, &str)] = &[
 ];
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FamilySuite {
     family: String,
     spec: String,
@@ -42,6 +43,7 @@ struct FamilySuite {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Departure {
     id: String,
     field: String,
@@ -61,6 +63,7 @@ enum DepartureKind {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RequestCase {
     id: String,
     page: String,
@@ -84,7 +87,7 @@ struct RequestCase {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 enum RequestExpectation {
     Accept {
         #[serde(default)]
@@ -103,6 +106,7 @@ enum RequestExpectation {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ShapeCase {
     id: String,
     page: String,
@@ -118,6 +122,7 @@ struct ShapeCase {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResponseParseCase {
     id: String,
     page: String,
@@ -131,7 +136,7 @@ struct ResponseParseCase {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 enum ResponseParseExpectation {
     Accept {
         #[serde(default)]
@@ -704,7 +709,7 @@ fn build_responses_response_fixture(name: &str) -> Result<Value, String> {
             .build(),
         other => return Err(format!("unknown responses response fixture: {other}")),
     };
-    serde_json::to_value(&response)
+    to_value_exact(&response)
         .map_err(|err| format!("responses response failed to serialize: {err}"))
 }
 
@@ -745,7 +750,7 @@ fn drive_response_parse_case<T: serde::de::DeserializeOwned + serde::Serialize>(
             Ok(parsed),
         ) => {
             if !re_serialized.is_empty() || !absent_pointers.is_empty() {
-                let wire = serde_json::to_value(&parsed).map_err(|err| {
+                let wire = to_value_exact(&parsed).map_err(|err| {
                     format!(
                         "case {}: parsed response failed to serialize: {err}",
                         case.id
