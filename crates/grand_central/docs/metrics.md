@@ -142,14 +142,15 @@ A spec source adds the three spec series.
 | `smg_workers_overloaded` | Overloaded workers by `model`. Each worker counts once per distinct label. A label with no overloaded workers shows 0 until its last worker leaves. |
 | `smg_worker_stalled` | Liveness veto on a worker, by `worker` and `reason` (`unreachable` or `wedged`): 1 while this replica leads and routing skips the worker, absent otherwise. |
 | `smg_grand_central_circuit_breakers_open` | Workers whose circuit breaker on this controller is open and inside its timeout. A filter that reads the breaker, such as `healthy`, keeps them out of a decision. |
-| `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane. |
+| `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane, and `0` for rows refused at the 1,024-worker limit. |
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
 | `smg_kv_event_batches_total` | KV event batches by `worker` and `disposition` (`applied`, `snapshot`, `stale`, `load_only`, `not_indexed`). |
 | `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the six core reasons at zero. |
 | `smg_kv_event_gaps_total` | KV event sequence gaps by `worker` and `outcome` (`replay_requested`, `unrecovered_kept`, `unrecovered_cleared`). Active event streams seed all three at zero. |
 | `smg_kv_event_missed_batches_total` | KV event batches skipped without replay, by `worker`. Active event streams seed this counter at zero. |
 | `smg_kv_event_stream_errors_total` | KV event streams that failed after connecting, by `worker` and gRPC status code `error`. |
-| `smg_kv_event_degraded_ranks` | Degraded KV event ranks per indexed `worker`: 1 while the index may be stale after an unreplayed gap or partial relay snapshot (`unknown_before`), 0 otherwise. |
+| `smg_kv_event_subscription_failures_total` | Times the KV index refused the worker's row at the 1,024-worker per-model limit, by `worker` and `reason` (`intern_failed`). A refused restatement counts again. Absent until the first refusal. |
+| `smg_kv_event_degraded_ranks` | Degraded ranks per `worker`: 1 while the index may be stale after an unreplayed gap or partial relay snapshot (`unknown_before`), or while refused at the 1,024-worker limit; 0 otherwise. |
 | `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` or `FAILED_PRECONDITION` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
 
 After a failed poll, the engine load gauges disappear unless the report and its newest running or waiting work were sampled within the last 30 seconds.
@@ -161,7 +162,7 @@ The `worker` label masks URL user information and drops the query and fragment.
 When this changes the URL, the controller appends the registry ID in brackets to distinguish workers with the same masked address.
 A replacement at the same URL has no engine load gauges until it reports its own load.
 Per-worker KV series leave the page when their worker leaves the registry.
-For a data-parallel engine, each rank row exports its own `smg_kv_index_blocks` and `smg_kv_event_degraded_ranks`, while the shared event stream's counters and availability gauge sit under rank 0.
+For a data-parallel engine, each rank row exports its own `smg_kv_index_blocks`, `smg_kv_event_degraded_ranks` and `smg_kv_event_subscription_failures_total`, while the shared event stream's counters and availability gauge sit under rank 0.
 
 All six gauges and `smg_kv_index_entries` share the gateway's limit of 1,024 distinct model IDs per process.
 New IDs beyond that limit and IDs longer than 256 bytes share the label `other`.
@@ -643,9 +644,10 @@ The engine writes them as text at each scrape, with the admissions' families (`I
 
 ### Admissions
 
-Ten families show what a spec's admissions count.
-The engine writes them as text at each scrape (`InProcess::render_series`), and its host appends that text to its page.
-An SMG gateway does, and so does the standalone controller on its own metrics page.
+The families below show what a spec's admissions count.
+The engine writes them as text at each scrape, and its host appends that text to its page.
+An SMG gateway does (`InProcess::render_series`), and so does the standalone controller on its own metrics page.
+`smg_policy_admission_preempt_tries_total` stands on the controller's page alone.
 
 - `smg_policy_admission_requests_total{admission,band,result}` counts the requests of a held band by their first answer.
   Under a scheduler that holds requests, `result` is `passed`, `held`, `full`, `band-full` or `closed`.
@@ -730,9 +732,20 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - The contract states no word of its own for a request put out.
   So a named lease that its own client cancels ahead of a first token counts here too.
 
-- A named lease that ends any other way counts as a lost try, and the series counts nothing.
+- A named lease that ends any other way counts as a lost try, and that series counts nothing.
   Mostly a byte went first, and nobody was put out.
   A lease whose worker failed by itself ends so too.
+
+- `smg_policy_admission_preempt_tries_total{result}` counts a controller's tries, under a spec with an admission, at zero too.
+  `sent` counts the frames that named a lease, and `put-out` the named requests put out.
+
+- `lost` counts the named tries that did not end as `put-out`.
+  It does not say that the request has ended, or that a worker has room.
+
+- `untold` counts the names that no gateway's list took: the gateway had no list, or a full one.
+  Such a name counts again when its lease ends, mostly as `lost`, so `lost` can pass `sent`.
+
+- A frame names a lease alone, so that series has no `admission` label.
 
 - A gateway may refuse a request just as its worker's answer ends.
   That request was put out, and its lease counts as a lost try.
@@ -871,10 +884,10 @@ A host's `InProcess::close_admission` writes the step's close to the log once, w
 It writes the line under a spec whose bindings name an admission, and wherever the close ended a ticket.
 
 A controller's engine writes one line of the leases it named to be put out: `requests named to be put out`.
-The line states four counts since the engine's start: the frames sent, the requests put out, the tries lost, and the names that no frame carried.
-No frame carries a name where the gateway's session takes no such list, or where its list holds 1,024 names.
+The line states four counts since the engine's start: frames sent, requests put out, named tries that did not end so, and names that no gateway's list took.
+No list takes a name where the gateway's session has none, or where its list holds 1,024 names.
 It comes where a count moved, a minute behind the last line at the soonest, and at the step's close.
-No series counts a lost try.
+`smg_policy_admission_preempt_tries_total` shows the same four counts.
 
 ### A tenant's highest band
 

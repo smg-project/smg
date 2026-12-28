@@ -60,7 +60,7 @@ use super::reach::{ListReach, Reach};
 use super::sent_trees::SentTrees;
 use super::{
     found::{as_built, engine_of, untold_engine_id},
-    kv_tables::KvTables,
+    kv_tables::{indexed_under, KvTables, Refusal},
     membership_writer::RowRevision,
     object::{
         answers_http2, builder, dial_address, dials_http, external, takes_default, thresholds,
@@ -225,12 +225,12 @@ struct Held {
 }
 
 impl Held {
-    fn state(&mut self, row: &WorkerRow) {
+    /// The caller reports the refusal after it lets the `held` lock go.
+    #[must_use]
+    fn state(&mut self, row: &WorkerRow) -> Option<Refusal> {
         self.unrank(row.id);
         self.rank(row.id, &row.facts);
-        if let Some(tables) = &self.tables {
-            tables.member(row);
-        }
+        self.tables.as_ref()?.member(row)
     }
 
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
@@ -1124,6 +1124,8 @@ impl<G: Generation> Objects<G> {
     }
 
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
+        #[cfg(all(test, feature = "follower"))]
+        OBJECT_LOOKUPS.set(OBJECT_LOOKUPS.get() + 1);
         let held = self.held.read();
         held.objects
             .get(&row)
@@ -1182,6 +1184,14 @@ impl<G: Generation> Objects<G> {
             .collect();
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
         let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
+        let tables = self.held.read().tables.clone();
+        let moved = rows.iter().filter(|row| {
+            let model = indexed_under(row).filter(|_| self.dials_row(row.facts.reachable_from));
+            let (model, rank) = (model.map(String::as_str), row.facts.dp_rank);
+            let holds = |tables: &Arc<KvTables>| tables.holds_lane_of(row.id, model, rank);
+            tables.as_ref().and_then(holds) == Some(false)
+        });
+        let vacated: FxHashSet<_> = moved.map(|row| row.id).chain(replaced.clone()).collect();
         let mutations: usize = rows
             .iter()
             .zip(&built)
@@ -1202,6 +1212,12 @@ impl<G: Generation> Objects<G> {
             for id in gone {
                 self.end(id);
             }
+            // Ahead of every row that takes a lane: one that finds its index full is not tried again.
+            for &id in &vacated {
+                if let Some(tables) = &self.held.write().tables {
+                    tables.free_lane(id);
+                }
+            }
             #[cfg(all(test, feature = "in-process", feature = "follower"))]
             let mut laid_done = 0usize;
             for (row, worker) in rows.iter().zip(built) {
@@ -1216,7 +1232,7 @@ impl<G: Generation> Objects<G> {
                             }
                         });
                     }
-                } else if self.remade(row) {
+                } else if vacated.contains(&row.id) || self.remade(row) {
                     self.restate(row);
                 }
             }
@@ -1287,21 +1303,26 @@ impl<G: Generation> Objects<G> {
         notify_after_end(id);
     }
 
-    fn restate(&self, row: &WorkerRow) {
+    pub(super) fn restate(&self, row: &WorkerRow) {
         let dialed = self.dials_row(row.facts.reachable_from);
-        let held = &mut *self.held.write();
-        let standing = held.objects.get(&row.id);
-        let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
-            return;
+        let (object, refusal) = {
+            let held = &mut *self.held.write();
+            let standing = held.objects.get(&row.id);
+            let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
+                return;
+            };
+            let object = Arc::clone(&standing.object);
+            // Only a row that stands is restated: `..standing` keeps the `stated` its facts gave.
+            let laid = Laid {
+                remainder: Arc::new(RowRemainder::of(row)),
+                ..standing
+            };
+            held.replace(row.id, Some((id, laid)));
+            let refusal = if dialed { held.state(row) } else { None };
+            (object, refusal)
         };
-        // Only a row that stands is restated: `..standing` keeps the `stated` its facts gave.
-        let laid = Laid {
-            remainder: Arc::new(RowRemainder::of(row)),
-            ..standing
-        };
-        held.replace(row.id, Some((id, laid)));
-        if dialed {
-            held.state(row);
+        if let Some(refusal) = refusal {
+            refusal.report(row, object.redacted_url());
         }
     }
 
@@ -1409,6 +1430,7 @@ impl<G: Generation> Objects<G> {
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         let others = |other: &RowRevision| other.row != row.id;
         let mut handed = false;
+        let mut refused = None;
         if let Some(other) = self.standing(&id).filter(others) {
             if old == OldLife::Ends {
                 self.end(other.row);
@@ -1419,6 +1441,8 @@ impl<G: Generation> Objects<G> {
                     let mut held = self.held.write();
                     #[cfg(feature = "controller")]
                     held.tell_a_list_left(other.row, &object, &row.facts);
+                    let tables = held.tables.as_ref();
+                    refused = tables.and_then(|tables| tables.take_refused(other.row));
                     held.leave(other.row)
                 };
                 self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
@@ -1450,10 +1474,14 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.get(&id).map(|w| self.host_count(&id, &w))
         };
-        let (standing, laid) = {
+        let (standing, laid, refusal) = {
             let mut entries = self.held.write();
+            // The URL keeps its registry entry, so the count exported under it goes on.
+            if let (Some(tables), Some(refused)) = (&entries.tables, refused) {
+                tables.keep_refused(row.id, refused);
+            }
             // The ranks first: a row laid again leaves the rank its standing object dials.
-            entries.state(row);
+            let refusal = entries.state(row);
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
             let old_count = entries.rows.get(&id).map(|standing| &standing.count);
@@ -1489,8 +1517,12 @@ impl<G: Generation> Objects<G> {
                 count: Arc::clone(old_count.or(left.as_ref()).unwrap_or(&laid.count)),
                 ..laid.clone()
             };
-            (entries.replace(row.id, Some((id.clone(), first))), laid)
+            let standing = entries.replace(row.id, Some((id.clone(), first)));
+            (standing, laid, refusal)
         };
+        if let Some(refusal) = refusal {
+            refusal.report(row, object.redacted_url());
+        }
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
         let follows = self.follows_published_overload();
@@ -2126,6 +2158,9 @@ fn notify_before_reconcile_staged() {
 pub(crate) fn take_row_lent_reads() -> usize {
     ROW_LENT_READS.with(|reads| reads.replace(0))
 }
+
+#[cfg(all(test, feature = "follower"))]
+thread_local!(pub(crate) static OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 #[cfg(all(test, feature = "controller"))]
 pub(crate) fn take_remainders_calls() -> usize {

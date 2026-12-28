@@ -1483,3 +1483,75 @@ fn a_pinned_keys_idle_time_starts_over_where_every_filter_refuses_its_pool() {
     assert_eq!(renewed.0, made.0, "the pins stand");
     assert_ne!(renewed.1, made.1, "the key's idle time starts over");
 }
+
+#[test]
+fn keyed_ring_defers_when_all_workers_hit_has_capacity_limits() {
+    use crate::{document::spec::API_VERSION, engine::decision::LiftedVeto};
+
+    let yaml = format!(
+        "apiVersion: {API_VERSION}
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 2
+              metrics:
+                - name: candidate.in_flight
+    score:
+      - consistent-hash:
+          session_key_keeps_overloaded_owner: true
+    pick: best
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: default
+"
+    );
+    let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("valid yaml");
+    let spec = AppliedSpec::validate(&doc).expect("valid spec");
+    let engine = spec.engine();
+
+    let mut rows = pool(4, 17, 0, 0);
+    let ring = ringed(&mut rows, 17);
+    for row in &mut rows {
+        row.health.overloaded = false;
+        row.in_flight = 2;
+    }
+    let at = [42u64];
+    let facts = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(42),
+        seed: 7,
+        ring: Some(&ring),
+        ring_positions: &at,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+    let pool_facts = facts_of(&rows);
+    let mut scratch = Scratch::new();
+
+    let whole = engine.decide(&facts, &pool_facts, &rows, &cx, &mut scratch);
+    assert_eq!(whole.trace().lifted, LiftedVeto::Overload);
+    assert!(
+        engine
+            .decide_keyed(&facts, &Listed::of(&rows), &cx)
+            .is_none(),
+        "keyed walk must defer when all workers hit has-capacity.limits"
+    );
+    assert!(
+        engine
+            .decide_keyed_among(&facts, &Listed::of(&rows), &cx, true, || true)
+            .is_none(),
+        "first-alone keyed walk must defer when all workers hit has-capacity.limits"
+    );
+
+    rows[3].in_flight = 0;
+    let whole_under = engine.decide(&facts, &pool_facts, &rows, &cx, &mut scratch);
+    assert_eq!(whole_under.trace().lifted, LiftedVeto::None);
+    let keyed = engine
+        .decide_keyed(&facts, &Listed::of(&rows), &cx)
+        .expect("keyed walk succeeds when a survivor stands under has-capacity.limits");
+    assert_eq!(answer(&keyed), answer(&whole_under));
+    assert_eq!(keyed.trace().lifted, LiftedVeto::None);
+}

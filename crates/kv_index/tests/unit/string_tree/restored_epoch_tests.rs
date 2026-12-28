@@ -1,5 +1,7 @@
 use std::{
     collections::BTreeMap,
+    env,
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -9,10 +11,10 @@ use std::{
 
 use super::{
     super::{
-        credible_epoch, intern_tenant, SnapshotNode, Tree, TreeSnapshot, EPOCH_COUNTER,
-        MAX_CREDIBLE_EPOCH, NODE_WEIGHT,
+        credible_epoch, intern_tenant, moved_clock, SnapshotNode, Tree, TreeSnapshot,
+        EPOCH_COUNTER, MATCH_SAMPLE_PERIOD, MAX_CREDIBLE_EPOCH, NODE_WEIGHT,
     },
-    wait_until, ClearExtendHookOnDrop, SetFlagOnDrop, AFTER_CLONE_GRAFT_HOOK,
+    wait_until, ClearExtendHookOnDrop, SetFlagOnDrop, AFTER_CLONE_GRAFT_HOOK, RESTORE_REREADS,
 };
 
 fn clock() -> u64 {
@@ -88,6 +90,97 @@ fn an_epoch_is_credible_up_to_the_limit_or_below_the_local_clock() {
     for (epoch, clock, restored) in cases {
         assert_eq!(credible_epoch(epoch, clock), restored, "{epoch} at {clock}");
     }
+}
+
+#[test]
+fn a_restore_writes_only_a_clock_that_is_behind_it() {
+    for clock in 0..40 {
+        for floor in 0..40 {
+            let mut reached = clock;
+            while reached < floor {
+                reached += MATCH_SAMPLE_PERIOD;
+            }
+            let expected = (reached != clock).then_some(reached);
+            assert_eq!(moved_clock(clock, floor), expected, "{clock} to {floor}");
+        }
+    }
+}
+
+#[test]
+fn a_restore_reads_the_tree_again_only_if_the_newest_entry_was_replaced() {
+    let twice = |first, second| {
+        let mut listed = snap(&[("a", first), ("b", 50)]);
+        listed.nodes[1].tenants.push(("t1".to_string(), second));
+        listed
+    };
+    let cases = [
+        ("nothing listed", Tree::new().snapshot(), 0),
+        ("nothing replaced", snap(&[("a", 60), ("b", 50)]), 0),
+        ("a tenant listed twice, newest last", twice(9, 60), 0),
+        ("an older entry lost", twice(9, 3), 0),
+        ("the newest entry lost", twice(60, 3), 1),
+        (
+            "the newest so far lost",
+            snap(&[("ab", 9), ("ac", 3), ("b", 50)]),
+            0,
+        ),
+        (
+            "the newest leaf lost",
+            snap(&[("ab", 60), ("ac", 3), ("b", 50)]),
+            1,
+        ),
+        (
+            "an older leaf lost",
+            snap(&[("b", 50), ("ab", 9), ("ac", 3)]),
+            0,
+        ),
+    ];
+    for (case, listed, rereads) in cases {
+        RESTORE_REREADS.set(0);
+        Tree::from_snapshot(&listed);
+        assert_eq!(RESTORE_REREADS.get(), rereads, "{case}");
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri starts no process")]
+fn a_restore_that_keeps_no_epoch_leaves_a_fresh_clock_alone() {
+    // Only at 0 can a clock show that it moved for nothing, so each case has a process of its own.
+    const CASE: &str = "KV_INDEX_FRESH_CLOCK_CASE";
+    let mut replaced = snap(&[("ab", 3), ("ac", 0)]);
+    replaced.nodes[0].tenants.clear();
+    replaced.nodes[2].tenants.clear();
+    let cases = [
+        ("an empty tree", Tree::new().snapshot()),
+        ("its only tenant replaced", replaced),
+    ];
+    let Some(name) = env::var_os(CASE) else {
+        let (_, module) = module_path!().split_once("::").expect("a module");
+        let test = format!("{module}::a_restore_that_keeps_no_epoch_leaves_a_fresh_clock_alone");
+        for (name, _) in cases {
+            let mut child = Command::new(env::current_exe().expect("this test binary"));
+            let child = child.args(["--exact", &test]).env(CASE, name);
+            let output = child.output().expect("the child run");
+            let printed = String::from_utf8_lossy(&output.stdout);
+            let passed = output.status.success() && printed.contains("1 passed");
+            assert!(passed, "{name}: {printed}");
+        }
+        return;
+    };
+    let (_, nothing) = cases.iter().find(|case| *case.0 == *name).expect("a case");
+    assert_eq!(clock(), 0, "not a fresh process");
+    assert_eq!(Tree::from_snapshot(nothing).total_char_size(), 0);
+
+    let tree = Tree::new();
+    tree.insert_text("a", "t1");
+    tree.merge_snapshot(&snap(&[("b", 4)]));
+    tree.evict_tenant_by_size(tree.total_char_size() - 1);
+    assert_eq!(
+        leaf_timestamp(&tree, "a"),
+        None,
+        "a, drawn first, outlived b"
+    );
+    assert_eq!(leaf_timestamp(&tree, "b"), Some(4));
 }
 
 #[test]
@@ -180,7 +273,7 @@ fn a_live_merge_compares_epochs_past_the_limit_by_age() {
 
 #[test]
 fn a_live_merge_keeps_the_leaf_that_another_thread_is_hitting() {
-    let remote = Tree::new();
+    let remote = Arc::new(Tree::new());
     // The oldest leaf but for the hits of the other thread.
     remote.insert_text("a-hot", "t1");
     remote.insert_text("z-old", "t1");
@@ -188,8 +281,12 @@ fn a_live_merge_keeps_the_leaf_that_another_thread_is_hitting() {
         remote.insert_text(&format!("m-mid-{i:03}"), "t1");
     }
 
-    let hot = |tree: &Tree| leaf_timestamp(tree, "a-hot").expect("a-hot");
+    let hot = |tree: &Tree| {
+        let node = tree.root.children.get(&'a').expect("a-hot");
+        node.tenant_last_access_time.get("t1").expect("a-hot")
+    };
     let stop = Arc::new(AtomicBool::new(false));
+    let _clear = ClearExtendHookOnDrop;
     thread::scope(|scope| {
         // Set on a panic too: the scope joins the other thread before it passes the panic on.
         let _stop = SetFlagOnDrop(Arc::clone(&stop));
@@ -203,7 +300,14 @@ fn a_live_merge_keeps_the_leaf_that_another_thread_is_hitting() {
             assert!(wait_until(|| hot(&remote) > before), "{round}: no hit");
             let hit = hot(&remote);
             let local = Tree::new();
+            // A node of both trees: the hook runs for what the merge clones below one.
+            local.insert_text("m-mid-", "t1");
+            let beside = Arc::new(AtomicBool::new(false));
+            let (merging, landed) = (Arc::clone(&remote), Arc::clone(&beside));
+            let hook = move || landed.store(wait_until(|| hot(&merging) > hit), Ordering::Relaxed);
+            AFTER_CLONE_GRAFT_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
             local.merge_tree(&remote);
+            assert!(beside.load(Ordering::Relaxed), "{round}: no hit beside it");
             assert!(hot(&local) >= hit, "{round}: the merge lost a hit");
             local.evict_tenant_by_size(local.total_char_size() - 1);
             let has = |key| local.root.children.contains_key(&key);

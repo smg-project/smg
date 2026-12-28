@@ -272,12 +272,16 @@ fn credible_epoch(epoch: u64, clock: u64) -> u64 {
     }
 }
 
-/// Moves the clock past `newest` in a step of 8 or a multiple: matches sample 1 epoch in 8, and a
-/// restore must not shift which of them that is.
-fn move_clock_past(newest: u64) {
-    let _ = EPOCH_COUNTER.try_update(Ordering::Relaxed, Ordering::Relaxed, |clock| {
-        (clock <= newest).then(|| newest + 8 - (newest - clock) % 8)
-    });
+/// A match stamps its leaf only with an epoch that is a multiple of this.
+const MATCH_SAMPLE_PERIOD: u64 = 8;
+
+/// Where a restore moves a clock that is behind `floor`: to it or past it by whole sample periods,
+/// which shifts no sample. `None` leaves the clock unwritten.
+fn moved_clock(clock: u64, floor: u64) -> Option<u64> {
+    match floor.saturating_sub(clock) {
+        0 => None,
+        behind => Some(clock + behind.next_multiple_of(MATCH_SAMPLE_PERIOD)),
+    }
 }
 
 /// Shared prefix-extension guard serialized against [`EvictGuard`].
@@ -336,6 +340,15 @@ impl Drop for Node {
 impl Node {
     fn matched_tenants(&self) -> Vec<TenantId> {
         self.tenant_last_access_time.matched_tenants()
+    }
+
+    /// Raises `tenant`'s stamp to an `epoch` drawn before the call, or lowers a stamp ahead of the
+    /// local clock to a fresh draw. A newer local stamp stays.
+    #[inline(always)]
+    fn touch_drawn(&self, tenant: &TenantKey, epoch: u64) {
+        hook!(on_touch_drawn);
+        self.tenant_last_access_time
+            .restamp_drawn(tenant, epoch, get_epoch);
     }
 
     /// Returns true when this call newly attached the tenant, the atomic winner under concurrency,
@@ -946,9 +959,7 @@ impl Tree {
         // Loop exited normally (remaining empty) - prev is the leaf node
         // Update its timestamp for LRU ordering
         hook!(on_leaf_touch);
-        let epoch = get_epoch();
-        prev.tenant_last_access_time
-            .store_existing(&tenant_id, epoch);
+        prev.touch_drawn(&tenant_id, get_epoch());
         self.record_if_live(&prev, naming);
     }
 
@@ -1202,8 +1213,7 @@ impl Tree {
                 Some(i) => &path[i],
                 None => &self.root,
             };
-            leaf.tenant_last_access_time
-                .store_existing(&tenant_id, epoch);
+            leaf.touch_drawn(&tenant_id, epoch);
             self.record_if_live(leaf, path_hash.map_or(Naming::None, Naming::Newest));
         } else {
             let resume = current.map(|i| {
@@ -1245,10 +1255,9 @@ impl Tree {
         // Touch only 1 in 8 to keep tenant-map contention low, and skip the synthetic "empty"
         // tenant so it never enters the tree.
         let epoch = get_epoch();
-        if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
-            match_node
-                .tenant_last_access_time
-                .store_existing(&tenant, epoch);
+        if epoch.is_multiple_of(MATCH_SAMPLE_PERIOD) && tenant.as_ref() != "empty" {
+            // By a copy: the cold path takes an address, which would spill `tenant` on every match.
+            match_node.touch_drawn(&tenant.clone(), epoch);
         }
 
         PrefixMatchResult {
@@ -2311,12 +2320,13 @@ impl Tree {
         }
 
         let clock = EPOCH_COUNTER.load(Ordering::Relaxed);
-        // `None` once an entry was replaced: the maximum so far may be its epoch.
-        let mut newest = Some(0);
+        // The first epoch past every listed entry, and past every one that a later entry replaced.
+        // While the second is lower, the newest entry is still in the tree.
+        let (mut floor, mut lost) = (0, 0);
         let nodes = &snapshot.nodes;
         let mut idx = 0usize;
         let root_children =
-            tree.populate_restored_node(&tree.root, &nodes[idx], clock, &mut newest);
+            tree.populate_restored_node(&tree.root, &nodes[idx], clock, &mut floor, &mut lost);
         idx += 1;
 
         let mut stack: Vec<(NodeRef, u32)> = Vec::new();
@@ -2350,12 +2360,11 @@ impl Tree {
 
             // Duplicate first char replaces the already-restored earlier subtree; release its counts.
             if let Some(replaced) = target.children.insert(first_char, Arc::clone(&child_node)) {
-                tree.release_tenant_counts(&replaced);
-                newest = None;
+                lost = lost.max(tree.release_tenant_counts(&replaced));
             }
 
             let child_count =
-                tree.populate_restored_node(&child_node, child_snap, clock, &mut newest);
+                tree.populate_restored_node(&child_node, child_snap, clock, &mut floor, &mut lost);
             idx += 1;
 
             if child_count > 0 {
@@ -2363,22 +2372,28 @@ impl Tree {
             }
         }
 
-        move_clock_past(newest.unwrap_or_else(|| tree.newest_epoch()));
+        if lost > 0 && lost == floor {
+            hook!(on_restore_reread);
+            floor = tree.epoch_floor();
+        }
+        let _ = EPOCH_COUNTER.try_update(Ordering::Relaxed, Ordering::Relaxed, |clock| {
+            moved_clock(clock, floor)
+        });
         tree
     }
 
-    fn newest_epoch(&self) -> u64 {
-        let mut newest = 0;
+    fn epoch_floor(&self) -> u64 {
+        let mut floor = 0;
         let mut stack = vec![Arc::clone(&self.root)];
         while let Some(node) = stack.pop() {
             for entry in &node.tenant_last_access_time {
-                newest = newest.max(*entry.value());
+                floor = floor.max(*entry.value() + 1);
             }
-            for child in &node.children {
-                stack.push(Arc::clone(child.value()));
+            if !node.children.is_empty() {
+                stack.extend(node.children.iter().map(|child| Arc::clone(child.value())));
             }
         }
-        newest
+        floor
     }
 
     fn populate_restored_node(
@@ -2386,26 +2401,28 @@ impl Tree {
         target: &NodeRef,
         snap_node: &SnapshotNode,
         clock: u64,
-        newest: &mut Option<u64>,
+        floor: &mut u64,
+        lost: &mut u64,
     ) -> u32 {
         *target.text.write() = NodeText::new(snap_node.edge.clone());
 
         let edge_chars = snap_node.edge.chars().count();
+        let mut own = 0;
         for (tenant_str, epoch) in &snap_node.tenants {
             let tenant_id = intern_tenant(tenant_str);
             let epoch = credible_epoch(*epoch, clock);
-            *newest = newest.map(|newest| newest.max(epoch));
+            own = own.max(epoch + 1);
             let listed_before = target
                 .tenant_last_access_time
-                .insert(TenantKey::clone(&tenant_id), epoch)
-                .is_some();
+                .insert(TenantKey::clone(&tenant_id), epoch);
 
-            if listed_before {
-                *newest = None;
+            if let Some(replaced) = listed_before {
+                *lost = (*lost).max(replaced + 1);
             } else {
                 self.add_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
             }
         }
+        *floor = (*floor).max(own);
 
         snap_node.child_count
     }
@@ -2811,12 +2828,14 @@ impl Tree {
     /// Walk a subtree that a restore replaced and take its tenant char
     /// counts back out of the tree-level `tenant_char_count` map. A count
     /// left at zero leaves where the root does not list the tenant, as it
-    /// does behind a removal.
-    fn release_tenant_counts(&self, node: &NodeRef) {
+    /// does behind a removal. Returns the first epoch past all of it.
+    fn release_tenant_counts(&self, node: &NodeRef) -> u64 {
+        let mut floor = 0;
         let mut stack = vec![Arc::clone(node)];
         while let Some(curr) = stack.pop() {
             let edge_chars = curr.text.read().char_count();
             for entry in &curr.tenant_last_access_time {
+                floor = floor.max(*entry.value() + 1);
                 let tenant_id = entry.key();
                 self.sub_tenant_chars(tenant_id, edge_chars + NODE_WEIGHT);
             }
@@ -2824,6 +2843,7 @@ impl Tree {
                 stack.push(Arc::clone(child_entry.value()));
             }
         }
+        floor
     }
 
     /// Deep-clone a private remote arena subtree and aggregate per-tenant size deltas.

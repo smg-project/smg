@@ -44,5 +44,9 @@ harness = false
 name = "forced"
 harness = false
 
+[[bench]]
+name = "stops"
+harness = false
+
 [lints]
 workspace = true

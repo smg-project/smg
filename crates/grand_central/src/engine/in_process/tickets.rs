@@ -2579,7 +2579,7 @@ impl Tries {
         self.untold.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn read(&self) -> [u64; 4] {
+    pub(super) fn read(&self) -> [u64; 4] {
         let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
         [&self.sent, &self.put_out, &self.lost, &self.untold].map(read)
     }

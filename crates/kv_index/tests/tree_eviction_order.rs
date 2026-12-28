@@ -1849,21 +1849,15 @@ fn string_tree_restore_moves_the_clock_just_past_the_epochs_it_keeps() {
     let restored = Tree::from_snapshot(&TreeSnapshot {
         nodes: vec![
             snap_node("", &[("t1", u64::MAX)], 5),
-            snap_node("0-near", &[("t1", near)], 0),
+            snap_node("0", &[("t1", near)], 0),
             snap_node("alpha", &[("t1", 3)], 1),
             snap_node("-leaf", &[("t1", far)], 0),
-            snap_node("apple", &[("t1", 4)], 0),
-            snap_node("bravo", &[("t1", far), ("t1", 5)], 0),
-            snap_node("corrupt", &[("t1", u64::MAX)], 0),
+            snap_node("ap", &[("t1", 4)], 0),
+            snap_node("b", &[("t1", far - 8), ("t1", 5)], 0),
+            snap_node("c", &[("t1", u64::MAX)], 0),
         ],
     });
-    let kept = [
-        ("", 0),
-        ("0-near", near),
-        ("apple", 4),
-        ("bravo", 5),
-        ("corrupt", 0),
-    ];
+    let kept = [("", 0), ("0", near), ("ap", 4), ("b", 5), ("c", 0)];
     let kept = kept.map(|(path, epoch)| (path.to_string(), vec![(tenant("t1"), epoch)]));
     assert_eq!(restored.iter_entries().collect::<Vec<_>>(), kept);
     assert_eq!(string_clock() - 1, clock_past(near, before));
@@ -1905,9 +1899,10 @@ fn string_tree_restore_ignores_each_replaced_or_corrupt_epoch_alone() {
         ("corrupt", vec![snap_node("a", &[("t1", u64::MAX)], 0)]),
     ];
     for (case, leaves) in cases {
-        // The epoch that stays comes first, so a restore that drops it with the other one shows.
+        // The epoch that stays comes first, so a restore that drops it with the other one shows. It
+        // is whole periods ahead, so one that stops at it shows too.
         let before = string_clock();
-        let near = before + 100;
+        let near = before + 104;
         let mut nodes = vec![
             snap_node("", &[("t1", 0)], leaves.len() as u32 + 1),
             snap_node("0-near", &[("t1", near)], 0),
@@ -1952,12 +1947,13 @@ fn string_tree_matches_refresh_a_leaf_with_a_restore_of_another_thread_before_ea
             }
             drop(restore);
         });
-        tree.evict_tenant_by_size(tree.total_char_size() - 1);
-        assert_eq!(
-            tree.prefix_match_tenant("a-hot", "t1"),
-            "a-hot",
-            "{residue}"
+        assert!(
+            string_clock() > first + 7 * 24,
+            "the restores moved no clock"
         );
+        tree.evict_tenant_by_size(tree.total_char_size() - 1);
+        let hot = tree.prefix_match_tenant("a-hot", "t1");
+        assert_eq!(hot, "a-hot", "{residue}");
         assert_eq!(tree.prefix_match_tenant("b-cold", "t1"), "", "{residue}");
     }
 }
@@ -1969,28 +1965,34 @@ fn string_tree_restores_racing_matches_keep_the_sample() {
     // Shifts add up, so one round in 8 could hide them.
     for round in 0..8 {
         let start = string_clock();
-        let matched: u64 = thread::scope(|scope| {
+        let matched = AtomicUsize::new(0);
+        let (one, two) = (mpsc::sync_channel(0), mpsc::sync_channel(0));
+        thread::scope(|scope| {
             let restorer = Arc::new(scope.spawn(move || {
                 let tree = Tree::new();
-                (1..=RESTORES).for_each(|nth| restore_root(&tree, start + nth * 1_000_003));
+                for nth in 1..=RESTORES {
+                    restore_root(&tree, start + nth * 1_000_003);
+                    if nth % 100 == 1 {
+                        // The second report of each matcher is of a draw made during this stop.
+                        for drew in [&one.1, &two.1, &one.1, &two.1] {
+                            drew.recv().expect("matcher is gone");
+                        }
+                    }
+                }
             }));
-            let matchers = [Arc::clone(&restorer), restorer].map(|restorer| {
+            for drew in [one.0, two.0] {
+                let (restorer, matched) = (Arc::clone(&restorer), &matched);
                 scope.spawn(move || {
                     let empty = Tree::new();
-                    let mut matched = 0;
                     while !restorer.is_finished() {
                         empty.match_prefix_with_counts("each match draws one epoch");
-                        matched += 1;
+                        matched.fetch_add(1, Ordering::Relaxed);
+                        let _ = drew.try_send(());
                     }
-                    matched
-                })
-            });
-            matchers
-                .map(|matcher| matcher.join().expect("matcher"))
-                .iter()
-                .sum()
+                });
+            }
         });
-        let moved = string_clock() - 1 - start;
+        let (moved, matched) = (string_clock() - 1 - start, matched.into_inner() as u64);
         assert!(moved > RESTORES * 1_000_003, "{round}: moved by {moved}");
         assert_eq!(moved % 8, matched % 8, "{round}: the sample shifted");
     }
