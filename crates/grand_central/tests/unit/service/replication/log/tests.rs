@@ -1626,6 +1626,7 @@ fn a_row_write_and_a_drain_that_name_a_term_land_only_while_the_lease_is_held() 
         ]
     };
     let asks = |held: bool| {
+        log.start_turn();
         assert_eq!((heard(Some(1)), log.admits(1)), ((held, held), held));
         assert_eq!(heard(None), (true, true), "names no term, held: {held}");
         for term in [None, Some(1)] {
@@ -1640,6 +1641,46 @@ fn a_row_write_and_a_drain_that_name_a_term_land_only_while_the_lease_is_held() 
     assert!(elector.release().expect("the lease is held"));
     assert_eq!(log.leads(1), Ok(()));
     asks(false);
+}
+
+/// The probe writes an engine's id beside the door's turn, and the lease can refuse both.
+#[cfg(feature = "controller")]
+#[test]
+fn a_refusal_outlasts_a_late_renewal_for_the_turn_of_its_writer_alone() {
+    let settings = ElectionSettings {
+        duration: Duration::from_secs(60),
+        renew_period: Duration::from_secs(1),
+        renew_deadline: Duration::from_secs(30),
+    };
+    let mut elector = Elector::alone("controller-0", settings).expect("the settings are in order");
+    elector.lead_at(Instant::now());
+    let log = Log::new(64);
+    log.fenced_by(elector.fence());
+    log.term_rose(1);
+    let mut refused_and_renewed = |write: &dyn Fn() -> bool| {
+        for late in [
+            settings.renew_deadline + settings.renew_period,
+            Duration::ZERO,
+        ] {
+            let renewed = elector.tick(Instant::now() - late).expect("a renewal");
+            assert_eq!(renewed, TickOutcome::Renewed { term: 1 });
+            assert_eq!(write(), late.is_zero());
+        }
+    };
+    let relabels = || log.member(None, Some(1), 1, relabel(1), None, None);
+    let elsewhere = || thread::scope(|on| on.spawn(relabels).join().expect("no panic"));
+
+    log.start_turn();
+    refused_and_renewed(&elsewhere);
+    assert!(log.admits(1), "another writer's refusal");
+    for write in [&relabels as &dyn Fn() -> bool, &|| {
+        drains(&log, None, Some(1), 1)
+    }] {
+        log.start_turn();
+        assert!(log.admits(1), "a turn starts with no refusal");
+        refused_and_renewed(write);
+        assert!(!log.admits(1), "the writer's own refusal");
+    }
 }
 
 #[test]

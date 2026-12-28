@@ -245,6 +245,9 @@ struct Ring {
     retired: u64,
     #[cfg(feature = "controller")]
     fence: Option<Arc<Fence>>,
+    /// The thread in the membership door's turn, and whether the lease refused it a write there.
+    #[cfg(feature = "controller")]
+    writer: Option<(ThreadId, bool)>,
     leads: bool,
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
@@ -357,6 +360,8 @@ impl Log {
                 retired: 0,
                 #[cfg(feature = "controller")]
                 fence: None,
+                #[cfg(feature = "controller")]
+                writer: None,
                 leads: false,
                 alone: false,
                 unnamed: 0,
@@ -475,9 +480,15 @@ impl Log {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn start_turn(&self) {
+        self.ring.lock().writer = Some((thread::current().id(), false));
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn admits(&self, term: u64) -> bool {
         let ring = self.ring.lock();
-        self.leads_in(&ring, term).is_ok() && ring.lease_held(term)
+        let refused = ring.writer.is_some_and(|(_, refused)| refused);
+        self.leads_in(&ring, term).is_ok() && ring.lease_held(term) && !refused
     }
 
     /// Whether a reader that another store's history left at `at` can continue here: the log holds
@@ -589,6 +600,9 @@ impl Log {
             && !matches!(&event, Event::Status { from, to, .. }
                 if from == to || *to != WorkerStatus::Draining)
         {
+            if let Some((writer, refused)) = &mut ring.writer {
+                *refused |= *writer == thread::current().id();
+            }
             return false;
         }
         let held = ring.adopting.take();

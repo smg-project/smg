@@ -1,118 +1,15 @@
-use parking_lot::Mutex;
+use std::sync::Arc;
+
 use tonic::Status;
 
 use super::*;
 use crate::{
     engine::view::WorkerId,
-    service::replication::Log,
-    store::{Journal, LeadWord, MembershipChange, WorkerRow, WorkerStatus},
+    service::controller::workers::membership::tests::lease_end::{EndsAhead, LeaseEnd},
+    store::{Journal, LeadWord, WorkerStatus},
 };
 
-const SETTINGS: ElectionSettings = ElectionSettings {
-    duration: Duration::from_secs(60),
-    renew_period: Duration::from_secs(1),
-    renew_deadline: Duration::from_secs(30),
-};
 const CALLS: [&str; 6] = ["register", "ranks", "relabel", "patch", "drain", "remove"];
-
-#[derive(Clone, Copy, Debug)]
-enum LeaseEnd {
-    Released,
-    /// Past its deadline at the write, and renewed before the door asks why it was refused.
-    RenewedLate,
-}
-
-/// Ends the lease behind the door's last check and the store's locks, right ahead of the log.
-struct EndsAhead {
-    log: Arc<Log>,
-    elector: Mutex<Elector>,
-    armed: Mutex<Option<(usize, LeaseEnd)>>,
-}
-
-impl EndsAhead {
-    fn renews(&self, at: Instant) {
-        let renewed = self.elector.lock().tick(at).expect("a renewal");
-        assert_eq!(renewed, TickOutcome::Renewed { term: 1 });
-    }
-
-    fn write(&self, write: impl FnOnce() -> bool) -> bool {
-        let end = match &mut *self.armed.lock() {
-            Some((ahead, _)) if *ahead > 0 => {
-                *ahead -= 1;
-                None
-            }
-            armed => armed.take().map(|(_, end)| end),
-        };
-        match end {
-            None => write(),
-            Some(LeaseEnd::Released) => {
-                assert!(self.elector.lock().release().expect("the lease is held"));
-                write()
-            }
-            Some(LeaseEnd::RenewedLate) => {
-                self.renews(Instant::now() - SETTINGS.renew_deadline - SETTINGS.renew_period);
-                let wrote = write();
-                self.renews(Instant::now());
-                wrote
-            }
-        }
-    }
-}
-
-impl Journal for EndsAhead {
-    fn member(
-        &self,
-        at: Option<Position>,
-        term: Option<u64>,
-        epoch: u64,
-        change: MembershipChange,
-        row: Option<&WorkerRow>,
-        left: Option<&WorkerRow>,
-    ) -> bool {
-        self.write(|| self.log.member(at, term, epoch, change, row, left))
-    }
-
-    fn status(
-        &self,
-        at: Option<Position>,
-        term: Option<u64>,
-        epoch: u64,
-        id: WorkerId,
-        from: WorkerStatus,
-        to: WorkerStatus,
-        overloaded: bool,
-        models: Arc<[String]>,
-    ) -> bool {
-        self.write(|| {
-            self.log
-                .status(at, term, epoch, id, from, to, overloaded, models)
-        })
-    }
-
-    fn generation(&self, at: Option<Position>, generation: u64) {
-        self.log.generation(at, generation);
-    }
-
-    fn term_rose(&self, term: u64) {
-        self.log.term_rose(term);
-    }
-
-    fn term_followed(&self, at: Position) {
-        self.log.term_followed(at);
-    }
-
-    fn head(&self) -> Position {
-        self.log.head()
-    }
-
-    fn followed(&self) -> Option<u64> {
-        self.log.followed()
-    }
-
-    fn restart(&self, at: Position) -> bool {
-        Journal::restart(self.log.as_ref(), at)
-    }
-}
 
 struct Leader {
     shared: Shared,
@@ -139,15 +36,9 @@ fn ask(port: u16, tier: &str, dp_size: u32) -> proto::RegisterWorkerRequest {
 
 impl Leader {
     fn of(place: &LeasePlace) -> Self {
-        let mut elector = Elector::alone(IDENTITY, SETTINGS).expect("the settings are in order");
-        elector.lead_at(Instant::now());
         let (_, log, feed) = journaled_at(place, 0, 1);
         let (standing, stood) = watch::channel(saw(IDENTITY, 1));
-        let journal = Arc::new(EndsAhead {
-            log: Arc::clone(&log),
-            elector: Mutex::new(elector),
-            armed: Mutex::new(None),
-        });
+        let journal = EndsAhead::of(Arc::clone(&log), IDENTITY);
         let told: Arc<dyn Journal> = Arc::<EndsAhead>::clone(&journal);
         let store = Arc::new(MemoryStore::journaled(told).with_decision_slots(1));
         store.set_term(1);
@@ -201,17 +92,15 @@ impl Leader {
         }
     }
 
-    /// `ahead` writes of the call land before the one that the lease ends ahead of.
     fn call_as_the_lease_ends(
         &self,
         call: &str,
         ahead: usize,
         end: LeaseEnd,
     ) -> Result<proto::WorkerEvent, Status> {
-        *self.journal.armed.lock() = Some((ahead, end));
+        self.journal.arm(ahead, end);
         let answer = self.call(call);
-        let met = self.journal.armed.lock().is_none();
-        assert!(met, "{call} reached the log: {answer:?}");
+        assert!(self.journal.met(), "{call} reached the log: {answer:?}");
         assert_eq!(self.shared.log.leads(1), Ok(()), "{call} {end:?}");
         answer
     }
@@ -249,11 +138,7 @@ fn a_membership_call_whose_lease_ends_ahead_of_the_log_writes_nothing_and_says_s
             let (head, epoch) = (leader.shared.log.head(), leader.shared.store.epoch());
             let rows = leader.rows();
             let answer = leader.call_as_the_lease_ends(call, 0, end);
-            let why = match end {
-                LeaseEnd::Released => not_leading(),
-                LeaseEnd::RenewedLate => (Code::Aborted, "the row moved under the call".to_owned()),
-            };
-            assert_eq!(refused(answer), why, "{call} {end:?}");
+            assert_eq!(refused(answer), not_leading(), "{call} {end:?}");
             assert_eq!(leader.rows(), rows, "{call} {end:?}");
             let now = (leader.shared.log.head(), leader.shared.store.epoch());
             assert_eq!(now, (head, epoch), "{call} {end:?}");
@@ -279,11 +164,18 @@ fn a_lone_controllers_membership_call_is_written_past_the_end_of_its_lease() {
 }
 
 #[test]
-fn the_ranks_a_call_wrote_ahead_of_the_leases_end_stay() {
-    let leader = Leader::of(&LeasePlace::File("shared".into()));
-    let answer = leader.call_as_the_lease_ends("ranks", 1, LeaseEnd::Released);
-    assert_eq!(refused(answer), not_leading());
-    assert_eq!(leader.rows().len(), 2, "the first rank beside the row");
+fn a_lease_that_ends_between_two_ranks_refuses_the_call_and_leaves_the_first() {
+    for end in [LeaseEnd::Released, LeaseEnd::RenewedLate] {
+        let leader = Leader::of(&LeasePlace::File("shared".into()));
+        let answer = leader.call_as_the_lease_ends("ranks", 1, end);
+        assert_eq!(refused(answer), not_leading(), "{end:?}");
+        assert_eq!(leader.rows().len(), 2, "the first rank beside the row");
+        if matches!(end, LeaseEnd::RenewedLate) {
+            let again = leader.call("ranks");
+            assert!(again.is_ok(), "{again:?}");
+            assert_eq!(leader.rows().len(), 3, "the rest is laid");
+        }
+    }
 }
 
 /// Nothing sends either status again once the lease is renewed.
@@ -303,12 +195,9 @@ fn a_status_that_follows_a_calls_row_is_not_lost_to_a_late_renewal() {
             ..Default::default()
         });
     }
-    let ends_behind_the_row = || {
-        *leader.journal.armed.lock() = Some((1, LeaseEnd::RenewedLate));
-    };
-    ends_behind_the_row();
+    leader.journal.arm(1, LeaseEnd::RenewedLate);
     let laid = shared.register_worker(&by, &request).expect("registered");
-    assert!(leader.journal.armed.lock().is_none(), "a connect signal");
+    assert!(leader.journal.met(), "a connect signal");
     let Some(proto::worker_event::Event::Registered(row)) = laid.event else {
         panic!("no row in {laid:?}");
     };
@@ -322,7 +211,7 @@ fn a_status_that_follows_a_calls_row_is_not_lost_to_a_late_renewal() {
         .judge_overload(&shared.store, LeadWord::FREE, &worker, Some(true));
     assert!(judged);
     assert_eq!(told(row.revision), Some((WorkerStatus::Ready, true)));
-    ends_behind_the_row();
+    leader.journal.arm(1, LeaseEnd::RenewedLate);
     let patch = proto::PatchWorkerRequest {
         worker_id: row.id,
         revision: row.revision,
@@ -331,6 +220,6 @@ fn a_status_that_follows_a_calls_row_is_not_lost_to_a_late_renewal() {
     };
     let patched = shared.patch_worker(&by, &patch);
     assert!(patched.is_ok(), "{patched:?}");
-    assert!(leader.journal.armed.lock().is_none(), "a veto's end");
+    assert!(leader.journal.met(), "a veto's end");
     assert_eq!(told(row.revision + 1), Some((WorkerStatus::Ready, false)));
 }

@@ -295,6 +295,7 @@ impl MembershipCalls {
 
     pub(crate) fn in_turn<T>(&self, call: impl FnOnce() -> T) -> T {
         let _turn = self.turn.lock();
+        self.log.start_turn();
         call()
     }
 
