@@ -32,6 +32,18 @@ thread_local! {
     static AT_THE_CROSSING: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     static AT_THE_STATED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_WAIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// What a case runs inside a latch, between its read of the counts and its exchange.
+    static AT_THE_LATCH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn run_the_latch_step() {
+    if let Some(step) = AT_THE_LATCH.try_with(RefCell::take).ok().flatten() {
+        step();
+    }
+}
+
+pub(super) fn at_the_latch(step: impl FnOnce() + 'static) {
+    AT_THE_LATCH.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 /// Runs the step once, where one is set: `Since::crossed` calls it under the test gate.
