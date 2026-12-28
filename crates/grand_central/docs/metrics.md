@@ -132,7 +132,7 @@ A spec source adds the three spec series.
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
-| `smg_policy_shadow_decisions_total` | Shadow decisions beside live ones, by `binding`, `side` and `kind`. |
+| `smg_policy_compare_decisions_total` | Compare decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
 | `smg_engine_running_requests` | Running requests by `worker`, `model`, `dp_rank` and `role`. All engine load gauges require the registered worker's own report. |
 | `smg_engine_waiting_requests` | Waiting requests with the same labels. For a gateway registered as a worker, request counts and KV capacity sum by rank. |
@@ -250,7 +250,7 @@ This is the family an embedded gateway publishes.
 - It is read from the store at each scrape and counted over every engine the store built.
   So it never starts again at a new policy spec.
 
-- `decision` is a decision that panicked, a shadow's beside a live decision among them.
+- `decision` is a decision that panicked, a compare profile's beside a live decision among them.
   A live decision's panic also counts as `fault` in `smg_grand_central_decide_no_decision_total`.
 
 - `event` is a stage that panicked at a change of membership.
@@ -264,13 +264,13 @@ This is the family an embedded gateway publishes.
 
 - `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
 
-**`smg_policy_shadow_decisions_total`.**
+**`smg_policy_compare_decisions_total`.**
 This is the family an embedded gateway publishes, with its labels and their values.
-[Shadow decisions](#shadow-decisions) has them.
+[Compare decisions](#compare-decisions) has them.
 
-- Each binding that names a shadow has its series from the first scrape under its spec, at zero: the four kinds, for each side it names one at.
+- Each binding that names a compare profile has its series from the first scrape under its spec, at zero: the four kinds, for each side it names one at.
 
-- A controller asks the shadow of a single request, and each side's at a pair's first decision and at an encode request's.
+- A controller asks the compare profile of a single request, and each side's at a pair's first decision and at an encode request's.
   At a decode call it asks the decode side's, beside the decode decided again.
 
 - Each scrape reads the engine's counts and adds what each grew by.
@@ -342,7 +342,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | `smg_policy_session_table_full_total` | New with the engine: keyed decisions a full session table turned away at lookup. See [The session table's size](#the-session-tables-size). |
 | — | `smg_peer_prefix_sources_total`, `smg_peer_prefix_source_tokens_total` | New with the engine: prompts given a peer to read from, and the tokens those peers held past the workers' own share. See [Read a prefix from another worker](route-by-cache.md#read-a-prefix-from-another-worker). |
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
-| — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
+| — | `smg_policy_compare_decisions_total{binding,side,kind}` | New with the engine: compare decisions beside live ones. See [Compare decisions](#compare-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
 | — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}`, `smg_policy_admission_load_limit_workers_without_window{admission,model,role,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
 | — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
@@ -560,13 +560,14 @@ Both an embedded gateway and a standalone controller write it at each scrape.
 
 - The series stands at 0 from the first scrape and keeps its count across policy specs for the process's life.
 
-- Restored pins from gateway `HelloPage` frames, late-dispatch writes and shadow decisions are not counted.
+- Restored pins from gateway `HelloPage` frames, late-dispatch writes and compare decisions are not counted.
 
 - A classic gateway publishes no such family.
 
-### Shadow decisions
+### Compare decisions
 
-`smg_policy_shadow_decisions_total{binding,side,kind}` counts shadow decisions beside live ones.
+`smg_policy_compare_decisions_total{binding,side,kind}` counts compare decisions beside live ones.
+Through v1.18 it was `smg_policy_shadow_decisions_total`.
 It is read from the engine at each scrape.
 
 - `binding` is the binding's position in the policy spec from 0.
@@ -576,7 +577,7 @@ It is read from the engine at each scrape.
 
 - `kind` is `agreed`, `other-target`, `other-outcome` or `skipped`.
 
-- A shadow that panicked is in the engine's fault count and not here.
+- A compare profile that panicked is in the engine's fault count and not here.
 
 - A classic gateway publishes no such family.
 
@@ -590,7 +591,7 @@ It is read from the engine at each scrape.
 - `kind` is `decision`, `event` or `upkeep`.
   Each kind has its series from the first scrape.
 
-- `decision` is a decision that panicked, a shadow's beside a live decision among them (`DecisionEngine::faults`).
+- `decision` is a decision that panicked, a compare profile's beside a live decision among them (`DecisionEngine::faults`).
 
 - `event` is a stage that panicked at a lease event or a change of membership (`InProcess::unheard`).
 
@@ -947,7 +948,7 @@ The engine writes it with the admissions' families, under any spec.
   `smg_policy_admission_tickets_total` counts the ticket's end, as `waited` or as `closed`.
   A controller counts a gateway's close as `client`.
 
-- A shadow profile's decision counts nothing: no request is refused by it.
+- A compare profile's decision counts nothing: no request is refused by it.
 
 - A pair's decode decided again counts nothing, in a gateway's own process and on a controller.
   Where it finds no decode, the pair keeps the decode first decided, and the gateway sends to that one.

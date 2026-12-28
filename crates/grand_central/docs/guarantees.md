@@ -955,7 +955,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 ### An audit
 
 - `AUDIT` hands over a spec that serves no request.
-  Its profiles run as [shadows](policy-spec.md#a-shadow-profile) beside the standing spec's bindings.
+  Its profiles run as [compare profiles](policy-spec.md#a-compare-profile) beside the standing spec's bindings.
 
 - The controller composes one spec of the two and applies it as the next generation.
   It is the standing spec, with each audited profile copied in under `audit/` and its own name.
@@ -968,17 +968,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - The two specs agree on `view`, `index`, `signals`, `sessions`, `admissions`, [`tenants`](policy-spec.md#tenants), `plans`, `explain` and every `plugins` entry both name.
   A `plugins` entry is added where a copied profile names it.
 
-- A binding takes a shadow where its audited profile states something else than its standing one.
-  A pair names its shadows by side, and its encode side takes none.
+- A binding takes a compare profile where its audited profile states something else than its standing one.
+  A pair names its compare profiles by side, and its encode side takes none.
 
 - A profile the audited spec states unlike the standing one, or adds, is one a binding names for its live decisions.
-  One that no binding names so, or that a canary or a shadow names, refuses the audit by its name.
+  One that no binding names so, or that a canary or a compare profile names, refuses the audit by its name.
 
 - An audit that would change anything else is refused, by the first path that differs.
-  So is one that differs in no profile, and one that is due beside a shadow the standing binding names itself.
+  So is one that differs in no profile, and one that is due beside a compare profile the standing binding names itself.
 
 - The composed spec passes the validator as every spec does.
-  What a shadow cannot do in a build, an audit cannot.
+  What a compare profile cannot do in a build, an audit cannot.
 
 - The controller writes the composed spec out as YAML, under the cap of 128 KiB, which it refuses by the composed spec's own size.
 
@@ -1002,10 +1002,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A gateway that follows is pushed the composed spec.
   One that refuses it keeps its spec, and the audit then runs at the controller alone.
 
-- An audit's agreement is read in the shadow counts, by the standing binding's place.
+- An audit's agreement is read in the compare counts, by the standing binding's place.
 
 - A request that names its profile under `override: allowed` is decided by the standing spec's profile of that name.
-  An audit's shadow runs at the binding that names the profile for its own decisions.
+  An audit's compare profile runs at the binding that names the profile for its own decisions.
 
 - Not built: a dry run of an audit.
   `DRY_RUN` checks a spec as an enforce's.
@@ -1029,7 +1029,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Such a pair, encode request or decode call counts no side.
 
 - A served pair, encode request or decode call whose workers its gateway vetoes is decided by its profiles.
-  Where they shed it, its shadows are counted as `skipped`.
+  Where they shed it, its compare profiles are counted as `skipped`.
 
 ### In a host's process
 

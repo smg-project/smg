@@ -244,7 +244,7 @@ Higher bands skip the queue and still use both worker verdicts.
 - **A spec of draws of two under report-only load limits ends no send.**
   A request placed in the gateway's own process then takes no lease.
   Every profile picks by `power-of-two` or `power-of-two-count-first`, and every binding places single requests.
-  No binding names a shadow, no rate limit counts tokens, and no decision is sampled.
+  No binding names a compare profile, no rate limit counts tokens, and no decision is sampled.
   No sessions rule or stage takes a lease's events.
 
 - **A controller ends no send under such a spec either**, though it files a lease for each pick.

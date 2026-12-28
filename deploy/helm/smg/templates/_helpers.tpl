@@ -1168,7 +1168,7 @@ succeeds. Renders nothing.
 {{- define "smg.validateGrandCentral" -}}
 {{- $claim := (.Values.grandCentral).specStoreClaim -}}
 {{- if not (or (kindIs "invalid" $claim) (and (kindIs "string" $claim) (eq $claim ""))) -}}
-{{- fail "grandCentral.specStoreClaim was removed: migrate the enforced base policy from the claim into grandCentral.spec (if the last stored write was an audit, rename reserved audit/ profiles and their shadow references first, since --spec-file rejects audit/ profiles) and leave grandCentral.specStoreClaim empty" -}}
+{{- fail "grandCentral.specStoreClaim was removed: migrate the enforced base policy from the claim into grandCentral.spec (if the last stored write was an audit, rename reserved audit/ profiles and the references to them first, and write the binding key shadow as compare, since --spec-file rejects audit/ profiles) and leave grandCentral.specStoreClaim empty" -}}
 {{- end -}}
 {{- end -}}
 

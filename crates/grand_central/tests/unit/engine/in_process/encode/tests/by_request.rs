@@ -42,7 +42,7 @@ fn shadowed_by_size(
         document.bindings.insert(0, long);
         for (binding, named) in document.bindings.iter_mut().zip(named) {
             if !named {
-                binding.shadow = None;
+                binding.compare = None;
             }
         }
         edit(document, catalog);

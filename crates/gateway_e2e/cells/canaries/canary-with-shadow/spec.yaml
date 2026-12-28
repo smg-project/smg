@@ -1,7 +1,7 @@
 # The canary next decides the requests whose x-canary header is on. The
-# shadow, twin, is asked only beside the requests stable decides. Both
+# compare profile, twin, is asked only beside the requests stable decides. Both
 # next and twin filter out the overloaded worker. A canary of 100 percent beside a
-# shadow is refused: it would leave the shadow no request.
+# compare profile is refused: it would leave the compare profile no request.
 apiVersion: smg.policy/v1
 view:
   headers: [x-canary]
@@ -26,4 +26,4 @@ bindings:
     canary:
       profile: next
       header: { name: x-canary, values: ["on"] }
-    shadow: twin
+    compare: twin

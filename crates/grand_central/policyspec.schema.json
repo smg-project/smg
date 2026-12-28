@@ -2376,11 +2376,11 @@
             "null"
           ]
         },
-        "shadow": {
+        "compare": {
           "description": "A second profile for comparison on the same view. Only the live\nprofile's decision serves the request.",
           "anyOf": [
             {
-              "$ref": "#/$defs/ShadowSpec"
+              "$ref": "#/$defs/CompareSpec"
             },
             {
               "type": "null"
@@ -2388,7 +2388,7 @@
           ]
         },
         "canary": {
-          "description": "A second profile deciding a share of the requests. Its decisions\nserve their requests, where a shadow's are only counted.",
+          "description": "A second profile deciding a share of the requests. Its decisions\nserve their requests, where a compare profile's are only counted.",
           "anyOf": [
             {
               "$ref": "#/$defs/CanarySpec"
@@ -2616,15 +2616,15 @@
       },
       "additionalProperties": false
     },
-    "ShadowSpec": {
+    "CompareSpec": {
       "description": "A second profile for a binding of one profile, or a profile per side.",
       "anyOf": [
         {
-          "description": "The shadow of a binding that names one live profile.",
+          "description": "The compare profile of a binding that names one live profile.",
           "type": "string"
         },
         {
-          "description": "A pair's shadow profiles by side: `prefill`, `decode` or both.",
+          "description": "A pair's compare profiles by side: `prefill`, `decode` or both.",
           "type": "object",
           "additionalProperties": {
             "type": "string"

@@ -163,7 +163,7 @@ fn a_binding_whose_shadow_scores_does_not_rest() {
         let twin = twin.profiles[preset].clone();
         document.profiles.insert("twin".into(), twin);
         let sides = [("decode".to_owned(), "twin".to_owned())];
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into()));
+        document.bindings[0].compare = Some(ShadowSpec::Sides(sides.into()));
         built(&document).0
     };
     assert!(at_rest(&shadowed("random"), MINE, false));

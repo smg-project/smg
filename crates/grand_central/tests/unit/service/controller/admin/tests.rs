@@ -201,7 +201,8 @@ async fn the_scrape_shows_the_shadow_decisions_the_stores_engine_counted() {
         store: Arc::clone(&store),
         outside: Arc::new(|| [0; 2]),
     });
-    let agreed = "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"}";
+    let agreed =
+        "smg_policy_compare_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"}";
     let (_, _, scrape) = get(app.clone(), "/metrics").await;
     assert!(scrape.contains(&format!("{agreed} 0\n")), "{scrape}");
     count_shadows(&store, ShadowKind::Agreed, 3);

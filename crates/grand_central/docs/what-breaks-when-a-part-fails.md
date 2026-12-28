@@ -352,8 +352,8 @@ A [plugin](policy-spec.md#plugins)'s `failure` setting says what its stage does 
 | Picker | The combined scores rank the workers. | Picks none, and the request is refused. |
 
 A *profile* is one named way to choose a worker, and the profile that serves a binding's requests is its live one.
-A *shadow* profile is a second one that decides each request too: its decision is only counted.
-A plugin named in a live profile and in a shadow profile has one breaker, so the shadow's failures count on it too.
+A *compare* profile is a second one that decides each request too: its decision is only counted.
+A plugin named in a live profile and in a compare profile has one breaker, so the compare profile's failures count on it too.
 
 ## A new spec is refused
 
