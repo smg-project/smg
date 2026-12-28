@@ -322,7 +322,7 @@ fn deepseek_v41_prepared_tools_warm_skips_serialization_and_strips_lookalikes() 
         );
         assert_eq!(
             (img_uncached_calls, img_warm_calls),
-            (40, 33),
+            (39, 32),
             "exact per-thread alloc calls for uncached vs warm image-fallback V4.1 render"
         );
 

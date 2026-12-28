@@ -45,15 +45,16 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ci-node-health
-  cancel-in-progress: false
-
 jobs:
-  check:
-    # Must run in the cluster: Prometheus is only reachable on its ClusterIP.
-    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
-    timeout-minutes: 10
+  ci-node-health-github:
+    name: GitHub queue and runner status
+    # Runs on GitHub-hosted Linux so queue and Failed-runner alerts keep firing
+    # even when the self-hosted CPU runner pool is stalled or offline.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: ci-node-health-github
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
@@ -71,13 +72,46 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Evaluate node health and reconcile issues
+      - name: Evaluate GitHub queue and runner status
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PROM_URL: http://prometheus-kube-prometheus-prometheus.monitoring.svc:9090
           RUNNER_FAILURES_JSON: ${{ inputs.runner_failures_json }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
-          args=()
+          args=(--scope github-and-runners)
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python3 scripts/ci_node_health.py "${args[@]}"
+
+  ci-node-health-prometheus:
+    name: Prometheus node health
+    # Must run in the cluster: Prometheus is only reachable on its ClusterIP.
+    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
+    timeout-minutes: 20
+    concurrency:
+      group: ci-node-health-prometheus
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci_node_health.py
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Evaluate Prometheus node health
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROM_URL: http://prometheus-kube-prometheus-prometheus.monitoring.svc:9090
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          args=(--scope prometheus)
           if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
           python3 scripts/ci_node_health.py "${args[@]}"
