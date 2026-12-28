@@ -1,12 +1,17 @@
-use std::{fs, thread, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    bed::{enqueue, Bed},
-    cells::{run_client, ClientRun, Settings},
+    bed::{enqueue, script_delta, Bed, ScriptCounts},
+    cells::{read_summary_counters, run_client, unreadable_counters_message, ClientRun, Settings},
     counters::snapshot,
     hms,
     paths::{answer, PathSpec},
@@ -21,6 +26,14 @@ pub struct Slo {
     pub achieved_fraction: f64,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes &T"
+)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Step {
@@ -29,6 +42,8 @@ pub struct Step {
     pub sent: u64,
     pub ok: u64,
     pub failed: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: u64,
     pub ttft_p50_ms: Option<f64>,
     pub ttft_p99_ms: Option<f64>,
     pub e2e_p50_ms: Option<f64>,
@@ -38,26 +53,53 @@ pub struct Step {
     pub reasons: Vec<String>,
     pub rss_mb_end: f64,
     pub loadavg: f64,
+    pub script: ScriptCounts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_summary_counters: Vec<String>,
 }
 
 fn opt(v: Option<f64>) -> String {
     v.map_or_else(|| "None".to_string(), py_float)
 }
 
-fn count(v: &Value, key: &str) -> u64 {
-    v.get(key).and_then(Value::as_u64).unwrap_or(0)
-}
-
 fn quantile(v: &Value, group: &str, q: &str) -> Option<f64> {
     v.get(group).and_then(|g| g.get(q)).and_then(Value::as_f64)
 }
 
+fn script_reasons(script: &ScriptCounts) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if script.misses > 0 {
+        reasons.push(format!(
+            "{} script misses (answers served by the engine simulator)",
+            script.misses
+        ));
+    }
+    if script.unreadable > 0 {
+        reasons.push(format!(
+            "{} script counters unreadable (misses unknown)",
+            script.unreadable
+        ));
+    }
+    reasons
+}
+
 /// A request the client skipped or cut off at its drain counts as an error: it has no latency
 /// sample, so the quantiles alone would judge the step on the survivors.
-pub fn judge_step(summary: &Value, cpu_s: f64, offered: f64, slo: &Slo) -> Step {
-    let sent = count(summary, "sent");
-    let failed =
-        count(summary, "failed") + count(summary, "skipped") + count(summary, "unfinished");
+pub fn judge_step(
+    summary: &Value,
+    cpu_s: f64,
+    offered: f64,
+    slo: &Slo,
+    script: ScriptCounts,
+) -> Step {
+    let counters = read_summary_counters(summary);
+    let sent = counters.sent;
+    let skipped = counters.skipped;
+    let due = sent.saturating_add(skipped);
+    let failed = counters
+        .failed
+        .saturating_add(skipped)
+        .saturating_add(counters.unfinished);
     let ttft = quantile(summary, "ttft_ms", "p99");
     let e2e = quantile(summary, "e2e_ms", "p99");
     let achieved = summary
@@ -79,9 +121,9 @@ pub fn judge_step(summary: &Value, cpu_s: f64, offered: f64, slo: &Slo) -> Step 
             py_float(slo.e2e_p99_ms)
         ));
     }
-    if sent > 0 && failed as f64 / sent as f64 > slo.error_rate {
+    if due > 0 && failed as f64 / due as f64 > slo.error_rate {
         reasons.push(format!(
-            "errors {failed}/{sent} > {}",
+            "errors {failed}/{due} > {}",
             py_g(slo.error_rate, 6)
         ));
     }
@@ -92,12 +134,22 @@ pub fn judge_step(summary: &Value, cpu_s: f64, offered: f64, slo: &Slo) -> Step 
             py_g(offered, 6)
         ));
     }
+    let unreadable_summary_counters: Vec<String> = counters
+        .unreadable
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    if let Some(msg) = unreadable_counters_message(&unreadable_summary_counters) {
+        reasons.push(msg);
+    }
+    reasons.extend(script_reasons(&script));
     Step {
         offered,
         achieved,
         sent,
-        ok: count(summary, "ok"),
+        ok: counters.ok,
         failed,
+        skipped,
         ttft_p50_ms: quantile(summary, "ttft_ms", "p50"),
         ttft_p99_ms: ttft,
         e2e_p50_ms: quantile(summary, "e2e_ms", "p50"),
@@ -107,6 +159,8 @@ pub fn judge_step(summary: &Value, cpu_s: f64, offered: f64, slo: &Slo) -> Step 
         reasons,
         rss_mb_end: 0.0,
         loadavg: 0.0,
+        script,
+        unreadable_summary_counters,
     }
 }
 
@@ -141,7 +195,8 @@ pub fn capacity(mut steps: Vec<Step>) -> Capacity {
         None => Vec::new(),
     };
     Capacity {
-        rule: "hold: the highest offered step at which the SLO holds; \
+        rule: "hold: the highest offered step that holds (SLO met, client summary counters \
+               readable, script counters clean); \
                strict = the last holding step before the first failing one"
             .to_string(),
         hold,
@@ -166,7 +221,7 @@ fn run_step(
     spec: &PathSpec,
     offered: f64,
     ramp: &Ramp,
-    sdir: &std::path::Path,
+    sdir: &Path,
 ) -> Result<Step> {
     enqueue(
         bed,
@@ -175,6 +230,7 @@ fn run_step(
     )?;
     thread::sleep(Duration::from_secs(1));
     let s0 = snapshot(bed)?;
+    let script0 = bed.script_counts();
     let summary = run_client(
         settings,
         bed,
@@ -189,10 +245,149 @@ fn run_step(
         },
     )?;
     let s1 = snapshot(bed)?;
-    let mut step = judge_step(&summary, s1.cpu_s - s0.cpu_s, offered, &ramp.slo);
+    let script1 = bed.script_counts();
+    let script = script_delta(&script0, &script1);
+    let mut step = judge_step(&summary, s1.cpu_s - s0.cpu_s, offered, &ramp.slo, script);
     step.rss_mb_end = s1.status.get("VmRSS").copied().unwrap_or(0) as f64 / 1024.0;
     step.loadavg = s1.loadavg;
     Ok(step)
+}
+
+fn script_cell(script: &ScriptCounts) -> String {
+    if script.unreadable > 0 {
+        format!(
+            "{} / {} ({} unreadable)",
+            script.hits, script.misses, script.unreadable
+        )
+    } else {
+        format!("{} / {}", script.hits, script.misses)
+    }
+}
+
+fn step_line(step: &Step) -> String {
+    let script = if script_reasons(&step.script).is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", script hits {} misses {} unreadable {}",
+            step.script.hits, step.script.misses, step.script.unreadable
+        )
+    };
+    format!(
+        "    achieved {:.0} req/s, TTFT p50/p99 {}/{} ms, e2e p99 {} ms, CPU {} ms/req{script}, {}",
+        step.achieved,
+        opt(step.ttft_p50_ms),
+        opt(step.ttft_p99_ms),
+        opt(step.e2e_p99_ms),
+        opt(step.cpu_ms_per_request.map(round3)),
+        if step.holds {
+            "holds".to_string()
+        } else {
+            format!("FAILS: {}", step.reasons.join("; "))
+        }
+    )
+}
+
+fn step_invalid_reasons(step: &Step) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if let Some(msg) = unreadable_counters_message(&step.unreadable_summary_counters) {
+        reasons.push(msg);
+    }
+    reasons.extend(script_reasons(&step.script));
+    reasons
+}
+
+pub fn step_warnings(path: &str, report: &[(&str, Capacity)]) -> Vec<String> {
+    report
+        .iter()
+        .flat_map(|(side, cap)| {
+            cap.steps.iter().flat_map(move |step| {
+                let who = format!("{side}/{path}/rate-{}", py_g(step.offered, 6));
+                step_invalid_reasons(step)
+                    .into_iter()
+                    .map(move |w| format!("{who}: {w}"))
+            })
+        })
+        .collect()
+}
+
+/// 2 when any step of any side had script misses, unreadable script counters, or unreadable client
+/// summary counters (as `cpu`, `alloc` and `mem` do); 0 otherwise, including when saturated steps
+/// fail their SLO with readable summaries and clean script counters.
+pub fn live_exit_code(report: &[(&str, Capacity)]) -> i32 {
+    let invalid = report
+        .iter()
+        .flat_map(|(_, cap)| &cap.steps)
+        .any(|s| !step_invalid_reasons(s).is_empty());
+    if invalid {
+        2
+    } else {
+        0
+    }
+}
+
+fn finish_live(
+    settings: &Settings,
+    spec: &PathSpec,
+    ramp: &Ramp,
+    steps: Vec<(&str, Vec<Step>)>,
+    step_summary: Option<&Path>,
+) -> Result<i32> {
+    finish_live_with(
+        settings,
+        spec,
+        ramp,
+        steps,
+        step_summary,
+        |line| println!("{line}"),
+        |line| eprintln!("{line}"),
+    )
+}
+
+fn finish_live_with(
+    settings: &Settings,
+    spec: &PathSpec,
+    ramp: &Ramp,
+    steps: Vec<(&str, Vec<Step>)>,
+    step_summary: Option<&Path>,
+    mut out: impl FnMut(&str),
+    mut err: impl FnMut(&str),
+) -> Result<i32> {
+    let report: Vec<(&str, Capacity)> = steps
+        .into_iter()
+        .map(|(side, s)| (side, capacity(s)))
+        .collect();
+    let sides_json: serde_json::Map<String, Value> = report
+        .iter()
+        .map(|(side, cap)| Ok(((*side).to_string(), serde_json::to_value(cap)?)))
+        .collect::<Result<_>>()?;
+    fs::write(
+        settings.out.join("live.json"),
+        serde_json::to_string_pretty(
+            &json!({"path": spec.name, "slo": ramp.slo, "sides": sides_json}),
+        )? + "\n",
+    )?;
+    let text = live_markdown(spec, ramp, &report, &settings.flags_text());
+    fs::write(settings.out.join("live.md"), &text)?;
+    out(&format!("\n{text}"));
+    if let Some(summary) = step_summary.filter(|p| !p.as_os_str().is_empty()) {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(summary)?;
+        file.write_all(text.as_bytes())?;
+    }
+    let warnings = step_warnings(spec.name, &report);
+    let rc = live_exit_code(&report);
+    if !warnings.is_empty() {
+        out(&format!("WARNINGS:\n  {}", warnings.join("\n  ")));
+        err(&format!(
+            "gateway-perf: {} step warning(s); the run did not measure what it should",
+            warnings.len()
+        ));
+    }
+    Ok(rc)
 }
 
 pub fn run_live(settings: &Settings, spec: &PathSpec, ramp: &Ramp) -> Result<i32> {
@@ -223,50 +418,14 @@ pub fn run_live(settings: &Settings, spec: &PathSpec, ramp: &Ramp) -> Result<i32
             let measured = run_step(settings, &bed, spec, *offered, ramp, &sdir);
             bed.down();
             let step = measured?;
-            println!(
-                "    achieved {:.0} req/s, TTFT p50/p99 {}/{} ms, e2e p99 {} ms, CPU {} ms/req, {}",
-                step.achieved,
-                opt(step.ttft_p50_ms),
-                opt(step.ttft_p99_ms),
-                opt(step.e2e_p99_ms),
-                opt(step.cpu_ms_per_request.map(round3)),
-                if step.holds {
-                    "holds".to_string()
-                } else {
-                    format!("FAILS: {}", step.reasons.join("; "))
-                }
-            );
+            println!("{}", step_line(&step));
             side_steps.push(step);
         }
     }
-    let report: Vec<(&str, Capacity)> = steps
-        .into_iter()
-        .map(|(side, s)| (side, capacity(s)))
-        .collect();
-    let sides_json: serde_json::Map<String, Value> = report
-        .iter()
-        .map(|(side, cap)| Ok(((*side).to_string(), serde_json::to_value(cap)?)))
-        .collect::<Result<_>>()?;
-    fs::write(
-        settings.out.join("live.json"),
-        serde_json::to_string_pretty(
-            &json!({"path": spec.name, "slo": ramp.slo, "sides": sides_json}),
-        )? + "\n",
-    )?;
-    let text = live_markdown(spec, ramp, &report, &settings.flags_text());
-    fs::write(settings.out.join("live.md"), &text)?;
-    println!("\n{text}");
-    if let Ok(summary) = std::env::var("GITHUB_STEP_SUMMARY") {
-        if !summary.is_empty() {
-            use std::io::Write;
-            let mut file = fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(summary)?;
-            file.write_all(text.as_bytes())?;
-        }
-    }
-    Ok(0)
+    let step_summary = std::env::var_os("GITHUB_STEP_SUMMARY")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    finish_live(settings, spec, ramp, steps, step_summary.as_deref())
 }
 
 pub fn live_markdown(
@@ -291,14 +450,14 @@ pub fn live_markdown(
         ),
         String::new(),
         "| side | offered req/s | achieved | TTFT p50 / p99 ms | e2e p50 / p99 ms | errors \
-         | gateway CPU ms/req | RSS MB | holds |"
+         | gateway CPU ms/req | RSS MB | script hits / misses | holds |"
             .to_string(),
-        "|---|---|---|---|---|---|---|---|---|".to_string(),
+        "|---|---|---|---|---|---|---|---|---|---|".to_string(),
     ];
     for (side, cap) in report {
         for s in &cap.steps {
             lines.push(format!(
-                "| {side} | {} | {:.0} | {} / {} | {} / {} | {}/{} | {} | {:.0} | {} |",
+                "| {side} | {} | {:.0} | {} / {} | {} / {} | {}/{} | {} | {:.0} | {} | {} |",
                 py_g(s.offered, 6),
                 s.achieved,
                 opt(s.ttft_p50_ms),
@@ -306,9 +465,10 @@ pub fn live_markdown(
                 opt(s.e2e_p50_ms),
                 opt(s.e2e_p99_ms),
                 s.failed,
-                s.sent,
+                s.sent.saturating_add(s.skipped),
                 opt(s.cpu_ms_per_request.map(round3)),
                 s.rss_mb_end,
+                script_cell(&s.script),
                 if s.holds {
                     "yes".to_string()
                 } else {

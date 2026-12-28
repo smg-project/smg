@@ -27,7 +27,7 @@ mod vllm;
 mod vllm_cache_salt;
 
 pub use client::{
-    connect_for_worker, connect_with_eos, kv_transfer_rejection_params, AtSend,
+    connect_for_worker, connect_with_eos, kv_transfer_rejection_params, AtSend, ManagedDecodeInput,
     ManagedExternalEncode, ObservedRankLoad, RankLoadSample, RankLoadsSnapshot, ZmqDialect,
     ZmqEngineClient, ZmqModelInfo, ZmqServerInfo,
 };

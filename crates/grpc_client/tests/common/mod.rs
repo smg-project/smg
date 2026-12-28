@@ -11,22 +11,27 @@ use std::{
     time::Duration,
 };
 
-use smg_grpc_client::{sglang_proto as sglang, vllm_proto as proto};
+use smg_grpc_client::{
+    sglang_encoder_proto as sglang_encoder, sglang_proto as sglang, vllm_proto as proto,
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{metadata::MetadataValue, transport::Server, Request, Response, Status};
 
 pub type GenerateTx = mpsc::Sender<Result<proto::GenerateResponse, Status>>;
 pub type SglangGenerateTx = mpsc::Sender<Result<sglang::GenerateResponse, Status>>;
+pub type TracedHeaders = (&'static str, Option<String>, Option<String>);
 
-/// The W3C trace context header, written by the client's trace injector.
+/// The W3C trace context headers, written by the client's trace injector.
 pub const TRACE_HEADER: &str = "traceparent";
+pub const TRACESTATE_HEADER: &str = "tracestate";
 
 #[derive(Default)]
 pub struct MockState {
     generate_tx: Mutex<Option<GenerateTx>>,
     aborted: Mutex<Vec<String>>,
     traced: Mutex<Vec<(&'static str, Option<String>)>>,
+    traced_headers: Mutex<Vec<TracedHeaders>>,
     generated: Mutex<Option<proto::GenerateRequest>>,
     generate_status: Mutex<Option<tonic::Code>>,
     ranked_logprobs_version: Mutex<Option<&'static str>>,
@@ -50,6 +55,13 @@ impl MockState {
 
     pub fn traced(&self) -> Vec<(&'static str, Option<String>)> {
         self.traced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn traced_headers(&self) -> Vec<TracedHeaders> {
+        self.traced_headers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -95,10 +107,19 @@ impl MockState {
             .get(TRACE_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let state = request
+            .metadata()
+            .get(TRACESTATE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         self.traced
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((call, header));
+            .push((call, header.clone()));
+        self.traced_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((call, header, state));
     }
 }
 
@@ -380,6 +401,31 @@ impl sglang::sglang_scheduler_server::SglangScheduler for MockEngine {
     }
 }
 
+#[tonic::async_trait]
+impl sglang_encoder::sglang_encoder_server::SglangEncoder for MockEngine {
+    async fn encode(
+        &self,
+        request: Request<sglang_encoder::EncodeRequest>,
+    ) -> Result<Response<sglang_encoder::EncodeResponse>, Status> {
+        self.state.record_trace("Encode", &request);
+        Ok(Response::new(sglang_encoder::EncodeResponse::default()))
+    }
+
+    async fn send(
+        &self,
+        _request: Request<sglang_encoder::SendRequest>,
+    ) -> Result<Response<sglang_encoder::SendResponse>, Status> {
+        Err(Status::unimplemented("unused in tests"))
+    }
+
+    async fn scheduler_receive_url(
+        &self,
+        _request: Request<sglang_encoder::SchedulerReceiveUrlRequest>,
+    ) -> Result<Response<sglang_encoder::SchedulerReceiveUrlResponse>, Status> {
+        Err(Status::unimplemented("unused in tests"))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Wire {
     Vllm,
@@ -423,11 +469,14 @@ async fn serve(
             Server::builder().add_service(service)
         }
         Wire::Sglang => {
-            let mut service = sglang::sglang_scheduler_server::SglangSchedulerServer::new(mock);
+            let mut service =
+                sglang::sglang_scheduler_server::SglangSchedulerServer::new(mock.clone());
+            let mut encoder = sglang_encoder::sglang_encoder_server::SglangEncoderServer::new(mock);
             if let Some(bytes) = max_message_bytes {
                 service = service.max_decoding_message_size(bytes);
+                encoder = encoder.max_decoding_message_size(bytes);
             }
-            Server::builder().add_service(service)
+            Server::builder().add_service(service).add_service(encoder)
         }
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

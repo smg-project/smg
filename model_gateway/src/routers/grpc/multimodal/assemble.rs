@@ -232,6 +232,83 @@ fn extract_grid_thw(
     Ok(data.as_chunks::<3>().0.to_vec())
 }
 
+/// Extract DeepSeek-V4.1's `[N, 2]` `vit_grid` as `[1, n_vit_h, n_vit_w]` rows and verify
+/// consistency with `patches_per_image` and the 4D `[total_patches, 3, p, p]` patch tensor.
+fn extract_deepseek_v41_grid_thw(
+    model_specific: &HashMap<String, ModelSpecificValue>,
+    pixel_shape: &[usize],
+) -> Result<Vec<[i64; 3]>> {
+    let Some(ModelSpecificValue::IntTensor { data, shape }) = model_specific.get("vit_grid") else {
+        anyhow::bail!("missing or invalid vit_grid tensor in managed DeepSeek-V4.1 encoder batch");
+    };
+    anyhow::ensure!(
+        shape.len() == 2 && shape[0] > 0 && shape[1] == 2 && data.len() == shape[0] * 2,
+        "invalid vit_grid shape {shape:?} for {} elements",
+        data.len()
+    );
+    anyhow::ensure!(
+        pixel_shape.len() == 4
+            && pixel_shape[1] == 3
+            && pixel_shape[2] > 0
+            && pixel_shape[2] == pixel_shape[3],
+        "invalid DeepSeek-V4.1 patch tensor shape {pixel_shape:?}"
+    );
+    let image_count = shape[0];
+    let mut grid_thw = Vec::with_capacity(image_count);
+    let mut expected_patches = Vec::with_capacity(image_count);
+    let mut total_patches = 0usize;
+    for chunk in data.as_chunks::<2>().0 {
+        let [n_vit_h, n_vit_w] = *chunk;
+        anyhow::ensure!(
+            n_vit_h > 0 && n_vit_w > 0,
+            "invalid DeepSeek-V4.1 vit_grid dimensions [{n_vit_h}, {n_vit_w}]"
+        );
+        let patches = usize::try_from(n_vit_h)
+            .ok()
+            .zip(usize::try_from(n_vit_w).ok())
+            .and_then(|(h, w)| h.checked_mul(w))
+            .context("DeepSeek-V4.1 patch count overflow")?;
+        total_patches = total_patches
+            .checked_add(patches)
+            .context("DeepSeek-V4.1 batch patch count overflow")?;
+        expected_patches.push(patches);
+        grid_thw.push([1, n_vit_h, n_vit_w]);
+    }
+    if let Some(value) = model_specific.get("patches_per_image") {
+        let reported: Vec<usize> = match value {
+            ModelSpecificValue::IntTensor { data, shape }
+                if shape.len() == 1 && data.len() == shape[0] =>
+            {
+                data.iter()
+                    .map(|&count| {
+                        usize::try_from(count).context("negative DeepSeek-V4.1 patches_per_image")
+                    })
+                    .collect::<Result<_>>()?
+            }
+            ModelSpecificValue::UintTensor { data, shape }
+                if shape.len() == 1 && data.len() == shape[0] =>
+            {
+                data.iter()
+                    .map(|&count| {
+                        usize::try_from(count).context("DeepSeek-V4.1 patches_per_image overflow")
+                    })
+                    .collect::<Result<_>>()?
+            }
+            _ => anyhow::bail!("invalid patches_per_image tensor in DeepSeek-V4.1 encoder batch"),
+        };
+        anyhow::ensure!(
+            reported == expected_patches,
+            "DeepSeek-V4.1 patches_per_image {reported:?} disagrees with vit_grid {expected_patches:?}"
+        );
+    }
+    anyhow::ensure!(
+        pixel_shape[0] == total_patches,
+        "DeepSeek-V4.1 patch rows {} disagree with vit_grid total {total_patches}",
+        pixel_shape[0]
+    );
+    Ok(grid_thw)
+}
+
 fn extract_second_per_grid(
     model_specific: &HashMap<String, ModelSpecificValue>,
 ) -> Option<(Vec<f32>, Vec<u32>)> {
@@ -320,12 +397,21 @@ pub(super) fn assemble_sglang_compact_batches(
                 MediaBatch::Audios(_) => anyhow::bail!("SGLang assembly requires images or videos"),
             };
         let is_video = modality_enum == Modality::Video;
-        let grid_key = if is_video {
-            "video_grid_thw"
+        let view = batch.preprocessed.encoder_input.view();
+        let grid_thw = if spec_name == "deepseek_v41" {
+            anyhow::ensure!(
+                !is_video,
+                "DeepSeek-V4.1 managed encoder supports image modality only"
+            );
+            extract_deepseek_v41_grid_thw(&batch.preprocessed.model_specific, view.shape())?
         } else {
-            "image_grid_thw"
+            let grid_key = if is_video {
+                "video_grid_thw"
+            } else {
+                "image_grid_thw"
+            };
+            extract_grid_thw(&batch.preprocessed.model_specific, grid_key)?
         };
-        let grid_thw = extract_grid_thw(&batch.preprocessed.model_specific, grid_key)?;
         // SGLang's timestamped families split `video_grid_thw` per frame for M-RoPE, so a
         // per-video `second_per_grid_ts` beside `video_timestamps` indexes out of bounds.
         let (video_timestamps, second_per_grid_ts) = if is_video {
@@ -349,6 +435,20 @@ pub(super) fn assemble_sglang_compact_batches(
             .into_iter()
             .map(|(_, length)| length)
             .collect();
+        if spec_name == "deepseek_v41" {
+            anyhow::ensure!(
+                placeholder_lengths.len() == grid_thw.len(),
+                "DeepSeek-V4.1 placeholder count {} disagrees with vit_grid count {}",
+                placeholder_lengths.len(),
+                grid_thw.len()
+            );
+            anyhow::ensure!(
+                media_hashes.len() == grid_thw.len(),
+                "DeepSeek-V4.1 media count {} disagrees with vit_grid count {}",
+                media_hashes.len(),
+                grid_thw.len()
+            );
+        }
         for &length in &placeholder_lengths {
             embedding_tokens = embedding_tokens.saturating_add(u64::from(length));
         }
@@ -372,7 +472,6 @@ pub(super) fn assemble_sglang_compact_batches(
             })
             .collect();
 
-        let view = batch.preprocessed.encoder_input.view();
         view.writable_as(target_dtype)
             .map_err(|message| anyhow::Error::new(super::serialize::WireMismatch(message)))?;
         let pixel_shape: Vec<u32> = view.shape().iter().map(|&d| d as u32).collect();
