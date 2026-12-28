@@ -158,6 +158,31 @@ fn test_from_snapshot_preserves_epochs_and_local_writes_overwrite_them() {
     };
     assert_eq!(Tree::from_snapshot(&empty_tenants).total_char_size(), 0);
 
+    // Ordinary ahead-of-clock epochs round-trip verbatim; hostile `u64::MAX` epochs clamp to the
+    // restore bound while still allowing subsequent local writes to advance past them.
+    let base_clock = EPOCH_COUNTER.load(Ordering::Relaxed);
+    let ordinary = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t1".into(), 1)],
+                child_count: 2,
+            },
+            SnapshotNode {
+                edge: "alpha".into(),
+                tenants: vec![("t1".into(), base_clock + 10_000)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "bravo".into(),
+                tenants: vec![("t1".into(), base_clock + 9_999)],
+                child_count: 0,
+            },
+        ],
+    };
+    let ordinary_tree = Tree::from_snapshot(&ordinary);
+    assert_eq!(ordinary_tree.snapshot(), ordinary);
+
     let snap = TreeSnapshot {
         nodes: vec![
             SnapshotNode {
@@ -178,18 +203,41 @@ fn test_from_snapshot_preserves_epochs_and_local_writes_overwrite_them() {
         ],
     };
     let tree = Tree::from_snapshot(&snap);
-    assert_eq!(tree.snapshot(), snap);
     let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
     let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
-    assert_eq!(alpha.tenant_last_access_time.get("t1"), Some(u64::MAX));
-    assert_eq!(bravo.tenant_last_access_time.get("t1"), Some(u64::MAX - 1));
+    let clamped_a = alpha.tenant_last_access_time.get("t1").expect("alpha ts");
+    let clamped_b = bravo.tenant_last_access_time.get("t1").expect("bravo ts");
+    assert_eq!(clamped_a, clamped_b);
+    assert!(clamped_a <= MAX_CLOCK_CEILING);
+    assert_eq!(
+        tree.snapshot(),
+        TreeSnapshot {
+            nodes: vec![
+                SnapshotNode {
+                    edge: String::new(),
+                    tenants: vec![("t1".into(), 1)],
+                    child_count: 2,
+                },
+                SnapshotNode {
+                    edge: "alpha".into(),
+                    tenants: vec![("t1".into(), clamped_a)],
+                    child_count: 0,
+                },
+                SnapshotNode {
+                    edge: "bravo".into(),
+                    tenants: vec![("t1".into(), clamped_b)],
+                    child_count: 0,
+                },
+            ],
+        }
+    );
 
     assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "alpha");
     let ts_a = alpha.tenant_last_access_time.get("t1").expect("alpha ts");
-    assert!(ts_a < u64::MAX - 1);
+    assert!(ts_a > clamped_a);
     assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
     let ts_b = bravo.tenant_last_access_time.get("t1").expect("bravo ts");
-    assert!(ts_b > ts_a && ts_b < u64::MAX - 1);
+    assert!(ts_b > ts_a);
     tree.evict_tenant_by_size(5 + NODE_WEIGHT);
     assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "");
     assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
@@ -212,22 +260,23 @@ fn test_from_snapshot_preserves_epochs_and_local_writes_overwrite_them() {
     let after_fused = live_node.tenant_last_access_time.get("t1").expect("fused");
     assert!(after_fused < high);
 
+    let ahead = EPOCH_COUNTER.load(Ordering::Relaxed) + 1_000;
     live_node
         .tenant_last_access_time
-        .insert(intern_tenant("t1"), high);
+        .insert(intern_tenant("t1"), ahead);
     let older_remote = Tree::new();
     older_remote.insert_text("live-hit", "t1");
     live.merge_tree(&older_remote);
-    assert_eq!(live_node.tenant_last_access_time.get("t1"), Some(high));
+    assert_eq!(live_node.tenant_last_access_time.get("t1"), Some(ahead));
 
     let newer_remote = Tree::new();
     newer_remote.insert_text("live-hit", "t1");
     let newer_node = Arc::clone(newer_remote.root.children.get(&'l').expect("l").value());
     newer_node
         .tenant_last_access_time
-        .insert(intern_tenant("t1"), high + 5);
+        .insert(intern_tenant("t1"), ahead + 5);
     live.merge_tree(&newer_remote);
-    assert_eq!(live_node.tenant_last_access_time.get("t1"), Some(high + 5));
+    assert_eq!(live_node.tenant_last_access_time.get("t1"), Some(ahead + 5));
 }
 
 #[test]
@@ -273,11 +322,13 @@ fn test_merge_snapshot_compares_raw_oversized_and_ordinary_epochs() {
     let bravo = Arc::clone(local.root.children.get(&'b').expect("b").value());
     assert_eq!(alpha.tenant_last_access_time.get("t1"), Some(10));
     assert_eq!(bravo.tenant_last_access_time.get("t1"), Some(11));
-    assert_eq!(local.root.tenant_last_access_time.get("t1"), Some(u64::MAX));
+    let root_ts = local.root.tenant_last_access_time.get("t1").expect("root");
+    assert!(root_ts > 11 && root_ts <= MAX_CLOCK_CEILING);
     local.evict_tenant_by_size(5 + NODE_WEIGHT);
     assert_eq!(local.prefix_match_tenant("alpha", "t1"), "");
     assert_eq!(local.prefix_match_tenant("bravo", "t1"), "bravo");
 
+    let ahead = EPOCH_COUNTER.load(Ordering::Relaxed) + 100_000;
     let oversized = Tree::from_snapshot(&TreeSnapshot {
         nodes: vec![
             SnapshotNode {
@@ -287,12 +338,12 @@ fn test_merge_snapshot_compares_raw_oversized_and_ordinary_epochs() {
             },
             SnapshotNode {
                 edge: "a".into(),
-                tenants: vec![("t1".into(), u64::MAX)],
+                tenants: vec![("t1".into(), ahead)],
                 child_count: 0,
             },
             SnapshotNode {
                 edge: "b".into(),
-                tenants: vec![("t1".into(), u64::MAX - 1)],
+                tenants: vec![("t1".into(), ahead - 1)],
                 child_count: 0,
             },
         ],
@@ -306,15 +357,15 @@ fn test_merge_snapshot_compares_raw_oversized_and_ordinary_epochs() {
             },
             SnapshotNode {
                 edge: "b".into(),
-                tenants: vec![("t1".into(), u64::MAX - 2)],
+                tenants: vec![("t1".into(), ahead - 2)],
                 child_count: 0,
             },
         ],
     });
     let oa = Arc::clone(oversized.root.children.get(&'a').expect("a").value());
     let ob = Arc::clone(oversized.root.children.get(&'b').expect("b").value());
-    assert_eq!(oa.tenant_last_access_time.get("t1"), Some(u64::MAX));
-    assert_eq!(ob.tenant_last_access_time.get("t1"), Some(u64::MAX - 1));
+    assert_eq!(oa.tenant_last_access_time.get("t1"), Some(ahead));
+    assert_eq!(ob.tenant_last_access_time.get("t1"), Some(ahead - 1));
     oversized.evict_tenant_by_size(1 + NODE_WEIGHT);
     assert_eq!(oversized.prefix_match_tenant("a", "t1"), "a");
     assert_eq!(oversized.prefix_match_tenant("b", "t1"), "");
@@ -8004,3 +8055,6 @@ fn a_restore_keeps_the_count_of_a_node_beside_a_replaced_child() {
 
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
+
+#[path = "restored_epoch_tests.rs"]
+mod restored_epoch_tests;

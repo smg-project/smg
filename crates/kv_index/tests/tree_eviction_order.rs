@@ -1760,19 +1760,28 @@ fn string_tree_merge_snapshot_with_extreme_root_epoch_preserves_ordinary_lru() {
 fn string_tree_merge_snapshot_compares_oversized_epochs_by_timestamp() {
     let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
     let one_leaf = 1 + STRING_NODE_WEIGHT;
+    let probe = Tree::new();
+    probe.insert_text("probe", "t1");
+    let cur = probe
+        .iter_entries()
+        .find(|(p, _)| p == "probe")
+        .expect("probe")
+        .1[0]
+        .1;
+    let ahead = cur + 100_000;
 
     let local_snap = TreeSnapshot {
         nodes: vec![
             snap_node("", &[("t1", 1)], 2),
-            snap_node("a", &[("t1", u64::MAX)], 0),
-            snap_node("b", &[("t1", u64::MAX - 1)], 0),
+            snap_node("a", &[("t1", ahead)], 0),
+            snap_node("b", &[("t1", ahead - 1)], 0),
         ],
     };
     let tree = Tree::from_snapshot(&local_snap);
     let older_remote = TreeSnapshot {
         nodes: vec![
             snap_node("", &[("t1", 1)], 1),
-            snap_node("b", &[("t1", u64::MAX - 2)], 0),
+            snap_node("b", &[("t1", ahead - 2)], 0),
         ],
     };
     tree.merge_snapshot(&older_remote);
@@ -1784,17 +1793,36 @@ fn string_tree_merge_snapshot_compares_oversized_epochs_by_timestamp() {
     let promote_local = Tree::from_snapshot(&TreeSnapshot {
         nodes: vec![
             snap_node("", &[("t1", 1)], 2),
-            snap_node("a", &[("t1", u64::MAX - 1)], 0),
-            snap_node("b", &[("t1", u64::MAX - 2)], 0),
+            snap_node("a", &[("t1", ahead - 1)], 0),
+            snap_node("b", &[("t1", ahead - 2)], 0),
         ],
     });
     promote_local.merge_snapshot(&TreeSnapshot {
         nodes: vec![
             snap_node("", &[("t1", 1)], 1),
-            snap_node("b", &[("t1", u64::MAX)], 0),
+            snap_node("b", &[("t1", ahead)], 0),
         ],
     });
     promote_local.evict_tenant_by_size(one_leaf);
     assert_eq!(promote_local.prefix_match_tenant("a", "t1"), "");
     assert_eq!(promote_local.prefix_match_tenant("b", "t1"), "b");
+
+    // Hostile epochs beyond the restore bound clamp on ingest and still lose to a fresh local hit.
+    let clamped = Tree::from_snapshot(&TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", 1)], 2),
+            snap_node("a", &[("t1", u64::MAX)], 0),
+            snap_node("b", &[("t1", u64::MAX - 1)], 0),
+        ],
+    });
+    let clamped_snap = clamped.snapshot();
+    assert!(clamped_snap.nodes[1].tenants[0].1 < u64::MAX);
+    assert_eq!(
+        clamped_snap.nodes[1].tenants[0].1,
+        clamped_snap.nodes[2].tenants[0].1
+    );
+    assert_eq!(clamped.prefix_match_tenant("a", "t1"), "a");
+    clamped.evict_tenant_by_size(one_leaf);
+    assert_eq!(clamped.prefix_match_tenant("a", "t1"), "a");
+    assert_eq!(clamped.prefix_match_tenant("b", "t1"), "");
 }

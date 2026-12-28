@@ -260,6 +260,24 @@ fn get_epoch() -> u64 {
     EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Cap on how far ahead of the local clock a restored/merged epoch may advance `EPOCH_COUNTER`,
+/// with `MAX_CLOCK_CEILING` leaving `2^48` local draws below `u64::MAX` so the clock cannot wrap.
+const MAX_RESTORED_EPOCH_AHEAD: u64 = 1 << 40;
+const MAX_CLOCK_CEILING: u64 = u64::MAX - (1 << 48);
+
+#[inline]
+fn restored_epoch_bound() -> u64 {
+    EPOCH_COUNTER
+        .load(Ordering::Relaxed)
+        .saturating_add(MAX_RESTORED_EPOCH_AHEAD)
+        .min(MAX_CLOCK_CEILING)
+}
+
+#[inline]
+fn advance_epoch_past(max_epoch: u64) {
+    EPOCH_COUNTER.fetch_max(max_epoch.saturating_add(1), Ordering::Relaxed);
+}
+
 /// Shared prefix-extension guard serialized against [`EvictGuard`].
 struct ExtendGuard<'a>(&'a AtomicU32);
 impl<'a> ExtendGuard<'a> {
@@ -2295,9 +2313,12 @@ impl Tree {
             return tree;
         }
 
+        let bound = restored_epoch_bound();
+        let mut max_epoch = None;
         let nodes = &snapshot.nodes;
         let mut idx = 0usize;
-        let root_children = tree.populate_restored_node(&tree.root, &nodes[idx]);
+        let root_children =
+            tree.populate_restored_node(&tree.root, &nodes[idx], bound, &mut max_epoch);
         idx += 1;
 
         let mut stack: Vec<(NodeRef, u32)> = Vec::new();
@@ -2334,7 +2355,8 @@ impl Tree {
                 tree.release_tenant_counts(&replaced);
             }
 
-            let child_count = tree.populate_restored_node(&child_node, child_snap);
+            let child_count =
+                tree.populate_restored_node(&child_node, child_snap, bound, &mut max_epoch);
             idx += 1;
 
             if child_count > 0 {
@@ -2342,18 +2364,33 @@ impl Tree {
             }
         }
 
+        if let Some(max_epoch) = max_epoch {
+            advance_epoch_past(max_epoch);
+        }
+
         tree
     }
 
-    fn populate_restored_node(&self, target: &NodeRef, snap_node: &SnapshotNode) -> u32 {
+    fn populate_restored_node(
+        &self,
+        target: &NodeRef,
+        snap_node: &SnapshotNode,
+        bound: u64,
+        max_epoch: &mut Option<u64>,
+    ) -> u32 {
         *target.text.write() = NodeText::new(snap_node.edge.clone());
 
+        let is_root = Arc::ptr_eq(target, &self.root);
         let edge_chars = snap_node.edge.chars().count();
-        for (tenant_str, epoch) in &snap_node.tenants {
+        for (tenant_str, raw_epoch) in &snap_node.tenants {
+            let epoch = (*raw_epoch).min(bound);
+            if !is_root {
+                *max_epoch = Some(max_epoch.map_or(epoch, |cur| cur.max(epoch)));
+            }
             let tenant_id = intern_tenant(tenant_str);
             let listed_before = target
                 .tenant_last_access_time
-                .insert(TenantKey::clone(&tenant_id), *epoch)
+                .insert(TenantKey::clone(&tenant_id), epoch)
                 .is_some();
 
             if !listed_before {
@@ -2396,7 +2433,8 @@ impl Tree {
         if Arc::ptr_eq(&self.root, &remote.root) {
             return;
         }
-        let remote_nodes = Self::clone_remote_for_merge(remote);
+        let mut remote_nodes = Self::clone_remote_for_merge(remote);
+        Self::clamp_and_sync_remote_epochs(&mut remote_nodes);
         #[cfg(test)]
         if let Some(hook) = MERGE_AFTER_CLONE_HOOK.with(|cell| cell.borrow_mut().take()) {
             hook();
@@ -2409,6 +2447,22 @@ impl Tree {
             merge_epoch: &self.merge_epoch,
         };
         self.merge_nodes(&self.root, &remote_nodes);
+    }
+
+    fn clamp_and_sync_remote_epochs(remote_nodes: &mut [RemoteNode]) {
+        let bound = restored_epoch_bound();
+        let mut max_epoch = None;
+        for (idx, node) in remote_nodes.iter_mut().enumerate() {
+            for epoch in node.tenants.values_mut() {
+                *epoch = (*epoch).min(bound);
+                if idx > 0 {
+                    max_epoch = Some(max_epoch.map_or(*epoch, |cur: u64| cur.max(*epoch)));
+                }
+            }
+        }
+        if let Some(max_epoch) = max_epoch {
+            advance_epoch_past(max_epoch);
+        }
     }
 
     fn capture_remote_tree(remote_root: &NodeRef) -> Vec<RemoteNode> {
