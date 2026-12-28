@@ -1622,6 +1622,35 @@ fn time_per_http_record() {
 }
 
 #[test]
+fn an_http_answer_has_its_times_and_joins_no_token_series() {
+    let record = || {
+        Metrics::record_streaming_metrics(StreamingMetricsParams {
+            router_type: metrics_labels::ROUTER_HTTP,
+            backend_type: metrics_labels::BACKEND_REGULAR,
+            model_id: "m1",
+            endpoint: metrics_labels::ENDPOINT_CHAT,
+            ttft: Some(Duration::from_millis(10)),
+            generation_duration: Duration::from_millis(50),
+            output_tokens: 5,
+            ..Default::default()
+        });
+    };
+    let built = render_with_recorder(record);
+    let kept = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        record();
+        handles::reset();
+    });
+    for rendered in [built, kept] {
+        for series in ["ttft", "tpot", "generation_duration"] {
+            let line = format!("smg_router_{series}_seconds_count{{router_type=\"http\"");
+            assert!(rendered.contains(&line), "missing {line} in:\n{rendered}");
+        }
+        assert!(!rendered.contains("smg_router_tokens_total"), "{rendered}");
+    }
+}
+
+#[test]
 fn the_stream_timing_set_renders_the_same_through_kept_handles() {
     let records = || {
         for (ttft, dispatch_wait, output_tokens, input_tokens) in [

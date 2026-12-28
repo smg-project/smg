@@ -4183,6 +4183,10 @@ impl GenerationRequest for ChatCompletionRequest {
         self.rid.as_deref()
     }
 
+    fn hides_reasoning(&self) -> bool {
+        !self.stream_reasoning || self.other.get("include_reasoning") == Some(&Value::Bool(false))
+    }
+
     fn max_output_tokens(&self) -> Option<u32> {
         self.output_token_cap()
     }

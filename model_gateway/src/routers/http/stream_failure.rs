@@ -10,8 +10,11 @@ use smg_external_router::retry::{is_request_timeout, REQUEST_TIMEOUT_CODE};
 use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
+use super::answer_times::AnswerTimes;
 use crate::{
-    observability::metrics::{error_reason_from_status, metrics_labels, Metrics},
+    observability::metrics::{
+        error_reason_from_status, metrics_labels, Metrics, StreamingMetricsParams,
+    },
     routers::grpc::utils::{
         error_type_from_status, route_to_endpoint,
         stream_failure::{MESSAGES_API_ERROR_TYPE, STREAM_ERROR_TYPE},
@@ -85,6 +88,7 @@ pub(crate) struct RelaySource {
     worker: Arc<dyn Worker>,
     worker_type: &'static str,
     backend: &'static str,
+    pub(crate) times: Option<AnswerTimes>,
 }
 
 impl RelaySource {
@@ -121,6 +125,7 @@ impl RelaySource {
             worker,
             worker_type,
             backend,
+            times: None,
         }
     }
 
@@ -163,6 +168,25 @@ impl RelaySource {
             error_type,
             reason,
         );
+    }
+
+    /// Call at the end of an answer that ended well, with its output tokens where its usage was read.
+    pub(crate) fn record_times(&mut self, output_tokens: Option<u64>) {
+        let Some((first_token, whole)) = self.times.take().and_then(AnswerTimes::ended) else {
+            return;
+        };
+        Metrics::record_streaming_metrics(StreamingMetricsParams {
+            router_type: metrics_labels::ROUTER_HTTP,
+            backend_type: self.backend,
+            model_id: &self.model,
+            endpoint: route_to_endpoint(self.route),
+            ttft: first_token,
+            generation_duration: whole,
+            output_tokens: output_tokens
+                .filter(|&count| count <= u32::MAX.into())
+                .unwrap_or(0),
+            ..Default::default()
+        });
     }
 
     /// The Messages protocol has no `[DONE]`; only the request's own timeout gets the unary 504

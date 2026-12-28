@@ -100,7 +100,10 @@ The four `smg_*_policy_branch_total` series and `smg_kv_index_lookup_seconds` ar
 `smg_policy_session_table_full_total` counts keyed decisions that a full session table turned away at lookup.
 
 To compare a spec with the built-in policies, read the request series, which keep their names: `smg_router_request_errors_total` and `smg_router_request_duration_seconds`.
-The first token has two series: the gRPC routers write `smg_router_ttft_seconds`, for streamed answers alone, and the HTTP pair route writes `smg_pd_ttft_seconds`.
+The first token has two series.
+The gRPC routers and the HTTP route to a single worker write `smg_router_ttft_seconds`, for streamed answers alone.
+The HTTP pair route writes `smg_pd_ttft_seconds`.
+[The times of an answer](metrics.md#the-times-of-an-answer) says which HTTP answers have no first token.
 
 ## Series of the controller
 

@@ -364,6 +364,36 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_allocator_resident_bytes`, `smg_allocator_allocated_bytes` | Same | Kept. Available when the gateway runs with jemalloc statistics. |
 | `smg_pd_prefill_duration_seconds`, `smg_pd_kv_transfer_duration_seconds`, `smg_pd_decode_ttft_seconds`, `smg_pd_ttft_seconds`, `smg_pd_rendezvous_failures_total`, `smg_pd_bootstrap_failures_total`, `smg_pd_kv_transfer_failures_total`, `smg_pd_kv_connector_mode_total` | Same | Kept. Prefill and decode dispatch. |
 
+### The times of an answer
+
+The gateway records these times for an answer that ended well, by `router_type`, `backend_type`, `model` and `endpoint`.
+Their clock starts when the answering attempt is sent to the worker.
+Where an HTTP connection breaks ahead of the answer, the gateway sends the attempt again and the clock runs on.
+
+| Series | What it holds |
+|---|---|
+| `smg_router_ttft_seconds`, `smg_router_time_to_first_token_seconds` | The time to the first token of a streamed answer. |
+| `smg_router_tpot_seconds`, `smg_router_request_time_per_output_token_seconds` | The time from the first token to the end, divided by the output tokens less one. |
+| `smg_router_generation_duration_seconds` | The time to the answer's end, streamed or not. |
+
+The gRPC routers take the worker's first chunk for the first token.
+The HTTP route to a single worker takes the first event with text or reasoning.
+A worker that looks for a marker in its output can hold that text back by a few tokens.
+
+The HTTP route records no time that its stream does not show:
+
+- No first token where the answer opens with a tool call, or where its first 16 events hold no text.
+- No first token on `/v1/messages`, or where the request sets `include_reasoning` or `stream_reasoning` to `false`.
+- No time per token without a first token, or where the gateway does not read the answer's usage.
+  It reads the usage for the tenants' token metrics, and under a spec that limits tokens.
+- No time at all on `/v1/responses`, or where the request's body is passed on unread.
+- No time at all where the stream opens with the worker's error.
+  An error that the worker writes behind the first token of a good stream is not seen, and that answer's times are recorded.
+
+Many workers send the usage of a stream only when the request asks for it.
+The gateway asks for it itself on chat and completions, under a spec that limits tokens.
+In every other case the client has to ask.
+
 ### The selection's policy label
 
 Under the engine `smg_worker_selection_total` counts a single request, and each side of a pair, under the `policy` its entry states in the gateway's routing evidence.

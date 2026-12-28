@@ -351,6 +351,11 @@ pub trait GenerationRequest: Send + Sync {
         None
     }
 
+    /// Whether the answer's stream may hold its reasoning back, so its first text comes late.
+    fn hides_reasoning(&self) -> bool {
+        false
+    }
+
     /// The most tokens the answer may hold, as the request states the
     /// limit. `None` where the body states none, and for a protocol that
     /// generates no text. A request states one limit, whatever its count of
