@@ -1032,8 +1032,8 @@ mod tests {
             run(&format, "<c><n=f>{}</c>"),
             [
                 Event::ReasoningStart,
-                wrapper("<c>"),
                 Event::ReasoningEnd,
+                wrapper("<c>"),
                 start("f", "<n=f>"),
                 arguments("{}"),
                 end("</c>"),

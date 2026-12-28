@@ -328,6 +328,28 @@ fn an_answer_of_a_refused_call_block_alone_goes_out_as_its_bytes_before_the_fini
 }
 
 #[test]
+fn glm_loop_preserves_the_call_opener_when_an_implicit_think_end_refuses_a_call() {
+    use symphony::{adapt::chat::message, formats::glm_loop};
+    let pieces = ["plan", "<tool_call>", "date()", "</tool_call>"];
+    let events = read_pieces(glm_loop(), GLM_PROMPT, &pieces, EngineFinish::Stop);
+    let (contents, finish_last) = content_events(&events);
+    assert_eq!(
+        contents,
+        vec!["<tool_call>date()</tool_call>"],
+        "{events:?}"
+    );
+    assert!(finish_last, "{events:?}");
+    let choice = message(0, &events);
+    assert_eq!(choice.message.reasoning_content.as_deref(), Some("plan"));
+    assert_eq!(
+        choice.message.content.as_deref(),
+        Some("<tool_call>date()</tool_call>")
+    );
+    assert!(choice.message.tool_calls.is_none());
+    assert_eq!(choice.finish_reason.as_deref(), Some("stop"));
+}
+
+#[test]
 fn a_call_nested_past_the_bound_reaches_the_client_as_no_whole_call_and_counts_as_malformed() {
     use symphony::{adapt::chat::message, formats::minimax_m3, json::PartialJson};
     let levels = PartialJson::DEFAULT_MAX_DEPTH + 1;

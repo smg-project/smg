@@ -10,12 +10,12 @@ pub fn glm() -> Format {
     keyed_glm("glm")
 }
 
-/// The LoopLM template opens the thought. SGLang's glm45 reader also ends it
-/// on a call opener. Its glm47 reader never fills in a missing call terminator.
+/// The LoopLM template opens the thought; a call opener ends it, and natural stop leaves an open call cut.
 pub fn glm_loop() -> Format {
     keyed_glm("glm_loop")
         .transition("reasoning", "call_open", "call")
         .cuts_at_stop("call")
+        .unprompted_thought_on_exit()
 }
 
 fn keyed_glm(name: &str) -> Format {
@@ -45,11 +45,12 @@ mod tests {
     use super::*;
     use crate::{
         engine::Engine,
-        event::{DropReason, Event, FinishReason, MalformedReason, Text},
-        input::EngineFinish,
+        event::{CallEnd, DropReason, Event, Events, FinishReason, MalformedReason, Text},
+        input::{EngineFinish, Input},
+        parser::Parser,
         testing::{
-            arguments_of, bytes, calls, content, drive, drive_to, dropped, reasoning,
-            the_same_at_every_cut,
+            arguments_of, bytes, calls, content, drive, drive_to, dropped, endings, finish,
+            reasoning, the_same_at_every_cut,
         },
         Declared,
     };
@@ -151,10 +152,8 @@ mod tests {
             .collect()
     }
 
-    /// Expected SSE deltas were collected from SGLang fd4db84028
-    /// (OpenAIServingChat, glm45 + glm47) at every Unicode boundary.
     #[test]
-    fn glm_loop_matches_sglang_tool_and_reasoning_deltas_at_every_cut() {
+    fn glm_loop_matches_sglang_tool_and_reasoning_outputs_at_every_cut() {
         let reference: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/glm_loop.json")).unwrap();
         let tools: Vec<Tool> = serde_json::from_value(reference["tools"].clone()).unwrap();
@@ -162,8 +161,6 @@ mod tests {
             let name = &case["name"];
             let output = case["output"].as_str().unwrap();
             let forced = case["choice"]["function"]["name"].as_str();
-            // SGLang narrows the prompt and grammar for a named choice.
-            // Its streaming parser still sees the whole request's tools.
             let allowed: Vec<_> = tools
                 .iter()
                 .filter(|tool| forced.is_none_or(|name| tool.function.name == name))
@@ -182,24 +179,144 @@ mod tests {
                     "{name}: {payload}"
                 );
             }
-            let finish = if case["finish"] == "length" {
-                EngineFinish::Length
+            let expected_finish = if case["finish"] == "length" {
+                (EngineFinish::Length, FinishReason::Length)
             } else {
-                EngineFinish::Stop
+                (EngineFinish::Stop, FinishReason::Stop)
             };
+            let expected_endings: Vec<(u32, CallEnd)> = case["endings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, end)| {
+                    let call_end = match end.as_str().unwrap() {
+                        "closed" => CallEnd::Closed,
+                        "stop" => CallEnd::Stop,
+                        "cut" => CallEnd::Cut,
+                        other => panic!("unexpected ending {other}"),
+                    };
+                    (i as u32, call_end)
+                })
+                .collect();
             for cut in (0..=output.len()).filter(|&pos| output.is_char_boundary(pos)) {
                 let events = drive_to(
                     &mut Engine::new(format.clone(), Declared::of(&tools)),
                     PROMPT,
                     &[&output[..cut], &output[cut..]],
-                    finish.clone(),
+                    expected_finish.0.clone(),
                 );
                 assert_eq!(bytes(&events), output, "{name} cut {cut}");
                 assert_eq!(reasoning(&events), case["reasoning"], "{name} cut {cut}");
                 assert_eq!(content(&events), case["content"], "{name} cut {cut}");
                 assert_eq!(value!(calls(&events)), case["calls"], "{name} cut {cut}");
+                assert_eq!(endings(&events), expected_endings, "{name} cut {cut}");
+                assert_eq!(
+                    finish(&events),
+                    (expected_finish.1.clone(), expected_endings.len() as u32),
+                    "{name} cut {cut}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn glm_loop_streams_tool_name_and_argument_prefix_before_eof() {
+        use crate::adapt::chat;
+        let reference: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/glm_loop.json")).unwrap();
+        let tools: Vec<Tool> = serde_json::from_value(reference["tools"].clone()).unwrap();
+        let mut engine = Engine::new(glm_loop(), Declared::of(&tools));
+        let mut step = |input: Input<'_>| {
+            let mut out = Events::new();
+            engine.feed(input, &mut out).unwrap();
+            out.iter()
+                .filter_map(|e| chat::delta(0, e))
+                .collect::<Vec<_>>()
+        };
+        let delta = |text| Input::Delta {
+            token_ids: &[],
+            text,
+            spans: &[],
+        };
+        step(Input::Prompt {
+            token_ids: &[],
+            text: PROMPT,
+        });
+
+        let thought: String = step(delta("plan"))
+            .into_iter()
+            .filter_map(|c| c.delta.reasoning_content)
+            .collect();
+        assert_eq!(thought, "plan");
+
+        let partial = step(delta(
+            "<tool_call>search<arg_key>city</arg_key><arg_value>北",
+        ));
+        let names: Vec<_> = partial
+            .iter()
+            .flat_map(|c| c.delta.tool_calls.iter().flatten())
+            .filter_map(|tc| tc.function.as_ref()?.name.as_deref())
+            .collect();
+        let args: String = partial
+            .iter()
+            .flat_map(|c| c.delta.tool_calls.iter().flatten())
+            .filter_map(|tc| tc.function.as_ref()?.arguments.as_deref())
+            .collect();
+        assert_eq!(names, ["search"]);
+        assert!(args.contains("北"), "args before rest arrived: {args:?}");
+
+        let tail: String = step(delta("京</arg_value></tool_call>"))
+            .into_iter()
+            .flat_map(|c| c.delta.tool_calls.into_iter().flatten())
+            .filter_map(|tc| tc.function?.arguments)
+            .collect();
+        assert_eq!(format!("{args}{tail}"), "{\"city\": \"北京\"}");
+
+        let end = step(Input::End {
+            finish: EngineFinish::Stop,
+        });
+        assert_eq!(
+            end.into_iter().find_map(|c| c.finish_reason),
+            Some("tool_calls".to_string())
+        );
+    }
+
+    #[test]
+    fn glm_loop_implicit_think_end_orders_reasoning_end_and_separates_unprompted() {
+        let events = drive(
+            &mut Engine::new(glm_loop(), Declared::default()),
+            PROMPT,
+            &["plan<tool_call>date</tool_call>"],
+        );
+        assert_eq!(
+            events[..4],
+            [
+                Event::ReasoningStart,
+                Event::Reasoning(Text::uncounted("plan")),
+                Event::ReasoningEnd,
+                dropped("<tool_call>"),
+            ]
+        );
+        let format = glm_loop();
+        assert_eq!(
+            format.unprompted("thinking<tool_call>date</tool_call>"),
+            PROMPT
+        );
+        assert_eq!(
+            format.unprompted("<think>thinking</think>answer"),
+            "<|assistant|>"
+        );
+        let handed = format.without_calls_as_written();
+        let prompt = handed.unprompted("thinking<tool_call>date</tool_call>");
+        assert_eq!(prompt, PROMPT);
+        let events = drive(
+            &mut Engine::new(handed, Declared::default()),
+            &prompt,
+            &["thinking<tool_call>date</tool_call>"],
+        );
+        assert_eq!(reasoning(&events), "thinking");
+        assert_eq!(content(&events), "<tool_call>date</tool_call>");
     }
 
     #[test]

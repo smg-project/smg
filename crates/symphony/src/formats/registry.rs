@@ -12,10 +12,10 @@ use rustc_hash::FxBuildHasher;
 
 use super::{
     beam, command, deepseek_v3, deepseek_v3_1, deepseek_v3_2, deepseek_v4, deepseek_v4_1, dots3,
-    ergo, function_gemma, gemma4, glm, glm4, gpt_oss, hy4, hy_v3, inkling, inkling2, iquest, json,
-    k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, lfm2_5_quoted, lfm2_5_single_quoted, ling, llama4,
-    llama_nemotron, longcat, minicpm5, minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark,
-    olmo3, plain, qwen2_5, qwen3, ripple, seed_oss, step5, steptml, xlam, zaya,
+    ergo, function_gemma, gemma4, glm, glm4, glm_loop, gpt_oss, hy4, hy_v3, inkling, inkling2,
+    iquest, json, k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, lfm2_5_quoted, lfm2_5_single_quoted,
+    ling, llama4, llama_nemotron, longcat, minicpm5, minimax_m2, minimax_m3, mistral, mistral_v13,
+    muse_spark, olmo3, plain, qwen2_5, qwen3, ripple, seed_oss, step5, steptml, xlam, zaya,
 };
 use crate::{
     format::{CallSyntax, Format},
@@ -100,11 +100,7 @@ tables! {
     Zaya => "zaya", zaya;
     Step5 => "step5", step5;
     Beam => "beam", beam;
-    GlmLoop => "glm_loop", super::glm_loop, marked Marks {
-        architectures: &["GlmLoopForConditionalGeneration"],
-        model_types: &["glm_loop"],
-        id_part: None,
-    };
+    GlmLoop => "glm_loop", glm_loop;
 }
 
 /// The rows stand at the tables' discriminants, so a table reads its own by `self as usize`.
@@ -422,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn glm_loop_resolves_by_name_or_worker_metadata() {
+    fn glm_loop_resolves_by_name_and_does_not_mark_cards() {
         for name in [
             "zai-org/GLM-5.4",
             "RadixArk/GLM-5.4-NVFP4",
@@ -434,13 +430,14 @@ mod tests {
                 Some("<|assistant|>")
             );
         }
+        assert_eq!(Table::named("glm_loop"), Some(Table::GlmLoop));
         assert_eq!(
-            table_for_card(&["GlmLoopForConditionalGeneration"], None, "alias"),
-            Some(Table::GlmLoop)
-        );
-        assert_eq!(
-            table_for_card::<&str>(&[], Some("glm_loop"), "alias"),
-            Some(Table::GlmLoop)
+            table_for_card(
+                &["GlmLoopForConditionalGeneration"],
+                Some("glm_loop"),
+                "alias"
+            ),
+            None
         );
         assert_eq!(table_for("GLM-5.40"), None);
     }
@@ -1113,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn only_explicitly_marked_families_override_a_served_alias() {
+    fn one_row_alone_says_what_marks_its_family() {
         let marked: Vec<Table> = ROWS
             .iter()
             .filter(|row| {
@@ -1123,8 +1120,7 @@ mod tests {
             })
             .map(|row| row.table)
             .collect();
-        assert_eq!(marked, [Table::GptOss, Table::GlmLoop]);
-        assert_eq!(Table::named("glm_loop"), Some(Table::GlmLoop));
+        assert_eq!(marked, [Table::GptOss]);
         assert_eq!(Table::named("gpt_oss"), Some(Table::GptOss));
     }
 }

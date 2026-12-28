@@ -303,6 +303,7 @@ pub struct Format {
     engine_stops: Vec<(String, u32)>,
     values: Values,
     thinks_first: bool,
+    unprompted_starts_in_thought: bool,
     addressed_messages: bool,
     close_ends_every_message: bool,
     reads_undeclared_calls: bool,
@@ -409,6 +410,7 @@ impl Format {
             engine_stops: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
+            unprompted_starts_in_thought: false,
             addressed_messages: false,
             close_ends_every_message: false,
             reads_undeclared_calls: false,
@@ -592,12 +594,16 @@ impl Format {
         self
     }
 
-    /// Require the closing marker even on a natural stop. Leave arguments as
-    /// an incomplete JSON prefix, as for a stream cut for length.
     #[must_use]
     pub(crate) fn cuts_at_stop(mut self, state: &str) -> Self {
         let state = self.state_named(state);
         self.states[state].at_stop = AtStop::Cut;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn unprompted_thought_on_exit(mut self) -> Self {
+        self.unprompted_starts_in_thought = true;
         self
     }
 
@@ -954,6 +960,7 @@ impl Format {
             }
         }
         self.thinks_first = false;
+        self.unprompted_starts_in_thought = false;
         self.layout = None;
         self
     }
@@ -1102,6 +1109,7 @@ impl Format {
             ForcedCall::List => CallSyntax::ForcedList,
         });
         self.call_id = CallId::Minted;
+        self.unprompted_starts_in_thought = false;
         self.layout = None;
         self
     }
@@ -1524,11 +1532,17 @@ impl Format {
                 if !rows().any(|row| row.from == start || thinks(row.from) || thinks(row.to)) {
                     continue;
                 }
-                let thought = rows().next().map_or(start, |row| row.from);
-                if !thinks(thought) || !rows().all(|row| row.from == thought && !thinks(row.to)) {
+                let thought = rows()
+                    .find(|row| thinks(row.from) && !thinks(row.to))
+                    .map(|row| row.from);
+                let starts_in_thought = thought.is_some_and(|thought| {
+                    rows().all(|row| row.from == thought && !thinks(row.to))
+                        || (self.unprompted_starts_in_thought && !rows().any(|row| thinks(row.to)))
+                });
+                if !starts_in_thought {
                     return opener.to_string();
                 }
-                let inside = self.replay_into(thought);
+                let inside = thought.and_then(|thought| self.replay_into(thought));
                 return inside.unwrap_or_else(|| opener.to_string());
             }
             if part.is_empty() {

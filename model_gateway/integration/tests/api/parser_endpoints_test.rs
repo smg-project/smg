@@ -793,6 +793,15 @@ mod api_routing_tests {
             ("minimax_m3", pair, pair, ""),
             ("minimax_m3", close, close, ""),
             ("minimax_m3", none, none, ""),
+            ("glm_loop", pair, "answer", "plan"),
+            ("glm_loop", close, "answer", "plan"),
+            ("glm_loop", none, none, ""),
+            (
+                "glm_loop",
+                "thinking<tool_call>date</tool_call>",
+                "<tool_call>date</tool_call>",
+                "thinking",
+            ),
         ];
         for (name, text, normal, thought) in rows {
             let payload = json!({"text": text, "reasoning_parser": name});

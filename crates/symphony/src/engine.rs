@@ -1393,6 +1393,12 @@ impl Engine {
         let taken =
             self.emits() == Emits::Arguments && self.close_call(Closed::Marker, &terminal, out);
         let shown = !taken && shows;
+        let ends_thought_first = self.emits() == Emits::Reasoning
+            && (self.format.emits(next) == Emits::Arguments
+                || (shown && self.format.emits(next) != Emits::Reasoning));
+        if ends_thought_first {
+            out.push(Event::ReasoningEnd);
+        }
         if !taken {
             let text = self.tokens.text(terminal);
             if shown {
@@ -1405,19 +1411,25 @@ impl Engine {
             }
         }
         self.stop_tail.clear();
-        self.enter_with(next, call, out);
+        self.enter_with(next, call, !ends_thought_first, out);
         if shown && !self.format.is_trimmed(next) {
             self.stay.begun = true;
         }
     }
 
     fn enter(&mut self, next: usize, out: &mut Events) {
-        self.enter_with(next, None, out);
+        self.enter_with(next, None, true, out);
     }
 
-    fn enter_with(&mut self, next: usize, call: Option<Box<dyn CallAssembler>>, out: &mut Events) {
+    fn enter_with(
+        &mut self,
+        next: usize,
+        call: Option<Box<dyn CallAssembler>>,
+        emit_reasoning_end: bool,
+        out: &mut Events,
+    ) {
         let (from, to) = (self.emits(), self.format.emits(next));
-        if from == Emits::Reasoning && to != Emits::Reasoning {
+        if emit_reasoning_end && from == Emits::Reasoning && to != Emits::Reasoning {
             out.push(Event::ReasoningEnd);
         }
         if to == Emits::Reasoning && from != Emits::Reasoning {
@@ -1472,11 +1484,6 @@ impl Engine {
         let Some(mut call) = self.call.take() else {
             return false;
         };
-        let closed = if closed == Closed::Stop && self.format.stop_cuts(self.state) {
-            Closed::Cut
-        } else {
-            closed
-        };
         let trailing = call.trailing_whitespace();
         if !trailing.is_empty() {
             let dropped = Event::Dropped {
@@ -1487,10 +1494,16 @@ impl Engine {
         }
         let mut finished: Events<'static> = std::mem::take(&mut self.scratch);
         let mut as_marker = closed == Closed::Marker;
+        let cut_at_stop = closed == Closed::Stop && self.format.stop_cuts(self.state);
         let own_end = closed != Closed::Marker
+            && !cut_at_stop
             && call.ends_with_the_output(closed == Closed::Cut, &self.declared);
         let taken = match closed {
             Closed::Marker => call.close(terminal, &mut finished),
+            Closed::Stop if cut_at_stop => {
+                call.finish(&mut finished);
+                false
+            }
             Closed::Stop => {
                 // The stop token that closes the call is hidden, so the call's end has no bytes.
                 as_marker = self.format.stop_closes(self.state) && call.closes("");
