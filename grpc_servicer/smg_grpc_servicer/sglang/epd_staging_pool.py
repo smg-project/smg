@@ -40,99 +40,61 @@ _STAGING_POOL_POLL_INTERVAL_SECONDS = 0.005
 _STAGING_POOL_MAX_QUERY_RETRIES = 3
 _STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS = 0.05
 MOONCAKE_POOL_MB_ENV = "SMG_SGLANG_ENCODER_MOONCAKE_POOL_MB"
+
+
+class _PinnedSlabRegistry:
+    """Identity-keyed registry of pinned staging slabs with list-like test helpers.
+
+    Single-operation dict insertion and removal avoid holding a global lock across
+    Python scans, preventing reentrant index shifts and lock-held teardown stalls.
+    """
+
+    def __init__(self):
+        """Initialize an empty identity-keyed slab mapping."""
+        self._by_id = {}
+
+    def put(self, key, slab):
+        """Retain ``slab`` once under its precomputed identity ``key``."""
+        self._by_id[key] = slab
+
+    def append(self, slab):
+        """Retain ``slab`` once keyed by object identity."""
+        self._by_id[id(slab)] = slab
+
+    def discard_key(self, key):
+        """Remove the slab for precomputed ``key`` in a single allocation-free dict pop."""
+        self._by_id.pop(key, None)
+
+    def clear(self):
+        """Drop all retained slab references."""
+        self._by_id.clear()
+
+    def __len__(self):
+        """Return the number of currently retained slabs."""
+        return len(self._by_id)
+
+    def __iter__(self):
+        """Yield a snapshot of currently retained slabs in insertion order."""
+        return iter(tuple(self._by_id.values()))
+
+    def __getitem__(self, key):
+        """Return retained slab(s) by positional index or slice."""
+        return list(self._by_id.values())[key]
+
+    def __delitem__(self, key):
+        """Support positional/slice cleanup such as ``del _PINNED_FAILED_SLABS[n:]``."""
+        if isinstance(key, slice):
+            for slab_id in list(self._by_id.keys())[key]:
+                self._by_id.pop(slab_id, None)
+        else:
+            slab_id = list(self._by_id.keys())[key]
+            self._by_id.pop(slab_id, None)
+
+
 _PINNED_FAILED_SLABS_LOCK = threading.RLock()
-_PINNED_FAILED_SLABS = []
-_PINNED_LOCK_ACTIVE = False
-_PINNED_SLABS_SCANNING = False
-_PENDING_UNPINS = deque((None,))
-_PENDING_UNPINS.popleft()
-_DEFERRED_TEARDOWNS = deque((None,))
-_DEFERRED_TEARDOWNS.popleft()
+_PINNED_FAILED_SLABS = _PinnedSlabRegistry()
 _PINNED_UNCONFIRMED_COPY_REFS_LOCK = threading.RLock()
 _PINNED_UNCONFIRMED_COPY_REFS = []
-
-
-def _drain_pending_unpins_locked():
-    """Drain deferred slab unpins while ``_PINNED_FAILED_SLABS_LOCK`` and scan guard are held."""
-    deferred_drops = None
-    while True:
-        try:
-            pending = _PENDING_UNPINS.popleft()
-        except IndexError:
-            break
-        p_reg, p_cur, p_slab = pending[0], pending[1], pending[2]
-        pending[0] = pending[1] = pending[2] = None
-        if p_slab is not None:
-            idx = len(p_reg) - 1
-            while idx >= 0:
-                if idx < len(p_reg) and p_reg[idx] is p_slab:
-                    del p_reg[idx]
-                idx -= 1
-            if p_cur is not p_reg:
-                idx = len(p_cur) - 1
-                while idx >= 0:
-                    if idx < len(p_cur) and p_cur[idx] is p_slab:
-                        del p_cur[idx]
-                    idx -= 1
-            try:
-                if deferred_drops is None:
-                    deferred_drops = []
-                deferred_drops.append(p_slab)
-            except MemoryError:
-                pass
-    return deferred_drops
-
-
-def _detach_deferred_teardowns_locked():
-    """Detach the lock owner's deferred teardown batch under ``_PINNED_FAILED_SLABS_LOCK``."""
-    head = None
-    tail = None
-    while _DEFERRED_TEARDOWNS:
-        node = _DEFERRED_TEARDOWNS.popleft()
-        node[2] = None
-        if tail is None:
-            head = tail = node
-        else:
-            tail[2] = node
-            tail = node
-    return head
-
-
-def _drain_deferred_teardowns(batch_head):
-    """Run finalizer-claimed teardowns detached on release of ``_PINNED_FAILED_SLABS_LOCK``."""
-    cur = batch_head
-    while cur is not None:
-        nxt = cur[2]
-        pool = cur[0]
-        base = cur[1]
-        cur[0] = None
-        cur[1] = None
-        cur[2] = None
-        cur = nxt
-        if pool is not None:
-            try:
-                pool._teardown_registered_buffer(base)
-            except Exception:
-                try:
-                    logger.warning(
-                        "Deferred Mooncake encoder staging pool teardown failed",
-                        exc_info=True,
-                    )
-                except Exception:
-                    pass
-            except BaseException:
-                while cur is not None:
-                    rem_nxt = cur[2]
-                    rem_pool = cur[0]
-                    cur[0] = None
-                    cur[1] = None
-                    cur[2] = None
-                    cur = rem_nxt
-                    if rem_pool is not None:
-                        with rem_pool._lock:
-                            if not rem_pool._deregistered and not rem_pool._deregister_failed:
-                                rem_pool._deregister_started = False
-                raise
 
 
 _UNCONFIRMED_RID_TYPES = (str, tuple)
@@ -406,6 +368,7 @@ class MooncakeStagingPool:
         self.engine = engine
         self._buffer = torch.empty(size_bytes, dtype=torch.uint8, device=self.device)
         self.base = int(self._buffer.data_ptr())
+        self._slab_pin_key = id(self._buffer)
         self._segments_free = [(0, size_bytes)]
         self._inflight = {}
         self._prestaged = {}
@@ -419,10 +382,7 @@ class MooncakeStagingPool:
         self._deregister_started = False
         self._deregistered = False
         self._deregister_failed = False
-        global _PINNED_LOCK_ACTIVE
         self._slab_pinned_globally = False
-        self._unpin_node = [None, None, None]
-        self._teardown_node = [None, None, None]
         self._lock = threading.Lock()
         self._last_fallback_warn = -math.inf
         self.hits = 0
@@ -430,32 +390,11 @@ class MooncakeStagingPool:
         self.fallbacks = 0
         reg_slabs = _epd_global("_PINNED_FAILED_SLABS")
         self._registered_slabs_list = reg_slabs
-        pinned = False
-        teardown_batch = None
-        owns_outer = False
-        _PINNED_FAILED_SLABS_LOCK.acquire()
-        try:
-            owns_outer = not _PINNED_LOCK_ACTIVE
-            if owns_outer:
-                _PINNED_LOCK_ACTIVE = True
-            reg_slabs.append(self._buffer)
-            pinned = True
-        finally:
-            if owns_outer:
-                if _DEFERRED_TEARDOWNS:
-                    teardown_batch = _detach_deferred_teardowns_locked()
-                _PINNED_LOCK_ACTIVE = False
-            _PINNED_FAILED_SLABS_LOCK.release()
-            if teardown_batch is not None:
-                try:
-                    _drain_deferred_teardowns(teardown_batch)
-                except BaseException:
-                    if pinned:
-                        buf = self._buffer
-                        self._buffer = None
-                        self._unpin_registered_slab(buf)
-                        del buf
-                    raise
+        if isinstance(reg_slabs, _PinnedSlabRegistry):
+            reg_slabs.put(self._slab_pin_key, self._buffer)
+        else:
+            with _PINNED_FAILED_SLABS_LOCK:
+                reg_slabs.append(self._buffer)
         try:
             engine.register(self.base, size_bytes)
         except BaseException:
@@ -850,30 +789,7 @@ class MooncakeStagingPool:
             self._log_drain_events(query_errors, parked, pinned, pinned_slab)
             pinned_slab = None
             if teardown_base is not None:
-                if _PINNED_FAILED_SLABS_LOCK._is_owned():
-                    node = self._teardown_node
-                    node[0] = self
-                    node[1] = teardown_base
-                    node[2] = None
-                    try:
-                        _DEFERRED_TEARDOWNS.append(node)
-                    except BaseException:
-                        in_queue = False
-                        idx = len(_DEFERRED_TEARDOWNS) - 1
-                        while idx >= 0:
-                            if _DEFERRED_TEARDOWNS[idx] is node:
-                                in_queue = True
-                                break
-                            idx -= 1
-                        if not in_queue:
-                            node[0] = None
-                            node[1] = None
-                            node[2] = None
-                            with self._lock:
-                                self._deregister_started = False
-                        raise
-                else:
-                    self._teardown_registered_buffer(teardown_base)
+                self._teardown_registered_buffer(teardown_base)
 
     def _slab_to_quarantine_locked(self):
         """Return ``self._buffer`` when it still needs global quarantine."""
@@ -883,114 +799,49 @@ class MooncakeStagingPool:
 
     def _quarantine_slab(self, slab):
         """Insert ``slab`` into global quarantine once, strictly outside ``self._lock``."""
-        global _PINNED_LOCK_ACTIVE, _PINNED_SLABS_SCANNING
         if slab is None:
             return
         slabs = _epd_global("_PINNED_FAILED_SLABS")
-        deferred_drops = None
-        teardown_batch = None
-        owns_outer = False
-        _PINNED_FAILED_SLABS_LOCK.acquire()
-        try:
-            owns_outer = not _PINNED_LOCK_ACTIVE
-            if owns_outer:
-                _PINNED_LOCK_ACTIVE = True
-            owns_scan = not _PINNED_SLABS_SCANNING
-            if owns_scan:
-                _PINNED_SLABS_SCANNING = True
-            try:
-                idx = 0
-                while idx < len(slabs):
-                    if slabs[idx] is slab:
-                        break
-                    idx += 1
-                else:
+        if isinstance(slabs, _PinnedSlabRegistry):
+            slabs.put(self._slab_pin_key, slab)
+        else:
+            with _PINNED_FAILED_SLABS_LOCK:
+                if not any(existing is slab for existing in slabs):
                     slabs.append(slab)
-            finally:
-                if owns_scan:
-                    try:
-                        if _PENDING_UNPINS:
-                            deferred_drops = _drain_pending_unpins_locked()
-                    finally:
-                        _PINNED_SLABS_SCANNING = False
-        finally:
-            if owns_outer:
-                if _DEFERRED_TEARDOWNS:
-                    teardown_batch = _detach_deferred_teardowns_locked()
-                _PINNED_LOCK_ACTIVE = False
-            _PINNED_FAILED_SLABS_LOCK.release()
-            del deferred_drops
-            if teardown_batch is not None:
-                _drain_deferred_teardowns(teardown_batch)
         should_unpin = False
-        self._lock.acquire()
-        try:
+        with self._lock:
             if self._deregistered:
                 should_unpin = True
             else:
                 self._slab_pinned_globally = True
-        finally:
-            self._lock.release()
         if should_unpin:
             self._unpin_registered_slab(slab)
 
     def _unpin_registered_slab(self, slab):
         """Remove ``slab`` from global pin storage by identity once safely deregistered."""
-        global _PINNED_LOCK_ACTIVE, _PINNED_SLABS_SCANNING
         if slab is None:
             return
         reg_slabs = self._registered_slabs_list
         cur_slabs = _epd_global("_PINNED_FAILED_SLABS")
-        node = self._unpin_node
-        deferred_drops = None
-        teardown_batch = None
-        owns_outer = False
-        _PINNED_FAILED_SLABS_LOCK.acquire()
-        try:
-            owns_outer = not _PINNED_LOCK_ACTIVE
-            if owns_outer:
-                _PINNED_LOCK_ACTIVE = True
-            if _PINNED_SLABS_SCANNING:
-                if node[2] is None:
-                    node[0] = reg_slabs
-                    node[1] = cur_slabs
-                    node[2] = slab
-                    try:
-                        _PENDING_UNPINS.append(node)
-                    except BaseException:
-                        node[0] = node[1] = node[2] = None
-                        raise
-                elif cur_slabs is not reg_slabs:
-                    node[1] = cur_slabs
-                return
-            _PINNED_SLABS_SCANNING = True
-            try:
+        if isinstance(reg_slabs, _PinnedSlabRegistry):
+            reg_slabs.discard_key(self._slab_pin_key)
+        else:
+            with _PINNED_FAILED_SLABS_LOCK:
                 idx = len(reg_slabs) - 1
                 while idx >= 0:
                     if idx < len(reg_slabs) and reg_slabs[idx] is slab:
                         del reg_slabs[idx]
                     idx -= 1
-                if cur_slabs is not reg_slabs:
+        if cur_slabs is not reg_slabs:
+            if isinstance(cur_slabs, _PinnedSlabRegistry):
+                cur_slabs.discard_key(self._slab_pin_key)
+            else:
+                with _PINNED_FAILED_SLABS_LOCK:
                     idx = len(cur_slabs) - 1
                     while idx >= 0:
                         if idx < len(cur_slabs) and cur_slabs[idx] is slab:
                             del cur_slabs[idx]
                         idx -= 1
-            finally:
-                try:
-                    if _PENDING_UNPINS:
-                        deferred_drops = _drain_pending_unpins_locked()
-                finally:
-                    _PINNED_SLABS_SCANNING = False
-        finally:
-            if owns_outer:
-                if _DEFERRED_TEARDOWNS:
-                    teardown_batch = _detach_deferred_teardowns_locked()
-                _PINNED_LOCK_ACTIVE = False
-            _PINNED_FAILED_SLABS_LOCK.release()
-            del deferred_drops
-            if teardown_batch is not None:
-                _drain_deferred_teardowns(teardown_batch)
 
     def _teardown_registered_buffer(self, base):
         """Deregister the pre-registered slab outside the pool lock and drop the tensor on success."""
