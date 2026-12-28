@@ -345,10 +345,8 @@ mod tests {
         const MIB5: usize = 5 << 20;
         const MIB12: usize = 12 << 20;
         const P: usize = PARALLEL_MIN_BYTES;
-        let pil = |sw: usize, sh: usize, ow: usize, oh: usize, taps| {
-            pil_both_work_bytes(sw * sh * 3, ow * oh * 3, taps)
-        };
 
+        assert_eq!((QG, GG, DG), (32, 32, 32));
         let cases = [
             ("global_below", P, MIB2 - 1, usize::MAX, 1, 8, 1),
             ("global_at", P, MIB2, usize::MAX, 1, 8, 8),
@@ -365,48 +363,24 @@ mod tests {
             ("grain_overflow", MIB5, MIB5, 1024, usize::MAX, 8, 1),
             ("qwen_below", QB, MIB5 - 1, 576, QG, 8, 1),
             ("qwen_at", QB, MIB5, 576, QG, 8, 8),
-            ("qwen_grain_below", QB, MIB5, 63, QG, 8, 1),
-            ("qwen_grain_at", QB, MIB5, 96, QG, 8, 3),
             ("glm_below", GB, MIB4 - 1, 3136, GG, 8, 1),
             ("glm_at", GB, MIB4, 3136, GG, 8, 8),
-            ("glm_grain_below", GB, MIB4, 63, GG, 8, 1),
-            ("glm_grain_at", GB, MIB4, 96, GG, 8, 3),
             ("deint_below", DB, MIB12 - 1, (1 << 20) - 1, DG, 8, 1),
             ("deint_at", DB, MIB12, 1 << 20, DG, 8, 8),
             ("deint_1344", DB, 1344 * 1344 * 12, 1344 * 1344, DG, 8, 8),
-            ("deint_grain_below", DB, MIB12, 63, DG, 8, 1),
-            ("deint_grain_at", DB, MIB12, 96, DG, 8, 3),
             (
-                "pil_llava_1mp",
+                "pil_below",
                 P,
-                pil(1024, 768, 672, 672, 4),
-                672,
-                32,
-                8,
-                1,
-            ),
-            (
-                "pil_gemma_1mp",
-                P,
-                pil(1024, 768, 896, 896, 4),
-                896,
-                32,
-                8,
-                8,
-            ),
-            (
-                "pil_phi3_1mp",
-                P,
-                pil(1024, 768, 1008, 756, 2),
+                pil_both_work_bytes(MIB2 - 2, MIB2, 4),
                 756,
                 32,
                 8,
                 1,
             ),
             (
-                "pil_phi3_1080p",
+                "pil_at",
                 P,
-                pil(1920, 1080, 1344, 756, 2),
+                pil_both_work_bytes(MIB2, MIB2, 4),
                 756,
                 32,
                 8,

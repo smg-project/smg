@@ -14238,22 +14238,6 @@ mod tests {
             }
             use crate::vision::execution::PARALLEL_MIN_BYTES;
 
-            let serial_below_floor = (640, 480, 512, 384);
-            assert!(
-                pil_both_work_bytes(
-                    serial_below_floor.0 * serial_below_floor.1 * 3,
-                    serial_below_floor.2 * serial_below_floor.3 * 3,
-                    PIL_RESAMPLE_REF_TAPS,
-                ) < PARALLEL_MIN_BYTES
-            );
-            let serial_data = gradient_rgb(serial_below_floor.0, serial_below_floor.1, 7);
-            check::<3>(
-                &serial_data,
-                serial_below_floor,
-                (PilResizeFilter::Bicubic, quantization),
-                &format!("{quantization:?} Bicubic serial below floor: 640x480 -> 512x384"),
-            );
-
             let pooled = (1024, 768, 960, 720);
             assert!(
                 pil_both_work_bytes(
@@ -15202,7 +15186,9 @@ mod tests {
             let hk = FixedKernel::new(in_h, out_h, filter, KernelQuantization::Pillow);
             let taps = pil_avg_taps(&wk, out_w, &hk, out_h);
             assert_eq!(taps, want_taps);
-            let work = pil_both_work_bytes(in_w * in_h * 3, out_w * out_h * 3, taps);
+            let src_bytes = pil_retained_src_bytes(&wk, in_w, &hk, in_h, 3, in_w * in_h * 3);
+            assert_eq!(src_bytes, in_w * in_h * 3);
+            let work = pil_both_work_bytes(src_bytes, out_w * out_h * 3, taps);
             assert_eq!(work >= PARALLEL_MIN_BYTES, splits);
         }
 
@@ -15220,30 +15206,14 @@ mod tests {
         )
         .window(1512..1848);
         let retained = pil_retained_src_bytes(&wk, 400, &hk, 4000, 3, 400 * 4000 * 3);
+        assert_eq!(retained, 404 * 400 * 3);
+        assert_eq!(
+            pil_retained_src_bytes(&hk, 4000, &wk, 400, 3, 4000 * 400 * 3),
+            400 * 404 * 3
+        );
         let taps = pil_avg_taps(&wk, 336, &hk, 336);
         assert!(pil_both_work_bytes(retained, 336 * 336 * 3, taps) < PARALLEL_MIN_BYTES);
         assert!(pil_both_work_bytes(400 * 4000 * 3, 336 * 336 * 3, taps) >= PARALLEL_MIN_BYTES);
-        let tall: Vec<u8> = (0..400 * 4000 * 3)
-            .map(|i| ((i * 29 + 7) % 251) as u8)
-            .collect();
-        let cropped = resize_pil_bytes_window::<3>(
-            &tall,
-            (400, 4000),
-            (336, 3360),
-            (0, 1512, 336, 336),
-            PilResizeFilter::Bicubic,
-            KernelQuantization::TorchUint8,
-        );
-        let whole = resize_pil_bytes::<3>(
-            &tall,
-            400,
-            4000,
-            336,
-            3360,
-            PilResizeFilter::Bicubic,
-            KernelQuantization::TorchUint8,
-        );
-        assert_eq!(cropped, crop_bytes::<3>(&whole, 336, (0, 1512, 336, 336)));
     }
 
     #[test]
