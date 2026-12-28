@@ -240,6 +240,7 @@ pub trait VisionPreProcessor: Send + Sync {
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError>;
 
     /// Video vision tokens for `frames` frames of `width`x`height`, or `None` when unsupported.
+    /// Checks geometry and decoder limits only; callers enforce memory reservations separately.
     fn calculate_video_num_tokens(
         &self,
         _width: u32,

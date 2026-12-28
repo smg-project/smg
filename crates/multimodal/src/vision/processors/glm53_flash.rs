@@ -4367,20 +4367,22 @@ mod tests {
             161_460
         );
 
-        for (json_cfg, w, h, n) in [
+        for (json_cfg, w, h, n, expected) in [
             (
                 r#"{"do_resize":true,"max_video_tokens":36}"#,
                 224u32,
                 224u32,
                 5usize,
+                None,
             ),
             (
                 r#"{"do_resize":true,"patch_expand_factor":2,"temporal_patch_size":3}"#,
-                224,
-                224,
-                4,
+                252,
+                252,
+                5,
+                Some(200),
             ),
-            (r#"{"do_resize":false}"#, 56, 56, 3),
+            (r#"{"do_resize":false}"#, 56, 56, 3, None),
         ] {
             let cfg = PreProcessorConfig::from_json(json_cfg).unwrap();
             let frames: Vec<DynamicImage> = (0..n)
@@ -4391,13 +4393,20 @@ mod tests {
                     .unwrap()
                     .with_pad_before_resize(pad);
                 let out = proc.preprocess_video(&frames, &clip).unwrap();
-                assert_eq!(
-                    proc.calculate_video_num_tokens(w, h, n).unwrap().unwrap(),
-                    out.feature_token_counts[0],
-                    "{json_cfg} pad={pad}"
-                );
+                let est = proc.calculate_video_num_tokens(w, h, n).unwrap().unwrap();
+                assert_eq!(est, out.feature_token_counts[0], "{json_cfg} pad={pad}");
+                if let Some(expected) = expected {
+                    assert_eq!(est, expected, "{json_cfg} pad={pad}");
+                }
             }
         }
+        assert_eq!(
+            default_vid
+                .calculate_video_num_tokens(252, 252, 5)
+                .unwrap()
+                .unwrap(),
+            243
+        );
 
         let no_resize = Glm53FlashProcessor::from_config_for(
             &PreProcessorConfig::from_json(r#"{"do_resize":false}"#).unwrap(),
