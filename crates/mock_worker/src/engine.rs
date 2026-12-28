@@ -449,10 +449,18 @@ impl KvCacheGroup {
     }
 
     pub fn main_index(groups: &[KvCacheGroup]) -> usize {
-        groups
-            .iter()
-            .position(|group| Self::MAIN_KINDS.contains(&group.kind.as_str()))
-            .unwrap_or(0)
+        groups.iter().position(Self::is_main).unwrap_or(0)
+    }
+
+    fn is_main(&self) -> bool {
+        Self::MAIN_KINDS.contains(&self.kind.as_str())
+    }
+
+    pub(crate) fn is_single_main(groups: &[Self]) -> bool {
+        matches!(
+            groups,
+            [group] if Self::MAIN_KINDS.contains(&group.kind.as_str())
+        )
     }
 
     pub(crate) fn validate(groups: &[Self]) -> Result<(), String> {
@@ -481,6 +489,11 @@ impl KvCacheGroup {
         }
     }
 
+    fn window_blocks(&self, block_size: usize) -> usize {
+        let window = self.sliding_window.max(1) as usize;
+        (window - 1).div_ceil(block_size.max(1))
+    }
+
     fn retains(
         &self,
         index: usize,
@@ -490,8 +503,7 @@ impl KvCacheGroup {
     ) -> bool {
         match self.kind.as_str() {
             "sliding_window" | "sliding_window_mla" => {
-                let window = self.sliding_window.max(1) as usize;
-                let need = (window - 1).div_ceil(block_size.max(1)).max(1);
+                let need = self.window_blocks(block_size);
                 let in_tail =
                     |boundary: usize| index < boundary && index >= boundary.saturating_sub(need);
                 in_tail(resend_boundary) || in_tail(extension_boundary)
@@ -640,6 +652,38 @@ struct EngineShared {
 }
 
 impl EngineShared {
+    fn new(
+        params: &EngineParams,
+        name: String,
+        kv_tx: broadcast::Sender<Published>,
+        publish_tx: mpsc::UnboundedSender<(Published, Instant)>,
+        deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
+    ) -> Self {
+        Self {
+            snapshot: RwLock::new(PublishedLoad::idle(params)),
+            kv_tx,
+            publish_tx,
+            deliver_tx,
+            kv_replay: Mutex::new(VecDeque::new()),
+            kv_incarnation: AtomicU64::new(next_incarnation(0)),
+            dp_rank: params.dp_rank,
+            prefix_cache: params.prefix_cache,
+            block_size: params.block_size,
+            prefix_hit_step: params.prefix_hit_step,
+            kv_cache_groups: params.kv_cache_groups.clone(),
+            global_l3: params.prefix_cache && params.global_l3_blocks > 0,
+            name,
+            cache_mirror: RwLock::new(KeyMap::default()),
+            faults: Faults::default(),
+            cut_streams: watch::channel(0).0,
+            resume: Notify::new(),
+            resumed: Notify::new(),
+            output_clock: Instant::now(),
+            last_output_ms: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
     fn note_output(&self) {
         let millis = u64::try_from(self.output_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_output_ms.store(millis, Ordering::Relaxed);
@@ -1069,29 +1113,13 @@ impl Engine {
         let (kv_tx, _) = broadcast::channel(params.kv_broadcast_capacity.max(1));
         let (publish_tx, publish_rx) = mpsc::unbounded_channel();
         let (deliver_tx, deliver_rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(EngineShared {
-            snapshot: RwLock::new(PublishedLoad::idle(&params)),
-            kv_tx: kv_tx.clone(),
+        let shared = Arc::new(EngineShared::new(
+            &params,
+            name,
+            kv_tx.clone(),
             publish_tx,
             deliver_tx,
-            kv_replay: Mutex::new(VecDeque::new()),
-            kv_incarnation: AtomicU64::new(next_incarnation(0)),
-            dp_rank: params.dp_rank,
-            prefix_cache: params.prefix_cache,
-            block_size: params.block_size,
-            prefix_hit_step: params.prefix_hit_step,
-            kv_cache_groups: params.kv_cache_groups.clone(),
-            global_l3: params.prefix_cache && params.global_l3_blocks > 0,
-            name,
-            cache_mirror: RwLock::new(KeyMap::default()),
-            faults: Faults::default(),
-            cut_streams: watch::channel(0).0,
-            resume: Notify::new(),
-            resumed: Notify::new(),
-            output_clock: Instant::now(),
-            last_output_ms: AtomicU64::new(0),
-            in_flight: AtomicUsize::new(0),
-        });
+        ));
         tokio::spawn(publish(publish_rx, kv_tx));
         tokio::spawn(deliver(deliver_rx));
         tokio::spawn(run(params, rx, shared.clone()));
@@ -1563,6 +1591,10 @@ impl Engine {
         &self.shared.kv_cache_groups
     }
 
+    pub(crate) fn block_size(&self) -> u32 {
+        self.shared.block_size
+    }
+
     /// Subscribing to the live channel before snapshotting the replay buffer leaves no batch
     /// between the two; the gateway dedups any overlap by `sequence_number`.
     pub fn subscribe_kv(&self, start_seq: u64) -> KvEventStream {
@@ -1683,26 +1715,21 @@ async fn run(
     let mut state = SchedulerState::new();
     let mut schedule = PassSchedule::default();
     loop {
-        if state.is_idle() {
-            shared.publish(&state, state.snapshot(&params));
-            let msg = match rx.try_recv() {
-                Ok(msg) => msg,
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    schedule.reset();
-                    match rx.recv().await {
-                        Some(msg) => msg,
-                        None => return, // all handles dropped
-                    }
-                }
-                Err(mpsc::error::TryRecvError::Disconnected) => return,
-            };
-            schedule.arm(tokio::time::Instant::now());
-            handle_msg(&mut state, &shared, &params, msg);
-        }
         while let Ok(msg) = rx.try_recv() {
             handle_msg(&mut state, &shared, &params, msg);
         }
-        while shared.faults.paused.load(Ordering::Relaxed) {
+        if state.is_idle() {
+            shared.publish(&state, state.snapshot(&params));
+            schedule.reset();
+            let msg = match rx.recv().await {
+                Some(msg) => msg,
+                None => return, // all handles dropped
+            };
+            schedule.arm(tokio::time::Instant::now());
+            handle_msg(&mut state, &shared, &params, msg);
+            continue;
+        }
+        if shared.faults.paused.load(Ordering::Relaxed) {
             schedule.reset();
             tokio::select! {
                 () = shared.resume.notified() => {}
@@ -1711,6 +1738,7 @@ async fn run(
                     None => return,
                 },
             }
+            continue;
         }
 
         while let Some(hold) =
@@ -1735,21 +1763,10 @@ async fn run(
             }
             tokio::task::yield_now().await;
         }
-        // The pass's blocks reach the shared tier before its tokens reach the
-        // streams, so nothing a finished stream sets off can miss them.
+        // Publish every state of the pass (shared tier, cache mirror, records,
+        // replay held across load publish) before releasing its KV batch and
+        // delivering its events, so no woken or replaying reader sees older state.
         publish_to_global_l3(&params, &step.inserted, step.restored_tokens);
-        if params.request_overhead_ms > 0.0 {
-            let overhead = Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
-            let at = Instant::now() + overhead;
-            state.deliver_sends(step.sends, |tx, mut ev| {
-                ev.shift_scheduling(overhead);
-                let _ = shared.deliver_tx.send((at, tx, ev));
-            });
-        } else {
-            state.deliver_sends(step.sends, |tx, ev| {
-                let _ = tx.send(ev);
-            });
-        }
         if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
             let mut mirror = shared
                 .cache_mirror
@@ -1773,10 +1790,10 @@ async fn run(
                 admitted_unix_ms: unix_ms(admitted_at),
             });
         }
-        if let Some(mut batch) = step.batch {
-            batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
-            let batch = Arc::new(batch);
-            let evicted = {
+        let (replay_batch, evicted, replay_guard) = match step.batch {
+            Some(mut batch) => {
+                batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
+                let batch = Arc::new(batch);
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
                 shared.faults.restart_notice.store(false, Ordering::Relaxed);
                 buf.push_back(Arc::clone(&batch));
@@ -1784,9 +1801,20 @@ async fn run(
                 while buf.len() > params.kv_replay_capacity {
                     evicted = buf.pop_front();
                 }
-                evicted
-            };
-            drop(evicted);
+                (Some(batch), evicted, Some(buf))
+            }
+            None => (None, None, None),
+        };
+        if let Some(sample) = step.prefill_sample {
+            let rate = state.record_prefill_sample(Instant::now(), sample);
+            step.snapshot.prefill_throughput = Some(rate);
+        }
+        shared.note_output();
+        shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
+        shared.publish(&state, step.snapshot);
+        drop(replay_guard);
+        drop(evicted);
+        if let Some(batch) = replay_batch {
             let faults = &shared.faults;
             let dropped = faults
                 .drop_batches
@@ -1806,13 +1834,18 @@ async fn run(
             };
             release(&shared, item, release_at);
         }
-        if let Some(sample) = step.prefill_sample {
-            let rate = state.record_prefill_sample(Instant::now(), sample);
-            step.snapshot.prefill_throughput = Some(rate);
+        if params.request_overhead_ms > 0.0 {
+            let overhead = Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
+            let at = Instant::now() + overhead;
+            state.deliver_sends(step.sends, |tx, mut ev| {
+                ev.shift_scheduling(overhead);
+                let _ = shared.deliver_tx.send((at, tx, ev));
+            });
+        } else {
+            state.deliver_sends(step.sends, |tx, ev| {
+                let _ = tx.send(ev);
+            });
         }
-        shared.note_output();
-        shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
-        shared.publish(&state, step.snapshot);
     }
 }
 
@@ -2296,6 +2329,8 @@ struct Step {
     snapshot: LoadSnapshot,
     inserted: Vec<(u64, u8)>,
     evicted: Vec<u64>,
+    #[cfg(test)]
+    raw_evicted: Vec<u64>,
     cleared: bool,
     admitted: Vec<Admitted>,
     restored_tokens: u32,
@@ -2306,11 +2341,14 @@ struct Completed {
     index: usize,
     key: u64,
     tokens: Vec<u32>,
+    fresh: bool,
 }
 
-struct CompletedRun {
-    parent: Option<u64>,
-    blocks: Vec<(usize, common::KvBlock)>,
+struct CompletedBlock {
+    index: usize,
+    key: u64,
+    fresh: bool,
+    block: common::KvBlock,
 }
 
 struct SelfPreempted;
@@ -2676,25 +2714,23 @@ impl SchedulerState {
                 prefill_tokens += chunk;
                 largest_chunk = largest_chunk.max(chunk);
                 budget -= chunk;
-                let mut completed = stored;
                 if sample {
                     // The pass that finishes a prefill samples its first token;
                     // that token adds no decode time to the pass.
-                    completed.extend(self.emit_token(i, &mut sends, p));
+                    self.emit_token(i, &mut sends, p);
                 }
-                inserted.extend(completed.iter().map(|c| c.key));
-                self.push_stored(&mut kv, &mut spans, i, completed, p);
+                self.push_stored(&mut kv, &mut spans, &mut inserted, i, stored, p);
             } else if !p.prefill_first {
                 if self.ensure(i, 1, p, &mut kv, &mut evicted, at).is_err() {
                     continue;
                 }
                 decode_ctx += u64::from(self.running[i].seq_len());
-                let completed = self.emit_token(i, &mut sends, p);
+                let completed = self.flush_decode_block(i, p);
+                self.emit_token(i, &mut sends, p);
                 num_decode += 1;
                 decode_tokens += 1;
                 budget -= 1;
-                inserted.extend(completed.iter().map(|c| c.key));
-                self.push_stored(&mut kv, &mut spans, i, completed, p);
+                self.push_stored(&mut kv, &mut spans, &mut inserted, i, completed, p);
             }
             i += 1;
         }
@@ -2841,17 +2877,16 @@ impl SchedulerState {
             });
             let idx = self.running.len() - 1;
             self.running[idx].held = self.running[idx].seq_keys[..cached_blocks].to_vec();
-            let mut completed = self.apply_prefill(idx, chunk, p);
+            let completed = self.apply_prefill(idx, chunk, p);
             prefill_pass = true;
             prefill_tokens += computed_part;
             largest_chunk = largest_chunk.max(computed_part);
             restored_tokens += restored;
             budget -= computed_part;
             if completes && first {
-                completed.extend(self.emit_token(idx, &mut sends, p));
+                self.emit_token(idx, &mut sends, p);
             }
-            inserted.extend(completed.iter().map(|c| c.key));
-            self.push_stored(&mut kv, &mut spans, idx, completed, p);
+            self.push_stored(&mut kv, &mut spans, &mut inserted, idx, completed, p);
         }
 
         if p.prefill_first && !prefill_pass {
@@ -2869,12 +2904,12 @@ impl SchedulerState {
                     continue;
                 }
                 decode_ctx += u64::from(self.running[i].seq_len());
-                let completed = self.emit_token(i, &mut sends, p);
+                let completed = self.flush_decode_block(i, p);
+                self.emit_token(i, &mut sends, p);
                 num_decode += 1;
                 decode_tokens += 1;
                 budget -= 1;
-                inserted.extend(completed.iter().map(|c| c.key));
-                self.push_stored(&mut kv, &mut spans, i, completed, p);
+                self.push_stored(&mut kv, &mut spans, &mut inserted, i, completed, p);
                 i += 1;
             }
         }
@@ -2957,11 +2992,14 @@ impl SchedulerState {
         let unrecorded = unrecorded_mask(&p.kv_cache_groups);
         // Reconcile against the post-pass pool so a key inserted and evicted in
         // one pass never appears in both mirror deltas.
+        let mut seen_inserted = KeySet::default();
         let inserted = inserted
             .into_iter()
-            .filter(|key| self.pool.refs.contains_key(key))
+            .filter(|key| seen_inserted.insert(*key) && self.pool.refs.contains_key(key))
             .map(|key| (key, self.pool.groups_of(key, unrecorded)))
             .collect();
+        #[cfg(test)]
+        let raw_evicted = evicted.clone();
         evicted.retain(|key| !self.pool.refs.contains_key(key));
         Step {
             duration,
@@ -2971,6 +3009,8 @@ impl SchedulerState {
             snapshot: self.snapshot(p),
             inserted,
             evicted,
+            #[cfg(test)]
+            raw_evicted,
             cleared,
             admitted,
             restored_tokens,
@@ -3097,8 +3137,10 @@ impl SchedulerState {
 
     fn apply_prefill(&mut self, idx: usize, chunk: u32, p: &EngineParams) -> Vec<Completed> {
         let bs = p.block_size.max(1) as usize;
+        let has_sparse = has_sparse_group(&p.kv_cache_groups);
         let mut stored = Vec::new();
         let r = &mut self.running[idx];
+        let prompt_full_blocks = r.prompt_tokens as usize / bs;
         let start = r.computed as usize;
         let end = start + chunk as usize;
         r.pending.reserve(bs.saturating_sub(r.pending.len()));
@@ -3108,11 +3150,21 @@ impl SchedulerState {
                 let index = r.held.len();
                 let key = r.seq_keys[index];
                 r.held.push(key);
-                if p.prefix_cache && self.pool.register(key) {
-                    let tokens = std::mem::take(&mut r.pending);
-                    stored.push(Completed { index, key, tokens });
-                    if pos + 1 < end {
-                        r.pending.reserve(bs);
+                if p.prefix_cache {
+                    let fresh = self.pool.register(key);
+                    if fresh || (has_sparse && index < prompt_full_blocks) {
+                        let tokens = std::mem::take(&mut r.pending);
+                        stored.push(Completed {
+                            index,
+                            key,
+                            tokens,
+                            fresh,
+                        });
+                        if pos + 1 < end {
+                            r.pending.reserve(bs);
+                        }
+                    } else {
+                        r.pending.clear();
                     }
                 } else {
                     r.pending.clear();
@@ -3125,15 +3177,42 @@ impl SchedulerState {
         stored
     }
 
+    /// Must run after a successful `ensure` and before `emit_token` on the request's next decode pass.
+    fn flush_decode_block(&mut self, idx: usize, p: &EngineParams) -> Vec<Completed> {
+        let bs = p.block_size.max(1) as usize;
+        let r = &mut self.running[idx];
+        debug_assert!(r.pending.len() <= bs);
+        if r.pending.len() != bs {
+            return Vec::new();
+        }
+        let index = r.held.len();
+        let key = r.rolling_hash;
+        r.held.push(key);
+        let stored = if p.prefix_cache && self.pool.register(key) {
+            let tokens = std::mem::take(&mut r.pending);
+            vec![Completed {
+                index,
+                key,
+                tokens,
+                fresh: true,
+            }]
+        } else {
+            r.pending.clear();
+            Vec::new()
+        };
+        self.running[idx].partial = false;
+        stored
+    }
+
     fn emit_token(
         &mut self,
         idx: usize,
         sends: &mut Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
         p: &EngineParams,
-    ) -> Vec<Completed> {
+    ) {
         let bs = p.block_size.max(1) as usize;
-        let mut stored = Vec::new();
         let r = &mut self.running[idx];
+        debug_assert!(r.pending.len() < bs);
         let token_id = p
             .output_prefix
             .get(r.generated as usize)
@@ -3144,19 +3223,7 @@ impl SchedulerState {
         r.rolling_hash = fnv_step(r.rolling_hash, token_id);
         r.pending.reserve(bs.saturating_sub(r.pending.len()));
         r.pending.push(token_id);
-        if r.pending.len() == bs {
-            let index = r.held.len();
-            let key = r.rolling_hash;
-            r.held.push(key);
-            if p.prefix_cache && self.pool.register(key) {
-                let tokens = std::mem::take(&mut r.pending);
-                stored.push(Completed { index, key, tokens });
-            } else {
-                r.pending.clear();
-            }
-        }
-        let r = &mut self.running[idx];
-        r.partial = !r.pending.is_empty();
+        r.partial = true;
         let scheduling = std::mem::take(&mut r.scheduling);
         sends.push((
             r.events.clone(),
@@ -3167,7 +3234,6 @@ impl SchedulerState {
                 scheduling,
             },
         ));
-        stored
     }
 
     fn push_removed(
@@ -3213,6 +3279,7 @@ impl SchedulerState {
         &mut self,
         kv: &mut Vec<common::KvCacheEvent>,
         spans: &mut Vec<(usize, Vec<u32>)>,
+        inserted: &mut Vec<u64>,
         idx: usize,
         completed: Vec<Completed>,
         p: &EngineParams,
@@ -3220,26 +3287,19 @@ impl SchedulerState {
         if completed.is_empty() || !p.prefix_cache {
             return;
         }
+        inserted.extend(completed.iter().filter(|c| c.fresh).map(|c| c.key));
+        let (pool, kv_event_id, running) = (&mut self.pool, &mut self.kv_event_id, &self.running);
         let block_size = p.block_size.max(1) as usize;
-        let request = &self.running[idx];
+        let request = &running[idx];
         let cache_salt = request.cache_salt.clone();
         let held = &request.held;
         let prompt_tokens = request.prompt_tokens as usize;
         let resend_boundary = (prompt_tokens.max(1) - 1) / block_size;
         let prompt_full_blocks = prompt_tokens / block_size;
-        let mut runs: Vec<CompletedRun> = Vec::new();
-        let mut last_index: Option<usize> = None;
-        for c in completed {
-            let contiguous = last_index.is_some_and(|prev| prev + 1 == c.index);
-            if !contiguous || runs.is_empty() {
-                let parent = c.index.checked_sub(1).map(|pos| held[pos]);
-                runs.push(CompletedRun {
-                    parent,
-                    blocks: Vec::new(),
-                });
-            }
-            last_index = Some(c.index);
-            if let Some(run) = runs.last_mut() {
+        let unrecorded = unrecorded_mask(&p.kv_cache_groups);
+        let blocks: Vec<CompletedBlock> = completed
+            .into_iter()
+            .map(|c| {
                 let extra_keys = if c.index == 0 {
                     cache_salt
                         .as_ref()
@@ -3253,9 +3313,11 @@ impl SchedulerState {
                 } else {
                     Vec::new()
                 };
-                run.blocks.push((
-                    c.index,
-                    common::KvBlock {
+                CompletedBlock {
+                    index: c.index,
+                    key: c.key,
+                    fresh: c.fresh,
+                    block: common::KvBlock {
                         block_hash: c.key as i64,
                         token_ids: c.tokens,
                         block_size: p.block_size as i32,
@@ -3263,49 +3325,109 @@ impl SchedulerState {
                         cache_level: None,
                         extra_keys,
                     },
-                ));
+                }
+            })
+            .collect();
+        let prompt_end = blocks.partition_point(|b| b.index < prompt_full_blocks);
+        let mut emit = |group_idx: usize,
+                        group: &KvCacheGroup,
+                        kept: Vec<common::KvBlock>,
+                        parent: Option<u64>,
+                        span: Option<Vec<u32>>| {
+            if let Some(span) = span {
+                spans.push((kv.len(), span));
             }
-        }
-        let groups = p.kv_cache_groups.iter().take(8).enumerate();
-        for CompletedRun { parent, blocks } in runs {
-            for (group_idx, group) in groups.clone() {
-                let kept: Vec<common::KvBlock> = blocks
-                    .iter()
-                    .filter(|(index, _)| {
-                        group.retains(*index, resend_boundary, prompt_full_blocks, block_size)
-                    })
-                    .map(|(_, block)| block.clone())
-                    .collect();
-                if kept.is_empty() {
+            *kv_event_id += 1;
+            kv.push(common::KvCacheEvent {
+                event_id: *kv_event_id,
+                data: Some(common::kv_cache_event::Data::Stored(
+                    common::KvBlocksStored {
+                        blocks: kept,
+                        parent_block_hash: parent.map(|k| k as i64),
+                        group_idx: Some(group_idx as u32),
+                        kv_cache_spec_kind: Some(group.kind.clone()),
+                        kv_cache_spec_sliding_window: (group.sliding_window > 0)
+                            .then_some(group.sliding_window),
+                        cache_salt: cache_salt.clone(),
+                        ..Default::default()
+                    },
+                )),
+            });
+        };
+        for (group_idx, group) in p.kv_cache_groups.iter().take(8).enumerate() {
+            if group.is_main() {
+                let mut s = 0;
+                while s < blocks.len() {
+                    if !blocks[s].fresh {
+                        s += 1;
+                        continue;
+                    }
+                    let mut e = s + 1;
+                    while e < blocks.len()
+                        && blocks[e].fresh
+                        && blocks[e].index == blocks[e - 1].index + 1
+                    {
+                        e += 1;
+                    }
+                    let parent = blocks[s].index.checked_sub(1).map(|pos| held[pos]);
+                    let kept = blocks[s..e]
+                        .iter()
+                        .map(|b| {
+                            pool.mark_stored(b.key, group_idx);
+                            b.block.clone()
+                        })
+                        .collect();
+                    emit(group_idx, group, kept, parent, None);
+                    s = e;
+                }
+                continue;
+            }
+            let bit = 1u8 << group_idx;
+            let prompt = &blocks[..prompt_end];
+            let (mut span_base, mut s) = (0, 0);
+            while s < prompt.len() {
+                let want = |j: usize| {
+                    group.retains(
+                        prompt[j].index,
+                        resend_boundary,
+                        prompt_full_blocks,
+                        block_size,
+                    ) && pool.groups_of(prompt[j].key, unrecorded) & bit == 0
+                };
+                if !want(s) {
+                    s += 1;
                     continue;
                 }
-                for block in &kept {
-                    self.pool.mark_stored(block.block_hash as u64, group_idx);
+                let mut e = s + 1;
+                while e < prompt.len() && want(e) {
+                    e += 1;
                 }
-                let end = blocks.partition_point(|(index, _)| *index < prompt_full_blocks);
-                if kept.len() < end {
-                    let span = blocks[..end]
+                let span_start =
+                    if s > span_base && pool.groups_of(prompt[s - 1].key, unrecorded) & bit != 0 {
+                        s
+                    } else {
+                        span_base
+                    };
+                let parent = prompt[span_start].index.checked_sub(1).map(|pos| held[pos]);
+                let kept = prompt[s..e]
+                    .iter()
+                    .map(|b| {
+                        pool.mark_stored(b.key, group_idx);
+                        if !b.fresh {
+                            inserted.push(b.key);
+                        }
+                        b.block.clone()
+                    })
+                    .collect();
+                let span = (span_start < s).then(|| {
+                    prompt[span_start..e]
                         .iter()
-                        .flat_map(|(_, block)| block.token_ids.iter().copied())
-                        .collect();
-                    spans.push((kv.len(), span));
-                }
-                self.kv_event_id += 1;
-                kv.push(common::KvCacheEvent {
-                    event_id: self.kv_event_id,
-                    data: Some(common::kv_cache_event::Data::Stored(
-                        common::KvBlocksStored {
-                            blocks: kept,
-                            parent_block_hash: parent.map(|k| k as i64),
-                            group_idx: Some(group_idx as u32),
-                            kv_cache_spec_kind: Some(group.kind.clone()),
-                            kv_cache_spec_sliding_window: (group.sliding_window > 0)
-                                .then_some(group.sliding_window),
-                            cache_salt: cache_salt.clone(),
-                            ..Default::default()
-                        },
-                    )),
+                        .flat_map(|b| b.block.token_ids.iter().copied())
+                        .collect()
                 });
+                emit(group_idx, group, kept, parent, span);
+                span_base = e;
+                s = e;
             }
         }
     }
@@ -3441,11 +3563,8 @@ fn unrecorded_mask(groups: &[KvCacheGroup]) -> u8 {
         .map_or(0, |index| 1u8 << index)
 }
 
-fn single_main_group(groups: &[KvCacheGroup]) -> bool {
-    matches!(
-        groups,
-        [group] if KvCacheGroup::MAIN_KINDS.contains(&group.kind.as_str())
-    )
+fn has_sparse_group(groups: &[KvCacheGroup]) -> bool {
+    groups.iter().take(8).any(|group| !group.is_main())
 }
 
 fn match_blocks_in_groups(
@@ -3459,26 +3578,21 @@ fn match_blocks_in_groups(
 ) -> (usize, bool) {
     let bs = block_size.max(1);
     let step = hit_step_blocks(bs, prefix_hit_step);
-    if single_main_group(groups) {
+    if !has_sparse_group(groups) {
         return (main.min(keys.len()), false);
     }
-    if step > 1 {
-        let keys = match prompt_len {
-            Some(0) => &keys[..0],
-            Some(len) => &keys[..keys.len().min(((len - 1) / bs) as usize)],
-            None => keys,
-        };
-        return (
-            hit_over_groups_step(main, keys, groups, bs as usize, step, mask_of),
-            true,
-        );
-    }
+    let keys = match prompt_len {
+        Some(0) => &keys[..0],
+        Some(len) => &keys[..keys.len().min(((len - 1) / bs) as usize)],
+        None => keys,
+    };
     (
-        hit_over_groups(main, keys, groups, bs as usize, mask_of),
-        false,
+        hit_over_groups_step(main, keys, groups, bs as usize, step, mask_of),
+        true,
     )
 }
 
+#[cfg(test)]
 fn hit_over_groups(
     main: usize,
     keys: &[u64],
@@ -3520,22 +3634,25 @@ fn hit_over_groups_step(
             let kept = |at: usize| mask_of(keys[at]) & bit != 0;
             let hit = match group.kind.as_str() {
                 "sliding_window" | "sliding_window_mla" => {
-                    let window = group.sliding_window.max(1) as usize;
-                    let need = (window - 1).div_ceil(block_size.max(1)).max(1);
-                    let mut run = 0usize;
-                    let mut found = None;
-                    for at in (0..cur).rev() {
-                        if kept(at) {
-                            run += 1;
-                            if run >= need {
-                                found = Some(at + run);
-                                break;
+                    let need = group.window_blocks(block_size);
+                    if need == 0 {
+                        0
+                    } else {
+                        let mut run = 0usize;
+                        let mut found = None;
+                        for at in (0..cur).rev() {
+                            if kept(at) {
+                                run += 1;
+                                if run >= need {
+                                    found = Some(at + run);
+                                    break;
+                                }
+                            } else {
+                                run = 0;
                             }
-                        } else {
-                            run = 0;
                         }
+                        found.unwrap_or(run)
                     }
-                    found.unwrap_or(run)
                 }
                 "mamba" => (0..cur).rev().find(|&at| kept(at)).map_or(0, |at| at + 1),
                 _ => cur,
@@ -3639,6 +3756,56 @@ pub(crate) fn step_batches_for_test(
         if let Some(batch) = step.batch {
             out.push((batch, step.spans));
         }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) type SequenceStep = (u32, Vec<(common::KvEventBatch, StepSpans)>);
+
+#[cfg(test)]
+pub(crate) fn step_sequence_for_test(
+    p: &EngineParams,
+    requests: &[(&str, Vec<u32>, u32)],
+) -> Vec<SequenceStep> {
+    step_passes_for_test(p, requests)
+        .into_iter()
+        .map(|(cached, passes)| (cached, passes.into_iter().flatten().collect()))
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) type PassSequence = (u32, Vec<Option<(common::KvEventBatch, StepSpans)>>);
+
+#[cfg(test)]
+pub(crate) fn step_passes_for_test(
+    p: &EngineParams,
+    requests: &[(&str, Vec<u32>, u32)],
+) -> Vec<PassSequence> {
+    let mut st = SchedulerState::new();
+    let mut out = Vec::new();
+    for (id, prompt, max_new) in requests {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        st.enqueue(
+            NewRequest {
+                request_id: (*id).to_string(),
+                prompt_token_ids: prompt.clone(),
+                max_new: *max_new,
+                choice: 0,
+                events: tx,
+            },
+            p,
+        );
+        let mut cached = 0u32;
+        let mut passes = Vec::new();
+        while !st.is_idle() {
+            let step = st.step(p);
+            if let Some(admitted) = step.admitted.first() {
+                cached = admitted.cached_tokens;
+            }
+            passes.push(step.batch.map(|batch| (batch, step.spans)));
+        }
+        out.push((cached, passes));
     }
     out
 }
@@ -4447,6 +4614,139 @@ mod tests {
     }
 
     #[test]
+    fn abort_disconnect_and_clear_never_store_an_unstored_decode_block() {
+        let p = EngineParams {
+            block_size: 4,
+            output_prefix: vec![901, 902, 903, 904],
+            ..Default::default()
+        };
+        let prompt: Vec<u32> = (10..16).collect();
+        let full: Vec<u32> = prompt.iter().copied().chain([901, 902]).collect();
+        let keys = Engine::block_keys(&full, 4);
+
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("req-abort", prompt.clone(), 4);
+        st.enqueue(r, &p);
+        assert!(st.step(&p).batch.is_some());
+        let fill = st.step(&p);
+        assert!(fill.batch.is_none() && fill.inserted.is_empty());
+        verify_pool(&st, &p, "abort-before");
+        let aborted = st.abort("req-abort", &p);
+        assert_eq!(aborted.len(), 1);
+        assert!(matches!(
+            aborted[0].1,
+            GenEvent::Done {
+                finish_reason: "abort",
+                completion_tokens: 2,
+                ..
+            }
+        ));
+        assert!(st.is_idle());
+        assert_eq!(st.pool.cached(), 1);
+        assert!(!st.pool.refs.contains_key(&keys[1]));
+        verify_pool(&st, &p, "abort-after");
+
+        let mut st = SchedulerState::new();
+        let (r, rx) = req("req-drop", prompt.clone(), 4);
+        st.enqueue(r, &p);
+        assert!(st.step(&p).batch.is_some());
+        assert!(st.step(&p).batch.is_none());
+        drop(rx);
+        let after = st.step(&p);
+        assert!(after.batch.is_none() && after.inserted.is_empty());
+        assert!(st.is_idle());
+        assert_eq!(st.pool.cached(), 1);
+        assert!(!st.pool.refs.contains_key(&keys[1]));
+        verify_pool(&st, &p, "drop-after");
+
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("req-finish-clear", prompt.clone(), 2);
+        st.enqueue(r, &p);
+        assert!(st.step(&p).batch.is_some());
+        let last = st.step(&p);
+        assert!(last.batch.is_none() && last.inserted.is_empty());
+        assert!(st.is_idle() && !st.pool.refs.contains_key(&keys[1]));
+        st.reset();
+        let cleared = st.step(&p);
+        let evs = &cleared.batch.as_ref().expect("cleared").events;
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            evs[0].data,
+            Some(common::kv_cache_event::Data::Cleared(_))
+        ));
+        assert_eq!(st.pool.cached(), 0);
+        verify_pool(&st, &p, "finish-clear");
+    }
+
+    #[test]
+    fn live_clear_drops_unstored_decode_block_and_recomputes_it_after_cleared() {
+        let tight = EngineParams {
+            block_size: 4,
+            max_batched_tokens: 4,
+            output_prefix: vec![901, 902, 903, 904],
+            ..Default::default()
+        };
+        let prompt: Vec<u32> = (10..16).collect();
+        let full: Vec<u32> = prompt.iter().copied().chain([901, 902]).collect();
+        let keys = Engine::block_keys(&full, 4);
+
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("req-live-clear", prompt.clone(), 4);
+        st.enqueue(r, &tight);
+        assert!(st.step(&tight).batch.is_some());
+        assert!(st.step(&tight).batch.is_none());
+        assert!(st.step(&tight).batch.is_none());
+        assert_eq!(st.running[0].pending, vec![14, 15, 901, 902]);
+        assert!(!st.pool.refs.contains_key(&keys[1]));
+        verify_pool(&st, &tight, "live-clear-before");
+
+        st.reset();
+        let cleared = st.step(&tight);
+        let batch = cleared.batch.as_ref().expect("cleared and chunk 1");
+        assert!(matches!(
+            batch.events[0].data,
+            Some(common::kv_cache_event::Data::Cleared(_))
+        ));
+        let stores = stored_events(batch);
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].blocks[0].block_hash as u64, keys[0]);
+        assert!(!st.pool.refs.contains_key(&keys[1]));
+        verify_pool(&st, &tight, "live-clear-pass");
+
+        let resumed = st.step(&tight);
+        let stores = stored_events(resumed.batch.as_ref().expect("recomputed decode block"));
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].parent_block_hash, Some(keys[0] as i64));
+        assert_eq!(stores[0].blocks[0].block_hash as u64, keys[1]);
+        assert_eq!(stores[0].blocks[0].token_ids, vec![14, 15, 901, 902]);
+        verify_pool(&st, &tight, "live-clear-resumed");
+
+        let done = st.step(&tight);
+        assert!(done.batch.is_none() && st.is_idle());
+        verify_pool(&st, &tight, "live-clear-done");
+
+        let mut st = SchedulerState::new();
+        let (r, rx) = req("req-drop-clear", prompt, 4);
+        st.enqueue(r, &tight);
+        assert!(st.step(&tight).batch.is_some());
+        assert!(st.step(&tight).batch.is_none());
+        assert!(st.step(&tight).batch.is_none());
+        assert_eq!(st.running[0].pending, vec![14, 15, 901, 902]);
+        drop(rx);
+        st.reset();
+        let cleared = st.step(&tight);
+        let evs = &cleared.batch.as_ref().expect("cleared only").events;
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            evs[0].data,
+            Some(common::kv_cache_event::Data::Cleared(_))
+        ));
+        assert!(cleared.inserted.is_empty() && !st.pool.refs.contains_key(&keys[1]));
+        assert!(st.is_idle());
+        verify_pool(&st, &tight, "drop-clear-done");
+    }
+
+    #[test]
     fn a_block_two_running_sequences_share_counts_once_in_the_reported_usage() {
         let p = EngineParams {
             block_size: 4,
@@ -5204,12 +5504,18 @@ mod tests {
         assert!(st.is_idle());
         assert_eq!(
             resume_stores.len(),
-            1,
-            "only the post-resume decode block is new"
+            2,
+            "the dropped pre-preempt decode block and post-resume decode block are both stored"
         );
         assert_eq!(resume_stores[0].cache_salt.as_deref(), Some("pre-s"));
         assert_eq!(
             resume_stores[0].parent_block_hash,
+            Some(want_keys[3] as i64)
+        );
+        assert_eq!(resume_stores[0].blocks[0].block_hash, want_keys[4] as i64);
+        assert_eq!(resume_stores[1].cache_salt.as_deref(), Some("pre-s"));
+        assert_eq!(
+            resume_stores[1].parent_block_hash,
             Some(want_keys[4] as i64)
         );
         let mut emitted = Vec::new();
@@ -5255,6 +5561,54 @@ mod tests {
             stored[0].blocks[0].block_hash as u64,
             prompt_blocks_with_seed(&prompt, 4, salt_seed(Some("pre-evict"))).0[0]
         );
+    }
+
+    #[test]
+    fn preemption_drops_filled_unstored_decode_block_and_recomputes_it_on_resume() {
+        let p = EngineParams {
+            block_size: 4,
+            output_prefix: vec![401, 402, 403, 404],
+            ..Default::default()
+        };
+        let prompt: Vec<u32> = (31..=36).collect();
+        let full: Vec<u32> = prompt.iter().copied().chain([401, 402]).collect();
+        let want_keys = prompt_blocks_with_seed(&full, 4, salt_seed(Some("s-pre"))).0;
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("pre-unstored", prompt, 4);
+        st.enqueue_salted(r, None, Some("s-pre".into()), &p);
+
+        let p1 = st.step(&p);
+        assert_eq!(
+            stored_events(p1.batch.as_ref().expect("prompt block"))[0].blocks[0].block_hash as u64,
+            want_keys[0]
+        );
+        let p2 = st.step(&p);
+        assert!(p2.batch.is_none() && p2.inserted.is_empty());
+        assert!(!st.pool.refs.contains_key(&want_keys[1]));
+        verify_pool(&st, &p, "before-preempt");
+
+        st.preempt_last(&p);
+        assert_eq!(st.pool.cached(), 1);
+        assert!(!st.pool.refs.contains_key(&want_keys[1]));
+        assert_eq!(st.waiting[0].uncached_tokens, 4);
+        verify_pool(&st, &p, "after-preempt");
+
+        let p3 = st.step(&p);
+        let stores = stored_events(p3.batch.as_ref().expect("resumed block stored"));
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].cache_salt.as_deref(), Some("s-pre"));
+        assert_eq!(stores[0].parent_block_hash, Some(want_keys[0] as i64));
+        assert_eq!(stores[0].blocks.len(), 1);
+        assert_eq!(stores[0].blocks[0].block_hash as u64, want_keys[1]);
+        assert_eq!(stores[0].blocks[0].token_ids, vec![35, 36, 401, 402]);
+        assert!(stores[0].blocks[0].extra_keys.is_empty());
+        assert_eq!(p3.inserted, vec![(want_keys[1], 1)]);
+        verify_pool(&st, &p, "after-resume");
+
+        let p4 = st.step(&p);
+        assert!(p4.batch.is_none() && p4.inserted.is_empty());
+        assert!(st.is_idle());
+        verify_pool(&st, &p, "done");
     }
 
     #[test]
@@ -5383,7 +5737,7 @@ mod tests {
             ("none", &h_none),
             ("empty", &h_empty),
         ] {
-            assert_eq!(h.len(), 7, "{tag}: 5 prompt + 2 decode blocks");
+            assert_eq!(h.len(), 6, "{tag}: 5 prompt + 1 decode block");
         }
         assert_ne!(
             h_a[..5],
@@ -5395,16 +5749,11 @@ mod tests {
             h_none[..5],
             "salted prompt block hashes differ from unsalted"
         );
-        for slot in 5..7 {
-            assert_ne!(
-                h_a[slot], h_b[slot],
-                "decode block {slot} differs across salts"
-            );
-            assert_ne!(
-                h_a[slot], h_none[slot],
-                "salted decode block {slot} differs from unsalted"
-            );
-        }
+        assert_ne!(h_a[5], h_b[5], "decode block 5 differs across salts");
+        assert_ne!(
+            h_a[5], h_none[5],
+            "salted decode block 5 differs from unsalted"
+        );
         assert_eq!(h_none, h_empty);
 
         let mut media_keys = prompt.clone();
@@ -5424,18 +5773,16 @@ mod tests {
             pm_a, pm_b,
             "salt does not alter media OutputSeed::Prompt output"
         );
-        assert_eq!((hm_a.len(), hm_b.len()), (7, 7));
+        assert_eq!((hm_a.len(), hm_b.len()), (6, 6));
         assert_ne!(
             hm_a[..5],
             hm_b[..5],
             "media + distinct salts produce distinct prompt block hashes"
         );
-        for slot in 5..7 {
-            assert_ne!(
-                hm_a[slot], hm_b[slot],
-                "media + distinct salts produce distinct decode block {slot} hash"
-            );
-        }
+        assert_ne!(
+            hm_a[5], hm_b[5],
+            "media + distinct salts produce distinct decode block 5 hash"
+        );
 
         let (id_a, _) = draw(OutputSeed::RequestId, "same-id", None, Some("salt-a"));
         let (id_b, _) = draw(OutputSeed::RequestId, "same-id", None, Some("salt-b"));
@@ -6880,11 +7227,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn request_overhead_delays_the_stream_without_stretching_it() {
+        const OVERHEAD: Duration = Duration::from_millis(300);
         let quick = Engine::spawn(EngineParams::default());
         let slow = Engine::spawn(EngineParams {
-            request_overhead_ms: 300.0,
+            request_overhead_ms: OVERHEAD.as_secs_f64() * 1000.0,
             ..Default::default()
         });
         async fn first_and_second(engine: &Engine) -> (Duration, Duration) {
@@ -6906,11 +7254,11 @@ mod tests {
         let (ttft_quick, itl_quick) = first_and_second(&quick).await;
         let (ttft_slow, itl_slow) = first_and_second(&slow).await;
         assert!(
-            ttft_slow >= ttft_quick + Duration::from_millis(250),
-            "the overhead adds to TTFT: {ttft_quick:?} vs {ttft_slow:?}"
+            ttft_slow.abs_diff(ttft_quick + OVERHEAD) <= Duration::from_millis(1),
+            "the overhead adds {OVERHEAD:?} to TTFT: {ttft_quick:?} vs {ttft_slow:?}"
         );
         assert!(
-            itl_slow < itl_quick + Duration::from_millis(50),
+            itl_slow.abs_diff(itl_quick) <= Duration::from_millis(1),
             "and not to the inter-token gap: {itl_quick:?} vs {itl_slow:?}"
         );
     }
@@ -7023,6 +7371,36 @@ mod tests {
                     *want,
                     "{note} (main {main})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_lookup_window_of_one_matches_nothing_directly() {
+        let keys: Vec<u64> = (0..8).collect();
+        for kind in ["sliding_window", "sliding_window_mla"] {
+            for (win, direct, s1, s8) in [(1, 0, 0, 0), (2, 8, 7, 6)] {
+                for groups in [
+                    vec![test_group(kind, win)],
+                    vec![KvCacheGroup::full_attention(), test_group(kind, win)],
+                ] {
+                    let tag = format!("{kind}:{win} g={}", groups.len());
+                    assert_eq!(
+                        hit_over_groups(8, &keys, &groups, 4, |_| 0b11),
+                        direct,
+                        "{tag}"
+                    );
+                    assert_eq!(
+                        match_blocks_in_groups(8, &keys, Some(32), &groups, 4, None, |_| 0b11),
+                        (s1, true),
+                        "{tag} step 1"
+                    );
+                    assert_eq!(
+                        match_blocks_in_groups(8, &keys, Some(32), &groups, 4, Some(8), |_| 0b11),
+                        (s8, true),
+                        "{tag} step 8"
+                    );
+                }
             }
         }
     }
@@ -7287,11 +7665,11 @@ mod tests {
     fn a_filled_block_starts_the_next_one_empty() {
         let on = EngineParams {
             block_size: 4,
-            output_prefix: vec![50, 51, 52],
+            output_prefix: vec![50, 51, 52, 53],
             ..Default::default()
         };
         let mut st = SchedulerState::new();
-        let (r, _rx) = req("on", (0..6).collect(), 3);
+        let (r, _rx) = req("on", (0..6).collect(), 4);
         st.enqueue(r, &on);
         let batch = st.step(&on).batch.expect("the prompt block is stored");
         assert_eq!(
@@ -7299,18 +7677,24 @@ mod tests {
             vec![0, 1, 2, 3]
         );
         assert_eq!(st.running[0].pending, vec![4, 5, 50]);
+        assert!(
+            st.step(&on).batch.is_none(),
+            "filled decode block waits for the next pass"
+        );
+        assert_eq!(st.running[0].pending, vec![4, 5, 50, 51]);
         let batch = st
             .step(&on)
             .batch
-            .expect("the first output block is stored");
+            .expect("the first output block is stored on the next pass");
         assert_eq!(
             stored_events(&batch)[0].blocks[0].token_ids,
             vec![4, 5, 50, 51]
         );
-        assert_eq!(
-            st.running[0].pending.capacity(),
-            0,
-            "no room behind a stored block"
+        assert_eq!(st.running[0].pending, vec![52]);
+        let room = st.running[0].pending.capacity();
+        assert!(
+            (4..8).contains(&room),
+            "next block keeps one block of room, not {room}"
         );
 
         let off = EngineParams {
@@ -7327,6 +7711,295 @@ mod tests {
                 (4..8).contains(&room),
                 "pass {pass}: one block of room, not {room}"
             );
+        }
+    }
+
+    #[test]
+    fn decode_blocks_are_stored_one_pass_later_in_events_and_mirror() {
+        let out = vec![201, 202, 203, 204, 205, 206, 207];
+        let prompt: Vec<u32> = (10..16).collect();
+        let all: Vec<u32> = prompt.iter().copied().chain(out.iter().copied()).collect();
+        let keys = Engine::block_keys(&all, 4);
+        let p = EngineParams {
+            block_size: 4,
+            output_prefix: out,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let mut mirror: KeyMap<u8> = KeyMap::default();
+        let (r, _rx) = req("mid", prompt, 7);
+        st.enqueue(r, &p);
+
+        let want_per_pass = [
+            Some((keys[0], None, &[10, 11, 12, 13][..])),
+            None,
+            Some((keys[1], Some(keys[0]), &[14, 15, 201, 202][..])),
+            None,
+            None,
+            None,
+            Some((keys[2], Some(keys[1]), &[203, 204, 205, 206][..])),
+        ];
+        for (idx, want) in want_per_pass.into_iter().enumerate() {
+            let pass = idx + 1;
+            let step = st.step(&p);
+            apply_mirror(&mut mirror, step.cleared, &step.evicted, &step.inserted);
+            match want {
+                None => {
+                    assert!(step.batch.is_none(), "pass {pass}: unexpected batch");
+                    assert!(step.inserted.is_empty(), "pass {pass}: unexpected mirror");
+                }
+                Some((key, parent, tokens)) => {
+                    let batch = step.batch.as_ref().expect("expected store batch");
+                    let stores = stored_events(batch);
+                    assert_eq!(stores.len(), 1, "pass {pass}: store count");
+                    assert_eq!(
+                        stores[0].parent_block_hash,
+                        parent.map(|k| k as i64),
+                        "pass {pass}: parent"
+                    );
+                    assert_eq!(stores[0].blocks.len(), 1, "pass {pass}: block count");
+                    assert_eq!(stores[0].blocks[0].block_hash as u64, key, "pass {pass}");
+                    assert_eq!(stores[0].blocks[0].token_ids, tokens, "pass {pass}");
+                    assert_eq!(step.inserted, vec![(key, 1)], "pass {pass}: mirror delta");
+                }
+            }
+            let want_mirror = if pass >= 7 {
+                3
+            } else if pass >= 3 {
+                2
+            } else {
+                1
+            };
+            assert_eq!(mirror.len(), want_mirror, "pass {pass}: mirror size");
+            assert_eq!(
+                mirror.contains_key(&keys[1]),
+                pass >= 3,
+                "pass {pass}: k1 in mirror"
+            );
+            assert_eq!(
+                mirror.contains_key(&keys[2]),
+                pass >= 7,
+                "pass {pass}: k2 in mirror"
+            );
+            verify_pool(&st, &p, &format!("mid pass={pass}"));
+        }
+        assert!(st.is_idle());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn engine_cached_tokens_for_gains_decode_blocks_one_pass_later() {
+        let out = vec![201, 202, 203, 204, 205, 206, 207];
+        let prompt: Vec<u32> = (10..16).collect();
+        let probe: Vec<u32> = prompt
+            .iter()
+            .copied()
+            .chain(out.iter().copied())
+            .chain([999])
+            .collect();
+        let keys = Engine::block_keys(&probe, 4);
+        let engine = Engine::spawn(EngineParams {
+            block_size: 4,
+            output_prefix: out.clone(),
+            timing: TimingModel::Linear {
+                prefill_tps: 100.0,
+                decode_base_ms: 100.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        engine.submit(NewRequest {
+            request_id: "truth-lag".to_string(),
+            prompt_token_ids: prompt,
+            max_new: 7,
+            choice: 0,
+            events: tx,
+        });
+        let want_cached = [4_u32, 4, 8, 8, 8, 8, 12];
+        for (idx, (&want_tok, &want_ct)) in out.iter().zip(&want_cached).enumerate() {
+            let ev = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("token arrives")
+                .expect("open");
+            match ev {
+                GenEvent::Token { token_id, .. } => assert_eq!(token_id, want_tok),
+                other @ GenEvent::Done { .. } => {
+                    panic!("pass {}: expected token, got {other:?}", idx + 1)
+                }
+            }
+            let got = engine.cached_tokens_for(&probe);
+            assert_eq!(got.cached_tokens, want_ct, "pass {}", idx + 1);
+            let live = engine.cache_keys();
+            assert_eq!(live.contains(&keys[1]), idx >= 2, "pass {}: k1", idx + 1);
+            assert_eq!(live.contains(&keys[2]), idx >= 6, "pass {}: k2", idx + 1);
+        }
+        let done = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .expect("done arrives")
+            .expect("open");
+        assert!(matches!(
+            done,
+            GenEvent::Done {
+                finish_reason: "length",
+                completion_tokens: 7,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn last_output_token_block_is_never_stored_while_earlier_blocks_remain_cached() {
+        let prompt: Vec<u32> = (10..16).collect();
+        let out_boundary = vec![301, 302, 303, 304, 305, 306];
+        let turn2_boundary: Vec<u32> = prompt
+            .iter()
+            .copied()
+            .chain(out_boundary.iter().copied())
+            .chain([401, 402, 403])
+            .collect();
+        let keys = Engine::block_keys(&turn2_boundary, 4);
+        let p = EngineParams {
+            block_size: 4,
+            output_prefix: out_boundary,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let mut mirror: KeyMap<u8> = KeyMap::default();
+        let (c1, s1) = drain_req(&mut st, &p, "t1-boundary", prompt.clone(), 6);
+        assert_eq!(c1, 0);
+        for step in &s1 {
+            apply_mirror(&mut mirror, step.cleared, &step.evicted, &step.inserted);
+        }
+        assert_eq!(
+            step_store_summary(&s1),
+            vec![
+                (Some(0), None, vec![keys[0] as i64]),
+                (Some(0), Some(keys[0] as i64), vec![keys[1] as i64]),
+            ],
+            "last-token block k2 is never stored"
+        );
+        assert_eq!(st.pool.cached(), 2);
+        assert!(!st.pool.refs.contains_key(&keys[2]));
+        assert!(!mirror.contains_key(&keys[2]));
+        verify_pool(&st, &p, "t1-boundary-done");
+
+        let (c2, s2) = drain_req(&mut st, &p, "t2-boundary", turn2_boundary, 0);
+        assert_eq!(c2, 8, "one block fewer than main on a boundary-ending turn");
+        assert_eq!(
+            step_store_summary(&s2),
+            vec![(Some(0), Some(keys[1] as i64), vec![keys[2] as i64])]
+        );
+        verify_pool(&st, &p, "t2-boundary-done");
+
+        let out_short = vec![501, 502, 503, 504, 505];
+        let turn2_short: Vec<u32> = prompt
+            .iter()
+            .copied()
+            .chain(out_short.iter().copied())
+            .chain([601, 602])
+            .collect();
+        let p_short = EngineParams {
+            block_size: 4,
+            output_prefix: out_short,
+            ..Default::default()
+        };
+        let mut st_short = SchedulerState::new();
+        let _ = drain_req(&mut st_short, &p_short, "t1-short", prompt, 5);
+        let (c2_short, _) = drain_req(&mut st_short, &p_short, "t2-short", turn2_short, 0);
+        assert_eq!(c2_short, 8, "one token short of boundary loses nothing");
+        verify_pool(&st_short, &p_short, "t2-short-done");
+    }
+
+    #[test]
+    fn concurrent_requests_keep_independent_decode_lag_and_miss_unstored_window() {
+        let out = vec![601, 602, 603, 604, 605];
+        let prompt_a: Vec<u32> = (10..16).collect();
+        let prompt_b: Vec<u32> = (20..25).collect();
+        let keys_a = Engine::block_keys(
+            &prompt_a
+                .iter()
+                .copied()
+                .chain([601, 602])
+                .collect::<Vec<_>>(),
+            4,
+        );
+        let keys_b = Engine::block_keys(
+            &prompt_b
+                .iter()
+                .copied()
+                .chain([601, 602, 603])
+                .collect::<Vec<_>>(),
+            4,
+        );
+        let p = EngineParams {
+            block_size: 4,
+            output_prefix: out.clone(),
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (ra, _rxa) = req("req-a", prompt_a.clone(), 4);
+        let (rb, _rxb) = req("req-b", prompt_b, 5);
+        st.enqueue(ra, &p);
+        st.enqueue(rb, &p);
+
+        let s1 = st.step(&p);
+        assert_eq!(
+            step_store_summary(&[s1]),
+            vec![
+                (Some(0), None, vec![keys_a[0] as i64]),
+                (Some(0), None, vec![keys_b[0] as i64]),
+            ]
+        );
+        verify_pool(&st, &p, "pair-p1");
+
+        let s2 = st.step(&p);
+        assert!(s2.batch.is_none(), "A fills ka1 without storing it yet");
+        verify_pool(&st, &p, "pair-p2");
+
+        let s3 = st.step(&p);
+        assert_eq!(
+            step_store_summary(&[s3]),
+            vec![(Some(0), Some(keys_a[0] as i64), vec![keys_a[1] as i64])],
+            "pass 3 stores A's ka1 while B fills kb1 unstored"
+        );
+        verify_pool(&st, &p, "pair-p3");
+
+        let s4 = st.step(&p);
+        assert_eq!(
+            step_store_summary(&[s4]),
+            vec![(Some(0), Some(keys_b[0] as i64), vec![keys_b[1] as i64])],
+            "pass 4 stores B's kb1 as A finishes"
+        );
+        verify_pool(&st, &p, "pair-p4");
+
+        let s5 = st.step(&p);
+        assert!(s5.batch.is_none() && st.is_idle());
+        verify_pool(&st, &p, "pair-p5");
+
+        let probe_window: Vec<u32> = prompt_a.iter().copied().chain([601, 602, 701]).collect();
+        for prefill_first in [false, true] {
+            let pw = EngineParams {
+                block_size: 4,
+                output_prefix: out.clone(),
+                prefill_first,
+                ..Default::default()
+            };
+            let mut stw = SchedulerState::new();
+            let (ra, _rxa) = req("a", prompt_a.clone(), 4);
+            stw.enqueue(ra, &pw);
+            let _ = stw.step(&pw);
+            if prefill_first {
+                let fill = stw.step(&pw);
+                assert!(fill.batch.is_none());
+            }
+            let (rc, _rxc) = req("c-window", probe_window.clone(), 0);
+            stw.enqueue(rc, &pw);
+            let admit = stw.step(&pw);
+            assert_eq!(
+                admit.admitted[0].cached_tokens, 4,
+                "prefill_first={prefill_first}: arrival in the one-pass window misses ka1"
+            );
+            verify_pool(&stw, &pw, "window");
         }
     }
 
@@ -7601,7 +8274,7 @@ mod tests {
     }
 
     #[test]
-    fn full_attention_store_still_carries_block_completed_by_first_output_token() {
+    fn full_attention_prefill_store_ends_at_prompts_last_full_block() {
         let p = EngineParams {
             block_size: 4,
             ..Default::default()
@@ -7613,7 +8286,7 @@ mod tests {
                 let step = step_one(&p, prompt.clone(), max_new);
                 let batch = step.batch.expect("full_attention store expected");
                 let stores = stored_events(&batch);
-                let want_blocks = ((p_len + max_new) / 4) as usize;
+                let want_blocks = (p_len / 4) as usize;
                 assert_eq!(
                     (
                         stores.len(),
@@ -7633,12 +8306,76 @@ mod tests {
                         (key as i64, &prompt[i * 4..(i + 1) * 4])
                     );
                 }
-                if want_blocks > keys.len() {
-                    let tail = &stores[0].blocks[keys.len()].token_ids;
-                    assert_eq!((tail.len(), &tail[..3]), (4, &prompt[prompt.len() - 3..]));
-                }
             }
         }
+    }
+
+    #[test]
+    fn first_output_token_block_is_skipped_for_one_token_and_stored_on_first_decode_pass() {
+        let p = EngineParams {
+            block_size: 4,
+            output_prefix: vec![801, 802],
+            ..Default::default()
+        };
+        let prompt7: Vec<u32> = (11..=17).collect();
+        let keys7 =
+            Engine::block_keys(&prompt7.iter().copied().chain([801]).collect::<Vec<_>>(), 4);
+
+        let mut st1 = SchedulerState::new();
+        let (r1, _rx1) = req("one-tok", prompt7.clone(), 1);
+        st1.enqueue(r1, &p);
+        let s1 = st1.step(&p);
+        assert_eq!(
+            step_store_summary(&[s1]),
+            vec![(Some(0), None, vec![keys7[0] as i64])]
+        );
+        assert!(st1.is_idle() && !st1.pool.refs.contains_key(&keys7[1]));
+        verify_pool(&st1, &p, "first-tok-1");
+
+        let mut st2 = SchedulerState::new();
+        let (r2, _rx2) = req("two-tok", prompt7, 2);
+        st2.enqueue(r2, &p);
+        let p1 = st2.step(&p);
+        assert_eq!(p1.inserted, vec![(keys7[0], 1)]);
+        assert_eq!(
+            step_store_summary(&[p1]),
+            vec![(Some(0), None, vec![keys7[0] as i64])]
+        );
+        assert!(!st2.pool.refs.contains_key(&keys7[1]));
+        verify_pool(&st2, &p, "first-tok-2-p1");
+
+        let p2 = st2.step(&p);
+        assert_eq!(p2.inserted, vec![(keys7[1], 1)]);
+        let stores = stored_events(
+            p2.batch
+                .as_ref()
+                .expect("decode pass stores first-tok block"),
+        );
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].parent_block_hash, Some(keys7[0] as i64));
+        assert_eq!(stores[0].blocks[0].block_hash as u64, keys7[1]);
+        assert_eq!(stores[0].blocks[0].token_ids, vec![15, 16, 17, 801]);
+        assert!(st2.is_idle() && st2.pool.refs.contains_key(&keys7[1]));
+        verify_pool(&st2, &p, "first-tok-2-p2");
+
+        let prompt3: Vec<u32> = vec![21, 22, 23];
+        let key3 = Engine::block_keys(&[21, 22, 23, 801], 4)[0];
+        let mut st3 = SchedulerState::new();
+        let (r3a, _rx3a) = req("p3-1", prompt3.clone(), 1);
+        st3.enqueue(r3a, &p);
+        assert!(st3.step(&p).batch.is_none() && st3.pool.cached() == 0);
+        verify_pool(&st3, &p, "p3-1");
+
+        let (r3b, _rx3b) = req("p3-2", prompt3, 2);
+        st3.enqueue(r3b, &p);
+        assert!(st3.step(&p).batch.is_none() && st3.pool.cached() == 0);
+        let p3_decode = st3.step(&p);
+        assert_eq!(
+            step_store_summary(&[p3_decode]),
+            vec![(Some(0), None, vec![key3 as i64])]
+        );
+        assert!(st3.is_idle());
+        verify_pool(&st3, &p, "p3-2");
     }
 
     #[test]
@@ -7695,6 +8432,872 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn bs4_groups(groups: Vec<KvCacheGroup>, prefix_hit_step: Option<u32>) -> EngineParams {
+        EngineParams {
+            block_size: 4,
+            prefix_hit_step,
+            kv_cache_groups: groups,
+            ..Default::default()
+        }
+    }
+
+    fn hybrid_pair(kind: &str, sliding_window: u32) -> Vec<KvCacheGroup> {
+        vec![
+            KvCacheGroup::full_attention(),
+            test_group(kind, sliding_window),
+        ]
+    }
+
+    struct SyncProbe {
+        p: EngineParams,
+        st: SchedulerState,
+        eng: Engine,
+    }
+
+    impl SyncProbe {
+        fn new(p: EngineParams) -> Self {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (kv_tx, _) = broadcast::channel(1);
+            let (publish_tx, _publish_rx) = mpsc::unbounded_channel();
+            let (deliver_tx, _deliver_rx) = mpsc::unbounded_channel();
+            let eng = Engine {
+                tx,
+                shared: Arc::new(EngineShared::new(
+                    &p,
+                    String::new(),
+                    kv_tx,
+                    publish_tx,
+                    deliver_tx,
+                )),
+            };
+            Self {
+                p,
+                st: SchedulerState::new(),
+                eng,
+            }
+        }
+
+        fn run(&mut self, id: &str, prompt: Vec<u32>, max_new: u32) -> (u32, u32, i32, Vec<Step>) {
+            let truth = self.eng.cached_tokens_for(&prompt).cached_tokens;
+            let (r, _rx) = req(id, prompt, max_new);
+            self.st.enqueue(r, &self.p);
+            let waiting = self.st.snapshot(&self.p).num_waiting_uncached_tokens;
+            let (mut admitted, mut steps) = (None, Vec::new());
+            while !self.st.is_idle() {
+                let step = self.st.step(&self.p);
+                for a in &step.admitted {
+                    if a.request_id == id {
+                        assert!(
+                            admitted.replace(a.cached_tokens).is_none(),
+                            "{id}: duplicate admission"
+                        );
+                    }
+                }
+                apply_mirror(
+                    &mut self.eng.shared.cache_mirror.write().unwrap(),
+                    step.cleared,
+                    &step.evicted,
+                    &step.inserted,
+                );
+                steps.push(step);
+            }
+            let admitted = admitted.unwrap_or_else(|| panic!("{id}: missing admission"));
+            (truth, admitted, waiting, steps)
+        }
+
+        fn check(&mut self, id: &str, prompt: Vec<u32>, max_new: u32, want: u32, ctx: &str) {
+            let len = prompt.len() as u32;
+            let (truth, admitted, waiting, _) = self.run(id, prompt, max_new);
+            assert_eq!(truth, admitted, "{ctx}: cached_tokens_for vs admission");
+            assert_eq!(waiting, (len - admitted) as i32, "{ctx}: waiting uncached");
+            assert_eq!(admitted, want, "{ctx}: cached_tokens");
+        }
+
+        fn after(p: EngineParams, warms: &[u32], probe: Vec<u32>, want: u32, ctx: &str) {
+            let mut s = Self::new(p);
+            for (i, &len) in warms.iter().enumerate() {
+                s.run(&format!("w{i}"), (1..=len).collect(), 0);
+            }
+            s.check("probe", probe, 1, want, ctx);
+        }
+    }
+
+    #[test]
+    fn sparse_lookup_mamba_block_aligned_prefix_caps_before_match() {
+        let p = || bs4_groups(hybrid_pair("mamba", 0), None);
+        SyncProbe::after(p(), &[13], (1..=12).collect(), 0, "mamba prefix-12");
+        SyncProbe::after(p(), &[13], (1..=13).collect(), 12, "mamba resend-13");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sparse_lookup_mamba_spawned_engine_agrees_with_admission() {
+        let engine = Engine::spawn(bs4_groups(hybrid_pair("mamba", 0), None));
+        let mut published = engine.subscribe_published();
+        let done_cached = |mut rx: mpsc::UnboundedReceiver<GenEvent>| async move {
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("completes")
+            {
+                if let GenEvent::Done { cached_tokens, .. } = ev {
+                    return cached_tokens;
+                }
+            }
+            panic!("missing Done");
+        };
+        let (p12, p13): (Vec<u32>, Vec<u32>) = ((1..=12).collect(), (1..=13).collect());
+        let _ = done_cached(submit(&engine, "warm-13", p13.clone())).await;
+        let _ = tokio::time::timeout(Duration::from_secs(60), published.next())
+            .await
+            .expect("warm batch");
+        assert_eq!(engine.cached_tokens_for(&p12).cached_tokens, 0);
+        assert_eq!(engine.cached_tokens_for(&p13).cached_tokens, 12);
+        assert_eq!(done_cached(submit(&engine, "prefix-12", p12)).await, 0);
+        assert_eq!(done_cached(submit(&engine, "resend-13", p13)).await, 12);
+    }
+
+    #[test]
+    fn sparse_lookup_sliding_window_block_aligned_prefix_caps_before_match() {
+        for kind in ["sliding_window", "sliding_window_mla"] {
+            for groups in [vec![test_group(kind, 8)], hybrid_pair(kind, 8)] {
+                let p = bs4_groups(groups, None);
+                SyncProbe::after(p.clone(), &[17], (1..=16).collect(), 0, kind);
+                SyncProbe::after(p, &[17], (1..=17).collect(), 16, kind);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_lookup_sliding_window_falls_back_to_earlier_valid_tail() {
+        for (win, a, b, cut, w_cut, w_b) in [(4, 5, 13, 12, 4, 12), (8, 13, 25, 24, 12, 24)] {
+            for groups in [
+                vec![test_group("sliding_window", win)],
+                hybrid_pair("sliding_window", win),
+            ] {
+                let p = bs4_groups(groups, None);
+                SyncProbe::after(p.clone(), &[a, b], (1..=cut).collect(), w_cut, "fallback");
+                SyncProbe::after(p, &[a, b], (1..=b).collect(), w_b, "resend");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_lookup_unchanged_for_unaligned_extensions_and_hit_step() {
+        let (m, w) = (
+            || hybrid_pair("mamba", 0),
+            |n| hybrid_pair("sliding_window", n),
+        );
+        let s = |n: u32| (1..=n).collect::<Vec<_>>();
+        let e = |n: u32, k: u32| (1..=n).chain(99..99 + k).collect::<Vec<_>>();
+        let ck = |g, st, wm: &[u32], pr, want| {
+            SyncProbe::after(bs4_groups(g, st), wm, pr, want, "unchanged");
+        };
+        ck(m(), None, &[13], s(11), 0);
+        ck(m(), None, &[13], e(13, 2), 12);
+        ck(m(), None, &[12], s(11), 8);
+        ck(m(), None, &[12], e(12, 4), 12);
+        ck(w(8), None, &[16], s(15), 12);
+        ck(w(8), None, &[16], e(16, 3), 16);
+        ck(m(), Some(8), &[13], s(12), 0);
+        ck(m(), Some(8), &[13], s(13), 0);
+        ck(m(), Some(8), &[17], s(16), 0);
+        ck(m(), Some(8), &[17], s(17), 16);
+        ck(w(8), Some(8), &[17], s(16), 0);
+        ck(w(8), Some(8), &[17], s(17), 16);
+        ck(w(4), Some(8), &[9, 17], s(16), 8);
+        ck(w(4), Some(8), &[9, 17], s(17), 16);
+    }
+
+    #[test]
+    fn sparse_lookup_window_of_one_retains_nothing_while_window_of_two_keeps_tail() {
+        let (warm, ext): (Vec<u32>, Vec<u32>) = ((1..=12).collect(), (1..=13).collect());
+        let keys: Vec<i64> = Engine::block_keys(&warm, 4)
+            .into_iter()
+            .map(|k| k as i64)
+            .collect();
+        for kind in ["sliding_window", "sliding_window_mla"] {
+            for (win, want) in [(1u32, 0u32), (2, 12)] {
+                let mut wo = SyncProbe::new(bs4_groups(vec![test_group(kind, win)], None));
+                let (_, _, _, s_wo) = wo.run("warm", warm.clone(), 0);
+                wo.check("ext", ext.clone(), 1, want, kind);
+                let tail = (win == 2).then(|| (Some(0), None, keys[1..3].to_vec()));
+                assert_eq!(
+                    step_store_summary(&s_wo),
+                    tail.into_iter().collect::<Vec<_>>()
+                );
+
+                let mut hyb = SyncProbe::new(bs4_groups(hybrid_pair(kind, win), None));
+                let (_, _, _, s_hyb) = hyb.run("warm", warm.clone(), 0);
+                hyb.check("ext", ext.clone(), 1, want, kind);
+                let mut want_hyb = vec![(Some(0), None, keys.clone())];
+                if win == 2 {
+                    want_hyb.push((Some(1), None, keys[1..3].to_vec()));
+                }
+                assert_eq!(step_store_summary(&s_hyb), want_hyb);
+            }
+        }
+    }
+
+    fn drain_req(
+        st: &mut SchedulerState,
+        p: &EngineParams,
+        id: &str,
+        prompt: Vec<u32>,
+        max_new: u32,
+    ) -> (u32, Vec<Step>) {
+        let (r, _rx) = req(id, prompt, max_new);
+        st.enqueue(r, p);
+        let mut cached = 0u32;
+        let mut steps = Vec::new();
+        while !st.is_idle() {
+            let step = st.step(p);
+            if let Some(admitted) = step.admitted.first() {
+                cached = admitted.cached_tokens;
+            }
+            steps.push(step);
+        }
+        (cached, steps)
+    }
+
+    fn step_store_summary(steps: &[Step]) -> Vec<(Option<u32>, Option<i64>, Vec<i64>)> {
+        steps
+            .iter()
+            .filter_map(|step| step.batch.as_ref())
+            .flat_map(stored_events)
+            .map(|s| {
+                (
+                    s.group_idx,
+                    s.parent_block_hash,
+                    s.blocks.iter().map(|b| b.block_hash).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sparse_group_gains_block_completed_during_earlier_decode() {
+        let decode_out = vec![201, 202, 203, 204];
+        let p1: Vec<u32> = (1..=8).collect();
+        let p2: Vec<u32> = (1..=8).chain(decode_out.iter().copied()).collect();
+        let p3: Vec<u32> = p2.iter().copied().chain([99]).collect();
+        let keys = Engine::block_keys(&p2, 4);
+        let configs = [
+            (
+                "hybrid_w4",
+                vec![
+                    KvCacheGroup::full_attention(),
+                    test_group("sliding_window", 4),
+                ],
+            ),
+            (
+                "hybrid_mamba",
+                vec![KvCacheGroup::full_attention(), test_group("mamba", 0)],
+            ),
+        ];
+        for (name, groups) in configs {
+            let p = EngineParams {
+                block_size: 4,
+                kv_cache_groups: groups,
+                output_prefix: decode_out.clone(),
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let (c1, s1) = drain_req(&mut st, &p, "r1", p1.clone(), 5);
+            assert_eq!(c1, 0, "{name}: r1");
+            assert_eq!(
+                step_store_summary(&s1),
+                vec![
+                    (Some(0), None, vec![keys[0] as i64, keys[1] as i64]),
+                    (Some(1), None, vec![keys[0] as i64, keys[1] as i64]),
+                    (Some(0), Some(keys[1] as i64), vec![keys[2] as i64]),
+                ],
+                "{name}: r1 decode block stays main-only"
+            );
+            let (c1b, s1b) = drain_req(&mut st, &p, "r1b", p1.clone(), 5);
+            assert_eq!(c1b, 4, "{name}: r1b hits b0 only");
+            assert!(
+                step_store_summary(&s1b).is_empty(),
+                "{name}: re-decoding b2 and recomputing already-held b1 emit no stores"
+            );
+            let (c2, s2) = drain_req(&mut st, &p, "r2", p2.clone(), 0);
+            assert_eq!(c2, 8, "{name}: r2 hits b0..b1 before gain");
+            let r2_stores = step_store_summary(&s2);
+            let (c3, s3) = drain_req(&mut st, &p, "r3", p3.clone(), 0);
+            assert_eq!(
+                (r2_stores, c3),
+                (
+                    vec![(Some(1), Some(keys[1] as i64), vec![keys[2] as i64])],
+                    12
+                ),
+                "{name}: r2 emits sparse store for b2 (no main duplicate) and r3 hits 12"
+            );
+            assert!(s2.iter().all(|s| s.spans.is_empty()), "{name}: dense gain");
+            assert!(
+                s2.iter()
+                    .flat_map(|s| &s.inserted)
+                    .any(|&entry| entry == (keys[2], 0b11)),
+                "{name}: mirror delta carries gained bit"
+            );
+            assert!(step_store_summary(&s3).is_empty(), "{name}: r3 emits none");
+        }
+    }
+
+    #[test]
+    fn hybrid_sparse_and_main_groups_delay_decode_block_and_keep_sparse_events() {
+        let out = vec![201, 202, 203, 204, 205, 206];
+        let prompt: Vec<u32> = (1..=6).collect();
+        let all: Vec<u32> = prompt.iter().copied().chain(out.iter().copied()).collect();
+        let keys = Engine::block_keys(&all, 4);
+        let configs = [
+            (
+                "hybrid_w4",
+                vec![
+                    KvCacheGroup::full_attention(),
+                    test_group("sliding_window", 4),
+                ],
+            ),
+            (
+                "hybrid_mamba",
+                vec![KvCacheGroup::full_attention(), test_group("mamba", 0)],
+            ),
+        ];
+        for (name, groups) in configs {
+            let p = EngineParams {
+                block_size: 4,
+                kv_cache_groups: groups,
+                output_prefix: out.clone(),
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let (r, _rx) = req("hybrid", prompt.clone(), 6);
+            st.enqueue(r, &p);
+            let p1 = st.step(&p);
+            assert_eq!(
+                step_store_summary(&[p1]),
+                vec![
+                    (Some(0), None, vec![keys[0] as i64]),
+                    (Some(1), None, vec![keys[0] as i64]),
+                ],
+                "{name}: pass 1 prompt stores match main"
+            );
+            assert!(st.step(&p).batch.is_none(), "{name}: pass 2 delays k1");
+            let p3 = st.step(&p);
+            assert_eq!(
+                step_store_summary(&[p3]),
+                vec![(Some(0), Some(keys[0] as i64), vec![keys[1] as i64])],
+                "{name}: pass 3 stores k1 in main group only"
+            );
+            for pass in 4..=6 {
+                assert!(
+                    st.step(&p).batch.is_none(),
+                    "{name}: pass {pass} emits no store (k2 is last-token)"
+                );
+            }
+            assert!(st.is_idle() && !st.pool.refs.contains_key(&keys[2]));
+            verify_pool(&st, &p, name);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sparse_group_gains_shorter_prefix_blocks_and_updates_mirror() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                test_group("sliding_window", 8),
+            ],
+            ..Default::default()
+        };
+        let long_p: Vec<u32> = (1..=20).collect();
+        let short_p: Vec<u32> = (1..=12).collect();
+        let probe_13: Vec<u32> = (1..=12).chain([99]).collect();
+        let keys = Engine::block_keys(&long_p, 4);
+        let engine = Engine::spawn(p);
+        let mut published = engine.subscribe_published();
+        let run = |id: &str, prompt: Vec<u32>| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            engine.submit(NewRequest {
+                request_id: id.to_string(),
+                prompt_token_ids: prompt,
+                max_new: 0,
+                choice: 0,
+                events: tx,
+            });
+            async move {
+                while let Some(ev) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                    .await
+                    .expect("completes")
+                {
+                    if let GenEvent::Done { cached_tokens, .. } = ev {
+                        return cached_tokens;
+                    }
+                }
+                panic!("missing Done");
+            }
+        };
+        let _ = run("long", long_p).await;
+        let _ = tokio::time::timeout(Duration::from_secs(60), published.next())
+            .await
+            .expect("long batch");
+        assert_eq!(
+            engine
+                .cached_tokens_for(&(1..=21).collect::<Vec<_>>())
+                .cached_tokens,
+            20
+        );
+        assert_eq!(run("short", short_p).await, 0);
+        let item = tokio::time::timeout(Duration::from_secs(60), published.next())
+            .await
+            .expect("short gain batch")
+            .expect("open");
+        let stores: Vec<_> = stored_events(&item.batch)
+            .into_iter()
+            .map(|s| {
+                (
+                    s.group_idx,
+                    s.parent_block_hash,
+                    s.blocks.iter().map(|b| b.block_hash).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stores,
+            vec![(Some(1), None, vec![keys[0] as i64, keys[1] as i64])],
+            "gains only b0..b1, skipping already-held b2 and main group"
+        );
+        assert!(item.spans.is_empty(), "span cut at b1 is dense");
+        assert_eq!(
+            engine
+                .cached_tokens_for(&(1..=9).collect::<Vec<_>>())
+                .cached_tokens,
+            8
+        );
+        assert_eq!(engine.cached_tokens_for(&probe_13).cached_tokens, 12);
+        assert_eq!(
+            run("probe", probe_13).await,
+            12,
+            "admission agrees with cached_tokens_for"
+        );
+    }
+
+    #[test]
+    fn sparse_gain_emits_no_duplicate_stores_and_evicts_every_gained_pair_once() {
+        let decode_out = vec![201, 202, 203, 204];
+        let run_case = |name: &str,
+                        groups: Vec<KvCacheGroup>,
+                        cap_tokens: u64,
+                        seq: &[(&str, Vec<u32>, u32)],
+                        watch: &[(u64, u32)]| {
+            let p = EngineParams {
+                block_size: 4,
+                kv_capacity_tokens: cap_tokens,
+                kv_cache_groups: groups,
+                output_prefix: decode_out.clone(),
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let mut live: BTreeSet<(u64, u32)> = BTreeSet::new();
+            let mut removed: HashMap<(u64, u32), usize> = HashMap::new();
+            for (id, prompt, max_new) in seq {
+                let (_, steps) = drain_req(&mut st, &p, id, prompt.clone(), *max_new);
+                for ev in steps
+                    .iter()
+                    .filter_map(|s| s.batch.as_ref())
+                    .flat_map(|b| &b.events)
+                {
+                    match &ev.data {
+                        Some(common::kv_cache_event::Data::Stored(s)) => {
+                            let g = s.group_idx.expect("group_idx");
+                            for b in &s.blocks {
+                                assert!(
+                                    live.insert((b.block_hash as u64, g)),
+                                    "{name} {id}: duplicate store ({:#x}, g={g})",
+                                    b.block_hash
+                                );
+                            }
+                        }
+                        Some(common::kv_cache_event::Data::Removed(r)) => {
+                            let g = r.group_idx.expect("group_idx");
+                            for &h in &r.block_hashes {
+                                assert!(
+                                    live.remove(&(h as u64, g)),
+                                    "{name} {id}: removed absent ({h:#x}, g={g})"
+                                );
+                                *removed.entry((h as u64, g)).or_default() += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for &pair in watch {
+                assert!(
+                    !live.contains(&pair) && removed.get(&pair) == Some(&1),
+                    "{name}: expected gained pair {pair:?} evicted once, live={} removed={:?}",
+                    live.contains(&pair),
+                    removed.get(&pair)
+                );
+            }
+        };
+
+        let p_dec: Vec<u32> = (1..=8).chain(decode_out.iter().copied()).collect();
+        let k_dec = Engine::block_keys(&p_dec, 4);
+        let k_long = Engine::block_keys(&(301..=320).collect::<Vec<_>>(), 4);
+        let p_mid: Vec<u32> = (601..=608).chain(701..=704).collect();
+        let k_mid = Engine::block_keys(&p_mid, 4);
+        run_case(
+            "hybrid_w8",
+            vec![
+                KvCacheGroup::full_attention(),
+                test_group("sliding_window", 8),
+            ],
+            28,
+            &[
+                ("d1", (1..=8).collect(), 4),
+                ("d2", p_dec.clone(), 0),
+                ("flush1", (1001..=1028).collect(), 0),
+                ("s1", (301..=320).collect(), 0),
+                ("s2", (301..=312).collect(), 0),
+                ("flush2", (2001..=2028).collect(), 0),
+                ("m1", (601..=608).chain(651..=658).collect(), 0),
+                ("m2", p_mid, 0),
+                ("flush3", (3001..=3028).collect(), 0),
+            ],
+            &[
+                (k_dec[2], 0),
+                (k_dec[2], 1),
+                (k_long[0], 1),
+                (k_long[1], 1),
+                (k_long[2], 1),
+                (k_mid[0], 1),
+                (k_mid[2], 1),
+            ],
+        );
+        let p_win: Vec<u32> = p_dec.iter().copied().chain(50..=53).collect();
+        let k_win = Engine::block_keys(&p_win, 4);
+        run_case(
+            "window_only_w4",
+            vec![test_group("sliding_window", 4)],
+            20,
+            &[
+                ("w1", (1..=8).collect(), 4),
+                ("w2", p_win, 0),
+                ("flush", (4001..=4020).collect(), 0),
+            ],
+            &[(k_win[2], 0), (k_win[3], 0)],
+        );
+    }
+
+    #[test]
+    fn all_main_group_configurations_unchanged_on_recomputed_blocks() {
+        let decode_out = vec![201, 202, 203, 204];
+        let p1: Vec<u32> = (1..=8).collect();
+        let p2: Vec<u32> = (1..=8).chain(decode_out.iter().copied()).collect();
+        let p3: Vec<u32> = p2.iter().copied().chain([99, 301, 302, 303]).collect();
+        let p4: Vec<u32> = p3.iter().copied().chain([401]).collect();
+        let keys = Engine::block_keys(&p3, 4);
+        for kind in KvCacheGroup::MAIN_KINDS {
+            let p = EngineParams {
+                block_size: 4,
+                kv_cache_groups: vec![test_group(kind, 0)],
+                output_prefix: decode_out.clone(),
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let (c1, s1) = drain_req(&mut st, &p, "r1", p1.clone(), 5);
+            assert_eq!(c1, 0, "{kind}: r1");
+            assert_eq!(
+                step_store_summary(&s1),
+                vec![
+                    (Some(0), None, vec![keys[0] as i64, keys[1] as i64]),
+                    (Some(0), Some(keys[1] as i64), vec![keys[2] as i64]),
+                ],
+                "{kind}: r1 stores"
+            );
+            let (c2, s2) = drain_req(&mut st, &p, "r2", p2.clone(), 0);
+            assert_eq!(c2, 8, "{kind}: r2");
+            assert!(step_store_summary(&s2).is_empty(), "{kind}: r2 no store");
+            assert!(
+                s2.iter().all(|s| s.inserted.is_empty()),
+                "{kind}: r2 mirror delta empty"
+            );
+            let (c3, s3) = drain_req(&mut st, &p, "r3", p3.clone(), 0);
+            assert_eq!(c3, 12, "{kind}: r3");
+            assert_eq!(
+                step_store_summary(&s3),
+                vec![(Some(0), Some(keys[2] as i64), vec![keys[3] as i64])],
+                "{kind}: r3 stores b3"
+            );
+            let (c4, s4) = drain_req(&mut st, &p, "r4", p4.clone(), 0);
+            assert_eq!(c4, 16, "{kind}: r4");
+            assert!(step_store_summary(&s4).is_empty(), "{kind}: r4 no store");
+            assert!(
+                s1.iter()
+                    .chain(&s2)
+                    .chain(&s3)
+                    .chain(&s4)
+                    .all(|s| s.spans.is_empty()),
+                "{kind}: no spans"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_lookup_all_main_group_configurations_unchanged() {
+        let keys = [11u64, 22, 33];
+        let two_main = || {
+            vec![
+                KvCacheGroup::full_attention(),
+                test_group("mla_attention", 0),
+            ]
+        };
+        for groups in [
+            vec![KvCacheGroup::full_attention()],
+            vec![test_group("mla_attention", 0)],
+            vec![test_group("sink_full_attention", 0)],
+            two_main(),
+        ] {
+            assert_eq!(
+                match_blocks_in_groups(3, &keys, Some(12), &groups, 4, None, |_| 0b11),
+                (3, false),
+                "all-main groups defer last-block rule and L3 to caller"
+            );
+        }
+        let seq: Vec<(Vec<u32>, u32, u32, u32)> = vec![
+            ((1..=13).collect(), 0, 0, 0),
+            ((1..=12).collect(), 1, 8, 8),
+            ((1..=13).collect(), 1, 12, 8),
+            ((1..=11).collect(), 1, 8, 8),
+            ((1..=12).chain(50..=57).collect(), 0, 12, 8),
+            ((1..=12).chain(50..=57).collect(), 1, 16, 16),
+        ];
+        for step in [None, Some(8)] {
+            for (tag, groups) in [
+                ("one_main", vec![KvCacheGroup::full_attention()]),
+                ("two_main", two_main()),
+            ] {
+                let mut probe = SyncProbe::new(bs4_groups(groups, step));
+                for (i, (p, max_new, s1, s8)) in seq.iter().enumerate() {
+                    let want = if step.is_some() { *s8 } else { *s1 };
+                    probe.check(&format!("r{i}"), p.clone(), *max_new, want, tag);
+                }
+            }
+        }
+        let one = base_params(4, 20, 5, 4);
+        let two = EngineParams {
+            kv_cache_groups: two_main(),
+            ..one.clone()
+        };
+        for seed in 0..20u64 {
+            let (t1, _) = run_prop("one_main", seed, &one, (16, 8, 300));
+            let (t2, _) = run_prop("two_main", seed, &two, (16, 8, 300));
+            assert_eq!(
+                (t1.deliveries, t1.outcomes, t1.preemptions, t1.passes),
+                (t2.deliveries, t2.outcomes, t2.preemptions, t2.passes),
+                "seed={seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_store_span_and_parent_start_at_first_computed_block() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                test_group("sliding_window", 4),
+            ],
+            ..Default::default()
+        };
+        let r1: Vec<u32> = (1..=16).collect();
+        let r2: Vec<u32> = (1..=8).chain(201..=208).collect();
+        let r3: Vec<u32> = r2.iter().copied().chain([209]).collect();
+        let k2 = Engine::block_keys(&r2, 4);
+        let mut st = SchedulerState::new();
+        let (_, _) = drain_req(&mut st, &p, "r1", r1, 0);
+        let (c2, s2) = drain_req(&mut st, &p, "r2", r2.clone(), 0);
+        assert_eq!(c2, 0);
+        assert_eq!(
+            step_store_summary(&s2),
+            vec![
+                (
+                    Some(0),
+                    Some(k2[1] as i64),
+                    vec![k2[2] as i64, k2[3] as i64]
+                ),
+                (Some(1), None, vec![k2[2] as i64, k2[3] as i64]),
+            ],
+            "sparse store anchors at first computed block (block 0, parent None)"
+        );
+        assert_eq!(s2[0].spans, vec![(1, r2)], "span covers from block 0");
+        let (c3, _) = drain_req(&mut st, &p, "r3", r3, 0);
+        assert_eq!(c3, 16);
+    }
+
+    #[test]
+    fn main_group_push_stored_splits_fresh_blocks_at_an_index_gap() {
+        let p = EngineParams {
+            block_size: 4,
+            ..Default::default()
+        };
+        let prompt: Vec<u32> = (1..=12).collect();
+        let keys = Engine::block_keys(&prompt, 4);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut st = SchedulerState::new();
+        for &k in &keys {
+            assert!(st.pool.register(k));
+        }
+        st.running.push(RunningReq {
+            request_id: "gap".to_string(),
+            events: tx,
+            seq_keys: keys.clone(),
+            seq_prompt: prompt,
+            seq_key: None,
+            cache_salt: None,
+            prompt_tokens: 12,
+            cached_tokens: 0,
+            computed: 12,
+            max_new: 0,
+            generated: 0,
+            resumed_output: 0,
+            output_ids: Vec::new(),
+            held: keys.clone(),
+            partial: false,
+            pending: Vec::new(),
+            rolling_hash: 0,
+            token_seed: 0,
+            choice: 0,
+            scheduling: Vec::new(),
+        });
+        let completed = vec![
+            Completed {
+                index: 0,
+                key: keys[0],
+                tokens: vec![1, 2, 3, 4],
+                fresh: true,
+            },
+            Completed {
+                index: 2,
+                key: keys[2],
+                tokens: vec![9, 10, 11, 12],
+                fresh: true,
+            },
+        ];
+        let (mut kv, mut spans, mut inserted) = (Vec::new(), Vec::new(), Vec::new());
+        st.push_stored(&mut kv, &mut spans, &mut inserted, 0, completed, &p);
+        let stores: Vec<_> = kv
+            .iter()
+            .filter_map(|e| match &e.data {
+                Some(common::kv_cache_event::Data::Stored(s)) => Some((
+                    s.parent_block_hash,
+                    s.blocks.iter().map(|b| b.block_hash).collect::<Vec<_>>(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stores,
+            vec![
+                (None, vec![keys[0] as i64]),
+                (Some(keys[1] as i64), vec![keys[2] as i64]),
+            ],
+            "fresh blocks separated by an index gap emit two stores under their own parents"
+        );
+        assert!(spans.is_empty());
+        assert_eq!(inserted, vec![keys[0], keys[2]]);
+    }
+
+    #[test]
+    fn hybrid_chunked_sparse_store_keeps_main_parent_without_sparse_bit() {
+        let p = EngineParams {
+            block_size: 4,
+            max_batched_tokens: 8,
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                test_group("sliding_window", 4),
+            ],
+            ..Default::default()
+        };
+        let prompt: Vec<u32> = (1..=16).collect();
+        let keys = Engine::block_keys(&prompt, 4);
+        let mut st = SchedulerState::new();
+        let (_, steps) = drain_req(&mut st, &p, "chunk", prompt, 0);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(
+            step_store_summary(&steps[..1]),
+            vec![(Some(0), None, vec![keys[0] as i64, keys[1] as i64])],
+            "chunk 1 stores b0..b1 in main group only"
+        );
+        assert_eq!(
+            step_store_summary(&steps[1..]),
+            vec![
+                (
+                    Some(0),
+                    Some(keys[1] as i64),
+                    vec![keys[2] as i64, keys[3] as i64]
+                ),
+                (
+                    Some(1),
+                    Some(keys[1] as i64),
+                    vec![keys[2] as i64, keys[3] as i64]
+                ),
+            ],
+            "chunk 2 sparse store keeps main parent k1 even though k1 lacks group 1 bit"
+        );
+    }
+
+    #[test]
+    fn step_inserted_lists_only_fresh_and_gained_keys_once_each() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                test_group("sliding_window", 8),
+                test_group("mamba", 0),
+            ],
+            ..Default::default()
+        };
+        let r1: Vec<u32> = (1..=24).collect();
+        let r2: Vec<u32> = (1..=12).chain(301..=304).collect();
+        let r3: Vec<u32> = r2.iter().copied().chain([305]).collect();
+        let r4: Vec<u32> = (1..=25).collect();
+        let k2 = Engine::block_keys(&r2, 4);
+        let mut st = SchedulerState::new();
+        let (_, _) = drain_req(&mut st, &p, "r1", r1, 0);
+        let (c2, s2) = drain_req(&mut st, &p, "r2", r2, 0);
+        assert_eq!(c2, 0);
+        assert_eq!(
+            s2[0].inserted,
+            vec![(k2[3], 0b111), (k2[1], 0b011), (k2[2], 0b111)],
+            "omits untouched b0 and lists fresh y3, g1-gained b1, and g1+g2-gained b2 once each"
+        );
+        let (c3, _) = drain_req(&mut st, &p, "r3", r3, 0);
+        let (c4, _) = drain_req(&mut st, &p, "r4", r4, 0);
+        assert_eq!((c3, c4), (16, 24));
+
+        let p_two = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                test_group("sliding_window", 4),
+            ],
+            ..Default::default()
+        };
+        let q1_prompt: Vec<u32> = (401..=416).collect();
+        let q2_prompt: Vec<u32> = (401..=408).collect();
+        let kq = Engine::block_keys(&q1_prompt, 4);
+        let mut st_two = SchedulerState::new();
+        let (q1, _rx1) = req("q1", q1_prompt, 0);
+        let (q2, _rx2) = req("q2", q2_prompt, 0);
+        st_two.enqueue(q1, &p_two);
+        st_two.enqueue(q2, &p_two);
+        let step = st_two.step(&p_two);
+        assert_eq!(
+            step.inserted,
+            vec![(kq[0], 0b11), (kq[1], 0b11), (kq[2], 0b11), (kq[3], 0b11),],
+            "two requests in one pass deduplicate fresh + gained keys"
+        );
     }
 
     #[test]
@@ -9413,6 +11016,191 @@ mod tests {
         assert_eq!(engine.fault_status().cold_shape_ms, 0);
     }
 
+    type GenRx = mpsc::UnboundedReceiver<GenEvent>;
+
+    fn linear_engine(prefill_tps: f64, decode_base_ms: f64) -> Engine {
+        Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps,
+                decode_base_ms,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn recv_event(rx: &mut GenRx) -> GenEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event within deadline")
+            .expect("stream open")
+    }
+
+    async fn drain_to_done(rx: &mut GenRx) -> (u32, &'static str) {
+        let mut tokens = 0u32;
+        loop {
+            match recv_event(rx).await {
+                GenEvent::Token { .. } => tokens += 1,
+                GenEvent::Done { finish_reason, .. } => return (tokens, finish_reason),
+            }
+        }
+    }
+
+    fn has_admitted(id: &str) -> bool {
+        records_since(0, usize::MAX)
+            .iter()
+            .any(|r| r.request_id == id)
+    }
+
+    fn submit_with(engine: &Engine, id: &str, prompt: Vec<u32>, max_new: u32) -> GenRx {
+        let (request, rx) = req(id, prompt, max_new);
+        engine.submit(request);
+        rx
+    }
+
+    async fn sleep_ms(ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+
+    async fn warm_idle(
+        decode_ms: f64,
+        id: &str,
+        prompt: Vec<u32>,
+        max_new: u32,
+    ) -> (Engine, LoadSnapshot) {
+        let engine = linear_engine(1600.0, decode_ms);
+        let mut rx = submit_with(&engine, id, prompt, max_new);
+        assert_eq!(drain_to_done(&mut rx).await, (max_new, "length"));
+        sleep_ms(7).await;
+        let snap = engine.load();
+        assert!(
+            snap.gen_throughput > 0.0 && (snap.num_running_reqs, snap.num_waiting_reqs) == (0, 0)
+        );
+        (engine, snap)
+    }
+
+    fn assert_same_gen_tp(before: f64, after: f64) {
+        assert_eq!(after.to_bits(), before.to_bits(), "{before} -> {after}");
+    }
+
+    async fn expect_token_at(rx: &mut GenRx, since: Instant, at_ms: u64) {
+        let ev = recv_event(rx).await;
+        assert!(matches!(ev, GenEvent::Token { .. }), "got {ev:?}");
+        assert_eq!(since.elapsed(), Duration::from_millis(at_ms));
+    }
+
+    async fn expect_done_at(rx: &mut GenRx, since: Instant, tokens: u32, at_ms: u64) {
+        assert_eq!(drain_to_done(rx).await, (tokens, "length"));
+        assert_eq!(since.elapsed(), Duration::from_millis(at_ms));
+    }
+
+    async fn expect_abort(rx: &mut GenRx, prompt: u32) {
+        let ev = recv_event(rx).await;
+        let ok = matches!(
+            ev,
+            GenEvent::Done { finish_reason: "abort", prompt_tokens, completion_tokens: 0, cached_tokens: 0, ref scheduling }
+                if prompt_tokens == prompt && scheduling.is_empty()
+        );
+        assert!(ok, "expected abort without admission, got {ev:?}");
+    }
+
+    async fn no_batch(kv: &mut KvEventStream, ms: u64) {
+        assert!(next_batch(kv, Duration::from_millis(ms)).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_shape_hold_abort_during_hold_still_computes_held_pass() {
+        let engine = linear_engine(1000.0, 13.0);
+        let mut kv = engine.subscribe_kv(0);
+        engine.fault_cold_shape_ms(130);
+        let t0 = Instant::now();
+        let mut rx = submit_with(&engine, "cold-pin-aborted", vec![5; 64], 3);
+        sleep_ms(45).await;
+        engine.abort("cold-pin-aborted".to_string());
+
+        let (_, finish_reason) = drain_to_done(&mut rx).await;
+        assert_eq!(finish_reason, "abort");
+        assert_eq!(t0.elapsed(), Duration::from_millis(194));
+        assert!(has_admitted("cold-pin-aborted"));
+        let batch = next_batch(&mut kv, Duration::from_secs(5))
+            .await
+            .expect("prompt blocks stored");
+        assert_eq!(batch.sequence_number, 1);
+        let stored_blocks: usize = batch
+            .events
+            .iter()
+            .filter_map(|e| match &e.data {
+                Some(common::kv_cache_event::Data::Stored(s)) => Some(s.blocks.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!((stored_blocks, engine.cache_len()), (4, 4));
+        sleep_ms(9).await;
+        let snap = engine.load();
+        assert_eq!(
+            (
+                snap.num_running_reqs,
+                snap.num_waiting_reqs,
+                snap.num_used_tokens
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(engine.in_flight(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_shape_hold_arrival_during_hold_waits_for_next_pass() {
+        async fn run_pair(second_delay_ms: u64) -> (Duration, Duration) {
+            let engine = linear_engine(1000.0, 19.0);
+            engine.fault_cold_shape_ms(120);
+            let t0 = Instant::now();
+            let mut rx1 = submit_with(&engine, "cold-pin-first", vec![30; 48], 2);
+            if second_delay_ms > 0 {
+                sleep_ms(second_delay_ms).await;
+            }
+            let mut rx2 = submit_with(&engine, "cold-pin-second", vec![31; 48], 3);
+            assert!(matches!(recv_event(&mut rx1).await, GenEvent::Token { .. }));
+            let first_at = t0.elapsed();
+            assert!(matches!(recv_event(&mut rx2).await, GenEvent::Token { .. }));
+            let second_at = t0.elapsed();
+            assert_eq!(drain_to_done(&mut rx1).await, (1, "length"));
+            assert_eq!(drain_to_done(&mut rx2).await, (2, "length"));
+            (first_at, second_at)
+        }
+
+        let control = run_pair(0).await;
+        let during_hold = run_pair(37).await;
+        assert_eq!(
+            control,
+            (Duration::from_millis(216), Duration::from_millis(216))
+        );
+        assert_eq!(
+            during_hold,
+            (Duration::from_millis(168), Duration::from_millis(235))
+        );
+        assert!(during_hold.1 > control.1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_shape_hold_pause_during_hold_takes_effect_after_held_pass() {
+        let engine = linear_engine(1000.0, 16.0);
+        engine.fault_cold_shape_ms(125);
+        let t0 = Instant::now();
+        let mut rx = submit_with(&engine, "cold-pin-paused", vec![51; 32], 2);
+        sleep_ms(43).await;
+        engine.pause();
+
+        expect_token_at(&mut rx, t0, 157).await;
+        sleep_ms(310).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "pause holds the next pass after the held pass"
+        );
+        let resumed = Instant::now();
+        engine.resume();
+        expect_done_at(&mut rx, resumed, 1, 16).await;
+    }
+
     #[test]
     fn pass_schedule_advances_deadlines_bounds_lag_and_restarts() {
         let t0 = Instant::now();
@@ -9812,6 +11600,188 @@ mod tests {
         assert_eq!(t_cold.elapsed(), ms(65));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn idle_stale_abort_runs_no_pass_and_keeps_throughput() {
+        let (engine, before) = warm_idle(13.0, "idle-stale-warm", vec![3; 32], 4).await;
+        let mut kv = engine.subscribe_kv(u64::MAX);
+
+        engine.abort("unknown-single".to_string());
+        sleep_ms(9).await;
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!(after, before);
+        no_batch(&mut kv, 21).await;
+
+        for id in ["unknown-a", "unknown-b", "unknown-c"] {
+            engine.abort(id.to_string());
+            sleep_ms(6).await;
+        }
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!((after, engine.in_flight()), (before, 0));
+        no_batch(&mut kv, 21).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_and_its_abort_queued_together_on_an_idle_engine_run_no_pass() {
+        let (engine, before) = warm_idle(13.0, "idle-pair-warm", vec![3; 32], 4).await;
+        let mut kv = engine.subscribe_kv(u64::MAX);
+        let mut rx = submit_with(&engine, "idle-pair-aborted", vec![4; 48], 3);
+        engine.abort("idle-pair-aborted".to_string());
+        expect_abort(&mut rx, 48).await;
+        sleep_ms(9).await;
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!((after, engine.in_flight()), (before, 0));
+        assert!(!has_admitted("idle-pair-aborted"));
+        no_batch(&mut kv, 21).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unpaused_abort_of_only_running_request_runs_no_empty_pass() {
+        async fn run_cancel(cancel_after: Option<usize>) -> LoadSnapshot {
+            let (engine, _) = warm_idle(19.0, "cancel-warm", vec![6; 32], 4).await;
+            let max_new = cancel_after.map_or(3, |_| 7);
+            let mut rx = submit_with(&engine, "cancel-only", vec![7; 48], max_new);
+            let mut tokens = 0usize;
+            loop {
+                match recv_event(&mut rx).await {
+                    GenEvent::Token { .. } => {
+                        tokens += 1;
+                        if cancel_after == Some(tokens) {
+                            engine.abort("cancel-only".to_string());
+                        }
+                    }
+                    GenEvent::Done { finish_reason, .. } => {
+                        assert_eq!(
+                            finish_reason,
+                            if cancel_after.is_some() {
+                                "abort"
+                            } else {
+                                "length"
+                            }
+                        );
+                        break;
+                    }
+                }
+            }
+            sleep_ms(11).await;
+            let snap = engine.load();
+            assert_eq!(
+                (
+                    snap.num_running_reqs,
+                    snap.num_waiting_reqs,
+                    engine.in_flight()
+                ),
+                (0, 0, 0)
+            );
+            snap
+        }
+
+        let control = run_cancel(None).await;
+        let cancelled = run_cancel(Some(2)).await;
+        assert_same_gen_tp(control.gen_throughput, cancelled.gen_throughput);
+        assert_eq!(cancelled, control);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_abort_of_only_waiting_request_skips_pass_on_resume() {
+        let (engine, before) = warm_idle(14.0, "paused-abort-warm", vec![5; 32], 4).await;
+
+        engine.pause();
+        let mut rx_cancelled = submit_with(&engine, "paused-abort-only", vec![7; 48], 3);
+        sleep_ms(8).await;
+        assert_eq!(engine.in_flight(), 1);
+        engine.abort("paused-abort-only".to_string());
+        expect_abort(&mut rx_cancelled, 48).await;
+        assert_eq!(engine.in_flight(), 0);
+
+        engine.resume();
+        sleep_ms(11).await;
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!((after, engine.output_silence()), (before, None));
+
+        let t_next = Instant::now();
+        let mut rx_next = submit_with(&engine, "paused-abort-after", vec![9; 64], 2);
+        expect_done_at(&mut rx_next, t_next, 2, 54).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_restart_publisher_answers_without_running_a_pass() {
+        let (engine, before) = warm_idle(15.0, "idle-restart-warm", vec![6; 32], 4).await;
+        let inc_before = engine.kv_incarnation();
+        assert_eq!(before.num_kv_batches, 1);
+
+        tokio::time::timeout(Duration::from_secs(5), engine.restart_publisher())
+            .await
+            .expect("restart_publisher answered");
+        sleep_ms(9).await;
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!(
+            after.cache_hit_rate.to_bits(),
+            before.cache_hit_rate.to_bits()
+        );
+        assert_eq!(after.num_kv_batches, 0);
+        assert_eq!((after.num_running_reqs, after.num_waiting_reqs), (0, 0));
+        assert_ne!(engine.kv_incarnation(), inc_before);
+        assert_eq!(engine.fault_status().restarts, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_reset_runs_pass_clears_cache_and_publishes_cleared() {
+        let (engine, _) = warm_idle(18.0, "idle-reset-warm", vec![8; 48], 2).await;
+        let mut kv = engine.subscribe_kv(1);
+        assert_eq!(engine.cache_len(), 3);
+
+        engine.reset();
+        let cleared = next_batch(&mut kv, Duration::from_secs(5))
+            .await
+            .expect("cleared batch");
+        assert_eq!(cleared.sequence_number, 2);
+        assert!(cleared
+            .events
+            .iter()
+            .any(|e| matches!(e.data, Some(common::kv_cache_event::Data::Cleared(_)))));
+        sleep_ms(9).await;
+        assert_eq!(
+            (engine.cache_len(), engine.load().num_cached_blocks),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_stale_abort_matches_control_passes_tokens_and_times() {
+        async fn trace(send_stale: bool) -> (Vec<(Duration, u32)>, Duration, LoadSnapshot) {
+            let engine = linear_engine(1600.0, 17.0);
+            let t0 = Instant::now();
+            let mut rx = submit_with(&engine, "busy-req", vec![11; 32], 5);
+            let mut tokens = Vec::new();
+            let done_at = loop {
+                match recv_event(&mut rx).await {
+                    GenEvent::Token { token_id, .. } => {
+                        tokens.push((t0.elapsed(), token_id));
+                        if send_stale && matches!(tokens.len(), 1 | 3) {
+                            engine.abort(format!("busy-unknown-{}", tokens.len()));
+                        }
+                    }
+                    GenEvent::Done { finish_reason, .. } => {
+                        assert_eq!(finish_reason, "length");
+                        break t0.elapsed();
+                    }
+                }
+            };
+            sleep_ms(7).await;
+            (tokens, done_at, engine.load())
+        }
+
+        let (control, with_stale) = (trace(false).await, trace(true).await);
+        assert_eq!((with_stale.0, with_stale.1), (control.0, control.1));
+        assert_same_gen_tp(control.2.gen_throughput, with_stale.2.gen_throughput);
+        assert_eq!(with_stale.2, control.2);
+    }
+
     #[tokio::test]
     async fn output_silence_is_none_while_idle_and_counts_from_the_dispatch() {
         let engine = live();
@@ -9990,6 +11960,400 @@ mod tests {
             (notice.sequence_number, notice.publisher_incarnation),
             (0, inc_b)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pass_publishes_state_before_delivering_events() {
+        #[derive(Clone, Copy, Debug)]
+        enum LockCase {
+            Mirror,
+            KvReplay,
+            Snapshot,
+            Release,
+        }
+
+        async fn run_case(case: LockCase, overhead_ms: f64) -> Option<String> {
+            let engine = Engine::spawn(EngineParams {
+                block_size: 16,
+                prefix_cache: true,
+                request_overhead_ms: overhead_ms,
+                timing: TimingModel::Linear {
+                    prefill_tps: 100_000.0,
+                    decode_base_ms: 0.5,
+                    decode_per_req_ms: 0.0,
+                },
+                ..EngineParams::default()
+            });
+
+            let stop_tick = Arc::new(AtomicBool::new(false));
+            // Prime `deliver` into `sleep_until` so a leaked `deliver_tx.send` does not
+            // park it in `run`'s unstealable LIFO slot; the ticker keeps another worker
+            // driving timers while `run` blocks on the held lock.
+            let (ticker, _prime_rx) = if overhead_ms > 0.0 {
+                let stop = Arc::clone(&stop_tick);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "ticker task is stopped and awaited before run_case returns"
+                )]
+                let task = tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                });
+                engine.pause();
+                let (prime, prime_rx) = req("pub-order-prime", vec![9], 1);
+                engine.submit(prime);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while engine.in_flight() < 1 {
+                    assert!(Instant::now() < deadline, "{case:?}: prime never queued");
+                    tokio::task::yield_now().await;
+                }
+                engine.resume();
+                while engine.in_flight() > 0 {
+                    assert!(Instant::now() < deadline, "{case:?}: prime never finished");
+                    tokio::task::yield_now().await;
+                }
+                (Some(task), Some(prime_rx))
+            } else {
+                (None, None)
+            };
+
+            engine.pause();
+            if matches!(case, LockCase::Snapshot) {
+                engine.fault_duplicate(1);
+            }
+            let kv_rx = engine.shared.kv_tx.subscribe();
+            let prompt: Vec<u32> = (1..=32).collect();
+            let (request, rx) = req(
+                &format!("pub-order-{case:?}-{overhead_ms}"),
+                prompt.clone(),
+                2,
+            );
+            engine.submit(request);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine.in_flight() < 1 {
+                assert!(Instant::now() < deadline, "{case:?}: request never queued");
+                tokio::task::yield_now().await;
+            }
+
+            let (locked_tx, locked_rx) = oneshot::channel();
+            let (resume_tx, resume_rx) = {
+                use std::sync::mpsc::channel;
+                channel()
+            };
+            let shared = Arc::clone(&engine.shared);
+            let holder_engine = engine.clone();
+            let holder = std::thread::spawn(move || {
+                use std::sync::TryLockError;
+
+                let (mut rx, mut kv_rx) = (rx, kv_rx);
+                let poll = |rx: &mut mpsc::UnboundedReceiver<GenEvent>,
+                            kv_rx: &mut broadcast::Receiver<Published>| {
+                    let _ = locked_tx.send(());
+                    let _ = resume_rx.recv();
+                    let mut leaked = [false; 4];
+                    let check = |rx: &mut mpsc::UnboundedReceiver<GenEvent>,
+                                 kv_rx: &mut broadcast::Receiver<Published>,
+                                 leaked: &mut [bool; 4]| {
+                        let mut replay_contended = false;
+                        if rx.try_recv().is_ok() {
+                            leaked[0] = true;
+                        }
+                        if matches!(case, LockCase::Snapshot) {
+                            if kv_rx.try_recv().is_ok()
+                                || shared.faults.duplicated_total.load(Ordering::Relaxed) > 0
+                            {
+                                leaked[1] = true;
+                            }
+                            match shared.kv_replay.try_lock() {
+                                Ok(buf) if !buf.is_empty() => leaked[2] = true,
+                                Ok(_) => {}
+                                Err(TryLockError::WouldBlock) => replay_contended = true,
+                                Err(TryLockError::Poisoned(p)) => {
+                                    if !p.into_inner().is_empty() {
+                                        leaked[2] = true;
+                                    }
+                                }
+                            }
+                        }
+                        if matches!(case, LockCase::KvReplay)
+                            && holder_engine.load().num_kv_batches > 0
+                        {
+                            leaked[3] = true;
+                        }
+                        match case {
+                            LockCase::Mirror => true,
+                            LockCase::KvReplay => holder_engine.cache_len() == 2,
+                            LockCase::Snapshot => {
+                                holder_engine.cache_len() == 2 && replay_contended
+                            }
+                            LockCase::Release => holder_engine.load().num_kv_batches == 1,
+                        }
+                    };
+                    let reach_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let mut reached = false;
+                    while std::time::Instant::now() < reach_deadline {
+                        reached = check(rx, kv_rx, &mut leaked);
+                        if reached || leaked.iter().any(|&v| v) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if reached && !leaked.iter().any(|&v| v) {
+                        let until = std::time::Instant::now() + Duration::from_millis(50);
+                        while std::time::Instant::now() < until {
+                            check(rx, kv_rx, &mut leaked);
+                            if leaked.iter().any(|&v| v) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        check(rx, kv_rx, &mut leaked);
+                    }
+                    (reached, leaked)
+                };
+                let (reached, leaked) = match case {
+                    LockCase::Mirror => {
+                        let _g = shared
+                            .cache_mirror
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner());
+                        poll(&mut rx, &mut kv_rx)
+                    }
+                    LockCase::KvReplay => {
+                        let _g = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
+                        poll(&mut rx, &mut kv_rx)
+                    }
+                    LockCase::Snapshot => {
+                        let _g = shared.snapshot.read().unwrap_or_else(|p| p.into_inner());
+                        poll(&mut rx, &mut kv_rx)
+                    }
+                    LockCase::Release => {
+                        let _g = shared
+                            .faults
+                            .swap_held
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        poll(&mut rx, &mut kv_rx)
+                    }
+                };
+                (reached, leaked, rx, kv_rx)
+            });
+
+            locked_rx.await.expect("holder locked");
+            engine.resume();
+            let _ = resume_tx.send(());
+
+            let (reached, [event_leaked, kv_leaked, replay_leaked, load_leaked], mut rx, mut kv_rx) =
+                tokio::task::spawn_blocking(move || holder.join().expect("holder thread"))
+                    .await
+                    .expect("join holder");
+            stop_tick.store(true, Ordering::Relaxed);
+            if let Some(task) = ticker {
+                let _ = task.await;
+            }
+            if event_leaked || kv_leaked || replay_leaked || load_leaked {
+                return Some(format!(
+                    "{case:?} overhead_ms={overhead_ms}: event_leaked={event_leaked} kv_leaked={kv_leaked} replay_leaked={replay_leaked} load_leaked={load_leaked}"
+                ));
+            }
+            if !reached {
+                return Some(format!(
+                    "{case:?} overhead_ms={overhead_ms}: pass did not reach the held lock within 5 s \
+                     (or, in Snapshot, reached it without holding kv_replay)"
+                ));
+            }
+
+            assert_eq!(drain_to_done(&mut rx).await, (2, "length"));
+            if matches!(case, LockCase::Snapshot) {
+                let item = tokio::time::timeout(Duration::from_secs(5), kv_rx.recv())
+                    .await
+                    .expect("post-release KV batch")
+                    .expect("broadcast open");
+                assert_eq!(item.batch.sequence_number, 1);
+                assert_eq!(engine.fault_status().duplicated_total, 1);
+            }
+            assert_eq!(engine.load().num_running_reqs, 0);
+            assert_eq!(engine.cache_len(), 2);
+            assert_eq!(engine.cached_tokens_for(&prompt).cached_tokens, 16);
+            None
+        }
+
+        let mut failures = Vec::new();
+        for overhead_ms in [0.0, 12.0] {
+            for case in [
+                LockCase::Snapshot,
+                LockCase::Mirror,
+                LockCase::KvReplay,
+                LockCase::Release,
+            ] {
+                if let Some(failure) = run_case(case, overhead_ms).await {
+                    failures.push(failure);
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "events or KV batch escaped before state publish: {failures:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reader_woken_by_done_sees_published_pass_state() {
+        let fast = EngineParams {
+            block_size: 16,
+            prefix_cache: true,
+            kv_capacity_tokens: 524_288,
+            timing: TimingModel::Linear {
+                prefill_tps: 100_000.0,
+                decode_base_ms: 0.2,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        };
+        let e_rec = Engine::spawn(fast.clone());
+        let e_pf = Engine::spawn(EngineParams {
+            timing: TimingModel::Polynomial {
+                prefill: [0.2, 0.001, 0.0],
+                decode: [0.2, 0.0, 0.0],
+            },
+            ..fast.clone()
+        });
+        let e_out = Engine::spawn(fast.clone());
+        let e_inf = Engine::spawn(fast.clone());
+        let e_all = Engine::spawn(fast);
+
+        let wait_done = |rx: &mut mpsc::UnboundedReceiver<GenEvent>| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match rx.try_recv() {
+                    Ok(GenEvent::Done { .. }) => return,
+                    Ok(GenEvent::Token { .. }) => {}
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        assert!(std::time::Instant::now() < deadline, "no Done within 5 s");
+                        std::thread::yield_now();
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => panic!("engine closed"),
+                }
+            }
+        };
+
+        tokio::task::spawn_blocking(move || {
+            for i in 0..150u32 {
+                let base = 60_000_000 + i * 64;
+                let id = format!("pub-rec-{i}");
+                let cursor = records().lock().unwrap_or_else(|p| p.into_inner()).0;
+                let (request, mut rx) = req(&id, (base..base + 48).collect(), 1);
+                e_rec.submit(request);
+                wait_done(&mut rx);
+                assert!(
+                    records_since(cursor, usize::MAX)
+                        .iter()
+                        .any(|r| r.request_id == id),
+                    "records iter {i}: admitted record missing at Done"
+                );
+            }
+
+            let mut prev_rate = None;
+            for i in 0..150u32 {
+                let base = 61_000_000 + i * 64;
+                let len = if i % 2 == 0 { 16 } else { 64 };
+                let (request, mut rx) =
+                    req(&format!("pub-pf-{i}"), (base..base + len).collect(), 1);
+                e_pf.submit(request);
+                wait_done(&mut rx);
+                let rate = e_pf.load().prefill_throughput;
+                assert!(
+                    rate.is_some() && rate != prev_rate,
+                    "prefill iter {i}: got {rate:?}, prev {prev_rate:?}"
+                );
+                prev_rate = rate;
+            }
+
+            for i in 0..150u32 {
+                let base = 62_000_000 + i * 64;
+                e_out.pause();
+                let (request, mut rx) =
+                    req(&format!("pub-out-{i}"), (base..base + 30).collect(), 1);
+                e_out.submit(request);
+                let admit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while e_out.in_flight() < 1 {
+                    assert!(
+                        std::time::Instant::now() < admit_deadline,
+                        "note_output iter {i}: request never queued within 5 s"
+                    );
+                    std::thread::yield_now();
+                }
+                e_out
+                    .shared
+                    .last_output_ms
+                    .store(u64::MAX, Ordering::SeqCst);
+                e_out.resume();
+                wait_done(&mut rx);
+                let after_ms = e_out.shared.last_output_ms.load(Ordering::Relaxed);
+                assert_ne!(
+                    after_ms,
+                    u64::MAX,
+                    "note_output iter {i}: clock not refreshed"
+                );
+            }
+
+            for i in 0..150u32 {
+                let base = 63_000_000 + i * 64;
+                let (request, mut rx) =
+                    req(&format!("pub-inf-{i}"), (base..base + 32).collect(), 1);
+                e_inf.submit(request);
+                wait_done(&mut rx);
+                assert_eq!(e_inf.in_flight(), 0, "in_flight iter {i}");
+                assert_eq!(e_inf.output_silence(), None, "output_silence iter {i}");
+            }
+
+            for i in 0..150u32 {
+                let base = 64_000_000 + i * 64;
+                let prompt: Vec<u32> = (base..base + 48).collect();
+                e_all.fault_drop(1);
+                let (request, mut rx) = req(&format!("pub-all-{i}"), prompt.clone(), 1);
+                e_all.submit(request);
+                wait_done(&mut rx);
+                let expected_blocks = (i as usize + 1) * 3;
+                let expected_seq = u64::from(i + 1);
+                let load = e_all.load();
+                assert_eq!(load.num_running_reqs, 0, "all iter {i}: num_running_reqs");
+                assert_eq!(
+                    load.num_cached_blocks, expected_blocks as i32,
+                    "all iter {i}: num_cached_blocks"
+                );
+                assert_eq!(
+                    load.num_kv_batches, expected_seq as i64,
+                    "all iter {i}: num_kv_batches"
+                );
+                assert_eq!(
+                    e_all.cache_len(),
+                    expected_blocks,
+                    "all iter {i}: cache_len"
+                );
+                assert_eq!(
+                    e_all.cached_tokens_for(&prompt).cached_tokens,
+                    32,
+                    "all iter {i}: cached_tokens_for"
+                );
+                assert_eq!(
+                    e_all.fault_status().dropped_total,
+                    expected_seq,
+                    "all iter {i}: dropped_total"
+                );
+                let seq = e_all
+                    .shared
+                    .kv_replay
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .back()
+                    .map(|b| b.sequence_number);
+                assert_eq!(seq, Some(expected_seq), "all iter {i}: kv_replay");
+            }
+        })
+        .await
+        .expect("reader checks");
     }
 
     #[tokio::test]
@@ -11315,6 +13679,9 @@ mod tests {
     const COV_ZERO_NEW: u16 = 1 << 6;
     const COV_PREEMPT: u16 = 1 << 7;
     const COV_EMPTY_PROMPT: u16 = 1 << 8;
+    const COV_GAINED: u16 = 1 << 9;
+    const COV_DECODE_DELAYED: u16 = 1 << 10;
+    const COV_LAST_TOKEN_BLOCK: u16 = 1 << 11;
 
     #[derive(Debug, PartialEq)]
     enum Delivered {
@@ -11590,6 +13957,11 @@ mod tests {
         let mut st = SchedulerState::new();
         let mut sets = vec![BTreeSet::<u64>::new(); p.kv_cache_groups.len().clamp(1, 8)];
         let mut mirror: KeyMap<u8> = KeyMap::default();
+        let mut storable_before_pass: KeySet = reqs
+            .iter()
+            .flat_map(|t| prompt_blocks(&t.prompt, bs as usize).0)
+            .collect();
+        let mut all_stored: KeySet = KeySet::default();
         let mut cutoff_withheld: HashMap<String, usize> = HashMap::new();
         let (mut seq, mut eid, mut passes, mut cov) = (0u64, 0u64, 0, 0u16);
         let (mut batches, mut deliveries) = (Vec::new(), Vec::new());
@@ -11696,8 +14068,19 @@ mod tests {
                 tx.send(ev)
                     .unwrap_or_else(|_| panic!("{ctx}: step sent to closed receiver"));
             }
+            let mut same_pass_blocks: Vec<(u64, bool)> = Vec::new();
             for t in &mut reqs {
                 let emitted = t.drain(pass, p, &mut cov, &mut deliveries, &ctx);
+                if p.prefix_cache
+                    && emitted == 1
+                    && (t.prompt.len() + t.tokens.len()).is_multiple_of(bs as usize)
+                {
+                    let mut seq_toks = t.prompt.clone();
+                    seq_toks.extend_from_slice(&t.tokens);
+                    if let Some(&key) = prompt_blocks(&seq_toks, bs as usize).0.last() {
+                        same_pass_blocks.push((key, t.done.is_none()));
+                    }
+                }
                 if hold_decoders && decoders_before.contains(&t.id) {
                     assert_eq!(
                         emitted, 0,
@@ -11725,6 +14108,7 @@ mod tests {
                     }
                 }
             }
+            let mut stored_in_pass: KeySet = KeySet::default();
             if let Some(b) = &step.batch {
                 assert!(
                     p.prefix_cache,
@@ -11732,7 +14116,7 @@ mod tests {
                 );
                 assert_eq!(b.sequence_number, seq + 1, "{ctx}: sequence_number jump");
                 seq = b.sequence_number;
-                for ev in &b.events {
+                for (ev_idx, ev) in b.events.iter().enumerate() {
                     assert!(
                         ev.event_id > eid,
                         "{ctx}: event_id {} did not rise above {eid}",
@@ -11756,9 +14140,33 @@ mod tests {
                         }
                         Some(common::kv_cache_event::Data::Stored(s)) => {
                             let g = s.group_idx.expect("group_idx") as usize;
-                            for blk in &s.blocks {
+                            if let Some((_, span)) = step.spans.iter().find(|(at, _)| *at == ev_idx)
+                            {
+                                let want: Vec<u32> = s
+                                    .blocks
+                                    .iter()
+                                    .flat_map(|blk| blk.token_ids.iter().copied())
+                                    .collect();
                                 assert!(
-                                    sets[g].insert(blk.block_hash as u64),
+                                    span.len().is_multiple_of(bs as usize)
+                                        && span.len() > want.len()
+                                        && span[span.len() - want.len()..] == want[..],
+                                    "{ctx}: span tail mismatch in g={g}"
+                                );
+                            }
+                            for blk in &s.blocks {
+                                let key = blk.block_hash as u64;
+                                stored_in_pass.insert(key);
+                                all_stored.insert(key);
+                                if !step.cleared
+                                    && main_idx != Some(g)
+                                    && mirror.contains_key(&key)
+                                    && !step.raw_evicted.contains(&key)
+                                {
+                                    cov |= COV_GAINED;
+                                }
+                                assert!(
+                                    sets[g].insert(key),
                                     "{ctx}: Stored duplicate hash {:#x} in g={g}",
                                     blk.block_hash
                                 );
@@ -11768,6 +14176,18 @@ mod tests {
                     }
                 }
                 batches.push((pass, b.sequence_number, b.events.clone()));
+            }
+            for (key, continues) in same_pass_blocks {
+                if !storable_before_pass.contains(&key) {
+                    cov |= COV_DECODE_DELAYED;
+                    assert!(
+                        !stored_in_pass.contains(&key),
+                        "{ctx}: Stored carried decode block {key:#x} in the pass that filled it"
+                    );
+                }
+                if continues {
+                    storable_before_pass.insert(key);
+                }
             }
             for &(k, _) in &step.inserted {
                 assert!(
@@ -11841,6 +14261,38 @@ mod tests {
             Some(0),
             "{end}: resident tokens non-zero at idle"
         );
+        if p.prefix_cache {
+            let mut legit: KeySet = KeySet::default();
+            for t in &reqs {
+                let take = if t.done == Some("length") {
+                    t.tokens.len().saturating_sub(1)
+                } else {
+                    t.tokens.len()
+                };
+                let mut seq_toks = t.prompt.clone();
+                seq_toks.extend_from_slice(&t.tokens[..take]);
+                legit.extend(prompt_blocks(&seq_toks, bs as usize).0);
+            }
+            for t in &reqs {
+                if t.done == Some("length")
+                    && !t.tokens.is_empty()
+                    && (t.prompt.len() + t.tokens.len()).is_multiple_of(bs as usize)
+                {
+                    let mut seq_toks = t.prompt.clone();
+                    seq_toks.extend_from_slice(&t.tokens);
+                    if let Some(&key) = prompt_blocks(&seq_toks, bs as usize).0.last() {
+                        if !legit.contains(&key) {
+                            cov |= COV_LAST_TOKEN_BLOCK;
+                            assert!(
+                                !all_stored.contains(&key) && !st.pool.refs.contains_key(&key),
+                                "{end}: finished {}'s last-token block {key:#x} was stored",
+                                t.id
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let outcomes = reqs
             .into_iter()
             .map(|t| {
@@ -11990,7 +14442,9 @@ mod tests {
             | COV_DROP
             | COV_ZERO_NEW
             | COV_PREEMPT
-            | COV_EMPTY_PROMPT;
+            | COV_EMPTY_PROMPT
+            | COV_DECODE_DELAYED
+            | COV_LAST_TOKEN_BLOCK;
         assert_eq!(all & want, want, "coverage {all:#b} missing {want:#b}");
     }
 
@@ -12091,7 +14545,7 @@ mod tests {
             ("window_only_1blk", win_only_1blk, (12, 8, 600)),
             ("window_mamba", win_mamba, (16, 8, 600)),
         ];
-        let want = COV_REMOVED | COV_CACHED;
+        let want = COV_REMOVED | COV_CACHED | COV_GAINED;
         for (name, p, shape) in &configs {
             let mut cov = 0u16;
             for seed in 0..200u64 {
@@ -12102,6 +14556,22 @@ mod tests {
                 want,
                 "{name}: multi-group coverage {cov:#b} missing {want:#b}"
             );
+        }
+        for (name, groups, want_w1) in [
+            ("window_only_w1", vec![sw(1)], 0),
+            (
+                "hybrid_w1",
+                vec![sw(1), KvCacheGroup::full_attention()],
+                COV_REMOVED,
+            ),
+        ] {
+            let p = EngineParams {
+                kv_cache_groups: groups,
+                ..base_params(4, 20, 5, 4)
+            };
+            let cov = (0..200u64).fold(0u16, |c, s| c | run_prop(name, s, &p, (12, 8, 600)).1);
+            assert_eq!(cov & COV_REMOVED, want_w1, "{name}: coverage {cov:#b}");
+            assert_eq!(cov & COV_CACHED, 0, "{name}: window of one must not hit");
         }
     }
 

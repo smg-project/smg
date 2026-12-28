@@ -22,10 +22,15 @@ use crate::{
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
     },
     labels::flat_labels,
+    settings::DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
     worker::EngineDial,
 };
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
+// Bounded below the 10 s `discover_metadata` step budget so a stalled optional probe falls into
+// the warning path without discarding already-fetched model and server labels.
+const REALTIME_CAPABILITIES_TIMEOUT: Duration =
+    Duration::from_secs(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(super) struct ServerInfo {
@@ -431,6 +436,45 @@ pub(super) async fn fetch_grpc_metadata_guarded(
             return Err(format!("Failed to fetch gRPC server info: {e}"));
         }
         Err(e) => warn!("Failed to fetch gRPC server info: {}", e),
+    }
+
+    let realtime = grpc_probe(
+        dial,
+        tokio::time::timeout(
+            REALTIME_CAPABILITIES_TIMEOUT,
+            connection.realtime_capabilities(),
+        ),
+    )
+    .await?;
+    match realtime {
+        Ok(Ok(Some(caps))) => match caps.encode_label() {
+            Ok(encoded) => {
+                labels.insert(
+                    crate::realtime::REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+                    encoded,
+                );
+            }
+            Err(error) if strict => {
+                return Err(format!("Invalid gRPC realtime capabilities: {error}"));
+            }
+            Err(error) => warn!(%error, "Ignoring invalid native realtime capabilities"),
+        },
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) if e.code() == tonic::Code::Unimplemented => {}
+        Ok(Err(e)) if strict => {
+            return Err(format!("Failed to fetch gRPC realtime capabilities: {e}"));
+        }
+        Ok(Err(e)) => warn!("Failed to fetch gRPC realtime capabilities: {}", e),
+        Err(_) if strict => {
+            return Err(format!(
+                "Failed to fetch gRPC realtime capabilities: timed out after {}s",
+                REALTIME_CAPABILITIES_TIMEOUT.as_secs()
+            ));
+        }
+        Err(_) => warn!(
+            "Failed to fetch gRPC realtime capabilities: timed out after {}s",
+            REALTIME_CAPABILITIES_TIMEOUT.as_secs()
+        ),
     }
 
     normalize_grpc_keys(&mut labels);

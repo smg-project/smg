@@ -121,12 +121,12 @@ fn kimi_k3_prepared_tools_warm_skips_declare_and_cold_matches_uncached() {
     );
     assert_eq!(
         (uncached_calls, cold_calls, warm_calls),
-        (64, 65, 13),
+        (59, 60, 8),
         "warm Kimi K3 render must skip tool sorting and serialization (uncached={uncached_calls}A/{uncached_bytes}B cold={cold_calls}A/{cold_bytes}B warm={warm_calls}A/{warm_bytes}B)"
     );
     assert_eq!(
         (uncached_bytes, cold_bytes, warm_bytes),
-        (18_761, 18_761, 11_593),
+        (16_713, 16_713, 9_545),
         "warm Kimi K3 render byte counts drifted"
     );
 

@@ -845,9 +845,12 @@ def test_async_device_copy_event_fences_reused_slot_before_rdma(monkeypatch, cap
 
     async def _run_late_gc_during_aclose():
         async def _drop_and_finish():
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
+            # Dropping the last reference finalizes this acyclic lease on CPython.
+            # A full heap collection can block the event loop past the close deadline.
+            lease_ref = weakref.ref(holder_lg[0]._smg_pool_lease)
             holder_lg.clear()
-            gc.collect()
+            assert lease_ref() is None
             await asyncio.sleep(0.015)
             assert engine_late_gc.deregister_calls == [], (
                 "slab must not deregister before late-GC'd copy completes"
@@ -2136,7 +2139,7 @@ def test_serve_native_closes_mooncake_staging_pool_on_shutdown(tmp_path, monkeyp
         task = asyncio.create_task(epd_encoder.serve_native(config, backend))
         try:
             ready = await asyncio.wait_for(evt_sock.recv_json(), timeout=2.0)
-            assert ready == {"ready": True}
+            assert ready == {"ready": True, "heartbeat": True}
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task

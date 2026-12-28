@@ -5,9 +5,9 @@
 //! Common to both (`ZmqEventPublisher` in vLLM's `distributed/kv_events.py`
 //! and SGLang's `disaggregation/kv_events.py`):
 //!
-//! - one PUB socket per worker; one multipart message per pass:
-//!   `[topic, sequence as u64 big-endian, msgpack payload]`, the sequence
-//!   counting from 0 per publisher;
+//! - one PUB (and optional replay ROUTER) per rank (a multi-rank gRPC worker with
+//!   `--grpc-dp-size > 1` binds one per rank); one multipart message per pass:
+//!   `[topic, sequence as u64 big-endian, msgpack payload]`, sequence from 0 per publisher;
 //! - the payload is the array-like `EventBatch` `[ts, events, rank]` with
 //!   tagged-map events (`type`);
 //! - optional replay on a ROUTER socket at `replay_port` (next port in stride-2,
@@ -34,11 +34,11 @@
 //! `cache_salt` if salted, and no medium, group or spec fields, one per radix node
 //! (here: per contiguous run of blocks a request completed); a `BlockRemoved`
 //! carries one node's hashes (here: one per evicted block); the batch's third
-//! slot (`attn_dp_rank`) names the rank of a ZMQ rank past rank 0 or of one
-//! of several ZMQ ranks of the process, as SGLang names it under attention
-//! DP, and is nil otherwise (a gRPC worker; a ZMQ rank 0 alone in its
-//! process, also as rank 0 of a group split over processes, which the
-//! process cannot tell from an engine of one rank); the publisher starts
+//! slot (`attn_dp_rank`) encodes the rank (including `0` for rank 0) for a
+//! multi-rank gRPC worker (`--grpc-dp-size > 1`), a ZMQ rank past rank 0, or
+//! one of several ZMQ ranks in the process (as under SGLang attention DP), and
+//! is nil for a single-rank gRPC worker (`--grpc-dp-size == 1`) or a standalone
+//! ZMQ rank 0 (also rank 0 of a group split over processes); the publisher starts
 //! with an `AllBlocksCleared` batch, as the scheduler does; replay replies
 //! are `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
@@ -52,7 +52,10 @@ use zeromq::{
 };
 
 mod bind;
+#[cfg(test)]
+pub(crate) use bind::alloc_non_ephemeral_port;
 pub use bind::{bind, bind_ephemeral, BoundPublisher};
+pub(crate) use bind::{close_all, is_loopback_handshake, KvPublisherGuard};
 
 use crate::engine::{unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published};
 
@@ -127,22 +130,45 @@ type OptCfg = Result<Option<KvZmqConfig>, String>;
 
 pub(crate) async fn bind_checked(p: &EngineParams, cfg: OptCfg) -> Result<Option<Bound>, String> {
     let Some(c) = cfg? else { return Ok(None) };
-    check_compat(p.prefix_cache, &p.kv_cache_groups, c.wire).map_err(|e| e.to_string())?;
+    check_params(p, c.wire)?;
     bind(&c).await.map(|b| Some((c, b)))
 }
 
-fn check_compat(prefix_cache: bool, g: &[KvCacheGroup], wire: Wire) -> io::Result<()> {
-    let msg = match (prefix_cache, KvCacheGroup::validate(g), wire, g.len() > 1) {
-        (false, _, _, _) => "KV-event publishing requires prefix caching".into(),
-        (_, Err(msg), _, _) => msg,
-        (_, _, Wire::Sglang, true) => "SGLang KV-event wire supports a single cache group".into(),
-        _ => return Ok(()),
+pub(crate) fn check_params(p: &EngineParams, wire: Wire) -> Result<(), String> {
+    check_compat(p.prefix_cache, p.block_size, &p.kv_cache_groups, wire).map_err(|e| e.to_string())
+}
+
+pub(crate) fn check_compat(
+    prefix_cache: bool,
+    block_size: u32,
+    groups: &[KvCacheGroup],
+    wire: Wire,
+) -> io::Result<()> {
+    let msg = if !prefix_cache {
+        "KV-event publishing requires prefix caching".into()
+    } else if block_size == 0 {
+        "--block-size must be at least 1".into()
+    } else if let Err(msg) = KvCacheGroup::validate(groups) {
+        msg
+    } else if wire == Wire::Sglang && !KvCacheGroup::is_single_main(groups) {
+        "SGLang KV-event wire supports a single main-attention cache group".into()
+    } else {
+        return Ok(());
     };
     Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
 }
 
-pub(crate) async fn run_logged<T>(e: Engine, (c, b): Bound, s: impl Future<Output = T>) {
-    let res = run_until(e, c, b, futures::FutureExt::map(s, |_| ())).await;
+pub(crate) type Sub = (
+    std::pin::Pin<Box<dyn futures::Stream<Item = Published> + Send>>,
+    u64,
+);
+
+pub(crate) fn subscribe(e: &Engine) -> Sub {
+    (e.subscribe_published(), e.fault_status().generation)
+}
+
+pub(crate) async fn run_logged(e: Engine, sub: Sub, b: Bound, s: impl Future<Output = ()>) {
+    let res = run_sub(e, sub, b, s).await;
     let _ = res.inspect_err(|err| tracing::error!("{err}"));
 }
 
@@ -150,7 +176,8 @@ pub(crate) async fn run_logged<T>(e: Engine, (c, b): Bound, s: impl Future<Outpu
 /// closes (for an unregistered `Engine::spawn`) or the future is dropped.
 pub async fn serve(engine: Engine, cfg: KvZmqConfig) {
     if let Ok(bound) = bind(&cfg).await.inspect_err(|e| tracing::error!("{e}")) {
-        run_logged(engine, (cfg, bound), std::future::pending::<()>()).await;
+        let res = run_on(engine, cfg, bound).await;
+        let _ = res.inspect_err(|e| tracing::error!("{e}"));
     }
 }
 
@@ -164,10 +191,21 @@ pub async fn run_on(engine: Engine, cfg: KvZmqConfig, bound: BoundPublisher) -> 
 pub async fn run_until(
     engine: Engine,
     cfg: KvZmqConfig,
-    mut bound: BoundPublisher,
+    bound: BoundPublisher,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    if let Err(e) = check_compat(engine.kv_enabled(), engine.kv_groups(), cfg.wire) {
+    let sub = subscribe(&engine);
+    run_sub(engine, sub, (cfg, bound), shutdown).await
+}
+
+async fn run_sub(
+    engine: Engine,
+    sub: Sub,
+    (cfg, mut bound): Bound,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let (on, bs, gs) = (engine.kv_enabled(), engine.block_size(), engine.kv_groups());
+    if let Err(e) = check_compat(on, bs, gs, cfg.wire) {
         bound.close().await;
         return Err(e);
     }
@@ -179,10 +217,13 @@ pub async fn run_until(
         bound.replay_endpoint().unwrap_or("off"),
         cfg.topic
     );
+    // Release this handle so an unregistered engine (`Engine::spawn`) closes `events` once its
+    // caller drops it; a fleet engine never closes, so `shutdown` is what ends a rank's loop.
+    drop(engine);
     tokio::select! {
         biased;
         () = shutdown => {}
-        () = run(engine, cfg, &mut bound.2 .0, &mut bound.2 .1) => {}
+        () = run(sub, cfg, &mut bound.publisher, &mut bound.replay) => {}
     }
     // Synchronously unbind TCP listeners so immediate fixed-port restarts do not race.
     bound.close().await;
@@ -190,22 +231,17 @@ pub async fn run_until(
 }
 
 async fn run(
-    engine: Engine,
+    (mut events, mut generation): Sub,
     cfg: KvZmqConfig,
     publisher: &mut PubSocket,
     replay: &mut Option<RouterSocket>,
 ) {
-    let mut events = engine.subscribe_published();
     let mut state = Publisher::new(
         cfg.topic.into_bytes(),
         cfg.buffer_steps,
         cfg.dp_rank,
         cfg.wire,
     );
-    let mut generation = engine.fault_status().generation;
-    // Release this handle so an unregistered engine (`Engine::spawn`) closes `events` once its
-    // caller drops it; a fleet engine never closes, so `shutdown` is what ends a rank's loop.
-    drop(engine);
     if cfg.wire == Wire::Sglang {
         // SGLang's scheduler clears its cache at startup and says so.
         let message = state.publish(&startup_cleared(), &[]);
@@ -245,13 +281,18 @@ async fn run(
     }
 }
 
-async fn forward(s: &mut Publisher, g: &mut u64, p: &mut PubSocket, item: &Published) {
-    if item.generation != *g {
-        *g = item.generation;
-        s.restart();
+async fn forward(
+    state: &mut Publisher,
+    generation: &mut u64,
+    publisher: &mut PubSocket,
+    item: &Published,
+) {
+    if item.generation != *generation {
+        *generation = item.generation;
+        state.restart();
     }
-    for msg in s.released(item) {
-        let res = p.send(msg).await;
+    for msg in state.released(item) {
+        let res = publisher.send(msg).await;
         let _ = res.inspect_err(|e| tracing::warn!("kv-events publish failed: {e}"));
     }
 }
@@ -742,42 +783,6 @@ fn write_cleared(buf: &mut Vec<u8>) {
     msgpack::map_head(buf, 1);
     msgpack::string(buf, "type");
     msgpack::string(buf, "AllBlocksCleared");
-}
-
-#[cfg(test)]
-pub(crate) fn alloc_non_ephemeral_port(span: u16) -> u16 {
-    use std::sync::{
-        atomic::{AtomicU32, Ordering},
-        OnceLock,
-    };
-
-    const BASE: u16 = 20_000;
-    const WIDTH: u16 = 10_000;
-    assert!(span > 0 && span <= WIDTH);
-    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
-    let cursor = NEXT.get_or_init(|| {
-        let seed = (std::process::id().wrapping_mul(2_654_435_761) >> 16) % u32::from(WIDTH);
-        AtomicU32::new(seed)
-    });
-    for _ in 0..WIDTH {
-        let off =
-            u16::try_from(cursor.fetch_add(u32::from(span), Ordering::Relaxed) % u32::from(WIDTH))
-                .expect("offset fits in u16");
-        if off > WIDTH - span {
-            continue;
-        }
-        let base = BASE + off;
-        let probed: Option<Vec<_>> = (0..span)
-            .map(|d| std::net::TcpListener::bind(("127.0.0.1", base + d)).ok())
-            .collect();
-        if probed.is_some() {
-            return base;
-        }
-    }
-    panic!(
-        "no free non-ephemeral port span of {span} in {BASE}..{}",
-        BASE + WIDTH
-    );
 }
 
 #[cfg(test)]
@@ -2064,6 +2069,361 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join("\n")
+        );
+    }
+
+    type RelayedWindowStore = (Option<i64>, Vec<(u64, Vec<u32>)>);
+
+    fn relay_window_only_sequence(
+        p: &EngineParams,
+        requests: &[(&str, Vec<u32>, u32)],
+        check_parents: bool,
+    ) -> (Vec<u32>, Vec<Vec<RelayedWindowStore>>) {
+        use std::collections::BTreeSet;
+        let out = crate::engine::step_sequence_for_test(p, requests);
+        let mut relay = Normalizer::new();
+        let mut published: BTreeSet<(Option<u32>, i64)> = BTreeSet::new();
+        let (mut seq, mut eid) = (0u64, 0u64);
+        let mut cached = Vec::with_capacity(out.len());
+        let mut relayed_per_req = Vec::with_capacity(out.len());
+        for ((id, _, _), (c, batches)) in requests.iter().zip(out) {
+            cached.push(c);
+            let mut req_stores = Vec::new();
+            for (batch, spans) in &batches {
+                seq += 1;
+                let bytes = encode_batch(batch, Some(0), Wire::Vllm, spans);
+                let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+                let norm = relay.normalize_batch(wire, seq, &mut eid);
+                assert_eq!(relay.counts().dropped, [0; 9], "{id}: relay dropped");
+                assert_eq!(norm.events.len(), batch.events.len(), "{id}: event count");
+                for (eng_ev, rel_ev) in batch.events.iter().zip(&norm.events) {
+                    match (&eng_ev.data, &rel_ev.data) {
+                        (
+                            Some(common::kv_cache_event::Data::Stored(eng)),
+                            Some(common::kv_cache_event::Data::Stored(rel)),
+                        ) => {
+                            if check_parents {
+                                if let Some(parent) = rel.parent_block_hash {
+                                    assert!(
+                                        published.contains(&(rel.group_idx, parent)),
+                                        "{id}: unpublished parent {parent:#x} in {:?}",
+                                        rel.group_idx
+                                    );
+                                }
+                            }
+                            let got: Vec<(u64, Vec<u32>)> = rel
+                                .blocks
+                                .iter()
+                                .map(|b| (b.block_hash as u64, b.token_ids.clone()))
+                                .collect();
+                            let want: Vec<(u64, Vec<u32>)> = eng
+                                .blocks
+                                .iter()
+                                .map(|b| (b.block_hash as u64, b.token_ids.clone()))
+                                .collect();
+                            assert_eq!(got, want, "{id}: relay tail pairing");
+                            for b in &rel.blocks {
+                                assert!(
+                                    published.insert((rel.group_idx, b.block_hash)),
+                                    "{id}: duplicate relayed store {:#x}",
+                                    b.block_hash
+                                );
+                            }
+                            req_stores.push((rel.parent_block_hash, got));
+                        }
+                        (_, Some(common::kv_cache_event::Data::Removed(rel))) => {
+                            for &h in &rel.block_hashes {
+                                assert!(published.remove(&(rel.group_idx, h)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            relayed_per_req.push(req_stores);
+        }
+        (cached, relayed_per_req)
+    }
+
+    #[test]
+    fn vllm_window_only_decode_then_extend_relays_with_published_parents() {
+        let decode_out = vec![201, 202, 203, 204];
+        let p1: Vec<u32> = (1..=8).collect();
+        let p2: Vec<u32> = (1..=8)
+            .chain(decode_out.iter().copied())
+            .chain(50..=53)
+            .collect();
+        let p3: Vec<u32> = p2.iter().copied().chain([99]).collect();
+        let keys = Engine::block_keys(&p2, 4);
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![KvCacheGroup {
+                kind: "sliding_window".to_string(),
+                sliding_window: 4,
+            }],
+            output_prefix: decode_out,
+            ..EngineParams::default()
+        };
+        let (cached, stores) =
+            relay_window_only_sequence(&p, &[("r1", p1, 4), ("r2", p2, 0), ("r3", p3, 0)], true);
+        assert_eq!(cached, vec![0, 8, 16]);
+        assert_eq!(
+            stores[0],
+            vec![(
+                None,
+                vec![(keys[0], vec![1, 2, 3, 4]), (keys[1], vec![5, 6, 7, 8])]
+            )]
+        );
+        assert_eq!(
+            stores[1],
+            vec![(
+                Some(keys[1] as i64),
+                vec![
+                    (keys[2], vec![201, 202, 203, 204]),
+                    (keys[3], vec![50, 51, 52, 53]),
+                ]
+            )]
+        );
+        assert!(stores[2].is_empty());
+    }
+
+    #[test]
+    fn vllm_wire_relays_decode_blocks_one_pass_later_and_omits_last_token_block() {
+        let out = vec![201, 202, 203, 204, 205, 206];
+        let p1: Vec<u32> = (10..16).collect();
+        let p2: Vec<u32> = p1
+            .iter()
+            .copied()
+            .chain(out.iter().copied())
+            .chain([301])
+            .collect();
+        let keys = Engine::block_keys(&p2, 4);
+        let params = EngineParams {
+            block_size: 4,
+            output_prefix: out,
+            ..EngineParams::default()
+        };
+        let seq_passes =
+            crate::engine::step_passes_for_test(&params, &[("t1", p1, 6), ("t2", p2, 0)]);
+        assert_eq!(seq_passes[0].0, 0);
+        assert_eq!(seq_passes[1].0, 8, "turn 2 misses t1's last-token block k2");
+
+        let (mut relay, mut seq, mut eid) = (Normalizer::new(), 0u64, 0u64);
+        let mut published: std::collections::BTreeSet<(Option<u32>, i64)> =
+            std::collections::BTreeSet::new();
+        let mut relay_passes =
+            |passes: &[Option<(common::KvEventBatch, crate::engine::StepSpans)>]| {
+                passes
+                    .iter()
+                    .map(|slot| {
+                        let Some((batch, spans)) = slot else {
+                            return Vec::new();
+                        };
+                        seq += 1;
+                        let bytes = encode_batch(batch, Some(0), Wire::Vllm, spans);
+                        let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+                        let norm = relay.normalize_batch(wire, seq, &mut eid);
+                        assert_eq!(relay.counts().dropped, [0; 9]);
+                        let mut out_stores = Vec::new();
+                        for ev in norm.events {
+                            if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                                if let Some(parent) = s.parent_block_hash {
+                                    assert!(published.contains(&(s.group_idx, parent)));
+                                }
+                                let blocks: Vec<(u64, Vec<u32>)> = s
+                                    .blocks
+                                    .iter()
+                                    .map(|b| {
+                                        assert!(published.insert((s.group_idx, b.block_hash)));
+                                        (b.block_hash as u64, b.token_ids.clone())
+                                    })
+                                    .collect();
+                                out_stores.push((s.parent_block_hash, blocks));
+                            }
+                        }
+                        out_stores
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+        let t1_relayed = relay_passes(&seq_passes[0].1);
+        assert_eq!(
+            t1_relayed,
+            vec![
+                vec![(None, vec![(keys[0], vec![10, 11, 12, 13])])],
+                vec![],
+                vec![(
+                    Some(keys[0] as i64),
+                    vec![(keys[1], vec![14, 15, 201, 202])]
+                )],
+                vec![],
+                vec![],
+                vec![],
+            ],
+            "k1 relayed on pass 3 (one pass after token 202) and last-token k2 never relayed"
+        );
+        let t2_relayed = relay_passes(&seq_passes[1].1);
+        assert_eq!(
+            t2_relayed,
+            vec![vec![(
+                Some(keys[1] as i64),
+                vec![(keys[2], vec![203, 204, 205, 206])]
+            )]]
+        );
+    }
+
+    #[test]
+    fn vllm_window_only_chunked_store_keeps_its_unretained_predecessor() {
+        let p = EngineParams {
+            block_size: 4,
+            max_batched_tokens: 8,
+            kv_cache_groups: vec![KvCacheGroup {
+                kind: "sliding_window".to_string(),
+                sliding_window: 4,
+            }],
+            ..EngineParams::default()
+        };
+        let p_chunk: Vec<u32> = (601..=616).collect();
+        let k_chunk = Engine::block_keys(&p_chunk, 4);
+        let (_, c_stores) = relay_window_only_sequence(&p, &[("chunk", p_chunk, 0)], false);
+        assert_eq!(
+            c_stores[0],
+            vec![(
+                Some(k_chunk[1] as i64),
+                vec![
+                    (k_chunk[2], vec![609, 610, 611, 612]),
+                    (k_chunk[3], vec![613, 614, 615, 616]),
+                ]
+            )],
+            "chunked window-only store keeps sequence predecessor k1 as vLLM cache_full_blocks does"
+        );
+    }
+
+    #[test]
+    fn vllm_window_mamba_chunked_salted_store_keeps_parent_and_inherits_salt() {
+        let p = EngineParams {
+            block_size: 4,
+            max_batched_tokens: 4,
+            kv_cache_groups: vec![
+                KvCacheGroup {
+                    kind: "sliding_window".to_string(),
+                    sliding_window: 8,
+                },
+                KvCacheGroup {
+                    kind: "mamba".to_string(),
+                    sliding_window: 0,
+                },
+            ],
+            ..EngineParams::default()
+        };
+        let batches = crate::engine::step_batches_for_test(
+            &p,
+            (701..=712).collect(),
+            0,
+            Some("tenant-s".to_string()),
+        );
+        let (mut relay, mut eid) = (Normalizer::new(), 0u64);
+        let mut relayed = Vec::new();
+        for (seq, (batch, spans)) in batches.iter().enumerate() {
+            let bytes = encode_batch(batch, Some(0), Wire::Vllm, spans);
+            let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+            let norm = relay.normalize_batch(wire, seq as u64 + 1, &mut eid);
+            assert_eq!(relay.counts().dropped, [0; 9]);
+            for ev in norm.events {
+                if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                    relayed.push((
+                        s.group_idx,
+                        s.parent_block_hash,
+                        s.cache_salt,
+                        s.blocks
+                            .iter()
+                            .map(|b| (b.block_hash, b.token_ids.clone()))
+                            .collect::<Vec<_>>(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(relayed.len(), 5, "b0(g0), b1(g0,g1), b2(g0,g1)");
+        let h0 = relayed[0].3[0].0;
+        let h1 = relayed[1].3[0].0;
+        let h2 = relayed[3].3[0].0;
+        assert_ne!(h0, h1);
+        assert_ne!(h1, h2);
+        let want_groups = [Some(0), Some(0), Some(1), Some(0), Some(1)];
+        let want_parents = [None, Some(h0), Some(h0), Some(h1), Some(h1)];
+        let want_hashes = [h0, h1, h1, h2, h2];
+        let want_tokens: &[&[u32]] = &[
+            &[701, 702, 703, 704],
+            &[705, 706, 707, 708],
+            &[705, 706, 707, 708],
+            &[709, 710, 711, 712],
+            &[709, 710, 711, 712],
+        ];
+        for (i, ((group, parent, salt, blocks), (((&wg, &wp), &wh), &wt))) in relayed
+            .iter()
+            .zip(
+                want_groups
+                    .iter()
+                    .zip(&want_parents)
+                    .zip(&want_hashes)
+                    .zip(want_tokens),
+            )
+            .enumerate()
+        {
+            assert_eq!(*group, wg, "store {i} group");
+            assert_eq!(*parent, wp, "store {i} parent");
+            assert_eq!(salt.as_deref(), Some("tenant-s"), "store {i} salt");
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].0, wh, "store {i} hash");
+            assert_eq!(blocks[0].1.as_slice(), wt, "store {i} tokens");
+        }
+    }
+
+    #[test]
+    fn vllm_sparse_store_splits_around_already_held_middle_block() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![KvCacheGroup {
+                kind: "sliding_window".to_string(),
+                sliding_window: 8,
+            }],
+            ..EngineParams::default()
+        };
+        let r1_a: Vec<u32> = (1..=8).chain(201..=208).collect();
+        let r2_a: Vec<u32> = (1..=8).chain(301..=304).collect();
+        let r3_a: Vec<u32> = r2_a.iter().copied().chain([305]).collect();
+        let ka = Engine::block_keys(&r2_a, 4);
+        let (cached_a, stores_a) = relay_window_only_sequence(
+            &p,
+            &[("r1a", r1_a, 0), ("r2a", r2_a, 0), ("r3a", r3_a, 0)],
+            true,
+        );
+        assert_eq!(cached_a[1], 0);
+        assert_eq!(cached_a[2], 12);
+        assert_eq!(
+            stores_a[1],
+            vec![
+                (None, vec![(ka[0], vec![1, 2, 3, 4])]),
+                (Some(ka[1] as i64), vec![(ka[2], vec![301, 302, 303, 304])]),
+            ]
+        );
+
+        let r1_b: Vec<u32> = (11..=22).chain(401..=408).collect();
+        let r2_b: Vec<u32> = (11..=22).chain(501..=504).collect();
+        let r3_b: Vec<u32> = r2_b.iter().copied().chain([505]).collect();
+        let kb = Engine::block_keys(&r2_b, 4);
+        let (cached_b, stores_b) = relay_window_only_sequence(
+            &p,
+            &[("r1b", r1_b, 0), ("r2b", r2_b, 0), ("r3b", r3_b, 0)],
+            true,
+        );
+        assert_eq!(cached_b[2], 16);
+        assert_eq!(
+            stores_b[1],
+            vec![
+                (None, vec![(kb[1], vec![15, 16, 17, 18])]),
+                (Some(kb[2] as i64), vec![(kb[3], vec![501, 502, 503, 504])]),
+            ]
         );
     }
 

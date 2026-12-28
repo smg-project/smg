@@ -112,6 +112,8 @@ pub(crate) const KV_EVENT_RESYNCS_TOTAL: &str = "smg_kv_event_resyncs_total";
 pub(crate) const KV_EVENT_GAPS_TOTAL: &str = "smg_kv_event_gaps_total";
 pub(crate) const KV_EVENT_MISSED_BATCHES_TOTAL: &str = "smg_kv_event_missed_batches_total";
 pub(crate) const KV_EVENT_STREAM_ERRORS_TOTAL: &str = "smg_kv_event_stream_errors_total";
+pub(crate) const KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL: &str =
+    "smg_kv_event_subscription_failures_total";
 pub(crate) const KV_EVENT_DEGRADED_RANKS: &str = "smg_kv_event_degraded_ranks";
 pub(crate) const KV_EVENTS_UNAVAILABLE: &str = "smg_kv_events_unavailable";
 
@@ -298,7 +300,7 @@ impl HeldKv {
             ),
             (
                 KV_EVENT_DEGRADED_RANKS,
-                "KV event ranks whose index may be stale after an unreplayed gap, by worker",
+                "KV event ranks whose index may be stale after an unreplayed gap or a partial relay snapshot, or, on the controller, whose row the model's KV index refused, by worker",
             ),
             (
                 KV_EVENTS_UNAVAILABLE,
@@ -311,7 +313,7 @@ impl HeldKv {
         let counters = [
             (
                 KV_EVENT_BATCHES_TOTAL,
-                "KV event batches by worker and disposition (applied, stale, snapshot, load_only, other_rank, not_indexed: a batch of events on a stream opened for load records alone, or one whose rank fits no rank)",
+                "KV event batches by worker and disposition (applied, stale, snapshot, load_only, other_rank, not_indexed: a batch of events on a stream opened for load records alone, one whose rank fits no rank, or, on the controller, one for a row the model's KV index refused)",
             ),
             (
                 KV_EVENT_RESYNCS_TOTAL,
@@ -329,6 +331,10 @@ impl HeldKv {
                 KV_EVENT_STREAM_ERRORS_TOTAL,
                 "KV event streams that failed after connecting, by worker and error (the gRPC status code: out_of_range, unavailable, data_loss, ...)",
             ),
+            (
+                KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL,
+                "KV event subscription failures by worker and reason: a failed task (panic, join_error) or a row the model's KV index refused (intern_failed); a refused retry counts again",
+            ),
         ];
         for (name, description) in counters {
             recorder.describe_counter(KeyName::from_const_str(name), None, description.into());
@@ -344,7 +350,7 @@ impl HeldKv {
                 .register_counter(&Key::from_parts(name, labels), &metadata)
                 .absolute(value);
         };
-        let lanes = self.objects.kv_tables().map(|tables| {
+        let rows = self.objects.kv_tables().map(|tables| {
             let mut entries = BTreeMap::<Label, usize>::new();
             for (model, count) in tables.index_entries() {
                 let label = literal_label("model", intern_model_label(&model));
@@ -353,15 +359,21 @@ impl HeldKv {
             for (model, count) in entries {
                 set_gauge(KV_INDEX_ENTRIES, vec![model], count as f64);
             }
-            tables.lane_metrics()
+            // The refusals first: a row that takes a lane between the reads shows its lane.
+            let refused = tables.refused_rows();
+            (tables.lane_metrics(), refused)
         });
         for (id, worker) in self.objects.registry().get_all_with_ids() {
-            let lane = lanes.as_ref().and_then(|lanes| {
-                let standing = self.objects.standing_of(&id, &worker)?;
-                lanes.get(&standing.row).copied()
+            let of_row = rows.as_ref().and_then(|(lanes, refused)| {
+                let row = self.objects.standing_of(&id, &worker)?.row;
+                let (stands, refusals) = refused.get(&row).copied().unwrap_or_default();
+                let lane = lanes.get(&row).copied();
+                let lane = lane.or_else(|| stands.then_some((0, true)));
+                Some((lane, refusals))
             });
+            let (lane, refusals) = of_row.unwrap_or_default();
             let totals = worker.runtime_state().and_then(|rt| rt.kv_event_totals());
-            if lane.is_none() && totals.is_none() {
+            if lane.is_none() && refusals == 0 && totals.is_none() {
                 continue;
             }
             let address = worker_label(&id, worker.as_ref());
@@ -371,6 +383,16 @@ impl HeldKv {
                     KV_EVENT_DEGRADED_RANKS,
                     vec![address.clone()],
                     f64::from(u8::from(degraded)),
+                );
+            }
+            if refusals > 0 {
+                set_counter(
+                    KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL,
+                    vec![
+                        address.clone(),
+                        Label::from_static_parts("reason", "intern_failed"),
+                    ],
+                    refusals,
                 );
             }
             let Some(totals) = totals else {
