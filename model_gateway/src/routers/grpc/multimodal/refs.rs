@@ -452,20 +452,29 @@ pub(crate) fn models_without_media_processing(
         .collect()
 }
 
-fn worker_media_ref_schemes(worker: &dyn Worker) -> HashSet<String> {
+fn worker_media_ref_schemes(worker: &dyn Worker) -> impl Iterator<Item = &str> + Clone {
     worker
         .metadata()
         .spec
         .labels
         .get(MM_MEDIA_REF_SCHEMES_LABEL)
-        .map(|value| {
-            value
-                .split(',')
-                .map(|scheme| scheme.trim().to_ascii_lowercase())
-                .filter(|scheme| !scheme.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|scheme| !scheme.is_empty())
+}
+
+/// A worker that states no schemes refuses none.
+pub(crate) fn takes_schemes(worker: &dyn Worker, schemes: &[impl AsRef<str>]) -> bool {
+    let stated = worker_media_ref_schemes(worker);
+    let states = |scheme: &str| stated.clone().any(|own| own.eq_ignore_ascii_case(scheme));
+    stated.clone().next().is_none() || schemes.iter().all(|scheme| states(scheme.as_ref()))
+}
+
+/// Each URL scheme of the plan's references once.
+pub(crate) fn ref_schemes(plan: &MediaPlan) -> Vec<String> {
+    let schemes: BTreeSet<_> = plan.parts().iter().filter_map(part_scheme).collect();
+    schemes.into_iter().collect()
 }
 
 fn ensure_worker_expandable(
@@ -773,34 +782,15 @@ pub(crate) fn ensure_selection_supports_media_refs(
             return Err(MmRefsError::PipelineTakesNoAudio);
         }
     }
-    let mut accepted: Option<HashSet<String>> = None;
-    for worker in &workers {
-        let schemes = worker_media_ref_schemes(*worker);
-        if schemes.is_empty() {
-            continue;
-        }
-        accepted = Some(match accepted {
-            Some(current) => current.intersection(&schemes).cloned().collect(),
-            None => schemes,
-        });
-    }
-    let Some(accepted) = accepted else {
+    let taken = |scheme: &String| workers.iter().all(|w| takes_schemes(*w, &[scheme]));
+    let mut schemes = plan.parts().iter().filter_map(part_scheme);
+    let Some(scheme) = schemes.find(|scheme| !taken(scheme)) else {
         return Ok(());
     };
-    for part in plan.parts() {
-        let Some(scheme) = part_scheme(part) else {
-            continue;
-        };
-        if !accepted.contains(&scheme) {
-            let mut accepted: Vec<_> = accepted.into_iter().collect();
-            accepted.sort();
-            return Err(MmRefsError::SchemeNotAccepted {
-                scheme,
-                accepted: accepted.join(","),
-            });
-        }
-    }
-    Ok(())
+    let stated = workers.iter().copied().flat_map(worker_media_ref_schemes);
+    let accepted: BTreeSet<_> = stated.map(str::to_ascii_lowercase).filter(taken).collect();
+    let accepted = Vec::from_iter(accepted).join(",");
+    Err(MmRefsError::SchemeNotAccepted { scheme, accepted })
 }
 
 fn part_scheme(part: &MediaContentPart) -> Option<String> {

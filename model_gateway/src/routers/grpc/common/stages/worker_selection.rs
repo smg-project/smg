@@ -544,7 +544,7 @@ struct SelectionInputs<'a> {
     needs_vision: bool,
     language_model_reads_grids: bool,
     context_requirements: ContextRequirements,
-    demand: PairDemands,
+    demand: PairDemands<'a>,
     text: Option<&'a str>,
     ids: &'a [u32],
     headers: Option<&'a HeaderMap>,
@@ -765,6 +765,7 @@ impl<'a> SelectionInputs<'a> {
         &self,
         asked_again: impl FnOnce() -> bool,
         prefill_image_prefix: Option<PrefillImagePrefix>,
+        refs: Option<&multimodal::MediaPlan>,
     ) -> RoutingSnapshot {
         RoutingSnapshot {
             context_requirements: self.context_requirements,
@@ -784,6 +785,7 @@ impl<'a> SelectionInputs<'a> {
             cache_partition: self.partition,
             runtime_pin: self.wire,
             compiled_reading: self.compiled_reading,
+            ref_schemes: refs.map(multimodal::ref_schemes).unwrap_or_default(),
         }
     }
 
@@ -879,6 +881,7 @@ impl WorkerSelectionStage {
                                     == "cache_aware")
                     })
                     .and_then(|media| multimodal::prefill_image_prefix(inputs.ids, media)),
+                ctx.state.multimodal_refs.as_ref(),
             ),
         );
 
@@ -1057,7 +1060,9 @@ impl WorkerSelectionStage {
                                 ctx.state.sticky_key.as_deref(),
                                 inputs.wire,
                                 inputs.media,
-                                inputs.demand,
+                                inputs
+                                    .demand
+                                    .with_schemes_of(ctx.state.routing_snapshot.as_ref()),
                                 ctx.state
                                     .routing_snapshot
                                     .as_ref()
@@ -1438,6 +1443,7 @@ impl WorkerSelectionStage {
                         )
                         .with_media_refs(media_refs, ctx.wire.pipeline, ctx.wire.hints)
                         .with_media_ref_detail(ctx.wire.detail)
+                        .with_schemes_of(Some(&ctx.routing))
                         .with_refs_stripped_decode(media.refs_stripped_decode)
                         .with_context(context_requirements)
                         .with_partition(partition),
@@ -1665,10 +1671,14 @@ impl WorkerSelectionStage {
         sticky_key: Option<&str>,
         wire: Option<WireConstraint>,
         media: MediaDemands,
-        demand: PairDemands,
+        demand: PairDemands<'_>,
         prefill_image_prefix: Option<&'a PrefillImagePrefix>,
         restated: impl Fn() -> placement::Stated + Send + Copy,
     ) -> Result<(AdmittedPdPair, PrefillAhead), Response> {
+        let named = !demand.schemes.is_empty()
+            && placement::names_pair_worker(&self.policy_registry, model_id, inputs().headers);
+        let schemes = if named { &[] } else { demand.schemes };
+        let demand = PairDemands { schemes, ..demand };
         // Who decides is read ahead of the admission and held to its end:
         // an answer borrows its asking.
         let mut decider = self.pair_decider();
@@ -1685,6 +1695,7 @@ impl WorkerSelectionStage {
             let inputs = inputs().at_ask(&ran);
             let ask = self.ask_pd_pair(asking, model_id, inputs, wire, stated, |pairs| {
                 let mut demands = media.demands(demand.context, demand.partition);
+                let demand = demand.held_to_schemes(model_id, pairs, wire);
                 let decode = demand.decode_vision(model_id, pairs, wire, inputs.candidate_filter);
                 demands.vision = demand.prefill && decode.required;
                 demands.prefill_vision = demand.prefill && !decode.required;
@@ -2047,6 +2058,16 @@ fn decode_needs_vision(
         })
 }
 
+/// A prefill that returns the media's identity, or a decode that takes it in place of the media.
+fn hands_over_identity(worker: &dyn Worker) -> bool {
+    match worker.worker_type() {
+        WorkerType::Prefill => {
+            vision_capable(worker) && multimodal::prefill_returns_media_identity(worker)
+        }
+        _ => multimodal::decode_takes_media_identity(worker) && !is_moriio_worker(worker),
+    }
+}
+
 fn stripped_side_exempts(refs_stripped_decode: bool, worker: &dyn Worker) -> bool {
     refs_stripped_decode
         && matches!(worker.worker_type(), WorkerType::Decode)
@@ -2054,7 +2075,7 @@ fn stripped_side_exempts(refs_stripped_decode: bool, worker: &dyn Worker) -> boo
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PairDemands {
+struct PairDemands<'a> {
     context: ContextRequirements,
     /// A prefill without a vision encoder admits pixel media and never schedules it, and no
     /// dispatch check catches that.
@@ -2071,9 +2092,10 @@ struct PairDemands {
     detail: bool,
     partition: CachePartitionDemand,
     windows: Windows,
+    schemes: &'a [String],
 }
 
-impl PairDemands {
+impl<'a> PairDemands<'a> {
     #[inline(always)]
     fn stated(&self, restated: impl FnOnce() -> placement::Stated) -> placement::Stated {
         restated().limited(self.context.output_tokens())
@@ -2091,7 +2113,43 @@ impl PairDemands {
             detail: false,
             partition: CachePartitionDemand::default(),
             windows: Windows::UnknownHolds,
+            schemes: &[],
         }
+    }
+
+    fn with_schemes_of(self, routing: Option<&'a RoutingSnapshot>) -> Self {
+        let schemes = routing.map_or(&[][..], |routing| &routing.ref_schemes);
+        Self { schemes, ..self }
+    }
+
+    fn takes_schemes(self, worker: &dyn Worker) -> bool {
+        self.schemes.is_empty()
+            || stripped_side_exempts(self.refs_stripped_decode, worker)
+            || multimodal::takes_schemes(worker, self.schemes)
+    }
+
+    /// Drops the schemes where no registered pair takes them and meets every other demand: the
+    /// request is then placed without them, and the check behind a first placement refuses it.
+    fn held_to_schemes(
+        self,
+        model_id: &str,
+        pairs: &PdPairIndex,
+        wire: Option<WireConstraint>,
+    ) -> Self {
+        let serves = |worker: &dyn Worker| {
+            self.takes_schemes(worker)
+                && self.takes_refs(worker)
+                && self.partition.met_by(worker)
+                && self.context.admits(worker, model_id)
+                && !is_moriio_worker(worker)
+        };
+        let whole = |worker: &dyn Worker| self.vision_met_by(worker) && serves(worker);
+        let stripped = |worker: &dyn Worker| hands_over_identity(worker) && serves(worker);
+        let held = self.schemes.is_empty()
+            || pair_admitted_by(pairs, wire, &whole)
+            || (self.refs_stripped_decode && pair_admitted_by(pairs, wire, &stripped));
+        let schemes = if held { self.schemes } else { &[] };
+        Self { schemes, ..self }
     }
 
     fn with_media_refs(self, refs: bool, pipeline: PipelinePin, hints: bool) -> Self {
@@ -2145,7 +2203,9 @@ impl PairDemands {
     }
 
     fn admits(self, worker: &dyn Worker, caller: Option<CandidateFilter<'_>>) -> bool {
-        caller.is_none_or(|accepts| accepts(worker)) && self.partition.met_by(worker)
+        caller.is_none_or(|accepts| accepts(worker))
+            && self.partition.met_by(worker)
+            && self.takes_schemes(worker)
     }
 
     fn decode_vision(
@@ -2156,16 +2216,7 @@ impl PairDemands {
         caller: Option<CandidateFilter<'_>>,
     ) -> DecodeVision {
         let fallback_side = |worker: &dyn Worker| {
-            self.takes_refs(worker)
-                && self.partition.met_by(worker)
-                && match worker.worker_type() {
-                    WorkerType::Prefill => {
-                        vision_capable(worker) && multimodal::prefill_returns_media_identity(worker)
-                    }
-                    _ => {
-                        multimodal::decode_takes_media_identity(worker) && !is_moriio_worker(worker)
-                    }
-                }
+            self.takes_refs(worker) && self.partition.met_by(worker) && hands_over_identity(worker)
         };
         let fallback_paired =
             self.refs_stripped_decode && pair_admitted_by(pairs, wire, &fallback_side);
@@ -2277,6 +2328,9 @@ fn pair_admitted_by(
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref()) && accepts(worker.as_ref())
     };
+    // Prefills with equal descriptors share a partner list, and one that failed is not walked
+    // again. The last one is kept apart: a pool with a single list allocates nothing.
+    let (mut last, mut failed) = (None, Vec::new());
     pairs
         .prefill
         .iter()
@@ -2284,6 +2338,11 @@ fn pair_admitted_by(
         .filter(|(prefill, _)| admitted(prefill))
         .any(|(prefill, partners)| {
             let runtime = prefill.metadata().spec.runtime_type;
+            let list = (partners.as_ptr(), runtime);
+            if last == Some(list) || failed.contains(&list) {
+                return false;
+            }
+            failed.extend(last.replace(list));
             partners
                 .iter()
                 .any(|decode| admitted(decode) && decode.metadata().spec.runtime_type == runtime)
@@ -3362,6 +3421,7 @@ impl WorkerSelectionStage {
         pairs: &PdPairIndex,
         select: impl FnOnce(PlacementInputs<'_>) -> Result<R, Box<PairFailure>>,
     ) -> Result<R, PdSelectionFailure> {
+        let demand = demand.held_to_schemes(model_id, pairs, wire);
         let takes_refs = |worker: &dyn Worker| demand.takes_refs(worker);
         if demand.prefill
             && !pairs.prefill_pool.is_empty()
@@ -4543,6 +4603,7 @@ mod tests {
     mod lora;
     mod partition;
     mod rank;
+    mod schemes;
 
     use std::{
         collections::HashMap,
@@ -10431,6 +10492,7 @@ mod tests {
                 cache_partition: CachePartitionDemand::default(),
                 runtime_pin: None,
                 compiled_reading: false,
+                ref_schemes: Vec::new(),
             },
             wire,
             constraint_decided_on: None,
@@ -18081,6 +18143,7 @@ mod tests {
                 detail: false,
                 partition: CachePartitionDemand::default(),
                 windows: Windows::UnknownHolds,
+                schemes: &[],
             },
             "a single-sample image: the prefill side takes the pixels, the decode side is stripped"
         );
@@ -18097,6 +18160,7 @@ mod tests {
                 detail: false,
                 partition: CachePartitionDemand::default(),
                 windows: Windows::UnknownHolds,
+                schemes: &[],
             },
             "what the decode side cannot run without the encoder, the prefill side cannot either"
         );
@@ -20229,7 +20293,9 @@ mod tests {
             (
                 inputs.demand.refs_stripped_decode,
                 inputs.media.refs_stripped_decode,
-                inputs.snapshot(|| false, None).language_model_reads_grids,
+                inputs
+                    .snapshot(|| false, None, None)
+                    .language_model_reads_grids,
             )
         };
         assert_eq!(gathered(&pd), (true, true, false));

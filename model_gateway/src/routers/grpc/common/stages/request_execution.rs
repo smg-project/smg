@@ -8379,6 +8379,7 @@ pub(crate) mod tests {
             cache_partition: CachePartitionDemand::default(),
             runtime_pin: None,
             compiled_reading: false,
+            ref_schemes: Vec::new(),
         };
         let wire = WireConstraint {
             runtime: RuntimeType::Vllm,

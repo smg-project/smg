@@ -531,6 +531,94 @@ async fn a_vision_decode_too_narrow_leaves_a_reference_request_to_a_stripped_dec
     served.stopped().await;
 }
 
+fn file_request(app: &AppContext, budget: u32, reads_grids: bool) -> RequestContext {
+    let mut ctx = reference_request(app, budget);
+    let mut plan = multimodal::MediaPlan::new([llm_multimodal::MediaContentPart::ImageUrl {
+        url: "file:///media/1.png".to_owned().into(),
+        detail: None,
+        uuid: None,
+        max_long_side_pixel: None,
+    }]);
+    plan.set_language_model_reads_grids(reads_grids);
+    ctx.state.multimodal_refs = Some(plan);
+    ctx
+}
+
+#[tokio::test]
+async fn a_controller_is_asked_for_a_decode_with_an_encoder_where_no_pair_fetches_the_url() {
+    let spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("a pair");
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let labels = |vision, window| {
+        [
+            ("mm_processor", "inprocess"),
+            ("mm_media_ref_schemes", "https"),
+            ("supports_vision", vision),
+            ("context_length", window),
+        ]
+    };
+    for (url, role, vision, window) in [
+        ("grpc://127.0.0.1:8541", WorkerType::Prefill, "true", 64),
+        ("grpc://127.0.0.1:8542", WorkerType::Decode, "true", 4),
+        ("grpc://127.0.0.1:8543", WorkerType::Decode, "false", 64),
+    ] {
+        let labels = labels(vision, if window == 4 { "4" } else { "64" });
+        let connector = Some("NixlConnector");
+        let worker = windowed_worker_on(url, MODEL, role, &labels, connector, Some(window));
+        served.tell(worker.as_ref());
+    }
+    let mode = WorkerSelectionMode::PrefillDecode;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 3, mode).await;
+    // The one decode with an encoder is too narrow, so the refusal is the controller's own. Asked
+    // for any decode, it would answer with the wide one.
+    let too_long = (
+        StatusCode::BAD_REQUEST,
+        "context_length_exceeded".to_owned(),
+    );
+    refused_once(&served, &app, "context-window", &too_long, || {
+        turned(&stage, file_request(&app, 6, true))
+    })
+    .await;
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_controller_s_decode_that_does_not_fetch_the_url_gives_way_to_a_stripped_one() {
+    let spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("a pair");
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let fetches = |schemes| {
+        [
+            ("mm_processor", "inprocess"),
+            ("mm_media_ref_schemes", schemes),
+            ("context_length", "64"),
+        ]
+    };
+    let (files, web) = (fetches("https,file"), fetches("https"));
+    let stripped = [("supports_vision", "false"), ("context_length", "64")];
+    for (url, role, labels) in [
+        ("grpc://127.0.0.1:8531", WorkerType::Prefill, &files[..]),
+        ("grpc://127.0.0.1:8532", WorkerType::Decode, &web[..]),
+        ("grpc://127.0.0.1:8533", WorkerType::Decode, &stripped[..]),
+    ] {
+        let worker = windowed_worker_on(url, MODEL, role, labels, Some("NixlConnector"), Some(64));
+        served.tell(worker.as_ref());
+    }
+    let mode = WorkerSelectionMode::PrefillDecode;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 3, mode).await;
+    let file = || file_request(&app, 4, false);
+    // Asked for a decode that takes images, the controller would never answer with the other one.
+    placed_by_controller(&stage, file).await;
+    for _ in 0..4 {
+        let served_here = turned(&stage, file()).await;
+        assert!(
+            served_here.is_ok(),
+            "an unfit answer is no refusal: {served_here:?}"
+        );
+    }
+    served.stopped().await;
+}
+
 #[tokio::test]
 async fn a_window_only_the_controller_holds_is_refused_as_too_long() {
     let spec = PolicySpec::preset("round_robin").expect("a stock preset");

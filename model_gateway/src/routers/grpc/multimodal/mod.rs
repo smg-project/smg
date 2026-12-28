@@ -90,8 +90,8 @@ pub(crate) use process::process_multimodal_plan;
 pub(crate) use refs::{
     assemble_media_refs, check_forwarded_references, ensure_selection_supports_media_refs,
     media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_detail,
-    plan_has_hints, pool_processes_media_refs, registration_lacks_media_processing,
-    resolve_mm_processing_for, worker_accepts_media_refs, worker_applies_hints,
+    plan_has_hints, pool_processes_media_refs, ref_schemes, registration_lacks_media_processing,
+    resolve_mm_processing_for, takes_schemes, worker_accepts_media_refs, worker_applies_hints,
     worker_supports_ec_transfer, worker_takes_item_detail, MmProcessing, MmRefsError,
     GATEWAY_PIPELINE_PROCESSOR,
 };

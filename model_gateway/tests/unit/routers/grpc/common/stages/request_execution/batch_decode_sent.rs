@@ -220,6 +220,7 @@ fn routing_snapshot(reads_grids: bool) -> RoutingSnapshot {
         cache_partition: CachePartitionDemand::default(),
         runtime_pin: None,
         compiled_reading: false,
+        ref_schemes: Vec::new(),
     }
 }
 

@@ -493,6 +493,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         cache_partition: partition,
         runtime_pin: None,
         compiled_reading: false,
+        ref_schemes: Vec::new(),
     };
     let ledger = AttemptLedger::default();
     let request = RequestAgain {

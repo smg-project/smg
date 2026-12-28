@@ -130,6 +130,23 @@ pub(crate) fn strict_target(policy: &dyn LoadBalancingPolicy, headers: Option<&H
         && header_utils::extract_target_worker(headers).is_some()
 }
 
+/// Whether a pair's request names a worker by a number, which counts those that the filter leaves.
+pub(crate) fn names_pair_worker(
+    policies: &PolicyRegistry,
+    model_id: &str,
+    headers: Option<&HeaderMap>,
+) -> bool {
+    let Some(engine) = policies.engine() else {
+        return strict_target(policies.get_prefill_policy().as_ref(), headers)
+            || strict_target(policies.get_decode_policy().as_ref(), headers);
+    };
+    let spec = engine.spec();
+    let named = spec.names_target() && header_utils::extract_target_worker(headers).is_some();
+    let header = |name: &str| headers?.get(name).map(HeaderValue::as_bytes);
+    let sources = spec.key_sources_for(model_id, Phase::Prefill);
+    sources.map_or(named, |own| own.target(header).is_some())
+}
+
 pub(crate) fn admission_prefilters(
     policy: &dyn LoadBalancingPolicy,
     headers: Option<&HeaderMap>,
