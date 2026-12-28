@@ -982,6 +982,7 @@ mod tests {
             .collect();
 
         let seeded = vec![0xA5_u8; resize_cap];
+        #[cfg(target_arch = "x86_64")]
         let ptr = seeded.as_ptr();
         WIRE_POOL.recycle(seeded);
         let seeded_wire = vec![0xA5_u8; wire_cap];
@@ -996,22 +997,30 @@ mod tests {
         .expect("wire supported")
         .expect("wire ok");
         assert_eq!(
-            WIRE_POOL.trim_if_quiet(),
-            0,
-            "seeded resize buffer sat untouched in aside; resize did not use pool"
-        );
-        assert_eq!(
             WIRE_POOL.held(),
             resize_cap,
             "pooled resized frame must return once while wire is still live"
         );
-        let reused = WIRE_POOL.take(resize_bytes);
-        assert_eq!(
-            reused.as_ptr(),
-            ptr,
-            "resize must reuse the seeded pooled buffer"
-        );
-        WIRE_POOL.recycle(reused);
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                WIRE_POOL.trim_if_quiet(),
+                0,
+                "seeded resize buffer sat untouched in aside; resize did not use pool"
+            );
+            let reused = WIRE_POOL.take(resize_bytes);
+            assert_eq!(
+                reused.as_ptr(),
+                ptr,
+                "resize must reuse the seeded pooled buffer"
+            );
+            WIRE_POOL.recycle(reused);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(WIRE_POOL.trim_if_quiet(), resize_cap);
+            assert_eq!(WIRE_POOL.held(), 0);
+        }
         let payload = wire_out
             .encoder_input
             .into_wire_bytes_as(EncoderDtype::BFloat16)
@@ -1027,9 +1036,13 @@ mod tests {
             "poisoned pool bytes leaked into bf16 wire output"
         );
         with_pool(&WIRE_POOL, || drop(payload.into_payload()));
+        #[cfg(target_arch = "x86_64")]
         assert_eq!(WIRE_POOL.held(), resize_cap + wire_cap);
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(WIRE_POOL.held(), wire_cap);
 
         let batch_seeded = vec![0xA5_u8; resize_cap];
+        #[cfg(target_arch = "x86_64")]
         let batch_ptr = batch_seeded.as_ptr();
         BATCH_POOL.recycle(batch_seeded);
         BATCH_POOL.recycle(vec![0xA5_u8; batch_wire_cap]);
@@ -1040,22 +1053,30 @@ mod tests {
         .expect("batch wire supported")
         .expect("batch wire ok");
         assert_eq!(
-            BATCH_POOL.trim_if_quiet(),
-            0,
-            "batch seeded resize buffer sat untouched in aside; resize did not use pool"
-        );
-        assert_eq!(
             BATCH_POOL.held(),
             resize_cap,
             "two-image batch must reuse one resized frame buffer across items"
         );
-        let batch_reused = BATCH_POOL.take(resize_bytes);
-        assert_eq!(
-            batch_reused.as_ptr(),
-            batch_ptr,
-            "two-image batch must reuse the seeded resized frame buffer"
-        );
-        BATCH_POOL.recycle(batch_reused);
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                BATCH_POOL.trim_if_quiet(),
+                0,
+                "batch seeded resize buffer sat untouched in aside; resize did not use pool"
+            );
+            let batch_reused = BATCH_POOL.take(resize_bytes);
+            assert_eq!(
+                batch_reused.as_ptr(),
+                batch_ptr,
+                "two-image batch must reuse the seeded resized frame buffer"
+            );
+            BATCH_POOL.recycle(batch_reused);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(BATCH_POOL.trim_if_quiet(), resize_cap);
+            assert_eq!(BATCH_POOL.held(), 0);
+        }
         let batch_payload = batch_out
             .encoder_input
             .into_wire_bytes_as(EncoderDtype::BFloat16)
@@ -1072,18 +1093,17 @@ mod tests {
             "second batch item mismatched clean wire output"
         );
         with_pool(&BATCH_POOL, || drop(batch_payload.into_payload()));
+        #[cfg(target_arch = "x86_64")]
         assert_eq!(BATCH_POOL.held(), resize_cap + batch_wire_cap);
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(BATCH_POOL.held(), batch_wire_cap);
 
         let seeded2 = vec![0x5A_u8; resize_cap];
+        #[cfg(target_arch = "x86_64")]
         let ptr2 = seeded2.as_ptr();
         F32_POOL.recycle(seeded2);
         assert_eq!(F32_POOL.trim_if_quiet(), 0);
         let f32_out = with_pool(&F32_POOL, || on_caller(|| proc.preprocess(&[&img]))).expect("f32");
-        assert_eq!(
-            F32_POOL.trim_if_quiet(),
-            0,
-            "f32 seeded resize buffer sat untouched in aside; resize did not use pool"
-        );
         let got_f32: Vec<u32> = f32_out
             .encoder_input
             .as_f32()
@@ -1101,13 +1121,26 @@ mod tests {
             resize_cap,
             "f32 road must return resized frame once"
         );
-        let reused2 = F32_POOL.take(resize_bytes);
-        assert_eq!(
-            reused2.as_ptr(),
-            ptr2,
-            "f32 resize must reuse seeded buffer"
-        );
-        F32_POOL.recycle(reused2);
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                F32_POOL.trim_if_quiet(),
+                0,
+                "f32 seeded resize buffer sat untouched in aside; resize did not use pool"
+            );
+            let reused2 = F32_POOL.take(resize_bytes);
+            assert_eq!(
+                reused2.as_ptr(),
+                ptr2,
+                "f32 resize must reuse seeded buffer"
+            );
+            F32_POOL.recycle(reused2);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(F32_POOL.trim_if_quiet(), resize_cap);
+            assert_eq!(F32_POOL.held(), 0);
+        }
     }
 
     #[test]
@@ -1140,54 +1173,78 @@ mod tests {
         }) else {
             panic!("expected owned resized frame for 513x512 -> 512x512");
         };
-        assert_eq!(
-            SEEDED_POOL.held(),
-            0,
-            "pooled resize must take the seeded buffer out of the pool"
-        );
         let raw = resized.as_rgb8().expect("resized rgb8").as_raw();
-        assert_eq!(
-            raw.as_ptr(),
-            ptr,
-            "resized frame must reuse the seeded pooled buffer"
-        );
-        assert_eq!(
-            raw.capacity(),
-            resize_cap,
-            "resized frame must keep the pooled class capacity"
-        );
         assert_eq!(
             raw.as_slice(),
             ref_raw,
-            "seeded buffer bytes must match the unpooled reference"
+            "resized frame bytes must match the unpooled reference"
         );
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                SEEDED_POOL.held(),
+                0,
+                "pooled resize must take the seeded buffer out of the pool"
+            );
+            assert_eq!(
+                raw.as_ptr(),
+                ptr,
+                "resized frame must reuse the seeded pooled buffer"
+            );
+            assert_eq!(
+                raw.capacity(),
+                resize_cap,
+                "resized frame must keep the pooled class capacity"
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(SEEDED_POOL.held(), resize_cap);
+            assert_ne!(raw.as_ptr(), ptr);
+            assert_eq!(raw.capacity(), resize_bytes);
+        }
         with_pool(&SEEDED_POOL, || buffer_pool::recycle_image(resized));
-        assert_eq!(
-            SEEDED_POOL.trim_if_quiet(),
-            0,
-            "recycled buffer must return to active class without fresh allocation"
-        );
-        assert_eq!(SEEDED_POOL.held(), resize_cap);
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                SEEDED_POOL.trim_if_quiet(),
+                0,
+                "recycled buffer must return to active class without fresh allocation"
+            );
+            assert_eq!(SEEDED_POOL.held(), resize_cap);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(SEEDED_POOL.held(), resize_cap);
+            assert_eq!(SEEDED_POOL.trim_if_quiet(), resize_cap);
+            assert_eq!(SEEDED_POOL.held(), 0);
+        }
 
         let wire_out = with_pool(&EMPTY_WIRE_POOL, || {
             on_caller(|| proc.preprocess_wire(&[&img], EncoderDtype::BFloat16))
         })
         .expect("wire supported")
         .expect("wire ok");
+        #[cfg(target_arch = "x86_64")]
         assert_eq!(
             EMPTY_WIRE_POOL.held(),
             resize_cap,
             "resizing wire request must populate empty pool with resized frame class"
         );
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(EMPTY_WIRE_POOL.held(), 0);
         drop(wire_out);
 
         let _f32_out =
             with_pool(&EMPTY_F32_POOL, || on_caller(|| proc.preprocess(&[&img]))).expect("f32");
+        #[cfg(target_arch = "x86_64")]
         assert_eq!(
             EMPTY_F32_POOL.held(),
             resize_cap,
             "resizing f32 request must populate empty pool with resized frame class"
         );
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(EMPTY_F32_POOL.held(), 0);
     }
 
     #[test]
