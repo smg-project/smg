@@ -6308,6 +6308,7 @@ fn an_encode_requests_ring_is_the_one_of_the_generation_it_holds() {
     let now = registry.get_routing_snapshot(MODEL);
 
     let encode = EncodeAsk {
+        retained: None,
         generation: &held,
         columns: held.encode_columns(false, false, |_| Default::default()),
         items: EncodeItems::default(),
@@ -8989,6 +8990,7 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
             of
         });
         let encode = EncodeAsk {
+            retained: None,
             generation: &snap,
             columns,
             items: EncodeItems::default(),

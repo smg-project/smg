@@ -3465,8 +3465,25 @@ impl PairAdmission for ClaimedGates<'_> {
     }
 }
 
+/// Exclude every rank of each refused encoder without scanning the serving pool.
+fn tried_encode_positions(snap: &ModelWorkerSnapshot, tried: &[String]) -> Vec<u32> {
+    let Some(idx) = snap.routing().pool_member_index(RoutingPool::GrpcEncode) else {
+        return Vec::new();
+    };
+    let pool = snap.pool(RoutingPool::GrpcEncode);
+    let mut out: Vec<u32> = tried
+        .iter()
+        .flat_map(|u| snap.routing().ranks_at(RoutingPool::GrpcEncode, u))
+        .filter_map(|w| idx.position_of(pool, w)?.try_into().ok())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct EncodeAsk<'a> {
+    pub retained: Option<[u32; 2]>,
     pub generation: &'a ModelWorkerSnapshot,
     pub columns: &'a EncodeColumns,
     pub items: EncodeItems<'a>,
@@ -3535,6 +3552,8 @@ fn with_pair_request<'e, R>(
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
     let paid = Cell::new(inputs.paid_admission.map(Arc::clone));
+    let excluded;
+    let retained;
     let mut request = match encode {
         None => {
             let sides = [Phase::Prefill, Phase::Decode];
@@ -3559,8 +3578,20 @@ fn with_pair_request<'e, R>(
                 &encode.columns.prefill_classes,
             );
             lists.prepared_input = encode.columns.prepared_input;
+            retained = encode.retained;
+            if let Some([p, d]) = &retained {
+                lists.pair.prefill_places = Some(std::slice::from_ref(p));
+                lists.pair.decode_places = Some(std::slice::from_ref(d));
+                excluded = tried_encode_positions(encode.generation, inputs.tried);
+                lists.encoders_stalled = &excluded;
+                lists.encoders_held = &excluded;
+            }
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
+            if retained.is_some() {
+                request.pair_already_targeted = true;
+                request.admits = None;
+            }
             request.encode = Some(encode.items);
             request.media = encode.media;
             request.demands.references = encode.references;
@@ -3575,7 +3606,12 @@ fn with_pair_request<'e, R>(
     if inputs.paid_admission.is_some() {
         request.paid_admission = Some(&paid);
     }
-    request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
+    let attempts = if request.pair_already_targeted {
+        inputs.tried.len()
+    } else {
+        inputs.tried.len().div_ceil(2)
+    };
+    request.attempt = u8::try_from(attempts).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
     // and charges the request at its first ask alone.

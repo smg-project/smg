@@ -53,9 +53,7 @@ pub(crate) use parsers::{
     messages_user_thinking_for, resolve_user_thinking, ModelNames, Names, TagVocabulary,
     WorkerDecoding,
 };
-pub(crate) use pd_bootstrap::{
-    account_pd_side_failure, dead_rendezvous_of, DeadRendezvous, RendezvousPhase,
-};
+pub(crate) use pd_bootstrap::{account_pd_side_failure, dead_rendezvous_of, DeadRendezvous};
 #[cfg(test)]
 pub(crate) use prepared_tools::{forced_calls, prepare_tools, SERIAL as PREPARED_TOOLS_SERIAL};
 pub(crate) use prepared_tools::{ForcedCallKey, ForcedCalls, KeptCall};

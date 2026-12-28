@@ -381,6 +381,7 @@ fn an_encode_request_counts_its_pairs_two_sides_once() {
         let mut items = EncodeItems::default();
         items.keys = &keys;
         let encode = EncodeAsk {
+            retained: None,
             generation: &held,
             columns: held.encode_columns(false, false, rendezvous),
             items,

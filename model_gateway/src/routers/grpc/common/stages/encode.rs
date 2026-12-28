@@ -537,7 +537,7 @@ impl PreparedInputError {
 
 #[derive(Clone)]
 pub(crate) struct PreparedInputPlan {
-    refs: Arc<vllm::MediaRefs>,
+    refs: vllm::MediaRefs,
     details: Vec<Option<ImageDetail>>,
     digests: Vec<Vec<u8>>,
     deadline: Instant,
@@ -614,7 +614,7 @@ pub(crate) fn plan_prepared_input(
         .map(|(item, detail)| item_digest(item, *detail))
         .collect();
     Ok(Some(PreparedInputPlan {
-        refs: Arc::new(refs),
+        refs,
         details,
         digests,
         deadline: Instant::now() + PREPARED_INPUT_TIMEOUT,
@@ -648,6 +648,7 @@ impl PreparedInputPlan {
         &self.digests
     }
 
+    /// Restate the same media demand when replacing a refused encoder.
     pub(crate) fn media_counts(&self) -> MediaCounts {
         let mut counts = MediaCounts::NONE;
         for item in &self.refs.items {
@@ -721,22 +722,24 @@ impl PreparedInputPlan {
                 "prepared input has no media items",
             ));
         }
-        let items = Arc::try_unwrap(self.refs)
-            .map(|refs| refs.items)
-            .unwrap_or_else(|refs| refs.items.clone());
-        let media = items.into_iter().zip(self.details).map(|(item, detail)| {
-            if item.modality == common_proto::Modality::Video as i32 {
-                PreparedMedia::Video {
-                    url: item.url,
-                    detail: detail.map(to_prepared_detail),
+        let media = self
+            .refs
+            .items
+            .into_iter()
+            .zip(self.details)
+            .map(|(item, detail)| {
+                if item.modality == common_proto::Modality::Video as i32 {
+                    PreparedMedia::Video {
+                        url: item.url,
+                        detail: detail.map(to_prepared_detail),
+                    }
+                } else {
+                    PreparedMedia::Image {
+                        url: item.url,
+                        detail: detail.map(to_prepared_detail),
+                    }
                 }
-            } else {
-                PreparedMedia::Image {
-                    url: item.url,
-                    detail: detail.map(to_prepared_detail),
-                }
-            }
-        });
+            });
         let layout_contract = if p.supports_layout(prepared_input::LAYOUT_COMPACT)
             && d.supports_layout(prepared_input::LAYOUT_COMPACT)
         {
@@ -808,14 +811,7 @@ impl PreparedInputPart {
         if result.is_ok() {
             liveness::on_sibling_contact(&self.worker);
         }
-        result.map_err(|failure| {
-            tracing::warn!(
-                worker = self.worker.redacted_url(),
-                error = %failure,
-                "Prepared-input encode RPC failed"
-            );
-            failure.into_retryable(self.worker.base_url())
-        })
+        result.map_err(|failure| failure.on_encoder(self.worker.as_ref()))
     }
 }
 

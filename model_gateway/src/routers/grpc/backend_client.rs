@@ -1065,43 +1065,30 @@ pub(crate) enum EncodeDispatchFailure {
     Status(Box<tonic::Status>),
     Transport(String),
     LocalRefusal(String),
-    Retryable { encoder: String, cause: Box<Self> },
+    Refused { encoder: String, reason: String },
 }
 
 impl EncodeDispatchFailure {
-    pub(crate) fn cause(&self) -> &Self {
-        match self {
-            Self::Retryable { cause, .. } => cause,
-            other => other,
-        }
-    }
-
-    pub(crate) fn retryable_encoder(&self) -> Option<&str> {
-        match self {
-            Self::Retryable { encoder, .. } => Some(encoder.as_str()),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn into_retryable(self, encoder: &str) -> Self {
-        let retryable = match &self {
-            Self::Transport(_) | Self::Retryable { .. } => true,
-            Self::LocalRefusal(_) => false,
-            Self::Status(s) => {
-                s.media_fault().is_none()
-                    && (is_transport_failure(s)
+    /// Only a prepared part can identify the encoder to exclude on a fresh attempt.
+    pub(crate) fn on_encoder(self, worker: &dyn Worker) -> Self {
+        let refused = match &self {
+            Self::Transport(_) => true,
+            Self::Status(status) => {
+                status.breaker_status().is_some()
+                    && (is_transport_failure(status)
                         || matches!(
-                            s.code(),
+                            status.code(),
                             tonic::Code::Unavailable
                                 | tonic::Code::ResourceExhausted
                                 | tonic::Code::Cancelled
                         ))
             }
+            Self::LocalRefusal(_) | Self::Refused { .. } => false,
         };
-        if retryable {
-            Self::Retryable {
-                encoder: encoder.to_owned(),
-                cause: Box::new(self),
+        if refused {
+            Self::Refused {
+                encoder: worker.base_url().to_owned(),
+                reason: self.to_string(),
             }
         } else {
             self
@@ -1114,7 +1101,7 @@ impl std::fmt::Display for EncodeDispatchFailure {
         match self {
             Self::Status(status) => std::fmt::Display::fmt(status, f),
             Self::Transport(message) | Self::LocalRefusal(message) => f.write_str(message),
-            Self::Retryable { cause, .. } => std::fmt::Display::fmt(cause, f),
+            Self::Refused { reason, .. } => f.write_str(reason),
         }
     }
 }
@@ -1147,7 +1134,7 @@ pub(crate) fn record_sglang_encode_outcome(
                 metrics_labels::ERROR_BACKEND,
             );
         }
-        Err(EncodeDispatchFailure::LocalRefusal(_) | EncodeDispatchFailure::Retryable { .. }) => {}
+        Err(EncodeDispatchFailure::LocalRefusal(_) | EncodeDispatchFailure::Refused { .. }) => {}
     }
 }
 

@@ -77,7 +77,7 @@ use crate::{
             json_response, placement,
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
-            retry::{is_retryable_response, mark_non_retryable, BackoffCalculator},
+            retry::{is_retryable_response, BackoffCalculator},
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -628,7 +628,6 @@ impl RequestPipeline {
             dctx.created,
         ));
 
-        let prepared_input = matches!(dctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)));
         execute_plan(
             dctx,
             attempt_plan,
@@ -638,29 +637,17 @@ impl RequestPipeline {
             &self.stages.worker_selection,
         )
         .await?;
-        // Release any retained prepared-input payload (including inline base64 data) once
-        // dispatch succeeds; response collection only needs `prepared_input`.
-        if prepared_input {
-            dctx.encode_outputs = None;
-        }
-        let mut result = self
-            .stages
+        self.stages
             .response_processing
             .process(dctx, attempt_spec)
-            .await;
-        if let Err(response) = &mut result {
-            // Once `execute_plan` returns `Ok`, prefill has answered and decode output may
-            // already be in flight; never replay a prepared-input request past execution start.
-            if prepared_input {
-                mark_non_retryable(response);
-            }
-            error!(
-                "Stage {} failed with status {}",
-                self.stages.response_processing.name(),
-                response.status()
-            );
-        }
-        result
+            .await
+            .inspect_err(|response| {
+                error!(
+                    "Stage {} failed with status {}",
+                    self.stages.response_processing.name(),
+                    response.status()
+                );
+            })
     }
 
     /// `metrics_endpoint` is `None` for Responses entry points, which run the pipeline once per
@@ -739,9 +726,12 @@ impl RequestPipeline {
             // Skip retries that cannot safely replay an encoder's replica-bound handoff (the
             // selected runtime's encode handoff decides).
             let encode_handoff = PdProtocol::encode_handoff(dctx.wire.runtime);
-            let is_prepared = matches!(dctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)));
-            let retry_config =
-                retry_config.filter(|_| !plan.replays_replica_bound_handoff(encode_handoff));
+            let prepared = matches!(dctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)));
+            let retry_config = retry_config.filter(|_| {
+                (!prepared
+                    || request_execution::plan_sub_requests(&plan, dctx.workers.as_ref()) == 1)
+                    && !plan.replays_replica_bound_handoff(encode_handoff)
+            });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
             let mut plan = Some(plan);
             let mut spec = Some(spec);
@@ -820,13 +810,11 @@ impl RequestPipeline {
                 // follows: counted once, here, under its class and reason, as
                 // the HTTP routers count the answer of a route; the attempts
                 // are the retry families' count.
+                let refused = failure
+                    .extensions()
+                    .get::<request_execution::FailedEncode>();
                 let retryable = retry_config.filter(|_| {
-                    let ok = !is_prepared
-                        || failure
-                            .extensions()
-                            .get::<request_execution::FailedEncode>()
-                            .is_some();
-                    ok && is_retryable_response(&failure)
+                    (!prepared || refused.is_some()) && is_retryable_response(&failure)
                 });
                 let Some(config) = retryable.filter(|_| !last_attempt) else {
                     self.record_error(metrics_endpoint, &dctx.model_id, &failure);
@@ -838,32 +826,25 @@ impl RequestPipeline {
                     return Err(failure);
                 };
 
-                if let Some(failed) = failure
-                    .extensions()
-                    .get::<request_execution::FailedEncode>()
-                {
-                    placement::note_tried(&mut dctx.tried, failed.engine());
+                if let Some(request_execution::FailedEncode(engine)) = refused {
+                    placement::note_tried(&mut dctx.tried, engine);
                     if let Some(WorkerSelection::Disaggregated {
-                        encode_assignments,
                         decode,
+                        encode_assignments,
                         ..
-                    }) = dctx.workers.as_mut()
+                    }) = &mut dctx.workers
                     {
                         dctx.pd_stated = decode.stated();
-                        // Release any Grand Central lease before backoff while keeping P/D.
+                        // Keep the pair's identity, releasing its placement lease before backoff.
                         *decode = Placed::from(Arc::clone(decode.worker()));
                         *encode_assignments = None;
                     }
-                } else {
-                    for engine in dctx.workers.iter().flat_map(WorkerSelection::engines) {
+                } else if let Some(workers) = dctx.workers.take() {
+                    for engine in workers.engines() {
                         placement::note_tried(&mut dctx.tried, engine);
                     }
-                    if let Some(stated) = dctx
-                        .workers
-                        .take()
-                        .and_then(|workers| workers.decode().map(Placed::stated))
-                    {
-                        dctx.pd_stated = stated;
+                    if let Some(decode) = workers.decode() {
+                        dctx.pd_stated = decode.stated();
                     }
                 }
 
