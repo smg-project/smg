@@ -89,6 +89,7 @@ These are new with Grand Central:
 | `smg_policy_spec_apply_total{result}` | The specs this gateway's engine was handed: `applied` where it took one, its start's spec among them, and `rejected` where it refused one and kept the spec it ran. |
 | `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the gateways that its mesh or its Ready pods under `--router-selector` count, or its controller's count, and 0 with neither. |
 | `smg_policy_session_table_full_total` | Keyed decisions a full session table turned away at lookup: [the metrics page](metrics.md#the-session-tables-size) has when it counts. |
+| `smg_peer_prefix_sources_total`, `smg_peer_prefix_source_tokens_total` | The prompts given a peer to [read a cached prefix from](route-by-cache.md#read-a-prefix-from-another-worker), and the tokens the peers held for them. |
 
 Most of the gateway's other series keep their names, such as `smg_worker_selection_total{policy}` and `smg_cache_aware_match_ratio`.
 Under a spec of your own, `smg_worker_selection_total` counts a request under its profile's name, or under `controller` where a controller placed it; [the metrics page](metrics.md#the-selections-policy-label) has the other cases.
