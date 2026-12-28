@@ -8,7 +8,7 @@ use ndarray::Array2;
 
 use super::qwen_vl_base::pixel_norm;
 use crate::{
-    buffer_pool,
+    buffer_pool::{self, PooledFrame},
     encoder_inputs::{
         EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
     },
@@ -239,45 +239,6 @@ fn pil_rgb_bytes(image: &DynamicImage) -> (usize, usize, std::borrow::Cow<'_, [u
 
 struct Frame<'a> {
     data: std::borrow::Cow<'a, [u8]>,
-    pooled: bool,
-}
-
-impl Default for Frame<'static> {
-    fn default() -> Self {
-        Self {
-            data: std::borrow::Cow::Owned(Vec::new()),
-            pooled: false,
-        }
-    }
-}
-
-impl<'a> Frame<'a> {
-    fn pooled(buf: Vec<u8>) -> Self {
-        Self {
-            data: std::borrow::Cow::Owned(buf),
-            pooled: true,
-        }
-    }
-
-    fn take_owned(&mut self) -> Vec<u8> {
-        self.pooled = false;
-        std::mem::take(&mut self.data).into_owned()
-    }
-
-    fn into_cow(mut self) -> std::borrow::Cow<'a, [u8]> {
-        self.pooled = false;
-        std::mem::take(&mut self.data)
-    }
-}
-
-impl Drop for Frame<'_> {
-    fn drop(&mut self) {
-        if self.pooled {
-            if let std::borrow::Cow::Owned(buf) = std::mem::take(&mut self.data) {
-                buffer_pool::recycle(buf);
-            }
-        }
-    }
 }
 
 fn resized_frame<'a>(
@@ -288,10 +249,7 @@ fn resized_frame<'a>(
     do_resize: bool,
 ) -> Result<Frame<'a>, TransformError> {
     if width == plan.width && height == plan.height {
-        return Ok(Frame {
-            data,
-            pooled: false,
-        });
+        return Ok(Frame { data });
     }
     if !do_resize {
         return Err(TransformError::ShapeError(format!(
@@ -322,7 +280,6 @@ fn resized_frame<'a>(
     )?;
     Ok(Frame {
         data: std::borrow::Cow::Owned(resized),
-        pooled: false,
     })
 }
 
@@ -532,7 +489,7 @@ impl MuseSparkVisionProcessor {
                 slot_count == temporal || index + 1 == count
             } else {
                 let frame = resized_frame(data, width, height, plan, do_resize)?;
-                group.push(frame.into_cow());
+                group.push(frame.data);
                 group.len() == temporal || index + 1 == count
             };
             if last_of_group {
@@ -601,7 +558,7 @@ impl MuseSparkVisionProcessor {
         let settings = self.image;
         let do_resize = self.do_resize;
         let features = settings.patch_features();
-        let mut out = Frame::pooled(
+        let mut out = PooledFrame(
             buffer_pool::try_take(total_rows.saturating_mul(features)).map_err(refused)?,
         );
         let mut tokens = Vec::with_capacity(images.len());
@@ -613,7 +570,7 @@ impl MuseSparkVisionProcessor {
         struct RunScratch {
             shared: Option<ClipBicubic>,
             resize_scratch: ClipResizeScratch,
-            reuse_buf: Frame<'static>,
+            reuse_buf: Vec<u8>,
         }
         impl RunScratch {
             fn clear(&mut self) {
@@ -633,21 +590,18 @@ impl MuseSparkVisionProcessor {
                 run.shared = ClipBicubic::torch_aa_lanczos(2, source, target);
             }
             let item_rows = plan.grid_h * plan.grid_w;
-            let dst = &mut out.data.to_mut()[written * features..][..item_rows * features];
+            let dst = &mut out.0[written * features..][..item_rows * features];
             let reused = match run.shared.as_ref() {
                 Some(kernels) => {
-                    if run.reuse_buf.data.len() != frame_byte_len(*plan)? {
-                        run.reuse_buf = Frame {
-                            data: frame_buffer(*plan)?.into(),
-                            pooled: false,
-                        };
+                    if run.reuse_buf.len() != frame_byte_len(*plan)? {
+                        run.reuse_buf = frame_buffer(*plan)?;
                     }
                     let resized = run.resize_scratch.resize_into(
                         kernels,
                         source.0,
                         source.1,
                         &data,
-                        run.reuse_buf.data.to_mut(),
+                        &mut run.reuse_buf,
                     );
                     debug_assert!(resized, "a run's kernel takes every image of the run");
                     resized
@@ -655,7 +609,7 @@ impl MuseSparkVisionProcessor {
                 None => false,
             };
             if reused {
-                patchify_group(&[&run.reuse_buf.data], *plan, settings, dst);
+                patchify_group(&[&run.reuse_buf], *plan, settings, dst);
                 if !next_same {
                     run.clear();
                 }
@@ -672,8 +626,8 @@ impl MuseSparkVisionProcessor {
             grids.extend([1, plan.grid_h as i64, plan.grid_w as i64]);
             rows.push(item_rows as i64);
         }
-        let encoder_input = Array2::from_shape_vec((total_rows, features), out.take_owned())
-            .map_err(|error| {
+        let encoder_input =
+            Array2::from_shape_vec((total_rows, features), out.take()).map_err(|error| {
                 TransformError::ShapeError(format!(
                     "Muse Spark image encoder_input [{total_rows}, {features}]: {error}"
                 ))
@@ -1944,64 +1898,6 @@ mod tests {
             ),
         );
     }
-    #[test]
-    fn frame_guard_recycles_only_pooled_and_clears_flag_on_take() {
-        static GUARD_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
-        let len = buffer_pool::SMALLEST;
-        let cap = buffer_pool::allocation_capacity(len);
-
-        buffer_pool::with_pool(&GUARD_POOL, || {
-            let _ = GUARD_POOL.trim_if_quiet();
-            let _ = GUARD_POOL.trim_if_quiet();
-            assert_eq!(GUARD_POOL.held(), 0);
-
-            drop(Frame::pooled(buffer_pool::take(len)));
-            assert_eq!(
-                GUARD_POOL.held(),
-                cap,
-                "pooled Frame drop must recycle once"
-            );
-
-            let _ = GUARD_POOL.trim_if_quiet();
-            let _ = GUARD_POOL.trim_if_quiet();
-            assert_eq!(GUARD_POOL.held(), 0);
-
-            drop(Frame {
-                data: std::borrow::Cow::Owned(vec![0u8; len]),
-                pooled: false,
-            });
-            assert_eq!(GUARD_POOL.held(), 0, "non-pooled Frame must not recycle");
-
-            let mut frame = Frame::pooled(buffer_pool::take(len));
-            let owned = frame.take_owned();
-            assert_eq!(owned.len(), len);
-            assert!(!frame.pooled, "take_owned must clear pooled flag");
-            frame.data = std::borrow::Cow::Owned(vec![0u8; len]);
-            drop(frame);
-            assert_eq!(
-                GUARD_POOL.held(),
-                0,
-                "drained Frame must not recycle on drop"
-            );
-            drop(owned);
-
-            let frame = Frame::pooled(buffer_pool::take(len));
-            let cow = frame.into_cow();
-            assert_eq!(cow.len(), len);
-            assert_eq!(
-                GUARD_POOL.held(),
-                0,
-                "into_cow must not recycle owned buffer"
-            );
-            drop(cow);
-
-            let _ = GUARD_POOL.trim_if_quiet();
-            let _ = GUARD_POOL.trim_if_quiet();
-            assert_eq!(GUARD_POOL.trim_if_quiet(), 0);
-            assert_eq!(GUARD_POOL.held(), 0);
-        });
-    }
-
     #[test]
     fn preprocess_mid_batch_error_recycles_pooled_output_once() {
         static ERR_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();

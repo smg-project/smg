@@ -7,7 +7,7 @@ use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use ndarray::Array3;
 
 use crate::{
-    buffer_pool,
+    buffer_pool::{self, PooledFrame},
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
     pixel_convert::{F16FormulaVerdict, StripWriter, WireWriter},
     types::{Modality, RgbFrameRef},
@@ -573,20 +573,6 @@ fn write_patches_with_lut(
         }
     }
     written
-}
-
-struct PooledFrame(Vec<u8>);
-
-impl PooledFrame {
-    fn take(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.0)
-    }
-}
-
-impl Drop for PooledFrame {
-    fn drop(&mut self) {
-        buffer_pool::recycle(std::mem::take(&mut self.0));
-    }
 }
 
 /// Write `data`'s RGB patches into `band` in reading order and zero any trailing padding slots.
