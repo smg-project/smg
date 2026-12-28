@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt,
     future::Future,
     io,
     pin::Pin,
@@ -23,7 +24,7 @@ use smg_worker::{
     registry::{Generation, WorkerRegistry},
     test_support::{
         count_worker_reads, no_health_check, panicking_reads, panicking_reads_with, ready_worker,
-        PANIC_METADATA, PANIC_ROUTING_STATE, PANIC_URL,
+        PANIC_METADATA, PANIC_ONCE, PANIC_ROUTING_STATE, PANIC_URL,
     },
     worker::{WorkerLoadResponse, WorkerStatus, WorkerType},
 };
@@ -33,7 +34,6 @@ use crate::{
     document::spec::{Admission, AppliedSpec, PolicySpec},
     engine::{
         decision_engine::DecisionEngine,
-        framework::admission::DeferredDrops,
         in_process::{
             lists::{LentList, ModelLists, PublishedList},
             membership::Members as RegistryMembers,
@@ -43,7 +43,10 @@ use crate::{
         InProcess, PairLists, PartnerClasses, PlaceRequest, WorkerLists,
     },
     stages::registry::StageRegistry,
-    tracking::lease::{Outcome, Side, TransportClass},
+    tracking::{
+        lease::{Outcome, Side, TransportClass},
+        Placed,
+    },
 };
 
 #[derive(Debug)]
@@ -260,6 +263,44 @@ fn sent_only_enforce_spec(limit: u32) -> PolicySpec {
     doc.admissions.insert("batch".to_owned(), admission);
     doc.bindings[0].admission = Some("batch".to_owned());
     doc
+}
+
+fn single_beside_pair_spec() -> PolicySpec {
+    serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "s": { "filter": ["healthy"], "pick": "round-robin" },
+            "p": { "filter": ["healthy"], "pick": "round-robin" },
+            "d": { "filter": ["healthy"], "pick": "round-robin" },
+        },
+        "admissions": {
+            "single_adm": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 5000 }],
+                },
+            },
+            "pair_adm": {
+                "load_limits": {
+                    "prefill": [{ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
+                    "decode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 5000 }],
+                },
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-single" }, "profile": "s", "admission": "single_adm" },
+            { "match": { "model": "model-pair" }, "plan": "pd-pair", "profile": { "prefill": "p", "decode": "d" }, "admission": "pair_adm" },
+        ],
+    }))
+    .expect("valid mixed spec")
 }
 
 fn poll_once<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
@@ -479,41 +520,7 @@ fn single_address_reuse_across_models_drops_old_model_membership() {
 
 #[tokio::test(start_paused = true)]
 async fn heard_event_does_not_wake_paired_ticket_against_panicking_prefill() {
-    let doc: PolicySpec = serde_json::from_value(json!({
-        "apiVersion": "smg.policy/v1",
-        "generation": 1,
-        "profiles": {
-            "s": { "filter": ["healthy"], "pick": "round-robin" },
-            "p": { "filter": ["healthy"], "pick": "round-robin" },
-            "d": { "filter": ["healthy"], "pick": "round-robin" },
-        },
-        "admissions": {
-            "single_adm": {
-                "load_limits": {
-                    "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }]
-                },
-                "scheduler": {
-                    "retry_after_s": { "min": 1, "max": 2 },
-                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 5000 }],
-                },
-            },
-            "pair_adm": {
-                "load_limits": {
-                    "prefill": [{ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
-                    "decode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
-                },
-                "scheduler": {
-                    "retry_after_s": { "min": 1, "max": 2 },
-                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 5000 }],
-                },
-            }
-        },
-        "bindings": [
-            { "match": { "model": "model-single" }, "profile": "s", "admission": "single_adm" },
-            { "match": { "model": "model-pair" }, "plan": "pd-pair", "profile": { "prefill": "p", "decode": "d" }, "admission": "pair_adm" },
-        ],
-    }))
-    .expect("valid mixed spec");
+    let doc = single_beside_pair_spec();
 
     let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
     let s0 = ready_worker(&url(0), "model-single");
@@ -662,7 +669,7 @@ async fn waiting_tickets_on_full_survivor_stay_held_across_sibling_leave() {
 
 #[test]
 fn restaff_preserves_parked_sent_requests_booking() {
-    use crate::tracking::Placed;
+    use Placed;
 
     let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
     let w0 = ready_worker(&url(0), MODEL);
@@ -775,7 +782,7 @@ fn pair_pools_stay_on_main_behavior() {
     let doc_in_force = engine.in_force();
     let admitted = doc_in_force.spec.engine().admitted().expect("admitted");
     assert!(
-        admitted.expired_single_pools().is_empty(),
+        admitted.expired_single_pools().1.is_empty(),
         "pair rooms must stay SinglePool::Mixed and never enter expired_single_pools"
     );
     drop(doc_in_force);
@@ -1005,116 +1012,76 @@ fn panicking_provider_in_sweep_increments_faults_without_skipping_sweep() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_restaff_wakes_no_ticket_before_a_panicked_read_is_retried() {
-    let doc: PolicySpec = serde_json::from_value(json!({
-        "apiVersion": "smg.policy/v1",
-        "generation": 1,
-        "profiles": {
-            "s": { "filter": ["healthy"], "pick": "round-robin" },
-            "p": { "filter": ["healthy"], "pick": "round-robin" },
-            "d": { "filter": ["healthy"], "pick": "round-robin" },
-        },
-        "admissions": {
-            "single_adm": {
-                "load_limits": {
-                    "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }]
-                },
-                "scheduler": {
-                    "retry_after_s": { "min": 1, "max": 2 },
-                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
-                },
-            },
-            "pair_adm": {
-                "load_limits": {
-                    "prefill": [{ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
-                    "decode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
-                },
-                "scheduler": {
-                    "retry_after_s": { "min": 1, "max": 2 },
-                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
-                },
-            }
-        },
-        "bindings": [
-            { "match": { "model": "model-single" }, "profile": "s", "admission": "single_adm" },
-            { "match": { "model": "model-pair" }, "plan": "pd-pair", "profile": { "prefill": "p", "decode": "d" }, "admission": "pair_adm" },
-        ],
-    }))
-    .expect("valid mixed spec");
-
+/// A pair's request waits on its decode, which turns ready as its prefill turns unready and its
+/// readiness reads panic by `mask_bits`. Answers what the request reads behind one sweep.
+fn turn_behind_one_sweep(mask_bits: u8, provider: bool) -> Poll<Turn> {
     let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
-    let s0 = ready_worker(&url(0), "model-single");
-    let s1 = ready_worker(&url(1), "model-single");
-    registry.register(Arc::clone(&s0)).expect("register s0");
-    let id_s1 = registry.register(Arc::clone(&s1)).expect("register s1");
-
-    let p0_inner = typed_worker(2, "model-pair", WorkerType::Prefill);
-    let mask = Arc::new(AtomicU8::new(0));
-    let mask_drop = Arc::clone(&mask);
-    let p0 = panicking_reads_with(
-        Arc::clone(&p0_inner),
-        Arc::clone(&mask),
-        Arc::new(move || mask_drop.store(0, Ordering::SeqCst)),
-    );
+    let single = [0, 1].map(|at| ready_worker(&url(at), "model-single"));
+    let [_, id_s1] = single.map(|worker| registry.register(worker).expect("a single worker"));
+    let p0 = typed_worker(2, "model-pair", WorkerType::Prefill);
     let d0 = typed_worker(3, "model-pair", WorkerType::Decode);
     d0.set_status(WorkerStatus::NotReady);
-    registry.register(p0).expect("register p0");
+    let mask = Arc::new(AtomicU8::new(0));
+    let panics = panicking_reads(Arc::clone(&p0), Arc::clone(&mask));
+    registry.register(panics).expect("register p0");
     registry.register(Arc::clone(&d0)).expect("register d0");
 
-    let engine = enforced(&doc);
-    engine.set_lists(HostLists::new(Arc::clone(&registry)));
+    let engine = enforced(&single_beside_pair_spec());
+    if provider {
+        engine.set_lists(HostLists::new(Arc::clone(&registry)));
+    }
     let now = tokio::time::Instant::now().into_std();
     let (_feed, loads) = monitor(&queued_report(&[(0, 0), (1, 0), (2, 3), (3, 3)]));
     engine.admitted_loads(&Arc::clone(&loads.borrow()), now);
-
     let gen_s = registry.generation("model-single");
     warm_single(engine, "model-single", &gen_s.single);
     drop(gen_s);
-
     let gen_p = registry.generation("model-pair");
     let classes = PartnerClasses::number(1, [&[0_u32][..]]);
-    let pair_lists = PairLists::of(gen_p.prefill.lent(), gen_p.decode.lent(), &classes, &Open);
-    let req_p = PlaceRequest {
+    let pair = PairLists::of(gen_p.prefill.lent(), gen_p.decode.lent(), &classes, &Open);
+    let req = PlaceRequest {
         priority: -100,
-        ..PlaceRequest::of("model-pair", WorkerLists::Pair(pair_lists))
+        ..PlaceRequest::of("model-pair", WorkerLists::Pair(pair))
     };
-    let Err(Unplaced::Held(ticket)) = engine.place(&req_p) else {
-        panic!("not-ready decode must hold pair ticket");
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("a decode that is not ready must hold the request");
     };
-    let mut fut = Box::pin(engine.turn(ticket));
-    assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
+    let mut wait = Box::pin(engine.turn(ticket));
+    assert_eq!(poll_once(wait.as_mut()), Poll::Pending);
 
     registry.remove(&id_s1).expect("remove s1");
     d0.set_status(WorkerStatus::Ready);
-    p0_inner.set_status(WorkerStatus::NotReady);
-    mask.store(PANIC_ROUTING_STATE, Ordering::SeqCst);
-
-    let mut drops = DeferredDrops::default();
-    engine.restaff_unlisted(&engine.in_force(), now, &mut drops);
-    assert!(drops.reopened, "d0 opened against the room p0 last had");
-    assert_eq!(
-        poll_once(fut.as_mut()),
-        Poll::Pending,
-        "a restaff must leave the wake to the ticket sweep"
-    );
-    drop(drops);
-    assert_eq!(mask.load(Ordering::SeqCst), 0, "p0's read panicked");
+    p0.set_status(WorkerStatus::NotReady);
+    mask.store(mask_bits, Ordering::SeqCst);
+    let before = engine.upkeep_faults();
     engine.sweep(now + Duration::from_secs(1));
-    assert_eq!(
-        poll_once(fut.as_mut()),
-        Poll::Pending,
-        "the sweep retries p0 before it wakes tickets"
-    );
+    assert!(engine.upkeep_faults() > before, "p0's read panicked");
+    let turn = poll_once(wait.as_mut());
+    if turn.is_pending() {
+        assert_eq!(mask.load(Ordering::SeqCst), 0, "p0's read recovered");
+        p0.set_status(WorkerStatus::Ready);
+        engine.sweep(now + Duration::from_secs(2));
+        assert_eq!(poll_once(wait.as_mut()), Poll::Ready(Turn::Now));
+    }
+    turn
+}
 
-    p0_inner.set_status(WorkerStatus::Ready);
-    engine.sweep(now + Duration::from_secs(2));
+#[tokio::test(start_paused = true)]
+async fn a_read_that_panics_once_gives_no_turn_within_one_sweep() {
+    let turn = turn_behind_one_sweep(PANIC_ROUTING_STATE | PANIC_ONCE, true);
     assert_eq!(
-        poll_once(fut.as_mut()),
-        Poll::Ready(Turn::Now),
-        "ticket turns once p0 is ready"
+        turn,
+        Poll::Pending,
+        "the sweep reads p0 again ahead of the wake"
     );
-    drop(gen_p);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_panics_each_time_turns_with_or_without_a_provider() {
+    for provider in [true, false] {
+        let turn = turn_behind_one_sweep(PANIC_ROUTING_STATE, provider);
+        assert_eq!(turn, Poll::Ready(Turn::Now), "provider: {provider}");
+    }
 }
 
 #[test]
@@ -1367,7 +1334,7 @@ fn superseded_batch_token_does_not_rebind_newer_registration_booking() {
         registry: Arc<WorkerRegistry<RoleLists>>,
         engine: &'static InProcess,
         id_old: Mutex<Option<smg_worker::registry::WorkerId>>,
-        booked: Mutex<Option<crate::tracking::Placed>>,
+        booked: Mutex<Option<Placed>>,
     }
 
     impl ModelLists for ReassignDuringA {
@@ -1397,10 +1364,9 @@ fn superseded_batch_token_does_not_rebind_newer_registration_booking() {
                         priority: -100,
                         ..PlaceRequest::of("model-b", WorkerLists::Single(gen_b.single.lent()))
                     };
-                    let placed = crate::tracking::Placed::try_from(
-                        self.engine.place(&req_b).expect("book B on w_new"),
-                    )
-                    .expect("owned booking on w_new");
+                    let placed =
+                        Placed::try_from(self.engine.place(&req_b).expect("book B on w_new"))
+                            .expect("owned booking on w_new");
                     *self.booked.lock() = Some(placed);
                 }
             }
@@ -1896,5 +1862,380 @@ async fn empty_surviving_room_does_not_force_join_restate_on_subsequent_sweeps()
     assert_eq!(
         reads, [4; 4],
         "one restate a sweep where the provider has no worker, no answer, a panic, a broken join"
+    );
+}
+
+struct Answers<F>(F);
+
+impl<F> fmt::Debug for Answers<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Answers")
+    }
+}
+
+impl<F> ModelLists for Answers<F>
+where
+    F: Fn(&str, &mut dyn FnMut(LentList<'_>)) + Send + Sync + 'static,
+{
+    fn lists_of(&self, _model: &str, _hand: &mut dyn FnMut(LentList<'_>)) {}
+
+    fn role_lists_of(&self, model: &str, _role: Role, hand: &mut dyn FnMut(LentList<'_>)) -> bool {
+        (self.0)(model, hand);
+        true
+    }
+}
+
+fn hand_all(lists: &[&PublishedList], hand: &mut dyn FnMut(LentList<'_>)) {
+    for list in lists.iter().filter(|list| !list.workers().is_empty()) {
+        hand(list.lent());
+    }
+}
+
+fn booked_on(engine: &'static InProcess, model: &str, list: &PublishedList) -> Option<Placed> {
+    let req = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(model, WorkerLists::Single(list.lent()))
+    };
+    let decision = engine.place(&req).ok()?;
+    Some(Placed::try_from(decision).expect("an owned booking"))
+}
+
+/// A reader pins the list that a sweep's provider hands. Behind the answer its worker's address
+/// goes to a new registration for `next`, which a request books. Answers the gauges of `next`.
+fn gauges_behind_a_pinned_answer(next: &'static str) -> (String, String) {
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let first = [0, 1].map(|at| ready_worker(&url(at), "model-a"));
+    let [id0, id1] = first.map(|worker| registry.register(worker).expect("a first worker"));
+    let engine = enforced(&sent_only_enforce_spec(1));
+    let gen = registry.generation("model-a");
+    warm_single(engine, "model-a", &gen.single);
+    drop(gen);
+    registry.remove(&id1).expect("remove w1");
+    let pinned = registry.generation("model-a");
+
+    let booked = Arc::new(Mutex::new(None));
+    let (reg, book, id0) = (
+        Arc::clone(&registry),
+        Arc::clone(&booked),
+        Mutex::new(Some(id0)),
+    );
+    let answers = move |model: &str, hand: &mut dyn FnMut(LentList<'_>)| {
+        hand_all(&[&reg.generation(model).single], hand);
+        if let Some(id0) = id0.lock().take() {
+            reg.remove(&id0).expect("remove w0");
+            reg.register(ready_worker(&url(0), next))
+                .expect("register the newer worker");
+            *book.lock() = booked_on(engine, next, &reg.generation(next).single);
+        }
+    };
+    engine.set_lists(Arc::new(Answers(answers)));
+    engine.sweep(Instant::now() + Duration::from_secs(1));
+    drop(pinned);
+    let gauges = gauge_for(engine, next, "single");
+    assert!(
+        booked.lock().take().is_some(),
+        "the newer worker was booked"
+    );
+    gauges
+}
+
+#[test]
+fn a_pinned_older_answer_takes_no_address_from_a_newer_booking() {
+    let gauges = gauges_behind_a_pinned_answer("model-a");
+    assert_eq!(gauges, ("1".into(), "1".into()));
+}
+
+#[test]
+fn a_pinned_older_answer_takes_no_address_from_another_models_booking() {
+    let gauges = gauges_behind_a_pinned_answer("model-b");
+    assert_eq!(gauges, ("1".into(), "1".into()));
+}
+
+const FLEET: &str = smg_worker::UNKNOWN_MODEL_ID;
+
+/// The model's room and the fleet's, each warmed on two workers, of which the second has left.
+/// Answers the id of the first.
+fn model_beside_its_fleet() -> (
+    Arc<WorkerRegistry<RoleLists>>,
+    &'static InProcess,
+    smg_worker::registry::WorkerId,
+) {
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let first = [0, 1].map(|at| ready_worker(&url(at), MODEL));
+    let [id0, id1] = first.map(|worker| registry.register(worker).expect("a first worker"));
+    let engine = enforced(&sent_only_enforce_spec(1));
+    engine.set_lists(HostLists::new(Arc::clone(&registry)));
+    for model in [FLEET, MODEL] {
+        let gen = registry.generation(model);
+        warm_single(engine, model, &gen.single);
+    }
+    registry.remove(&id1).expect("remove w1");
+    (registry, engine, id0)
+}
+
+/// A registry batch gives a model its new list at once, and the fleet its own at the end.
+#[test]
+fn a_fleet_list_behind_its_registry_batch_takes_no_address_from_an_earlier_booking() {
+    let (registry, engine, id0) = model_beside_its_fleet();
+    let now = Instant::now();
+    let _booked = registry.batch_membership(2, || {
+        registry.remove(&id0).expect("remove w0");
+        registry
+            .register(ready_worker(&url(0), MODEL))
+            .expect("register the newer worker");
+        let booked = booked_on(engine, MODEL, &registry.generation(MODEL).single);
+        assert!(booked.is_some(), "a request books it ahead of the scan");
+        engine.sweep(now + Duration::from_secs(1));
+        assert_eq!(gauge_for(engine, MODEL, "single"), ("1".into(), "1".into()));
+        assert_eq!(
+            gauge_for(engine, FLEET, "single"),
+            ("0".into(), "1".into()),
+            "the room left out outlives the sweep, with no list and no worker"
+        );
+        booked
+    });
+    engine.sweep(now + Duration::from_secs(2));
+    assert_eq!(gauge_for(engine, MODEL, "single"), ("1".into(), "1".into()));
+    assert_eq!(
+        gauge_for(engine, FLEET, "single").0,
+        "1",
+        "the fleet's room is staffed at the sweep behind the batch"
+    );
+}
+
+#[test]
+fn an_address_that_two_answers_name_stays_with_the_booked_worker() {
+    let (registry, engine, id0) = model_beside_its_fleet();
+    let _booked = registry.batch_membership(3, || {
+        registry.remove(&id0).expect("remove w0");
+        registry
+            .register(ready_worker(&url(0), MODEL))
+            .expect("register the newer worker");
+        let booked = booked_on(engine, MODEL, &registry.generation(MODEL).single);
+        registry
+            .register(ready_worker(&url(2), MODEL))
+            .expect("register w2, which expires the booked list");
+        engine.sweep(Instant::now() + Duration::from_secs(1));
+        let gen = registry.generation(MODEL);
+        let second = booked_on(engine, MODEL, &gen.single);
+        assert!(second.is_some(), "w2 has room");
+        assert!(
+            booked_on(engine, MODEL, &gen.single).is_none(),
+            "both workers hold a booking"
+        );
+        [booked, second]
+    });
+}
+
+#[test]
+fn an_older_empty_answer_does_not_settle_a_room_joined_since() {
+    let registry = Arc::new(WorkerRegistry::<DualRegularLists>::new());
+    let first = [ready_worker(&url(0), MODEL), grpc_regular_worker(1, MODEL)];
+    let ids = first.map(|worker| registry.register(worker).expect("a first worker"));
+    let engine = enforced(&single_enforce_spec(4));
+    let (_feed, loads) = monitor(&queued_report(&[(0, 0), (1, 0), (2, 0), (3, 0)]));
+    let now = Instant::now();
+    engine.admitted_loads(&Arc::clone(&loads.borrow()), now);
+    let gen = registry.generation(MODEL);
+    warm_single(engine, MODEL, &gen.http);
+    warm_single(engine, MODEL, &gen.grpc);
+    drop(gen);
+    for id in &ids {
+        registry.remove(id).expect("remove a first worker");
+    }
+    let (reg, asked) = (Arc::clone(&registry), AtomicBool::new(false));
+    let answers = move |model: &str, hand: &mut dyn FnMut(LentList<'_>)| {
+        let gen = reg.generation(model);
+        hand_all(&[&gen.http, &gen.grpc], hand);
+        if !asked.swap(true, Ordering::SeqCst) {
+            reg.register(ready_worker(&url(2), MODEL)).expect("h1");
+            reg.register(grpc_regular_worker(3, MODEL)).expect("g1");
+            warm_single(engine, MODEL, &reg.generation(MODEL).http);
+        }
+    };
+    engine.set_lists(Arc::new(Answers(answers)));
+    engine.sweep(now + Duration::from_secs(1));
+    engine.sweep(now + Duration::from_secs(2));
+    assert_eq!(
+        gauge_pair(engine, "single"),
+        ("2".into(), "0".into()),
+        "the gRPC worker counts too"
+    );
+}
+
+#[test]
+fn a_room_left_out_outlives_its_sweep_and_settles_at_the_next() {
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let id_a = registry
+        .register(ready_worker(&url(0), "model-a"))
+        .expect("register a0");
+    registry
+        .register(ready_worker(&url(1), "model-b"))
+        .expect("register b0");
+    let engine = enforced(&sent_only_enforce_spec(1));
+    for model in ["model-a", "model-b"] {
+        let gen = registry.generation(model);
+        warm_single(engine, model, &gen.single);
+    }
+    registry.remove(&id_a).expect("remove a0");
+    let (reg, asked) = (Arc::clone(&registry), AtomicBool::new(false));
+    let answers = move |model: &str, hand: &mut dyn FnMut(LentList<'_>)| {
+        hand_all(&[&reg.generation(model).single], hand);
+        if !asked.swap(true, Ordering::SeqCst) {
+            reg.register(ready_worker(&url(2), "model-b")).expect("b1");
+            warm_single(engine, "model-b", &reg.generation("model-b").single);
+        }
+    };
+    engine.set_lists(Arc::new(Answers(answers)));
+    let now = Instant::now();
+    engine.sweep(now + Duration::from_secs(1));
+    assert_eq!(
+        gauge_for(engine, "model-a", "single"),
+        ("0".into(), "1".into()),
+        "a list joined behind the empty answer, so it settles nothing"
+    );
+    engine.sweep(now + Duration::from_secs(2));
+    assert_eq!(
+        gauge_for(engine, "model-a", "single"),
+        ("<missing>".into(), "<missing>".into()),
+        "the next answer settles the room, and it retires"
+    );
+}
+
+#[test]
+fn a_list_that_fails_to_convert_costs_no_list_that_converted() {
+    let registry = Arc::new(WorkerRegistry::<DualRegularLists>::new());
+    let mask = Arc::new(AtomicU8::new(0));
+    let http = [0, 1].map(|at| ready_worker(&url(at), MODEL));
+    let [_, id1] = http.map(|worker| registry.register(worker).expect("an HTTP worker"));
+    let breaks = panicking_reads(grpc_regular_worker(2, MODEL), Arc::clone(&mask));
+    registry.register(breaks).expect("register g0");
+    let engine = enforced(&single_enforce_spec(4));
+    let (_feed, loads) = monitor(&queued_report(&[(0, 0), (1, 0), (2, 0)]));
+    let now = Instant::now();
+    engine.admitted_loads(&Arc::clone(&loads.borrow()), now);
+    let gen = registry.generation(MODEL);
+    warm_single(engine, MODEL, &gen.http);
+    warm_single(engine, MODEL, &gen.grpc);
+    drop(gen);
+    registry.remove(&id1).expect("remove h1");
+
+    let (reg, asked) = (Arc::clone(&registry), AtomicBool::new(false));
+    let answers = move |model: &str, hand: &mut dyn FnMut(LentList<'_>)| {
+        let gen = reg.generation(model);
+        hand_all(&[&gen.http], hand);
+        if !asked.swap(true, Ordering::SeqCst) {
+            mask.store(PANIC_METADATA, Ordering::SeqCst);
+        }
+        hand_all(&[&gen.grpc], hand);
+        mask.store(0, Ordering::SeqCst);
+    };
+    engine.set_lists(Arc::new(Answers(answers)));
+    engine.sweep(now + Duration::from_secs(1));
+    assert_eq!(
+        gauge_pair(engine, "single"),
+        ("1".into(), "0".into()),
+        "the list that converted counts"
+    );
+    engine.sweep(now + Duration::from_secs(2));
+    assert_eq!(
+        gauge_pair(engine, "single"),
+        ("2".into(), "0".into()),
+        "the next sweep asks for the other again"
+    );
+}
+
+/// No sweep asks a pair's room. Its list still counts while a reader pins it, and no longer.
+#[test]
+fn an_expired_list_of_a_room_never_asked_holds_up_no_regular_room() {
+    for pinned in [false, true] {
+        let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+        let pair = [(0, WorkerType::Prefill), (3, WorkerType::Decode)];
+        let pair = pair.map(|(at, kind)| typed_worker(at, "model-pair", kind));
+        let [id_p0, _] = pair.map(|worker| registry.register(worker).expect("a pair worker"));
+        let single = [1, 2].map(|at| ready_worker(&url(at), "model-single"));
+        let [_, id_s2] = single.map(|worker| registry.register(worker).expect("a single worker"));
+        let engine = enforced(&single_beside_pair_spec());
+        engine.set_lists(HostLists::new(Arc::clone(&registry)));
+        let (_feed, loads) = monitor(&queued_report(&[(0, 0), (1, 0), (2, 0), (3, 0)]));
+        let now = Instant::now();
+        engine.admitted_loads(&Arc::clone(&loads.borrow()), now);
+        let gen_s = registry.generation("model-single");
+        warm_single(engine, "model-single", &gen_s.single);
+        drop(gen_s);
+        let gen_p = registry.generation("model-pair");
+        let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+        let lists = PairLists::of(gen_p.prefill.lent(), gen_p.decode.lent(), &classes, &Open);
+        let req = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("model-pair", WorkerLists::Pair(lists))
+        };
+        drop(engine.place(&req).expect("warm pair passes"));
+        let reader = pinned.then(|| Arc::clone(&gen_p));
+        drop(gen_p);
+
+        registry.remove(&id_p0).expect("remove p0");
+        registry
+            .register(ready_worker(&url(0), "model-single"))
+            .expect("register at p0's address");
+        registry.remove(&id_s2).expect("remove s2");
+        engine.sweep(now + Duration::from_secs(1));
+        let staffed = ("2".to_owned(), "0".to_owned());
+        let first = gauge_for(engine, "model-single", "single");
+        assert_eq!(
+            first == staffed,
+            !pinned,
+            "pinned: {pinned}, read {first:?}"
+        );
+        drop(reader);
+        engine.sweep(now + Duration::from_secs(2));
+        assert_eq!(gauge_for(engine, "model-single", "single"), staffed);
+    }
+}
+
+#[test]
+fn an_answer_replaced_behind_its_reading_holds_up_no_other_room() {
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let first = [
+        (0, "model-a"),
+        (1, "model-a"),
+        (2, "model-b"),
+        (3, "model-b"),
+    ];
+    let first = first.map(|(at, model)| ready_worker(&url(at), model));
+    let ids = first.map(|worker| registry.register(worker).expect("a first worker"));
+    let [id_a0, id_a1, _, id_b3] = ids;
+    let engine = enforced(&sent_only_enforce_spec(1));
+    for model in ["model-a", "model-b"] {
+        let gen = registry.generation(model);
+        warm_single(engine, model, &gen.single);
+    }
+    registry.remove(&id_a1).expect("remove a1");
+    registry.remove(&id_b3).expect("remove b3");
+    let (reg, id_a0) = (Arc::clone(&registry), Mutex::new(Some(id_a0)));
+    let answers = move |model: &str, hand: &mut dyn FnMut(LentList<'_>)| {
+        hand_all(&[&reg.generation(model).single], hand);
+        if let Some(id_a0) = id_a0.lock().take() {
+            assert_eq!(model, "model-a", "it is asked first");
+            reg.remove(&id_a0).expect("remove a0");
+            reg.register(ready_worker(&url(0), "model-b"))
+                .expect("register at a0's address");
+            reg.register(ready_worker(&url(4), "model-a"))
+                .expect("register a4");
+        }
+    };
+    engine.set_lists(Arc::new(Answers(answers)));
+    let now = Instant::now();
+    engine.sweep(now + Duration::from_secs(1));
+    assert_eq!(
+        gauge_for(engine, "model-b", "single"),
+        ("2".into(), "0".into()),
+        "the batch holds a0's workers, and its list has expired all the same"
+    );
+    engine.sweep(now + Duration::from_secs(2));
+    assert_eq!(
+        gauge_for(engine, "model-a", "single"),
+        ("1".into(), "0".into()),
+        "the room of the replaced answer is asked again"
     );
 }

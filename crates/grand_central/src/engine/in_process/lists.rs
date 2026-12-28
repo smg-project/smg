@@ -470,7 +470,8 @@ impl HandedLists {
 }
 
 impl InProcess {
-    /// Registers the program's worker lists; only the first call counts.
+    /// Registers the program's worker lists; only the first call counts. It waits while `apply`
+    /// asks `Members::standing` and `Members::facts_of`: call it holding no lock that those take.
     pub fn set_lists(&self, lists: Arc<dyn ModelLists>) {
         let telling = self.telling.lock();
         let handed = self.lists.0.set(lists);

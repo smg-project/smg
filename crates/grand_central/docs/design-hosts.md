@@ -58,8 +58,8 @@ A host's start has these steps.
 4. **It hands its worker lists by model, once**: `engine.set_lists(lists)`, beside the start, which does not take them yet.
    The host implements `ModelLists` over its registry.
    The engine's task fills a list's cell after the registry's event of the membership change.
-   Where the host also answers the optional `ModelLists::role_lists_of`, the task's upkeep restaffs a regular single-role admission pool whose list expired.
    A later call is ignored.
+   Where the host also answers the optional `ModelLists::role_lists_of`, the task's upkeep restaffs a regular single-role admission pool whose list expired.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
    The engine keeps the channel under any document, and its task keeps the channel's newest snapshot under any document.
@@ -348,7 +348,9 @@ A host may also answer `ModelLists::role_lists_of`.
 It is optional: its default answers `false`, and an admission's pool then takes its next list from a request alone.
 A host that answers `true` hands the lists that the model has for the role, and none where no worker serves it.
 The upkeep asks it for a regular single-role pool whose list expired, so the pool counts the workers that stand within one sweep, with no request.
-The engine keeps weak handles alone, so the host lends the lists that it keeps published, not one made for the call.
+The engine keeps no list past the sweep, so the host lends the lists that it keeps published, not one made for the call.
+A sweep takes nothing where a request staffed a list since it began, and it takes no address from a worker that another list still names.
+The pool is then asked again at the next sweep, and a request staffs it at once.
 The call is off the request path: it must not wait, and it holds no guard of the registry across `hand`.
 A panic in it is held and counted with the same faults.
 

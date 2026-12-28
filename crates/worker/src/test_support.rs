@@ -820,6 +820,8 @@ pub const PANIC_URL: u8 = 1 << 0;
 pub const PANIC_ROUTING_STATE: u8 = 1 << 1;
 pub const PANIC_STATUS: u8 = 1 << 2;
 pub const PANIC_METADATA: u8 = 1 << 3;
+/// Beside another bit: the mask clears as the first such read panics.
+pub const PANIC_ONCE: u8 = 1 << 7;
 
 struct PanicDropHook(Arc<dyn Fn() + Send + Sync>);
 
@@ -863,6 +865,9 @@ impl UnobservableWorker {
     #[expect(clippy::panic, reason = "test helper injects custom worker panics")]
     fn check_panic(&self, bit: u8, msg: &'static str) {
         if self.panics(bit) {
+            if let Some(mask) = self.panic_on.as_ref().filter(|_| self.panics(PANIC_ONCE)) {
+                mask.store(0, Ordering::SeqCst);
+            }
             if let Some(hook) = &self.on_panic_drop {
                 panic_any(DropPayload(Arc::clone(&hook.0)));
             }

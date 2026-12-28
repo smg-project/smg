@@ -11,7 +11,7 @@ use std::{
             AtomicBool, AtomicU8, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
         },
-        Arc,
+        Arc, Weak,
     },
     time::{Duration, Instant},
 };
@@ -21,7 +21,7 @@ use smg_worker::{
     identity::basic::{RequestCompletionSink, Worker},
     load::state::{one_rank_load_reqs_only, LoadCursor, LoadSnapshot},
     test_support::{
-        count_worker_reads, counting_url_reads, panicking_reads_with, ready_worker,
+        count_worker_reads, counting_url_reads, panicking_reads, ready_worker,
         without_runtime_state, WorkerMonitor, WorkerRegistry, PANIC_URL,
     },
     worker::WorkerStatus,
@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{
     engine::framework::admission::{
-        over_bit, DeferredDrops, RestaffOutcome, SinglePool, WeakPoolList, UNCOUNTED, UNREPORTED,
+        over_bit, DeferredDrops, HandedList, SinglePool, UNCOUNTED, UNREPORTED,
     },
     stages::cost_terms::CostTerm,
 };
@@ -968,25 +968,10 @@ fn two_panicking_outgoing_workers_from_one_list_do_not_abort() {
 
 type RebindStep = Box<dyn FnOnce(&Arc<dyn Worker>)>;
 type BetweenPoolsStep = Box<dyn FnOnce(usize)>;
-type UpgradeStep = Box<dyn FnOnce()>;
 
 thread_local! {
     static REBIND_STEP: std::cell::RefCell<Option<RebindStep>> = const { std::cell::RefCell::new(None) };
     static BETWEEN_POOLS_STEP: std::cell::RefCell<Option<BetweenPoolsStep>> = const { std::cell::RefCell::new(None) };
-    static UPGRADE_STEP: std::cell::RefCell<Option<UpgradeStep>> = const { std::cell::RefCell::new(None) };
-}
-
-pub(in crate::engine::framework::admission) fn run_the_upgrade_step() {
-    if let Some(step) = UPGRADE_STEP.with(|slot| slot.borrow_mut().take()) {
-        step();
-    }
-}
-
-/// Runs `step` under `kept` once a restaff has upgraded its first list.
-fn on_upgrade(step: impl FnOnce() + 'static) {
-    UPGRADE_STEP.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(step));
-    });
 }
 
 pub(in crate::engine::framework::admission) fn run_the_rebind_step(worker: &Arc<dyn Worker>) {
@@ -1112,32 +1097,32 @@ fn deferred_worker_drops_run_after_kept_unlocks() {
 
 impl Fixture {
     /// `plain` as a regular single-role room that waits for its provider's lists.
-    fn restaff(&self, lists: Vec<(WeakPoolList, u64)>) -> DeferredDrops {
-        {
+    fn restaff(&self, lists: Vec<HandedList>) -> DeferredDrops {
+        let scanned = {
             let mut kept = self.admitted.kept.lock();
             let at = kept.known_by_number[&self.plain.number()];
             kept.known[at].single_pool = SinglePool::Regular;
             kept.known[at].pending_restaff = true;
-        }
+            kept.joins
+        };
         let mut drops = DeferredDrops::default();
-        self.admitted.restaff_single_pools(
-            &[(Arc::clone(&self.plain), RestaffOutcome::Confirmed(lists))],
-            None,
-            (&self.clock, self.now),
-            &mut drops,
-        );
+        let batch = [(Arc::clone(&self.plain), lists, true)];
+        let times = (&self.clock, self.now);
+        self.admitted
+            .restaff_single_pools((scanned, &batch), None, times, &mut drops);
         drops
     }
 }
 
-/// Restaffs from `workers` and one more, whose last handle is the list's: the host lets go of the
-/// list once the engine holds it. Answers whether `kept` was locked as that worker dropped.
+/// Restaffs from `workers` and one more that only the batch holds, and lets go of the batch.
+/// Answers whether `kept` was locked as that worker dropped: by then, and once the deferred drops
+/// went.
 fn locked_as_the_last_worker_drops(
     mut workers: Vec<Arc<dyn Worker>>,
     cut: Option<Box<[u32]>>,
-    behind: Option<(WeakPoolList, u64)>,
-    at_upgrade: impl FnOnce() + 'static,
-) -> Vec<bool> {
+    token: Weak<()>,
+    arm: impl FnOnce(),
+) -> [Vec<bool>; 2] {
     #[derive(Debug)]
     struct LogsDrop {
         admitted: &'static Admitted,
@@ -1161,70 +1146,67 @@ fn locked_as_the_last_worker_drops(
     })));
     workers.push(last);
     let ids = workers.iter().map(|worker| worker_id(&**worker)).collect();
-    let list: Arc<[Arc<dyn Worker>]> = Arc::from(workers);
-    let token = Arc::new(());
     let labels = u64::from(cut.is_some());
-    let weak = (
-        Arc::downgrade(&list),
-        Some(Arc::downgrade(&token)),
-        ids,
-        cut,
-    );
-    on_upgrade(move || {
-        at_upgrade();
-        drop((list, token));
-    });
-    drop(f.restaff([(weak, labels)].into_iter().chain(behind).collect()));
+    let list = (Arc::from(workers), token, ids, cut, labels);
+    arm();
+    let drops = f.restaff(vec![list]);
+    let held = locked.lock().clone();
+    drop(drops);
     let locked = locked.lock().clone();
-    locked
+    [held, locked]
 }
 
+const HELD_THEN_DROPPED_UNLOCKED: [&[bool]; 2] = [&[], &[false]];
+
 #[test]
-fn a_restaff_whose_second_list_is_gone_drops_no_worker_under_kept() {
-    let gone: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    let behind = (Arc::downgrade(&gone), None, Box::default(), None);
-    drop(gone);
-    let locked = locked_as_the_last_worker_drops(Vec::new(), None, Some((behind, 0)), || {});
-    assert_eq!(locked, [false], "one drop, past the lock");
+fn a_restaff_whose_list_is_gone_drops_no_worker_under_kept() {
+    let logged = locked_as_the_last_worker_drops(Vec::new(), None, Weak::new(), || {});
+    assert_eq!(logged, HELD_THEN_DROPPED_UNLOCKED);
 }
 
 #[test]
 fn a_restaff_whose_join_breaks_off_drops_no_worker_under_kept() {
     let mask = Arc::new(AtomicU8::new(0));
-    let breaks = panicking_reads_with(
+    let breaks = panicking_reads(
         ready_worker("http://restaff-breaks:8000", MODEL),
         Arc::clone(&mask),
-        Arc::new(|| {}),
     );
     let first = ready_worker("http://restaff-first:8000", MODEL);
-    let arm = move || mask.store(PANIC_URL, SeqCst);
-    let locked = locked_as_the_last_worker_drops(vec![first, breaks], None, None, arm);
-    assert_eq!(locked, [false], "one drop, past the lock");
+    let arm = || mask.store(PANIC_URL, SeqCst);
+    let live = Arc::new(());
+    let token = Arc::downgrade(&live);
+    let logged = locked_as_the_last_worker_drops(vec![first, breaks], None, token, arm);
+    assert_eq!(logged, HELD_THEN_DROPPED_UNLOCKED);
 }
 
 #[test]
 fn a_restaff_under_a_cut_drops_no_worker_under_kept() {
     let first = ready_worker("http://restaff-first:8000", MODEL);
-    let locked = locked_as_the_last_worker_drops(vec![first], Some(Box::new([0])), None, || {});
-    assert_eq!(locked, [false], "one drop, past the lock");
+    let cut = Some(Box::new([0_u32]) as Box<[_]>);
+    let live = Arc::new(());
+    let token = Arc::downgrade(&live);
+    let logged = locked_as_the_last_worker_drops(vec![first], cut, token, || {});
+    assert_eq!(logged, HELD_THEN_DROPPED_UNLOCKED);
 }
 
 #[test]
 fn a_list_replaced_while_it_joins_leaves_its_room_pending() {
     let f = Fixture::new();
     f.admitted.mark_has_lists();
-    let worker = ready_worker("http://restaff-replaced:8000", MODEL);
-    let ids = Box::new([worker_id(&*worker)]);
-    let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+    let old = ready_worker("http://restaff-replaced:8000", MODEL);
+    let new = ready_worker("http://restaff-replaced:8000", MODEL);
+    let id = worker_id(&*old);
+    drop(f.staffed(&f.plain, id, &old));
     let token = Arc::new(());
-    let weak = (
-        Arc::downgrade(&list),
-        Some(Arc::downgrade(&token)),
-        ids as Box<[_]>,
+    let list = (
+        Arc::from([new]),
+        Arc::downgrade(&token),
+        Box::new([id]) as Box<[_]>,
         None,
+        0,
     );
-    on_upgrade(move || drop((list, token)));
-    drop(f.restaff(vec![(weak, 0)]));
+    on_rebind(move |_| drop(token));
+    drop(f.restaff(vec![list]));
 
     let kept = f.admitted.kept.lock();
     let room = &kept.known[kept.known_by_number[&f.plain.number()]];
@@ -1246,18 +1228,17 @@ fn a_list_that_stands_is_not_joined_again() {
         ready_worker("http://restaff-beside:8000", "model-b"),
         Arc::clone(&reads),
     );
-    let standing = f.staffed(&f.plain, id, &old);
+    let (workers, token): (Arc<[Arc<dyn Worker>]>, _) = (Arc::from([old]), Arc::new(()));
+    let list = || {
+        let ids = Box::new([id]) as Box<[_]>;
+        vec![(Arc::clone(&workers), Arc::downgrade(&token), ids, None, 0)]
+    };
+    drop(f.restaff(list()));
     let _newer = f.staffed(&f.other, id, &new);
     let _beside = f.staffed(&f.other, worker_id(&*beside), &beside);
     reads.store(0, SeqCst);
 
-    let weak = (
-        Arc::downgrade(&standing),
-        None,
-        Box::new([id]) as Box<[_]>,
-        None,
-    );
-    drop(f.restaff(vec![(weak, 0)]));
+    drop(f.restaff(list()));
     let kept = f.admitted.kept.lock();
     let room = &kept.known[kept.known_by_number[&f.plain.number()]];
     assert!(!room.pending_restaff, "the room's lists all stand");

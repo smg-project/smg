@@ -1046,7 +1046,7 @@ impl InProcess {
         let (Some(lists), Some(admitted)) = (self.lists.get(), engine.admitted()) else {
             return;
         };
-        let expired = admitted.expired_single_pools();
+        let (scanned, expired) = admitted.expired_single_pools();
         if expired.is_empty() {
             return;
         }
@@ -1059,39 +1059,32 @@ impl InProcess {
                 .admission_for(&model, Phase::Single)
                 .filter(|found| found.0 == adm)
             else {
-                batches.push((lim, admission::RestaffOutcome::Unanswered));
+                batches.push((lim, Vec::new(), true));
                 continue;
             };
-            let (mut weak, mut ok) = (Vec::new(), true);
+            let (mut handed, mut whole) = (Vec::new(), true);
             let mut take = |lent: LentList<'_>| {
                 if lent.workers.is_empty() {
                     return;
                 }
-                ok &= self
-                    .held(|| {
-                        let m = loaded.members_of(lent);
-                        let r = m.records(&doc.spec, &self.clock);
-                        let cut = (labels != 0).then(|| r.carrying(labels).into());
-                        weak.push((
-                            (
-                                Arc::downgrade(m.workers()),
-                                Some(Arc::downgrade(m.live())),
-                                r.ids().into(),
-                                cut,
-                            ),
-                            labels,
-                        ));
-                    })
-                    .is_some();
+                let kept = self.held(|| {
+                    let m = loaded.members_of(lent);
+                    let r = m.records(&doc.spec, &self.clock);
+                    let cut = (labels != 0).then(|| r.carrying(labels).into());
+                    let (workers, token) = (Arc::clone(m.workers()), Arc::downgrade(m.live()));
+                    handed.push((workers, token, r.ids().into(), cut, labels));
+                });
+                whole &= kept.is_some();
             };
-            let outcome = match self.held(|| lists.role_lists_of(&model, Role::Single, &mut take)) {
-                Some(true) if ok => admission::RestaffOutcome::Confirmed(weak),
-                Some(false) => admission::RestaffOutcome::Unanswered,
-                _ => admission::RestaffOutcome::Faulted,
-            };
-            batches.push((lim, outcome));
+            match self.held(|| lists.role_lists_of(&model, Role::Single, &mut take)) {
+                Some(true) => {}
+                Some(false) => (handed, whole) = (Vec::new(), true),
+                None => whole = false,
+            }
+            batches.push((lim, handed, whole));
         }
-        let faults = admitted.restaff_single_pools(&batches, loads, (&self.clock, now), drops);
+        let batch = (scanned, &batches[..]);
+        let faults = admitted.restaff_single_pools(batch, loads, (&self.clock, now), drops);
         self.note_upkeep(faults);
     }
 
