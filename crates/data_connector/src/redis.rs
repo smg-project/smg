@@ -1498,7 +1498,7 @@ impl ResponseStorage for RedisResponseStorage {
         let outcome = match write(&mut conn, window).await {
             // With the retention off the server may refuse every expiry; the response still closes.
             Err(e @ ResponseStorageError::StorageError(_)) if unlimited && window.is_some() => {
-                tracing::warn!(response_id = %id.0, error = %e, "closing the record without an expiry; `expire_response` has to set it");
+                tracing::warn!(response_id = %id.0, error = %e, "Redis refused a command of the closing write; trying it without an expiry");
                 write(&mut conn, None).await?
             }
             outcome => outcome?,
@@ -1808,7 +1808,8 @@ fn store_if_open_script() -> String {
 
 /// KEYS[1] the hash, KEYS[2..] output-item keys then any identifier index; ARGV[1] object field,
 /// [2] tenant field, [3] `=`tenant, [4] id, [5] retention s, [6] entry score, [7..] fields.
-/// Over an open record the object goes last, so a refused expiry leaves the record open.
+/// Over an open record the expiry goes first: a refused one leaves the record as it was. `STORE`
+/// writes the object first, as its record may be new and `EXPIRE` does nothing to a missing key.
 fn store_script(check_open: bool) -> String {
     let open = if check_open {
         let closed = TERMINAL_RESPONSE_STATUSES
@@ -1831,8 +1832,12 @@ if {closed} then return 'closed' end"
     } else {
         String::new()
     };
-    let put = "for i = 7, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end";
-    let (first, last) = if check_open { ("", put) } else { (put, "") };
+    let expire = "if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[5]) end";
+    let (first, last) = if check_open {
+        (expire, "")
+    } else {
+        ("", expire)
+    };
     format!(
         "{open}
 if ARGV[2] ~= '' and redis.call('EXISTS', KEYS[1]) == 1 then
@@ -1840,12 +1845,12 @@ if ARGV[2] ~= '' and redis.call('EXISTS', KEYS[1]) == 1 then
   if (held and ('=' .. held) or '') ~= ARGV[3] then return 'held' end
 end
 {first}
+for i = 7, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
 local items = #KEYS
 if ARGV[6] ~= '' then items = items - 1 end
 for k = 2, items do
   if ARGV[5] == '' then redis.call('SET', KEYS[k], ARGV[4]) else redis.call('SETEX', KEYS[k], ARGV[5], ARGV[4]) end
 end
-if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[5]) end
 {last}
 if ARGV[6] ~= '' then
   redis.call('ZADD', KEYS[#KEYS], ARGV[6], ARGV[4])

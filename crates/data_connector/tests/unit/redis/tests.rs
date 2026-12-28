@@ -121,6 +121,13 @@ end";
             let first = script.find(write).expect("a write of the script");
             assert!(check < first, "the check runs before any write: {write}");
         }
+        let at = |call: &str| script.find(call).expect("a write of the script");
+        assert_eq!(
+            at("'EXPIRE', KEYS[1]") < at("'HSET'"),
+            checks_status,
+            "only a hash that exists already takes its expiry before the object: {script}"
+        );
+        assert!(at("'HSET'") < at("'SETEX'"), "no item key goes first");
         assert_eq!(script.contains("return 'closed'"), checks_status);
         assert!(script.trim_end().ends_with("return 'stored'"));
     }
@@ -1812,7 +1819,7 @@ struct FakeRedisState {
     fail_key: Option<String>,
     fail_key_once: Option<(String, String)>,
     fail_key_after_load: Option<(String, String)>,
-    refuse_expiry: bool,
+    refuse: Option<&'static str>,
 }
 
 impl FakeRedisState {
@@ -1859,19 +1866,30 @@ impl FakeRedisState {
             return "+closed";
         }
         let script = store_if_open_script();
-        let object_first = script.find("'HSET'") < script.find("'EXPIRE', KEYS[1]");
-        let refused = self.refuse_expiry && !argv[4].is_empty();
-        if object_first || !refused {
-            self.hashes.insert(keys[0].clone(), argv[7].clone());
-        }
-        if refused {
-            return "-NOPERM this user has no permissions to run the 'expire' command";
-        }
-        for key in keys {
-            if let Ok(seconds) = argv[4].parse::<i64>() {
-                self.pttls.insert(key.clone(), seconds * 1000);
-            } else if key != &keys[0] {
-                self.pttls.insert(key.clone(), -1);
+        let mut steps = ["'EXPIRE', KEYS[1]", "'HSET'", "'SETEX'"].map(|call| script.find(call));
+        let [expiry, object, _] = steps;
+        steps.sort_unstable();
+        let seconds = argv[4].parse::<i64>().ok();
+        for step in steps {
+            let command = match seconds {
+                None if step == expiry => continue,
+                _ if step == expiry => "EXPIRE",
+                _ if step == object => "HSET",
+                _ if keys.len() == 1 => continue,
+                None => "SET",
+                Some(_) => "SETEX",
+            };
+            if self.refuse == Some(command) {
+                return "-NOPERM this user has no permissions to run the command";
+            }
+            let pttl = seconds.map_or(-1, |seconds| seconds * 1000);
+            if step == expiry {
+                self.pttls.insert(keys[0].clone(), pttl);
+            } else if step == object {
+                self.hashes.insert(keys[0].clone(), argv[7].clone());
+            } else {
+                let items = keys[1..].iter().map(|key| (key.clone(), pttl));
+                self.pttls.extend(items);
             }
         }
         "+stored"
@@ -2132,32 +2150,59 @@ async fn a_closing_write_of_an_unstored_record_sets_its_window_though_its_answer
 }
 
 #[tokio::test]
-async fn a_refused_expiry_leaves_an_unstored_record_open_for_the_retry() {
-    let (url, state) = spawn_fake_redis().await;
-    let storage = fake_redis_storage(url);
-    let id = ResponseId::from("resp_1");
-    let open = json!({"status": "in_progress", "store": false, "output": []});
-    state.lock().put_response("resp_1", &open, 2_000_000_000);
-    state.lock().refuse_expiry = true;
+async fn a_refused_command_of_a_closing_write_leaves_no_item_key_without_its_object() {
+    const KEPT: i64 = 2_000_000_000;
+    for (refused, retention_days, answer, status, left) in [
+        ("EXPIRE", Some(30), "error", "in_progress", KEPT),
+        ("HSET", Some(30), "error", "in_progress", 600_000),
+        ("SETEX", Some(30), "error", "completed", 600_000),
+        ("HSET", None, "error", "in_progress", 600_000),
+        ("SETEX", None, "closed", "completed", 600_000),
+    ] {
+        let case = format!("{refused} refused, retention {retention_days:?}");
+        let (url, state) = spawn_fake_redis().await;
+        let storage = fake_redis_storage_keeping(url, retention_days);
+        let id = ResponseId::from("resp_1");
+        let open = json!({"status": "in_progress", "store": false, "output": []});
+        let standing = retention_days.map_or(-1, |_| KEPT);
+        state.lock().put_response("resp_1", &open, standing);
+        state.lock().refuse = Some(refused);
 
-    let closed = json!({"status": "completed", "store": false, "output": [{"id": "rs_1"}]});
-    let refused = storage
-        .update_response_object_if_open(&id, closed.clone())
-        .await;
-    assert!(
-        matches!(refused, Err(ResponseStorageError::StorageError(_))),
-        "{refused:?}"
-    );
-    assert_eq!(state.lock().hashes["response:resp_1"], open.to_string());
-    assert_eq!(state.lock().pttls["response:resp_1"], 2_000_000_000);
+        let closed = json!({"status": "completed", "store": false, "output": [{"id": "rs_1"}]});
+        let first = storage
+            .update_response_object_if_open(&id, closed.clone())
+            .await;
+        let answered = match &first {
+            Err(ResponseStorageError::StorageError(_)) => "error",
+            Ok(ConditionalStore::Closed(_)) => "closed",
+            _ => "other",
+        };
+        assert_eq!(answered, answer, "{case}: {first:?}");
+        {
+            let guard = state.lock();
+            let stored: Value = serde_json::from_str(&guard.hashes["response:resp_1"]).unwrap();
+            assert_eq!(stored["status"], status, "{case}");
+            assert_eq!(guard.pttls["response:resp_1"], left, "{case}");
+            assert_eq!(guard.pttls.get("output_item:rs_1"), None, "{case}");
+        }
 
-    state.lock().refuse_expiry = false;
-    let retried = storage.update_response_object_if_open(&id, closed).await;
-    assert!(
-        matches!(retried, Ok(ConditionalStore::Stored)),
-        "{retried:?}"
-    );
-    assert_eq!(state.lock().pttls["response:resp_1"], 600_000);
+        state.lock().refuse = None;
+        let retried = storage.update_response_object_if_open(&id, closed).await;
+        if status == "completed" {
+            assert!(
+                matches!(retried, Ok(ConditionalStore::Closed(_))),
+                "{case}: {retried:?}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(retried, Ok(ConditionalStore::Stored)),
+            "{case}: {retried:?}"
+        );
+        for key in ["response:resp_1", "output_item:rs_1"] {
+            assert_eq!(state.lock().pttls[key], 600_000, "{case}: {key}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -2167,7 +2212,7 @@ async fn an_unstored_record_closes_without_a_window_where_the_server_never_allow
     let id = ResponseId::from("resp_1");
     let open = json!({"status": "in_progress", "store": false, "output": []});
     state.lock().put_response("resp_1", &open, -1);
-    state.lock().refuse_expiry = true;
+    state.lock().refuse = Some("EXPIRE");
 
     let closed = json!({"status": "completed", "store": false, "output": [{"id": "rs_1"}]});
     let stored = storage

@@ -909,9 +909,118 @@ async fn a_closing_write_of_an_unstored_record_whose_answer_is_lost_has_set_its_
     }
 }
 
+/// A user of the server for one case; it goes with the value, also when an assertion fails.
+struct ServerUser {
+    client: redis::Client,
+    name: String,
+}
+
+impl ServerUser {
+    fn acl(&self, rules: &[&str]) -> redis::RedisResult<()> {
+        let mut acl = redis::cmd("ACL");
+        if rules.is_empty() {
+            acl.arg("DELUSER").arg(&self.name);
+        } else {
+            acl.arg("SETUSER").arg(&self.name).arg(rules);
+        }
+        acl.query(&mut self.client.get_connection()?)
+    }
+}
+
+impl Drop for ServerUser {
+    #[expect(
+        clippy::print_stderr,
+        reason = "a second panic here would hide the failed assertion"
+    )]
+    fn drop(&mut self) {
+        if let Err(e) = self.acl(&[]) {
+            eprintln!("the user {} stays on the server: {e}", self.name);
+        }
+    }
+}
+
+/// An open unstored record behind a store that connects as a user of its own.
+struct RestrictedRecord {
+    user: ServerUser,
+    storage: Arc<dyn ResponseStorage>,
+    id: ResponseId,
+    closed: serde_json::Value,
+    key: String,
+    item_key: String,
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "a helper of the tests below: a failure in one fails the test"
+)]
+async fn restricted_record(url: &str, retention_days: Option<u64>) -> RestrictedRecord {
+    let (mut record, msg_id, _) = response_with_output_items();
+    let id = record.id.clone();
+    let user = ServerUser {
+        client: redis::Client::open(url).expect("a client for the rules"),
+        name: format!("user_{}", id.0),
+    };
+    user.acl(&["on", ">pw", "~*", "+@all"]).expect("add a user");
+    let mut user_url = url::Url::parse(url).expect("the server's URL");
+    user_url
+        .set_username(&user.name)
+        .expect("a user in the URL");
+    user_url.set_password(Some("pw")).expect("its password");
+    let redis_cfg = RedisConfig {
+        url: user_url.to_string(),
+        pool_max: 1,
+        op_timeout_secs: RedisConfig::default_op_timeout_secs(),
+        schema: None,
+        retention_days,
+    };
+    let storage = create_storage(StorageFactoryConfig {
+        backend: &HistoryBackend::Redis,
+        oracle: None,
+        postgres: None,
+        redis: Some(&redis_cfg),
+        memory: None,
+        hook: None,
+    })
+    .await
+    .expect("failed to initialize Redis storage")
+    .response_storage;
+    let mut closed = record.raw_response.clone();
+    closed["status"] = json!("completed");
+    closed["store"] = json!(false);
+    record.raw_response =
+        json!({"id": id.0, "status": "in_progress", "store": false, "output": []});
+    storage.store_response(record).await.expect("store");
+    RestrictedRecord {
+        user,
+        storage,
+        closed,
+        key: format!("response:{}", id.0),
+        item_key: format!("output_item:{msg_id}"),
+        id,
+    }
+}
+
+impl RestrictedRecord {
+    async fn close(&self) -> Result<ConditionalStore, data_connector::ResponseStorageError> {
+        let closed = self.closed.clone();
+        self.storage
+            .update_response_object_if_open(&self.id, closed)
+            .await
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a helper of the tests below: a failure in one fails the test"
+    )]
+    async fn status(&self) -> serde_json::Value {
+        let current = self.storage.get_response(&self.id).await.expect("read");
+        current.expect("the record").raw_response["status"].clone()
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
-async fn a_server_that_refuses_an_expiry_never_holds_an_unstored_record_closed_without_one() {
+async fn a_refused_expiry_leaves_the_window_to_the_retry_or_to_expire_response() {
     let Some(url) = test_redis_url() else {
         return;
     };
@@ -920,68 +1029,20 @@ async fn a_server_that_refuses_an_expiry_never_holds_an_unstored_record_closed_w
         .get_multiplexed_async_connection()
         .await
         .expect("connect");
-    for (denied, retention_days) in [
-        ("-expire", None),
-        ("-setex", None),
-        ("-expire", Some(RETENTION_DAYS)),
-        ("-setex", Some(RETENTION_DAYS)),
-    ] {
-        let case = format!("{denied}, retention {retention_days:?}");
-        let (mut record, msg_id, _) = response_with_output_items();
-        let id = record.id.clone();
-        let user = format!("user_{}", id.0);
-        let mut user_url = url::Url::parse(&url).expect("the server's URL");
-        user_url.set_username(&user).expect("a user in the URL");
-        user_url.set_password(Some("pw")).expect("its password");
-        let redis_cfg = RedisConfig {
-            url: user_url.to_string(),
-            pool_max: 1,
-            op_timeout_secs: RedisConfig::default_op_timeout_secs(),
-            schema: None,
-            retention_days,
-        };
-        let rule = async |server: &mut MultiplexedConnection, rules: &[&str]| {
-            let _: () = redis::cmd("ACL")
-                .arg("SETUSER")
-                .arg(&user)
-                .arg(rules)
-                .query_async(server)
-                .await
-                .expect("set the user's rules");
-        };
-        rule(&mut server, &["on", ">pw", "~*", "+@all"]).await;
-        let storage = create_storage(StorageFactoryConfig {
-            backend: &HistoryBackend::Redis,
-            oracle: None,
-            postgres: None,
-            redis: Some(&redis_cfg),
-            memory: None,
-            hook: None,
-        })
-        .await
-        .expect("failed to initialize Redis storage")
-        .response_storage;
-
-        let mut closed = record.raw_response.clone();
-        closed["status"] = json!("completed");
-        closed["store"] = json!(false);
-        record.raw_response =
-            json!({"id": id.0, "status": "in_progress", "store": false, "output": []});
-        storage.store_response(record).await.expect("store");
-        let key = format!("response:{}", id.0);
-
-        rule(&mut server, &[denied]).await;
-        let first = storage
-            .update_response_object_if_open(&id, closed.clone())
-            .await;
+    for retention_days in [None, Some(RETENTION_DAYS)] {
+        let case = format!("retention {retention_days:?}");
+        let record = restricted_record(&url, retention_days).await;
+        record.user.acl(&["-expire"]).expect("refuse the command");
+        let first = record.close().await;
         if retention_days.is_some() {
             assert!(first.is_err(), "{case}: {first:?}");
-            let current = storage.get_response(&id).await.expect("read").expect("row");
-            assert_eq!(current.raw_response["status"], "in_progress", "{case}");
-            let left = pttl(&mut server, &key).await;
+            assert_eq!(record.status().await, "in_progress", "{case}");
+            let left = pttl(&mut server, &record.key).await;
             assert!(left > RETENTION_MS - 10_000, "{case}: {left} ms");
-            rule(&mut server, &["+@all"]).await;
-            let second = storage.update_response_object_if_open(&id, closed).await;
+            let item = pttl(&mut server, &record.item_key).await;
+            assert_eq!(item, -2, "{case}: no item key without its object");
+            record.user.acl(&["+@all"]).expect("allow the command");
+            let second = record.close().await;
             assert!(
                 matches!(second, Ok(ConditionalStore::Stored)),
                 "{case}: {second:?}"
@@ -991,24 +1052,70 @@ async fn a_server_that_refuses_an_expiry_never_holds_an_unstored_record_closed_w
                 matches!(first, Ok(ConditionalStore::Stored)),
                 "{case}: {first:?}"
             );
-            storage
-                .expire_response(&id, Duration::from_secs(600))
+            record
+                .storage
+                .expire_response(&record.id, Duration::from_secs(600))
                 .await
                 .expect("the call after the close");
         }
-        let current = storage.get_response(&id).await.expect("read").expect("row");
-        assert_eq!(current.raw_response["status"], "completed", "{case}");
-        for key in [key, format!("output_item:{msg_id}")] {
-            let left = pttl(&mut server, &key).await;
+        assert_eq!(record.status().await, "completed", "{case}");
+        for key in [&record.key, &record.item_key] {
+            let left = pttl(&mut server, key).await;
             assert!((590_000..=600_000).contains(&left), "{case}: {left} ms");
         }
-        storage.delete_response(&id).await.expect("delete response");
-        let _: () = redis::cmd("ACL")
-            .arg("DELUSER")
-            .arg(&user)
-            .query_async(&mut server)
-            .await
-            .expect("take the user away");
+        let deleted = record.storage.delete_response(&record.id).await;
+        deleted.expect("delete response");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn a_refused_write_of_a_close_leaves_no_item_key_without_its_object() {
+    let Some(url) = test_redis_url() else {
+        return;
+    };
+    let mut server = redis::Client::open(url.as_str())
+        .expect("a client for the test's own commands")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect");
+    for (denied, retention_days, status) in [
+        ("-hset", None, "in_progress"),
+        ("-hset", Some(RETENTION_DAYS), "in_progress"),
+        ("-setex", None, "completed"),
+        ("-setex", Some(RETENTION_DAYS), "completed"),
+    ] {
+        let case = format!("{denied}, retention {retention_days:?}");
+        let record = restricted_record(&url, retention_days).await;
+        record.user.acl(&[denied]).expect("refuse the command");
+        let first = record.close().await;
+        assert!(
+            !matches!(first, Ok(ConditionalStore::Stored)),
+            "{case}: {first:?}"
+        );
+        assert_eq!(record.status().await, status, "{case}");
+        let left = pttl(&mut server, &record.key).await;
+        assert!((590_000..=600_000).contains(&left), "{case}: {left} ms");
+        let item = pttl(&mut server, &record.item_key).await;
+        assert_eq!(item, -2, "{case}: no item key without its object");
+
+        record.user.acl(&["+@all"]).expect("allow the command");
+        let second = record.close().await;
+        if status == "completed" {
+            assert!(
+                matches!(second, Ok(ConditionalStore::Closed(_))),
+                "{case}: {second:?}"
+            );
+        } else {
+            assert!(
+                matches!(second, Ok(ConditionalStore::Stored)),
+                "{case}: {second:?}"
+            );
+            let item = pttl(&mut server, &record.item_key).await;
+            assert!((590_000..=600_000).contains(&item), "{case}: {item} ms");
+        }
+        let deleted = record.storage.delete_response(&record.id).await;
+        deleted.expect("delete response");
     }
 }
 
