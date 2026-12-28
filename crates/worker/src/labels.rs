@@ -1,13 +1,13 @@
 //! Labels of a worker's spec, and the flat map an engine's answer becomes.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
 #[cfg(feature = "runtime")]
 use crate::{
     identity::basic::{Worker, NIXL_CONNECTOR},
     pd::encode::{encode_handoff, EncodeHandoff},
-    worker::{ConnectionMode, RuntimeType, WorkerType},
+    worker::{ConnectionMode, RuntimeType, WorkerSpec, WorkerType},
 };
 
 /// Which discovery provider owns the worker: `kubernetes`, `inference-pool`,
@@ -66,34 +66,36 @@ pub const PEER_PREFIX_ENDPOINTS_LABEL: &str = "peer_prefix_endpoints";
 /// The label carries the digest an engine compares before it reads a prefix from a peer.
 pub const PEER_PREFIX_IDENTITY_LABEL: &str = "peer_prefix_identity";
 
+/// What a worker states of its engine's peer prefix sharing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerPrefix {
     /// The name a request gives this worker as the holder to read from.
-    pub endpoint: String,
+    pub endpoint: Arc<str>,
     /// Two workers read from each other only where their identities are equal.
-    pub identity: String,
+    pub identity: Arc<str>,
 }
 
-/// `None` for a worker that states no peer endpoint, and for one that stands for several ranks: a
-/// request could not name the rank that holds its prefix.
 #[cfg(feature = "runtime")]
-pub fn peer_prefix(worker: &dyn Worker) -> Option<PeerPrefix> {
-    let labels = &worker.metadata().spec.labels;
-    let identity = labels.get(PEER_PREFIX_IDENTITY_LABEL)?;
-    let listed = labels.get(PEER_PREFIX_ENDPOINTS_LABEL)?;
-    let mut endpoints: Vec<String> = serde_json::from_str(listed).ok()?;
-    let alone = worker.dp_size().is_none_or(|ranks| ranks == 1);
-    let rank = match (worker.dp_rank(), endpoints.len()) {
-        (Some(rank), ranks) if rank < ranks => rank,
-        (None, 1) if alone => 0,
-        _ => return None,
-    };
-    let endpoint = endpoints.swap_remove(rank);
-    let usable = !endpoint.is_empty() && !identity.is_empty();
-    usable.then(|| PeerPrefix {
-        endpoint,
-        identity: identity.clone(),
-    })
+impl PeerPrefix {
+    /// `None` for a worker that states no peer endpoint, and for one that stands for several ranks: a
+    /// request could not name the rank that holds its prefix.
+    pub(crate) fn of(spec: &WorkerSpec) -> Option<Self> {
+        let identity = spec.labels.get(PEER_PREFIX_IDENTITY_LABEL)?;
+        let listed = spec.labels.get(PEER_PREFIX_ENDPOINTS_LABEL)?;
+        let endpoints: Vec<String> = serde_json::from_str(listed).ok()?;
+        let alone = spec.dp_size.is_none_or(|ranks| ranks == 1);
+        let rank = match (spec.dp_rank, endpoints.len()) {
+            (Some(rank), ranks) if rank < ranks => rank,
+            (None, 1) if alone => 0,
+            _ => return None,
+        };
+        let endpoint = &endpoints[rank];
+        let usable = !endpoint.is_empty() && !identity.is_empty();
+        usable.then(|| Self {
+            endpoint: endpoint.as_str().into(),
+            identity: identity.as_str().into(),
+        })
+    }
 }
 
 /// The label carries the media processor a worker advertises (`GetServerInfo.mm_processor`); a
@@ -263,10 +265,10 @@ mod tests {
 
     use super::flat_labels;
     #[cfg(feature = "runtime")]
-    use super::{accepts_media_refs, peer_prefix, runs_gateway_pipeline};
+    use super::{accepts_media_refs, runs_gateway_pipeline};
     #[cfg(feature = "runtime")]
     use crate::{
-        identity::builder::BasicWorkerBuilder,
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
         worker::{ConnectionMode, RuntimeType},
     };
 
@@ -348,10 +350,11 @@ mod tests {
                 None if ranks > 1 => built.zmq_engine_group(ranks),
                 None => built,
             };
-            let peer = peer_prefix(&built.build());
-            let endpoint = peer.as_ref().map(|peer| peer.endpoint.as_str());
+            let worker = built.build();
+            let peer = worker.metadata().peer_prefix.as_ref();
+            let endpoint = peer.map(|peer| &*peer.endpoint);
             assert_eq!(endpoint, named, "{endpoints:?} at {rank:?} of {ranks}");
-            assert!(peer.is_none_or(|peer| peer.identity == "aa"));
+            assert!(peer.is_none_or(|peer| &*peer.identity == "aa"));
         }
     }
 
