@@ -167,6 +167,13 @@ macro_rules! static_attr {
     };
 }
 
+use super::k3_tags::{self, StaticTag};
+
+type RoleTags = (StaticTag, StaticTag);
+const ROLE_USER: RoleTags = (k3_tags::ROLE_USER_PLAIN, k3_tags::ROLE_USER_NAME);
+const ROLE_SYSTEM: RoleTags = (k3_tags::ROLE_SYSTEM_PLAIN, k3_tags::ROLE_SYSTEM_NAME);
+const ROLE_ASSISTANT: RoleTags = (k3_tags::ROLE_ASSISTANT_PLAIN, k3_tags::ROLE_ASSISTANT_NAME);
+
 /// A rendered prompt and the span of its response-channel opener.
 #[derive(Debug)]
 pub(crate) struct RenderedXtml {
@@ -432,29 +439,48 @@ pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
 /// memory (`1,024 * size_of::<PromptSegment>() = 32 KiB` on 64-bit).
 const MAX_INITIAL_SEGMENTS: usize = 1024;
 
-/// Expected `render_xtml_cow` segment count before power-of-two rounding: 16
-/// each for tool-declare and effort, 10 for the generation opener, 1 for a
-/// prefill, 12 for a first turn, 15/18 per extra turn (chat/thinking), and +18
-/// per paired tool turn (capped at matching assistant calls).
+/// Extra segments per `tool` message beyond the 10 shared with non-assistant turns
+/// (9 when content is empty, plus renderable content segments).
+const TOOL_MESSAGE_SEGMENTS: usize = 9;
+/// Segments for one calling assistant turn's `<tools>...</tools>` wrapper.
+const TOOLS_WRAPPER_SEGMENTS: usize = 6;
+/// Segments per tool call with no argument block (`<call>...</call>`).
+const EMPTY_CALL_SEGMENTS: usize = 14;
+/// Segments per structured object argument (`<argument>...</argument>`).
+const OBJECT_ARG_SEGMENTS: usize = 15;
+/// Segments for a short (`<= 256` B) comma-free JSON-string tool-call argument
+/// (`14 + 15`, exact for one key and covering 25-segment raw JSON blocks).
+const ONE_KEY_STR_CALL_SEGMENTS: usize = 29;
+/// Flat allowance for a non-empty JSON-string tool-call argument that may hold
+/// multiple keys (contains `,` or exceeds 256 bytes): K3 receives gateway
+/// arguments as JSON text (`raw_tool_call_arguments: true`) and emits
+/// `14 + 15 * n` for `n` keys, so `44` covers calls of up to 2 keys; calls
+/// with 3+ keys grow the segment vector through `Vec`'s standard doubling.
+const NONEMPTY_STR_CALL_SEGMENTS: usize = 44;
+
+/// Expected `render_xtml_cow` segment count before power-of-two rounding: 8
+/// per internal system directive, 6 for the generation opener, 1 for a prefill,
+/// 10 per non-assistant message, 16/23 per assistant turn (chat/thinking), plus
+/// `tool_bonus` (`9` + renderable content segments per tool turn up to cap, `6`
+/// per calling wrapper, and `14` / `14 + 15*n` / `29` / `44` per tool call).
 fn raw_segment_estimate(
     messages: &[Value],
-    has_tools: bool,
-    has_effort: bool,
+    directives: usize,
     thinking: bool,
-    tool_turns: usize,
+    assistant_turns: usize,
+    tool_bonus: usize,
     add_generation_prompt: bool,
     has_prefix: bool,
 ) -> usize {
-    let fixed = usize::from(has_tools) * 16
-        + usize::from(has_effort) * 16
-        + usize::from(add_generation_prompt) * 10
-        + usize::from(has_prefix);
+    let fixed = directives * 8 + usize::from(add_generation_prompt) * 6 + usize::from(has_prefix);
     let msg_segs = match messages.len() {
         n if n > 0 && messages[0].is_object() => {
-            let per_extra = if thinking { 18 } else { 15 };
-            12usize
-                .saturating_add((n - 1).saturating_mul(per_extra))
-                .saturating_add(tool_turns.saturating_mul(18))
+            let user_like = n.saturating_sub(assistant_turns);
+            let per_assistant = if thinking { 23 } else { 16 };
+            user_like
+                .saturating_mul(10)
+                .saturating_add(assistant_turns.saturating_mul(per_assistant))
+                .saturating_add(tool_bonus)
         }
         _ => 0,
     };
@@ -504,16 +530,16 @@ fn render_xtml_cow(
     };
     // Re-sort tool results by `tool_call_id` only when a run actually changes
     // order or resolved tool name; tool-call arguments normalize on the fly.
-    let (prefix_tool_turns, dirty_run) = scan_tool_runs(&messages);
-    let (mut messages, tool_turns) = match dirty_run {
+    let (assistant_turns, prefix_tool_bonus, dirty_run) = scan_tool_runs(&messages);
+    let (mut messages, tool_bonus) = match dirty_run {
         Some(at) => {
-            let (normalized, tail_tool_turns) = normalize_from(&messages, at);
+            let (normalized, tail_tool_bonus) = normalize_from(&messages, at);
             (
                 Cow::Owned(normalized),
-                prefix_tool_turns.saturating_add(tail_tool_turns),
+                prefix_tool_bonus.saturating_add(tail_tool_bonus),
             )
         }
-        None => (messages, prefix_tool_turns),
+        None => (messages, prefix_tool_bonus),
     };
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
@@ -524,13 +550,20 @@ fn render_xtml_cow(
     } else {
         Ok(None)
     };
+    let response_format = params
+        .template_kwargs
+        .and_then(|kwargs| kwargs.get("response_format"));
+    let directives = usize::from(has_tools)
+        + usize::from(effort_res.as_ref().is_ok_and(Option::is_some))
+        + usize::from(tool_choice_kind(params.template_kwargs).is_some())
+        + usize::from(response_format.and_then(response_format_kind).is_some());
 
     let raw_est = raw_segment_estimate(
         &messages,
-        has_tools,
-        effort_res.as_ref().is_ok_and(Option::is_some),
+        directives,
         thinking,
-        tool_turns,
+        assistant_turns,
+        tool_bonus,
         params.add_generation_prompt,
         has_prefix,
     );
@@ -585,10 +618,7 @@ fn render_xtml_cow(
     // mirror `build_chat_segments`.
     push_tool_choice(&mut out, params.template_kwargs);
 
-    if let Some(response_format) = params
-        .template_kwargs
-        .and_then(|kwargs| kwargs.get("response_format"))
-    {
+    if let Some(response_format) = response_format {
         push_response_format(&mut out, response_format, params.template_kwargs)?;
     }
 
@@ -659,7 +689,7 @@ enum ContentRef<'a> {
 /// fields for every variant. `think` is `Some(reasoning)` when `<think>`
 /// is emitted and `None` when thinking is off.
 enum MessageFields<'a> {
-    Role(StaticAttr, Option<&'a str>, Option<&'a Value>),
+    Role(RoleTags, Option<&'a str>, Option<&'a Value>),
     SystemTools(&'a [Value]),
     Tool(Option<&'a str>, Option<&'a Value>),
     Assistant(
@@ -682,10 +712,10 @@ impl<'a> MessageFields<'a> {
         think: Option<Option<&'a Value>>,
     ) -> Self {
         match role {
-            "user" => Self::Role(static_attr!("user"), name, content),
+            "user" => Self::Role(ROLE_USER, name, content),
             "system" => match tools.filter(|t| !t.is_empty()) {
                 Some(tools) => Self::SystemTools(tools),
-                None => Self::Role(static_attr!("system"), name, content),
+                None => Self::Role(ROLE_SYSTEM, name, content),
             },
             "tool" => Self::Tool(tool.or(name), content),
             "assistant" => Self::Assistant(name, content, tool_calls, think),
@@ -723,18 +753,14 @@ impl<'a> MessageFields<'a> {
     fn read_wide(obj: &'a Map<String, Value>, thinking: bool) -> Self {
         let str_field = |k| obj.get(k).and_then(Value::as_str);
         match str_field("role").unwrap_or("") {
-            "user" => Self::Role(static_attr!("user"), str_field("name"), obj.get("content")),
+            "user" => Self::Role(ROLE_USER, str_field("name"), obj.get("content")),
             "system" => match obj
                 .get("tools")
                 .and_then(Value::as_array)
                 .filter(|t| !t.is_empty())
             {
                 Some(tools) => Self::SystemTools(tools),
-                None => Self::Role(
-                    static_attr!("system"),
-                    str_field("name"),
-                    obj.get("content"),
-                ),
+                None => Self::Role(ROLE_SYSTEM, str_field("name"), obj.get("content")),
             },
             "tool" => Self::Tool(
                 str_field("tool").or_else(|| str_field("name")),
@@ -756,7 +782,7 @@ impl<'a> MessageFields<'a> {
 }
 
 enum OwnedFields<'a> {
-    Role(StaticAttr, Option<&'a str>, Option<ContentRef<'a>>),
+    Role(RoleTags, Option<&'a str>, Option<ContentRef<'a>>),
     SystemTools(&'a [Value]),
     Tool(Option<&'a str>, Option<ContentRef<'a>>),
     Assistant(
@@ -821,10 +847,10 @@ fn emit_messages_owned(
             // for codegen; `owned_and_borrowed_role_rules_stay_equal` and
             // `owned_and_borrowed_match_across_seeded_wide_and_narrow_conversations` pin parity.
             match role {
-                "user" => OwnedFields::Role(static_attr!("user"), name, content),
+                "user" => OwnedFields::Role(ROLE_USER, name, content),
                 "system" => match tools.filter(|t| !t.is_empty()) {
                     Some(tools) => OwnedFields::SystemTools(tools),
-                    None => OwnedFields::Role(static_attr!("system"), name, content),
+                    None => OwnedFields::Role(ROLE_SYSTEM, name, content),
                 },
                 "tool" => OwnedFields::Tool(tool.or(name), content),
                 "assistant" => OwnedFields::Assistant(
@@ -855,7 +881,7 @@ fn emit_messages_owned(
             }
             OwnedFields::Assistant(name, content, tool_calls, think) => {
                 cursor.start_turn(idx);
-                push_open_message(out, static_attr!("assistant"), name);
+                push_open_message(out, ROLE_ASSISTANT, name);
                 if let Some(reasoning) = think {
                     push_open_tag(out, "think", &[]);
                     if let Some(rc) = reasoning {
@@ -879,25 +905,19 @@ fn emit_messages_owned(
 }
 
 /// Opens a `message` tag with its role and optional non-empty `name` attribute.
-fn push_open_message(out: &mut Vec<PromptSegment>, role: StaticAttr, name: Option<&str>) {
+#[inline(always)]
+fn push_open_message(out: &mut Vec<PromptSegment>, role: RoleTags, name: Option<&str>) {
     if let Some(name) = name.filter(|s| !s.is_empty()) {
-        push_open_tag(
-            out,
-            "message",
-            &[
-                ("role", AttrVal::Static(role)),
-                ("name", AttrVal::Dynamic(name)),
-            ],
-        );
+        push_open_tag_dyn(out, role.1, name, k3_tags::QUOTE);
     } else {
-        push_open_tag(out, "message", &[("role", AttrVal::Static(role))]);
+        push_static_open_tag(out, role.0);
     }
 }
 
 /// A whole `message` element with its role, optional non-empty `name`, and content.
 fn push_role_message(
     out: &mut Vec<PromptSegment>,
-    role: StaticAttr,
+    role: RoleTags,
     name: Option<&str>,
     content: Option<&Value>,
 ) {
@@ -1031,11 +1051,18 @@ fn push_assistant_message(
     tool_calls: Option<&Vec<Value>>,
     think: Option<Option<&Value>>,
 ) -> Result<()> {
-    push_open_message(out, static_attr!("assistant"), name);
+    push_open_message(out, ROLE_ASSISTANT, name);
     render_assistant_segments(out, content, tool_calls, think)?;
     push_close_tag(out, "message");
     push_end_of_msg(out);
     Ok(())
+}
+
+fn tool_choice_kind(template_kwargs: Option<&HashMap<String, Value>>) -> Option<&str> {
+    template_kwargs?
+        .get("tool_choice")?
+        .as_str()
+        .filter(|c| matches!(*c, "required" | "none"))
 }
 
 /// The `tool-choice` internal system message a `required` or `none` tool
@@ -1044,19 +1071,16 @@ fn push_tool_choice(
     out: &mut Vec<PromptSegment>,
     template_kwargs: Option<&HashMap<String, Value>>,
 ) {
-    match template_kwargs
-        .and_then(|kwargs| kwargs.get("tool_choice"))
-        .and_then(Value::as_str)
-    {
+    match tool_choice_kind(template_kwargs) {
         Some("required") => push_internal_system_message(
             out,
-            static_attr!("tool-choice"),
+            k3_tags::SYS_TOOL_CHOICE,
             "The system is invoked with `tool_choice=required`.\n\
              You MUST call tools in the next message.",
         ),
         Some("none") => push_internal_system_message(
             out,
-            static_attr!("tool-choice"),
+            k3_tags::SYS_TOOL_CHOICE,
             "The system is invoked with `tool_choice=none`.\n\
              You MUST NOT call any tools in the next message.",
         ),
@@ -1068,11 +1092,7 @@ fn push_tool_choice(
 /// the turn starts in (`think` or `response`) opened; the span of that
 /// opener is what the reference bills as pending.
 fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::ops::Range<usize> {
-    push_open_tag(
-        out,
-        "message",
-        &[("role", AttrVal::Static(static_attr!("assistant")))],
-    );
+    push_static_open_tag(out, ROLE_ASSISTANT.0);
     let start = out.len();
     push_open_tag(out, if thinking { "think" } else { "response" }, &[]);
     start..out.len()
@@ -1179,6 +1199,28 @@ fn push_attr(out: &mut Vec<PromptSegment>, key: &str, value: &str) {
     push_attr_val(out, key, AttrVal::Dynamic(value));
 }
 
+#[inline(always)]
+fn push_static_open_tag(out: &mut Vec<PromptSegment>, body: StaticTag) {
+    out.extend([
+        PromptSegment::static_control(OPEN_TOKEN),
+        PromptSegment::from_static_tag(body),
+        PromptSegment::static_control(SEP_TOKEN),
+    ]);
+}
+
+/// Pushes an open tag with static `head` and `tail` flanking one dynamic value.
+/// Empty values omit the value segment so `head` and `tail` stay separate across BPE seams.
+fn push_open_tag_dyn(out: &mut Vec<PromptSegment>, head: StaticTag, value: &str, tail: StaticTag) {
+    out.reserve(4 + usize::from(!value.is_empty()));
+    out.push(PromptSegment::static_control(OPEN_TOKEN));
+    out.push(PromptSegment::from_static_tag(head));
+    if !value.is_empty() {
+        out.push(PromptSegment::text(escape_attr_value(value).into_owned()));
+    }
+    out.push(PromptSegment::from_static_tag(tail));
+    out.push(PromptSegment::static_control(SEP_TOKEN));
+}
+
 fn push_open_tag(out: &mut Vec<PromptSegment>, tag: &'static str, attrs: &[(&str, AttrVal<'_>)]) {
     push_static_control(out, OPEN_TOKEN);
     push_static_text(out, tag);
@@ -1200,36 +1242,17 @@ fn push_end_of_msg(out: &mut Vec<PromptSegment>) {
 
 /// Emit an internal `role="system"` message with the given `type` and a
 /// (stripped) body, mirroring the Python `_internal_system_message` helper.
-fn push_internal_system_message(
-    out: &mut Vec<PromptSegment>,
-    message_type: StaticAttr,
-    body: &'static str,
-) {
-    push_open_tag(
-        out,
-        "message",
-        &[
-            ("role", AttrVal::Static(static_attr!("system"))),
-            ("type", AttrVal::Static(message_type)),
-        ],
-    );
+fn push_internal_system_message(out: &mut Vec<PromptSegment>, tag: StaticTag, body: &'static str) {
+    push_static_open_tag(out, tag);
     push_static_text(out, body.trim());
     push_close_tag(out, "message");
     push_end_of_msg(out);
 }
 
 /// Moves a pre-trimmed owned body into an internal system message.
-fn push_internal_system_owned(
-    out: &mut Vec<PromptSegment>,
-    message_type: StaticAttr,
-    body: String,
-) {
+fn push_internal_system_owned(out: &mut Vec<PromptSegment>, tag: StaticTag, body: String) {
     debug_assert_eq!(body, body.trim(), "owned system body must be pre-trimmed");
-    let attrs = [
-        ("role", AttrVal::Static(static_attr!("system"))),
-        ("type", AttrVal::Static(message_type)),
-    ];
-    push_open_tag(out, "message", &attrs);
+    push_static_open_tag(out, tag);
     push_text_owned(out, body);
     push_close_tag(out, "message");
     push_end_of_msg(out);
@@ -1338,7 +1361,7 @@ fn push_tool_declare_body(out: &mut Vec<PromptSegment>, head: &str, compact: &st
     body.push_str(head);
     body.push_str(compact);
     body.push_str(TOOL_DECLARE_TAIL);
-    push_internal_system_owned(out, static_attr!("tool-declare"), body);
+    push_internal_system_owned(out, k3_tags::SYS_TOOL_DECLARE, body);
 }
 
 #[inline(never)]
@@ -1380,7 +1403,14 @@ fn push_thinking_effort(out: &mut Vec<PromptSegment>, effort: &str) {
         ),
         effort = effort,
     );
-    push_internal_system_owned(out, static_attr!("thinking-effort"), body);
+    push_internal_system_owned(out, k3_tags::SYS_THINKING_EFFORT, body);
+}
+
+fn response_format_kind(rf: &Value) -> Option<&str> {
+    rf.get("type")
+        .and_then(Value::as_str)
+        .or_else(|| rf.as_str())
+        .filter(|t| matches!(*t, "json_object" | "json_schema"))
 }
 
 /// Emit the `response-format` internal system message for `json_object` /
@@ -1393,14 +1423,10 @@ fn push_response_format(
     response_format: &Value,
     template_kwargs: Option<&HashMap<String, Value>>,
 ) -> Result<()> {
-    let response_type = response_format
-        .get("type")
-        .and_then(Value::as_str)
-        .or_else(|| response_format.as_str());
-    match response_type {
+    match response_format_kind(response_format) {
         Some("json_object") => push_internal_system_message(
             out,
-            static_attr!("response-format"),
+            k3_tags::SYS_RESPONSE_FORMAT,
             "The system is invoked with `response_format=json_object`.\n\
              Your response must be raw JSON data without markdown code \
              blocks (```json) or any additional formatting.",
@@ -1427,7 +1453,7 @@ fn push_response_format(
                  The JSON data must match the following schema:\n\
                  ```json\n{schema}\n```"
             );
-            push_internal_system_owned(out, static_attr!("response-format"), body);
+            push_internal_system_owned(out, k3_tags::SYS_RESPONSE_FORMAT, body);
         }
         _ => {}
     }
@@ -1817,28 +1843,98 @@ fn assistant_tool_calls(msg: &Value) -> Option<&[Value]> {
 struct DirtyToolRun<'a> {
     start: usize,
     index: ToolCallIndex<'a>,
-    calls_len: usize,
-    preceding_results: usize,
+    remaining: usize,
 }
 
-/// Finds the first `tool` run where normalization would reorder messages or
-/// change a resolved tool name, returning its start offset and the turn's
-/// already-built [`ToolCallIndex`] so the normalizer reuses it without rebuild.
-/// The count is the paired `tool` turns before that run (all runs when none is
-/// dirty); [`normalize_from`] counts the rest, and the caller adds the two.
-fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, Option<DirtyToolRun<'a>>) {
-    if !messages.iter().any(|m| role_of(m) == Some("tool")) {
-        return (0, None);
+fn tool_calls_bonus(calls: &[Value], limit: usize) -> usize {
+    let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    let mut bonus = TOOLS_WRAPPER_SEGMENTS;
+    for call in calls {
+        if bonus >= limit {
+            break;
+        }
+        let segs = match function_or_self(call)
+            .as_object()
+            .and_then(|o| small_map::get(o, "arguments", SMALL_OBJECT_MAX))
+        {
+            Some(Value::Object(m)) => {
+                EMPTY_CALL_SEGMENTS.saturating_add(m.len().saturating_mul(OBJECT_ARG_SEGMENTS))
+            }
+            Some(Value::String(s)) => {
+                if s.is_empty()
+                    || s.trim_matches(is_ws)
+                        .strip_prefix('{')
+                        .and_then(|rest| rest.strip_suffix('}'))
+                        .is_some_and(|inner| inner.trim_matches(is_ws).is_empty())
+                {
+                    EMPTY_CALL_SEGMENTS
+                } else if s.len() <= 256 && memchr::memchr(b',', s.as_bytes()).is_none() {
+                    ONE_KEY_STR_CALL_SEGMENTS
+                } else {
+                    NONEMPTY_STR_CALL_SEGMENTS
+                }
+            }
+            _ => EMPTY_CALL_SEGMENTS,
+        };
+        bonus = bonus.saturating_add(segs);
+    }
+    bonus.min(limit)
+}
+
+/// Counts assistant turns, returns the tool segment bonus (per `tool` message
+/// plus calling-turn `<tools>` wrapper and per-call segments before any dirty
+/// run), and locates the first `tool` run needing normalization with its [`ToolCallIndex`].
+fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolRun<'a>>) {
+    let mut assistant_turns = 0usize;
+    let mut tool_turns = 0usize;
+    let mut tool_bonus = 0usize;
+    // `raw_segment_estimate` adds at least 10 per message plus `tool_bonus`, and any raw
+    // estimate of 513 or more starts at 1,024 slots, so work past this budget changes nothing.
+    let budget = (MAX_INITIAL_SEGMENTS / 2 + 1).saturating_sub(messages.len().saturating_mul(10));
+    for m in messages {
+        match role_of(m) {
+            Some("assistant") => assistant_turns += 1,
+            Some("tool") => {
+                tool_turns += 1;
+                tool_bonus = tool_bonus.saturating_add(TOOL_MESSAGE_SEGMENTS);
+                if tool_bonus < budget {
+                    tool_bonus += match m
+                        .as_object()
+                        .and_then(|o| small_map::get(o, "content", SMALL_OBJECT_MAX))
+                    {
+                        Some(Value::String(s)) => usize::from(!s.is_empty()),
+                        Some(Value::Array(parts)) => parts
+                            .iter()
+                            .filter_map(Value::as_object)
+                            .filter(|obj| {
+                                is_image_part_type(small_map::get(obj, "type", SMALL_OBJECT_MAX))
+                                    || small_map::get(obj, "text", SMALL_OBJECT_MAX)
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|s| !s.is_empty())
+                            })
+                            .take(budget - tool_bonus)
+                            .count(),
+                        _ => 0,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    if tool_turns == 0 {
+        return (assistant_turns, 0, None);
     }
     let mut current_tool_calls: Option<&'a [Value]> = None;
     let mut current_index: Option<ToolCallIndex<'a>> = None;
     let mut tool_index = 0usize;
-    let mut paired_tool_turns = 0usize;
     let mut i = 0usize;
     while i < messages.len() {
         let role = role_of(&messages[i]);
         if role == Some("assistant") {
             current_tool_calls = assistant_tool_calls(&messages[i]);
+            if let Some(calls) = current_tool_calls.filter(|_| tool_bonus < budget) {
+                tool_bonus += tool_calls_bonus(calls, budget - tool_bonus);
+            }
             current_index = None;
             tool_index = 0;
             i += 1;
@@ -1880,19 +1976,17 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, Option<DirtyToolRun<'a>>
         }) == Some(true)
         {
             return (
-                paired_tool_turns,
+                assistant_turns,
+                tool_bonus,
                 current_index.map(|index| DirtyToolRun {
                     start,
                     index,
-                    calls_len: calls.len(),
-                    preceding_results: base,
+                    remaining: budget.saturating_sub(tool_bonus),
                 }),
             );
         }
-        paired_tool_turns =
-            paired_tool_turns.saturating_add(run_len.min(calls.len().saturating_sub(base)));
     }
-    (paired_tool_turns, None)
+    (assistant_turns, tool_bonus, None)
 }
 
 /// Re-sort each run of consecutive `tool` messages into the most recent
@@ -1908,11 +2002,10 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
     let DirtyToolRun {
         start: mut i,
         index: mut current_index,
-        calls_len: mut current_calls_len,
-        preceding_results: mut tool_index,
+        remaining,
     } = at;
     output.extend_from_slice(&messages[..i]);
-    let mut paired_tool_turns = 0usize;
+    let mut tail_tool_bonus = 0usize;
     let n = messages.len();
 
     while i < n {
@@ -1921,9 +2014,10 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
 
         if role == Some("assistant") {
             let calls = assistant_tool_calls(message);
-            current_calls_len = calls.map_or(0, <[Value]>::len);
+            if let Some(calls) = calls.filter(|_| tail_tool_bonus < remaining) {
+                tail_tool_bonus += tool_calls_bonus(calls, remaining - tail_tool_bonus);
+            }
             current_index = calls.map_or(ToolCallIndex::Scan(&[]), ToolCallIndex::from_slice);
-            tool_index = 0;
             output.push(message.clone());
             i += 1;
             continue;
@@ -1954,10 +2048,6 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
             offset += 1;
             i += 1;
         }
-        let base = tool_index;
-        tool_index += offset;
-        paired_tool_turns =
-            paired_tool_turns.saturating_add(offset.min(current_calls_len.saturating_sub(base)));
 
         if unresolved {
             for item in &run {
@@ -1981,7 +2071,7 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
         }
     }
 
-    (output, paired_tool_turns)
+    (output, tail_tool_bonus)
 }
 
 fn role_of(message: &Value) -> Option<&str> {
@@ -1992,7 +2082,7 @@ fn role_of(message: &Value) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         cell::Cell,
         collections::HashMap,
@@ -2315,14 +2405,19 @@ mod tests {
     use super::*;
 
     fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallIndex<'a>)> {
-        scan_tool_runs(messages).1.map(|d| (d.start, d.index))
+        scan_tool_runs(messages).2.map(|d| (d.start, d.index))
     }
 
-    fn count_paired_tool_turns(messages: &[Value]) -> usize {
-        let (prefix, dirty) = scan_tool_runs(messages);
+    fn call_has_empty_args(tool_call: &Value) -> bool {
+        tool_calls_bonus(std::slice::from_ref(tool_call), usize::MAX)
+            == TOOLS_WRAPPER_SEGMENTS + EMPTY_CALL_SEGMENTS
+    }
+
+    fn total_tool_bonus(messages: &[Value]) -> usize {
+        let (_, prefix_bonus, dirty) = scan_tool_runs(messages);
         match dirty {
-            Some(at) => prefix.saturating_add(normalize_from(messages, at).1),
-            None => prefix,
+            Some(at) => prefix_bonus.saturating_add(normalize_from(messages, at).1),
+            None => prefix_bonus,
         }
     }
 
@@ -2336,8 +2431,7 @@ mod tests {
             DirtyToolRun {
                 start: 0,
                 index: ToolCallIndex::Scan(&[]),
-                calls_len: 0,
-                preceding_results: 0,
+                remaining: usize::MAX,
             },
         )
         .0
@@ -3622,11 +3716,7 @@ mod tests {
             .segments;
         let expected = [
             PromptSegment::control(OPEN_TOKEN),
-            PromptSegment::text("message"),
-            PromptSegment::text(" role"),
-            PromptSegment::text("=\""),
-            PromptSegment::text("user"),
-            PromptSegment::text("\""),
+            PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN),
             PromptSegment::control(SEP_TOKEN),
             PromptSegment::text("Hi"),
             PromptSegment::control(CLOSE_TOKEN),
@@ -3648,7 +3738,7 @@ mod tests {
             .unwrap()
             .segments;
         assert_eq!(
-            segments[7..9].to_vec(),
+            segments[3..5].to_vec(),
             vec![
                 PromptSegment::text("see <|media_pad|> here"),
                 PromptSegment::control(CLOSE_TOKEN),
@@ -3672,7 +3762,7 @@ mod tests {
             json!({"type": "image"}),
         ]);
         assert_eq!(
-            text_first[6..10].to_vec(),
+            text_first[2..6].to_vec(),
             vec![
                 PromptSegment::control(SEP_TOKEN),
                 PromptSegment::text(text),
@@ -3686,7 +3776,7 @@ mod tests {
             json!({"type": "text", "text": text}),
         ]);
         assert_eq!(
-            image_first[7..9].to_vec(),
+            image_first[3..5].to_vec(),
             vec![
                 PromptSegment::control(MEDIA_ANCHOR),
                 PromptSegment::text(text),
@@ -3702,7 +3792,7 @@ mod tests {
             json!({"type": "image"}),
         ]);
         assert_eq!(
-            mixed[7..12].to_vec(),
+            mixed[3..8].to_vec(),
             vec![
                 PromptSegment::control(MEDIA_ANCHOR),
                 PromptSegment::text("a"),
@@ -4469,9 +4559,13 @@ mod tests {
                 .as_array()
                 .unwrap_or_else(|| panic!("fixture `{case}` has no segments"))
                 .iter()
-                .map(|s| PromptSegment {
-                    text: s["text"].as_str().unwrap().to_string().into(),
-                    allow_special: s["allow_special"].as_bool().unwrap(),
+                .map(|s| {
+                    let t = s["text"].as_str().unwrap();
+                    if s["allow_special"].as_bool().unwrap() {
+                        PromptSegment::control(t)
+                    } else {
+                        PromptSegment::text(t)
+                    }
                 })
                 .collect()
         };
@@ -4531,12 +4625,39 @@ mod tests {
                 Some(true),
             ),
         ];
+        let expand = |segs: &[PromptSegment]| -> Vec<PromptSegment> {
+            let mut out = Vec::new();
+            for s in segs {
+                let text = s.text.as_str();
+                let seams = s.seam_offsets();
+                if seams.is_empty() {
+                    out.push(if s.allow_special {
+                        PromptSegment::control(text)
+                    } else {
+                        PromptSegment::text(text)
+                    });
+                } else {
+                    let mut pos = 0usize;
+                    for &end in seams {
+                        let end = usize::from(end);
+                        out.push(PromptSegment::text(&text[pos..end]));
+                        pos = end;
+                    }
+                    out.push(PromptSegment::text(&text[pos..]));
+                }
+            }
+            out
+        };
         for model in [KimiXtml::K3, KimiXtml::K31] {
             for (case, messages, tools, thinking) in &cases {
                 let got = render_xtml(model, messages, &params(*thinking, *tools), None)
                     .unwrap()
                     .segments;
-                assert_eq!(got, segments(&k3_fixtures, case), "{model:?} case {case}");
+                assert_eq!(
+                    expand(&got),
+                    segments(&k3_fixtures, case),
+                    "{model:?} case {case}"
+                );
             }
         }
 
@@ -4551,7 +4672,11 @@ mod tests {
                 .unwrap()
                 .segments;
             let case = format!("thinking_effort_{effort}");
-            assert_eq!(got, segments(fixtures, &case), "{model:?} case {case}");
+            assert_eq!(
+                expand(&got),
+                segments(fixtures, &case),
+                "{model:?} case {case}"
+            );
         }
     }
 
@@ -5294,7 +5419,7 @@ mod tests {
                 small_map::count_lookups(|| apply_kimi_k3_xtml(&shaped, &p_think).unwrap());
             assert_eq!(got, small_out, "len={len}");
             if expect_wide {
-                assert_eq!((lin, hash), (0, 33), "len={len}");
+                assert_eq!((lin, hash), (0, 40), "len={len}");
             } else {
                 assert!(lin > 0 && hash == 0, "len={len} lin={lin} hash={hash}");
             }
@@ -5318,7 +5443,7 @@ mod tests {
                 if expect_wide {
                     assert_eq!(
                         (owned_lin, owned_hash),
-                        (0, 33),
+                        (0, 40),
                         "owned len={len} think={think}"
                     );
                 } else {
@@ -5995,11 +6120,11 @@ mod tests {
                 let (got, lin, hash) =
                     small_map::count_lookups(|| apply_kimi_k3_xtml(&wide, &p).unwrap());
                 assert_eq!(got, expected, "unread={unread} prefix_first={prefix_first}");
-                // Instrumented lookups only: the inner 2-key tool_call/function maps scan (6),
-                // while outer wide messages hash 12 times (`role_of`, `assistant_tool_calls`, and tool checks).
+                // Instrumented lookups only: the inner 2-key tool_call/function maps scan (8),
+                // while outer wide messages hash 13 times (`role_of`, `assistant_tool_calls`, and tool checks).
                 assert_eq!(
                     (lin, hash),
-                    (6, 12),
+                    (8, 13),
                     "unread={unread} prefix_first={prefix_first}"
                 );
             }
@@ -6520,7 +6645,7 @@ mod tests {
             render_xtml(KimiXtml::K3, &messages, &params(Some(false), None), None).unwrap();
         let expected_escaped = "a&amp;b&quot;c<d>\n日本語<|open|><|media_pad|>";
         // User message open-tag segments: exact kind + bytes for every piece.
-        let user_head: Vec<(bool, &str)> = rendered.segments[..11]
+        let user_head: Vec<(bool, &str)> = rendered.segments[..5]
             .iter()
             .map(|s| (s.allow_special, s.text.as_str()))
             .collect();
@@ -6528,13 +6653,7 @@ mod tests {
             user_head,
             vec![
                 (true, "<|open|>"),
-                (false, "message"),
-                (false, " role"),
-                (false, "=\""),
-                (false, "user"),
-                (false, "\""),
-                (false, " name"),
-                (false, "=\""),
+                (false, "message role=\"user\" name=\""),
                 (false, expected_escaped),
                 (false, "\""),
                 (true, "<|sep|>"),
@@ -6606,8 +6725,25 @@ mod tests {
         .expect("render static-segment turn");
         assert!(rendered.segments[0].allow_special && rendered.segments[0].text.is_borrowed());
         assert!(!rendered.segments[1].allow_special && rendered.segments[1].text.is_borrowed());
-        assert_eq!(rendered.segments[1].text.as_str(), "message");
-        for key in [" role", " name", " type", " tool", " index", " key"] {
+        assert_eq!(
+            rendered.segments[1].text.as_str(),
+            "message role=\"user\" name=\""
+        );
+        for piece in [
+            "message role=\"user\" name=\"",
+            "message role=\"assistant\"",
+            "message role=\"system\" type=\"tool-choice\"",
+            "message role=\"system\" type=\"response-format\"",
+        ] {
+            assert!(
+                rendered
+                    .segments
+                    .iter()
+                    .any(|s| s.text == piece && !s.allow_special && s.text.is_borrowed()),
+                "missing borrowed coalesced message tag {piece:?}"
+            );
+        }
+        for key in [" type", " tool", " index", " key"] {
             assert!(
                 rendered
                     .segments
@@ -6874,12 +7010,19 @@ mod tests {
             "content": "res"
         }));
         conv_tool_no_decl.push(msg("user", "done".to_string()));
+        // 9 user/system + 2 chat assistant + gen => raw 128 without prefix (cap 128),
+        // raw 129 with prefix (cap 256), straddling the power-of-two boundary.
         let conv_prefix_boundary = vec![
             json!({"role": "system", "name": "s", "content": "x"}),
             msg("user", "u".to_string()),
-            json!({"role": "assistant", "reasoning_content": "r", "content": "a"}),
+            msg("assistant", "a".to_string()),
             msg("user", "u".to_string()),
-            json!({"role": "assistant", "reasoning_content": "r", "content": "a"}),
+            msg("assistant", "a".to_string()),
+            msg("user", "u".to_string()),
+            msg("user", "u".to_string()),
+            msg("user", "u".to_string()),
+            msg("user", "u".to_string()),
+            msg("user", "u".to_string()),
             msg("user", "u".to_string()),
         ];
 
@@ -6905,14 +7048,227 @@ mod tests {
             .collect();
         let mut conv_par_7_zero_arg =
             vec![json!({"role": "assistant", "content": "", "tool_calls": par_7_calls})];
+        let par_7_arg_calls: Vec<Value> = (0..7)
+            .map(|c| {
+                json!({"id": format!("p{c}"), "function": {"name": "f", "arguments": {"k": "v"}}})
+            })
+            .collect();
+        let mut conv_par_7_with_args =
+            vec![json!({"role": "assistant", "content": "", "tool_calls": par_7_arg_calls})];
+        let par_7_blank_calls: Vec<Value> = (0..7)
+            .map(|c| json!({"id": format!("p{c}"), "function": {"name": "f", "arguments": " \n "}}))
+            .collect();
+        let mut conv_par_7_blank =
+            vec![json!({"role": "assistant", "content": "", "tool_calls": par_7_blank_calls})];
+        let par_7_non_obj_calls: Vec<Value> = [json!(3), json!(true), json!([1])]
+            .into_iter()
+            .cycle()
+            .take(7)
+            .enumerate()
+            .map(|(c, arg)| {
+                json!({"id": format!("p{c}"), "function": {"name": "f", "arguments": arg}})
+            })
+            .collect();
+        let mut conv_par_7_non_obj =
+            vec![json!({"role": "assistant", "content": "", "tool_calls": par_7_non_obj_calls})];
         for c in 0..7 {
-            conv_par_7_zero_arg.push(json!({
+            let tool_msg = json!({
                 "role": "tool",
                 "tool_call_id": format!("p{c}"),
                 "name": "f",
                 "content": ""
+            });
+            conv_par_7_zero_arg.push(tool_msg.clone());
+            conv_par_7_with_args.push(tool_msg.clone());
+            conv_par_7_blank.push(tool_msg.clone());
+            conv_par_7_non_obj.push(tool_msg);
+        }
+        let conv_one_empty_call = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c0", "function": {"name": "f", "arguments": {}}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c0", "name": "f", "content": "ok"}),
+        ];
+        let mut conv_tool_array_4 = vec![json!({
+            "role": "assistant",
+            "name": "b",
+            "content": "ok",
+            "tool_calls": [
+                {"id": "c0", "function": {"name": "f", "arguments": {}}},
+                {"id": "c1", "function": {"name": "f", "arguments": {}}}
+            ]
+        })];
+        for c in 0..4 {
+            conv_tool_array_4.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("c{c}"),
+                "name": "f",
+                "content": [{"type": "text", "text": "ok"}]
             }));
         }
+        let mut conv_tool_array_4_in_first = vec![json!({
+            "role": "assistant",
+            "name": "b",
+            "content": "ok",
+            "tool_calls": [
+                {"id": "c0", "function": {"name": "f", "arguments": {}}},
+                {"id": "c1", "function": {"name": "f", "arguments": {}}}
+            ]
+        })];
+        conv_tool_array_4_in_first.push(json!({
+            "role": "tool",
+            "tool_call_id": "c0",
+            "name": "f",
+            "content": [
+                {"type": "text", "text": "ok"},
+                {"type": "text", "text": "ok"},
+                {"type": "text", "text": "ok"},
+                {"type": "text", "text": "ok"}
+            ]
+        }));
+        for c in 1..4 {
+            conv_tool_array_4_in_first.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("c{c}"),
+                "name": "f",
+                "content": ""
+            }));
+        }
+        let par_4_two_key_calls: Vec<Value> = (0..4)
+            .map(|c| {
+                json!({
+                    "id": format!("k{c}"),
+                    "function": {"name": "f", "arguments": "{\"a\":1,\"b\":2}"}
+                })
+            })
+            .collect();
+        let mut conv_par_4_two_key_str = vec![
+            msg("user", "u".to_string()),
+            json!({"role": "assistant", "content": "", "tool_calls": par_4_two_key_calls}),
+        ];
+        for c in 0..4 {
+            conv_par_4_two_key_str.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("k{c}"),
+                "name": "f",
+                "content": "ok"
+            }));
+        }
+        let conv_three_key_str = vec![
+            msg("system", "s".to_string()),
+            msg("user", "u".to_string()),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "k0",
+                    "function": {"name": "f", "arguments": "{\"a\":1,\"b\":2,\"c\":3}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "k0", "name": "f", "content": "ok"}),
+        ];
+        let par_4_one_key_calls: Vec<Value> = (0..4)
+            .map(|c| {
+                json!({
+                    "id": format!("o{c}"),
+                    "function": {"name": "f", "arguments": "{\"a\":1}"}
+                })
+            })
+            .collect();
+        let mut conv_par_4_one_key_str = vec![
+            msg("user", "u".to_string()),
+            json!({"role": "assistant", "content": "", "tool_calls": par_4_one_key_calls}),
+        ];
+        let par_4_comma_val_calls: Vec<Value> = (0..4)
+            .map(|c| {
+                json!({
+                    "id": format!("v{c}"),
+                    "function": {"name": "f", "arguments": "{\"a\":\"x,y\"}"}
+                })
+            })
+            .collect();
+        let mut conv_par_4_comma_val_str = vec![
+            msg("user", "u".to_string()),
+            json!({"role": "assistant", "content": "", "tool_calls": par_4_comma_val_calls}),
+        ];
+        for c in 0..4 {
+            conv_par_4_one_key_str.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("o{c}"),
+                "name": "f",
+                "content": "ok"
+            }));
+            conv_par_4_comma_val_str.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("v{c}"),
+                "name": "f",
+                "content": "ok"
+            }));
+        }
+        let sat_494_parts: Vec<Value> = (0..494)
+            .map(|_| json!({"type": "text", "text": "ok"}))
+            .collect();
+        let conv_sat_boundary_513 = vec![json!({
+            "role": "tool",
+            "tool_call_id": "b0",
+            "name": "f",
+            "content": sat_494_parts
+        })];
+        let mut sat_mixed_parts = Vec::with_capacity(495);
+        sat_mixed_parts.push(json!({"type": "text", "text": ""}));
+        sat_mixed_parts.extend((0..494).map(|_| json!({"type": "text", "text": "ok"})));
+        let conv_sat_mixed_513 = vec![json!({
+            "role": "tool",
+            "tool_call_id": "b1",
+            "name": "f",
+            "content": sat_mixed_parts
+        })];
+        let sat_call_12: Vec<Value> = (0..12)
+            .map(|c| {
+                json!({
+                    "id": format!("k{c}"),
+                    "function": {"name": "f", "arguments": "{\"a\":1}"}
+                })
+            })
+            .collect();
+        let mut conv_sat_calls_boundary = vec![json!({
+            "role": "assistant",
+            "name": "a",
+            "content": "x",
+            "tool_calls": sat_call_12
+        })];
+        for c in 0..10 {
+            conv_sat_calls_boundary.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("k{c}"),
+                "name": "f",
+                "content": "ok"
+            }));
+        }
+        let sparse_512_parts: Vec<Value> = (0..512)
+            .map(|_| json!({"type": "text", "text": ""}))
+            .collect();
+        let conv_sparse_512_empty = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "s0", "function": {"name": "f", "arguments": {}}}]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "s0",
+                "name": "f",
+                "content": sparse_512_parts
+            }),
+        ];
+        let p_tools_chat_gen = ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            tools: Some(&tools),
+            ..Default::default()
+        };
         let p_chat_nogen = ChatTemplateParams {
             add_generation_prompt: false,
             thinking: Some(false),
@@ -6920,30 +7276,38 @@ mod tests {
         };
 
         for (label, msgs, p, prefix, want_len, want_cap) in [
-            ("a", &conv_a, &p_plain, None, 38usize, 64usize),
-            ("b", &conv_b, &p_plain, None, 50, 64),
-            ("c", &conv_c, &p_plain, None, 374, 512),
-            ("e", &conv_e, &p_plain, None, 38, 64),
-            ("a_chat", &conv_a, &p_chat, None, 22, 32),
-            ("c_chat", &conv_c, &p_chat, None, 304, 512),
-            ("a_prefix", &conv_a, &p_plain, Some("pfx"), 39, 64),
-            ("a_empty_prefix", &conv_a, &p_plain, Some(""), 38, 64),
-            ("a_chat_prefix", &conv_a, &p_chat, Some("pfx"), 23, 32),
-            ("c_reasoning", &conv_c_reasoning, &p_plain, None, 383, 512),
+            ("a", &conv_a, &p_plain, None, 22usize, 32usize),
+            ("b", &conv_b, &p_plain, None, 30, 64),
+            ("c", &conv_c, &p_plain, None, 282, 512),
+            ("e", &conv_e, &p_plain, None, 22, 32),
+            ("a_chat", &conv_a, &p_chat, None, 14, 16),
+            ("c_chat", &conv_c, &p_chat, None, 220, 512),
+            ("a_prefix", &conv_a, &p_plain, Some("pfx"), 23, 32),
+            ("a_empty_prefix", &conv_a, &p_plain, Some(""), 22, 32),
+            ("a_chat_prefix", &conv_a, &p_chat, Some("pfx"), 15, 32),
+            ("c_reasoning", &conv_c_reasoning, &p_plain, None, 291, 512),
             (
                 "tool_history_no_tools",
                 &conv_tool_no_decl,
                 &p_plain,
                 None,
-                431,
+                343,
                 512,
+            ),
+            (
+                "prefix_pow2_boundary_none",
+                &conv_prefix_boundary,
+                &p_chat,
+                None,
+                108,
+                128,
             ),
             (
                 "prefix_pow2_boundary",
                 &conv_prefix_boundary,
-                &p_plain,
+                &p_chat,
                 Some("pfx"),
-                129,
+                109,
                 256,
             ),
             (
@@ -6951,17 +7315,129 @@ mod tests {
                 &conv_20_user_tools,
                 &p_tools_chat_nogen,
                 None,
+                168,
                 256,
-                512,
             ),
-            ("thirty_five_turns", &conv_35, &p_plain, None, 650, 1024),
+            ("thirty_five_turns", &conv_35, &p_plain, None, 498, 1024),
             (
                 "par_7_zero_arg_calls",
                 &conv_par_7_zero_arg,
                 &p_chat_nogen,
                 None,
-                254,
+                250,
                 256,
+            ),
+            (
+                "par_7_with_arg_calls",
+                &conv_par_7_with_args,
+                &p_chat_nogen,
+                None,
+                355,
+                512,
+            ),
+            (
+                "par_7_blank_str_calls",
+                &conv_par_7_blank,
+                &p_chat_nogen,
+                None,
+                327,
+                512,
+            ),
+            (
+                "par_7_non_object_calls",
+                &conv_par_7_non_obj,
+                &p_chat_nogen,
+                None,
+                250,
+                256,
+            ),
+            (
+                "single_empty_call_declared_tools",
+                &conv_one_empty_call,
+                &p_tools_chat_gen,
+                None,
+                67,
+                128,
+            ),
+            (
+                "tool_array_content_four_results",
+                &conv_tool_array_4,
+                &p_chat_nogen,
+                None,
+                130,
+                256,
+            ),
+            (
+                "tool_array_four_parts_first_result",
+                &conv_tool_array_4_in_first,
+                &p_chat_nogen,
+                None,
+                130,
+                256,
+            ),
+            (
+                "par_4_two_key_str_calls",
+                &conv_par_4_two_key_str,
+                &p_tools_chat_gen,
+                None,
+                297,
+                512,
+            ),
+            (
+                "par_4_one_key_str_calls",
+                &conv_par_4_one_key_str,
+                &p_tools_chat_gen,
+                None,
+                237,
+                256,
+            ),
+            (
+                "par_4_one_key_comma_val_str_calls",
+                &conv_par_4_comma_val_str,
+                &p_tools_chat_gen,
+                None,
+                237,
+                512,
+            ),
+            (
+                "tool_array_saturation_boundary_513",
+                &conv_sat_boundary_513,
+                &p_chat_nogen,
+                None,
+                513,
+                1024,
+            ),
+            (
+                "tool_array_saturation_mixed_513",
+                &conv_sat_mixed_513,
+                &p_chat_nogen,
+                None,
+                513,
+                1024,
+            ),
+            (
+                "tool_calls_saturation_boundary",
+                &conv_sat_calls_boundary,
+                &p_chat_nogen,
+                None,
+                570,
+                1024,
+            ),
+            (
+                "three_key_str_call_thinking_tools",
+                &conv_three_key_str,
+                &p_tools,
+                None,
+                142,
+                256,
+            ),
+            (
+                "sparse_512_empty_parts_tool",
+                &conv_sparse_512_empty,
+                &p_chat_nogen,
+                None,
+                52,
+                64,
             ),
         ] {
             INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
@@ -6985,15 +7461,213 @@ mod tests {
                 rendered.segments.capacity(),
                 rendered.segments.len()
             );
+            match label {
+                "a_prefix" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 25),
+                "prefix_pow2_boundary_none" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 128);
+                }
+                "prefix_pow2_boundary" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 129),
+                "twenty_user_declared_tools" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 208);
+                }
+                "c_chat" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 260),
+                "c" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 331),
+                "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 253),
+                "par_7_with_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 358),
+                "par_7_blank_str_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 358),
+                "par_7_non_object_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 253),
+                "single_empty_call_declared_tools" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 70);
+                }
+                "tool_array_content_four_results" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 130);
+                }
+                "tool_array_four_parts_first_result" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 130);
+                }
+                "par_4_two_key_str_calls" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 302);
+                }
+                "par_4_one_key_str_calls" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 242);
+                }
+                "par_4_one_key_comma_val_str_calls" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 302);
+                }
+                "tool_array_saturation_boundary_513" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 513);
+                }
+                "tool_array_saturation_mixed_513" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 513);
+                }
+                "tool_calls_saturation_boundary" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 519);
+                }
+                "three_key_str_call_thinking_tools" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 135);
+                }
+                "sparse_512_empty_parts_tool" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 55);
+                }
+                _ => {}
+            }
         }
+
+        // Saturation exit: 10,000 non-empty parts stop scanning once cap saturates.
+        let ten_k_parts: Vec<Value> = (0..10_000)
+            .map(|_| json!({"type": "text", "text": "ok"}))
+            .collect();
+        let conv_10k_parts = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "s0", "function": {"name": "f", "arguments": {}}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "s0", "name": "f", "content": ten_k_parts.clone()}),
+            json!({"role": "tool", "tool_call_id": "s1", "name": "f", "content": ten_k_parts}),
+        ];
+        let ((_, bonus_10k, _), lin_10k, hash_10k) =
+            small_map::count_lookups(|| scan_tool_runs(&conv_10k_parts));
+        assert!(
+            lin_10k + hash_10k < 1_500,
+            "10k-part prepass must stop at saturation (got lin={lin_10k} hash={hash_10k})"
+        );
+        assert_eq!(
+            initial_segment_capacity(raw_segment_estimate(
+                &conv_10k_parts,
+                0,
+                false,
+                1,
+                bonus_10k,
+                false,
+                false
+            )),
+            MAX_INITIAL_SEGMENTS
+        );
+
+        // Saturated 60-message conversation: tool_calls_bonus is skipped while late
+        // dirty tool runs still normalize (reordering & rewriting tool names).
+        let mut conv_60_late_dirty: Vec<Value> = Vec::with_capacity(61);
+        for t in 0..28 {
+            conv_60_late_dirty.push(msg("user", format!("u{t}")));
+            conv_60_late_dirty.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": format!("e{t}"), "function": {"name": "fn_x", "arguments": "{\"a\":1}"}}]
+            }));
+        }
+        conv_60_late_dirty.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "late_a", "function": {"name": "alpha", "arguments": "{\"a\":1}"}},
+                {"id": "late_b", "function": {"name": "beta", "arguments": "{\"b\":2}"}}
+            ]
+        }));
+        conv_60_late_dirty.push(json!({
+            "role": "tool", "tool_call_id": "late_b", "name": "wrong_b", "content": "r2"
+        }));
+        conv_60_late_dirty.push(json!({
+            "role": "tool", "tool_call_id": "late_a", "name": "wrong_a", "content": "r1"
+        }));
+        let ((_, bonus_60, dirty_60), lin_60, hash_60) =
+            small_map::count_lookups(|| scan_tool_runs(&conv_60_late_dirty));
+        assert!(
+            dirty_60.is_some(),
+            "late dirty run at >52 msgs must be found"
+        );
+        assert!(
+            lin_60 + hash_60 < 170,
+            "saturated 60-msg scan must skip tool-call argument lookups (got lin={lin_60} hash={hash_60})"
+        );
+        let rendered_60 = render_xtml(KimiXtml::K3, &conv_60_late_dirty, &p_chat_nogen, None)
+            .expect("60-msg late dirty tool run");
+        let text_60 = join_segments(&rendered_60.segments);
+        let pos_alpha = text_60
+            .find("message role=\"tool\" tool=\"alpha\" index=\"1\"<|sep|>r1")
+            .expect("late tool run must rewrite and index alpha result r1");
+        let pos_beta = text_60
+            .find("message role=\"tool\" tool=\"beta\" index=\"2\"<|sep|>r2")
+            .expect("late tool run must rewrite and index beta result r2");
+        assert!(
+            pos_alpha < pos_beta,
+            "late tool run must reorder alpha/r1 before beta/r2"
+        );
+        assert!(
+            !text_60.contains("wrong_a") && !text_60.contains("wrong_b"),
+            "late tool run must not retain stale tool names"
+        );
+        assert_eq!(
+            initial_segment_capacity(raw_segment_estimate(
+                &conv_60_late_dirty,
+                0,
+                false,
+                29,
+                bonus_60,
+                false,
+                false
+            )),
+            MAX_INITIAL_SEGMENTS
+        );
+
+        // Single turn with 100 calls: enters tool_calls_bonus below budget and breaks
+        // once saturated instead of scanning all 100 argument maps.
+        let calls_100: Vec<Value> = (0..100)
+            .map(|c| {
+                json!({
+                    "id": format!("z{c}"),
+                    "function": {"name": "f", "arguments": "{\"a\":1}"}
+                })
+            })
+            .collect();
+        let (bonus_100, lin_100, hash_100) =
+            small_map::count_lookups(|| tool_calls_bonus(&calls_100, 483));
+        assert_eq!(bonus_100, 483);
+        assert!(
+            lin_100 + hash_100 < 60,
+            "100-call bonus must stop scanning once budget saturates (got lin={lin_100} hash={hash_100})"
+        );
+
+        // Visible 3+ key JSON-string gap: 3 parallel 4-key string calls exceed
+        // the 44-segment allowance and double once via Vec (256 -> 512).
+        let par_3_four_key_calls: Vec<Value> = (0..3)
+            .map(|c| {
+                json!({
+                    "id": format!("g{c}"),
+                    "function": {"name": "f", "arguments": "{\"a\":1,\"b\":2,\"c\":3,\"d\":4}"}
+                })
+            })
+            .collect();
+        let mut conv_par_3_four_key =
+            vec![json!({"role": "assistant", "content": "", "tool_calls": par_3_four_key_calls})];
+        for c in 0..3 {
+            conv_par_3_four_key.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("g{c}"),
+                "name": "f",
+                "content": "ok"
+            }));
+        }
+        INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+        let r_gap = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&conv_par_3_four_key),
+            &p_chat_nogen,
+            None,
+        )
+        .expect("3x4-key string gap");
+        assert_eq!(r_gap.segments.len(), 301);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 214);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
+        assert_eq!(r_gap.segments.capacity(), 512);
 
         INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
         let d_rendered =
             render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&conv_d), &p_tools, None)
                 .expect("shape d");
-        assert_eq!(d_rendered.segments.len(), 534);
+        assert_eq!(d_rendered.segments.len(), 442);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 512);
-        assert_eq!(d_rendered.segments.capacity(), 1024);
+        assert_eq!(d_rendered.segments.capacity(), 512);
 
         let empty_tools: [Value; 0] = [];
         for model in [KimiXtml::K3, KimiXtml::K31] {
@@ -7039,8 +7713,8 @@ mod tests {
             ..Default::default()
         };
         let r_null = render_xtml(KimiXtml::K3, &one_user, &p_null_nogen, None).expect("null te");
-        assert_eq!(r_null.segments.len(), 12);
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 12);
+        assert_eq!(r_null.segments.len(), 8);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 10);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 16);
         assert_eq!(r_null.segments.capacity(), 16);
 
@@ -7052,10 +7726,10 @@ mod tests {
             ..Default::default()
         };
         let r_re = render_xtml(KimiXtml::K3, &one_user, &p_re_gen, None).expect("re high");
-        assert_eq!(r_re.segments.len(), 38);
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 38);
-        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 64);
-        assert_eq!(r_re.segments.capacity(), 64);
+        assert_eq!(r_re.segments.len(), 22);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 24);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 32);
+        assert_eq!(r_re.segments.capacity(), 32);
 
         for (label, model, kw, default_eff, want_eff) in [
             ("absent_bare", KimiXtml::K3, vec![], None, None),
@@ -7161,12 +7835,13 @@ mod tests {
                 ..Default::default()
             };
             let rendered = render_xtml(model, &one_user, &p_case, default_eff).expect(label);
-            let want_len = if want_eff.is_some() { 28 } else { 12 };
+            let want_len = if want_eff.is_some() { 16 } else { 8 };
+            let want_raw = if want_eff.is_some() { 18 } else { 10 };
             let want_start = if want_eff.is_some() { 32 } else { 16 };
             assert_eq!(rendered.segments.len(), want_len, "effort len {label}");
             assert_eq!(
                 RAW_SEGMENT_ESTIMATE.with(Cell::get),
-                want_len,
+                want_raw,
                 "effort raw {label}"
             );
             assert_eq!(
@@ -7201,7 +7876,7 @@ mod tests {
             }));
         }
         assert!(find_dirty_tool_run(&dirty_10).is_some());
-        assert_eq!(count_paired_tool_turns(&dirty_10), 1);
+        assert_eq!(total_tool_bonus(&dirty_10), 110);
         INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
         let r_dirty_10 = render_kimi_k3_xtml_prompt_cow(
             KimiXtml::K3,
@@ -7210,9 +7885,140 @@ mod tests {
             None,
         )
         .expect("dirty 10");
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 180);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 226);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
         assert_eq!(r_dirty_10.segments.capacity(), 256);
+
+        // Named alternating turns straddle 128/256 (chat) and 256/512 (thinking).
+        let mut named_chat_10 = Vec::with_capacity(10);
+        for _ in 0..5 {
+            named_chat_10.push(json!({"role": "user", "name": "u", "content": "hi"}));
+            named_chat_10.push(json!({"role": "assistant", "name": "a", "content": "ok"}));
+        }
+        let r_named_chat = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&named_chat_10),
+            &p_chat_nogen,
+            None,
+        )
+        .expect("named chat 10");
+        assert_eq!(r_named_chat.segments.len(), 130);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 130);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
+        assert_eq!(r_named_chat.segments.capacity(), 256);
+
+        let mut named_think_16 = Vec::with_capacity(16);
+        for _ in 0..8 {
+            named_think_16.push(json!({"role": "user", "name": "u", "content": "hi"}));
+            named_think_16.push(json!({
+                "role": "assistant",
+                "name": "a",
+                "reasoning_content": "plan",
+                "content": "ok"
+            }));
+        }
+        let p_think_nogen = ChatTemplateParams {
+            add_generation_prompt: false,
+            thinking: Some(true),
+            ..Default::default()
+        };
+        let r_named_think =
+            render_xtml(KimiXtml::K3, &named_think_16, &p_think_nogen, None).expect("named think");
+        assert_eq!(r_named_think.segments.len(), 264);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 264);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 512);
+        assert_eq!(r_named_think.segments.capacity(), 512);
+
+        // Short chat with active and ignored `tool_choice` / `response_format` kwargs.
+        let named_pair = [
+            json!({"role": "user", "name": "u", "content": "hi"}),
+            json!({"role": "assistant", "name": "a", "content": "ok"}),
+        ];
+        for (label, kw, want_len, want_raw, want_cap) in [
+            (
+                "tc_req",
+                vec![("tool_choice", json!("required"))],
+                34usize,
+                34usize,
+                64usize,
+            ),
+            ("tc_none", vec![("tool_choice", json!("none"))], 34, 34, 64),
+            ("tc_auto", vec![("tool_choice", json!("auto"))], 26, 26, 32),
+            (
+                "rf_obj",
+                vec![("response_format", json!({"type": "json_object"}))],
+                34,
+                34,
+                64,
+            ),
+            (
+                "rf_text",
+                vec![("response_format", json!({"type": "text"}))],
+                26,
+                26,
+                32,
+            ),
+            (
+                "rf_null",
+                vec![("response_format", Value::Null)],
+                26,
+                26,
+                32,
+            ),
+            (
+                "tc_and_rf_schema",
+                vec![
+                    ("tool_choice", json!("required")),
+                    (
+                        "response_format",
+                        json!({"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}),
+                    ),
+                ],
+                42,
+                42,
+                64,
+            ),
+        ] {
+            let map: HashMap<String, Value> =
+                kw.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            let p_kw = ChatTemplateParams {
+                add_generation_prompt: false,
+                thinking: Some(false),
+                template_kwargs: Some(&map),
+                ..Default::default()
+            };
+            let out = render_kimi_k3_xtml_prompt_cow(
+                KimiXtml::K3,
+                Cow::Borrowed(&named_pair),
+                &p_kw,
+                None,
+            )
+            .expect(label);
+            assert_eq!(out.segments.len(), want_len, "{label} len");
+            assert_eq!(
+                RAW_SEGMENT_ESTIMATE.with(Cell::get),
+                want_raw,
+                "{label} raw"
+            );
+            assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), want_cap, "{label} cap");
+            assert_eq!(out.segments.capacity(), want_cap, "{label} no realloc");
+        }
+
+        // Standalone tool results reserve 20 slots each without pairing.
+        let standalone_tools: Vec<Value> = (0..3)
+            .map(|i| json!({"role": "tool", "tool": "fn_x", "content": format!("r{i}")}))
+            .collect();
+        let r_tools_only = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&standalone_tools),
+            &p_chat_nogen,
+            None,
+        )
+        .expect("standalone tools");
+        assert_eq!(r_tools_only.segments.len(), 60);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 60);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 64);
+        assert_eq!(r_tools_only.segments.capacity(), 64);
 
         let p_quiet = ChatTemplateParams {
             thinking: Some(false),
@@ -7546,7 +8352,7 @@ mod tests {
                 }
             }
         }
-        for extra_res in [7usize, 10, 12] {
+        for (extra_res, want_bonus) in [(7usize, 83usize), (10, 110), (12, 128)] {
             let mut msgs = vec![json!({
                 "role": "assistant",
                 "content": "",
@@ -7566,9 +8372,9 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                count_paired_tool_turns(&msgs),
-                1,
-                "1 call with {extra_res} results must pair only 1"
+                total_tool_bonus(&msgs),
+                want_bonus,
+                "1 call with {extra_res} results must budget only 1 call + {extra_res} results"
             );
             check_case(
                 &format!("unpaired_1call_{extra_res}res"),
@@ -7586,9 +8392,9 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "m0", "name": "f", "content": ""}),
         ];
         assert_eq!(
-            count_paired_tool_turns(&mirror_12c_1r),
-            1,
-            "12 calls with 1 result must pair only 1"
+            total_tool_bonus(&mirror_12c_1r),
+            183,
+            "12 calls with 1 result must budget all 12 emitted calls"
         );
         check_case(
             "unpaired_12calls_1res",
@@ -7963,5 +8769,516 @@ mod tests {
                 .to_string(),
             CALL_NAME_ERR
         );
+    }
+    pub(crate) fn push_coalesced_and_piecewise_message_tags(
+        role: &str,
+        name: Option<&str>,
+        coalesced: &mut Vec<PromptSegment>,
+        piecewise: &mut Vec<PromptSegment>,
+    ) {
+        let (role_tags, role_attr) = match role {
+            "user" => (ROLE_USER, static_attr!("user")),
+            "system" => (ROLE_SYSTEM, static_attr!("system")),
+            "assistant" => (ROLE_ASSISTANT, static_attr!("assistant")),
+            other => panic!("unexpected role {other}"),
+        };
+        push_open_message(coalesced, role_tags, name);
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            push_open_tag(
+                piecewise,
+                "message",
+                &[
+                    ("role", AttrVal::Static(role_attr)),
+                    ("name", AttrVal::Dynamic(n)),
+                ],
+            );
+        } else {
+            push_open_tag(
+                piecewise,
+                "message",
+                &[("role", AttrVal::Static(role_attr))],
+            );
+        }
+        for (sys_tag, sys_attr) in [
+            (k3_tags::SYS_TOOL_DECLARE, static_attr!("tool-declare")),
+            (
+                k3_tags::SYS_THINKING_EFFORT,
+                static_attr!("thinking-effort"),
+            ),
+            (k3_tags::SYS_TOOL_CHOICE, static_attr!("tool-choice")),
+            (
+                k3_tags::SYS_RESPONSE_FORMAT,
+                static_attr!("response-format"),
+            ),
+        ] {
+            push_static_open_tag(coalesced, sys_tag);
+            push_open_tag(
+                piecewise,
+                "message",
+                &[
+                    ("role", AttrVal::Static(static_attr!("system"))),
+                    ("type", AttrVal::Static(sys_attr)),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn coalesced_message_open_tags_preserve_piecewise_seams_and_counts() {
+        fn expand_pieces(segments: &[PromptSegment]) -> Vec<(bool, &str)> {
+            let mut out = Vec::new();
+            for s in segments {
+                let text = s.text.as_str();
+                let seams = s.seam_offsets();
+                if seams.is_empty() {
+                    out.push((s.allow_special, text));
+                } else {
+                    let mut pos = 0usize;
+                    for &end in seams {
+                        let end = usize::from(end);
+                        out.push((s.allow_special, &text[pos..end]));
+                        pos = end;
+                    }
+                    out.push((s.allow_special, &text[pos..]));
+                }
+            }
+            out
+        }
+        for role in ["user", "system", "assistant"] {
+            for name in [None, Some(""), Some("alice"), Some("a&\"b")] {
+                let (mut coal, mut piece) = (Vec::new(), Vec::new());
+                push_coalesced_and_piecewise_message_tags(role, name, &mut coal, &mut piece);
+                assert_eq!(
+                    expand_pieces(&coal),
+                    expand_pieces(&piece),
+                    "role={role} name={name:?}"
+                );
+            }
+        }
+        let mut empty_val = Vec::new();
+        push_open_tag_dyn(&mut empty_val, k3_tags::ROLE_USER_NAME, "", k3_tags::QUOTE);
+        assert_eq!(empty_val.len(), 4);
+        assert_eq!(empty_val[1].text.as_str(), "message role=\"user\" name=\"");
+        assert_eq!(empty_val[2].text.as_str(), "\"");
+        assert!(!PromptSegment::from_static_tag(k3_tags::QUOTE).has_seams());
+        assert_eq!(
+            PromptSegment::from_static_tag(k3_tags::QUOTE).seam_offsets(),
+            &[] as &[u8]
+        );
+    }
+
+    #[test]
+    fn call_has_empty_args_agrees_with_resolve_tool_arguments() {
+        let arg_cases: [(&str, Option<Value>); 35] = [
+            ("missing", None),
+            ("null", Some(Value::Null)),
+            ("bool_false", Some(json!(false))),
+            ("bool_true", Some(json!(true))),
+            ("int_zero", Some(json!(0))),
+            ("int_pos", Some(json!(3))),
+            ("float", Some(json!(-1.5))),
+            ("arr_empty", Some(json!([]))),
+            ("arr_nonempty", Some(json!([1, "a"]))),
+            ("obj_empty", Some(json!({}))),
+            ("obj_one", Some(json!({"k": "v"}))),
+            ("obj_three", Some(json!({"a": 1, "b": true, "c": "x"}))),
+            ("str_empty", Some(json!(""))),
+            ("str_space", Some(json!(" "))),
+            ("str_blank_nl", Some(json!(" \n\t\r "))),
+            ("str_braces", Some(json!("{}"))),
+            ("str_braces_pad", Some(json!(" {} "))),
+            ("str_braces_inner_sp", Some(json!("{ }"))),
+            ("str_braces_inner_ws", Some(json!(" { \n\t\r } "))),
+            ("str_nbsp_braces", Some(json!("\u{00a0}{}"))),
+            ("str_inner_nbsp", Some(json!("{\u{00a0}}"))),
+            ("str_formfeed_braces", Some(json!("{\x0c}"))),
+            ("str_braces_x", Some(json!("{x}"))),
+            ("str_braces_sp_x", Some(json!("{ x }"))),
+            ("str_braces_trail_x", Some(json!("{}x"))),
+            ("str_braces_lead_x", Some(json!("x{}"))),
+            ("str_nested_braces", Some(json!("{{}}"))),
+            ("str_json_null", Some(json!("null"))),
+            ("str_json_bool", Some(json!("true"))),
+            ("str_json_num", Some(json!("42"))),
+            ("str_json_arr", Some(json!("[1]"))),
+            ("str_json_str", Some(json!("\"hi\""))),
+            ("str_json_obj_one", Some(json!("{\"k\":\"v\"}"))),
+            ("str_invalid_open", Some(json!("{bad"))),
+            ("str_two_objs", Some(json!("{}{}"))),
+        ];
+        for (label, arg) in &arg_cases {
+            let mut nested_fn = Map::new();
+            nested_fn.insert("name".to_string(), json!("f"));
+            let mut flat = Map::new();
+            flat.insert("id".to_string(), json!("c0"));
+            flat.insert("name".to_string(), json!("f"));
+            let mut non_obj_fn = flat.clone();
+            non_obj_fn.insert("function".to_string(), json!(3));
+            if let Some(v) = arg {
+                nested_fn.insert("arguments".to_string(), v.clone());
+                flat.insert("arguments".to_string(), v.clone());
+                non_obj_fn.insert("arguments".to_string(), v.clone());
+            }
+            let nested = json!({"id": "c0", "function": Value::Object(nested_fn)});
+            for (shape, call) in [
+                ("nested", nested),
+                ("flat", Value::Object(flat)),
+                ("non_obj_function", Value::Object(non_obj_fn)),
+            ] {
+                let emitter_empty = match resolve_tool_arguments(arg.as_ref()) {
+                    NormalizedArgs::Empty => true,
+                    NormalizedArgs::Args(m) => m.is_empty(),
+                    NormalizedArgs::JsonBlock(_) => false,
+                };
+                let mut segs = Vec::new();
+                push_assistant_tool_calls(&mut segs, std::slice::from_ref(&call))
+                    .unwrap_or_else(|e| panic!("{label}/{shape}: {e}"));
+                assert_eq!(
+                    segs.len() == 20,
+                    emitter_empty,
+                    "{label}/{shape}: rendered {} segments vs resolver empty={emitter_empty}",
+                    segs.len()
+                );
+                assert_eq!(
+                    call_has_empty_args(&call),
+                    emitter_empty,
+                    "{label}/{shape}: call_has_empty_args disagreed with emitter"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_call_segment_estimate_holds_across_generated_conversations() {
+        // Excluded shapes (1 extra Vec doubling, +0 B net): zero-`tool`-message unpaired chats,
+        // 3+-key JSON-encoded argument strings (past the 44-segment 2-key allowance), and
+        // multi-part (>=2) content arrays on non-`tool` roles (`system`, `user`, `assistant`).
+        let arg_pool: [Option<Value>; 24] = [
+            None,
+            Some(Value::Null),
+            Some(json!(false)),
+            Some(json!(true)),
+            Some(json!(3)),
+            Some(json!([])),
+            Some(json!([1, 2])),
+            Some(json!({})),
+            Some(json!({"k": "v"})),
+            Some(json!({"a": 1, "b": "two", "c": true})),
+            Some(json!("")),
+            Some(json!(" ")),
+            Some(json!(" \n\t ")),
+            Some(json!("{}")),
+            Some(json!("{ }")),
+            Some(json!(" { \n\t } ")),
+            Some(json!("\u{00a0}{}")),
+            Some(json!("null")),
+            Some(json!("[]")),
+            Some(json!("true")),
+            Some(json!("{bad")),
+            Some(json!("{\"k\":\"v\"}")),
+            Some(json!("{\"a\":1,\"b\":2}")),
+            Some(json!("{x}")),
+        ];
+        let part_pool: [Value; 8] = [
+            json!({"type": "text", "text": "ok"}),
+            json!({"type": "image"}),
+            json!({"type": "image_url", "image_url": {"url": "u"}}),
+            json!({"type": "audio", "url": "x"}),
+            json!({"text": "bare"}),
+            json!({"type": "text", "text": ""}),
+            json!({"type": "text", "text": 123}),
+            json!(42),
+        ];
+        let scalar_or_single_content: [Option<Value>; 13] = [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("ok")),
+            Some(json!([])),
+            Some(Value::Array(vec![part_pool[0].clone()])),
+            Some(Value::Array(vec![part_pool[1].clone()])),
+            Some(Value::Array(vec![part_pool[2].clone()])),
+            Some(Value::Array(vec![part_pool[3].clone()])),
+            Some(Value::Array(vec![part_pool[4].clone()])),
+            Some(Value::Array(vec![part_pool[5].clone()])),
+            Some(Value::Array(vec![part_pool[6].clone()])),
+            Some(Value::Array(vec![part_pool[7].clone()])),
+        ];
+        let tools = [json!({
+            "type": "function",
+            "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}
+        })];
+        let mut seed = 0x5eed_cafe_1234_5678u64;
+        let mut next = || -> usize {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        let pick_content =
+            |allow_multi: bool, next_fn: &mut dyn FnMut() -> usize| -> Option<Value> {
+                let pick = next_fn() % if allow_multi { 18 } else { 13 };
+                if pick < 13 {
+                    scalar_or_single_content[pick].clone()
+                } else if pick == 17 {
+                    let mut parts: Vec<Value> = (0..31)
+                        .map(|_| json!({"type": "text", "text": ""}))
+                        .collect();
+                    parts.push(json!({"type": "text", "text": "ok"}));
+                    Some(Value::Array(parts))
+                } else {
+                    let n_parts = if pick < 15 { 2 } else { 8 };
+                    let parts: Vec<Value> = (0..n_parts)
+                        .map(|_| part_pool[next_fn() % part_pool.len()].clone())
+                        .collect();
+                    Some(Value::Array(parts))
+                }
+            };
+        let mut checked_within_cap = 0usize;
+        let mut checked_above_cap = 0usize;
+        for case_idx in 0..513usize {
+            let (msgs, p) = if case_idx == 0 {
+                let mut m = vec![json!({
+                    "role": "assistant",
+                    "name": "b",
+                    "content": "ok",
+                    "tool_calls": [
+                        {"id": "c0", "function": {"name": "f", "arguments": {}}},
+                        {"id": "c1", "function": {"name": "f", "arguments": {}}}
+                    ]
+                })];
+                m.push(json!({
+                    "role": "tool",
+                    "tool_call_id": "c0",
+                    "name": "f",
+                    "content": [
+                        {"type": "text", "text": "ok"},
+                        {"type": "text", "text": "ok"},
+                        {"type": "text", "text": "ok"},
+                        {"type": "text", "text": "ok"}
+                    ]
+                }));
+                for c in 1..4 {
+                    m.push(json!({
+                        "role": "tool",
+                        "tool_call_id": format!("c{c}"),
+                        "name": "f",
+                        "content": ""
+                    }));
+                }
+                (
+                    m,
+                    ChatTemplateParams {
+                        add_generation_prompt: false,
+                        thinking: Some(false),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                let turns = 1 + (case_idx % 4);
+                let thinking = (case_idx & 4) != 0;
+                let declare_tools = (case_idx & 8) != 0;
+                let add_gen = (case_idx & 16) != 0;
+                let mut msgs: Vec<Value> = Vec::new();
+                if next() % 2 == 0 {
+                    let mut sys = Map::new();
+                    sys.insert("role".to_string(), json!("system"));
+                    if next() % 2 == 0 {
+                        sys.insert("name".to_string(), json!("sys"));
+                    }
+                    if let Some(c) = pick_content(false, &mut next) {
+                        sys.insert("content".to_string(), c);
+                    }
+                    msgs.push(Value::Object(sys));
+                }
+                if next() % 2 == 0 {
+                    let mut usr = Map::new();
+                    usr.insert("role".to_string(), json!("user"));
+                    if next() % 2 == 0 {
+                        usr.insert("name".to_string(), json!("u"));
+                    }
+                    if let Some(c) = pick_content(false, &mut next) {
+                        usr.insert("content".to_string(), c);
+                    }
+                    msgs.push(Value::Object(usr));
+                }
+                if next() % 3 == 0 {
+                    let mut plain_a = Map::new();
+                    plain_a.insert("role".to_string(), json!("assistant"));
+                    if let Some(c) = pick_content(false, &mut next) {
+                        plain_a.insert("content".to_string(), c);
+                    }
+                    msgs.push(Value::Object(plain_a));
+                }
+                if next() % 4 == 0 {
+                    let mut stand = Map::new();
+                    stand.insert("role".to_string(), json!("tool"));
+                    stand.insert("name".to_string(), json!("f"));
+                    if let Some(c) = pick_content(true, &mut next) {
+                        stand.insert("content".to_string(), c);
+                    }
+                    msgs.push(Value::Object(stand));
+                }
+                let mut total_results = msgs.iter().filter(|m| role_of(m) == Some("tool")).count();
+                for t in 0..turns {
+                    let n_calls = 1 + (next() % 8);
+                    let mut calls = Vec::with_capacity(n_calls);
+                    for c in 0..n_calls {
+                        let arg = &arg_pool[next() % arg_pool.len()];
+                        let call_id = format!("t{t}c{c}");
+                        let flat_shape = next() % 3 == 0;
+                        let mut obj = Map::new();
+                        obj.insert("id".to_string(), json!(call_id));
+                        if flat_shape {
+                            obj.insert("name".to_string(), json!("f"));
+                            if let Some(v) = arg {
+                                obj.insert("arguments".to_string(), v.clone());
+                            }
+                        } else {
+                            let mut f = Map::new();
+                            f.insert("name".to_string(), json!("f"));
+                            if let Some(v) = arg {
+                                f.insert("arguments".to_string(), v.clone());
+                            }
+                            obj.insert("function".to_string(), Value::Object(f));
+                        }
+                        calls.push(Value::Object(obj));
+                    }
+                    let mut asst = Map::new();
+                    asst.insert("role".to_string(), json!("assistant"));
+                    if let Some(c) = pick_content(false, &mut next) {
+                        asst.insert("content".to_string(), c);
+                    }
+                    if next() % 3 == 0 {
+                        asst.insert("name".to_string(), json!("bot"));
+                    }
+                    if thinking && next() % 2 == 0 {
+                        asst.insert("reasoning_content".to_string(), json!("plan"));
+                    }
+                    asst.insert("tool_calls".to_string(), Value::Array(calls));
+                    msgs.push(Value::Object(asst));
+
+                    let mode = next() % 4;
+                    let mut n_res = match mode {
+                        0 => n_calls,
+                        1 => 1 + (next() % n_calls),
+                        2 => 0,
+                        _ => n_calls,
+                    };
+                    if t + 1 == turns && total_results + n_res == 0 {
+                        n_res = 1;
+                    }
+                    let dirty_order = mode == 3 && n_res > 1;
+                    for r in 0..n_res {
+                        let id_idx = if dirty_order { n_res - 1 - r } else { r };
+                        let mut tm = Map::new();
+                        tm.insert("role".to_string(), json!("tool"));
+                        tm.insert("tool_call_id".to_string(), json!(format!("t{t}c{id_idx}")));
+                        tm.insert(
+                            "name".to_string(),
+                            json!(if dirty_order { "stale" } else { "f" }),
+                        );
+                        if let Some(c) = pick_content(true, &mut next) {
+                            tm.insert("content".to_string(), c);
+                        }
+                        msgs.push(Value::Object(tm));
+                    }
+                    total_results += n_res;
+                }
+                (
+                    msgs,
+                    ChatTemplateParams {
+                        add_generation_prompt: add_gen,
+                        thinking: Some(thinking),
+                        tools: declare_tools.then_some(&tools[..]),
+                        ..Default::default()
+                    },
+                )
+            };
+            RAW_SEGMENT_ESTIMATE.with(|c| c.set(usize::MAX));
+            INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+            let rendered = render_xtml(KimiXtml::K3, &msgs, &p, None)
+                .unwrap_or_else(|e| panic!("case {case_idx}: {e}"));
+            let len = rendered.segments.len();
+            let raw = RAW_SEGMENT_ESTIMATE.with(Cell::get);
+            let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
+            let end_cap = rendered.segments.capacity();
+            if len <= MAX_INITIAL_SEGMENTS {
+                checked_within_cap += 1;
+                assert!(
+                    len <= start_cap,
+                    "case {case_idx}: len={len} exceeded start_cap={start_cap} (raw={raw})"
+                );
+                assert_eq!(
+                    end_cap, start_cap,
+                    "case {case_idx}: reallocated start_cap={start_cap} -> end_cap={end_cap} for len={len} (raw={raw})"
+                );
+                assert!(
+                    raw <= len * 2,
+                    "case {case_idx}: raw={raw} exceeded 2*len for len={len}"
+                );
+                let upper = (len * 2).next_power_of_two();
+                assert!(
+                    start_cap <= upper,
+                    "case {case_idx}: start_cap={start_cap} exceeded (2*len).next_power_of_two()={upper} (len={len}, raw={raw})"
+                );
+            } else {
+                checked_above_cap += 1;
+                assert_eq!(
+                    start_cap, MAX_INITIAL_SEGMENTS,
+                    "case {case_idx}: len={len} > {MAX_INITIAL_SEGMENTS} must clamp start_cap"
+                );
+            }
+        }
+        assert!(checked_within_cap >= 300, "within_cap={checked_within_cap}");
+        assert!(checked_above_cap > 0, "above_cap={checked_above_cap}");
+
+        let wide_str_args = [
+            "{\"a\":1,\"b\":2,\"c\":3}",
+            "{\"a\":\"\\\"x:y\\\"\",\"b\":{\"n\":1},\"c\":3,\"d\":null}",
+            "{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4}",
+            "{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5}",
+        ];
+        for (idx, arg_s) in wide_str_args.iter().enumerate() {
+            let n_calls = 1 + (idx % 4);
+            let calls: Vec<Value> = (0..n_calls)
+                .map(|c| {
+                    json!({
+                        "id": format!("w{c}"),
+                        "function": {"name": "f", "arguments": arg_s}
+                    })
+                })
+                .collect();
+            let mut msgs = vec![json!({"role": "assistant", "content": "", "tool_calls": calls})];
+            for c in 0..n_calls {
+                msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": format!("w{c}"),
+                    "name": "f",
+                    "content": "ok"
+                }));
+            }
+            let p = ChatTemplateParams {
+                add_generation_prompt: false,
+                thinking: Some(false),
+                ..Default::default()
+            };
+            RAW_SEGMENT_ESTIMATE.with(|c| c.set(usize::MAX));
+            INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+            let rendered = render_xtml(KimiXtml::K3, &msgs, &p, None).expect("wide str args");
+            let len = rendered.segments.len();
+            let raw = RAW_SEGMENT_ESTIMATE.with(Cell::get);
+            let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
+            assert!(raw <= len * 2, "wide {idx}: raw={raw} > 2*len={}", len * 2);
+            assert!(
+                start_cap <= (len * 2).next_power_of_two(),
+                "wide {idx}: start_cap={start_cap} len={len}"
+            );
+            let end_cap = rendered.segments.capacity();
+            assert!(
+                end_cap <= start_cap * 2,
+                "wide {idx}: grew more than once: {start_cap} -> {end_cap} (len={len}, raw={raw})"
+            );
+        }
     }
 }

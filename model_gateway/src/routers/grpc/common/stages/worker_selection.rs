@@ -52,6 +52,7 @@ use crate::{
             overload,
             pair_index::{PdPairIndex, PdWire},
             pd_admission::{self, PdAdmissionGuard, Tried},
+            place_request::seeds,
             placement::{
                 self, CandidateFilter, EngineMiss, PairFailure, PipelinePin, Placed,
                 PlacementFailure, PlacementInputs, RefusalSite,
@@ -480,6 +481,46 @@ fn disaggregated((prefill, decode, runtime_type): AdmittedPdPair) -> WorkerSelec
 impl WorkerSelectionStage {
     pub(crate) fn dispatch_shed(&self) -> bool {
         self.policy_registry.dispatch_shed(&self.worker_registry)
+    }
+
+    /// Names on each request of `plan` the peer that its worker, a pair's prefill, reads a cached
+    /// prefix from. Only a gRPC worker streams its cache events, so no other's own share is known.
+    /// A batch starts no lookup past `within`, but its first prompt always asks: a send waits for
+    /// `within` and one lookup more at most.
+    pub(crate) fn name_peers(
+        &self,
+        plan: &mut ExecutionPlan,
+        workers: &WorkerSelection,
+        model: &str,
+        namespace: Option<CacheNamespace>,
+        within: Duration,
+    ) {
+        let reader = workers.prefill_worker().or_else(|| workers.single());
+        let Some(reader) = reader.filter(|worker| {
+            worker.metadata().peer_prefix.is_some()
+                && *worker.connection_mode() == ConnectionMode::Grpc
+        }) else {
+            return;
+        };
+        let Some(engine) = self.policy_registry.engine() else {
+            return;
+        };
+        let started = Instant::now();
+        for (asked, request) in plan.generate_requests_mut().enumerate() {
+            if asked > 0 && started.elapsed() >= within {
+                break;
+            }
+            let tokens = request.token_ids();
+            let at = |address: &str| self.worker_registry.get_by_url(address);
+            let source = engine.peer_source(reader.as_ref(), model, tokens, seeds(namespace), at);
+            let Some(source) = source else {
+                continue;
+            };
+            let held = source.tokens;
+            if request.set_peer_source(Some(source)) {
+                Metrics::record_peer_source(held);
+            }
+        }
     }
 
     /// Not a `PipelineStage` impl: that trait boxes the future of every call, one allocation per
@@ -4398,6 +4439,10 @@ mod holds_by_tokens;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
 mod pair_callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/peer_names.rs"]
+mod peer_names;
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/selection_tags.rs"]
