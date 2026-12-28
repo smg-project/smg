@@ -96,7 +96,7 @@ impl Default for JobQueueConfig {
 /// Queues jobs for a host and tracks their status and outcomes.
 pub struct JobQueue<H: JobHost> {
     this: Weak<Self>,
-    tx: mpsc::Sender<Queued<H::Job>>,
+    tx: mpsc::Sender<Queued<H>>,
     host: Weak<H>,
     status_map: Arc<DashMap<String, JobStatus>>,
     active_registrations: Arc<DashMap<String, usize>>,
@@ -143,10 +143,10 @@ struct StatusMaps {
     active_registrations: Arc<DashMap<String, usize>>,
 }
 
-struct Queued<J> {
-    job: J,
+struct Queued<H: JobHost> {
+    job: H::Job,
     waiter: Option<u64>,
-    reg_guard: Option<ActiveRegGuard>,
+    held: HeldCount<H>,
 }
 
 /// Why [`JobQueue::submit_and_wait`] returned no success message.
@@ -286,23 +286,25 @@ impl<H: JobHost> Drop for Claim<'_, H> {
             None,
         );
         if !self.refused {
-            self.queue.start_kept_turn(self.job_type, self.url);
+            self.queue.start_kept_turn(self.job_type, self.url, None);
         }
     }
 }
 
-/// Held by a task around the jobs it runs. When one of them panics, its count is gone before this
-/// drops, and the jobs that the count alone kept back get a turn.
-struct TurnOnPanic<H: JobHost> {
+/// The count of a running registration, or of the turn that took it over. A panic leaves the
+/// registration's id reserved, so the count passes to a turn of the kept jobs: a new registration
+/// would adopt the id, and a removal pinned to it would take out the new worker.
+struct HeldCount<H: JobHost> {
     queue: Weak<JobQueue<H>>,
-    job_type: &'static str,
-    url: String,
+    count: Option<ActiveRegGuard>,
 }
 
-impl<H: JobHost> Drop for TurnOnPanic<H> {
+impl<H: JobHost> Drop for HeldCount<H> {
     fn drop(&mut self) {
-        if let (true, Some(queue)) = (std::thread::panicking(), self.queue.upgrade()) {
-            queue.start_kept_turn(self.job_type, &self.url);
+        let count = self.count.take().filter(|_| std::thread::panicking());
+        if let (Some(count), Some(queue)) = (count, self.queue.upgrade()) {
+            let url = count.key.clone();
+            queue.start_kept_turn(H::Job::REGISTRATION_TYPE, &url, Some(count));
         }
     }
 }
@@ -362,7 +364,6 @@ impl<H: JobHost> JobQueue<H> {
         let sem = concurrency_limit.clone();
         let waiters = outcomes.clone();
         let marks = cancelled_before_start.clone();
-        let this = queue.this.clone();
 
         #[expect(
             clippy::disallowed_methods,
@@ -380,18 +381,12 @@ impl<H: JobHost> JobQueue<H> {
                 let waiters_clone = waiters.clone();
                 let kept_clone = kept.clone();
                 let marks_clone = marks.clone();
-                let on_panic = TurnOnPanic {
-                    queue: this.clone(),
-                    job_type: queued.job.job_type(),
-                    url: queued.job.key().to_string(),
-                };
 
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "The dispatcher hands a permit to each task and the task releases it before running the job"
                 )]
                 tokio::spawn(async move {
-                    let _on_panic = on_panic;
                     Self::process_job(
                         queued,
                         host_clone,
@@ -448,21 +443,22 @@ impl<H: JobHost> JobQueue<H> {
 
     fn claim(&self, url: &str, guard_type: Option<&'static str>, job_type: &'static str) -> bool {
         let counts = &self.active_registrations;
-        Self::claim_entry(&self.status_map, counts, url, guard_type, job_type)
+        Self::claim_entry(&self.status_map, counts, 0, url, guard_type, job_type)
     }
 
     /// Whether a job of any type is in flight for `url`. [`DashMap::entry`] locks an absent entry
     /// too: read apart, the two maps can both miss a registration that takes its slot meanwhile.
     pub(super) fn any_in_flight(&self, url: &str) -> bool {
         let entry = self.status_map.entry(url.to_string());
-        Self::holds(&entry, &self.active_registrations, None)
+        Self::holds(&entry, &self.active_registrations, 0, None)
     }
 
     /// Whether a job of `guard_type` (of any type for `None`) is in flight at the locked `entry`; a
-    /// counted registration is, whatever the entry says.
+    /// registration counted beside the caller's `own` is, whatever the entry says.
     fn holds(
         entry: &Entry<'_, String, JobStatus>,
         active_registrations: &DashMap<String, usize>,
+        own: usize,
         guard_type: Option<&'static str>,
     ) -> bool {
         let by_entry = matches!(entry, Entry::Occupied(e)
@@ -470,7 +466,9 @@ impl<H: JobHost> JobQueue<H> {
                 && guard_type.is_none_or(|guarded| e.get().job_type == guarded));
         by_entry
             || (guard_type.is_none_or(|guarded| guarded == H::Job::REGISTRATION_TYPE)
-                && active_registrations.contains_key(entry.key()))
+                && active_registrations
+                    .get(entry.key())
+                    .is_some_and(|count| *count > own))
     }
 
     /// Claims the URL's entry for a job of `job_type` unless [`Self::holds`] finds one of
@@ -478,12 +476,13 @@ impl<H: JobHost> JobQueue<H> {
     fn claim_entry(
         status_map: &DashMap<String, JobStatus>,
         active_registrations: &DashMap<String, usize>,
+        own: usize,
         url: &str,
         guard_type: Option<&'static str>,
         job_type: &'static str,
     ) -> bool {
         let entry = status_map.entry(url.to_string());
-        if Self::holds(&entry, active_registrations, guard_type) {
+        if Self::holds(&entry, active_registrations, own, guard_type) {
             return false;
         }
         entry.insert(JobStatus::pending(job_type, url));
@@ -542,8 +541,8 @@ impl<H: JobHost> JobQueue<H> {
         submitted.map(|()| own)
     }
 
-    fn start_kept_turn(&self, job_type: &'static str, url: &str) {
-        if !self.kept.contains_key(url) {
+    fn start_kept_turn(&self, job_type: &'static str, url: &str, count: Option<ActiveRegGuard>) {
+        if count.is_none() && !self.kept.contains_key(url) {
             return;
         }
         let Ok(runtime) = Handle::try_current() else {
@@ -566,12 +565,11 @@ impl<H: JobHost> JobQueue<H> {
             if let Some(host) = host.upgrade() {
                 // Not made before the task runs: a runtime that a panic takes down drops a new
                 // task at once, and with this in it that drop would start the next one.
-                let _on_panic = TurnOnPanic {
-                    queue,
-                    job_type,
-                    url: url.clone(),
-                };
-                Self::run_kept(&url, &host, &status_map, &counts, &kept, &marks).await;
+                let mut held = HeldCount { queue, count };
+                Self::run_kept(&url, &host, &status_map, &counts, &kept, &marks, &held).await;
+                // A job kept meanwhile can have met the count: look again without it.
+                held.count = None;
+                Self::run_kept(&url, &host, &status_map, &counts, &kept, &marks, &held).await;
             }
         });
     }
@@ -608,13 +606,18 @@ impl<H: JobHost> JobQueue<H> {
         counts: &Arc<DashMap<String, usize>>,
         kept: &DashMap<String, Kept<H::Job>>,
         cancelled_before_start: &DashSet<WorkerId>,
+        turn: &HeldCount<H>,
     ) {
+        let own = usize::from(turn.count.is_some());
         while let Some(job) = Self::take_next(kept, worker_url, |next| {
-            Self::claim_entry(status_map, counts, worker_url, None, next.job_type())
+            Self::claim_entry(status_map, counts, own, worker_url, None, next.job_type())
         }) {
             let job_type = job.job_type();
-            let reg_guard = (job_type == H::Job::REGISTRATION_TYPE)
-                .then(|| ActiveRegGuard::acquire(counts, worker_url));
+            let mut held = HeldCount {
+                queue: turn.queue.clone(),
+                count: (job_type == H::Job::REGISTRATION_TYPE)
+                    .then(|| ActiveRegGuard::acquire(counts, worker_url)),
+            };
             debug!(
                 asker = job.asker().map(field::debug),
                 "Running the {} job kept for worker={} while another job held the URL",
@@ -657,7 +660,7 @@ impl<H: JobHost> JobQueue<H> {
                 start.elapsed(),
                 &result,
                 status_map,
-                reg_guard,
+                held.count.take(),
             );
             if let Some(id) = own_id {
                 Self::end_mark(status_map, cancelled_before_start, &id);
@@ -714,7 +717,10 @@ impl<H: JobHost> JobQueue<H> {
         permit.send(Queued {
             job,
             waiter,
-            reg_guard,
+            held: HeldCount {
+                queue: self.this.clone(),
+                count: reg_guard,
+            },
         });
 
         let (queue_depth, available_permits) = self.get_load_info();
@@ -822,7 +828,7 @@ impl<H: JobHost> JobQueue<H> {
     }
 
     async fn process_job(
-        queued: Queued<H::Job>,
+        queued: Queued<H>,
         host: Weak<H>,
         maps: StatusMaps,
         outcomes: Outcomes,
@@ -837,7 +843,7 @@ impl<H: JobHost> JobQueue<H> {
         let Queued {
             job,
             waiter,
-            reg_guard,
+            mut held,
         } = queued;
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
@@ -894,7 +900,7 @@ impl<H: JobHost> JobQueue<H> {
                     duration,
                     &result,
                     &status_map,
-                    reg_guard,
+                    held.count.take(),
                 );
                 if let Some(id) = own_id {
                     Self::end_mark(&status_map, &cancelled_before_start, &id);
@@ -907,13 +913,14 @@ impl<H: JobHost> JobQueue<H> {
                     &active_registrations,
                     &kept,
                     &cancelled_before_start,
+                    &held,
                 )
                 .await;
             }
             None => {
                 let error_msg = format!("{} dropped", H::NAME);
                 let entry = status_map.entry(worker_url.clone());
-                drop(reg_guard);
+                held.count = None;
                 entry.insert(JobStatus::failed(job_type, &worker_url, error_msg.clone()));
                 Self::deliver_outcome(&outcomes, &worker_url, waiter, Err(error_msg));
                 error!(

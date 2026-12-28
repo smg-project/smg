@@ -4,7 +4,7 @@ use dashmap::{DashMap, DashSet};
 use tokio::sync::{mpsc, Semaphore};
 
 pub use super::slots::{Kept, Outcomes, Waiter, WaiterSlot};
-use super::{JobHost, JobQueue, Queued};
+use super::{HeldCount, JobHost, JobQueue, Queued};
 use crate::{registry::WorkerId, worker::JobStatus};
 
 pub struct QueueTest<'a, H: JobHost> {
@@ -28,7 +28,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
 
     pub fn recording(host: &Arc<H>) -> (Arc<JobQueue<H>>, impl FnMut() -> Option<H::Job>) {
         let config = super::JobQueueConfig::default();
-        let (tx, mut rx) = mpsc::channel::<Queued<H::Job>>(config.queue_capacity);
+        let (tx, mut rx) = mpsc::channel::<Queued<H>>(config.queue_capacity);
         let queue = Arc::new_cyclic(|this| JobQueue {
             this: this.clone(),
             tx,
@@ -68,7 +68,14 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim_entry(status_map, &DashMap::new(), url, Some(job_type), job_type)
+        JobQueue::<H>::claim_entry(
+            status_map,
+            &DashMap::new(),
+            0,
+            url,
+            Some(job_type),
+            job_type,
+        )
     }
 
     pub fn claim_unless_in_flight(
@@ -76,7 +83,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim_entry(status_map, &DashMap::new(), url, None, job_type)
+        JobQueue::<H>::claim_entry(status_map, &DashMap::new(), 0, url, None, job_type)
     }
 
     pub fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -102,7 +109,11 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept: &DashMap<String, Kept<H::Job>>,
         marks: &DashSet<WorkerId>,
     ) {
-        JobQueue::<H>::run_kept(url, host, status_map, &Arc::default(), kept, marks).await;
+        let turn = HeldCount {
+            queue: std::sync::Weak::new(),
+            count: None,
+        };
+        JobQueue::<H>::run_kept(url, host, status_map, &Arc::default(), kept, marks, &turn).await;
     }
 
     pub fn deliver_outcome(
