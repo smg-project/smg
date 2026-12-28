@@ -373,11 +373,13 @@ fn clear_cell<T: Clone>(column: &mut SparseColumn<T>, page_idx: usize, offset: u
 pub(super) struct ScoredRows {
     pages: SparseColumn<ScoredRowCell>,
     overlaps: SparseColumn<Arc<[OverlapRank]>>,
+    /// Kept running windows that no scored row states. Address 0, a test's, is any worker's.
+    windows: SparseColumn<(usize, NonZeroU32)>,
 }
 
 impl ScoredRows {
     pub(super) fn is_empty(&self) -> bool {
-        self.pages.is_empty() && self.overlaps.is_empty()
+        self.pages.is_empty() && self.overlaps.is_empty() && self.windows.is_empty()
     }
 
     #[inline(always)]
@@ -410,6 +412,7 @@ impl ScoredRows {
         };
         let (page_idx, offset) = row_pos(slot);
         set_cell(&mut self.pages, page_idx, offset, cell);
+        clear_cell(&mut self.windows, page_idx, offset);
         match overlap {
             Some(ranks) => set_cell(&mut self.overlaps, page_idx, offset, ranks),
             None => clear_cell(&mut self.overlaps, page_idx, offset),
@@ -423,6 +426,19 @@ impl ScoredRows {
         let (page_idx, offset) = row_pos(slot);
         clear_cell(&mut self.overlaps, page_idx, offset);
         clear_cell(&mut self.pages, page_idx, offset);
+        clear_cell(&mut self.windows, page_idx, offset);
+    }
+
+    pub(super) fn keep_window(&mut self, slot: NonZeroU32, kept: (usize, NonZeroU32)) {
+        let (page_idx, offset) = row_pos(slot);
+        set_cell(&mut self.windows, page_idx, offset, kept);
+    }
+
+    pub(super) fn window(&self, slot: NonZeroU32, worker: &dyn Worker) -> Option<NonZeroU32> {
+        let (page_idx, offset) = row_pos(slot);
+        let (source, window) = self.windows.get(page_idx)?.as_deref()?[offset]?;
+        let own = worker as *const dyn Worker as *const () as usize;
+        (source == own || source == 0).then_some(window)
     }
 }
 

@@ -564,7 +564,6 @@ fn apply_scored_row_regular<const STAMPS: bool>(
 }
 
 /// `worker`'s scored row. The running window its snapshot keeps, scored or not, goes into `row`.
-/// One lookup by URL at most, and none where `state`'s slot finds a row that states its window.
 #[inline(never)]
 fn windowed_row<'l>(
     state: Option<&Arc<WorkerRuntime>>,
@@ -572,14 +571,9 @@ fn windowed_row<'l>(
     loads: &'l LoadSnapshot,
     row: &mut Candidate,
 ) -> Option<&'l ScoredRow> {
-    let keyed = state.and_then(|state| loads.scored_rows().get_arc(state.load_key(), worker));
-    if let Some(scored) = keyed.filter(|scored| scored.summary.max_running > 0) {
-        row.running_window = scored.summary.max_running;
-        return Some(scored);
-    }
-    let (scored, window) = loads.scored_row_and_window(worker.as_ref());
-    row.running_window = window.unwrap_or(row.running_window);
-    scored
+    let (found, window) = loads.scored_row_and_window(state.map(|s| s.load_key()), worker.as_ref());
+    row.running_window = window.map_or(row.running_window, u32::from);
+    found
 }
 
 #[cold]

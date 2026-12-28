@@ -759,9 +759,9 @@ bindings:
         failed.scored_for(w1.as_ref()).is_none(),
         "failed idle poll leaves w1 unscored"
     );
-    let (scored, window) = failed.scored_row_and_window(w1.as_ref());
+    let (scored, window) = failed.scored_row_and_window(None, w1.as_ref());
     assert!(scored.is_none());
-    assert_eq!(window, Some(4));
+    assert_eq!(window.map(u32::from), Some(4));
 
     let clock = DecisionClock::new();
     let pool = PoolRecords::new(&workers, &spec, &clock);

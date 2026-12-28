@@ -1,8 +1,6 @@
-use std::sync::atomic::AtomicUsize;
-
 use smg_worker::{
     common_proto::EngineLoad,
-    load::monitor::poll_group_once_for_test,
+    load::{monitor::poll_group_once_for_test, state::URL_LOOKUPS},
     model_card::ModelCard,
     test_support::{counting_url_reads, LoadReaders, WorkerMonitor, WorkerRegistry},
     worker::{ConnectionMode, WorkerGroupKey},
@@ -84,11 +82,16 @@ async fn reported_fleet(
     (workers, loads)
 }
 
+/// A wrapped worker has no slot: its rows are looked up by URL.
+fn unslotted(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
+    counting_url_reads(worker, Arc::default())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Read {
     road: &'static str,
     windows: Vec<u32>,
-    url_reads: usize,
+    url_lookups: usize,
     summed: u32,
 }
 
@@ -97,19 +100,18 @@ fn roads(
     spec: &AppliedSpec,
     clock: &DecisionClock,
     (workers, loads): (&[Arc<dyn Worker>], &Arc<LoadSnapshot>),
-    url_reads: &AtomicUsize,
 ) -> Vec<Read> {
     let live = Live::at(spec.engine(), clock, Instant::now(), Some(loads), None);
     let read = |road, rows: &dyn Fn(&PoolRecords) -> Vec<Candidate>| {
         let pool = PoolRecords::new(workers, spec, clock);
-        url_reads.store(0, Ordering::Relaxed);
-        REPORTS_SUMMED.with(|summed| summed.set(0));
+        URL_LOOKUPS.set(0);
+        REPORTS_SUMMED.set(0);
         let rows = rows(&pool);
         Read {
             road,
             windows: rows.iter().map(|row| row.running_window).collect(),
-            url_reads: url_reads.load(Ordering::Relaxed),
-            summed: REPORTS_SUMMED.with(Cell::get),
+            url_lookups: URL_LOOKUPS.get(),
+            summed: REPORTS_SUMMED.get(),
         }
     };
     let write = |pool: &PoolRecords| pool.write(workers, &live, &mut Vec::new()).0.to_vec();
@@ -136,28 +138,31 @@ fn roads(
     };
     vec![
         read("converted", &write),
+        read("one by one", &one_by_one),
+        read("drawn", &drawn),
         read("claim taken", &|pool| {
             let _hold = pool.hold_conversion();
             write(pool)
         }),
         read("claim taken, kept rows", &kept),
-        read("one by one", &one_by_one),
-        read("drawn", &drawn),
     ]
 }
 
-fn all_roads(windows: [u32; 5], url_reads: usize, summed: u32) -> Vec<Read> {
+/// What [`roads`] gives. `url_lookups` are of a road that reads by slot where it can, then of one
+/// under a taken claim.
+fn all_roads(windows: [u32; 5], url_lookups: [usize; 2], summed: u32) -> Vec<Read> {
+    let [by_slot, claimed] = url_lookups;
     let roads = [
-        "converted",
-        "claim taken",
-        "claim taken, kept rows",
-        "one by one",
-        "drawn",
+        ("converted", by_slot),
+        ("one by one", by_slot),
+        ("drawn", by_slot),
+        ("claim taken", claimed),
+        ("claim taken, kept rows", claimed),
     ];
-    let read = |road| Read {
+    let read = |(road, url_lookups)| Read {
         road,
         windows: windows.to_vec(),
-        url_reads,
+        url_lookups,
         summed,
     };
     roads.into_iter().map(read).collect()
@@ -166,46 +171,36 @@ fn all_roads(windows: [u32; 5], url_reads: usize, summed: u32) -> Vec<Read> {
 #[tokio::test(start_paused = true)]
 async fn a_running_window_comes_with_its_row_in_one_look_up_on_every_road() {
     let spec = limited(r#""load.max_running""#);
-    let url_reads = Arc::new(AtomicUsize::new(0));
-    let counted = |worker| counting_url_reads(worker, Arc::clone(&url_reads));
-    let (workers, loads) = reported_fleet("counted", counted).await;
     let clock = DecisionClock::new();
-    let list = (&workers[..], &loads);
-    assert_eq!(
-        roads(&spec, &clock, list, &url_reads),
-        all_roads(WINDOWS, 5, 0)
-    );
+    let (workers, loads) = reported_fleet("unslotted", unslotted).await;
+    assert!(PoolRecords::new(&workers, &spec, &clock).states.is_empty());
+    let read = roads(&spec, &clock, (&workers, &loads));
+    assert_eq!(read, all_roads(WINDOWS, [5, 5], 0));
 
-    // Rows found by slot. These workers count no URL read: a worker that does has no slot.
     let (workers, loads) = reported_fleet("slotted", |worker| worker).await;
-    let list = (&workers[..], &loads);
     assert!(!PoolRecords::new(&workers, &spec, &clock).states.is_empty());
-    assert_eq!(
-        roads(&spec, &clock, list, &url_reads),
-        all_roads(WINDOWS, 0, 0)
-    );
+    let read = roads(&spec, &clock, (&workers, &loads));
+    assert_eq!(read, all_roads(WINDOWS, [0, 5], 0));
 
-    // An instant the packed clock cannot hold: the two scored reports are summed.
+    // An instant the packed clock cannot hold: each of the two scored reports is looked up again
+    // and summed.
     let unpacked = DecisionClock {
         origin_packed: i64::MIN,
         ..DecisionClock::new()
     };
-    assert_eq!(
-        roads(&spec, &unpacked, list, &url_reads),
-        all_roads(WINDOWS, 0, 2)
-    );
+    let read = roads(&spec, &unpacked, (&workers, &loads));
+    assert_eq!(read, all_roads(WINDOWS, [2, 7], 2));
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_limit_by_no_running_window_reads_none() {
     let spec = limited("100");
-    let url_reads = Arc::new(AtomicUsize::new(0));
-    let counted = |worker| counting_url_reads(worker, Arc::clone(&url_reads));
-    let (workers, loads) = reported_fleet("fixed", counted).await;
     let clock = DecisionClock::new();
-    let list = (&workers[..], &loads);
-    assert_eq!(
-        roads(&spec, &clock, list, &url_reads),
-        all_roads([0; 5], 5, 0)
-    );
+    let (workers, loads) = reported_fleet("fixed-unslotted", unslotted).await;
+    let read = roads(&spec, &clock, (&workers, &loads));
+    assert_eq!(read, all_roads([0; 5], [5, 5], 0));
+
+    let (workers, loads) = reported_fleet("fixed-slotted", |worker| worker).await;
+    let read = roads(&spec, &clock, (&workers, &loads));
+    assert_eq!(read, all_roads([0; 5], [0, 5], 0));
 }
