@@ -2,7 +2,7 @@
 //! smg-project/deepseek-provider-verifier against deepseek-flash and deepseek-v4-pro.
 //! See <https://api-docs.deepseek.com/api/create-chat-completion/>.
 //!
-//! Older V3/R1 models and opaque aliases retain the baseline. This profile
+//! Older V3/R1 models and unrecorded names retain the baseline. This profile
 //! does not claim the vendor's context window, sampling behavior or JSON
 //! constraints for a self-hosted worker, nor enforce documented history and
 //! identifier restrictions the official API did not enforce in calibration,

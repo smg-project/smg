@@ -18,12 +18,15 @@ mod deepseek;
 mod kimi;
 mod minimax;
 mod openai;
+mod served;
 mod zai;
 
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, OnceLock, RwLock},
 };
+
+pub use served::ServedModel;
 
 use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage, ThinkingType},
@@ -173,17 +176,17 @@ fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&
     }
 }
 
-/// What the configured model aliases record for a name. An alias is resolved
-/// into the request's model id before the response side reads it, so the
-/// served name has to select the profile its vendor-named alias does, or a
+/// What a configured model alias or a serving worker records for a name. An alias
+/// is resolved into the request's model id before the response side reads it, so
+/// the served name has to select the profile its vendor-named alias does, or a
 /// request that entered under the vendor name loses the profile half-way; and
 /// a profile's reading of a version from the model name (Kimi K3, the Z.ai
 /// GLM-5.3 and GLM-5.4 series) goes through the same record ([`served_under`]), so a
 /// request under an opaque alias of a versioned model is read as that model.
 enum Registered {
-    /// A configured alias: the served model id it resolves to, that model's
-    /// profile for a one-step lookup and whether to use the alias itself for
-    /// version checks. Between two K3-family names the target sets the version.
+    /// An alias: the served model id it resolves to, that model's profile for a
+    /// one-step lookup and whether to use the alias itself for version checks.
+    /// Between two K3-family names the target sets the version.
     Alias {
         served: Arc<str>,
         profile: ProviderProfile,
@@ -192,13 +195,11 @@ enum Registered {
         contract: Option<ProviderProfile>,
         contract_names: Vec<Arc<str>>,
     },
-    /// A served model whose own name selects no vendor contract and which
-    /// takes one from the vendor-named aliases it is served under: the
-    /// profile, and every alias of that vendor. A version read from the name
-    /// consults them all and holds only when they agree, so the reading does
-    /// not depend on the order the aliases were configured in, and an
-    /// ambiguous configuration (one checkpoint under the names of two
-    /// versions) leaves the opaque name the reading it had before any alias.
+    /// A served model whose own name does not tell its contract: the profile of the
+    /// vendor-named aliases it is served under or of the checkpoints its workers
+    /// loaded, and those names. A version read from the name holds only when they
+    /// all agree, so the order they were recorded in does not matter, and one
+    /// checkpoint under the names of two versions is read as neither.
     Contract {
         profile: ProviderProfile,
         vendor_names: Vec<Arc<str>>,
@@ -222,18 +223,29 @@ impl Registered {
     }
 }
 
-/// The registered names, recorded once at startup from the configured model
-/// aliases ([`ProviderProfile::register_model_aliases`]). Backed directly by
-/// [`OnceLock`]: `REGISTRY.get()` is a single `Acquire` load returning `None`
-/// until the first non-empty registration, so empty-registry lookups skip the
-/// `RwLock` with zero extra atomic checks on non-empty registries.
-static REGISTRY: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
+/// The recorded names. What the workers tell of a name comes first: it is where a request for the
+/// name goes now, whatever the configuration means it to reach.
+#[derive(Default)]
+struct Names {
+    /// From [`ProviderProfile::register_model_aliases`], once at startup.
+    configured: HashMap<String, Registered>,
+    /// From [`ProviderProfile::set_served_model`], as workers come and go.
+    served: HashMap<String, Registered>,
+}
+
+impl Names {
+    fn get(&self, name: &str) -> Option<&Registered> {
+        self.served.get(name).or_else(|| self.configured.get(name))
+    }
+}
+
+/// Backed directly by [`OnceLock`]: `REGISTRY.get()` is a single `Acquire` load
+/// returning `None` until the first name is recorded, so empty-registry lookups
+/// skip the `RwLock` with zero extra atomic checks on non-empty registries.
+static REGISTRY: OnceLock<RwLock<Names>> = OnceLock::new();
 
 #[inline]
-fn for_model_in(
-    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
-    model: &str,
-) -> ProviderProfile {
+fn for_model_in(entries: &OnceLock<RwLock<Names>>, model: &str) -> ProviderProfile {
     match entries.get() {
         None => ProviderProfile::from_model_segments(model),
         Some(lock) => for_model_registered(model, lock),
@@ -241,10 +253,7 @@ fn for_model_in(
 }
 
 #[inline(never)]
-fn for_model_registered(
-    model: &str,
-    lock: &RwLock<HashMap<String, Registered>>,
-) -> ProviderProfile {
+fn for_model_registered(model: &str, lock: &RwLock<Names>) -> ProviderProfile {
     let registered = lock
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -263,7 +272,7 @@ fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
 }
 
 fn with_contract_names<R>(
-    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+    entries: &OnceLock<RwLock<Names>>,
     model: &str,
     single: impl FnOnce(&str) -> R,
     all_vendor: impl FnOnce(&[Arc<str>]) -> R,
@@ -297,7 +306,7 @@ fn served_under_each<const N: usize>(model: &str, predicates: [fn(&str) -> bool;
 }
 
 fn served_under_in(
-    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+    entries: &OnceLock<RwLock<Names>>,
     model: &str,
     names: impl Fn(&str) -> bool,
 ) -> bool {
@@ -403,10 +412,10 @@ impl ProviderProfile {
 
     /// Select the profile for a model id.
     ///
-    /// A registered alias or served model id takes the profile recorded for
-    /// it at startup ([`Self::register_model_aliases`]): an alias resolves to
-    /// its served model's profile, so the profile is the same before and
-    /// after the alias is resolved into the served name. Otherwise the name
+    /// A registered alias or served model id takes the profile recorded for it
+    /// ([`Self::register_model_aliases`], [`Self::set_served_model`]): an alias
+    /// resolves to its served model's profile, so the profile is the same before
+    /// and after the alias is resolved into the served name. Otherwise the name
     /// decides, the way the tool and reasoning parser factories match: any
     /// `/`-separated segment that starts with a vendor marker selects the
     /// profile, so `kimi-k3`, `/models/Kimi-K3`, `moonshotai/kimi-k2` and
@@ -726,7 +735,7 @@ impl ProviderProfile {
     }
 
     fn register_aliases_in<'a>(
-        entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+        entries: &OnceLock<RwLock<Names>>,
         aliases: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) {
         let aliases: Vec<(&str, &str)> = aliases.into_iter().collect();
@@ -734,23 +743,23 @@ impl ProviderProfile {
             return;
         }
         if let Some(lock) = entries.get() {
-            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
-            Self::insert_aliases(&mut map, &aliases);
+            let mut names = lock.write().unwrap_or_else(|e| e.into_inner());
+            Self::insert_aliases(&mut names.configured, &aliases);
             return;
         }
         // Populate the first batch inside `get_or_init` so readers never see an
         // empty `RwLock`; if another thread won the race, apply `first` under write.
         let mut first = Some(aliases);
         let lock = entries.get_or_init(|| {
-            let mut map = HashMap::new();
+            let mut names = Names::default();
             if let Some(batch) = first.take() {
-                Self::insert_aliases(&mut map, &batch);
+                Self::insert_aliases(&mut names.configured, &batch);
             }
-            RwLock::new(map)
+            RwLock::new(names)
         });
         if let Some(batch) = first {
-            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
-            Self::insert_aliases(&mut map, &batch);
+            let mut names = lock.write().unwrap_or_else(|e| e.into_inner());
+            Self::insert_aliases(&mut names.configured, &batch);
         }
     }
 
@@ -3394,7 +3403,7 @@ mod tests {
 
     #[test]
     fn empty_alias_registry_skips_rwlock_until_an_alias_is_registered() {
-        let local: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
+        let local: OnceLock<RwLock<Names>> = OnceLock::new();
         assert!(local.get().is_none());
 
         assert_eq!(for_model_in(&local, "m"), ProviderProfile::Generic);

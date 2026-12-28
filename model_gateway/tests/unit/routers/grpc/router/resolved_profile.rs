@@ -2,7 +2,10 @@
 
 use axum::extract::FromRequest;
 use llm_tokenizer::encoders::kimi_k3_xtml;
-use openai_protocol::{profile::ProviderProfile, validated::ValidatedJson};
+use openai_protocol::{
+    profile::{ProviderProfile, ServedModel},
+    validated::ValidatedJson,
+};
 
 use super::*;
 use crate::routers::{common::lora, grpc::testing::tool};
@@ -166,6 +169,30 @@ async fn a_card_alias_named_for_a_vendor_gives_its_model_that_vendors_profile() 
             (StatusCode::OK, true),
         )
     );
+}
+
+#[tokio::test]
+async fn a_worker_named_apart_from_its_checkpoint_keeps_the_vendors_fields() {
+    const FOO: &str = "named-apart/foo";
+    const ALIAS: &str = "named-apart/prod";
+    let told = ServedModel {
+        checkpoints: ["Kimi-K3".to_owned()].into(),
+        aliases: [ALIAS.to_owned()].into(),
+    };
+    ProviderProfile::set_served_model(FOO, &told);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(FOO).with_alias(ALIAS)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    for name in [FOO, ALIAS] {
+        assert_eq!(
+            required_call_constraint(&router, &seen, name).await,
+            Some(true),
+            "{name}: the tools of its system message reach the engine"
+        );
+    }
 }
 
 #[tokio::test]

@@ -2,6 +2,7 @@ pub mod data;
 pub mod engines;
 pub mod job_queue;
 pub mod mcp_registration;
+mod served_names;
 pub mod steps;
 pub mod tokenizer_registration;
 mod tokenizer_shares;
