@@ -7584,14 +7584,18 @@ pub(crate) mod tests {
             .expect("60-msg late dirty tool run");
         let text_60 = join_segments(&rendered_60.segments);
         let pos_alpha = text_60
-            .find("tool=\"alpha\"")
-            .expect("late tool run must rewrite name to alpha");
+            .find("message role=\"tool\" tool=\"alpha\" index=\"1\"<|sep|>r1")
+            .expect("late tool run must rewrite and index alpha result r1");
         let pos_beta = text_60
-            .find("tool=\"beta\"")
-            .expect("late tool run must rewrite name to beta");
+            .find("message role=\"tool\" tool=\"beta\" index=\"2\"<|sep|>r2")
+            .expect("late tool run must rewrite and index beta result r2");
         assert!(
             pos_alpha < pos_beta,
-            "late tool run must reorder alpha before beta"
+            "late tool run must reorder alpha/r1 before beta/r2"
+        );
+        assert!(
+            !text_60.contains("wrong_a") && !text_60.contains("wrong_b"),
+            "late tool run must not retain stale tool names"
         );
         assert_eq!(
             initial_segment_capacity(raw_segment_estimate(

@@ -105,7 +105,7 @@ pub(crate) mod k3_tags {
         }
 
         /// Builds an unsplit static tag (`seams == 0`), refusing text with `' '` or `'='`.
-        pub(crate) const fn unsplit(text: &'static str) -> Self {
+        const fn unsplit(text: &'static str) -> Self {
             let (bytes, mut i) = (text.as_bytes(), 0);
             while i < bytes.len() {
                 assert!(bytes[i] != b' ' && bytes[i] != b'=');
