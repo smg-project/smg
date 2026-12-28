@@ -143,21 +143,11 @@ fn prepare(
     input: Input,
     bytes: Bytes,
     dispatch: TestSelection,
-    protect_bytes: bool,
 ) -> (Reserved, Option<Producer>) {
     if let Input::Sized(_) = input {
         let mut reserved =
             reserve_head(builder.header(CONTENT_LENGTH, bytes.len()), &dispatch).unwrap();
-        if protect_bytes {
-            drop(reserved.attach_typed(bytes));
-        } else {
-            // Unguarded control: preserve the original HTTP/1 framing and replay cutoff.
-            *reserved.request.body_mut() = Some(if bytes.len() < STREAM_UPSTREAM_BODY_OVER {
-                bytes.into()
-            } else {
-                reqwest::Body::wrap(Full::new(bytes))
-            });
-        }
+        drop(reserved.attach_typed(bytes));
         return (reserved, None);
     }
     let (entered, polled) = oneshot::channel();
@@ -170,25 +160,12 @@ fn prepare(
     }));
     let mut reserved = reserve_head(builder, &dispatch).unwrap();
     let progress = Arc::new(StreamProgress::new());
-    if protect_bytes {
-        attach_capped(&mut reserved, body, bytes.len(), progress);
-    } else {
-        // Control: the producer alone owns the grant, not queued DATA.
-        let capped = CappedBodyStream::new(body.into_data_stream(), bytes.len(), progress);
-        let permit = reserved.handoff.as_ref().unwrap().fork_upload();
-        *reserved.request.body_mut() = Some(reqwest::Body::wrap_stream(GuardedStream::new(
-            capped, permit,
-        )));
-    }
+    attach_capped(&mut reserved, body, bytes.len(), progress);
     payload.send(bytes).unwrap();
     (reserved, Some(Producer { polled, release }))
 }
 
-#[expect(
-    clippy::print_stderr,
-    reason = "report the flow-control characterization at each ownership boundary"
-)]
-async fn exchange(input: Input, end: End, protect_bytes: bool) {
+async fn exchange(input: Input, end: End) {
     let (client, url, mut conn) = connected().await;
     let (router, dispatch, gate) = selected(&url);
     let len = input.len();
@@ -199,7 +176,6 @@ async fn exchange(input: Input, end: End, protect_bytes: bool) {
         input,
         Bytes::from_owner(witness),
         dispatch,
-        protect_bytes,
     );
     let mut send = Box::pin(execute_reserved(reserved, || {}));
     let (request, mut reply) = accept_post(
@@ -229,8 +205,7 @@ async fn exchange(input: Input, end: End, protect_bytes: bool) {
             .unwrap();
         assert_eq!(reason, h2::Reason::CANCEL);
         let at_drop = dropped.await.unwrap();
-        eprintln!("{input:?} guarded={protect_bytes} cancelled: before reset={before_reset:?}, payload drop={at_drop:?}, reset={reason:?}");
-        if protect_bytes && len != 0 {
+        if len != 0 {
             assert_eq!(before_reset, Stopped);
             assert_eq!(at_drop, Stopped);
         }
@@ -253,16 +228,10 @@ async fn exchange(input: Input, end: End, protect_bytes: bool) {
     }
     if len != 0 {
         assert_eq!(dropped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-        if protect_bytes || !early {
-            assert_eq!(zero, Stopped);
-        }
+        assert_eq!(zero, Stopped, "{input:?}, {end:?} at zero credit");
         first_byte(&mut conn, &mut recv).await;
-        let partial = gate.state();
         assert_eq!(dropped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-        eprintln!("{input:?} guarded={protect_bytes} {end:?}: credit 0={zero:?}, credit 1={partial:?}, pending={} B", len - 1);
-        if protect_bytes || !early {
-            assert_eq!(partial, Stopped);
-        }
+        assert_eq!(gate.state(), Stopped, "{input:?}, {end:?} after one byte");
         finish(&mut conn, &mut recv, len).await.unwrap();
     } else if early {
         assert_eq!(zero, Drained, "empty uploads need no fork");
@@ -275,7 +244,7 @@ async fn exchange(input: Input, end: End, protect_bytes: bool) {
         drop(upstream);
     }
     let at_drop = drive(&mut conn, dropped).await.unwrap();
-    if protect_bytes && len != 0 {
+    if len != 0 {
         assert_eq!(at_drop, Stopped, "payload outlived its guard");
     }
     assert_eq!(gate.state(), Drained);
@@ -473,104 +442,25 @@ async fn issue_9777_transport_reset_cannot_release_blocked_data() {
     }
 }
 
-async fn compare(end: End) {
+async fn exercise_uploads(end: End) {
     for input in INPUTS {
-        for protect in [false, true] {
-            timeout(LIMIT, exchange(input, end, protect))
-                .await
-                .unwrap_or_else(|_| panic!("timed out: {input:?}, {end:?}, guarded={protect}"));
-        }
-    }
-}
-
-#[tokio::test]
-async fn issue_9777_transport_h2_replay_source_does_not_own_the_attempt() {
-    let client = client();
-    for len in [0, 4, SIZES[0], SIZES[1], SIZES[2]] {
-        let (router, dispatch, gate) = selected(LOCAL);
-        let source = vec![42; len];
-        let address = source.as_ptr();
-        let mut reserved =
-            reserve_head(client.post(LOCAL).header(CONTENT_LENGTH, len), &dispatch).unwrap();
-        let replay = reserved.attach_typed(source);
-        assert_eq!(replay.is_some(), len < STREAM_UPSTREAM_BODY_OVER);
-        assert_eq!(
-            reserved.request.headers()["content-length"],
-            len.to_string()
-        );
-        assert_eq!(reserved.request.try_clone().is_some(), replay.is_some());
-        let mut body = reserved.request.body_mut().take().unwrap();
-        let permit = reserved.handoff.unwrap().first_polled();
-        router.worker_registry.remove_by_url(LOCAL).unwrap();
-        drop(permit);
-        if len == 0 {
-            assert_eq!(gate.state(), Drained);
-            assert!(body.frame().await.is_none());
-            continue;
-        }
-        let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(data.as_ptr(), address);
-        assert_eq!(data.len(), len);
-        assert!(body.frame().await.is_none());
-        drop(body);
-        assert_eq!(gate.state(), Stopped, "queued DATA outlives its body");
-        let tail = data.slice(1..);
-        drop(data);
-        assert_eq!(gate.state(), Stopped, "a slice still owns the attempt");
-        drop(tail);
-        assert_eq!(gate.state(), Drained);
-        if let Some(bytes) = replay {
-            assert_eq!(bytes.as_ptr(), address);
-            assert_eq!(bytes.len(), len);
-            assert!(Arc::clone(&gate).try_reserve().is_none());
-        }
-    }
-}
-
-#[cfg(all(
-    feature = "jemalloc-stats",
-    not(target_env = "msvc"),
-    not(target_env = "musl")
-))]
-#[test]
-#[expect(
-    clippy::print_stderr,
-    reason = "report incremental per-payload ownership cost"
-)]
-fn issue_9777_transport_h2_payload_owner_allocation() {
-    use std::hint::black_box;
-
-    use crate::routers::grpc::testing::bytes_allocated_during;
-
-    let (_router, _, gate) = selected(LOCAL);
-    let handoff = Arc::clone(&gate).try_reserve().unwrap();
-    let measure = |len| {
-        let bytes = Bytes::from(vec![42; len]);
-        bytes_allocated_during(|| {
-            drop(black_box(protected(bytes, Some(&handoff))));
-        })
-    };
-    black_box(measure(4));
-    assert_eq!(measure(0), 0);
-    let small = measure(4);
-    for len in [4, 1024, SIZES[0], SIZES[1], SIZES[2]] {
-        let cost = measure(len);
-        eprintln!("extra owner for {len} B: {cost} B");
-        assert_eq!(cost, small, "ownership must not copy the payload");
+        timeout(LIMIT, exchange(input, end))
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {input:?}, {end:?}"));
     }
 }
 
 #[tokio::test]
 async fn issue_9777_transport_h2_zero_credit_then_complete() {
-    compare(End::ReadFirst).await;
+    exercise_uploads(End::ReadFirst).await;
 }
 
 #[tokio::test]
 async fn issue_9777_transport_h2_early_response_while_upload_waits() {
-    compare(End::EarlyResponse).await;
+    exercise_uploads(End::EarlyResponse).await;
 }
 
 #[tokio::test]
 async fn issue_9777_transport_h2_cancel_while_upload_waits() {
-    compare(End::Cancel).await;
+    exercise_uploads(End::Cancel).await;
 }

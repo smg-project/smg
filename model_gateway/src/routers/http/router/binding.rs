@@ -10,7 +10,6 @@ use smg_worker::{
 use super::{placement, ModelWorkerSnapshot, RelaySource, RoutingPool};
 
 #[derive(Debug)]
-#[cfg_attr(test, derive(Clone))]
 pub(super) struct HttpSelection<T> {
     target: T,
     dispatch: HttpDispatch,

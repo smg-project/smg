@@ -151,14 +151,6 @@ fn issue_9777_selection_neither_pins_the_generation_nor_reserves_a_send() {
     registry.remove(&id).unwrap();
     assert!(generation.upgrade().is_none());
     assert_eq!(gate(&selected).state(), HttpDrainState::Drained);
-
-    worker.set_status(WorkerStatus::Ready);
-    registry.register(Arc::clone(worker)).unwrap();
-    let fresh = select(&router, "m", PlacementInputs::default());
-    assert!(Arc::ptr_eq(worker, fresh.target().worker()));
-    assert!(!Arc::ptr_eq(gate(&selected), gate(&fresh)));
-    assert!(Arc::clone(gate(&selected)).try_reserve().is_none());
-    assert!(Arc::clone(gate(&fresh)).try_reserve().is_some());
 }
 
 #[test]
@@ -287,13 +279,6 @@ fn external() -> BasicWorker {
 }
 
 #[test]
-fn issue_9777_selection_accepts_a_published_external_exemption() {
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![external()]);
-    let selected = select(&router, UNKNOWN_MODEL_ID, PlacementInputs::default());
-    assert!(matches!(selected.reserve(), Ok(None)));
-}
-
-#[test]
 fn issue_9777_selection_get_and_cancel_keep_each_registration_until_send() {
     let router = streaming_router(
         PolicyConfig::RoundRobin,
@@ -331,6 +316,8 @@ fn decode() -> BasicWorker {
 #[test]
 fn issue_9777_selection_cancel_distinguishes_external_exemption_from_decode() {
     let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![decode(), external()]);
+    let selected = select(&router, UNKNOWN_MODEL_ID, PlacementInputs::default());
+    assert!(matches!(selected.reserve(), Ok(None)));
     let fleet = router.worker_registry.global_generation();
     let targets = cancellation_targets(&fleet, None).unwrap();
     let [CancelTarget::Regular(regular), CancelTarget::Decode(decode)] = targets.as_slice() else {

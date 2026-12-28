@@ -818,6 +818,14 @@ async fn issue_9777_selection_reregistration_on_a_pending_ticket_binds_the_resum
 
 #[tokio::test]
 async fn issue_9777_typed_handback_cannot_send_to_a_new_registration_of_the_same_worker() {
+    for rate_limited in [false, true] {
+        stale_handback(rate_limited).await;
+    }
+}
+
+async fn stale_handback(rate_limited: bool) {
+    use smg_worker::test_support::tracked_http_gate;
+
     let (url, seen) = capturing_worker(StatusCode::OK).await;
     let mut router = streaming_router(
         PolicyConfig::RoundRobin,
@@ -825,11 +833,15 @@ async fn issue_9777_typed_handback_cannot_send_to_a_new_registration_of_the_same
         vec![worker_of(&url, "m")],
     );
     router.retry_config.max_retries = 1;
-    holding_on(&router, WAIT_MS).await;
+    if rate_limited {
+        holding_rpm_on(&router, 1).await;
+    } else {
+        holding_on(&router, WAIT_MS).await;
+    }
     let registry = &router.worker_registry;
     let (caller, body, _) = wait_and_hand_back(
         &router,
-        streamed(&asking("hello", false)),
+        streamed_chat(),
         "/v1/chat/completions",
         "auth:stale",
         || {
@@ -838,15 +850,38 @@ async fn issue_9777_typed_handback_cannot_send_to_a_new_registration_of_the_same
     )
     .await;
     let worker = registry.get_by_url(&url).unwrap();
+    let published = || {
+        let model = registry.get_routing_snapshot("m");
+        Arc::clone(tracked_http_gate(model.routing(), &worker))
+    };
+    let original = published();
     registry.remove_by_url(&url).unwrap();
     worker.set_status(smg_worker::worker::WorkerStatus::Ready);
-    registry.register_or_replace(worker);
+    registry.register_or_replace(Arc::clone(&worker));
+    let fresh = published();
+    assert!(!Arc::ptr_eq(&original, &fresh));
+    assert!(fresh.try_reserve().is_some());
+
+    // Inspect but don't take the queued placement: route_chat must consume it.
+    let carried = caller.extension::<HandedBack>().expect("a handback");
+    {
+        let state = carried.state.lock();
+        let Some(HandedBackOutcome::Placed(selection)) = &state.outcome else {
+            panic!("expected the original placement, rate_limited={rate_limited}");
+        };
+        assert!(Arc::ptr_eq(selection.target().worker(), &worker));
+        assert!(Arc::ptr_eq(selection::gate(selection), &original));
+        assert!(selection.reserve().is_err());
+    }
     let chat: ChatCompletionRequest = serde_json::from_slice(&body).unwrap();
     let (response, rows) = with_rows(
         "smg_",
         router.route_chat(None, &caller, Arc::new(chat), "m"),
     )
     .await;
+    let state = carried.state.lock();
+    assert!(state.outcome.is_none() && state.paid_admission.is_none());
+    drop(state);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         extract_error_code_from_response(&response),
@@ -874,74 +909,6 @@ async fn issue_9777_typed_handback_cannot_send_to_a_new_registration_of_the_same
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(seen.lock().len(), 1);
-}
-
-#[tokio::test]
-async fn issue_9777_selection_handback_keeps_the_original_gate_after_reregistration() {
-    use openai_protocol::worker::WorkerStatus;
-    use smg_worker::test_support::tracked_http_gate;
-
-    let url = "http://127.0.0.1:9";
-    let router = streaming_router(
-        PolicyConfig::RoundRobin,
-        1024 * 1024,
-        vec![worker_of(url, "m")],
-    );
-    holding_rpm_on(&router, 1).await;
-    let registry = &router.worker_registry;
-    let (caller, body, _) = wait_and_hand_back(
-        &router,
-        streamed_chat(),
-        "/v1/chat/completions",
-        "auth:caller",
-        || {
-            registry.register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
-        },
-    )
-    .await;
-
-    let worker = registry.get_by_url(url).expect("the original worker");
-    let before = registry.get_routing_snapshot("m");
-    let original = tracked_http_gate(before.routing(), &worker);
-    assert!(registry.remove_by_url(url).is_some());
-    worker.set_status(WorkerStatus::Ready);
-    registry.register_or_replace(Arc::clone(&worker));
-    let after = registry.get_routing_snapshot("m");
-    let fresh = tracked_http_gate(after.routing(), &worker);
-    assert!(!Arc::ptr_eq(original, fresh));
-    assert!(Arc::clone(fresh).try_reserve().is_some());
-
-    let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
-    let routing = router.routing_derivatives(None, &chat);
-    let lease = RequestLease::new(
-        Arc::new(chat),
-        routing,
-        ReleasePoint::from_retry_config(&router.retry_config),
-    );
-    let tried = parking_lot::Mutex::new(Vec::new());
-    let ledger = AttemptLedger::default();
-    let attempt = TypedAttempt {
-        headers: None,
-        caller: Some(&caller),
-        lease: &lease,
-        route: "/v1/chat/completions",
-        model_id: "m",
-        canonical_model: None,
-        is_stream: false,
-        ledger: &ledger,
-        tried: &tried,
-        usage_target: None,
-        body_tokens: None,
-        samples: 1,
-        scope: None,
-    };
-    let Some(Carried::Placed(selection)) = router.carried_handback(&attempt, "m") else {
-        panic!("the same ready worker is still eligible for handback");
-    };
-    assert!(Arc::ptr_eq(selection.target().worker(), &worker));
-    assert!(Arc::ptr_eq(selection::gate(&selection), original));
-    assert!(selection.reserve().is_err());
-    assert!(router.carried_handback(&attempt, "m").is_none());
 }
 
 #[tokio::test]

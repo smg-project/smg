@@ -324,11 +324,10 @@ async fn issue_9777_transport_rebuilt_form_requires_fresh_admission() {
 #[tokio::test]
 async fn issue_9777_transport_failure_before_rebuilt_send_keeps_first_error() {
     enum Failure {
-        NoForm,
         InvalidHead,
         Fence,
     }
-    for failure in [Failure::NoForm, Failure::InvalidHead, Failure::Fence] {
+    for failure in [Failure::InvalidHead, Failure::Fence] {
         let wire = Wire::bind().await;
         let (router, dispatch, gate) = selected(&wire.url);
         let client = client();
@@ -339,7 +338,6 @@ async fn issue_9777_transport_failure_before_rebuilt_send_keeps_first_error() {
         let send = execute_retryable(first, || {
             rebuilt.set(true);
             match failure {
-                Failure::NoForm => None,
                 Failure::InvalidHead => {
                     reserve_head(builder().header("x-invalid", "a\nb"), &dispatch)
                 }
@@ -373,6 +371,7 @@ async fn issue_9777_transport_does_not_replay_a_deferred_or_unretained_upload() 
         let wire = Wire::bind().await;
         let (router, dispatch, gate) = selected(&wire.url);
         let starts = Cell::new(0);
+        let rebuilt = Cell::new(false);
         let start = || starts.set(starts.get() + 1);
         let send = async {
             if matches!(payload, Payload::Opaque | Payload::OneShot) {
@@ -383,7 +382,12 @@ async fn issue_9777_transport_does_not_replay_a_deferred_or_unretained_upload() 
                     .bind(&router, "/generate", None, None)
                     .unwrap();
                 if matches!(payload, Payload::Opaque) {
-                    return post.send_form(form(), start, || None).await;
+                    return post
+                        .send_form(form(), start, || {
+                            rebuilt.set(true);
+                            None
+                        })
+                        .await;
                 }
                 return post.send(vec![42; STREAM_UPSTREAM_BODY_OVER], start).await;
             }
@@ -406,10 +410,13 @@ async fn issue_9777_transport_does_not_replay_a_deferred_or_unretained_upload() 
             }
         };
         let (result, rows) = with_rows(RESENDS, wire.drive(pin!(send), server)).await;
+        let error = result.unwrap_err();
         assert!(
-            matches!(&result, Err(e) if is_pre_response_transport_error(e)),
-            "{payload:?}: {result:?}"
+            is_pre_response_transport_error(&error),
+            "{payload:?}: {error}"
         );
+        assert!(!error.is_builder());
+        assert_eq!(rebuilt.get(), matches!(payload, Payload::Opaque));
         assert_eq!(wire.requests.get(), 1);
         assert_eq!(starts.get(), 1);
         assert_resends(&rows, 0);
@@ -506,55 +513,26 @@ async fn issue_9777_transport_unpolled_or_invalid_requests_never_execute_on_the_
 }
 
 #[tokio::test]
-async fn issue_9777_transport_pause_is_reversible_and_exempt_has_no_permit() {
+async fn issue_9777_transport_external_head_has_no_permit() {
     let wire = Wire::bind().await;
-    let (router, dispatch, gate) = selected(&wire.url);
-    let registry = &router.worker_registry;
-    let id = registry.get_id_by_url(&wire.url).unwrap();
-    let client = client();
-    let starts = Cell::new(0);
-    let send = async |binding| {
-        let reserved = reserve_head(client.get(&wire.url), &binding)?;
-        Some(
-            execute_reserved(reserved, || starts.set(starts.get() + 1))
-                .await
-                .unwrap(),
-        )
-    };
-    registry
-        .transition_status(&id, WorkerStatus::Draining)
-        .unwrap();
-    assert!(wire.drive(send(dispatch.clone()), async {}).await.is_none());
-    assert_eq!(starts.get(), 0);
-    registry
-        .transition_status(&id, WorkerStatus::Ready)
-        .unwrap();
-    let result = wire
-        .drive(send(dispatch), async { wire.read().await.reply(200).await })
-        .await
-        .unwrap();
-    assert!(result.drain.is_some());
-    registry.remove(&id).unwrap();
-    assert_eq!(gate.state(), Stopped);
-    drop(result);
-    assert_eq!(gate.state(), Drained);
-
     let external = BasicWorkerBuilder::new(&wire.url)
         .runtime_type(RuntimeType::External)
         .build();
     external.set_status(WorkerStatus::Ready);
-    registry.register(Arc::new(external)).unwrap();
-    let exempt = router.select_first_worker(None).unwrap();
-    let result = wire
-        .drive(send(exempt), async {
-            wire.read().await.reply(200).await;
-        })
+    let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![external]);
+    let selection = router.select_first_worker(None).unwrap();
+    let reserved = reserve_head(client().get(&wire.url), &selection).unwrap();
+    assert!(reserved.handoff.is_none());
+    let starts = Cell::new(0);
+    let send = execute_reserved(reserved, || starts.set(starts.get() + 1));
+    let head = wire
+        .drive(send, async { wire.read().await.reply(200).await })
         .await
         .unwrap();
-    assert!(result.drain.is_none());
-    assert_eq!(result.response.status(), 200);
-    assert_eq!(starts.get(), 2);
-    assert_eq!(wire.requests.get(), 2);
+    assert!(head.drain.is_none());
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(starts.get(), 1);
+    assert_eq!(wire.requests.get(), 1);
 }
 
 #[tokio::test]
@@ -992,48 +970,58 @@ const SIZES: [usize; 3] = [
 #[tokio::test]
 async fn issue_9777_transport_sized_body_preserves_framing_and_original_bytes() {
     let client = client();
-    for len in SIZES {
-        for regular in [false, true] {
+    let regular_sizes = [0, 4, SIZES[0], SIZES[1], SIZES[2]];
+    for (regular, sizes) in [(true, &regular_sizes[..]), (false, &SIZES[..])] {
+        for &len in sizes {
             let bytes = vec![42; len];
             let original = bytes.as_ptr();
             let (router, _, gate) = selected(LOCAL);
-            let mut reserved = if regular {
+            let builder = client.post(LOCAL);
+            let (mut reserved, replay) = if regular {
                 let winner = typed_selection(&router);
                 let mut reserved =
-                    reserve_head(client.post(LOCAL).header(CONTENT_LENGTH, len), &winner).unwrap();
+                    reserve_head(builder.header(CONTENT_LENGTH, len), &winner).unwrap();
                 let replay = reserved.attach_typed(bytes);
                 assert_eq!(replay.is_some(), len < STREAM_UPSTREAM_BODY_OVER);
-                reserved
+                (reserved, replay)
             } else {
                 // PD still attaches the body immediately.
-                let (client, request) =
-                    attach_sized_body(client.post(LOCAL), bytes.into()).build_split();
-                Reserved {
-                    client,
-                    request: request.unwrap(),
-                    handoff: None,
-                }
+                let builder = attach_sized_body(builder, bytes.into());
+                (Reserved::build(builder, None).unwrap(), None)
             };
             let request = &mut reserved.request;
-            assert_eq!(
-                request.headers().get_all("content-length").iter().count(),
-                1
-            );
-            assert_eq!(request.headers()["content-length"], len.to_string());
+            assert_eq!(request.headers().get_all(CONTENT_LENGTH).iter().count(), 1);
+            assert_eq!(request.headers()[CONTENT_LENGTH], len.to_string());
             assert_eq!(
                 request.try_clone().is_some(),
                 len < STREAM_UPSTREAM_BODY_OVER
             );
-            let body = request.body_mut().as_mut().unwrap();
-            let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
-            assert_eq!(frame.as_ptr(), original);
-            assert_eq!(frame.len(), len);
-            assert!(body.frame().await.is_none());
-            drop(reserved);
+            let mut body = request.body_mut().take().unwrap();
+            let permit = reserved.handoff.map(HttpDispatchHandoff::first_polled);
             router.worker_registry.remove_by_url(LOCAL).unwrap();
-            assert_eq!(gate.state(), if regular { Stopped } else { Drained });
-            drop(frame);
+            drop(permit);
+            if len == 0 {
+                assert_eq!(gate.state(), Drained);
+                assert!(body.frame().await.is_none());
+                continue;
+            }
+            let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(data.as_ptr(), original);
+            assert_eq!(data.len(), len);
+            assert!(body.frame().await.is_none());
+            drop(body);
+            let queued = if regular { Stopped } else { Drained };
+            assert_eq!(gate.state(), queued, "queued DATA outlives its body");
+            let tail = data.slice(1..);
+            drop(data);
+            assert_eq!(gate.state(), queued, "a slice still owns the attempt");
+            drop(tail);
             assert_eq!(gate.state(), Drained);
+            if let Some(bytes) = replay {
+                assert_eq!(bytes.as_ptr(), original);
+                assert_eq!(bytes.len(), len);
+                assert!(gate.try_reserve().is_none());
+            }
         }
     }
 }
@@ -1088,6 +1076,17 @@ fn issue_9777_transport_chunk_ownership_cost_is_independent_of_payload_size() {
     use crate::routers::grpc::testing::bytes_allocated_during;
     let (_router, _, gate) = selected(LOCAL);
     let handoff = Arc::clone(&gate).try_reserve().unwrap();
+    let measure_owner = |len| {
+        let bytes = Bytes::from(vec![42; len]);
+        bytes_allocated_during(|| drop(black_box(protected(bytes, Some(&handoff)))))
+    };
+    black_box(measure_owner(4));
+    assert_eq!(measure_owner(0), 0);
+    let small = measure_owner(4);
+    for len in [1024, SIZES[0], SIZES[1], SIZES[2]] {
+        assert_eq!(measure_owner(len), small, "payload size {len}");
+    }
+
     let permit = Arc::new(handoff.fork_upload());
     let measure = |size: usize, count: usize| {
         let src = Bytes::from(vec![42; size]);
@@ -1101,23 +1100,10 @@ fn issue_9777_transport_chunk_ownership_cost_is_independent_of_payload_size() {
             }
         })
     };
-    let shared = bytes_allocated_during(|| drop(black_box(Arc::new(handoff.fork_upload()))));
     assert_eq!(measure(0, 64), 0);
     let one = measure(1, 1);
-    let many = measure(16 * 1024, 64);
-    assert!(one > 0);
-    assert_eq!(many, 64 * one);
+    assert_eq!(measure(16 * 1024, 64), 64 * one);
     assert_eq!(measure(1024 * 1024, 1), one);
-    #[expect(
-        clippy::print_stderr,
-        reason = "report per-upload and per-buffer jemalloc costs"
-    )]
-    {
-        eprintln!(
-            "protected upload: shared={shared} B, per buffer={one} B, 64 x 16 KiB={} B",
-            shared + many
-        );
-    }
 }
 
 #[cfg(all(
@@ -1126,65 +1112,16 @@ fn issue_9777_transport_chunk_ownership_cost_is_independent_of_payload_size() {
     not(target_env = "musl")
 ))]
 #[test]
-fn issue_9777_transport_attachment_allocation_deltas() {
-    use std::hint::black_box;
-
+fn issue_9777_transport_untracked_attachments_do_not_allocate() {
     use crate::routers::grpc::testing::bytes_allocated_during;
 
     let client = client();
-    let (_router, _, gate) = selected(LOCAL);
-    for kind in ["inline", "one-shot", "capped", "multipart"] {
-        let measure = |tracked: bool| {
-            let builder = client.post(LOCAL);
-            let bytes = if kind == "one-shot" {
-                Bytes::from(vec![0; STREAM_UPSTREAM_BODY_OVER])
-            } else {
-                Bytes::from_static(b"data")
-            };
-            let builder = match kind {
-                "inline" | "one-shot" => builder.header(CONTENT_LENGTH, bytes.len()),
-                "multipart" => builder.multipart(Form::new().text("name", "value")),
-                _ => builder,
-            };
-            let capped = (kind == "capped")
-                .then(|| (Body::from(bytes.clone()), Arc::new(StreamProgress::new())));
-            let (client, head) = builder.build_split();
-            let handoff = tracked.then(|| Arc::clone(&gate).try_reserve().unwrap());
-            let mut reserved = Reserved {
-                client,
-                request: head.unwrap(),
-                handoff,
-            };
-            bytes_allocated_during(|| {
-                if let Some((body, progress)) = capped {
-                    attach_capped(&mut reserved, body, usize::MAX, progress);
-                } else if kind == "multipart" {
-                    attach_opaque(&mut reserved);
-                } else {
-                    drop(reserved.attach_typed(bytes));
-                }
-                black_box(&reserved);
-            })
-        };
-        for tracked in [false, true] {
-            black_box(measure(tracked));
-        }
-        let exempt = measure(false);
-        let tracked = measure(true);
-        #[expect(clippy::print_stderr, reason = "isolated body attachment measurement")]
-        {
-            eprintln!("{kind} attachment: exempt={exempt} B tracked={tracked} B");
-        }
-        match kind {
-            "inline" => {
-                assert_eq!(exempt, 0);
-                assert!(tracked > 0, "the admitted bytes own the upload permit");
-            }
-            "multipart" => {
-                assert_eq!(exempt, 0);
-                assert!(tracked > 0);
-            }
-            _ => assert!(exempt > 0 && tracked > 0),
-        }
-    }
+    let mut inline = Reserved::build(client.post(LOCAL).header(CONTENT_LENGTH, 4), None).unwrap();
+    let mut multipart = Reserved::build(client.post(LOCAL).multipart(form()), None).unwrap();
+    let bytes = Bytes::from_static(b"data");
+    assert_eq!(
+        bytes_allocated_during(|| drop(inline.attach_typed(bytes))),
+        0
+    );
+    assert_eq!(bytes_allocated_during(|| attach_opaque(&mut multipart)), 0);
 }

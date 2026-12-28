@@ -27,6 +27,7 @@ const ROUTER_ERRORS: &str = "smg_router_request_errors_total{";
 const DURATIONS: &str = "smg_router_request_duration_seconds_count{";
 const RETRIES: &str = "smg_worker_retries_total{";
 const EXHAUSTED: &str = "smg_worker_retries_exhausted_total{";
+const RESENDS: &str = "smg_router_upstream_send_retries_total{";
 const AUDIO: &str = "/v1/audio/transcriptions";
 
 fn assert_one(rows: &[String], family: &str, label: &str) {
@@ -168,14 +169,21 @@ async fn assert_no_stale_dispatch(stream_request: bool) {
         "a previously selected worker received a new request after entering Draining (gateway status {})",
         after.status()
     );
-    assert_eq!(after.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = tokio::time::timeout(bound, after.into_body().collect())
+    tokio::time::timeout(bound, assert_refused(after))
         .await
-        .expect("timely drain refusal")
-        .expect("drain refusal body")
-        .to_bytes();
-    let error: serde_json::Value = serde_json::from_slice(&body).expect("JSON error body");
-    assert_eq!(error["error"]["code"], "worker_draining");
+        .expect("timely drain refusal");
+}
+
+async fn assert_refused(answer: Response) {
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(extract_error_code_from_response(&answer), "worker_draining");
+    let bytes = to_bytes(answer.into_body(), 1024).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["code"], "worker_draining");
+    assert_eq!(
+        value["error"]["message"],
+        "Selected worker registration is no longer accepting requests"
+    );
 }
 
 #[tokio::test]
@@ -219,6 +227,7 @@ fn assert_terminal_fence(response: &Response, rows: &[String], endpoint: &str) {
         DURATIONS,
         RETRIES,
         EXHAUSTED,
+        RESENDS,
     ] {
         assert!(
             holds::rows_of(rows, family).is_empty(),

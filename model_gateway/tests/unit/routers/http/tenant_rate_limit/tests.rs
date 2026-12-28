@@ -1,6 +1,13 @@
+use std::{sync::Arc, time::Duration};
+
 use serde_json::json;
 
 use super::*;
+use crate::{
+    middleware::edge_body::{at_the_edge, attach_worker_drain, read_buffered_at_edge},
+    rate_limit::test_support::RecordingBackend,
+    routers::common::rate_limit_cell::RateLimitOutcome,
+};
 
 fn usage(input: u32, output: u32) -> UsageSettlement {
     UsageSettlement {
@@ -18,28 +25,25 @@ fn parse_generate(samples_per_prompt: u32, body: Value) -> Option<UsageSettlemen
     usage_from_body("/generate", samples_per_prompt, body.to_string().as_bytes())
 }
 
+fn admitted_reservation() -> (TenantReservation, Arc<RecordingBackend>) {
+    let (handle, backend) = RecordingBackend::reservation();
+    let reservation = TenantReservation {
+        cell: RateLimitCell::new(),
+        samples_per_prompt: 1,
+    };
+    reservation
+        .cell
+        .set_for_test(RateLimitOutcome::Admitted(handle));
+    (reservation, backend)
+}
+
 #[tokio::test]
 async fn issue_9777_quota_resolution_keeps_the_worker_on_success_and_read_error() {
-    use std::time::Duration;
-
     use axum::http::StatusCode;
-
-    use crate::{
-        middleware::edge_body::{attach_worker_drain, read_buffered_at_edge},
-        rate_limit::test_support::RecordingBackend,
-        routers::common::rate_limit_cell::RateLimitOutcome,
-    };
 
     let payload = r#"{"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
     for limit in [payload.len(), payload.len() - 1] {
-        let (handle, backend) = RecordingBackend::reservation();
-        let reservation = TenantReservation {
-            cell: RateLimitCell::new(),
-            samples_per_prompt: 1,
-        };
-        reservation
-            .cell
-            .set_for_test(RateLimitOutcome::Admitted(handle));
+        let (reservation, backend) = admitted_reservation();
         let mut response = Response::new(Body::from(payload));
         let gate = attach_worker_drain(&mut response);
         let response = tokio::time::timeout(
@@ -73,7 +77,7 @@ async fn issue_9777_quota_resolution_keeps_the_worker_on_success_and_read_error(
 
 #[tokio::test]
 async fn issue_9777_streaming_quota_drop_releases_the_worker() {
-    use std::{convert::Infallible, time::Duration};
+    use std::convert::Infallible;
 
     use bytes::Bytes;
     use http_body_util::BodyExt;
@@ -81,20 +85,7 @@ async fn issue_9777_streaming_quota_drop_releases_the_worker() {
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
 
-    use crate::{
-        middleware::edge_body::{at_the_edge, attach_worker_drain},
-        rate_limit::test_support::RecordingBackend,
-        routers::common::rate_limit_cell::RateLimitOutcome,
-    };
-
-    let (handle, backend) = RecordingBackend::reservation();
-    let reservation = TenantReservation {
-        cell: RateLimitCell::new(),
-        samples_per_prompt: 1,
-    };
-    reservation
-        .cell
-        .set_for_test(RateLimitOutcome::Admitted(handle));
+    let (reservation, backend) = admitted_reservation();
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     tx.try_send(Ok(Bytes::from_static(b"data: a\n\n"))).unwrap();
     let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));

@@ -117,17 +117,27 @@ impl Peer {
         (reply, response)
     }
 
+    async fn receive_head(
+        &mut self,
+        response: &mut (impl Future<Output = Response> + Unpin),
+        method: Method,
+        path: &str,
+    ) -> (http::Request<RecvStream>, SendResponse<Bytes>) {
+        let (head, reply) = tokio::select! {
+            received = self.requests.recv() => received.unwrap(),
+            early = response => panic!("{path} returned {} before dispatch", early.status()),
+        };
+        assert_eq!(head.uri().path(), path);
+        assert_eq!(head.method(), method);
+        (head, reply)
+    }
+
     async fn receive(
         &mut self,
         response: &mut BoxFuture<'static, Response>,
         streamed: bool,
     ) -> SendResponse<Bytes> {
-        let (head, reply) = tokio::select! {
-            received = self.requests.recv() => received.unwrap(),
-            early = response => panic!("{} returned {} before dispatch", self.model, early.status()),
-        };
-        assert_eq!(head.uri().path(), CHAT);
-        assert_eq!(head.method(), Method::POST);
+        let (head, reply) = self.receive_head(response, Method::POST, CHAT).await;
         let mut upload = head.into_body();
         let mut bytes = Vec::new();
         while let Some(chunk) = upload.data().await {
@@ -157,6 +167,23 @@ impl Peer {
         read_event(&mut body, FIRST).await;
         (upstream, body)
     }
+}
+
+fn answer_ok(mut reply: SendResponse<Bytes>, bytes: &'static [u8]) {
+    reply
+        .send_response(http::Response::new(()), false)
+        .unwrap()
+        .send_data(Bytes::from_static(bytes), true)
+        .unwrap();
+}
+
+fn trips_on_first_failure(builder: BasicWorkerBuilder) -> BasicWorker {
+    builder
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        })
+        .build()
 }
 
 fn edge(router: &Arc<Router>, tracker: &Arc<InFlightRequestTracker>) -> axum::Router {
@@ -296,7 +323,7 @@ async fn sse(
     assert_eq!(gate.state(), Stopped);
     let outcome = |kind: &str| {
         metrics.render().lines().any(|line| {
-            line.starts_with("smg_worker_cb_outcomes_total{")
+            line.starts_with(BREAKER)
                 && line.contains(&a.url)
                 && line.contains(kind)
                 && line.ends_with(" 1")
@@ -472,8 +499,8 @@ async fn issue_9777_fenced_handback_retries_on_b_and_counts_only_its_real_answer
             assert_one(&rows, WORKER_REQUESTS, &b.url);
             assert_one(&rows, BREAKER, &b.url);
             assert_one(&rows, UPSTREAM, status.as_str());
-            assert_one(&rows, "smg_worker_retries_total{", "regular");
-            assert!(holds::rows_of(&rows, "smg_router_upstream_send_retries_total{").is_empty());
+            assert_one(&rows, RETRIES, "regular");
+            assert!(holds::rows_of(&rows, RESENDS).is_empty());
             if status.is_success() {
                 assert!(holds::rows_of(&rows, WORKER_ERRORS).is_empty());
                 assert!(holds::rows_of(&rows, EXHAUSTED).is_empty());
@@ -507,13 +534,7 @@ async fn issue_9777_fenced_handback_retries_on_b_and_counts_only_its_real_answer
 async fn issue_9777_typed_fenced_booking_is_released_without_a_worker_verdict() {
     timeout(LIMIT, async {
         let mut peer = Peer::listen("m").await;
-        let candidate = peer
-            .builder()
-            .circuit_breaker_config(CircuitBreakerConfig {
-                failure_threshold: 1,
-                ..Default::default()
-            })
-            .build();
+        let candidate = trips_on_first_failure(peer.builder());
         let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![candidate]);
         router.retry_config.max_retries = 1;
         let (policies, heard) = hearing_session_engine();
@@ -527,41 +548,18 @@ async fn issue_9777_typed_fenced_booking_is_released_without_a_worker_verdict() 
 
         let (response, rows) = holds::with_rows("smg_", app.clone().oneshot(req)).await;
         let response = response.unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            extract_error_code_from_response(&response),
-            "worker_draining"
-        );
-        assert!(!response.headers().contains_key("x-talk"));
-        assert!(!response
-            .headers()
-            .contains_key(&header_utils::HEADER_ROUTED_WORKER_ID));
+        assert_terminal_fence(&response, &rows, metrics_labels::ENDPOINT_CHAT);
         assert_eq!(peer.arrivals.load(Ordering::SeqCst), 0);
         assert_eq!(worker.load(), 0);
         assert_eq!(*heard.lock().unwrap(), ["issued", "released Abandoned"]);
         assert!(worker.circuit_breaker_can_execute());
-        assert!(!is_retryable_response(&response));
-        for family in [
-            WORKER_REQUESTS,
-            BREAKER,
-            WORKER_ERRORS,
-            UPSTREAM,
-            EXHAUSTED,
-            "smg_router_upstream_send_retries_total{",
-        ] {
-            assert!(
-                holds::rows_of(&rows, family).is_empty(),
-                "{family}: {rows:?}"
-            );
-        }
         drop(response);
         let (response, rows) = holds::with_rows("smg_", async {
-            let (mut reply, response) = peer.begin(&app, false).await;
+            let (reply, response) = peer.begin(&app, false).await;
             registry.remove_by_url(&peer.url).unwrap();
             assert_eq!(fresh.state(), Stopped);
             assert_eq!(old.state(), Drained);
-            let mut tx = reply.send_response(http::Response::new(()), false).unwrap();
-            tx.send_data(Bytes::from_static(b"{}"), true).unwrap();
+            answer_ok(reply, b"{}");
             response.await
         })
         .await;
@@ -640,9 +638,8 @@ async fn issue_9777_typed_resend_keeps_the_original_validated_client() {
                     }
                 }
                 first.send_reset(h2::Reason::INTERNAL_ERROR);
-                let mut retry = peer.receive(&mut response, false).await;
-                let mut reply = retry.send_response(http::Response::new(()), false).unwrap();
-                reply.send_data(Bytes::from_static(b"{}"), true).unwrap();
+                let retry = peer.receive(&mut response, false).await;
+                answer_ok(retry, b"{}");
                 tokio::select! {
                     biased;
                     _ = peer.requests.recv() => panic!("unexpected resend: {change:?}"),
@@ -651,7 +648,7 @@ async fn issue_9777_typed_resend_keeps_the_original_validated_client() {
             })
             .await;
             assert_one(&rows, WORKER_REQUESTS, &peer.url);
-            assert_one(&rows, "smg_router_upstream_send_retries_total{", "http");
+            assert_one(&rows, RESENDS, "http");
             assert_eq!(answer.status(), StatusCode::OK);
             assert_eq!(peer.arrivals.load(Ordering::SeqCst), 2);
             router.worker_registry.remove_by_url(&peer.url).unwrap();
@@ -668,15 +665,12 @@ async fn issue_9777_typed_resend_keeps_the_original_validated_client() {
 async fn issue_9777_typed_connection_failure_counts_one_dispatch_and_no_response_owner() {
     let refused = RefusedAddress::reserve();
     let url = format!("http://{}", refused.addr());
-    let worker = BasicWorkerBuilder::new(&url)
-        .worker_type(WorkerType::Regular)
-        .model(ModelCard::new("m"))
-        .health_config(no_health_check())
-        .circuit_breaker_config(CircuitBreakerConfig {
-            failure_threshold: 1,
-            ..Default::default()
-        })
-        .build();
+    let worker = trips_on_first_failure(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check()),
+    );
     let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![worker]);
     router.retry_config.max_retries = 1;
     let heard = hearing_engine_on(&router.policy_registry);
@@ -701,7 +695,7 @@ async fn issue_9777_typed_connection_failure_counts_one_dispatch_and_no_response
     assert_one(&rows, BREAKER, "failure");
     assert_one(&rows, WORKER_ERRORS, "regular");
     assert_one(&rows, UPSTREAM, "502");
-    assert_one(&rows, "smg_router_upstream_send_retries_total{", "http");
+    assert_one(&rows, RESENDS, "http");
     assert_eq!(
         *heard.lock().unwrap(),
         ["issued", "dispatched Single", "completed ConnectFailed 502"]
@@ -765,9 +759,8 @@ async fn issue_9777_typed_retry_preserves_the_original_builder_error_accounting(
         holds::with_rows("smg_", async {
             let mut response: BoxFuture<'static, Response> =
                 Box::pin(async move { app.oneshot(req).await.unwrap() });
-            let mut reply = good.receive(&mut response, false).await;
-            let mut tx = reply.send_response(http::Response::new(()), false).unwrap();
-            tx.send_data(Bytes::from_static(b"{}"), true).unwrap();
+            let reply = good.receive(&mut response, false).await;
+            answer_ok(reply, b"{}");
             response.await
         }),
     )
@@ -775,7 +768,7 @@ async fn issue_9777_typed_retry_preserves_the_original_builder_error_accounting(
     .unwrap();
     assert_eq!(answer.status(), StatusCode::OK);
     assert_eq!(good.arrivals.load(Ordering::SeqCst), 1);
-    assert_one(&rows, "smg_worker_retries_total{", "regular");
+    assert_one(&rows, RETRIES, "regular");
     for family in [WORKER_REQUESTS, BREAKER] {
         let samples = holds::rows_of(&rows, family);
         for url in [BAD, &good.url] {
@@ -801,7 +794,7 @@ async fn issue_9777_typed_retry_preserves_the_original_builder_error_accounting(
         "{upstream:?}"
     );
     assert_one(&rows, WORKER_ERRORS, "regular");
-    assert!(holds::rows_of(&rows, "smg_router_upstream_send_retries_total{").is_empty());
+    assert!(holds::rows_of(&rows, RESENDS).is_empty());
 }
 
 #[tokio::test]
@@ -861,7 +854,7 @@ async fn retry_after_discard(streamed: bool) {
         if metrics
             .render()
             .lines()
-            .any(|line| line.starts_with("smg_worker_retries_total{") && line.ends_with(" 1"))
+            .any(|line| line.starts_with(RETRIES) && line.ends_with(" 1"))
         {
             Poll::Ready(())
         } else {
@@ -888,16 +881,13 @@ async fn retry_after_discard(streamed: bool) {
     tokio::time::pause();
     tokio::time::advance(Duration::from_millis(BACKOFF_MS)).await;
     tokio::time::resume();
-    let mut retry = b.receive(&mut response, streamed).await;
+    let retry = b.receive(&mut response, streamed).await;
     let gate_b = b.gate(&router);
     router.worker_registry.remove_by_url(&b.url).unwrap();
     assert_eq!(gate_b.state(), Stopped);
     assert_eq!(gate.state(), Drained);
-    let mut winner = retry.send_response(http::Response::new(()), false).unwrap();
     let bytes = if streamed { DONE } else { "{}" };
-    winner
-        .send_data(Bytes::from_static(bytes.as_bytes()), true)
-        .unwrap();
+    answer_ok(retry, bytes.as_bytes());
     let answer = response.await;
     assert_eq!(answer.status(), StatusCode::OK);
     assert_eq!(

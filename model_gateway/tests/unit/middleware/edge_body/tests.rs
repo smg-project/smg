@@ -224,36 +224,44 @@ async fn a_body_the_client_dropped_mid_stream_releases_every_duty_and_logs_the_c
 }
 
 #[tokio::test]
-async fn a_permit_that_refuses_the_first_frame_ends_the_body_without_it() {
-    let tracker = InFlightRequestTracker::new();
-    let released = Arc::new(Mutex::new(false));
-    let (app, gate) = app(
+async fn issue_9777_a_permit_that_refuses_the_first_frame_ends_the_body_without_it() {
+    // The refusal must finish the answer even when the producer stays open.
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+    tx.try_send(Ok(Bytes::from_static(b"withheld"))).unwrap();
+    for body in [
         Body::from("data: never\n\n"),
-        permit(&released, false),
-        tracker.clone(),
-    );
-    let response = app.oneshot(request()).await.expect("response");
-    let mut body = response.into_body();
-    assert!(!body.is_end_stream());
-    assert_eq!(gate.state(), Stopped);
-    assert!(
-        body.frame().await.is_none(),
-        "the refused frame is not sent"
-    );
-    assert_eq!(gate.state(), Drained);
-    assert!(body.is_end_stream(), "the body stays ended");
-    assert!(body.frame().await.is_none());
-    assert_eq!(tracker.len(), 0);
-    assert!(*released.lock().expect("released"));
+        Body::from_stream(ReceiverStream::new(rx)),
+    ] {
+        let tracker = InFlightRequestTracker::new();
+        let released = Arc::new(Mutex::new(false));
+        let (app, gate) = app(body, permit(&released, false), tracker.clone());
+        let response = app.oneshot(request()).await.expect("response");
+        let mut body = response.into_body();
+        assert!(!body.is_end_stream());
+        assert_eq!(gate.state(), Stopped);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), body.frame())
+                .await
+                .unwrap()
+                .is_none(),
+            "the refused frame is not sent"
+        );
+        assert_eq!(gate.state(), Drained);
+        assert_eq!(tracker.len(), 0);
+        assert!(*released.lock().expect("released"));
+        assert!(body.is_end_stream(), "the body stays ended");
+        assert!(body.frame().await.is_none());
+    }
 }
 
 #[tokio::test]
-async fn an_already_complete_body_is_finished_at_the_edge() {
+async fn issue_9777_an_already_complete_body_is_finished_at_the_edge() {
     let tracker = InFlightRequestTracker::new();
     let released = Arc::new(Mutex::new(false));
     let (app, gate) = app(Body::empty(), permit(&released, true), tracker.clone());
     let response = app.oneshot(request()).await.expect("response");
     assert_eq!(gate.state(), Drained);
+    assert!(response.body().is_end_stream());
     assert_eq!(tracker.len(), 0);
     assert!(*released.lock().expect("released"));
     drop(response);
@@ -284,33 +292,6 @@ async fn issue_9777_edge_unpolled_drop_and_declared_length() {
         assert!(!body.is_end_stream());
         assert_eq!(gate.state(), state);
     }
-}
-
-#[tokio::test]
-async fn issue_9777_edge_empty_and_preempted_bodies_release_without_data() {
-    let mut empty = Response::new(Body::empty());
-    let gate = attach_worker_drain(&mut empty);
-    let empty = at_the_edge(empty);
-    assert_eq!(gate.state(), Drained);
-    assert!(empty.body().is_end_stream());
-
-    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
-    tx.try_send(Ok(Bytes::from_static(b"withheld"))).unwrap();
-    let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
-    let gate = attach_worker_drain(&mut response);
-    let released = Arc::new(Mutex::new(false));
-    BodyDuties::hand(&mut response, |duties| {
-        duties.permit = Some(Box::new(permit(&released, false)));
-    });
-    let mut body = at_the_edge(response).into_body();
-    assert_eq!(gate.state(), Stopped);
-    assert!(tokio::time::timeout(Duration::from_secs(1), body.frame())
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(gate.state(), Drained);
-    assert!(*released.lock().unwrap());
-    assert!(body.is_end_stream());
 }
 
 #[tokio::test]

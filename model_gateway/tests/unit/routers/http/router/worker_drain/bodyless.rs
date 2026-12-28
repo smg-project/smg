@@ -1,9 +1,8 @@
-use super::*;
+use super::{super::super::tests::assert_delivered_error, *};
 use crate::middleware::edge_body::read_buffered_at_edge;
 
 const CANCEL: &str = "/v1/responses/resp_1/cancel";
 const INFO: &str = "/get_server_info";
-const RESENDS: &str = "smg_router_upstream_send_retries_total{";
 
 async fn bodyless_head(
     peer: &mut Peer,
@@ -11,13 +10,8 @@ async fn bodyless_head(
     method: Method,
     path: &str,
 ) -> (HeaderMap, SendResponse<Bytes>) {
-    let (request, reply) = tokio::select! {
-        incoming = peer.requests.recv() => incoming.unwrap(),
-        early = response => panic!("{path} answered {} before dispatch", early.status()),
-    };
+    let (request, reply) = peer.receive_head(response, method, path).await;
     let (parts, mut body) = request.into_parts();
-    assert_eq!(parts.method, method);
-    assert_eq!(parts.uri.path(), path);
     while let Some(chunk) = body.data().await {
         assert!(chunk.unwrap().is_empty());
     }
@@ -35,18 +29,6 @@ fn reply(mut out: SendResponse<Bytes>, status: StatusCode, bytes: &'static [u8])
         .unwrap()
         .send_data(Bytes::from_static(bytes), true)
         .unwrap();
-}
-
-async fn assert_refused(answer: Response) {
-    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(extract_error_code_from_response(&answer), "worker_draining");
-    let bytes = to_bytes(answer.into_body(), 1024).await.unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(value["error"]["code"], "worker_draining");
-    assert_eq!(
-        value["error"]["message"],
-        "Selected worker registration is no longer accepting requests"
-    );
 }
 
 fn status_of(router: &Router, peer: &Peer, status: WorkerStatus) {
@@ -174,11 +156,7 @@ async fn issue_9777_proxy_holds_the_capped_answer() {
                 } else {
                     "read_response_body_failed"
                 };
-                assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
-                assert_eq!(extract_error_code_from_response(&answer), code);
-                let bytes = read_buffered_at_edge(answer, &gate);
-                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(body["error"]["code"], code);
+                assert_delivered_error(answer, &gate, code);
             }
         })
         .await
@@ -361,14 +339,7 @@ async fn issue_9777_cancel_releases_losers_and_keeps_last_real_answer() {
                 let answer = send.await;
                 assert_eq!(gate_b.state(), Drained, "the losing head is still withheld");
                 if limit == WINDOW {
-                    assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
-                    assert_eq!(
-                        extract_error_code_from_response(&answer),
-                        "upstream_response_too_large"
-                    );
-                    let bytes = read_buffered_at_edge(answer, &gate_a);
-                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                    assert_eq!(body["error"]["code"], "upstream_response_too_large");
+                    assert_delivered_error(answer, &gate_a, "upstream_response_too_large");
                 } else {
                     assert_eq!(answer.status(), StatusCode::OK);
                     assert_eq!(read_buffered_at_edge(answer, &gate_a).len(), WINDOW + 1);

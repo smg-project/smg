@@ -131,7 +131,7 @@ fn chat_request() -> Arc<ChatCompletionRequest> {
 async fn tagged_upstream(tag: &'static str) -> (String, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&hits);
-    let post_handler = post(move || {
+    let handler = move || {
         let seen = Arc::clone(&seen);
         async move {
             seen.fetch_add(1, Ordering::SeqCst);
@@ -141,26 +141,15 @@ async fn tagged_upstream(tag: &'static str) -> (String, Arc<AtomicUsize>) {
                 format!(r#"{{"pool_worker":"{tag}"}}"#),
             )
         }
-    });
-    let seen_get = Arc::clone(&hits);
-    let get_handler = get(move || {
-        let seen = Arc::clone(&seen_get);
-        async move {
-            seen.fetch_add(1, Ordering::SeqCst);
-            (
-                StatusCode::OK,
-                [(CONTENT_TYPE, "application/json")],
-                format!(r#"{{"pool_worker":"{tag}"}}"#),
-            )
-        }
-    });
+    };
+    let post_handler = post(handler.clone());
 
     let app = AxumRouter::new()
         .route("/v1/chat/completions", post_handler.clone())
         .route("/generate", post_handler.clone())
         .route("/v1/audio/transcriptions", post_handler.clone())
         .route("/v1/responses/{id}/cancel", post_handler)
-        .route("/get_server_info", get_handler);
+        .route("/get_server_info", get(handler));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -451,43 +440,36 @@ async fn a_cancel_asks_each_http_regular_and_decode_worker_and_no_other() {
     let unscoped = TenantRequestMeta::new(TenantKey::new("tenant-a"));
 
     let scoped = meta_with_scope(scope);
-    for (round, meta) in [&unscoped, &scoped].into_iter().enumerate() {
+    let hits = [
+        &hits_a,
+        &hits_b,
+        &hits_prefill,
+        &hits_decode,
+        &hits_grpc,
+        &hits_zmq,
+    ];
+    for (meta, pause_regulars, expected) in [
+        (&unscoped, false, [1, 1, 0, 1, 0, 0]),
+        (&scoped, false, [2, 2, 0, 2, 0, 0]),
+        (&scoped, true, [2, 2, 0, 3, 0, 0]),
+    ] {
+        if pause_regulars {
+            for url in [&url_a, &url_b] {
+                let id = router.worker_registry.get_id_by_url(url).unwrap();
+                router
+                    .worker_registry
+                    .transition_status(&id, smg_worker::worker::WorkerStatus::Draining)
+                    .unwrap();
+            }
+        }
         let resp = router.cancel_response(None, meta, "resp-123").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let asked = round + 1;
-        let hits = [
-            &hits_a,
-            &hits_b,
-            &hits_prefill,
-            &hits_decode,
-            &hits_grpc,
-            &hits_zmq,
-        ];
         assert_eq!(
             hits.map(|h| h.load(Ordering::SeqCst)),
-            [asked, asked, 0, asked, 0, 0],
-            "round {round}: regular a, regular b, prefill, decode, gRPC regular, ZMQ regular"
+            expected,
+            "regular a, regular b, prefill, decode, gRPC regular, ZMQ regular"
         );
     }
-
-    for url in [&url_a, &url_b] {
-        let id = router.worker_registry.get_id_by_url(url).unwrap();
-        router
-            .worker_registry
-            .transition_status(&id, smg_worker::worker::WorkerStatus::Draining)
-            .unwrap();
-    }
-    let resp = router.cancel_response(None, &scoped, "resp-123").await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    let hits = [
-        hits_a,
-        hits_b,
-        hits_prefill,
-        hits_decode,
-        hits_grpc,
-        hits_zmq,
-    ];
-    assert_eq!(hits.map(|h| h.load(Ordering::SeqCst)), [2, 2, 0, 3, 0, 0]);
 }
 
 #[tokio::test]

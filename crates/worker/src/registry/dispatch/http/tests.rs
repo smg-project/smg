@@ -1,6 +1,4 @@
-use std::{future::pending, pin::pin, sync::Barrier, thread};
-
-use futures::poll;
+use std::{sync::Barrier, thread};
 
 use super::{
     HttpDispatchGate,
@@ -95,23 +93,6 @@ fn http_dispatch_cancel_before_first_poll_preserves_upload_owner() {
         drop(upload);
         assert_eq!(gate.state(), Drained);
     }
-}
-
-#[tokio::test]
-async fn http_dispatch_cancellation_while_waiting_for_headers_releases_the_send() {
-    let gate = HttpDispatchGate::new(1);
-    let handoff = gate.clone().try_reserve().unwrap();
-    gate.fence();
-    {
-        let mut send = pin!(async {
-            let permit = handoff.first_polled();
-            pending::<()>().await;
-            permit
-        });
-        assert!(poll!(&mut send).is_pending());
-        assert_eq!(gate.state(), Stopped);
-    }
-    assert_eq!(gate.state(), Drained);
 }
 
 #[test]

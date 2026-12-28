@@ -4284,26 +4284,7 @@ mod tests {
         let mut router = breaker_router(&[&format!("http://{addr}")], fast_retry_config(1), 1);
         router.max_buffered_request_bytes = b"RIFF-clip".len() as u64; // the edge: held
         let worker = router.worker_registry.get_all().remove(0);
-        let body = TranscriptionRequest {
-            model: "m".to_string(),
-            ..Default::default()
-        };
-        let audio = AudioFile {
-            bytes: Bytes::from_static(b"RIFF-clip"),
-            file_name: "clip.wav".to_string(),
-            content_type: Some("audio/wav".to_string()),
-        };
-
-        let response = router
-            .route_multipart_transcription(
-                None,
-                None,
-                &body,
-                audio,
-                "/v1/audio/transcriptions",
-                UNKNOWN_MODEL_ID,
-            )
-            .await;
+        let response = transcribe_clip(&router).await;
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -4637,26 +4618,7 @@ mod tests {
         let (addr, accepted) = flaky_upstream(usize::MAX).await;
         let mut router = breaker_router(&[&format!("http://{addr}")], fast_retry_config(1), 1);
         router.max_buffered_request_bytes = b"RIFF-clip".len() as u64 - 1;
-        let body = TranscriptionRequest {
-            model: "m".to_string(),
-            ..Default::default()
-        };
-        let audio = AudioFile {
-            bytes: Bytes::from_static(b"RIFF-clip"),
-            file_name: "clip.wav".to_string(),
-            content_type: Some("audio/wav".to_string()),
-        };
-
-        let response = router
-            .route_multipart_transcription(
-                None,
-                None,
-                &body,
-                audio,
-                "/v1/audio/transcriptions",
-                UNKNOWN_MODEL_ID,
-            )
-            .await;
+        let response = transcribe_clip(&router).await;
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(accepted.load(AtomicOrdering::SeqCst), 1);
@@ -5855,11 +5817,13 @@ mod tests {
         assert_eq!(rerank.results[0].document, None);
     }
 
-    fn assert_delivered_error(
+    pub(super) fn assert_delivered_error(
         response: Response,
         gate: &smg_worker::http_dispatch::HttpDispatchGate,
         code: &str,
     ) {
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(extract_error_code_from_response(&response), code);
         let bytes = read_buffered_at_edge(response, gate);
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["error"]["code"], code);
@@ -5877,11 +5841,6 @@ mod tests {
             Router::build_rerank_response(RerankResponseSpec::from(&req), None, upstream, limit)
                 .await;
 
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(
-            extract_error_code_from_response(&response),
-            "upstream_response_too_large"
-        );
         assert_delivered_error(response, &gate, "upstream_response_too_large");
     }
 
@@ -5901,14 +5860,9 @@ mod tests {
             usize::MAX,
         )
         .await;
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(
             response.headers()["x-smg-routed-worker-id"],
             "http://worker"
-        );
-        assert_eq!(
-            extract_error_code_from_response(&response),
-            "read_response_body_failed"
         );
         assert_delivered_error(response, &gate, "read_response_body_failed");
     }
