@@ -8,7 +8,6 @@ use std::{
 };
 
 use futures::{FutureExt, Stream, StreamExt};
-use llm_tokenizer::traits::Tokenizer;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     runtime::Handle,
@@ -24,19 +23,10 @@ use super::{
 };
 use crate::{
     engine_link::ConnectInputs,
-    kv_events::{KvEventRelay, LoadFromState},
+    kv_events::{KvEventRelay, LoadFromState, LoadSource},
     record_error, servicer, ServicerError, SharedError,
 };
 
-#[derive(Default)]
-enum RuntimeState {
-    #[default]
-    Idle,
-    Serving(Handle),
-    Stopped,
-}
-
-type RuntimeSlot = Arc<Mutex<RuntimeState>>;
 type CancelFut = Pin<Box<dyn Future<Output = ()> + Send>>;
 type IoRes<T> = Poll<io::Result<T>>;
 
@@ -133,24 +123,20 @@ struct AbortFlush {
     client: engine_zmq_adapter::ZmqEngineClient,
 }
 
+fn stop_requests(state: &State) {
+    state.shared.set_serving(false);
+    if let Err(error) = state.shared.registry.cancel_all() {
+        tracing::warn!(%error, "could not cancel active in-process requests");
+    }
+}
+
 struct TeardownGuard {
     connect_task: Option<JoinHandle<()>>,
     stats_task: Option<JoinHandle<()>>,
     cancel_tx: Option<watch::Sender<()>>,
-    runtime: RuntimeSlot,
     serve_rt: Handle,
     state: Option<Arc<State>>,
     pending_flush: Option<AbortFlush>,
-}
-
-impl TeardownGuard {
-    fn stop_state(state: &State) {
-        state.shared.set_serving(false);
-        if let Err(error) = state.shared.registry.cancel_all() {
-            tracing::warn!(%error, "could not cancel active in-process requests");
-        }
-        state.shared.disable_kv_relay();
-    }
 }
 
 impl Drop for TeardownGuard {
@@ -162,10 +148,10 @@ impl Drop for TeardownGuard {
             task.abort();
         }
         drop(self.cancel_tx.take());
-        *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeState::Stopped;
         let flush = self.pending_flush.take().or_else(|| {
             let state = self.state.take()?;
-            Self::stop_state(&state);
+            stop_requests(&state);
+            state.shared.disable_kv_relay();
             let client = state.shared.engine.client.get().cloned();
             let weak = Arc::downgrade(&state);
             let signal = state.shared.engine.load_signal.clone();
@@ -239,10 +225,8 @@ const O_PATH_NOFOLLOW: i32 = 0o10100000;
 ))]
 const O_PATH_NOFOLLOW: i32 = 0o10400000;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 type FileId = (u64, u64);
-#[cfg(all(unix, not(target_os = "linux")))]
-type FileId = (u64, u64, i64, i64);
 #[cfg(not(unix))]
 type FileId = ();
 
@@ -261,16 +245,13 @@ enum BoundRecord {
     Fallback,
 }
 
+/// Device and inode alone: `chmod` or a new hard link moves `ctime` while the socket stays linked.
+/// Where nothing pins the inode, a reused number counts as still held.
 fn file_id(meta: &std::fs::Metadata) -> FileId {
     #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    #[cfg(target_os = "linux")]
     {
+        use std::os::unix::fs::MetadataExt;
         (meta.dev(), meta.ino())
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
     }
     #[cfg(not(unix))]
     {
@@ -329,90 +310,33 @@ fn is_same_bound(path: &str, bound: &BoundRecord) -> bool {
     }
 }
 
-/// Cloneable weak handle to a `VllmInProcessServicer`'s state; mutating calls become no-ops after
-/// shutdown while `last_error()` remains readable.
+/// Cloneable, read-only and weak view of a `VllmInProcessServicer`.
 #[derive(Clone)]
 pub struct VllmInProcessHandle {
     state: Weak<State>,
-    runtime: RuntimeSlot,
     last_error: SharedError,
 }
 
 impl VllmInProcessHandle {
-    fn live_state(&self, guard: &RuntimeState) -> Option<Arc<State>> {
-        (!matches!(guard, RuntimeState::Stopped)).then(|| self.state.upgrade())?
-    }
-
-    /// Return whether the engine ZMQ handshake has completed.
+    /// Whether the engine handshake completed; `false` once a stop has released the servicer.
     pub fn engine_ready(&self) -> bool {
         self.state
             .upgrade()
-            .is_some_and(|s| s.shared.engine_ready())
+            .is_some_and(|state| state.shared.engine_ready())
     }
 
-    /// Return the engine connection error if handshake or configuration failed, or `None` otherwise.
+    /// Why the engine connection failed, if it did; still readable after the servicer has stopped.
     pub fn last_error(&self) -> Option<String> {
-        self.state
-            .upgrade()
-            .and_then(|s| s.shared.engine.error())
-            .or_else(|| {
-                self.last_error
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone()
-            })
-    }
-
-    /// Toggle serving status and request admission, draining when `false`.
-    pub fn set_serving(&self, serving: bool) {
-        let guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(s) = self.live_state(&guard) {
-            s.shared.set_serving(serving);
-        }
-    }
-
-    /// Hold readiness (`false`) so admission stays open to warm-up requests only, or clear warming
-    /// (`true`); `set_serving(false)` closes admission and `set_ready(true)` does not reopen it.
-    pub fn set_ready(&self, ready: bool) {
-        let guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(s) = self.live_state(&guard) {
-            s.shared.set_ready(ready);
-        }
-    }
-
-    /// Return the currently installed KV-event relay, or `None` if pending, disabled, or stopped.
-    pub fn kv_relay(&self) -> Option<Arc<KvEventRelay>> {
-        let guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-        self.live_state(&guard).and_then(|s| s.shared.kv_relay())
-    }
-
-    /// Install a KV-event relay, deferring `start_at_boot` until serving starts and entering the
-    /// serving Tokio runtime when called mid-serve from any thread; `InvalidConfig` if the relay is
-    /// already claimed or omits a connected engine's rank.
-    pub fn install_kv_relay(
-        &self,
-        relay: Arc<KvEventRelay>,
-    ) -> Result<Option<Arc<KvEventRelay>>, ServicerError> {
-        let guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(s) = self.live_state(&guard) else {
-            return Ok(None);
-        };
-        let entered = match &*guard {
-            RuntimeState::Serving(rt) => Some(rt.enter()),
-            RuntimeState::Idle | RuntimeState::Stopped => None,
-        };
-        let prev = s.shared.store_kv_relay(Arc::clone(&relay))?;
-        if entered.is_some() {
-            relay.start_at_boot();
-        }
-        Ok(prev)
+        self.last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
 /// Single-use in-process vLLM gRPC servicer driven on the caller's Tokio runtime.
 pub struct VllmInProcessServicer {
     state: Arc<State>,
-    runtime: RuntimeSlot,
     routes: Routes,
     inputs: ConnectInputs,
     #[cfg(test)]
@@ -420,26 +344,32 @@ pub struct VllmInProcessServicer {
 }
 
 impl VllmInProcessServicer {
-    /// Build an in-process servicer from `config` and an optional tokenizer; `metrics_bind_address`
-    /// is ignored and `media_processor` is rejected.
+    /// Build a servicer from `config`, whose `metrics_bind_address` is ignored and whose
+    /// `media_processor` is refused. `kv_relay` replaces the relay that `config` describes, and the
+    /// handshake keeps it where it covers every connected rank. Over `tcp://` it is refused, since
+    /// the handshake alone builds the relay there.
     pub fn new(
         mut config: VllmServicerConfig,
-        tokenizer: Option<Arc<dyn Tokenizer>>,
+        kv_relay: Option<Arc<KvEventRelay>>,
     ) -> Result<Self, ServicerError> {
+        let refuse = |message: &str| Err(ServicerError::InvalidConfig(message.to_string()));
         if config.media_processor.is_some() {
-            return Err(ServicerError::InvalidConfig(
-                "in-process servicer does not support media_processor".to_string(),
-            ));
+            return refuse("in-process servicer does not support media_processor");
+        }
+        if kv_relay.is_some() && config.servicer.ipc_base_url.starts_with("tcp://") {
+            return refuse("a supplied KV event relay needs an ipc:// ipc_base_url");
         }
         config.servicer.metrics_bind_address = None;
         let parallel_config = std::mem::take(&mut config.parallel_config);
-        let (state, routes, cfg) = VllmServicerServer::build_parts(config, tokenizer)?;
+        let (state, routes, cfg) = VllmServicerServer::build_parts(config, None)?;
+        if let Some(relay) = kv_relay {
+            let _configured = state.shared.store_kv_relay(relay)?;
+        }
         let weak = Arc::downgrade(&state);
         let probe = Arc::new(move || weak.upgrade().is_some_and(|s| s.shared.is_serving()));
         let health = crate::health::HealthReporter::new(&["", SERVICE_NAME], probe);
         Ok(Self {
             state,
-            runtime: Default::default(),
             routes: routes.add_service(HealthServer::new(health)),
             inputs: ConnectInputs {
                 silence: cfg.silence_bounds(),
@@ -462,19 +392,12 @@ impl VllmInProcessServicer {
         self
     }
 
-    /// Return a cloneable weak handle for inspecting or toggling servicer state.
+    /// A handle to observe the servicer with once serving has consumed it.
     pub fn handle(&self) -> VllmInProcessHandle {
         VllmInProcessHandle {
             state: Arc::downgrade(&self.state),
-            runtime: Arc::clone(&self.runtime),
             last_error: Arc::clone(&self.inputs.last_error),
         }
-    }
-
-    /// Consume the servicer and return its gRPC routes alone, without starting engine connect,
-    /// relay boot, or stats logging.
-    pub fn into_routes(self) -> Routes {
-        self.routes
     }
 
     /// Wrap a `TcpListener` as a tonic incoming stream with `TCP_NODELAY` enabled on accepted
@@ -487,6 +410,7 @@ impl VllmInProcessServicer {
 
     /// Serve gRPC routes, engine connect, and stats logging on `incoming` until `shutdown`
     /// resolves to the drain grace, force-closing open streams and awaiting state and IPC release.
+    /// A supplied relay that already has a load source, such as one served before, is refused.
     pub async fn serve_with_incoming_shutdown<I, IO, IE, F>(
         self,
         incoming: I,
@@ -503,17 +427,16 @@ impl VllmInProcessServicer {
         let (cancel_tx, cancel_rx) = watch::channel(());
         let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
         let serve_rt = Handle::current();
-        {
-            let mut rt = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-            *rt = RuntimeState::Serving(serve_rt.clone());
-            let _ = self
-                .state
-                .shared
-                .set_kv_load_source(Arc::new(LoadFromState(weak.clone())));
-            if let Some(relay) = self.state.shared.kv_relay() {
-                relay.start_at_boot();
+        let source: Arc<dyn LoadSource> = Arc::new(LoadFromState(weak.clone()));
+        if let Some(relay) = self.state.shared.kv_relay() {
+            if !relay.bind_load_source(Arc::clone(&source)) {
+                let message = "KV event relay already has a load source".to_string();
+                return Err(ServicerError::InvalidConfig(message));
             }
+            relay.start_at_boot();
         }
+        // For a relay that the handshake builds.
+        self.state.shared.set_kv_load_source(source);
         let bound_ipc: Arc<Mutex<Vec<(String, BoundRecord)>>> = Arc::new(Mutex::new(Vec::new()));
         let bound_ipc_cb = Arc::clone(&bound_ipc);
         let connect_state = Arc::clone(&self.state);
@@ -554,12 +477,10 @@ impl VllmInProcessServicer {
         )]
         let stats_task = tokio::spawn(info::log_engine_stats(Arc::clone(&self.state)));
         let drain = Arc::clone(&self.state);
-        let drain_runtime = Arc::clone(&self.runtime);
         let mut guard = TeardownGuard {
             connect_task: Some(connect_task),
             stats_task: Some(stats_task),
             cancel_tx: Some(cancel_tx),
-            runtime: self.runtime,
             serve_rt,
             state: Some(self.state),
             pending_flush: None,
@@ -572,11 +493,7 @@ impl VllmInProcessServicer {
             }
         }
         .map(move |grace| {
-            *drain_runtime.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeState::Stopped;
-            drain.shared.set_serving(false);
-            if let Err(error) = drain.shared.registry.cancel_all() {
-                tracing::warn!(%error, "could not cancel active in-process requests");
-            }
+            stop_requests(&drain);
             grace
         })
         .boxed()
@@ -605,9 +522,8 @@ impl VllmInProcessServicer {
             }
         }
         drop(guard.cancel_tx.take());
-        *guard.runtime.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeState::Stopped;
         if let Some(state) = &guard.state {
-            TeardownGuard::stop_state(state);
+            stop_requests(state);
         }
         let mut timed_out = false;
         let mut task_panic = None;
@@ -626,6 +542,8 @@ impl VllmInProcessServicer {
             }
         }
         if let Some(state) = guard.state.take() {
+            // After the connect task, whose handshake may install a relay.
+            state.shared.disable_kv_relay();
             let client = state.shared.engine.client.get().cloned();
             drop(state);
             if let Some(client) = client {
@@ -676,7 +594,3 @@ impl VllmInProcessServicer {
 #[cfg(test)]
 #[path = "../../tests/unit/vllm/in_process/tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "../../tests/unit/vllm/in_process/teardown_tests.rs"]
-mod teardown_tests;

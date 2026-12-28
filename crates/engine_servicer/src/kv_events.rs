@@ -473,12 +473,6 @@ pub(crate) fn boot_relay_state(
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static AFTER_INSPECT_KV_RELAY_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 pub(crate) fn install_handshake_relay(
     shared: &ServicerShared,
     client: &ZmqEngineClient,
@@ -487,30 +481,31 @@ pub(crate) fn install_handshake_relay(
     boot_replay_endpoint: &str,
     boot_topic: &str,
 ) {
-    let managed = shared.require_relay_ranks(crate::engine_link::client_managed_ranks(client).0);
+    let (managed, _) = crate::engine_link::client_managed_ranks(client);
     let expected = client.engine_count();
     let same_host = locality == EndpointLocality::SameHost;
-    let covers = |r: &Arc<KvEventRelay>| managed.len() == expected && r.covers(managed);
-    let current = shared.kv_relay();
-    let inspected = current.as_ref();
-    let covered = inspected.is_some_and(covers);
+    let covers = |r: Arc<KvEventRelay>| {
+        managed.len() == expected
+            && managed
+                .iter()
+                .all(|&rank| r.sources().iter().any(|s| s.rank == rank))
+    };
+    if same_host && shared.kv_relay().is_none_or(covers) {
+        return;
+    }
     if same_host {
-        let Some(boot) = inspected.filter(|_| !covered) else {
-            return;
-        };
-        let boot_ranks: Vec<i32> = boot.sources().iter().map(|s| s.rank).collect();
+        let boot_ranks: Vec<i32> = shared
+            .kv_relay()
+            .map(|r| r.sources().iter().map(|s| s.rank).collect())
+            .unwrap_or_default();
         warn!(?boot_ranks, managed_ranks = ?managed, "reconciling same-host boot KV-event relay");
     }
-    #[cfg(test)]
-    if let Some(hook) = AFTER_INSPECT_KV_RELAY_FOR_TEST.with(|slot| slot.borrow_mut().take()) {
-        hook();
-    }
-    let install_offset = |expected_slot: Option<&Arc<KvEventRelay>>| {
+    let install_offset = || {
         let replay = (!boot_replay_endpoint.is_empty()).then_some(boot_replay_endpoint);
         let mut sources = Vec::with_capacity(managed.len());
         let (mut endpoints, mut replays) = (BTreeSet::new(), BTreeSet::new());
         let mut duplicate = false;
-        for &rank in managed {
+        for &rank in &managed {
             if let Ok(off) = u32::try_from(rank) {
                 let endpoint = endpoint_for_rank(boot_endpoint, off);
                 let replay_endpoint = replay.map(|ep| endpoint_for_rank(ep, off));
@@ -540,10 +535,9 @@ pub(crate) fn install_handshake_relay(
                      single host"
                 );
             }
-            let relay = KvEventRelay::new(RelayConfig::from_sources(sources, boot_topic));
-            if shared.install_kv_relay_if_matches(expected_slot, Arc::clone(&relay)) {
-                relay.start_at_boot();
-            }
+            shared.install_kv_relay(KvEventRelay::new(RelayConfig::from_sources(
+                sources, boot_topic,
+            )));
         } else {
             warn!(
                 endpoint = %boot_endpoint,
@@ -554,22 +548,20 @@ pub(crate) fn install_handshake_relay(
                 "fallback KV-event sources are not one distinct publisher per connected engine; \
                  disabling relay"
             );
-            shared.disable_kv_relay_if_matches(expected_slot);
+            shared.disable_kv_relay();
         }
     };
     match sources_from_engines(client.engines(), locality) {
         HandshakeKvSources::Ready { sources } => {
             let relay = KvEventRelay::new(RelayConfig::from_sources(sources, ""));
-            if shared.install_kv_relay_if_matches(inspected, Arc::clone(&relay)) {
-                relay.start_at_boot();
-            }
+            shared.install_kv_relay(relay);
         }
-        HandshakeKvSources::Unroutable => shared.disable_kv_relay_if_matches(inspected),
-        HandshakeKvSources::NoneReported if same_host => install_offset(inspected),
-        HandshakeKvSources::NoneReported if covered => {}
+        HandshakeKvSources::Unroutable => {
+            shared.disable_kv_relay();
+        }
+        HandshakeKvSources::NoneReported if same_host => install_offset(),
         HandshakeKvSources::NoneReported => {
-            let replaceable = inspected.is_some() || shared.is_kv_relay_pending();
-            if replaceable && !boot_endpoint.is_empty() {
+            if shared.kv_relay().is_none() && !boot_endpoint.is_empty() {
                 if let Some(reason) = fallback_refusal_reason(
                     boot_endpoint,
                     boot_replay_endpoint,
@@ -584,12 +576,12 @@ pub(crate) fn install_handshake_relay(
                         "connected engines reported no kv_events_config at handshake; \
                          leaving KV-event relay disabled"
                     );
-                    shared.disable_kv_relay_if_matches(inspected);
+                    shared.disable_kv_relay();
                 } else {
-                    install_offset(inspected);
+                    install_offset();
                 }
-            } else {
-                shared.disable_kv_relay_if_matches(inspected);
+            } else if shared.kv_relay().is_none() {
+                shared.disable_kv_relay();
             }
         }
     }
@@ -1331,6 +1323,17 @@ impl RelayCore {
         generation
     }
 
+    /// Sent under the lock subscribers join under, so each is refused or reads the failure. Only
+    /// the first failure is kept: a later one may be its consequence.
+    fn fail(&self, live: &broadcast::Sender<Live>, error: String) {
+        let mut global = self.global();
+        if global.failed.is_some() {
+            return;
+        }
+        global.failed = Some(error.clone());
+        let _ = live.send(Live::Failed(error));
+    }
+
     fn counts(&self) -> RelayCounts {
         let mut total = self.global().counts.clone();
         for rank in &self.ranks {
@@ -1536,8 +1539,6 @@ impl LiveBatch {
 struct LoadSourceSlot {
     source: OnceLock<(Arc<dyn LoadSource>, tokio::time::Instant)>,
     installed: watch::Sender<()>,
-    revoked: Arc<AtomicBool>,
-    claimed: AtomicBool,
 }
 
 impl LoadSourceSlot {
@@ -1545,8 +1546,6 @@ impl LoadSourceSlot {
         Self {
             source: OnceLock::new(),
             installed: watch::channel(()).0,
-            revoked: Arc::new(AtomicBool::new(false)),
-            claimed: AtomicBool::new(false),
         }
     }
 
@@ -1568,35 +1567,13 @@ impl LoadSourceSlot {
         self.installed.subscribe()
     }
 
-    fn is_bound_or_revoked(&self) -> bool {
-        self.revoked.load(Ordering::Acquire) || self.source.get().is_some()
-    }
-
-    fn claim(&self) -> bool {
-        !self.is_bound_or_revoked() && !self.claimed.swap(true, Ordering::AcqRel)
-    }
-
-    fn set_claimed(&self, source: Arc<dyn LoadSource>) -> bool {
+    fn set(&self, source: Arc<dyn LoadSource>) -> bool {
         let at = tokio::time::Instant::now();
-        let ok = !self.revoked.load(Ordering::Acquire) && self.source.set((source, at)).is_ok();
+        let ok = self.source.set((source, at)).is_ok();
         if ok {
             self.installed.send_replace(());
         }
         ok
-    }
-
-    fn bind(&self, source: Arc<dyn LoadSource>) -> bool {
-        let src = Arc::new(RevocableLoadSource(source, Arc::clone(&self.revoked)));
-        self.set_claimed(src)
-    }
-
-    fn revoke(&self) {
-        self.revoked.store(true, Ordering::Release);
-    }
-
-    #[cfg(any(test, feature = "test-util"))]
-    fn set(&self, source: Arc<dyn LoadSource>) -> bool {
-        self.claim() && self.set_claimed(source)
     }
 }
 
@@ -1629,6 +1606,7 @@ pub struct KvEventRelay {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<LoadSourceSlot>,
+    load_revoked: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-util"))]
     transport: Option<Arc<dyn ZmqFrameTransport>>,
 }
@@ -1725,6 +1703,7 @@ impl KvEventRelay {
             tasks: Mutex::new(Vec::new()),
             prime_requests,
             load_source: Arc::new(LoadSourceSlot::new()),
+            load_revoked: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-util"))]
             transport,
         })
@@ -1735,42 +1714,24 @@ impl KvEventRelay {
         let _ = self.load_source.set(source);
     }
 
-    /// Install the relay's load source once; returns `false` if one was already set or revoked, or if
-    /// a servicer already claimed the relay.
+    /// Install the relay's load source once; returns `true` if installed or `false` if already set.
     #[cfg(feature = "test-util")]
     pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
         self.load_source.set(source)
     }
 
     pub(crate) fn bind_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
-        self.load_source.bind(source)
+        let src = Arc::new(RevocableLoadSource(source, Arc::clone(&self.load_revoked)));
+        !self.load_revoked.load(Ordering::Acquire) && self.load_source.set(src)
     }
 
     pub(crate) fn revoke_load_source(&self) {
-        self.load_source.revoke();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_bound_or_revoked(&self) -> bool {
-        self.load_source.is_bound_or_revoked()
-    }
-
-    pub(crate) fn claim(&self) -> bool {
-        self.load_source.claim()
+        self.load_revoked.store(true, Ordering::Release);
     }
 
     #[cfg(test)]
     pub(crate) fn load_for_test(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
         self.load_source.get()?.load(dp_rank)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tasks_started_for_test(&self) -> bool {
-        self.tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|task| !task.is_finished())
     }
 
     pub(crate) fn for_publisher(
@@ -1791,11 +1752,6 @@ impl KvEventRelay {
 
     pub(crate) fn sources(&self) -> &[RankSource] {
         &self.config.sources
-    }
-
-    pub(crate) fn covers(&self, ranks: &[i32]) -> bool {
-        let has = |rank: &i32| self.sources().iter().any(|source| source.rank == *rank);
-        ranks.iter().all(has)
     }
 
     pub fn counts(&self) -> RelayCounts {
@@ -1882,7 +1838,7 @@ impl KvEventRelay {
             let live = self.live.clone();
             let prime_request = Arc::clone(prime_request);
             let load_source = Arc::clone(&self.load_source);
-            let task = run(config, index, shared, live, prime_request, load_source);
+            let task = run_or_fail(config, index, shared, live, prime_request, load_source);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the publisher subscription outlives any one RPC; aborted when the relay drops"
@@ -2245,11 +2201,7 @@ impl PendingCopy {
             }
             Ok(None) => {}
             Err(panic) => {
-                let reason = panic
-                    .downcast_ref::<&str>()
-                    .map(|reason| (*reason).to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "a panic without a message".to_string());
+                let reason = panic_reason(panic.as_ref());
                 {
                     let mut shared = self.shared.global();
                     shared.counts.snapshots_failed += 1;
@@ -2783,6 +2735,46 @@ fn decode(payload: &[u8], sequence: u64) -> Decoded {
     }
 }
 
+fn panic_reason(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|reason| (*reason).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_string())
+}
+
+/// Runs one rank's task. Nothing else reads that rank's publisher, so a panic fails the whole
+/// relay: its streams would otherwise stay open without the rank's batches.
+async fn run_or_fail(
+    config: Arc<RelayConfig>,
+    index: usize,
+    shared: Arc<RelayCore>,
+    live: broadcast::Sender<Live>,
+    prime_request: Arc<Notify>,
+    load_source: Arc<LoadSourceSlot>,
+) {
+    let task = run(
+        Arc::clone(&config),
+        index,
+        Arc::clone(&shared),
+        live.clone(),
+        prime_request,
+        load_source,
+    );
+    let ended = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(task)).await;
+    if let Err(panic) = ended {
+        let rank = config.sources[index].rank;
+        let reason = panic_reason(panic.as_ref());
+        shared.fail(&live, format!("rank {rank}'s task panicked: {reason}"));
+        error!(
+            endpoint = %config.sources[index].endpoint,
+            rank,
+            reason,
+            "a rank's KV event task panicked; the relay's subscribers end with FAILED_PRECONDITION"
+        );
+    }
+}
+
 async fn run(
     config: Arc<RelayConfig>,
     index: usize,
@@ -2799,10 +2791,7 @@ async fn run(
             socket
         }
         Err(status) => {
-            let error = status.message().to_string();
-            let mut global = shared.global();
-            global.failed = Some(error.clone());
-            let _ = live.send(Live::Failed(error));
+            shared.fail(&live, status.message().to_string());
             return;
         }
     };
@@ -3897,3 +3886,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/unit/kv_events/sequence_overflow_tests.rs"]
 mod sequence_overflow_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/kv_events/rank_panic_tests.rs"]
+mod rank_panic_tests;

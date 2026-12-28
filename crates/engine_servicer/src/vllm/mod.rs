@@ -249,7 +249,7 @@ impl VllmServicerServer {
         Self::start_inner(config, Some(tokenizer))
     }
 
-    pub(super) fn build_parts(
+    fn build_parts(
         config: VllmServicerConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
     ) -> Result<(Arc<State>, Routes, ServicerConfig), ServicerError> {

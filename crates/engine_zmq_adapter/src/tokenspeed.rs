@@ -2711,6 +2711,36 @@ pub(crate) mod tests {
             GridTensors::declared(&omni),
             GridTensors::Unavailable(RuleFamily::Qwen3Omni)
         );
+        let mut glm = default_ready_response();
+        glm.architectures = vec!["GlmLoopForConditionalGeneration".to_string()];
+        assert_eq!(
+            GridTensors::declared(&glm),
+            GridTensors::Unavailable(RuleFamily::GlmLoop)
+        );
+        glm.spatial_merge_size = Some(QWEN35.spatial_merge_size);
+        glm.image_token_id = Some(QWEN35.image_token_id);
+        let glm_rule = GridTensors::declared(&glm);
+        assert_eq!(
+            glm_rule,
+            GridTensors::Computed(PositionRule::Qwen35(MropeLayout {
+                video_token_id: QWEN35.image_token_id,
+                ..QWEN35
+            }))
+        );
+        let mut video = qwen35_grid_item(&[[1, 4, 4]], 1, 4);
+        video.modality = common::Modality::Video as i32;
+        let grid = video
+            .model_specific_tensors
+            .remove("image_grid_thw")
+            .unwrap();
+        video
+            .model_specific_tensors
+            .insert("video_grid_thw".to_string(), grid);
+        let id = QWEN35.image_token_id;
+        let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
+        req.tokenized.as_mut().unwrap().input_ids = vec![1, id, id, id, id, 2];
+        req.mm_inputs = Some(tokenspeed_proto::MultimodalInputs { items: vec![video] });
+        assert!(translate_for(req, glm_rule).is_ok());
     }
 
     #[test]

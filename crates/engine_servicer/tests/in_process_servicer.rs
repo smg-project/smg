@@ -4,7 +4,7 @@
 )]
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     io,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -16,17 +16,19 @@ use std::{
 
 use bytes::Bytes;
 use engine_servicer::{
-    kv_events::RankSource,
-    vllm::{VllmModelInfo, VllmServicerConfig},
-    FrameMessage, KvEventRelay, LoadSample, LoadSource, RelayConfig, ReplayFrameStream,
-    ServicerConfig, ServicerError, SubFrameStream, VllmInProcessHandle, VllmInProcessServicer,
-    ZmqFrameTransport,
+    kv_events::RankSource, FrameMessage, KvEventRelay, LoadSample, LoadSource, RelayConfig,
+    ReplayFrameStream, ServicerConfig, SubFrameStream, VllmInProcessHandle, VllmInProcessServicer,
+    VllmModelInfo, VllmServicerConfig, ZmqFrameTransport,
 };
 use engine_zmq_client::{
     mock_engine::{connect_to_frontend, default_ready_response},
+    protocol::handshake::EngineCoreReadyResponse,
     EngineId,
 };
-use futures::{future::BoxFuture, StreamExt};
+use futures::{
+    future::{try_join_all, BoxFuture},
+    StreamExt,
+};
 use serde_json::json;
 use smg_grpc_client::{
     common_proto as common,
@@ -798,143 +800,83 @@ async fn kv_event_relay_with_in_process_transport_streams_over_duplex_on_paused_
 }
 
 #[tokio::test]
-async fn vllm_in_process_servicer_reexport_serves_health_and_kv_relay_over_duplex() {
+async fn in_process_servicer_serves_a_supplied_relay_of_two_ranks_over_duplex() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let handshake = format!("ipc://{}", dir.path().join("handshake").display());
-    let mut servicer_cfg = ServicerConfig::new(
-        "127.0.0.1:0",
-        format!("ipc://{}", dir.path().join("engine").display()),
-        handshake.clone(),
-    );
-    servicer_cfg.engine_startup_timeout = Duration::from_secs(10);
-    servicer_cfg.engine_startup_ceiling = None;
+    let ipc = |name: &str| format!("ipc://{}", dir.path().join(name).display());
     let config = VllmServicerConfig {
-        servicer: servicer_cfg,
+        servicer: ServicerConfig {
+            engine_count: 2,
+            ..ServicerConfig::new("127.0.0.1:0", ipc("engine"), ipc("handshake"))
+        },
         model: VllmModelInfo {
             model_path: "org/inproc-smoke".to_string(),
-            served_model_name: "inproc-smoke".to_string(),
             is_generation: true,
-            max_context_length: 1024,
-            data_parallel_size: 1,
+            data_parallel_size: 2,
             ..Default::default()
         },
         parallel_config: Default::default(),
         media_processor: None,
     };
-
-    let servicer = VllmInProcessServicer::new(config, None).expect("build servicer");
+    let sources = (0..2).map(|rank| RankSource {
+        rank,
+        endpoint: ipc(&format!("unbound-{rank}")),
+        replay_endpoint: None,
+        topic: None,
+    });
+    let mut relay = RelayConfig::from_sources(sources.collect(), "kv");
+    relay.load_tick = Duration::from_millis(20);
+    let relay = KvEventRelay::new(relay);
+    let servicer = VllmInProcessServicer::new(config, Some(relay)).expect("build servicer");
     let handle: VllmInProcessHandle = servicer.handle();
     assert!(!handle.engine_ready());
-    assert!(handle.last_error().is_none());
-
-    struct ForeignLoads;
-    impl LoadSource for ForeignLoads {
-        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
-            Some(common::EngineLoad {
-                running_requests: 99,
-                dp_rank_count: Some(1),
-                ..Default::default()
-            })
-        }
-    }
-
-    let unbound = format!("ipc://{}", dir.path().join("smoke-kv.ipc").display());
-    let mut relay_cfg = RelayConfig::for_publisher(&unbound, None, "kv", 1);
-    relay_cfg.load_tick = Duration::from_millis(20);
-    relay_cfg.heartbeat_interval = Duration::from_millis(100);
-    relay_cfg.heartbeat_backoff = Duration::from_secs(5);
-    let relay = KvEventRelay::new(relay_cfg.clone());
-    assert!(handle
-        .install_kv_relay(Arc::clone(&relay))
-        .expect("install relay")
-        .is_none());
-    assert!(!relay.set_load_source(Arc::new(ForeignLoads)));
-    assert!(handle.kv_relay().is_some());
-
-    let pre_bound = KvEventRelay::new(relay_cfg);
-    assert!(pre_bound.set_load_source(Arc::new(ForeignLoads)));
-    assert!(matches!(
-        handle.install_kv_relay(pre_bound),
-        Err(ServicerError::InvalidConfig(_))
-    ));
-    assert!(Arc::ptr_eq(&handle.kv_relay().expect("preserved"), &relay));
 
     let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
     #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
-    let server = tokio::spawn(async move {
-        servicer
-            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
-                shutdown_rx.await.unwrap_or(Duration::ZERO)
-            })
-            .await
+    let server = tokio::spawn(
+        servicer.serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async {
+            shutdown_rx.await.unwrap_or(Duration::ZERO)
+        }),
+    );
+    let handshake = ipc("handshake");
+    let engines = (0..2).map(|rank| {
+        let ready = EngineCoreReadyResponse {
+            data_parallel_rank: rank,
+            data_parallel_size: 2,
+            ..default_ready_response()
+        };
+        connect_to_frontend(&handshake, EngineId::from_engine_index(rank), ready)
     });
-
-    let _engine = timed(
-        "mock engine handshake",
-        connect_to_frontend(
-            &handshake,
-            EngineId::from_engine_index(0),
-            default_ready_response(),
-        ),
-    )
-    .await
-    .expect("handshake");
+    let engines = timed("handshakes", try_join_all(engines)).await;
+    let _engines = engines.expect("handshakes");
     timed("engine ready", async {
         while !handle.engine_ready() {
             tokio::task::yield_now().await;
         }
     })
     .await;
+    assert_eq!(handle.last_error(), None);
 
-    let client = timed("connect in-process vllm", connect_vllm(incoming_tx.clone())).await;
-    let info = timed("get model info", client.get_model_info())
+    let client = timed("connect vllm", connect_vllm(incoming_tx.clone())).await;
+    let health = timed("health check", client.health_check()).await;
+    assert!(health.expect("health check").healthy);
+    let mut stream = timed("subscribe", client.subscribe_kv_events_with_load_records(0))
         .await
-        .expect("model info");
-    assert_eq!(info.model_path, "org/inproc-smoke");
+        .expect("subscribe");
+    let mut ranks = BTreeSet::new();
+    while ranks.len() < 2 {
+        let batch = timed("heartbeat", stream.message()).await;
+        let batch = batch.expect("ok batch").expect("heartbeat");
+        assert!(batch.load.expect("load record").load_only);
+        ranks.insert(batch.dp_rank);
+    }
+    assert_eq!(ranks, BTreeSet::from([Some(0), Some(1)]));
 
-    let health = timed("health check", client.health_check())
-        .await
-        .expect("health check");
-    assert!(health.healthy);
-
-    handle.set_ready(false);
-    let warming = timed("warming check", client.health_check())
-        .await
-        .expect("warming check");
-    assert_eq!(warming.message, "Warming up");
-    handle.set_ready(true);
-
-    let mut kv_stream = timed(
-        "subscribe kv events over duplex",
-        client.subscribe_kv_events_with_load_records(0),
-    )
-    .await
-    .expect("subscribe kv events");
-    let heartbeat = timed("kv heartbeat over duplex", kv_stream.message())
-        .await
-        .expect("ok batch")
-        .expect("heartbeat batch");
-    assert_eq!(heartbeat.dp_rank, Some(0));
-    let load = heartbeat.load.expect("heartbeat load record");
-    assert!(load.load_only);
-    assert_eq!(load.sample, 1);
-    assert_eq!(load.running_requests, 0);
-
-    handle.set_serving(false);
-    let draining = timed("draining check", client.health_check())
-        .await
-        .expect("draining check");
-    assert_eq!(draining.message, "Draining");
-
-    drop(kv_stream);
-    drop(client);
-    drop(_engine);
-    drop(incoming_tx);
+    drop((stream, client));
     let _ = shutdown_tx.send(Duration::ZERO);
     timed("servicer stop", server)
         .await
         .expect("join")
         .expect("clean stop");
-    assert!(handle.kv_relay().is_none());
+    assert!(!handle.engine_ready());
 }
