@@ -319,6 +319,7 @@ impl Node {
     }
 
     /// Stamps `tenant` with an `epoch` drawn before the call, unless a newer local stamp landed since.
+    #[inline(always)]
     fn touch_drawn(&self, tenant: &TenantKey, epoch: u64) {
         hook!(on_touch_drawn);
         self.tenant_last_access_time
@@ -2268,13 +2269,7 @@ fn snapshot_tenant_map(node: &NodeRef) -> TenantHashMap<u64> {
 }
 
 fn snapshot_tenants(node: &NodeRef) -> Vec<(TenantId, u64)> {
-    let mut tenants: Vec<(TenantId, u64)> = node
-        .tenant_last_access_time
-        .iter()
-        .map(|entry| (Arc::clone(entry.key()), *entry.value()))
-        .collect();
-    tenants.sort_by(|a, b| a.0.cmp(&b.0));
-    tenants
+    node.tenant_last_access_time.snapshot_sorted()
 }
 
 fn collect_sorted_children(node: &NodeRef) -> Vec<NodeRef> {

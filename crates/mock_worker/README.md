@@ -46,7 +46,9 @@ Two modes:
   empty `choices` and `usage` before `[DONE]` (matching the
   non-streaming counts, including `prompt_tokens_details.cached_tokens` in
   realistic mode), and realistic responses carry the per-request `id` recorded
-  by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
+  by `GET /admin/requests`, carry one `x` per output token in non-streamed text
+  (matching their streams and `/generate`; canned answers keep `mock`), and
+  state the engine's `finish_reason` (`length` on
   the token limit, matching `/v1/messages`'s `max_tokens`; canned answers state
   `stop`); realistic and scripted answers read the request's token limit from
   the first of `max_completion_tokens`, `max_tokens`, `max_new_tokens` and
@@ -127,10 +129,11 @@ answered in the scheduler map of the server info too, and a
 `constrained_decoding` text in the field of that name, spelled as the patch
 spells it (`requested` and `always` are the policies a gateway accepts),
 where the gateway reads them; each stays in the server args. Epochs or peer
-endpoints stated as a text (an entry of the library's `Config::server_args`
-is always one) enter the scheduler map as a list where the text is a JSON
-array of strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any
-other text stays a text there, and the gateway makes no label of it. The
+endpoints stated as a text (`--server-arg <key>=<value>`, repeated for more,
+and an entry of the library's `Config::server_args` always state one) enter
+the scheduler map as a list where the text is a JSON array of strings
+(`["epoch-a","epoch-b"]`), the kind the gateway reads; any other text stays a
+text there, and the gateway makes no label of it. The
 encode role (`--worker-type encode`) is the TokenSpeed, vLLM and SGLang
 wires'. On each of them an admitted request's media count in the admin API's
 `encode_references` by modality (`image`, `video`, `audio`), and
@@ -333,18 +336,19 @@ from `--kv-tokens`/`--kv-blocks` after `--worker-kv-tokens`, and
 `num_gpu_blocks` from the engine's block pool, or `0` when KV capacity is `0`),
 in both canned and realistic modes. In realistic mode, the first output of each
 request served by the engine carries `prefill_stats` (`num_prompt_tokens`,
-`num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens
-when prefill completed, or `0` on a pre-token abort or error); subsequent
-outputs omit it, and a canned rank sends none outside a scripted answer. A
-scripted answer reports `prefill_stats` on its first output by the same rule:
+`num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens),
+except that a terminal output with no preceding token that ends with `Abort` or
+`Error` omits `prefill_stats` (matching vLLM's engine core); subsequent outputs
+omit it, and a canned rank sends none outside a scripted answer. A scripted
+answer reports `prefill_stats` on its first output by the same rule:
 `num_prompt_tokens` from `"prompt_tokens"` or the request prompt,
 `num_cached_tokens` from `"cached_tokens"`, and `num_computed_tokens` as the
-saturating difference (or `0` when it has no output tokens and finishes with
-`abort` or `error`). A realistic ZMQ rank (including a prefill rank under
-`--prefill-engine true`) keys its prefix cache by the request's `cache_salt` as
-opaque bytes and stamps it on stored KV events; no salt and an empty salt share
-the unsalted cache, and `POST /admin/truth/{worker}` queries the unsalted
-cache.
+saturating difference, and omits `prefill_stats` when it has no output tokens
+and finishes with `abort` or `error`. A realistic ZMQ rank (including a prefill
+rank under `--prefill-engine true`) keys its prefix cache by the request's
+`cache_salt` as opaque bytes and stamps it on stored KV events; no salt and an
+empty salt share the unsalted cache, and `POST /admin/truth/{worker}` queries
+the unsalted cache.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -362,15 +366,29 @@ unknown, already-finished, and repeated ids); a terminal that left before the
 abort stays the only one. Engine-decided aborts (an `Add` refused during
 shutdown, or an internal `Engine::abort`) still publish one `Abort` terminal
 output. Scheduler-driven terminal batches (normal finishes on realistic, canned,
-and prefill short-circuit ranks, and scripted answers ending with `stop`,
+and prefill short-circuit ranks, `after_tokens` / `finish=error` cuts on a
+realistic rank, and scripted answers ending with `stop`,
 `length`, or `error`) carry `EngineCoreOutputs.finished_requests` only when the
 startup handshake named a `coordinator_output` without
 `data_parallel_external_lb: true`, matching vLLM's `include_finished_set` rule
 (so this repository's default frontend handshake omits the field).
 Engine-decided finishes outside a scheduler step (an `Add` refused while
-stopping, a script error on `Add`, an internal `Engine::abort`, or a scripted
+stopping, a script error on `Add`, a pre-engine `fail` status fault, an
+internal `Engine::abort`, or a scripted
 `abort`) always carry `finished_requests`, matching vLLM's
-`_send_finish_outputs_to_client`. A rank waits for the frontend to
+`_send_finish_outputs_to_client`. A realistic regular or decode rank honors
+`POST /admin/fault/zmq:<index>/fail` for unscripted requests (see [Fault
+hooks](#fault-hooks)): `stall_ms` holds the request without blocking other
+requests and is cancelled silently by a frontend `Abort`; a status without
+`after_tokens` skips the engine and sends one empty `Error` batch carrying
+`finished_requests`; `after_tokens=K` and `finish=error` lower the request's engine token limit to
+`K + 1` when it asks for more, so the engine runs it for `K + 1` tokens and ends it at
+that limit (never computing or caching beyond token `K + 1`), while the wire
+forwards `K` tokens and replaces the finish with one empty `Error` terminal
+carrying `finished_requests` under `include_finished_set` (both give the same
+wire frames). Known limits: prefill ranks do not read `fail`, and
+structured `RequestError` causes (`validation_error`, `engine_paused`) and the
+raw `ENGINE_CORE_DEAD` frame are not emitted. A rank waits for the frontend to
 bind its handshake endpoint in three rounds of 30 s, each round it misses
 logged (a gateway binds the handshake of a worker it was started with at that
 worker's first health probe, up to one check interval after its own start),
@@ -851,7 +869,7 @@ path has no engine to hook.
 | `POST /admin/fault/{worker}/restart-publisher` | the publisher restarts: gRPC sequence numbers start over at 1 and the ZMQ sequence at 0, the replay buffers are emptied, the cache is kept (no `AllBlocksCleared`); `generation` increments; until the rank publishes again, a new gRPC subscription first gets an empty batch at sequence 0 with the rank's new `publisher_incarnation`; a resume carrying the old one is refused with `OUT_OF_RANGE` |
 | `POST /admin/fault/{worker}/pause` | the engine freezes after its current pass: no passes, no tokens, no events; requests queue (and count as waiting); health and `GetLoads` keep answering. On a gRPC worker that runs an engine a scripted answer waits too: it is taken from the queue when it arrives and sent at the resume, and a pause of any one rank holds every scripted answer of the worker. An HTTP or ZMQ worker sends its scripted answer as before |
 | `POST /admin/fault/{worker}/resume` | the engine runs again |
-| `POST /admin/fault/{worker}/fail?status=S[&count=N\|&secs=T][&after_tokens=K][&stall_ms=M][&finish=error]` | the worker answers status S (400-599) instead of serving: the next N requests, every request for T seconds, or every request until cleared; an HTTP worker answers the status with `{"error": {"message": "injected", "type": "fault"}}`, a gRPC worker the status code the gateway maps back to it (429 `resource_exhausted`, 500 `internal`, 502/503 `unavailable`, 504 `deadline_exceeded`). Before admission, so the request never counts as served and leaves no record. With `after_tokens=K` the request is admitted and served for K tokens, then the stream is cut with S (the gRPC trailer; an HTTP body that ends without its finish frame): the non-retryable case, for a duplication check (a non-streaming HTTP request is answered with S after K tokens instead, which the gateway may retry: the duplicated-work case). On the gRPC worker 408 reads back at the gateway as 504 and 502 as 503 (both retryable), 499 as 502 (`cancelled`, retryable), any other 4xx as 400. `finish=error` ends the stream the way an engine that failed the request does, with no status needed: a gRPC worker sends a `Complete` whose finish reason is `error` after K tokens (0 when `after_tokens` is unset), the shape the gateway turns into a stream error for the client; an HTTP worker, whose wire has no such frame, cuts with 500 instead. `stall_ms=M` holds the request M ms first; `status=0&stall_ms=M` stalls and then serves. `status=0` alone clears |
+| `POST /admin/fault/{worker}/fail?status=S[&count=N\|&secs=T][&after_tokens=K][&stall_ms=M][&finish=error]` | the worker answers status S (400-599) instead of serving: the next N requests, every request for T seconds, or every request until cleared; an HTTP worker answers the status with `{"error": {"message": "injected", "type": "fault"}}`, a gRPC worker the status code the gateway maps back to it (429 `resource_exhausted`, 500 `internal`, 502/503 `unavailable`, 504 `deadline_exceeded`), and a realistic regular or decode ZMQ rank sends one token-less `Error` batch with no error cause and `finished_requests` naming the request (the ZMQ wire carries no status number; the gateway maps a bare `Error` finish to HTTP 500 `worker_stream_failed` or an SSE `stream_error` followed by `[DONE]`). Before admission, so the request never counts as served and leaves no record. With `after_tokens=K` the request is admitted and served for K tokens, then the stream is cut with S (the gRPC trailer; an HTTP body that ends without its finish frame; on ZMQ, the rank lowers the request's engine token limit to `K + 1` when it asks for more, so the engine runs it for `K + 1` tokens and ends it as a request that reached its limit, while the wire sends `K` tokens and one token-less `Error` batch whose `finished_requests` follows `include_finished_set`, identical to `finish=error`): the non-retryable case, for a duplication check (a non-streaming HTTP request is answered with S after K tokens instead, which the gateway may retry: the duplicated-work case). On the gRPC worker 408 reads back at the gateway as 504 and 502 as 503 (both retryable), 499 as 502 (`cancelled`, retryable), any other 4xx as 400. `finish=error` ends the stream the way an engine that failed the request does, with no status needed: a gRPC worker sends a `Complete` whose finish reason is `error` after K tokens (0 when `after_tokens` is unset), a ZMQ rank sends the same token-less `Error` terminal as `after_tokens=K`, the shape the gateway turns into a stream error for the client; an HTTP worker, whose wire has no such frame, cuts with 500 instead. `stall_ms=M` holds the request M ms first (on ZMQ, without blocking other requests, and a frontend `Abort` cancels it silently before admission); `status=0&stall_ms=M` stalls and then serves. `status=0` alone clears. Known ZMQ limits: prefill ranks ignore `fail`, and structured `RequestError` causes (`validation_error`, `engine_paused`) and `ENGINE_CORE_DEAD` are not emitted |
 | `POST /admin/fault/{worker}/load-fail?status=S` | every load poll of the worker is answered with status S (400-599) instead of a report, until `status=0`: `/v1/loads` answers S with the `fail` hook's body, `GetLoads` the status code the `fail` hook maps S to (501 `unimplemented`, a worker that does not implement the call; 502/503 `unavailable`; 422 the code alone, with no constraint trailer). A data-parallel rank under the hook has no row in the worker's answer, and a poll the hook leaves with no row is answered with S. The requests are served, and what the worker pushes (the load record, a ZMQ rank's scheduler stats) is no poll and keeps flowing: a worker whose load call fails or is missing, and once cleared one that reports again. A gateway's load monitor takes a `/v1/loads` answered 404, 405 or 501 as a route the worker does not have and asks it no more until the worker leaves the ready state, is replaced or is removed: 503 is the status for a poll that is to come back |
 | `POST /admin/fault/{worker}/load-mute?on=true\|false` | while `on=true` the worker pushes no load report: a batch of its KV events goes out without a load record (its sequence still counts as the rank's last), no `load_only` batch of it is sent on an event stream or on a `loads_only` subscription, and a ZMQ rank's request outputs carry no scheduler stats (a rank that sends in steps, `--zmq-step-ms`, may still send the stats it took before the hook was set with the step under way). Its load polls (`/v1/loads`, `GetLoads`) are answered and its requests are served: a worker whose pushed reports stop, so that the last one a gateway holds ages. An HTTP worker pushes none and the hook changes nothing there. `on=false` and the worker reports as before, on the batches that carry a report: its next batch of events, its next `load_only` batch once the record moved from the last one sent or the rank's heartbeat is due, and a ZMQ rank's next request output that carries stats |
 | `GET /admin/fault/{worker}` | the hooks' current state (pending drops, delay, restarts, paused, generation, the request fault and its counts) |
@@ -925,11 +943,11 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   none armed a prompt the engine aborts ends with `abort`. On ZMQ the rank
   skips any queued script and ends the request with one terminal output
   carrying no tokens, `Stop` where the engine reached its zero-token limit
-  (`Abort` or `Error` unchanged), `prefill_stats`, the scheduling events,
-  and `scheduler_stats`; without the flag it short-circuits without the
-  engine. The flag needs `--engine realistic` and `--worker-type
-  prefill` on gRPC workers or ZMQ ranks: an HTTP worker in the prefill role
-  answers without the engine.
+  (`Abort` or `Error` unchanged), `prefill_stats` (omitted on `Abort` or
+  `Error`), the scheduling events, and `scheduler_stats`; without the flag it
+  short-circuits without the engine. The flag needs `--engine realistic` and
+  `--worker-type prefill` on gRPC workers or ZMQ ranks: an HTTP worker in the
+  prefill role answers without the engine.
 - A **decode** worker generates as a regular worker (canned, realistic or
   scripted: the answers a test states go to the decode side) and advertises
   `disaggregation_mode: decode`.
@@ -1073,9 +1091,10 @@ an empty list among them, stream a `Chunk` of no ids each and leave the
 output to the `Complete`) and ends with the `Complete`
 (`output_ids`, `finish_reason`, `matched_stop`, `cached_tokens`,
 `output_logprobs` when `return_logprob` is set), or with the `status` of an
-answer that states one; a ZMQ rank
-pushes one `EngineCoreOutputs` batch per frame, the prompt's prefill stats
-on the first, the finish reason and `stop_reason` on the last; an HTTP worker
+answer that states one; a ZMQ rank pushes one `EngineCoreOutputs` batch per
+frame, the prompt's prefill stats on the first (none on an answer of no tokens
+that finishes with `abort` or `error`), the finish reason and `stop_reason` on
+the last; an HTTP worker
 answers `/v1/chat/completions`, `/v1/completions`, `/generate` and `/v1/messages` with the
 `output_text` pieces (on chat and text completions: one SSE frame per
 `chunk_tokens` pieces, the finish frame with `matched_stop`, under

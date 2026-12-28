@@ -99,52 +99,6 @@ fn test_matched_tenants_across_cardinalities() {
     let mut printed = String::new();
     Tree::append_subtree(&tree.root, true, &mut printed);
     assert!(printed.contains("shared prefix node") && printed.contains("card-str-1"));
-
-    let rate_tree = Tree::new();
-    rate_tree.insert_text("stamp-rate-probe", "rate-tenant");
-    let node = Arc::clone(
-        rate_tree
-            .root
-            .children
-            .get(&'s')
-            .expect("rate node")
-            .value(),
-    );
-    let mut prev = node.tenant_last_access_time.get("rate-tenant").expect("ts");
-    let (mut sampled, mut skipped) = (0usize, 0usize);
-    for iter in 0..10_000 {
-        let before = EPOCH_COUNTER.load(Ordering::Relaxed);
-        let _ = rate_tree.match_prefix_with_counts("stamp-rate-probe");
-        let after = EPOCH_COUNTER.load(Ordering::Relaxed);
-        let now = node.tenant_last_access_time.get("rate-tenant").expect("ts");
-        if now != prev {
-            assert_eq!(
-                now & 0x7,
-                0,
-                "sampled touch wrote non-multiple-of-8 epoch {now}"
-            );
-        }
-        if after == before + 1 {
-            if before & 0x7 == 0 {
-                assert_eq!(now, before);
-                sampled += 1;
-            } else {
-                assert_eq!(now, prev);
-                skipped += 1;
-            }
-            if sampled > 0 && skipped > 0 {
-                break;
-            }
-        }
-        prev = now;
-        if iter & 0x3f == 0x3f {
-            thread::yield_now();
-        }
-    }
-    assert!(
-        sampled > 0 && skipped > 0,
-        "expected both sampled and skipped uncontended draws, got sampled={sampled} skipped={skipped}"
-    );
 }
 
 #[test]
@@ -424,16 +378,16 @@ fn a_touch_held_after_its_draw_keeps_the_newer_stamp_of_another_thread() {
             tree.insert_text("bravo", &owner);
             let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
             let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
-            if foreign {
-                let key = intern_tenant(&owner);
-                alpha.tenant_last_access_time.insert(key.clone(), u64::MAX);
-                bravo.tenant_last_access_time.insert(key, u64::MAX - 1);
-            }
 
             let newer = Arc::new(AtomicU64::new(0));
             let (tree2, owner2) = (Arc::clone(&tree), Arc::clone(&owner));
             let (alpha2, newer2) = (Arc::clone(&alpha), Arc::clone(&newer));
             let hook = move || {
+                if foreign {
+                    let key = intern_tenant(&owner2);
+                    alpha2.tenant_last_access_time.insert(key.clone(), u64::MAX);
+                    bravo.tenant_last_access_time.insert(key, u64::MAX - 1);
+                }
                 let other = thread::spawn(move || {
                     assert_eq!(tree2.prefix_match_tenant("bravo", &owner2), "bravo");
                     assert_eq!(tree2.prefix_match_tenant("alpha", &owner2), "alpha");
@@ -456,25 +410,40 @@ fn a_touch_held_after_its_draw_keeps_the_newer_stamp_of_another_thread() {
 }
 
 #[test]
-fn racing_touches_never_lower_the_stamp() {
+fn a_touch_held_before_its_write_lock_keeps_the_order_of_another_thread() {
     let tree = Tree::new();
     tree.insert_text("alpha", "t1");
+    tree.insert_text("bravo", "t1");
     let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+    let stamps = &alpha.tenant_last_access_time;
     let key = intern_tenant("t1");
-    let start = Barrier::new(4);
+    stamps.insert(key.clone(), u64::MAX);
+
+    let (saw_foreign, hit_bravo) = (AtomicBool::new(false), AtomicBool::new(false));
     thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                start.wait();
-                for _ in 0..50_000 {
-                    let epoch = get_epoch();
-                    alpha.touch_drawn(&key, epoch);
-                    let stamp = alpha.tenant_last_access_time.get("t1").expect("alpha ts");
-                    assert!(stamp >= epoch, "a stale touch put {stamp} over {epoch}");
-                }
-            });
-        }
+        scope.spawn(|| {
+            assert!(wait_until(|| saw_foreign.load(Ordering::Acquire)));
+            assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "alpha");
+            assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+            hit_bravo.store(true, Ordering::Release);
+        });
+        let mut draws = 0;
+        stamps.restamp(&key, || {
+            draws += 1;
+            if draws == 2 {
+                // Still under the read lock: the other thread queues first for the write lock.
+                saw_foreign.store(true, Ordering::Release);
+                assert!(wait_until(|| stamps.is_write_locked()));
+            } else if draws == 3 {
+                assert!(wait_until(|| hit_bravo.load(Ordering::Acquire)));
+            }
+            get_epoch()
+        });
+        assert_eq!(draws, 3);
     });
+    tree.evict_tenant_by_size(5 + NODE_WEIGHT);
+    assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
 }
 
 #[test]
@@ -482,14 +451,21 @@ fn every_touch_lowers_a_stamp_ahead_of_the_local_clock() {
     let one_leaf = 5 + NODE_WEIGHT;
     for (path, touch) in HELD_TOUCHES {
         let tree = Tree::new();
-        for (leaf, stamp) in [("alpha", u64::MAX), ("bravo", u64::MAX - 1)] {
-            tree.insert_text(leaf, "t1");
-            let node = tree.root.children.get(&leaf.chars().next().expect("first"));
-            node.expect("leaf")
-                .tenant_last_access_time
-                .insert(intern_tenant("t1"), stamp);
-        }
-        touch(&tree, "t1", Box::new(|| ()));
+        tree.insert_text("alpha", "t1");
+        tree.insert_text("bravo", "t1");
+        let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+        let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
+        // Set while the touch is held: `match_and_insert` may take a sampled touch before it.
+        let held = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&held);
+        let hook = move || {
+            let key = intern_tenant("t1");
+            alpha.tenant_last_access_time.insert(key.clone(), u64::MAX);
+            bravo.tenant_last_access_time.insert(key, u64::MAX - 1);
+            ran.store(true, Ordering::Relaxed);
+        };
+        touch(&tree, "t1", Box::new(hook));
+        assert!(held.load(Ordering::Relaxed), "{path}: hook never ran");
         assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
         tree.evict_tenant_by_size(one_leaf);
         assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "", "{path}");

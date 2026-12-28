@@ -1141,7 +1141,7 @@ These calls belong to a host's own code, not to a spec.
 
 - It joins the worker to those groups as it numbers it (`PeerGroups::join`).
   It joins it again when the worker's status or its labels change, and after an edit of the spec.
-  It takes the worker out ahead of its number being taken back (`PeerGroups::leave`).
+  It takes the worker out as it takes its number back (`PeerGroups::leave`).
 
 **A session id the engine issues.**
 

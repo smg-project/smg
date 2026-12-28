@@ -143,6 +143,7 @@ impl Hasher for TenantHasher {
 pub(super) type TenantHashBuilder = BuildHasherDefault<TenantHasher>;
 
 const TENANT_MAP_INITIAL_CAPACITY: usize = 4;
+const TENANT_MAP_MIN_SHRINK_CAPACITY: usize = 14;
 
 pub(super) struct InlineEntry {
     key: TenantKey,
@@ -307,13 +308,15 @@ impl NodeTenants {
 
     /// [`Self::restamp`] with an `epoch` drawn before the call as its first draw. Inlines only the
     /// common case: no newer stamp, and none that lands between the load and the exchange.
-    #[inline]
-    pub(super) fn restamp_drawn(&self, key: &TenantKey, epoch: u64, next: fn() -> u64) {
+    #[inline(always)]
+    pub(super) fn restamp_drawn(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
         let entries = self.entries.read();
         let Some(stamp) = entries.get(key) else {
             return;
         };
         let seen = stamp.load(Ordering::Relaxed);
+        #[cfg(test)]
+        tests::touch_order_tests::before_exchange();
         if seen <= epoch
             && stamp
                 .compare_exchange(seen, epoch, Ordering::Relaxed, Ordering::Relaxed)
@@ -327,15 +330,16 @@ impl NodeTenants {
 
     #[cold]
     #[inline(never)]
-    fn restamp_contended(&self, key: &TenantKey, epoch: u64, next: fn() -> u64) {
+    fn restamp_contended(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
         let mut drawn = Some(epoch);
-        self.restamp(key, || drawn.take().unwrap_or_else(next));
+        self.restamp(key, || drawn.take().unwrap_or_else(&next));
     }
 
     /// Stamps `key` with `next` under the read lock; drops to the write lock only to lower a
     /// foreign stamp ahead of the local clock. When `seen > draw`, a second `next()` distinguishes
     /// a foreign stamp (`seen >= second`) from a concurrent local writer (`seen < second`);
-    /// drawing again under `write()` prevents ABA and stale-epoch regressions.
+    /// drawing again under `write()` prevents ABA and stale-epoch regressions. Every local stamp is
+    /// older than that draw, so `fetch_min` lowers a foreign one and nothing else.
     pub(super) fn restamp(&self, key: &TenantKey, mut next: impl FnMut() -> u64) {
         let is_foreign = self.entries.read().get(key).is_some_and(|stamp| {
             let draw = next();
@@ -344,7 +348,7 @@ impl NodeTenants {
         });
         if is_foreign {
             if let Some(stamp) = self.entries.write().get(key) {
-                stamp.store(next(), Ordering::Relaxed);
+                stamp.fetch_min(next(), Ordering::Relaxed);
             }
         }
     }
@@ -428,6 +432,10 @@ impl NodeTenants {
                         },
                     );
                     *guard = TenantEntries::Inline(surviving);
+                } else {
+                    // Halves a table under 25% load. `shrink_to` compares bucket counts, whereas
+                    // `capacity()` leaves out the slots that removals turned into tombstones.
+                    map.shrink_to((2 * (map.len() + 1)).max(TENANT_MAP_MIN_SHRINK_CAPACITY));
                 }
                 removed
             }
@@ -484,6 +492,23 @@ impl NodeTenants {
             ),
         };
         single.into_iter().chain(many)
+    }
+
+    /// Every stamp by tenant name, in one buffer sorted in place after the lock is released.
+    pub(super) fn snapshot_sorted(&self) -> Vec<(TenantId, u64)> {
+        let mut entries = match &*self.entries.read() {
+            TenantEntries::Inline(None) => Vec::new(),
+            TenantEntries::Inline(Some(entry)) => vec![(
+                Arc::clone(&entry.key),
+                entry.timestamp.load(Ordering::Relaxed),
+            )],
+            TenantEntries::Many(map) => map
+                .iter()
+                .map(|(key, stamp)| (Arc::clone(key), stamp.load(Ordering::Relaxed)))
+                .collect(),
+        };
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        entries
     }
 
     pub(super) fn for_each_key_mut(&mut self, mut visit: impl FnMut(&TenantKey)) {
