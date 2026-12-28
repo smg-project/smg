@@ -245,6 +245,10 @@ fn deinterleave_rgb_to_planes_by_table(
     });
 }
 
+/// Minimum pixels per pool task for AVX2 RGB-to-f32 deinterleave (~6 MiB output/task), keeping
+/// sub-millisecond 336x336/672x672 tile passes serial.
+pub(super) const DEINTERLEAVE_MIN_PIXELS_PER_TASK: usize = 1 << 19;
+
 fn deinterleave_banded<K>(
     rgb: &[u8],
     r_plane: &mut [f32],
@@ -259,7 +263,7 @@ fn deinterleave_banded<K>(
     debug_assert_eq!(pixels, b_plane.len());
     debug_assert!(rgb.len() >= pixels * 3);
 
-    let nthreads = par_threads(pixels * 3 * 4, pixels);
+    let nthreads = task_count(pixels * 3 * 4, pixels, DEINTERLEAVE_MIN_PIXELS_PER_TASK);
     if nthreads <= 1 {
         kernel(rgb, r_plane, g_plane, b_plane);
         return;
@@ -6998,6 +7002,19 @@ impl<const C: usize> BandedPasses<'_, C> {
     }
 }
 
+/// Reference tap count (4-tap bicubic) for scaling two-pass PIL resize work against the pool floor.
+pub(super) const PIL_RESAMPLE_REF_TAPS: usize = 4;
+
+/// Whole (floor) average taps per output pixel across both axes.
+fn pil_avg_taps(width: &FixedKernel, out_w: usize, height: &FixedKernel, out_h: usize) -> usize {
+    (width.taps.values.len() / out_w.max(1)).max(height.taps.values.len() / out_h.max(1))
+}
+
+pub(super) fn pil_both_work_bytes(src_len: usize, out_len: usize, avg_taps: usize) -> usize {
+    let mean_bytes = src_len.saturating_add(out_len) / 2;
+    mean_bytes.saturating_mul(avg_taps.min(PIL_RESAMPLE_REF_TAPS)) / PIL_RESAMPLE_REF_TAPS
+}
+
 /// The width pass runs first and rounds to bytes before the height pass, as Pillow and torch do.
 fn pil_resample_both_into<const C: usize>(
     src: &[u8],
@@ -7019,7 +7036,8 @@ fn pil_resample_both_into<const C: usize>(
         band_bytes,
         buffers,
     };
-    let tasks = par_threads(out.len(), out_h);
+    let avg_taps = pil_avg_taps(width, out_w, height, out_h);
+    let tasks = par_threads(pil_both_work_bytes(src.len(), out.len(), avg_taps), out_h);
     if tasks <= 1 {
         passes.rows(0, out, mid);
         return;
@@ -14177,15 +14195,38 @@ mod tests {
                     check::<1>(&gradient_grey(in_w, in_h, seed), case, kernel, &what);
                 }
             }
-            let pooled = (640, 480, 512, 384);
-            assert!(pooled.2 * pooled.3 * 3 >= 1 << 19);
-            let what = format!("{quantization:?} Bicubic: 640x480 -> 512x384");
-            let data = gradient_rgb(pooled.0, pooled.1, 7);
+            use crate::vision::execution::PARALLEL_MIN_BYTES;
+
+            let serial_below_floor = (640, 480, 512, 384);
+            assert!(
+                pil_both_work_bytes(
+                    serial_below_floor.0 * serial_below_floor.1 * 3,
+                    serial_below_floor.2 * serial_below_floor.3 * 3,
+                    PIL_RESAMPLE_REF_TAPS,
+                ) < PARALLEL_MIN_BYTES
+            );
+            let serial_data = gradient_rgb(serial_below_floor.0, serial_below_floor.1, 7);
             check::<3>(
-                &data,
+                &serial_data,
+                serial_below_floor,
+                (PilResizeFilter::Bicubic, quantization),
+                &format!("{quantization:?} Bicubic serial below floor: 640x480 -> 512x384"),
+            );
+
+            let pooled = (1024, 768, 960, 720);
+            assert!(
+                pil_both_work_bytes(
+                    pooled.0 * pooled.1 * 3,
+                    pooled.2 * pooled.3 * 3,
+                    PIL_RESAMPLE_REF_TAPS,
+                ) >= PARALLEL_MIN_BYTES
+            );
+            let pooled_data = gradient_rgb(pooled.0, pooled.1, 11);
+            check::<3>(
+                &pooled_data,
                 pooled,
                 (PilResizeFilter::Bicubic, quantization),
-                &what,
+                &format!("{quantization:?} Bicubic pooled: 1024x768 -> 960x720"),
             );
         }
     }
@@ -15098,6 +15139,29 @@ mod tests {
                     _ => panic!("unexpected channel count {c}"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pil_avg_taps_pins_filter_scaling_on_real_kernels() {
+        use crate::vision::execution::PARALLEL_MIN_BYTES;
+
+        let cases = [
+            (640, 480, 1344, 1008, PilResizeFilter::Bilinear, 1, false),
+            (512, 512, 896, 896, PilResizeFilter::Bicubic, 3, false),
+            (960, 720, 1440, 1080, PilResizeFilter::Bicubic, 3, true),
+            (1024, 768, 1008, 756, PilResizeFilter::Bilinear, 2, false),
+            (1920, 1080, 1344, 756, PilResizeFilter::Bilinear, 2, true),
+            (1024, 768, 896, 896, PilResizeFilter::Bicubic, 4, true),
+            (1024, 768, 672, 672, PilResizeFilter::Bicubic, 6, false),
+        ];
+        for (in_w, in_h, out_w, out_h, filter, want_taps, splits) in cases {
+            let wk = FixedKernel::new(in_w, out_w, filter, KernelQuantization::Pillow);
+            let hk = FixedKernel::new(in_h, out_h, filter, KernelQuantization::Pillow);
+            let taps = pil_avg_taps(&wk, out_w, &hk, out_h);
+            assert_eq!(taps, want_taps);
+            let work = pil_both_work_bytes(in_w * in_h * 3, out_w * out_h * 3, taps);
+            assert_eq!(work >= PARALLEL_MIN_BYTES, splits);
         }
     }
 

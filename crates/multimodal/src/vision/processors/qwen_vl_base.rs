@@ -13,7 +13,7 @@ use crate::{
     pixel_convert::{F16Formula, F16FormulaVerdict, StripWriter, WireWriter},
     types::RgbFrameRef,
     vision::{
-        execution::{scope as parallel_scope, task_count},
+        execution::{scope as parallel_scope, task_count, task_count_above},
         preprocessor_config::PreProcessorConfig,
         processor::{
             reserve_video_buffer, ModelSpecificValue, PreprocessedEncoderInputs, VideoBuffer,
@@ -21,7 +21,7 @@ use crate::{
         },
         rgb_runs,
         transforms::{
-            buffer_over_decoder_limit, par_threads, pil_to_filter, resize, resize_bicubic_torch_aa,
+            buffer_over_decoder_limit, pil_to_filter, resize, resize_bicubic_torch_aa,
             resize_bicubic_torch_aa_pooled, resize_bicubic_torch_aa_rgb, resize_rgb_bytes,
             rgb_bytes, round_half_to_even, ClipBicubic, ClipResizeScratch, TransformError,
             TENSOR_PIXEL_BYTES,
@@ -350,13 +350,23 @@ macro_rules! with_split {
     };
 }
 
+/// Measured wire crossover: 512 and 640 px stay serial, 768 px and up split at grain 32.
+pub(in crate::vision) const PATCH_BLOCKS_SPLIT_MIN_BYTES: usize = 5 << 20;
+/// Fine grain above the byte gate so >= 256 blocks fill all 8 threads without a two-task valley.
+pub(in crate::vision) const PATCH_BLOCKS_GRAIN: usize = 32;
+
 fn dispatch_patch_blocks<T: Send + Sync>(
     region: &mut [T],
     n_blocks: usize,
     block_out: usize,
     write_blocks: impl Fn(usize, &mut [T]) + Sync,
 ) {
-    let nthreads = par_threads(size_of_val(region), n_blocks);
+    let nthreads = task_count_above(
+        PATCH_BLOCKS_SPLIT_MIN_BYTES,
+        size_of_val(region),
+        n_blocks,
+        PATCH_BLOCKS_GRAIN,
+    );
     if nthreads <= 1 {
         write_blocks(0, region);
         return;
