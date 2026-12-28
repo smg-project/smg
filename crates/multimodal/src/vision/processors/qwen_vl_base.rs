@@ -6,7 +6,7 @@ use ndarray::Array2;
 use ndarray::Array3;
 
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-use crate::pixel_convert::VerifiedBf16Affine;
+use crate::pixel_convert::{F32Formula, VerifiedBf16Affine};
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
@@ -357,6 +357,17 @@ fn dispatch_patch_blocks<T: Send + Sync>(
     write_blocks: impl Fn(usize, &mut [T]) + Sync,
 ) {
     let nthreads = par_threads(size_of_val(region), n_blocks);
+    dispatch_patch_blocks_with_threads(region, n_blocks, block_out, nthreads, write_blocks);
+}
+
+#[inline(always)]
+fn dispatch_patch_blocks_with_threads<T: Send + Sync>(
+    region: &mut [T],
+    n_blocks: usize,
+    block_out: usize,
+    nthreads: usize,
+    write_blocks: impl Fn(usize, &mut [T]) + Sync,
+) {
     if nthreads <= 1 {
         write_blocks(0, region);
         return;
@@ -376,6 +387,48 @@ fn dispatch_patch_blocks<T: Send + Sync>(
             block_start += blocks;
         }
     });
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+fn dispatch_fused_patch_grid(
+    output: &mut [u8],
+    n_blocks: usize,
+    block_bytes: usize,
+    write_band: impl Fn(usize, &mut [u8]) -> bool + Sync,
+) -> bool {
+    let nthreads = par_threads(output.len(), n_blocks);
+    dispatch_fused_patch_grid_with_threads(output, n_blocks, block_bytes, nthreads, write_band)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn dispatch_fused_patch_grid_with_threads(
+    output: &mut [u8],
+    n_blocks: usize,
+    block_bytes: usize,
+    nthreads: usize,
+    write_band: impl Fn(usize, &mut [u8]) -> bool + Sync,
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::pixel_convert::avx2;
+
+    if !avx2::detected() {
+        return false;
+    }
+    let all_wrote = AtomicBool::new(true);
+    dispatch_patch_blocks_with_threads(
+        output,
+        n_blocks,
+        block_bytes,
+        nthreads,
+        |block_start, band| {
+            if !write_band(block_start, band) {
+                all_wrote.store(false, Ordering::Relaxed);
+            }
+        },
+    );
+    all_wrote.load(Ordering::Relaxed)
 }
 
 fn resize_rgb_frame_to_raw(
@@ -1764,50 +1817,83 @@ impl QwenVLProcessorBase {
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         if temporal_patch_size == 2 && matches!(patch_size, 14 | 16) {
             if let Some(params) = writer.bf16_affine_params() {
-                use std::sync::atomic::{AtomicBool, Ordering};
-
                 use crate::pixel_convert::avx2::write_bf16_affine_patch_grid;
 
                 let twin =
                     writer.uses_bf16_affine_twin(patch_size, temporal_patch_size, output.len());
-                let all_wrote = AtomicBool::new(true);
-                dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
-                    let wrote = match (patch_size, twin) {
-                        // patch = 16 stays off twin stores because 512 B strides regress wall time.
-                        (16, _) => write_bf16_affine_patch_grid::<16, 2, false>(
+                let wrote = dispatch_fused_patch_grid(
+                    output,
+                    n_blocks,
+                    block_bytes,
+                    |block_start, band| {
+                        match (patch_size, twin) {
+                            // patch = 16 stays off twin stores: 512 B strides regress wall time.
+                            (16, _) => write_bf16_affine_patch_grid::<16, 2, false>(
+                                raw,
+                                width,
+                                merge_size,
+                                pc_blocks,
+                                block_start,
+                                band,
+                                params,
+                            ),
+                            (14, true) => write_bf16_affine_patch_grid::<14, 2, true>(
+                                raw,
+                                width,
+                                merge_size,
+                                pc_blocks,
+                                block_start,
+                                band,
+                                params,
+                            ),
+                            (14, false) => write_bf16_affine_patch_grid::<14, 2, false>(
+                                raw,
+                                width,
+                                merge_size,
+                                pc_blocks,
+                                block_start,
+                                band,
+                                params,
+                            ),
+                            _ => false,
+                        }
+                    },
+                );
+                if wrote {
+                    return Ok(());
+                }
+            } else if let Some(formula) = writer.f32_formula() {
+                use crate::pixel_convert::avx2::write_f32_patch_grid;
+
+                // Single store stream (write plane 0 then copy plane 1): float32 twin stores
+                // regress wall time on large Qwen wires.
+                let wrote = dispatch_fused_patch_grid(
+                    output,
+                    n_blocks,
+                    block_bytes,
+                    |block_start, band| match patch_size {
+                        16 => write_f32_patch_grid::<16, 2, false>(
                             raw,
                             width,
                             merge_size,
                             pc_blocks,
                             block_start,
                             band,
-                            params,
+                            formula,
                         ),
-                        (14, true) => write_bf16_affine_patch_grid::<14, 2, true>(
+                        14 => write_f32_patch_grid::<14, 2, false>(
                             raw,
                             width,
                             merge_size,
                             pc_blocks,
                             block_start,
                             band,
-                            params,
-                        ),
-                        (14, false) => write_bf16_affine_patch_grid::<14, 2, false>(
-                            raw,
-                            width,
-                            merge_size,
-                            pc_blocks,
-                            block_start,
-                            band,
-                            params,
+                            formula,
                         ),
                         _ => false,
-                    };
-                    if !wrote {
-                        all_wrote.store(false, Ordering::Relaxed);
-                    }
-                });
-                if all_wrote.load(Ordering::Relaxed) {
+                    },
+                );
+                if wrote {
                     return Ok(());
                 }
             }
@@ -1951,6 +2037,10 @@ trait QwenRunWriter: StripWriter {
     fn bf16_affine_params(&self) -> Option<VerifiedBf16Affine> {
         None
     }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    fn f32_formula(&self) -> Option<F32Formula> {
+        None
+    }
     fn uses_bf16_affine_twin(&self, _patch: usize, _temporal: usize, _wire_bytes: usize) -> bool {
         false
     }
@@ -1967,6 +2057,12 @@ impl QwenRunWriter for WireWriter {
     #[inline(always)]
     fn bf16_affine_params(&self) -> Option<VerifiedBf16Affine> {
         WireWriter::bf16_affine_params(self)
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[inline(always)]
+    fn f32_formula(&self) -> Option<F32Formula> {
+        WireWriter::f32_formula(self)
     }
 
     #[inline(always)]
@@ -4170,5 +4266,590 @@ mod layout_tests {
         assert_eq!(first, want);
         assert_eq!(&copies[..8], &want);
         assert_eq!(&copies[8..], &want);
+    }
+
+    #[test]
+    fn qwen_f32_single_stream_fused_matches_reference_across_all_five_configs_and_pins_roads() {
+        use image::{GrayAlphaImage, GrayImage, RgbaImage};
+
+        use crate::{
+            pixel_convert::patch_grid_probe,
+            test_support::{assert_same_bytes, lcg_bytes, lcg_rgb_image},
+            vision::{
+                processors::{Qwen2VLProcessor, Qwen3OmniVisionProcessor, Qwen3VLProcessor},
+                rgb_runs::split_counts,
+                PreProcessorConfig,
+            },
+        };
+
+        let can_dispatch = {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            {
+                use crate::pixel_convert::avx2;
+
+                avx2::detected()
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+            {
+                false
+            }
+        };
+        let expect_hit = usize::from(can_dispatch);
+
+        let qwen2_vl = Qwen2VLProcessor::from_preprocessor_config(
+            &PreProcessorConfig::from_json(
+                r#"{"processor_class":"Qwen2VLProcessor","patch_size":14,"merge_size":2,"temporal_patch_size":2,"min_pixels":3136,"max_pixels":12845056,"image_mean":[0.48145466,0.4578275,0.40821073],"image_std":[0.26862954,0.26130258,0.27577711]}"#,
+            )
+            .unwrap(),
+        );
+        let qwen25_vl = Qwen2VLProcessor::from_preprocessor_config(
+            &PreProcessorConfig::from_json(
+                r#"{"processor_class":"Qwen2_5_VLProcessor","patch_size":14,"merge_size":2,"temporal_patch_size":2,"min_pixels":3136,"max_pixels":12845056,"image_mean":[0.48145466,0.4578275,0.40821073],"image_std":[0.26862954,0.26130258,0.27577711]}"#,
+            )
+            .unwrap(),
+        );
+        let qwen3_vl = Qwen3VLProcessor::from_preprocessor_config(
+            &PreProcessorConfig::from_json(
+                r#"{"processor_class":"Qwen3VLProcessor","patch_size":16,"merge_size":2,"temporal_patch_size":2,"min_pixels":4096,"max_pixels":16777216,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}"#,
+            )
+            .unwrap(),
+        );
+        let qwen3_vl_235b = Qwen3VLProcessor::from_preprocessor_config(
+            &PreProcessorConfig::from_json(
+                r#"{"processor_class":"Qwen3VLProcessor","patch_size":16,"merge_size":2,"temporal_patch_size":2,"min_pixels":65536,"max_pixels":16777216,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}"#,
+            )
+            .unwrap(),
+        );
+        let qwen3_omni = Qwen3OmniVisionProcessor::new();
+
+        let five_configs: &[(&str, &dyn VisionPreProcessor, u32, u32)] = &[
+            ("qwen_vl", &qwen2_vl, 56, 56),
+            ("qwen_vl_b", &qwen25_vl, 84, 56),
+            ("qwen3_vl", &qwen3_vl, 64, 64),
+            ("qwen3_vl_b", &qwen3_vl_235b, 256, 256),
+            ("qwen3_omni", &qwen3_omni, 96, 64),
+        ];
+        for &(name, proc, w, h) in five_configs {
+            for (kind, img) in [
+                ("rgb8", lcg_rgb_image(w, h, w ^ 17)),
+                (
+                    "rgba8",
+                    DynamicImage::ImageRgba8(
+                        RgbaImage::from_raw(w, h, lcg_bytes((w * h * 4) as usize, w ^ 29)).unwrap(),
+                    ),
+                ),
+                (
+                    "luma8",
+                    DynamicImage::ImageLuma8(
+                        GrayImage::from_raw(w, h, lcg_bytes((w * h) as usize, w ^ 43)).unwrap(),
+                    ),
+                ),
+                (
+                    "lumaa8",
+                    DynamicImage::ImageLumaA8(
+                        GrayAlphaImage::from_raw(w, h, lcg_bytes((w * h * 2) as usize, w ^ 59))
+                            .unwrap(),
+                    ),
+                ),
+            ] {
+                let want = proc
+                    .preprocess(&[&img])
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::Float32);
+                let (all_c, twin_c, copy_c, splits, got) = on_caller(|| {
+                    let (start_all, start_tw, start_cp, start_sp) = (
+                        patch_grid_probe::f32_count(),
+                        patch_grid_probe::f32_twin_count(),
+                        patch_grid_probe::f32_copy_count(),
+                        split_counts(),
+                    );
+                    let wire = proc
+                        .preprocess_wire(&[&img], EncoderDtype::Float32)
+                        .unwrap()
+                        .unwrap();
+                    let end_sp = split_counts();
+                    (
+                        patch_grid_probe::f32_count() - start_all,
+                        patch_grid_probe::f32_twin_count() - start_tw,
+                        patch_grid_probe::f32_copy_count() - start_cp,
+                        (end_sp.short - start_sp.short, end_sp.whole - start_sp.whole),
+                        wire.encoder_input.write_as(EncoderDtype::Float32),
+                    )
+                });
+                assert_eq!(
+                    (all_c, twin_c, copy_c),
+                    (expect_hit, 0, expect_hit),
+                    "{name}/{kind}: must take single-stream f32 road (no twin stores)"
+                );
+                if can_dispatch {
+                    assert_eq!(splits, (0, 0), "{name}/{kind}: fused path must not split");
+                }
+                assert_same_bytes(&got, &want, &format!("{name}/{kind} f32 parity"));
+            }
+
+            let odd = lcg_rgb_image(113, 97, w + 7);
+            let want_odd = proc
+                .preprocess(&[&odd])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            let (all_c, twin_c, copy_c, got_odd) = on_caller(|| {
+                let (start_all, start_tw, start_cp) = (
+                    patch_grid_probe::f32_count(),
+                    patch_grid_probe::f32_twin_count(),
+                    patch_grid_probe::f32_copy_count(),
+                );
+                let wire = proc
+                    .preprocess_wire(&[&odd], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap();
+                (
+                    patch_grid_probe::f32_count() - start_all,
+                    patch_grid_probe::f32_twin_count() - start_tw,
+                    patch_grid_probe::f32_copy_count() - start_cp,
+                    wire.encoder_input.write_as(EncoderDtype::Float32),
+                )
+            });
+            assert_eq!(
+                (all_c, twin_c, copy_c),
+                (expect_hit, 0, expect_hit),
+                "{name}/odd"
+            );
+            assert_same_bytes(&got_odd, &want_odd, &format!("{name}/odd f32 parity"));
+        }
+
+        for &(label, proc, patch, big_w, big_h, expect_big_bytes) in &[
+            (
+                "patch14_clip",
+                &*qwen2_vl,
+                14usize,
+                896usize,
+                896usize,
+                19_267_584usize,
+            ),
+            ("patch16_half", &*qwen3_vl, 16, 1024, 1024, 25_165_824),
+        ] {
+            let side = 4 * patch;
+            let mut ramp = vec![0u8; side * side * 3];
+            for px in 0..side * side {
+                ramp[px * 3] = (px & 0xff) as u8;
+                ramp[px * 3 + 1] = ((px.wrapping_mul(3) + 17) & 0xff) as u8;
+                ramp[px * 3 + 2] = ((px.wrapping_mul(7) + 91) & 0xff) as u8;
+            }
+            let ramp_img = DynamicImage::ImageRgb8(
+                RgbImage::from_raw(side as u32, side as u32, ramp).unwrap(),
+            );
+            let writer = WireWriter::new(&proc.transforms.norm, EncoderDtype::Float32).unwrap();
+            let want_ramp = proc
+                .preprocess(&[&ramp_img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            let mut dirty = vec![0xA5u8; want_ramp.len()];
+            let (all_c, twin_c, copy_c) = on_caller(|| {
+                let (start_all, start_tw, start_cp) = (
+                    patch_grid_probe::f32_count(),
+                    patch_grid_probe::f32_twin_count(),
+                    patch_grid_probe::f32_copy_count(),
+                );
+                proc.patchify_image_rgb_wire_with(&ramp_img, 4, 4, &mut dirty, &writer)
+                    .unwrap();
+                (
+                    patch_grid_probe::f32_count() - start_all,
+                    patch_grid_probe::f32_twin_count() - start_tw,
+                    patch_grid_probe::f32_copy_count() - start_cp,
+                )
+            });
+            assert_eq!(
+                (all_c, twin_c, copy_c),
+                (expect_hit, 0, expect_hit),
+                "{label}/ramp"
+            );
+            assert_same_bytes(
+                &dirty,
+                &want_ramp,
+                &format!("{label}/ramp 768-level parity"),
+            );
+
+            let big_img = lcg_rgb_image(big_w as u32, big_h as u32, patch as u32 + 101);
+            let want_big = proc
+                .preprocess(&[&big_img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            assert_eq!(want_big.len(), expect_big_bytes, "{label}/big bytes");
+            let (all_c, twin_c, copy_c, got_big_1t) = on_caller(|| {
+                let (start_all, start_tw, start_cp) = (
+                    patch_grid_probe::f32_count(),
+                    patch_grid_probe::f32_twin_count(),
+                    patch_grid_probe::f32_copy_count(),
+                );
+                let wire = proc
+                    .preprocess_wire(&[&big_img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap();
+                (
+                    patch_grid_probe::f32_count() - start_all,
+                    patch_grid_probe::f32_twin_count() - start_tw,
+                    patch_grid_probe::f32_copy_count() - start_cp,
+                    wire.encoder_input.write_as(EncoderDtype::Float32),
+                )
+            });
+            assert_eq!(
+                (all_c, twin_c, copy_c),
+                (expect_hit, 0, expect_hit),
+                "{label}/big 1t"
+            );
+            assert_same_bytes(&got_big_1t, &want_big, &format!("{label}/big 1t parity"));
+
+            let got_big_pool = proc
+                .preprocess_wire(&[&big_img], EncoderDtype::Float32)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            assert_same_bytes(
+                &got_big_pool,
+                &want_big,
+                &format!("{label}/big pool parity"),
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_f32_fused_declines_for_non_14_16_non_temporal2_table_only_and_without_avx2() {
+        use crate::{
+            pixel_convert::patch_grid_probe,
+            test_support::{assert_same_bytes, lcg_rgb_image},
+            vision::{processors::Qwen2VLProcessor, PreProcessorConfig},
+        };
+
+        for (label, json, w, h) in [
+            (
+                "patch12",
+                r#"{"patch_size":12,"merge_size":2,"temporal_patch_size":2,"min_pixels":576,"max_pixels":1048576}"#,
+                48u32,
+                48u32,
+            ),
+            (
+                "patch18",
+                r#"{"patch_size":18,"merge_size":2,"temporal_patch_size":2,"min_pixels":1296,"max_pixels":1048576}"#,
+                72,
+                72,
+            ),
+            (
+                "temporal1",
+                r#"{"patch_size":14,"merge_size":2,"temporal_patch_size":1,"min_pixels":784,"max_pixels":1048576}"#,
+                56,
+                56,
+            ),
+            (
+                "temporal3",
+                r#"{"patch_size":14,"merge_size":2,"temporal_patch_size":3,"min_pixels":784,"max_pixels":1048576}"#,
+                56,
+                56,
+            ),
+        ] {
+            let cfg = PreProcessorConfig::from_json(json).unwrap();
+            let proc = Qwen2VLProcessor::from_preprocessor_config(&cfg);
+            let img = lcg_rgb_image(w, h, w + 3);
+            let want = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            let (calls, got) = on_caller(|| {
+                let start = patch_grid_probe::f32_count();
+                let wire = proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap();
+                (
+                    patch_grid_probe::f32_count() - start,
+                    wire.encoder_input.write_as(EncoderDtype::Float32),
+                )
+            });
+            assert_eq!(calls, 0, "{label} must decline fused f32 path");
+            assert_same_bytes(&got, &want, &format!("{label} decline parity"));
+        }
+
+        let proc14 = Qwen2VLProcessor::from_preprocessor_config(
+            &PreProcessorConfig::from_json(
+                r#"{"patch_size":14,"merge_size":2,"temporal_patch_size":2,"min_pixels":3136,"max_pixels":12845056}"#,
+            )
+            .unwrap(),
+        );
+        let img56 = lcg_rgb_image(56, 56, 73);
+        let want56 = proc14
+            .preprocess(&[&img56])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+
+        // Quadratic non-affine table so formula execution fails both counter and byte parity.
+        let non_affine_table: [[f32; 256]; 3] = std::array::from_fn(|ch| {
+            std::array::from_fn(|v| ((v * v) as f32 + ch as f32 * 16.0) / 65025.0)
+        });
+        let table_writer = WireWriter::of_table(&non_affine_table, EncoderDtype::Float32).unwrap();
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            use crate::pixel_convert::F32Formula;
+
+            let non_affine_bits = non_affine_table.map(|c| c.map(f32::to_bits));
+            assert!(
+                F32Formula::reproducing(&proc14.transforms.norm, &non_affine_bits).is_none(),
+                "non-affine table must be refused by F32Formula::reproducing"
+            );
+            assert!(
+                table_writer.f32_formula().is_none(),
+                "table-only writer must carry no formula"
+            );
+        }
+        let raw56 = img56.as_rgb8().unwrap().as_raw();
+        let mut want_non_affine = Vec::with_capacity(want56.len());
+        for blk in 0..4usize {
+            let (by, bx) = ((blk / 2) * 28, (blk % 2) * 28);
+            for mh in 0..2usize {
+                for mw in 0..2usize {
+                    for ch in 0..3usize {
+                        for _t in 0..2usize {
+                            for dy in 0..14usize {
+                                for dx in 0..14usize {
+                                    let px = (by + mh * 14 + dy) * 56 + (bx + mw * 14 + dx);
+                                    let val = non_affine_table[ch][usize::from(raw56[px * 3 + ch])];
+                                    want_non_affine.extend_from_slice(&val.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut got_tbl = vec![0xA5u8; want_non_affine.len()];
+        let tbl_calls = on_caller(|| {
+            let start = patch_grid_probe::f32_count();
+            proc14
+                .patchify_image_rgb_wire_with(&img56, 4, 4, &mut got_tbl, &table_writer)
+                .unwrap();
+            patch_grid_probe::f32_count() - start
+        });
+        assert_eq!(
+            tbl_calls, 0,
+            "non-reproducing table writer must decline fused f32 path"
+        );
+        assert_same_bytes(&got_tbl, &want_non_affine, "non-affine table f32 parity");
+
+        // Zero std: scalar and AVX2 both yield +/-inf so `reproducing` accepts, while
+        // `WireWriter::f32_formula` must refuse via `F32Formula::finite_nonzero`.
+        let proc_zero_std = Qwen2VLProcessor::from_preprocessor_config(
+            &PreProcessorConfig::from_json(
+                r#"{"patch_size":14,"merge_size":2,"temporal_patch_size":2,"min_pixels":3136,"max_pixels":12845056,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.0]}"#,
+            )
+            .unwrap(),
+        );
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            use crate::pixel_convert::{avx2, F32Formula};
+
+            let zero_bits = proc_zero_std
+                .transforms
+                .norm
+                .table_f32()
+                .map(|c| c.map(f32::to_bits));
+            let writer_zero =
+                WireWriter::new(&proc_zero_std.transforms.norm, EncoderDtype::Float32).unwrap();
+            assert_eq!(
+                F32Formula::reproducing(&proc_zero_std.transforms.norm, &zero_bits).is_some(),
+                avx2::detected(),
+                "zero-std norm reaches reproducing on AVX2 hosts"
+            );
+            assert!(
+                writer_zero.f32_formula().is_none(),
+                "finite_nonzero must refuse zero divisor after reproducing accepts"
+            );
+        }
+        let want_zero = proc_zero_std
+            .preprocess(&[&img56])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let (zero_calls, got_zero) = on_caller(|| {
+            let start = patch_grid_probe::f32_count();
+            let wire = proc_zero_std
+                .preprocess_wire(&[&img56], EncoderDtype::Float32)
+                .unwrap()
+                .unwrap();
+            (
+                patch_grid_probe::f32_count() - start,
+                wire.encoder_input.write_as(EncoderDtype::Float32),
+            )
+        });
+        assert_eq!(zero_calls, 0, "zero-std norm must decline fused f32 path");
+        assert_same_bytes(&got_zero, &want_zero, "zero-std f32 parity");
+
+        // Doubly-faulty input (wrong image size AND wrong output len) must keep InvalidShape first.
+        let writer = WireWriter::new(&proc14.transforms.norm, EncoderDtype::Float32).unwrap();
+        let mut bad_out = vec![0u8; 16];
+        let err = proc14
+            .patchify_image_rgb_wire_with(&img56, 2, 2, &mut bad_out, &writer)
+            .unwrap_err();
+        assert!(
+            matches!(err, TransformError::InvalidShape { .. }),
+            "expected InvalidShape before output len check, got {err:?}"
+        );
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            use crate::pixel_convert::avx2;
+
+            assert_eq!(
+                writer.f32_formula().is_some(),
+                avx2::detected(),
+                "pre-built writer holds f32 formula whenever AVX2 is detected"
+            );
+
+            let block_bytes = want56.len() / 4;
+            let mut partial = vec![0xA5u8; want56.len()];
+            if avx2::detected() {
+                let wrote_partial =
+                    dispatch_fused_patch_grid(&mut partial, 4, block_bytes, |block_start, band| {
+                        if block_start == 0 {
+                            band[..block_bytes].fill(0x5A);
+                            false
+                        } else {
+                            band.fill(0x5A);
+                            true
+                        }
+                    });
+                assert!(
+                    !wrote_partial,
+                    "partial-write band decline must return false"
+                );
+                assert!(partial[..block_bytes].iter().all(|&b| b == 0x5A));
+                assert!(partial[block_bytes..].iter().all(|&b| b == 0xA5));
+
+                let bands_seen = AtomicUsize::new(0);
+                let declined = AtomicUsize::new(0);
+                let mut two_band_buf = vec![0xA5u8; 4 * 64];
+                let wrote_multi = dispatch_fused_patch_grid_with_threads(
+                    &mut two_band_buf,
+                    4,
+                    64,
+                    2,
+                    |block_start, band| {
+                        bands_seen.fetch_add(1, Ordering::Relaxed);
+                        if block_start == 0 {
+                            band.fill(0x5A);
+                            true
+                        } else {
+                            declined.fetch_add(1, Ordering::Relaxed);
+                            false
+                        }
+                    },
+                );
+                assert_eq!(
+                    bands_seen.load(Ordering::Relaxed),
+                    2,
+                    "two-band dispatch must invoke both band callbacks"
+                );
+                assert_eq!(
+                    declined.load(Ordering::Relaxed),
+                    1,
+                    "declining band callback must run"
+                );
+                assert!(
+                    !wrote_multi,
+                    "two-band dispatch must return false when any band declines"
+                );
+                assert!(
+                    two_band_buf[..128].iter().all(|&b| b == 0x5A),
+                    "writing band must hold its written bytes"
+                );
+                assert!(
+                    two_band_buf[128..].iter().all(|&b| b == 0xA5),
+                    "declining band must leave its bytes untouched"
+                );
+
+                let single_bands_seen = AtomicUsize::new(0);
+                let mut one_band_buf = vec![0xA5u8; 4 * 64];
+                let wrote_single = dispatch_fused_patch_grid_with_threads(
+                    &mut one_band_buf,
+                    4,
+                    64,
+                    1,
+                    |block_start, band| {
+                        single_bands_seen.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(block_start, 0, "single-band dispatch starts at block 0");
+                        band.fill(0x3C);
+                        true
+                    },
+                );
+                assert_eq!(
+                    single_bands_seen.load(Ordering::Relaxed),
+                    1,
+                    "single-band dispatch must invoke one callback"
+                );
+                assert!(
+                    wrote_single,
+                    "single-band dispatch must return true when its band writes"
+                );
+                assert!(
+                    one_band_buf.iter().all(|&b| b == 0x3C),
+                    "single-band dispatch must write every byte"
+                );
+            }
+
+            patch_grid_probe::without_avx2(|| {
+                let called = AtomicBool::new(false);
+                let mut probe_buf = vec![0xA5u8; 64];
+                assert!(
+                    !dispatch_fused_patch_grid(&mut probe_buf, 4, 16, |_, _| {
+                        called.store(true, Ordering::Relaxed);
+                        true
+                    }),
+                    "dispatch_fused_patch_grid must return false without AVX2"
+                );
+                assert!(
+                    !called.load(Ordering::Relaxed),
+                    "dispatch_fused_patch_grid must decline before invoking write_band"
+                );
+
+                // Pre-built writer keeps `Some(formula)`, reaching `dispatch_fused_patch_grid`
+                // and verifying fallback rewrites every byte of the partly-written dirty buffer.
+                let direct_calls = on_caller(|| {
+                    let start = patch_grid_probe::f32_count();
+                    proc14
+                        .patchify_image_rgb_wire_with(&img56, 4, 4, &mut partial, &writer)
+                        .unwrap();
+                    patch_grid_probe::f32_count() - start
+                });
+                assert_eq!(
+                    direct_calls, 0,
+                    "pre-built writer must decline without AVX2"
+                );
+                assert_same_bytes(
+                    &partial,
+                    &want56,
+                    "fallback must rewrite every byte of a partly-written buffer",
+                );
+
+                let (calls, got) = on_caller(|| {
+                    let start = patch_grid_probe::f32_count();
+                    let wire = proc14
+                        .preprocess_wire(&[&img56], EncoderDtype::Float32)
+                        .unwrap()
+                        .unwrap();
+                    (
+                        patch_grid_probe::f32_count() - start,
+                        wire.encoder_input.write_as(EncoderDtype::Float32),
+                    )
+                });
+                assert_eq!(calls, 0, "without AVX2 must decline before dispatching");
+                assert_same_bytes(&got, &want56, "without_avx2 f32 parity");
+            });
+        }
     }
 }
