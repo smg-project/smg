@@ -1935,12 +1935,13 @@ pub(crate) async fn start_observability_guarded(
     };
 
     if let (Some(handle), Some(prometheus_config)) = (metrics_handle, &config.prometheus_config) {
-        match metrics_server::start_metrics_server(
+        match metrics_server::start_metrics_server_with_receipts(
             handle,
             prometheus_config.host.clone(),
             prometheus_config.port,
             app_context.policy_registry.engine(),
             side_timeouts,
+            Some(app_context.worker_service.drain_receipts()),
         )
         .await
         {

@@ -1,3 +1,6 @@
+#[path = "drain_receipts.rs"]
+mod drain_receipts;
+
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{identity::basic::WorkerType, jobs::queue::testing::QueueTest};
 
@@ -521,8 +524,8 @@ async fn a_delete_behind_a_removal_in_flight_keeps_its_removal() {
     );
 }
 
-async fn answer(err: WorkerServiceError) -> (StatusCode, serde_json::Value, Option<String>) {
-    let response = err.into_response();
+async fn answer(result: impl IntoResponse) -> (StatusCode, serde_json::Value, Option<String>) {
+    let response = result.into_response();
     let status = response.status();
     let retry_after = response
         .headers()

@@ -9,6 +9,7 @@ use tracing::{error, info};
 
 use super::metrics::{ShadowsPublished, UPKEEP_INTERVAL_SECS};
 use crate::{
+    admin::worker_drains::DrainReceiptStore,
     config::bind_socket_addr,
     server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
 };
@@ -17,6 +18,7 @@ use crate::{
 struct MetricsState {
     handle: PrometheusHandle,
     engine: Option<(&'static InProcess, Arc<ShadowsPublished>)>,
+    receipts: Option<Arc<DrainReceiptStore>>,
 }
 
 async fn prometheus_handler(State(state): State<MetricsState>) -> impl IntoResponse {
@@ -32,6 +34,9 @@ async fn prometheus_handler(State(state): State<MetricsState>) -> impl IntoRespo
     worker_series::render_into(&mut body);
     if let Some((engine, _)) = &state.engine {
         engine.render_series(&mut body);
+    }
+    if let Some(receipts) = &state.receipts {
+        receipts.render_series(&mut body);
     }
     (
         [(
@@ -56,6 +61,17 @@ pub async fn start_metrics_server(
     port: u16,
     engine: Option<&'static InProcess>,
     timeouts: ConnectionTimeouts,
+) -> Result<(SocketAddr, JoinHandle<()>), String> {
+    start_metrics_server_with_receipts(handle, host, port, engine, timeouts, None).await
+}
+
+pub(crate) async fn start_metrics_server_with_receipts(
+    handle: PrometheusHandle,
+    host: String,
+    port: u16,
+    engine: Option<&'static InProcess>,
+    timeouts: ConnectionTimeouts,
+    receipts: Option<Arc<DrainReceiptStore>>,
 ) -> Result<(SocketAddr, JoinHandle<()>), String> {
     // A bad host is a startup error: a silent fallback to 0.0.0.0 would hide a typo and leave an
     // IPv6-only network without metrics.
@@ -85,6 +101,7 @@ pub async fn start_metrics_server(
     let prom_state = MetricsState {
         handle,
         engine: engine.map(|engine| (engine, Arc::default())),
+        receipts,
     };
 
     let app = Router::new().route("/metrics", get(prometheus_handler).with_state(prom_state));

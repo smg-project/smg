@@ -14,8 +14,9 @@ use smg_auth::AuditResource;
 use smg_service_discovery::{DISCOVERY_LABEL_PREFIX, DISCOVERY_PROVIDER_LABEL};
 use smg_worker::{
     health::manager::MAX_PROBE_DELAY,
+    http_dispatch::HttpDrainObservationError,
     identity::{
-        basic::{merge_labels, worker_to_info, Worker, WorkerType},
+        basic::{merge_labels, worker_to_info, ConnectionMode, Worker, WorkerType},
         endpoint::Endpoint,
         metadata::check_worker_key,
     },
@@ -25,11 +26,13 @@ use smg_worker::{
     workflow::find_workers_by_url,
 };
 use tracing::warn;
+use uuid::Uuid;
 
+use super::worker_drains::{DrainReceipt, DrainReceiptStore, DrainReservation, DrainStatus};
 use crate::{
     config::{
         unused_credentials_warning, validate_worker_url, validation::ConfigValidator,
-        CircuitBreakerConfig, RouterConfig,
+        CircuitBreakerConfig, RouterConfig, RoutingMode,
     },
     routers::{
         common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder,
@@ -326,13 +329,26 @@ fn discovery_provider(worker: &dyn Worker) -> Option<&String> {
 #[derive(Debug)]
 pub enum WorkerServiceError {
     /// Worker with given ID was not found
-    NotFound { worker_id: String },
+    NotFound {
+        worker_id: String,
+    },
+    DrainNotFound,
+    DrainUnsupported,
+    DrainReceiptsFull,
     /// Invalid worker ID format (expected UUID)
-    InvalidId { raw: String, message: String },
+    InvalidId {
+        raw: String,
+        message: String,
+    },
     /// Bad request (e.g., URL mismatch in PUT)
-    BadRequest { message: String },
+    BadRequest {
+        message: String,
+    },
     /// Worker with this URL already exists (duplicate POST)
-    Conflict { url: String, worker_id: WorkerId },
+    Conflict {
+        url: String,
+        worker_id: WorkerId,
+    },
     RemovalInProgress {
         url: String,
         worker_id: WorkerId,
@@ -345,7 +361,10 @@ pub enum WorkerServiceError {
         worker_id: Option<WorkerId>,
     },
     /// A discovery provider owns the worker (a PUT, or a PATCH of labels, of a discovered worker)
-    DiscoveryOwned { url: String, provider: String },
+    DiscoveryOwned {
+        url: String,
+        provider: String,
+    },
     ProviderNotCompiled {
         url: String,
         family: &'static str,
@@ -354,13 +373,18 @@ pub enum WorkerServiceError {
     /// Job queue not initialized
     QueueNotInitialized,
     /// Failed to submit job to queue
-    QueueSubmitFailed { message: String },
+    QueueSubmitFailed {
+        message: String,
+    },
 }
 
 impl WorkerServiceError {
     pub fn error_code(&self) -> &'static str {
         match self {
             Self::NotFound { .. } => "WORKER_NOT_FOUND",
+            Self::DrainNotFound => "WORKER_DRAIN_NOT_FOUND",
+            Self::DrainUnsupported => "WORKER_DRAIN_UNSUPPORTED",
+            Self::DrainReceiptsFull => "WORKER_DRAIN_RECEIPTS_FULL",
             Self::InvalidId { .. } => "BAD_REQUEST",
             Self::BadRequest { .. } => "BAD_REQUEST",
             Self::Conflict { .. } => "WORKER_ALREADY_EXISTS",
@@ -377,7 +401,9 @@ impl WorkerServiceError {
 
     pub fn status_code(&self) -> StatusCode {
         match self {
-            Self::NotFound { .. } => StatusCode::NOT_FOUND,
+            Self::NotFound { .. } | Self::DrainNotFound => StatusCode::NOT_FOUND,
+            Self::DrainUnsupported => StatusCode::CONFLICT,
+            Self::DrainReceiptsFull => StatusCode::SERVICE_UNAVAILABLE,
             Self::InvalidId { .. } => StatusCode::BAD_REQUEST,
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Self::Conflict { .. } => StatusCode::CONFLICT,
@@ -395,6 +421,11 @@ impl std::fmt::Display for WorkerServiceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound { worker_id } => write!(f, "Worker {worker_id} not found"),
+            Self::DrainNotFound => f.write_str("Worker drain receipt not found"),
+            Self::DrainUnsupported => f.write_str(
+                "Drain reporting requires one locally managed regular HTTP worker without Realtime support",
+            ),
+            Self::DrainReceiptsFull => f.write_str("The gateway cannot retain another worker drain receipt"),
             Self::InvalidId { raw, message } => {
                 write!(
                     f,
@@ -521,15 +552,19 @@ impl IntoResponse for CreateWorkerResult {
 pub struct DeleteWorkerResult {
     pub worker_id: WorkerId,
     pub url: String,
+    pub drain: Option<DrainReceipt>,
 }
 
 impl IntoResponse for DeleteWorkerResult {
     fn into_response(self) -> Response {
-        let response = json!({
+        let mut response = json!({
             "status": "accepted",
             "worker_id": self.worker_id.as_str(),
             "message": "Worker removal queued for background processing"
         });
+        if let Some(drain) = self.drain {
+            response["drain"] = json!(drain);
+        }
         AuditResource::name(
             (StatusCode::ACCEPTED, Json(response)).into_response(),
             self.worker_id.as_str(),
@@ -609,6 +644,7 @@ pub struct WorkerService {
     worker_registry: Arc<WorkerRegistry>,
     job_queue: Arc<std::sync::OnceLock<Arc<JobQueue>>>,
     router_config: RouterConfig,
+    drain_receipts: Arc<DrainReceiptStore>,
 }
 
 impl WorkerService {
@@ -621,12 +657,13 @@ impl WorkerService {
             worker_registry,
             job_queue,
             router_config,
+            drain_receipts: Arc::new(DrainReceiptStore::new()),
         }
     }
 
     /// The worker id `raw` names; [`WorkerServiceError::InvalidId`] when `raw` is not a UUID.
     pub fn parse_worker_id(raw: &str) -> Result<WorkerId, WorkerServiceError> {
-        uuid::Uuid::parse_str(raw)
+        Uuid::parse_str(raw)
             .map(|_| WorkerId::from_string(raw.to_string()))
             .map_err(|e| WorkerServiceError::InvalidId {
                 raw: raw.to_string(),
@@ -923,52 +960,124 @@ impl WorkerService {
         &self,
         worker_id_raw: &str,
     ) -> Result<DeleteWorkerResult, WorkerServiceError> {
+        self.delete_worker_inner(worker_id_raw, false).await
+    }
+
+    /// Queue removal of just the observed registration. Acceptance is not a fence.
+    pub async fn delete_worker_with_drain(
+        &self,
+        worker_id_raw: &str,
+    ) -> Result<DeleteWorkerResult, WorkerServiceError> {
+        self.delete_worker_inner(worker_id_raw, true).await
+    }
+
+    pub fn get_worker_drain(
+        &self,
+        gateway_instance_id: Uuid,
+        receipt_id: Uuid,
+    ) -> Result<DrainStatus, WorkerServiceError> {
+        self.drain_receipts
+            .lookup(gateway_instance_id, receipt_id)
+            .ok_or(WorkerServiceError::DrainNotFound)
+    }
+
+    pub(crate) fn drain_receipts(&self) -> Arc<DrainReceiptStore> {
+        Arc::clone(&self.drain_receipts)
+    }
+
+    async fn delete_worker_inner(
+        &self,
+        worker_id_raw: &str,
+        report_drain: bool,
+    ) -> Result<DeleteWorkerResult, WorkerServiceError> {
         let worker_id = Self::parse_worker_id(worker_id_raw)?;
-
-        let url = self
-            .worker_registry
-            .get_url_by_id(&worker_id)
-            .ok_or_else(|| WorkerServiceError::NotFound {
-                worker_id: worker_id_raw.to_string(),
-            })?;
-        let job_queue = self.get_job_queue()?;
-
-        // An id with no worker is a POST's registration still in flight; removing it cancels that
-        // job, which releases the id and the URL when it ends.
-        if self.worker_registry.get(&worker_id).is_none() {
-            let cancelled = cancel_registration(job_queue, &url, &worker_id)
-                .await
-                .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
-            if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
-                return Ok(DeleteWorkerResult { worker_id, url });
-            }
-        }
-
-        // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
-        // goes, one registered under a fresh id stays.
-        let mut entries = find_workers_by_url(&self.worker_registry, &url)
-            .into_iter()
-            .filter_map(|worker| {
-                let id = self.worker_registry.get_id_by_url(worker.url())?;
-                Some((id.as_str().to_string(), None))
-            })
-            .collect::<HashMap<String, Option<u64>>>();
-        // The named worker's own id, not one read back through the URL: a registration landing at
-        // the URL between the two reads is not this request's to remove.
-        entries.insert(worker_id.as_str().to_string(), None);
-        let job = Job::RemoveWorker {
-            url: url.clone(),
-            expected_revisions: Some(entries),
-            asker: WorkerJobAsker::Api,
+        let missing = || WorkerServiceError::NotFound {
+            worker_id: worker_id_raw.to_string(),
         };
-        // One removal per URL at a time: a second would find the worker draining and remove it
-        // without the drain wait; this one is kept and runs after the one in flight.
+        let (url, exact) = if report_drain {
+            let observed = self
+                .worker_registry
+                .observe_http_drain(&worker_id)
+                .map_err(|error| match error {
+                    HttpDrainObservationError::NotFound => missing(),
+                    HttpDrainObservationError::Unsupported => WorkerServiceError::DrainUnsupported,
+                })?;
+            let config = &self.router_config;
+            if config.connection_mode != ConnectionMode::Http
+                || !matches!(config.mode, RoutingMode::Regular { .. })
+                || config.enable_igw
+            {
+                return Err(WorkerServiceError::DrainUnsupported);
+            }
+            (observed.url, Some((observed.target, observed.gate)))
+        } else {
+            (
+                self.worker_registry
+                    .get_url_by_id(&worker_id)
+                    .ok_or_else(missing)?,
+                None,
+            )
+        };
+        let job_queue = self.get_job_queue()?;
+        let (job, reservation) = if let Some((target, gate)) = exact {
+            let reservation = self
+                .drain_receipts
+                .reserve(&worker_id, gate)
+                .ok_or(WorkerServiceError::DrainReceiptsFull)?;
+            (
+                Job::RemoveHttpRegistration {
+                    url: url.clone(),
+                    target,
+                },
+                Some(reservation),
+            )
+        } else {
+            // Only a plain DELETE may cancel a pending POST and release its reservation.
+            if self.worker_registry.get(&worker_id).is_none() {
+                let cancelled = cancel_registration(job_queue, &url, &worker_id)
+                    .await
+                    .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
+                if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
+                    return Ok(DeleteWorkerResult {
+                        worker_id,
+                        url,
+                        drain: None,
+                    });
+                }
+            }
+
+            // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
+            // goes, one registered under a fresh id stays.
+            let mut entries = find_workers_by_url(&self.worker_registry, &url)
+                .into_iter()
+                .filter_map(|worker| {
+                    let id = self.worker_registry.get_id_by_url(worker.url())?;
+                    Some((id.as_str().to_string(), None))
+                })
+                .collect::<HashMap<String, Option<u64>>>();
+            // The named worker's own id, not one read back through the URL: a registration landing at
+            // the URL between the two reads is not this request's to remove.
+            entries.insert(worker_id.as_str().to_string(), None);
+            let job = Job::RemoveWorker {
+                url: url.clone(),
+                expected_revisions: Some(entries),
+                asker: WorkerJobAsker::Api,
+            };
+            (job, None)
+        };
+        // Both immediate submission and deferral count as acceptance. Commit in
+        // this poll: losing the caller's response cannot roll back the job.
         job_queue
             .submit_or_defer(job)
             .await
             .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
 
-        Ok(DeleteWorkerResult { worker_id, url })
+        let drain = reservation.map(DrainReservation::commit);
+        Ok(DeleteWorkerResult {
+            worker_id,
+            url,
+            drain,
+        })
     }
 
     fn check_key_for(&self, url: &str, key: Option<&str>) -> Result<(), WorkerServiceError> {

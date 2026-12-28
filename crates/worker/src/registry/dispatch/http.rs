@@ -31,7 +31,17 @@ impl<G: Generation> WorkerRegistry<G> {
     ) -> Result<HttpDrainObservation, HttpDrainObservationError> {
         let lock = self.mutation_lock_for(id);
         let _guard = lock.lock();
-        let (worker, gate) = self.drainable_http_registration(id)?;
+        // Removal holds this lock from detaching the row through unbinding its URL.
+        // A remaining binding without a row is a reservation, not a drain target.
+        let (worker, gate) = self.drainable_http_registration(id).map_err(|error| {
+            if error == HttpDrainObservationError::NotFound
+                && self.url_to_id.iter().any(|entry| entry.value() == id)
+            {
+                HttpDrainObservationError::Unsupported
+            } else {
+                error
+            }
+        })?;
         Ok(HttpDrainObservation {
             target: HttpDrainTarget {
                 worker_id: id.clone(),

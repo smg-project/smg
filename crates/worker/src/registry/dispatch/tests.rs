@@ -127,15 +127,21 @@ fn http_dispatch_only_routed_regular_http_registrations_consume_revisions() {
 #[test]
 fn http_dispatch_observation_requires_a_live_local_individually_managed_worker() {
     let registry = WorkerRegistry::<RoutingSnapshot>::new();
-    let id = registry.reserve_id_for_url("http://pending:8000");
+    let url = "http://pending:8000";
+    let id = registry.reserve_id_for_url(url);
+    assert!(matches!(
+        registry.observe_http_drain(&id),
+        Err(HttpDrainObservationError::Unsupported)
+    ));
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url).as_ref(),
+        Some(&id)
+    );
+    registry.release_reservation(url);
     assert!(matches!(
         registry.observe_http_drain(&id),
         Err(HttpDrainObservationError::NotFound)
     ));
-    assert_eq!(
-        registry.get_id_by_url_or_reservation("http://pending:8000"),
-        Some(id)
-    );
     registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
         worker_id: "peer".into(),
         model_id: "m".into(),
@@ -160,6 +166,34 @@ fn http_dispatch_observation_requires_a_live_local_individually_managed_worker()
         ));
         assert!(gate(&registry, &id).try_reserve().is_some());
     }
+}
+
+#[test]
+fn http_dispatch_observation_does_not_mistake_a_departing_row_for_a_reservation() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let id = registry
+        .register(ready_worker("http://leaving:8000", "m"))
+        .unwrap();
+    let (left, resume) = registry.arm_after_worker_leave_pause();
+    thread::scope(|scope| {
+        let removal = scope.spawn(|| registry.remove(&id));
+        left.recv_timeout(Duration::from_secs(5)).unwrap();
+        let observation = scope.spawn(|| registry.observe_http_drain(&id));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.mutation_lock_strong_count(&id) < 3 && !observation.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "observer never reached the ID lock"
+            );
+            thread::yield_now();
+        }
+        resume.send(()).unwrap();
+        assert!(removal.join().unwrap().is_some());
+        assert!(matches!(
+            observation.join().unwrap(),
+            Err(HttpDrainObservationError::NotFound)
+        ));
+    });
 }
 
 #[cfg(feature = "workflow")]
