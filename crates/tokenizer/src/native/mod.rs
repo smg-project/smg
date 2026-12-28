@@ -1256,6 +1256,17 @@ impl AddedSlot {
             Self::None => f(Segment::Text(text)),
         }
     }
+
+    #[inline(always)]
+    fn split_from<'t>(&self, text: &'t str, from: usize, mut f: impl FnMut(Segment<'t>)) {
+        match self {
+            Self::Automaton(added) => {
+                added.emit_split(text, added.matches_automaton_from(text, from), f);
+            }
+            Self::Fast(added) => added.split_fast(text, f),
+            Self::None => f(Segment::Text(text)),
+        }
+    }
 }
 
 /// Maximum combined added-token count for the two-set fast-scan merge.
@@ -1307,7 +1318,9 @@ fn has_any_substring(needles: &[&[u8]], haystacks: &[&[u8]]) -> bool {
     })
 }
 
-/// Proves two unstripped added-token sets disjoint across framed groups and residual tokens.
+/// Holds when no raw token can overlap a normalized token in any text (no equality, containment
+/// or prefix-suffix overlap), so one leftmost-longest scan of the union splits as the raw scan
+/// followed by the normalized scan of each raw gap does.
 fn are_disjoint_framed_sets(raw: &[Added], normalized: &[Added]) -> bool {
     if raw.is_empty() || normalized.is_empty() || raw.len() + normalized.len() > MAX_MERGE_TOKENS {
         return false;
@@ -1357,9 +1370,6 @@ fn are_disjoint_framed_sets(raw: &[Added], normalized: &[Added]) -> bool {
                 closer_len += 1;
                 set_bit(&mut close_mask, last);
             }
-        }
-        if closer_len == 0 {
-            return false;
         }
     }
     if (0..4).any(|word| open_mask[word] & close_mask[word] != 0) {
@@ -3392,6 +3402,28 @@ impl NativeEncoder {
         });
     }
 
+    #[inline(always)]
+    fn push_two_set_from<'t>(
+        &self,
+        text: &'t str,
+        from: usize,
+        chunked: bool,
+        units: &mut Units<'t>,
+    ) {
+        let mut norm_from = from;
+        self.raw_added
+            .split_from(text, from, |segment| match segment {
+                Segment::Added(id) => {
+                    norm_from = 0;
+                    units.push(Segment::Added(id));
+                }
+                Segment::Text(gap) => {
+                    let at = std::mem::take(&mut norm_from);
+                    self.push_normalized_from(gap, at, chunked, units);
+                }
+            });
+    }
+
     #[inline(never)]
     fn push_merged<'t>(
         &self,
@@ -3411,7 +3443,8 @@ impl NativeEncoder {
         }
         if state.handed_over {
             if cursor < text.len() {
-                self.push_two_set(&text[cursor..], chunked, units);
+                // `FastAdded::next_match` ruled out every token start in `cursor..state.at`.
+                self.push_two_set_from(&text[cursor..], state.at - cursor, chunked, units);
             }
             return;
         }
@@ -3456,6 +3489,21 @@ impl NativeEncoder {
             Segment::Added(id) => units.push(Segment::Added(id)),
             Segment::Text(text) => self.push_text(text, chunked, units),
         });
+    }
+
+    #[inline(always)]
+    fn push_normalized_from<'t>(
+        &self,
+        text: &'t str,
+        from: usize,
+        chunked: bool,
+        units: &mut Units<'t>,
+    ) {
+        self.normalized_added
+            .split_from(text, from, |segment| match segment {
+                Segment::Added(id) => units.push(Segment::Added(id)),
+                Segment::Text(text) => self.push_text(text, chunked, units),
+            });
     }
 
     fn push_text<'t>(&self, text: &'t str, chunked: bool, units: &mut Units<'t>) {
