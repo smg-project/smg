@@ -733,6 +733,13 @@ impl LiveState {
         self.counts.cleared += 1;
     }
 
+    /// [`Self::clear_rank`], and its groups too: a restarted publisher may serve another model.
+    pub(crate) fn restart_rank(&mut self, rank: Option<i32>) {
+        self.clear_rank(rank);
+        self.groups.retain(|&(learned, _), _| learned != rank);
+        self.rank_signals.remove(&rank);
+    }
+
     fn detach(&mut self, rank: Option<i32>, blocks: RankBlocks) {
         if !blocks.copying.is_empty() {
             self.detached.push((rank, blocks));
@@ -1424,11 +1431,12 @@ fn stored_event(
     window_signals: &[SignalGroup],
 ) -> common::KvCacheEvent {
     let tail = &run[0].tail;
-    let strip_group = run[0].lane == MAIN_LANE
-        && tail.kv_cache_spec_kind.is_none()
-        && tail
-            .group_idx
-            .is_some_and(|group| hybrid_non_main.contains(&group));
+    let hybrid_group = tail
+        .group_idx
+        .is_some_and(|group| hybrid_non_main.contains(&group));
+    let strip_group = run[0].lane == MAIN_LANE && tail.kv_cache_spec_kind.is_none() && hybrid_group;
+    // With no main block left to name the main group, the gateway would index these tokens.
+    let strip_tokens = run[0].lane != MAIN_LANE && hybrid_group;
     let signal = (!strip_group
         && run[0].lane == MAIN_LANE
         && tail.kv_cache_spec_kind.is_none()
@@ -1463,7 +1471,11 @@ fn stored_event(
                 .iter()
                 .map(|block| common::KvBlock {
                     block_hash: block.hash,
-                    token_ids: block.tokens.to_vec(),
+                    token_ids: if strip_tokens {
+                        Vec::new()
+                    } else {
+                        block.tokens.to_vec()
+                    },
                     block_size: block.block_size,
                     lora_id: block.extras.as_ref().and_then(|e| e.lora_id),
                     cache_level: block.cache_level(),
