@@ -1,4 +1,4 @@
-# A shadow profile decides beside the live one and sends nothing.
+# A compare profile decides beside the live one and sends nothing.
 apiVersion: smg.policy/v1
 admissions:
   worker_load:
@@ -15,4 +15,4 @@ bindings:
   - match: { model: "*" }
     profile: live
     admission: worker_load
-    shadow: twin
+    compare: twin

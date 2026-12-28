@@ -1254,7 +1254,7 @@ pub enum TransportState {
     Connected,
     Failed,
 }
-/// Must return promptly and never poll or block on a call of its channel: README, "The transport hook of a gRPC channel".
+/// May do only one of the three things that the README lists, then return: "The transport hook of a gRPC channel".
 pub type TransportStateHook = Arc<dyn Fn(TransportState) + Send + Sync>;
 
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.

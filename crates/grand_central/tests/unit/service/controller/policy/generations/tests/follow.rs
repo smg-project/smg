@@ -1035,7 +1035,7 @@ profiles:
     pick: random
 bindings:
   - profile: default
-    shadow: audit/default
+    compare: audit/default
 ";
     let spec: PolicySpec = serde_yaml::from_str(AUDITED).expect("valid audit fixture");
     let digest = spec.digest().expect("digest").to_string();

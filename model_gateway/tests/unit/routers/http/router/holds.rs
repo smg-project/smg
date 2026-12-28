@@ -3496,7 +3496,7 @@ mod under_controller {
         let mut binding = json!({
             "match": { "model": "*" },
             "profile": "live",
-            "shadow": "twin",
+            "compare": "twin",
         });
         if canaried {
             tenants[CANARIED] = json!({});

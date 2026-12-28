@@ -1122,11 +1122,11 @@ fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
         );
         read(&document).validate_in(&catalog_of(EventSet::NONE), &[])
     };
-    let single = shadowed(r#"{"profile":"live","shadow":"p"}"#);
+    let single = shadowed(r#"{"profile":"live","compare":"p"}"#);
     assert!(single.is_ok(), "{:?}", single.err());
     let side = shadowed(
         r#"{"plan":"pd-pair","profile":{"prefill":"live","decode":"live"},
-            "shadow":{"decode":"p"}}"#,
+            "compare":{"decode":"p"}}"#,
     );
     let side = side.expect("a side's shadow may name a plugin");
     let shown = [Phase::Prefill, Phase::Decode].map(|phase| side.reads_for("m", phase).1);

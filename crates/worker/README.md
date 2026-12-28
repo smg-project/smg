@@ -350,38 +350,61 @@ and holds locks meanwhile:
 | `Failed`: the shared connection ends. | The connection's own task. | The report lock. |
 | `Failed`: a dial fails, or its connection has ended by the time it is shared. | The poll of the call that dials. | The report lock and the dial lock (`Shared::dial`). The first dial of `connect_channel_with` holds the report lock alone. |
 
-Every report takes the report lock before it decides whether the hook has to
-hear it. That is a `std::sync::Mutex`, so whoever waits for it blocks a thread,
-usually a worker of the runtime. A reply that begins on a connection that is
-already confirmed reports nothing. The dial lock is a `tokio::sync::Mutex`: a
-call that has to dial waits for it and blocks no thread.
+**The rule.** The hook runs under the report lock, usually on a worker of the
+runtime, and every other report on the channel blocks a thread until it returns.
+So it may do only one of these, once, and must then return:
 
-So a hook must keep to this:
+- `store` to a `std::sync::atomic` type;
+- `try_send` the `TransportState` itself on a tokio `mpsc` channel;
+- `notify_one` on a tokio `Notify`.
 
-- **Return promptly.** Every other report on the channel waits for it.
-- **Never poll or wait for a call on the same channel.** A call that reports
-  waits for the lock that is held for the hook. If the hook waits for that
-  call, or polls it until it reports, neither ends, and every later report
-  hangs too. One poll is enough when the reply has arrived or the dial fails at
-  once. While the hook hears of a call's failed dial, a call that has to dial
-  waits for the dial lock. A call that does none of this can still hang with
-  the hook, because it needs a worker of the runtime:
-  - A hook that spawns the call and then blocks its own worker can keep the
-    call from running, even if nothing else reports.
-  - Reports that wait for the hook block workers. Once they block all of them,
-    the call cannot end. One can be enough on a runtime that is otherwise idle:
-    if it blocks the worker that polls for I/O, no other wakes up to take over.
-- **Hand the work to a task.** Spawn the call, or send the state to a task
-  that makes it, and return. What the call reports then waits its turn.
-- **Never panic.** The panic unwinds out of the poll that saw the change. The
-  call that read the confirming reply or that dialed panics too, and so does
-  `connect_channel_with`. In the connection's own task no call sees it. The
-  state counts as told, and later reports still reach the hook.
-- **Expect a state to be out of date.** A report that waited is judged at its
-  turn. A failed dial is always told. The end of a connection is dropped if a
-  redial has replaced the connection by then. A confirmation is dropped then
-  too, and also if the connection has ended. A load poll that was answered
-  meanwhile can be newer than any state.
+At the other end only a tokio task may wait, with its own waker. The list is
+closed, because anything else can run host code in the hook, for example a
+`Drop`. A host's `WorkerReadinessObserver` must keep to the list too: the
+worker's own hook can run it.
+
+**Everything else is forbidden.** It can wait for a worker or a lock that the
+hook itself holds up, and if it panics, the call that reported panics with it.
+Examples that hung, not a complete list:
+
+- waiting for a call, a task or a timer, also in `block_in_place`;
+- polling a call once;
+- taking a lock that is held over a call, on any channel;
+- a `send` on a full channel, or on a tokio `watch` that is borrowed.
+
+**The pattern.** The hook only calls `notify_one`, and a task asks the peer:
+
+```rust
+use std::{sync::Arc, time::Duration};
+
+use smg_worker::worker::EngineDial;
+use tokio::{sync::Notify, time};
+
+fn dial(changed: Arc<Notify>) -> EngineDial {
+    EngineDial::default().with_transport_hook(Some(Arc::new(move |_| changed.notify_one())))
+}
+
+/// `answers` makes a call on the channel, such as a health check.
+async fn react(changed: Arc<Notify>, answers: impl AsyncFn() -> bool) {
+    loop {
+        changed.notified().await;
+        let mut pause = Duration::from_millis(100);
+        while time::timeout(Duration::from_secs(5), answers()).await != Ok(true) {
+            // The peer does not answer.
+            time::sleep(pause).await;
+            pause = (2 * pause).min(Duration::from_secs(10));
+        }
+        // The peer answers.
+    }
+}
+```
+
+The task asks for itself because a state can be out of date when the hook hears
+it. `answers` holds a clone of the channel, and that keeps the connection open
+after the host has dropped its own. So spawn `react`, keep its `JoinHandle`, and
+`abort` it to let the connection close.
+
+A hook type that runs outside the lock is planned.
 
 ## The constrained decoding labels
 
@@ -492,8 +515,8 @@ is always there.
   differ.
 - No test holds the ports table. A change that adds or removes a port edits
   its row by hand.
-- No test compares the transport hook section with the code. A change to when
-  `crates/grpc_client/src/channel.rs` calls the hook, or to the locks it holds
-  then, edits the section by hand.
+- No test compares the transport hook section with the channel. A change to when
+  or where `crates/grpc_client/src/channel.rs` or its `channel/connection.rs`
+  calls the hook, or to the locks that are held then, edits the section by hand.
 
 When either fails, change this page in the same pull request.

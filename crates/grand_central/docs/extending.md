@@ -210,9 +210,9 @@ It decides a later decode off a file of leases, which keeps whether the canary t
 The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions).
 It has those of [a pair's canary](policy-spec.md#a-canary-profile) and of [an issued id](policy-spec.md#a-session-id-the-engine-issues) too.
 
-A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a shadow.
+A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a compare profile.
 Any other profile keys by its own blocks, and its depths are held to them.
-A shadow is held by its name alone, at its live profile's own depth too.
+A compare profile is held by its name alone, at its live profile's own depth too.
 
 ### What a host says a spec cannot hold
 
