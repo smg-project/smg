@@ -135,6 +135,7 @@ fn a_saved_removal_reads_back_with_its_asker() {
         config: WorkerRemovalRequest {
             url: "http://worker-a:8000".to_string(),
             expected_revisions: Some(HashMap::from([("w-1".to_string(), Some(7))])),
+            exact_http_registration: None,
         },
         asker: WorkerJobAsker::Health,
         workers_to_remove: None,
@@ -153,6 +154,23 @@ fn a_saved_removal_reads_back_with_its_asker() {
     assert_eq!(read.asker, WorkerJobAsker::Health);
     assert_eq!(read.clone().asker, WorkerJobAsker::Health);
     assert!(read.host.is_none());
+}
+
+#[test]
+fn http_dispatch_saved_removal_requires_the_complete_registration_identity() {
+    type Removal = WorkerRemovalWorkflowData<RegistryHost>;
+    let mut data: Removal = serde_json::from_str(SAVED_REMOVAL).unwrap();
+    let target = crate::http_dispatch::HttpDrainTarget {
+        worker_id: crate::registry::WorkerId::from_string("w-1".to_string()),
+        registration_revision: 42,
+        registry_instance_id: uuid::Uuid::now_v7(),
+    };
+    data.config.exact_http_registration = Some(target.clone());
+    let mut saved = serde_json::to_value(data).unwrap();
+    let restored: Removal = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(restored.config.exact_http_registration, Some(target));
+    saved["config"]["exact_http_registration"]["registry_instance_id"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Removal>(saved).is_err());
 }
 
 #[test]

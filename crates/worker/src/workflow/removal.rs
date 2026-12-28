@@ -231,6 +231,7 @@ mod tests {
             config: WorkerRemovalRequest {
                 url: URL.to_string(),
                 expected_revisions: None,
+                exact_http_registration: None,
             },
             asker: WorkerJobAsker::Api,
             workers_to_remove: None,

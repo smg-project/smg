@@ -461,6 +461,7 @@ impl JobHost for Jobs {
                     config: WorkerRemovalRequest {
                         url: url.clone(),
                         expected_revisions: expected_revisions.clone(),
+                        exact_http_registration: None,
                     },
                     asker: asker.clone(),
                     workers_to_remove: None,

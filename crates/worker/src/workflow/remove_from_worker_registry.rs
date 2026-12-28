@@ -29,6 +29,19 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
     ) -> WorkflowResult<StepResult> {
         let host = Arc::clone(require_host(context.data.host.as_ref())?);
         let registry = host.worker_registry();
+        if let Some(target) = &context.data.config.exact_http_registration {
+            context.data.removed_workers.clear();
+            if !context.data.worker_urls.is_empty() {
+                context
+                    .data
+                    .removed_workers
+                    .extend(registry.remove_http_registration(target));
+            }
+            // Cleanup must never see a stale selection, even for a draining successor.
+            context.data.keep_only(context.data.removed_workers.clone());
+            return Ok(StepResult::Success);
+        }
+
         let worker_urls = context.data.worker_urls.clone();
         let pins = context.data.config.expected_revisions.clone();
 
@@ -198,6 +211,7 @@ mod tests {
             config: WorkerRemovalRequest {
                 url: url.to_string(),
                 expected_revisions,
+                exact_http_registration: None,
             },
             workers_to_remove: Some(WorkerList::from_workers(&workers)),
             worker_urls: workers.iter().map(|w| w.url().to_string()).collect(),

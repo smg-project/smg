@@ -10,9 +10,11 @@ mod column;
 pub(in crate::registry) use column::HttpDispatchColumn;
 pub(super) use column::HttpDispatchSlots;
 
+use super::Dispatch;
 use crate::{
     identity::basic::Worker,
-    registry::{Generation, RoutingPool, WorkerRegistry},
+    labels::DISCOVERY_PROVIDER_LABEL,
+    registry::{Generation, RoutingPool, WorkerId, WorkerOrigin, WorkerRegistry},
     worker::WorkerStatus,
 };
 
@@ -21,7 +23,104 @@ impl<G: Generation> WorkerRegistry<G> {
     pub fn http_dispatch_instance_id(&self) -> Uuid {
         self.registration_instance_id
     }
+
+    /// Capture the gate and queue key together, without closing admission.
+    pub fn observe_http_drain(
+        &self,
+        id: &WorkerId,
+    ) -> Result<HttpDrainObservation, HttpDrainObservationError> {
+        let lock = self.mutation_lock_for(id);
+        let _guard = lock.lock();
+        let (worker, gate) = self.drainable_http_registration(id)?;
+        Ok(HttpDrainObservation {
+            target: HttpDrainTarget {
+                worker_id: id.clone(),
+                registration_revision: gate.registration_revision(),
+                registry_instance_id: self.http_dispatch_instance_id(),
+            },
+            url: worker.url().to_string(),
+            gate,
+        })
+    }
+
+    /// Caller holds the ID's mutation lock. Tracked dispatch alone does not imply local ownership.
+    fn drainable_http_registration(
+        &self,
+        id: &WorkerId,
+    ) -> Result<HttpRegistration, HttpDrainObservationError> {
+        let row = self
+            .registration(id)
+            .ok_or(HttpDrainObservationError::NotFound)?;
+        let Dispatch::Http(gate) = row.dispatch else {
+            return Err(HttpDrainObservationError::Unsupported);
+        };
+        let worker = row.worker;
+        if self.origin_of(id) != Some(WorkerOrigin::Local)
+            || worker.is_dp_aware()
+            || worker.is_realtime_capable()
+            || worker
+                .metadata()
+                .spec
+                .labels
+                .contains_key(DISCOVERY_PROVIDER_LABEL)
+        {
+            return Err(HttpDrainObservationError::Unsupported);
+        }
+        Ok((worker, gate))
+    }
+
+    #[cfg(feature = "workflow")]
+    fn matching_http_registration_locked(
+        &self,
+        target: &HttpDrainTarget,
+    ) -> Option<HttpRegistration> {
+        if target.registry_instance_id != self.http_dispatch_instance_id() {
+            return None;
+        }
+        let row = self.drainable_http_registration(&target.worker_id).ok()?;
+        (row.1.registration_revision() == target.registration_revision).then_some(row)
+    }
+
+    #[cfg(feature = "workflow")]
+    pub(crate) fn current_http_registration(
+        &self,
+        target: &HttpDrainTarget,
+    ) -> Option<Arc<dyn Worker>> {
+        let lock = self.mutation_lock_for(&target.worker_id);
+        let _guard = lock.lock();
+        self.matching_http_registration_locked(target)
+            .map(|(worker, _)| worker)
+    }
+
+    #[cfg(feature = "workflow")]
+    pub(crate) fn fence_http_registration(
+        &self,
+        target: &HttpDrainTarget,
+    ) -> Option<(Arc<dyn Worker>, WorkerStatus)> {
+        self.transition_under_lock(&target.worker_id, None, |_| {
+            let Some((worker, gate)) = self.matching_http_registration_locked(target) else {
+                return (None, None);
+            };
+            let previous = worker.status();
+            // Upgrade an ordinary pause even when the status write would be a no-op.
+            gate.fence();
+            (Some((worker, previous)), Some(WorkerStatus::Draining))
+        })?
+        .0
+    }
+
+    #[cfg(feature = "workflow")]
+    pub(crate) fn remove_http_registration(
+        &self,
+        target: &HttpDrainTarget,
+    ) -> Option<Arc<dyn Worker>> {
+        self.remove_if(&target.worker_id, |_| {
+            self.matching_http_registration_locked(target).is_some()
+        })
+    }
 }
+
+type HttpRegistration = (Arc<dyn Worker>, Arc<HttpDispatchGate>);
 
 /// The admission rule for one position in a published regular HTTP pool.
 #[derive(Debug, Clone)]
@@ -36,6 +135,27 @@ pub enum HttpDispatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("missing HTTP dispatch binding")]
 pub struct MissingHttpDispatch;
+
+/// A registration revision is unique only within the registry that issued it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HttpDrainTarget {
+    pub worker_id: WorkerId,
+    pub registration_revision: u64,
+    pub registry_instance_id: Uuid,
+}
+
+/// The URL schedules the job; only the target authorizes removal.
+pub struct HttpDrainObservation {
+    pub target: HttpDrainTarget,
+    pub url: String,
+    pub gate: Arc<HttpDispatchGate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpDrainObservationError {
+    NotFound,
+    Unsupported,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpDrainState {

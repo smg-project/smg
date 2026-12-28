@@ -5,7 +5,7 @@ use std::{
 
 use super::*;
 use crate::{
-    http_dispatch::{HttpDrainState, MissingHttpDispatch},
+    http_dispatch::{HttpDrainObservationError, HttpDrainState, MissingHttpDispatch},
     registry::{RoutingPool, RoutingSnapshot, WorkerId, WorkerRegistry},
     test_support::{ready_worker, BasicWorkerBuilder, Members},
     worker::{ConnectionMode, RuntimeType, WorkerStatus, WorkerType},
@@ -25,6 +25,34 @@ fn gate(registry: &WorkerRegistry<RoutingSnapshot>, id: &WorkerId) -> Arc<HttpDi
         panic!("expected a tracked HTTP registration");
     };
     gate
+}
+
+#[test]
+fn http_dispatch_cleanup_excludes_only_a_rejoin_at_the_claimed_url() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let url = "http://rejoining:8000";
+    let claim = registry.claim_url_cleanup(url).unwrap();
+    thread::scope(|scope| {
+        let join = scope.spawn(|| registry.register(ready_worker(url, "m")).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Wait for actual contention. A wake without a release must not publish.
+        while !registry.url_cleaned.notify_one() {
+            assert!(
+                Instant::now() < deadline,
+                "registration never reached the claim"
+            );
+            thread::yield_now();
+        }
+        let other = registry
+            .register(ready_worker("http://other:8000", "m"))
+            .unwrap();
+        assert!(registry.get(&other).is_some());
+        assert!(registry.get_by_url(url).is_none());
+        drop(claim);
+        let id = join.join().unwrap();
+        assert_eq!(registry.get_id_by_url(url), Some(id));
+        assert!(registry.claim_url_cleanup(url).is_none());
+    });
 }
 
 #[test]
@@ -87,9 +115,92 @@ fn http_dispatch_only_routed_regular_http_registrations_consume_revisions() {
             registry.registration(&id).unwrap().dispatch,
             Dispatch::Untracked
         ));
+        assert!(matches!(
+            registry.observe_http_drain(&id),
+            Err(HttpDrainObservationError::Unsupported)
+        ));
     }
     let id = registry.register(worker).unwrap();
     assert_eq!(gate(&registry, &id).registration_revision(), 1);
+}
+
+#[test]
+fn http_dispatch_observation_requires_a_live_local_individually_managed_worker() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let id = registry.reserve_id_for_url("http://pending:8000");
+    assert!(matches!(
+        registry.observe_http_drain(&id),
+        Err(HttpDrainObservationError::NotFound)
+    ));
+    assert_eq!(
+        registry.get_id_by_url_or_reservation("http://pending:8000"),
+        Some(id)
+    );
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer".into(),
+        model_id: "m".into(),
+        url: "http://peer:8000".into(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let peer = registry.get_id_by_url("http://peer:8000").unwrap();
+    let local = [
+        BasicWorkerBuilder::new("http://rank:8000").dp_config(0, 2),
+        BasicWorkerBuilder::new("http://ws:8000").label("realtime", "true"),
+        BasicWorkerBuilder::new("http://found:8000")
+            .label(crate::labels::DISCOVERY_PROVIDER_LABEL, ""),
+    ];
+    for id in
+        std::iter::once(peer).chain(local.map(|b| registry.register(Arc::new(b.build())).unwrap()))
+    {
+        assert!(matches!(
+            registry.observe_http_drain(&id),
+            Err(HttpDrainObservationError::Unsupported)
+        ));
+        assert!(gate(&registry, &id).try_reserve().is_some());
+    }
+}
+
+#[cfg(feature = "workflow")]
+#[test]
+fn http_dispatch_strict_fence_upgrades_a_pause_without_another_event() {
+    for busy in [false, true] {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let worker = ready_worker("http://paused:8000", "m");
+        let id = registry.register(worker.clone()).unwrap();
+        let observed = registry.observe_http_drain(&id).unwrap();
+        let response = busy.then(|| observed.gate.clone().try_reserve().unwrap().first_polled());
+        worker.raise_revision_to(100);
+        registry.register_or_replace(worker.clone());
+        registry
+            .transition_status(&id, WorkerStatus::Draining)
+            .unwrap();
+        let mut events = registry.subscribe_events();
+        let (_, prior) = registry.fence_http_registration(&observed.target).unwrap();
+        assert_eq!(prior, WorkerStatus::Draining);
+        assert_eq!(registry.transition_status(&id, WorkerStatus::Ready), None);
+        assert!(events.try_recv().is_err());
+        registry.register_or_replace_clearing_drain(worker.clone());
+        assert!(observed.gate.clone().try_reserve().is_none());
+        registry.remove_http_registration(&observed.target).unwrap();
+        assert_eq!(
+            observed.gate.state(),
+            if busy {
+                HttpDrainState::Stopped
+            } else {
+                HttpDrainState::Drained
+            }
+        );
+        drop(response);
+        assert_eq!(observed.gate.state(), HttpDrainState::Drained);
+        let new_id = registry.register(worker).unwrap();
+        assert!(registry.fence_http_registration(&observed.target).is_none());
+        assert!(registry
+            .remove_http_registration(&observed.target)
+            .is_none());
+        assert_eq!(gate(&registry, &new_id).state(), HttpDrainState::Pending);
+    }
 }
 
 #[test]

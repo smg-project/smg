@@ -2875,6 +2875,79 @@ fn a_delete_setting(url: &str) -> DeleteSetting {
 }
 
 #[tokio::test]
+async fn issue_9777_kept_removals_merge_only_identical_strict_jobs_in_place() {
+    let url = "http://ordered:8000";
+    let (app, _, registry, _, id) = a_delete_setting(url);
+    let (queue, _next) = QueueTest::recording(&app);
+    QueueTest::hold_url_for_tests(&queue, url, "AddWorker");
+    let a = registry.observe_http_drain(&id).unwrap().target;
+    let mut b = a.clone();
+    b.registration_revision += 1;
+    let strict = |url: &str, target: &HttpDrainTarget| Job::RemoveHttpRegistration {
+        url: url.into(),
+        target: target.clone(),
+    };
+    let mut other_id = a.clone();
+    other_id.worker_id = WorkerId::new();
+    let mut other_registry = a.clone();
+    other_registry.registry_instance_id = WorkerRegistry::new().http_dispatch_instance_id();
+    for other in [
+        strict("http://other:8000", &a),
+        strict(url, &other_id),
+        strict(url, &other_registry),
+    ] {
+        assert!(Job::merge_removals(strict(url, &a), other).is_err());
+    }
+    let legacy = removal(url, Some(&[("ordinary", None)]));
+    for job in [
+        Job::RefreshWorkerLabels {
+            url: url.into(),
+            asker: WorkerJobAsker::Health,
+        },
+        strict(url, &a),
+        legacy,
+        strict(url, &b),
+        strict(url, &a),
+    ] {
+        assert_eq!(queue.submit_or_defer(job).await, Ok(false));
+    }
+    let next = || QueueTest::take_next(QueueTest::state(&queue).kept, url, |_| true);
+    assert!(matches!(next(), Some(Job::RemoveHttpRegistration { target, .. }) if target == a));
+    assert!(
+        matches!(next(), Some(Job::RemoveWorker { expected_revisions: Some(p), .. }) if p == pins(&[("ordinary", None)]))
+    );
+    assert!(matches!(next(), Some(Job::RemoveHttpRegistration { target, .. }) if target == b));
+    assert!(matches!(next(), Some(Job::RefreshWorkerLabels { .. })));
+    assert!(next().is_none());
+}
+
+#[tokio::test]
+async fn issue_9777_strict_job_ignores_same_url_rejoin_and_detaches_with_live_work() {
+    use smg_worker::http_dispatch::HttpDrainState;
+    let url = "http://rejoined:8000";
+    let (app, _, registry, worker, id) = a_delete_setting(url);
+    let old = registry.observe_http_drain(&id).unwrap();
+    registry.remove(&id).unwrap();
+    let current = registry.register(worker).unwrap();
+    let job = |target| Job::RemoveHttpRegistration {
+        url: url.into(),
+        target,
+    };
+    execute_job(&job(old.target), &app, &DashSet::new(), None)
+        .await
+        .unwrap();
+    let observed = registry.observe_http_drain(&current).unwrap();
+    let active = observed.gate.clone().try_reserve().unwrap().first_polled();
+    execute_job(&job(observed.target), &app, &DashSet::new(), None)
+        .await
+        .unwrap();
+    assert!(registry.get_by_url(url).is_none());
+    assert_eq!(observed.gate.state(), HttpDrainState::Stopped);
+    drop(active);
+    assert_eq!(observed.gate.state(), HttpDrainState::Drained);
+}
+
+#[tokio::test]
 async fn a_kept_delete_removal_removes_the_worker_the_delete_saw() {
     let url = "http://10.0.0.9:8000";
     let (context, queue, registry, _worker, id) = a_delete_setting(url);

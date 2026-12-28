@@ -21,6 +21,9 @@ pub struct WorkerRemovalRequest {
     /// Revision guards by registry worker id; a worker missing from the map is left alone, an id
     /// mapped to `None` is removed at any revision, and a `None` map removes every match.
     pub expected_revisions: Option<HashMap<String, Option<u64>>>,
+    /// When present, this replaces URL selection and all runtime revision guards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_http_registration: Option<crate::http_dispatch::HttpDrainTarget>,
 }
 
 /// Selects the registered workers at the removal's URL or under it as their DP base URL, keeping
@@ -35,6 +38,12 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
     ) -> WorkflowResult<StepResult> {
         let request = &mut context.data.config;
         let registry = require_host(context.data.host.as_ref())?.worker_registry();
+
+        if let Some(target) = &request.exact_http_registration {
+            let selected = registry.current_http_registration(target);
+            context.data.keep_only(selected.into_iter().collect());
+            return Ok(StepResult::Success);
+        }
 
         let mut workers_to_remove = find_workers_by_url(registry, &request.url);
 
@@ -148,6 +157,7 @@ mod tests {
             config: WorkerRemovalRequest {
                 url: group_url,
                 expected_revisions: Some(pins),
+                exact_http_registration: None,
             },
             asker: WorkerJobAsker::Api,
             workers_to_remove: None,

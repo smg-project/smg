@@ -62,7 +62,8 @@ mod snapshot;
 mod zmq_ranks;
 
 /// Unique identifier for a worker.
-#[derive(Debug, Clone, Eq)]
+#[derive(Debug, Clone, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct WorkerId(String);
 
 #[cfg(test)]
@@ -360,6 +361,9 @@ struct FleetUpdate {
     pending_ready_promotions: Vec<PendingReadyPromotion>,
     next_promotion_id: u64,
     last_registration_revision: u64,
+    // A mesh update that meets a cleanup asks for a fresh read when it ends.
+    cleaning_urls: FxHashMap<String, Option<Arc<Notify>>>,
+    publishing_urls: FxHashMap<String, usize>,
     pending_sampling_checks: Vec<Arc<dyn Worker>>,
     #[cfg(any(test, feature = "test-util"))]
     builds: usize,
@@ -572,6 +576,50 @@ struct AtomicMembershipBatch<'a, G: Generation> {
 impl<G: Generation> Drop for AtomicMembershipBatch<'_, G> {
     fn drop(&mut self) {
         self.registry.finish_atomic_batch();
+    }
+}
+
+struct UrlCleanup<'a, G: Generation> {
+    registry: &'a WorkerRegistry<G>,
+    url: &'a str,
+}
+
+impl<G: Generation> Drop for UrlCleanup<'_, G> {
+    fn drop(&mut self) {
+        let retry_import = self
+            .registry
+            .global_routing_update
+            .lock()
+            .cleaning_urls
+            .remove(self.url);
+        self.registry.url_cleaned.notify_all();
+        self.registry.cleanup_finished.notify_waiters();
+        if let Some(Some(retry)) = retry_import {
+            retry.notify_one();
+        }
+    }
+}
+
+/// Short-lived intent to publish. Registrations may still race one another;
+/// only a cleanup must wait for their synchronous commits to finish.
+struct UrlPublications<'a, G: Generation, U: Iterator<Item = &'a str>> {
+    registry: &'a WorkerRegistry<G>,
+    urls: U,
+}
+
+impl<'a, G: Generation, U: Iterator<Item = &'a str>> Drop for UrlPublications<'a, G, U> {
+    fn drop(&mut self) {
+        let mut update = self.registry.global_routing_update.lock();
+        for url in &mut self.urls {
+            if let Some(count) = update.publishing_urls.get_mut(url) {
+                *count -= 1;
+                if *count == 0 {
+                    update.publishing_urls.remove(url);
+                }
+            }
+        }
+        drop(update);
+        self.registry.url_cleaned.notify_all();
     }
 }
 
@@ -803,6 +851,8 @@ pub struct WorkerRegistry<G> {
     atomic_gate: AtomicGate,
     has_pending_ready_promotions: AtomicU8,
     global_routing_update: parking_lot::Mutex<FleetUpdate>,
+    url_cleaned: parking_lot::Condvar,
+    cleanup_finished: Notify,
     global_routing_snapshot: ArcSwap<G>,
     empty_generation: Arc<G>,
 
@@ -894,6 +944,8 @@ impl<G: Generation> WorkerRegistry<G> {
             atomic_gate: AtomicGate::default(),
             has_pending_ready_promotions: AtomicU8::new(PROMOTIONS_NONE),
             global_routing_update: parking_lot::Mutex::default(),
+            url_cleaned: parking_lot::Condvar::new(),
+            cleanup_finished: Notify::new(),
             global_routing_snapshot: ArcSwap::from(Arc::clone(&empty_generation)),
             empty_generation,
             model_alias_index: Arc::new(DashMap::with_hasher(FxBuildHasher)),
@@ -948,6 +1000,66 @@ impl<G: Generation> WorkerRegistry<G> {
     /// imported from a peer's published state.
     pub fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
         self.worker_origins.get(worker_id).map(|entry| *entry)
+    }
+
+    fn try_publish_urls<'a, U>(
+        &'a self,
+        urls: U,
+        retry_import: Option<&Arc<Notify>>,
+    ) -> Option<UrlPublications<'a, G, U>>
+    where
+        U: Iterator<Item = &'a str> + Clone,
+    {
+        let mut update = self.global_routing_update.lock();
+        for url in urls.clone() {
+            if let Some(retry) = update.cleaning_urls.get_mut(url) {
+                if let Some(wake) = retry_import {
+                    *retry = Some(Arc::clone(wake));
+                }
+                return None;
+            }
+        }
+        for url in urls.clone() {
+            *update.publishing_urls.entry(url.to_owned()).or_default() += 1;
+        }
+        Some(UrlPublications {
+            registry: self,
+            urls,
+        })
+    }
+
+    /// Wait without occupying an executor thread or reserving part of a batch.
+    /// Hold the returned claim through validation and synchronous publication only.
+    pub async fn claim_registration_batch<'a>(
+        &'a self,
+        workers: &'a [Arc<dyn Worker>],
+    ) -> impl Drop + 'a {
+        loop {
+            // Subscribe before checking so a release before the first poll isn't lost.
+            let finished = self.cleanup_finished.notified();
+            if let Some(claim) = self.try_publish_urls(workers.iter().map(|w| w.url()), None) {
+                return claim;
+            }
+            finished.await;
+        }
+    }
+
+    /// Claim an absent worker's exact URL while deleting URL-keyed state on a
+    /// blocking thread. Only a fresh registration at this URL has to wait. The
+    /// claim holds no registry lock; drop it before calling back into membership.
+    pub fn claim_url_cleanup<'a>(&'a self, url: &'a str) -> Option<impl Drop + 'a> {
+        let mut update = self.global_routing_update.lock();
+        self.url_cleaned.wait_while(&mut update, |u| {
+            u.cleaning_urls.contains_key(url) || u.publishing_urls.contains_key(url)
+        });
+        if self.get_by_url(url).is_some() {
+            return None;
+        }
+        update.cleaning_urls.insert(url.to_owned(), None);
+        Some(UrlCleanup {
+            registry: self,
+            url,
+        })
     }
 
     /// Whether a worker this node owns serves the canonical model `model_id`.
@@ -3195,19 +3307,32 @@ impl<G: Generation> WorkerRegistry<G> {
             .then(|| self.hold_overload_edge());
         let mut update = self.global_routing_update.lock();
 
-        // A removal between the id read and these locks gave the URL up; a worker laid under that
-        // id would be unreachable, so the registration binds the URL again.
-        if self
-            .url_to_id
-            .get(worker.url())
-            .is_none_or(|bound| *bound != worker_id)
+        // A cleanup may have claimed this URL while it was vacant, even if a
+        // reservation already named this ID. Wait outside the mutation, overload
+        // and publication locks, then resolve the binding again as for a lost ID.
+        let cleaning = update.cleaning_urls.contains_key(worker.url());
+        if cleaning
+            || self
+                .url_to_id
+                .get(worker.url())
+                .is_none_or(|bound| *bound != worker_id)
         {
+            if cleaning && !use_reservation {
+                // A rank requires a vacant URL. Do not let its own provisional
+                // binding look like a conflicting registration on retry.
+                self.drop_unused_reservation(worker.url(), &worker_id, &update);
+            }
             drop(update);
             drop(edge);
             drop(_guard);
             drop(lock);
             drop(_write);
             drop(_drain);
+            if cleaning {
+                let mut update = self.global_routing_update.lock();
+                self.url_cleaned
+                    .wait_while(&mut update, |u| u.cleaning_urls.contains_key(worker.url()));
+            }
             return self.register_inner(worker, origin, use_reservation);
         }
 
@@ -4685,6 +4810,12 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Import or update a worker another node published; ZMQ workers and workers this node owns are
     /// left alone.
     pub fn on_remote_worker_state(&self, state: &RemoteWorkerState) {
+        self.import_remote_worker(state, None);
+    }
+
+    /// A synchronous mesh pass on an executor must not wait for a cache purge.
+    /// Arrange a fresh read of the store when a contended URL becomes available.
+    pub fn import_remote_worker(&self, state: &RemoteWorkerState, retry: Option<&Arc<Notify>>) {
         // ZMQ is a same-host transport: its `ipc://` endpoint names a socket on the publisher's
         // machine; this guard also covers peers running older builds.
         if ConnectionMode::from_url(&state.url) == Some(ConnectionMode::Zmq) {
@@ -4782,6 +4913,18 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         };
 
+        let spec_applied = spec.is_some();
+        let worker: Arc<dyn Worker> = Arc::new(self.import_from(state, spec));
+        let _publication = if let Some(retry) = retry {
+            let Some(claim) = self.try_publish_urls(std::iter::once(worker.url()), Some(retry))
+            else {
+                return;
+            };
+            Some(claim)
+        } else {
+            None
+        };
+
         // Adopt the publisher's worker id so a later tombstone for `worker:{id}`, which carries
         // only the key, resolves to this worker.
         if !state.worker_id.is_empty() {
@@ -4790,12 +4933,9 @@ impl<G: Generation> WorkerRegistry<G> {
                 .or_insert_with(|| WorkerId::from_string(state.worker_id.clone()));
         }
 
-        let spec_applied = spec.is_some();
-        let worker: Arc<dyn Worker> = Arc::new(self.import_from(state, spec));
-
         // A `Mesh` origin keeps the outbound sync from re-publishing the imported state, which
         // would version-bump the CRDT in a loop.
-        if let Some(id) = self.register_inner(worker, WorkerOrigin::Mesh, true) {
+        if let Some(id) = self.register_inner(Arc::clone(&worker), WorkerOrigin::Mesh, true) {
             let record = ImportRecord {
                 version: state.version,
                 from_spec: spec_applied,

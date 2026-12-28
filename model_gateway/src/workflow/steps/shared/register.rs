@@ -241,6 +241,12 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             }
         }
 
+        // No validation or partial write before a possible wait. A new cleanup
+        // cannot start between this admission and the last registry insertion.
+        let publication = app_context
+            .worker_registry
+            .claim_registration_batch(workers)
+            .await;
         let registration_mode = context.data.registration_mode();
 
         // Read before the write: only the registry as it is now knows the replaced workers.
@@ -253,6 +259,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             context.data.expected_pool_tls_digest(),
             context.data.symphony_table(),
         )?;
+        drop(publication);
 
         for model_id in &left_models {
             if !app_context.worker_registry.serves_model_locally(model_id) {

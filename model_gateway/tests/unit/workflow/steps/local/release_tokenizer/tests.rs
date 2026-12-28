@@ -132,6 +132,32 @@ fn bare_http_worker(app_context: &AppContext, url: &str, model: &str) -> Arc<dyn
     worker
 }
 
+#[tokio::test]
+async fn issue_9777_strict_release_only_unloads_the_departed_workers_unserved_model() {
+    let url = "http://strict:8000";
+    for successor in [None, Some("m"), Some("other")] {
+        let app = app_context();
+        let old = bare_http_worker(&app, url, "m");
+        worker_tokenizer(&app, "m", "/tok/m").await;
+        let id = app.worker_registry.get_id_by_url(url).unwrap();
+        let mut data =
+            create_worker_removal_workflow_data(url.into(), None, app.clone(), WorkerJobAsker::Api);
+        data.config.exact_http_registration =
+            Some(app.worker_registry.observe_http_drain(&id).unwrap().target);
+        data.keep_only(vec![old]);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        RemoveFromWorkerRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        if let Some(model) = successor {
+            bare_http_worker(&app, url, model);
+        }
+        ReleaseTokenizerStep.execute(&mut ctx).await.unwrap();
+        assert_eq!(app.tokenizer_registry.contains("m"), successor == Some("m"));
+    }
+}
+
 async fn settle() {
     for _ in 0..16 {
         tokio::task::yield_now().await;

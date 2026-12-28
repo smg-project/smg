@@ -96,6 +96,24 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
         context: &mut WorkflowContext<WorkerRemovalWorkflowData<H>>,
     ) -> WorkflowResult<StepResult> {
         let host = require_host(context.data.host.as_ref())?;
+        if let Some(target) = &context.data.config.exact_http_registration {
+            context.data.drained_workers.clear();
+            let mut kept = Vec::new();
+            if !context.data.worker_urls.is_empty() {
+                if let Some((worker, previous)) =
+                    host.worker_registry().fence_http_registration(target)
+                {
+                    if matches!(previous, WorkerStatus::Ready | WorkerStatus::Draining) {
+                        context.data.drained_workers.push(Arc::clone(&worker));
+                    }
+                    kept.push(worker);
+                }
+            }
+            context.data.keep_only(kept);
+            settle_drained_workers(&context.data.drained_workers).await;
+            return Ok(StepResult::Success);
+        }
+
         let workers_to_remove = context
             .data
             .actual_workers_to_remove
@@ -269,6 +287,7 @@ mod tests {
             config: crate::workflow::WorkerRemovalRequest {
                 url: worker_urls.first().cloned().unwrap_or_default(),
                 expected_revisions: None,
+                exact_http_registration: None,
             },
             workers_to_remove: Some(WorkerList::from_workers(&workers)),
             worker_urls,

@@ -439,6 +439,59 @@ async fn a_removal_takes_the_policy_of_the_worker_a_replacement_put_in_its_place
     assert_eq!(policy_of(&app_context, "qwen"), None);
 }
 
+#[test]
+fn issue_9777_strict_cleanup_rechecks_publication_when_blocking_work_starts() {
+    // Hold only this runtime's blocking thread, not the process-wide cache semaphore.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let url = "http://strict-cleanup:8000";
+        for successor in [Some("m"), Some("other"), None] {
+            let app = app_context();
+            let old = worker(url, "m");
+            register(&app, old.clone(), "cache_aware").await;
+            let id = app.worker_registry.get_id_by_url(url).unwrap();
+            let mut ctx = removal_of(&app, old);
+            ctx.data.config.exact_http_registration =
+                Some(app.worker_registry.observe_http_drain(&id).unwrap().target);
+            RemoveFromWorkerRegistryStep
+                .execute(&mut ctx)
+                .await
+                .unwrap();
+            let policy = app.policy_registry.get_policy("m").unwrap();
+            let tree = policy
+                .as_any()
+                .downcast_ref::<CacheAwarePolicy>()
+                .unwrap()
+                .string_tree("m")
+                .unwrap();
+            let (release, hold) = tokio::sync::oneshot::channel();
+            let held = tokio::task::spawn_blocking(move || hold.blocking_recv());
+            let cleanup = RemoveFromPolicyRegistryStep.execute(&mut ctx);
+            tokio::pin!(cleanup);
+            assert!(futures::poll!(&mut cleanup).is_pending());
+            if let Some(model) = successor {
+                register(&app, worker(url, model), "cache_aware").await;
+            }
+            tree.insert_text("a prompt served at this address", url);
+            release.send(()).unwrap();
+            held.await.unwrap().unwrap();
+            cleanup.await.unwrap();
+            assert_eq!(policy_of(&app, "m").is_some(), successor == Some("m"));
+            assert_eq!(
+                tree.get_tenant_char_count().contains_key(url),
+                successor.is_some()
+            );
+            if let Some(model) = successor {
+                assert_eq!(policy_of(&app, model), Some("cache_aware"));
+            }
+        }
+    });
+}
+
 #[tokio::test]
 async fn a_removal_purges_the_cache_tenant_of_the_worker_a_replacement_put_in_its_place() {
     let app_context = app_context();

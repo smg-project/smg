@@ -128,6 +128,7 @@ pub fn create_worker_removal_workflow_data(
         config: WorkerRemovalRequest {
             url,
             expected_revisions,
+            exact_http_registration: None,
         },
         asker,
         workers_to_remove: None,

@@ -38,6 +38,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for ReleaseTokenizerStep {
             .data
             .actual_workers_to_remove
             .iter()
+            .filter(|_| context.data.config.exact_http_registration.is_none())
             .flatten()
             .chain(&context.data.removed_workers)
             .collect();

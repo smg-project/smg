@@ -1,6 +1,13 @@
 use llm_tokenizer::TokenizerRegistry;
-use openai_protocol::model_card::ModelCard;
-use smg_worker::identity::basic::{ConnectionMode, Worker};
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{HealthCheckConfig, WorkerStatus},
+};
+use smg_worker::{
+    http_dispatch::HttpDrainState,
+    identity::basic::{ConnectionMode, Worker},
+    workflow::{DrainWorkersStep, FindWorkersToRemoveStep, RemoveFromWorkerRegistryStep},
+};
 use wfaas::{
     StepExecutor, StepId, StepResult, StepStatus, WorkflowContext, WorkflowEngine, WorkflowError,
     WorkflowId, WorkflowInstanceId, WorkflowResult, WorkflowState, WorkflowStatus,
@@ -121,17 +128,17 @@ fn the_tokenizer_release_waits_on_the_registry_step_alone() {
     );
 }
 
-struct FailingPolicyCleanup;
+struct FailingRemovalStep(&'static str);
 
 #[async_trait::async_trait]
-impl StepExecutor<WorkerRemovalWorkflowData> for FailingPolicyCleanup {
+impl StepExecutor<WorkerRemovalWorkflowData> for FailingRemovalStep {
     async fn execute(
         &self,
         _context: &mut WorkflowContext<WorkerRemovalWorkflowData>,
     ) -> WorkflowResult<StepResult> {
         Err(WorkflowError::StepFailed {
-            step_id: StepId::new("remove_from_policy_registry"),
-            message: "the cleanup timed out".to_string(),
+            step_id: StepId::new(self.0),
+            message: "the step timed out".to_string(),
         })
     }
 
@@ -153,6 +160,176 @@ async fn settled(
         state = engine.get_status(instance_id).await.unwrap();
     }
     state
+}
+
+const HTTP_URL: &str = "http://strict:8000";
+
+fn strict_removal(status: WorkerStatus) -> WorkflowContext<WorkerRemovalWorkflowData> {
+    let registry = Arc::new(WorkerRegistry::new());
+    let app = app_context_for_tests(RouterConfig::default(), registry.clone());
+    let worker = Arc::new(
+        BasicWorkerBuilder::new(HTTP_URL)
+            .model(ModelCard::new("m"))
+            .health_config(HealthCheckConfig {
+                drain_settle_secs: 7,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let id = registry.register(worker).unwrap();
+    registry.transition_status(&id, status);
+    let mut data = create_worker_removal_workflow_data(
+        "http://not-the-target:8000".into(),
+        None,
+        app,
+        WorkerJobAsker::Api,
+    );
+    data.config.exact_http_registration = Some(registry.observe_http_drain(&id).unwrap().target);
+    WorkflowContext::new(WorkflowInstanceId::new(), data)
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue_9777_strict_removal_settles_only_previously_ready_or_draining_workers() {
+    use WorkerStatus::*;
+    for status in [Ready, Draining, Pending, NotReady, Failed] {
+        let mut ctx = strict_removal(status);
+        let registry = ctx.data.host.as_ref().unwrap().worker_registry.clone();
+        let id = registry.get_id_by_url(HTTP_URL).unwrap();
+        let gate = registry.observe_http_drain(&id).unwrap().gate;
+        FindWorkersToRemoveStep.execute(&mut ctx).await.unwrap();
+        assert_eq!(ctx.data.worker_urls, [HTTP_URL]);
+        let start = tokio::time::Instant::now();
+        DrainWorkersStep.execute(&mut ctx).await.unwrap();
+        let waits = matches!(status, Ready | Draining);
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(if waits { 7 } else { 0 })
+        );
+        assert_eq!(ctx.data.drained_workers.len(), usize::from(waits));
+        assert_eq!(registry.get(&id).unwrap().status(), Draining);
+        assert_eq!(gate.state(), HttpDrainState::Drained);
+        RemoveFromWorkerRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        assert!(registry.get(&id).is_none());
+        assert_eq!(ctx.data.removed_workers[0].url(), HTTP_URL);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue_9777_strict_removal_leaves_replacements_before_and_during_settle() {
+    for before_fence in [true, false] {
+        let mut ctx = strict_removal(WorkerStatus::Ready);
+        let registry = ctx.data.host.as_ref().unwrap().worker_registry.clone();
+        let id = registry.get_id_by_url(HTTP_URL).unwrap();
+        let replace = || {
+            let next = Arc::new(BasicWorkerBuilder::new(HTTP_URL).build());
+            assert!(registry.replace(&id, next));
+            if before_fence {
+                registry
+                    .transition_status(&id, WorkerStatus::Draining)
+                    .unwrap();
+            }
+            assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
+        };
+        FindWorkersToRemoveStep.execute(&mut ctx).await.unwrap();
+        if before_fence {
+            replace();
+        }
+        {
+            let drain = DrainWorkersStep.execute(&mut ctx);
+            tokio::pin!(drain);
+            if !before_fence {
+                assert!(futures::poll!(&mut drain).is_pending());
+                replace();
+            }
+            drain.await.unwrap();
+        }
+        RemoveFromWorkerRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        assert!(ctx
+            .data
+            .actual_workers_to_remove
+            .as_ref()
+            .unwrap()
+            .is_empty());
+        assert!(ctx.data.removed_workers.is_empty());
+        assert!(ctx.data.worker_urls.is_empty());
+        assert!(ctx.data.affected_models.is_empty());
+        registry
+            .transition_status(&id, WorkerStatus::Ready)
+            .unwrap();
+        assert!(registry
+            .observe_http_drain(&id)
+            .unwrap()
+            .gate
+            .try_reserve()
+            .is_some());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue_9777_restored_strict_removal_rejects_a_different_registry() {
+    let mut ctx = strict_removal(WorkerStatus::Ready);
+    FindWorkersToRemoveStep.execute(&mut ctx).await.unwrap();
+    let mut fresh = strict_removal(WorkerStatus::Ready);
+    // Isolate the instance check: even the ID and the registration revision collide.
+    let target = fresh.data.config.exact_http_registration.take().unwrap();
+    ctx.data
+        .config
+        .exact_http_registration
+        .as_mut()
+        .unwrap()
+        .worker_id = target.worker_id.clone();
+    let saved = serde_json::to_vec(&ctx.data).unwrap();
+    ctx.data = serde_json::from_slice(&saved).unwrap();
+    ctx.data.host = fresh.data.host;
+    DrainWorkersStep.execute(&mut ctx).await.unwrap();
+    RemoveFromWorkerRegistryStep
+        .execute(&mut ctx)
+        .await
+        .unwrap();
+    let registry = &ctx.data.host.as_ref().unwrap().worker_registry;
+    assert!(ctx.data.removed_workers.is_empty());
+    assert!(registry
+        .observe_http_drain(&target.worker_id)
+        .unwrap()
+        .gate
+        .try_reserve()
+        .is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue_9777_strict_fence_survives_a_failed_detach() {
+    let ctx = strict_removal(WorkerStatus::Draining);
+    let registry = ctx.data.host.as_ref().unwrap().worker_registry.clone();
+    let id = registry.get_id_by_url(HTTP_URL).unwrap();
+    registry
+        .transition_status(&id, WorkerStatus::Ready)
+        .unwrap();
+    let mut workflow = create_worker_removal_workflow();
+    workflow
+        .steps
+        .iter_mut()
+        .find(|s| s.id == StepId::new(REMOVE_FROM_WORKER_REGISTRY_STEP))
+        .unwrap()
+        .executor = Arc::new(FailingRemovalStep(REMOVE_FROM_WORKER_REGISTRY_STEP));
+    let engine = WorkflowEngine::new();
+    engine.register_workflow(workflow).unwrap();
+    let run = engine
+        .start_workflow(WorkflowId::new("worker_removal"), ctx.data)
+        .await
+        .unwrap();
+    assert_eq!(settled(&engine, run).await.status, WorkflowStatus::Failed);
+    assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
+    assert_eq!(registry.transition_status(&id, WorkerStatus::Ready), None);
+    assert_eq!(
+        registry.observe_http_drain(&id).unwrap().gate.state(),
+        HttpDrainState::Drained
+    );
 }
 
 /// A failed step's dependents are never scheduled, so the release depends on the registry step and
@@ -199,7 +376,7 @@ async fn a_failed_policy_cleanup_does_not_keep_the_departed_models_tokenizer() {
         .iter_mut()
         .find(|step| step.id == StepId::new("remove_from_policy_registry"))
         .unwrap()
-        .executor = Arc::new(FailingPolicyCleanup);
+        .executor = Arc::new(FailingRemovalStep("remove_from_policy_registry"));
     let engine: WorkflowEngine<WorkerRemovalWorkflowData> = WorkflowEngine::new();
     engine.register_workflow(workflow).unwrap();
 

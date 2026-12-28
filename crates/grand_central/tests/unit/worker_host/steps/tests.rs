@@ -168,6 +168,7 @@ impl Fixture {
             config: WorkerRemovalRequest {
                 url: URL.to_owned(),
                 expected_revisions: None,
+                exact_http_registration: None,
             },
             host: Some(Arc::clone(&self.host)),
             workers_to_remove: None,

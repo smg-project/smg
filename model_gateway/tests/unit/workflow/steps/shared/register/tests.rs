@@ -16,6 +16,71 @@ fn worker(model_id: &str) -> Arc<dyn Worker> {
     worker_at("http://worker:8080", model_id)
 }
 
+#[tokio::test]
+async fn issue_9777_registration_yields_to_cleanup_and_cancels_without_a_late_write() {
+    use std::time::Duration;
+
+    use openai_protocol::worker::WorkerSpec;
+    use wfaas::WorkflowInstanceId;
+
+    use crate::{
+        app_context::testing::app_context_for_tests, config::RouterConfig,
+        workflow::create_worker_workflow_data,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let app = app_context_for_tests(RouterConfig::default(), registry.clone());
+    let url = "http://rejoin:8080";
+    let id = registry.reserve_id_for_url(url);
+    let post = |workers| {
+        let mut data = create_worker_workflow_data(
+            WorkerSpec::new(url),
+            WorkerRegistrationMode::CreateOnly,
+            app.clone(),
+            WorkerJobAsker::Api,
+        );
+        data.actual_workers = Some(workers);
+        WorkflowContext::new(WorkflowInstanceId::new(), data)
+    };
+
+    // A blocking poll would prevent even this current-thread runtime's deadline
+    // from firing. Bound the hold independently so that regression fails, not hangs.
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let cleanup = tokio::task::spawn_blocking({
+        let registry = registry.clone();
+        move || {
+            let _claim = registry.claim_url_cleanup(url).unwrap();
+            ready.send(()).unwrap();
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    });
+    started.await.unwrap();
+    let other = "http://first-in-batch:8080";
+    let mut cancelled = post(vec![worker_at(other, "m"), worker_at(url, "m")]);
+    assert!(tokio::time::timeout(
+        Duration::from_millis(10),
+        RegisterWorkersStep.execute(&mut cancelled)
+    )
+    .await
+    .is_err());
+    assert!(registry.get_id_by_url_or_reservation(other).is_none());
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url).as_ref(),
+        Some(&id)
+    );
+
+    let next = worker_at(url, "next");
+    let mut retry = post(vec![next.clone()]);
+    let mut commit = RegisterWorkersStep.execute(&mut retry);
+    assert!(futures::poll!(&mut commit).is_pending());
+    release.send(()).unwrap();
+    cleanup.await.unwrap();
+    commit.await.unwrap();
+    assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &next));
+    assert!(registry.get_id_by_url_or_reservation(other).is_none());
+}
+
 #[test]
 fn the_registry_names_what_a_registration_left_in_it() {
     use openai_protocol::worker::WorkerSpec;
@@ -444,18 +509,23 @@ async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
     );
 }
 
-#[test]
-fn check_batch_rejects_stale_or_mismatched_pool_tls_policy_guard() {
+#[tokio::test]
+async fn check_batch_rejects_stale_or_mismatched_pool_tls_policy_guard() {
+    use openai_protocol::worker::WorkerSpec;
     use smg_worker::{
         connection::backend_tls::{
             BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard,
         },
         inference_pool::InferencePoolKey,
     };
+    use wfaas::WorkflowInstanceId;
 
-    use crate::server::http_client;
+    use crate::{
+        app_context::testing::app_context_for_tests, config::RouterConfig, server::http_client,
+        workflow::create_worker_workflow_data,
+    };
 
-    let registry = WorkerRegistry::new();
+    let registry = Arc::new(WorkerRegistry::new());
     let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
     let pool = InferencePoolKey::new("ml", "llama").unwrap();
     let policy_v1 = Arc::new(BackendTlsPolicyConfig {
@@ -497,13 +567,23 @@ fn check_batch_rejects_stale_or_mismatched_pool_tls_policy_guard() {
     .expect_err("mismatched expected digest must fail closed");
     assert!(matches!(err, WorkflowError::StepFailed { .. }));
 
+    let claim = registry.claim_url_cleanup(guarded.url()).unwrap();
+    let mut data = create_worker_workflow_data(
+        WorkerSpec::new(guarded.url()),
+        WorkerRegistrationMode::Upsert,
+        app_context_for_tests(RouterConfig::default(), registry.clone()),
+        WorkerJobAsker::Api,
+    );
+    data.expected_pool_tls_digest = Some(policy_v1.digest());
+    data.actual_workers = Some(vec![guarded.clone()]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    let mut commit = RegisterWorkersStep.execute(&mut ctx);
+    assert!(futures::poll!(&mut commit).is_pending());
     tls_registry.replace(HashMap::from([(pool, Arc::clone(&policy_v2))]));
-    let err = check_batch(
-        &registry,
-        std::slice::from_ref(&guarded),
-        &WorkerRegistrationMode::Upsert,
-        Some(policy_v1.digest()),
-    )
-    .expect_err("rotated pool TLS policy must reject worker before commit");
-    assert!(matches!(err, WorkflowError::StepFailed { .. }));
+    drop(claim);
+    let err = commit
+        .await
+        .expect_err("rotation during cleanup must reject publication");
+    assert!(err.to_string().contains(STALE_POOL_TLS_POLICY));
+    assert!(registry.get_by_url(guarded.url()).is_none());
 }

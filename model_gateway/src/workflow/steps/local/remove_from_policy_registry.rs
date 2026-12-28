@@ -14,7 +14,6 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 use super::forget_cache_events::forget_cache_events;
 use crate::{
     app_context::AppContext,
-    policies::PolicyRegistry,
     routers::common::snapshot::WorkerRegistry,
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
@@ -26,22 +25,14 @@ static CACHE_REMOVAL_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_CA
 pub struct RemoveFromPolicyRegistryStep;
 
 impl RemoveFromPolicyRegistryStep {
-    async fn remove_cache_state(
-        policy_registry: Arc<PolicyRegistry>,
-        removals: HashMap<String, HashSet<String>>,
-    ) {
-        if removals.is_empty() {
-            return;
-        }
+    async fn remove_cache_state(remove: impl FnOnce() + Send + 'static) {
         let Ok(permit) = CACHE_REMOVAL_PERMITS.acquire().await else {
             error!("Cache-removal semaphore closed");
             return;
         };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            for (model_id, worker_urls) in removals {
-                policy_registry.remove_workers_from_cache_aware(&model_id, &worker_urls);
-            }
+            remove();
         })
         .await;
 
@@ -52,9 +43,31 @@ impl RemoveFromPolicyRegistryStep {
 
     /// The exact lookup misses ranks registered under `url@rank`.
     pub(crate) fn forget_encode_pool_if_unserved(registry: &WorkerRegistry, url: &str) {
-        if registry.get_by_url(url).is_none() {
-            TokenSpeedEncoderClient::forget_cached(url);
-        }
+        TokenSpeedEncoderClient::forget_cached_if(url, || registry.get_by_url(url).is_none());
+    }
+
+    async fn forget_http_registration(app: &AppContext, worker: &Arc<dyn Worker>) {
+        // HTTP has no KV subscription. The URL can be reclaimed while this work
+        // waits for a permit or a blocking thread.
+        let registry = Arc::clone(&app.worker_registry);
+        let policies = Arc::clone(&app.policy_registry);
+        let worker = Arc::clone(worker);
+        Self::remove_cache_state(move || {
+            let url = worker.url();
+            let models = WorkerRegistry::policy_model_ids(&worker);
+            if let Some(_claim) = registry.claim_url_cleanup(url) {
+                policies.remove_worker_from_policies(url);
+                let urls = HashSet::from([url.to_owned()]);
+                for model in &models {
+                    policies.remove_workers_from_cache_aware(model, &urls);
+                }
+            }
+            Self::forget_encode_pool_if_unserved(&registry, worker.base_url());
+            for model in models {
+                policies.on_model_unserved_if(&model, || !registry.serves_model_locally(&model));
+            }
+        })
+        .await;
     }
 }
 
@@ -65,6 +78,12 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
         context: &mut WorkflowContext<WorkerRemovalWorkflowData>,
     ) -> WorkflowResult<StepResult> {
         let app_context = require_app_context(context.data.host.as_ref())?;
+        if context.data.config.exact_http_registration.is_some() {
+            if let Some(removed) = context.data.removed_workers.first() {
+                Self::forget_http_registration(app_context, removed).await;
+            }
+            return Ok(StepResult::Success);
+        }
         let workers_to_remove = context
             .data
             .actual_workers_to_remove
@@ -124,7 +143,15 @@ impl RemoveFromPolicyRegistryStep {
                     .insert(worker.url().to_string());
             }
         }
-        Self::remove_cache_state(Arc::clone(&app_context.policy_registry), cache_removals).await;
+        if !cache_removals.is_empty() {
+            let policies = Arc::clone(&app_context.policy_registry);
+            Self::remove_cache_state(move || {
+                for (model, urls) in cache_removals {
+                    policies.remove_workers_from_cache_aware(&model, &urls);
+                }
+            })
+            .await;
+        }
 
         let models: HashSet<String> = workers_to_remove
             .iter()

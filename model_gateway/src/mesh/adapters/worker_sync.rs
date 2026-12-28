@@ -18,7 +18,10 @@ use smg_worker::{
     inference_pool::is_inference_pool_spec,
     registry::{event::WorkerEvent, RemoteWorkerState, WorkerId, WorkerOrigin},
 };
-use tokio::{sync::broadcast, time::Instant};
+use tokio::{
+    sync::{broadcast, Notify},
+    time::Instant,
+};
 use tracing::{debug, info, warn};
 
 use crate::routers::common::snapshot::WorkerRegistry;
@@ -47,6 +50,7 @@ pub struct WorkerSyncAdapter {
     cluster_state: ClusterState,
     down_since: Mutex<HashMap<String, Instant>>,
     retired: Mutex<RetiredEndpoints>,
+    retry_imports: Arc<Notify>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +134,7 @@ impl WorkerSyncAdapter {
             cluster_state,
             down_since: Mutex::new(HashMap::new()),
             retired: Mutex::new(RetiredEndpoints::default()),
+            retry_imports: Arc::new(Notify::new()),
         })
     }
 
@@ -156,8 +161,10 @@ impl WorkerSyncAdapter {
             // Skip the immediate tick because `start` already backfills.
             interval.tick().await;
             loop {
-                interval.tick().await;
-                reconcile.reconcile_once();
+                tokio::select! {
+                    _ = interval.tick() => reconcile.reconcile_once(),
+                    _ = reconcile.retry_imports.notified() => reconcile.backfill_existing(),
+                }
             }
         });
 
@@ -468,8 +475,10 @@ impl WorkerSyncAdapter {
                 if self.holds_back(&state) {
                     self.drop_held_back_import(&state);
                 } else {
-                    self.worker_registry
-                        .on_remote_worker_state(&remote_worker_state(state));
+                    self.worker_registry.import_remote_worker(
+                        &remote_worker_state(state),
+                        Some(&self.retry_imports),
+                    );
                 }
             }
         }

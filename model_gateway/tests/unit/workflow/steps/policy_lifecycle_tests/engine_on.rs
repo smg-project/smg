@@ -57,6 +57,44 @@ fn with_the_engine_on(case: fn()) {
     );
 }
 
+#[tokio::test]
+async fn issue_9777_strict_cleanup_republishes_labels_only_after_the_last_worker_leaves() {
+    let app = app_context(
+        RouterConfig::builder()
+            .round_robin_policy()
+            .build_unchecked(),
+    );
+    let url = "http://labelled:8000";
+    register(&app, worker(url, "m"), "random").await;
+    assert_eq!(policy_of(&app, "m"), Some("random"));
+
+    for rejoin in [true, false] {
+        let registry = &app.worker_registry;
+        let id = registry.get_id_by_url(url).unwrap();
+        let mut ctx = removal_of(&app, registry.get(&id).unwrap());
+        ctx.data.config.exact_http_registration =
+            Some(registry.observe_http_drain(&id).unwrap().target);
+        RemoveFromWorkerRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        if rejoin {
+            register(&app, worker(url, "m"), "power_of_two").await;
+        }
+        RemoveFromPolicyRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(policy_of(&app, "m"), rejoin.then_some("random"));
+    }
+    assert_eq!(
+        app.policy_registry.placing_profile("m").as_deref(),
+        Some("round_robin")
+    );
+    register(&app, worker(url, "m"), "power_of_two").await;
+    assert_eq!(policy_of(&app, "m"), Some("power_of_two"));
+}
+
 #[test]
 fn the_policy_leaves_with_the_last_worker_however_often_it_was_updated() {
     with_the_engine_on(super::the_policy_leaves_with_the_last_worker_however_often_it_was_updated);
