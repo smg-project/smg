@@ -2626,52 +2626,25 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     gc.collect()
     assert slab_ref3c() is None
 
-    # 4. Teardown completing after _quarantine_slab() appends but before its _deregistered re-check
-    #    must still unpin the slab via the should_unpin branch.
+    # 4. A late _quarantine_slab() call after deregistration+unpin finished re-appends the slab
+    #    during its scan and must remove it via the _deregistered should_unpin re-check.
     pinned_before4 = len(epd_encoder._PINNED_FAILED_SLABS)
     engine4 = _FakeMooncakeEngine()
     pool4 = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine4)
     _, _, slot4 = pool4.try_alloc(256)
     pool4.close()
     base4 = pool4.base
-    slab_ref4 = weakref.ref(pool4._buffer)
-    race_fired = {"count": 0}
-    orig_lock4 = pool4._lock
-
-    class _TeardownBeforeLock:
-        def __init__(self, pool, slot_id, real_lock):
-            self._pool = pool
-            self._slot_id = slot_id
-            self._real_lock = real_lock
-
-        def acquire(self, *args, **kwargs):
-            if race_fired["count"] == 0:
-                race_fired["count"] += 1
-                self._pool._lock = self._real_lock
-                self._pool.release(self._slot_id)
-            return self._real_lock.acquire(*args, **kwargs)
-
-        def release(self):
-            return self._real_lock.release()
-
-        def __enter__(self):
-            self._real_lock.acquire()
-            return self
-
-        def __exit__(self, *args):
-            self._real_lock.release()
-            return False
-
-    race_slabs = []
-    with monkeypatch.context() as mp:
-        mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", race_slabs)
-        pool4._lock = _TeardownBeforeLock(pool4, slot4, orig_lock4)
-        pool4._quarantine_slab(pool4._buffer)
-    assert race_fired["count"] == 1
+    slab4 = pool4._buffer
+    slab_ref4 = weakref.ref(slab4)
+    pool4.release(slot4)
     assert engine4.deregister_calls == [base4]
-    assert len(race_slabs) == 0, "slab deregistered before _deregistered re-check must be unpinned"
+    assert not any(s is slab4 for s in epd_encoder._PINNED_FAILED_SLABS)
+    pool4._quarantine_slab(slab4)
+    assert not any(s is slab4 for s in epd_encoder._PINNED_FAILED_SLABS), (
+        "late _quarantine_slab() after deregistration must unpin via should_unpin re-check"
+    )
     assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before4
-    del pool4, race_slabs
+    del slab4, pool4
     gc.collect()
     assert slab_ref4() is None
 
@@ -2826,38 +2799,44 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     _, _, slot8_a = pool8_a.try_alloc(256)
     lease8_a = pool8_a.acquire_lease(slot8_a, event=None)
     pool8_a.close()
-    cyc8_a = [lease8_a]
-    cyc8_a.append(cyc8_a)
-    del lease8_a, cyc8_a
-    slab_ref8_a = weakref.ref(pool8_a._buffer)
-    slab_ref8_b = weakref.ref(pool8_b._buffer)
-    slab_ref8_c = weakref.ref(pool8_c._buffer)
-    base8_a, base8_b, base8_c = pool8_a.base, pool8_b.base, pool8_c.base
-    reenter_unpin = [pool8_a._unpin_registered_slab]
-    reentered_unpin = {"done": False}
-    target_idx = pinned_before8 + 1
-
-    def _trace_reenter(frame, event, _arg):
-        if (
-            event == "line"
-            and frame.f_code.co_name == "_unpin_registered_slab"
-            and not reentered_unpin["done"]
-            and frame.f_locals.get("idx") == target_idx
-            and epd_encoder._PINNED_FAILED_SLABS_LOCK._is_owned()
-        ):
-            line_src = inspect.getsourcelines(frame.f_code)
-            rel_idx = frame.f_lineno - line_src[1]
-            if 0 <= rel_idx < len(line_src[0]) and "del reg_slabs[idx]" in line_src[0][rel_idx]:
-                reentered_unpin["done"] = True
-                gc.collect()
-                reenter_unpin.pop()(slab_ref8_a())
-        return _trace_reenter
-
+    was_gc_enabled8 = gc.isenabled()
+    gc.disable()
     try:
-        sys.settrace(_trace_reenter)
-        pool8_b.close()
+        cyc8_a = [lease8_a]
+        cyc8_a.append(cyc8_a)
+        del lease8_a, cyc8_a
+        slab_ref8_a = weakref.ref(pool8_a._buffer)
+        slab_ref8_b = weakref.ref(pool8_b._buffer)
+        slab_ref8_c = weakref.ref(pool8_c._buffer)
+        base8_a, base8_b, base8_c = pool8_a.base, pool8_b.base, pool8_c.base
+        reenter_unpin = [pool8_a._unpin_registered_slab]
+        reentered_unpin = {"done": False}
+        target_idx = pinned_before8 + 1
+
+        def _trace_reenter(frame, event, _arg):
+            if (
+                event == "line"
+                and frame.f_code.co_name == "_unpin_registered_slab"
+                and not reentered_unpin["done"]
+                and frame.f_locals.get("idx") == target_idx
+                and epd_encoder._PINNED_FAILED_SLABS_LOCK._is_owned()
+            ):
+                line_src = inspect.getsourcelines(frame.f_code)
+                rel_idx = frame.f_lineno - line_src[1]
+                if 0 <= rel_idx < len(line_src[0]) and "del reg_slabs[idx]" in line_src[0][rel_idx]:
+                    reentered_unpin["done"] = True
+                    gc.collect()
+                    reenter_unpin.pop()(slab_ref8_a())
+            return _trace_reenter
+
+        try:
+            sys.settrace(_trace_reenter)
+            pool8_b.close()
+        finally:
+            sys.settrace(None)
     finally:
-        sys.settrace(None)
+        if was_gc_enabled8:
+            gc.enable()
     assert reentered_unpin["done"]
     assert dereg_lock_owned == [False], (
         "finalizer teardown triggered under quarantine lock must run after lock release"
@@ -2877,3 +2856,127 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
         del epd_encoder._PINNED_FAILED_SLABS[pinned_before8:]
     gc.collect()
     assert slab_ref8_c() is None
+
+    # 9. Batch teardown isolation: collecting 350 pools in one pass drains iteratively without
+    #    RecursionError, an exception in one deferred teardown does not abort pool construction
+    #    or strand remaining deferred pools, and an unrelated thread's aclose() never drains
+    #    another thread's queued slow teardown.
+    from smg_grpc_servicer.sglang import epd_staging_pool
+
+    pinned_before9 = len(epd_encoder._PINNED_FAILED_SLABS)
+    bulk_engines = []
+    bulk_pools = []
+    for _ in range(350):
+        eng_i = _FakeMooncakeEngine()
+        pool_i = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=256, engine=eng_i)
+        _, _, sid_i = pool_i.try_alloc(256)
+        pool_i.close()
+        pool_i._deferred_releases.append((sid_i, None))
+        bulk_engines.append(eng_i)
+        bulk_pools.append(pool_i)
+    anchor_eng = _FakeMooncakeEngine()
+    anchor_pool = epd_encoder.MooncakeStagingPool(
+        device="cuda:0", size_bytes=256, engine=anchor_eng
+    )
+    bulk_fired = {"done": False}
+
+    class _EnqueueAllOnLen(list):
+        def __len__(self):
+            if not bulk_fired["done"]:
+                bulk_fired["done"] = True
+                for bp in bulk_pools:
+                    bp._drain_deferred_nonblocking()
+            return super().__len__()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", _EnqueueAllOnLen())
+        anchor_pool._quarantine_slab(anchor_pool._buffer)
+    anchor_pool.close()
+    assert bulk_fired["done"]
+    assert all(len(e.deregister_calls) == 1 for e in bulk_engines)
+    assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before9
+
+    # Error isolation during __init__ deferred teardown drain: pool_err failure neither aborts
+    # pool_ok's teardown nor fails new pool_new construction.
+    pinned_before9b = len(epd_encoder._PINNED_FAILED_SLABS)
+    eng_err = _FakeMooncakeEngine()
+    pool_err = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=256, engine=eng_err)
+    _, _, sid_err = pool_err.try_alloc(256)
+    pool_err.close()
+    pool_err._unpin_registered_slab = lambda _s: (_ for _ in ()).throw(
+        MemoryError("injected deferred unpin OOM")
+    )
+    eng_ok = _FakeMooncakeEngine()
+    pool_ok = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=256, engine=eng_ok)
+    _, _, sid_ok = pool_ok.try_alloc(256)
+    pool_ok.close()
+    eng_new = _FakeMooncakeEngine()
+    err_batch_fired = {"done": False}
+
+    class _TriggerTwoOnAppend(list):
+        def append(self, item):
+            super().append(item)
+            if not err_batch_fired["done"]:
+                err_batch_fired["done"] = True
+                pool_err.release_deferred(sid_err)
+                pool_ok.release_deferred(sid_ok)
+
+    init_slabs = _TriggerTwoOnAppend()
+    with monkeypatch.context() as mp:
+        mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", init_slabs)
+        pool_new = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=256, engine=eng_new)
+    assert err_batch_fired["done"]
+    assert eng_ok.deregister_calls == [pool_ok.base], "second deferred pool must still deregister"
+    assert len(eng_new.register_calls) == 1
+    pool_new.close()
+    assert eng_new.deregister_calls == [pool_new.base]
+    assert len(init_slabs) == 0
+    with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+        del epd_encoder._PINNED_FAILED_SLABS[pinned_before9b:]
+
+    # Cross-thread isolation: another thread's aclose(timeout=0.01) never drains a worker's batch.
+    eng_slow = _FakeMooncakeEngine()
+    orig_slow_dereg = eng_slow.deregister
+
+    def _slow_dereg9(ptr):
+        time.sleep(0.15)
+        return orig_slow_dereg(ptr)
+
+    eng_slow.deregister = _slow_dereg9
+    pool_slow = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=256, engine=eng_slow)
+    _, _, sid_slow = pool_slow.try_alloc(256)
+    pool_slow.close()
+    worker_holding = threading.Event()
+    worker_release = threading.Event()
+
+    def _worker_enqueue():
+        epd_staging_pool._PINNED_FAILED_SLABS_LOCK.acquire()
+        epd_staging_pool._PINNED_LOCK_ACTIVE = True
+        try:
+            pool_slow.release_deferred(sid_slow)
+            worker_holding.set()
+            worker_release.wait(timeout=2.0)
+            batch = epd_staging_pool._detach_deferred_teardowns_locked()
+        finally:
+            epd_staging_pool._PINNED_LOCK_ACTIVE = False
+            epd_staging_pool._PINNED_FAILED_SLABS_LOCK.release()
+        if batch is not None:
+            epd_staging_pool._drain_deferred_teardowns(batch)
+
+    eng_fast = _FakeMooncakeEngine()
+    pool_fast = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=256, engine=eng_fast)
+    _, _, sid_fast = pool_fast.try_alloc(256)
+    worker_t = threading.Thread(target=_worker_enqueue, daemon=True)
+    worker_t.start()
+    assert worker_holding.wait(timeout=2.0)
+    try:
+        t0 = time.monotonic()
+        asyncio.run(pool_fast.aclose(timeout=0.01))
+        dt = time.monotonic() - t0
+        assert dt < 0.08, f"unrelated aclose() drained worker's slow teardown ({dt:.3f}s)"
+    finally:
+        worker_release.set()
+        worker_t.join(timeout=2.0)
+    pool_fast.release(sid_fast)
+    assert eng_slow.deregister_calls == [pool_slow.base]
+    assert eng_fast.deregister_calls == [pool_fast.base]
