@@ -23,9 +23,9 @@ use crate::{
     },
 };
 
-/// Minimum resized RGB frame byte length for the one-pass `bfloat16` wire road: small images
-/// stay on the two-pass `U8` road, so batches containing any frame below
-/// [`buffer_pool::SMALLEST`] (`256 KiB`) fall back to `preprocess_with_plans`.
+/// One-pass `bfloat16` wire floor: below one pool class (`256 KiB`) that road measured about a
+/// fifth slower in wall time on one thread despite fewer instructions, so a batch with a
+/// smaller resized frame stays on `preprocess_with_plans`.
 const ONE_PASS_WIRE_MIN_FRAME_BYTES: usize = buffer_pool::SMALLEST;
 
 fn takes_one_pass_wire(plan: ResizePlan) -> bool {
@@ -2865,6 +2865,63 @@ mod tests {
             assert_same_bytes(
                 &wire.encoder_input.write_as(EncoderDtype::BFloat16),
                 &two_pass.encoder_input.write_as(EncoderDtype::BFloat16),
+                label,
+            );
+        }
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_twin_cap_gates_16_mib_boundary() {
+        use crate::{pixel_convert::twin14_probe, test_support::assert_same_bytes};
+
+        const TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
+        const BLOCK_BYTES: usize = 4 * 2 * 3 * 14 * 14 * 2;
+        assert_eq!(
+            WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
+            TWIN_MAX_WIRE_BYTES
+        );
+        let cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"max_image_tokens":4096}"#,
+        )
+        .unwrap();
+        let proc = MuseSparkVisionProcessor::from_preprocessor_config(&cfg);
+        let writer = WireWriter::new(&proc.norm, EncoderDtype::BFloat16).unwrap();
+        let has_twin = writer.has_bf16_affine_twin();
+        let max_blocks = TWIN_MAX_WIRE_BYTES / BLOCK_BYTES;
+        assert_eq!(max_blocks, 1_783);
+        let under = crate::test_support::lcg_rgb_image(28, (max_blocks * 28) as u32, 11);
+        let over = crate::test_support::lcg_rgb_image(224, ((max_blocks + 1) / 8 * 28) as u32, 23);
+
+        for (label, img, expect_bytes, expect_twin) in [
+            (
+                "muse_spark_largest_le_16mib",
+                &under,
+                max_blocks * BLOCK_BYTES,
+                usize::from(has_twin) * max_blocks * 4 * 3,
+            ),
+            (
+                "muse_spark_smallest_gt_16mib",
+                &over,
+                (max_blocks + 1) * BLOCK_BYTES,
+                0,
+            ),
+        ] {
+            let two_pass = proc.preprocess(&[img]).unwrap();
+            let want = two_pass.encoder_input.write_as(EncoderDtype::BFloat16);
+            assert_eq!(want.len(), expect_bytes, "{label}");
+            let (calls, wire) = execution::on_caller(|| {
+                let before = twin14_probe::count();
+                let out = proc
+                    .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                (twin14_probe::count() - before, out)
+            });
+            assert_eq!(calls, expect_twin, "{label}: twin14 call count");
+            assert_same_model_specific(&wire.model_specific, &two_pass.model_specific, label);
+            assert_same_bytes(
+                &wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                &want,
                 label,
             );
         }
