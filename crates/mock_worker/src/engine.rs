@@ -12044,16 +12044,18 @@ mod tests {
             let shared = Arc::clone(&engine.shared);
             let holder_engine = engine.clone();
             let holder = std::thread::spawn(move || {
+                use std::sync::TryLockError;
+
                 let (mut rx, mut kv_rx) = (rx, kv_rx);
                 let poll = |rx: &mut mpsc::UnboundedReceiver<GenEvent>,
                             kv_rx: &mut broadcast::Receiver<Published>| {
                     let _ = locked_tx.send(());
                     let _ = resume_rx.recv();
-                    let until = std::time::Instant::now() + Duration::from_millis(50);
                     let mut leaked = [false; 4];
                     let check = |rx: &mut mpsc::UnboundedReceiver<GenEvent>,
                                  kv_rx: &mut broadcast::Receiver<Published>,
                                  leaked: &mut [bool; 4]| {
+                        let mut replay_contended = false;
                         if rx.try_recv().is_ok() {
                             leaked[0] = true;
                         }
@@ -12063,9 +12065,14 @@ mod tests {
                             {
                                 leaked[1] = true;
                             }
-                            if let Ok(buf) = shared.kv_replay.try_lock() {
-                                if !buf.is_empty() {
-                                    leaked[2] = true;
+                            match shared.kv_replay.try_lock() {
+                                Ok(buf) if !buf.is_empty() => leaked[2] = true,
+                                Ok(_) => {}
+                                Err(TryLockError::WouldBlock) => replay_contended = true,
+                                Err(TryLockError::Poisoned(p)) => {
+                                    if !p.into_inner().is_empty() {
+                                        leaked[2] = true;
+                                    }
                                 }
                             }
                         }
@@ -12074,18 +12081,38 @@ mod tests {
                         {
                             leaked[3] = true;
                         }
+                        match case {
+                            LockCase::Mirror => true,
+                            LockCase::KvReplay => holder_engine.cache_len() == 2,
+                            LockCase::Snapshot => {
+                                holder_engine.cache_len() == 2 && replay_contended
+                            }
+                            LockCase::Release => holder_engine.load().num_kv_batches == 1,
+                        }
                     };
-                    while std::time::Instant::now() < until {
-                        check(rx, kv_rx, &mut leaked);
-                        if leaked.iter().any(|&v| v) {
+                    let reach_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let mut reached = false;
+                    while std::time::Instant::now() < reach_deadline {
+                        reached = check(rx, kv_rx, &mut leaked);
+                        if reached || leaked.iter().any(|&v| v) {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    check(rx, kv_rx, &mut leaked);
-                    leaked
+                    if reached && !leaked.iter().any(|&v| v) {
+                        let until = std::time::Instant::now() + Duration::from_millis(50);
+                        while std::time::Instant::now() < until {
+                            check(rx, kv_rx, &mut leaked);
+                            if leaked.iter().any(|&v| v) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        check(rx, kv_rx, &mut leaked);
+                    }
+                    (reached, leaked)
                 };
-                let leaked = match case {
+                let (reached, leaked) = match case {
                     LockCase::Mirror => {
                         let _g = shared
                             .cache_mirror
@@ -12110,14 +12137,14 @@ mod tests {
                         poll(&mut rx, &mut kv_rx)
                     }
                 };
-                (leaked, rx, kv_rx)
+                (reached, leaked, rx, kv_rx)
             });
 
             locked_rx.await.expect("holder locked");
             engine.resume();
             let _ = resume_tx.send(());
 
-            let ([event_leaked, kv_leaked, replay_leaked, load_leaked], mut rx, mut kv_rx) =
+            let (reached, [event_leaked, kv_leaked, replay_leaked, load_leaked], mut rx, mut kv_rx) =
                 tokio::task::spawn_blocking(move || holder.join().expect("holder thread"))
                     .await
                     .expect("join holder");
@@ -12130,6 +12157,10 @@ mod tests {
                     "{case:?} overhead_ms={overhead_ms}: event_leaked={event_leaked} kv_leaked={kv_leaked} replay_leaked={replay_leaked} load_leaked={load_leaked}"
                 ));
             }
+            assert!(
+                reached,
+                "{case:?} overhead_ms={overhead_ms}: pass did not reach the held lock within 5 s"
+            );
 
             assert_eq!(drain_to_done(&mut rx).await, (2, "length"));
             if matches!(case, LockCase::Snapshot) {
