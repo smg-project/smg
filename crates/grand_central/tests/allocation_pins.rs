@@ -2826,14 +2826,14 @@ fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
         loads: vec![
             SchedulerLoadSnapshot {
                 dp_rank: 0,
-                sampled_at: Some(t_rel),
+                is_placeholder: true,
+                num_waiting_uncached_tokens: 4_000,
+                sampled_at: Some(t_ph),
                 ..Default::default()
             },
             SchedulerLoadSnapshot {
                 dp_rank: 1,
-                is_placeholder: true,
-                num_waiting_uncached_tokens: 4_000,
-                sampled_at: Some(t_ph),
+                sampled_at: Some(t_rel),
                 ..Default::default()
             },
         ],

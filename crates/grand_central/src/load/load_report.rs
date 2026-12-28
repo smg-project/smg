@@ -304,8 +304,8 @@ fn joined(across: AcrossRanks, so_far: f64, next: f64) -> f64 {
     }
 }
 
-/// The cutoff by `through` and the waiting tokens of a placeholder that alone stands past `rel`.
-/// Ranks stand newest first and `through` never falls, so the second answers for the rest.
+/// The cutoff by `through` and the waiting tokens of rank 0's placeholder that alone stands past
+/// `rel`. Ranks stand newest first and `through` never falls, so the second answers for the rest.
 pub(crate) fn single_placeholder_cap(
     view: &OverlapView<'_>,
     row: &Candidate,
@@ -321,7 +321,10 @@ pub(crate) fn single_placeholder_cap(
     let hi = cutoff(first);
     let waits = |rank: &&OverlapRank| rank.waiting_tokens > 0 || rank.waiting_reqs > 0;
     let next = ranks.get(1).filter(waits).map_or(0, cutoff);
-    (next <= rel && rel < hi && first.is_placeholder && first.waiting_reqs == 0)
+    // A servicer sends rank 0 as it reads it. Another rank's placeholder waits behind that one and
+    // states no age for it, so its date can be later than sends that it does not hold.
+    let dated = first.is_placeholder && first.dp_rank == 0;
+    (next <= rel && rel < hi && dated && first.waiting_reqs == 0)
         .then_some((hi, first.waiting_tokens))
 }
 

@@ -101,7 +101,7 @@ profiles:
 - `used` adds each named value times its coefficient, in the document's units.
 
 - Before its engine's first snapshot, a rank of a gRPC worker can report waiting tokens with no count of requests.
-  While that is the worker's only waiting work, `load.waiting_uncached_tokens` and `sent.tokens` count a token sent before the report once, at the larger coefficient, if both are above zero.
+  While rank 0's report of that kind is the worker's only waiting work, `load.waiting_uncached_tokens` and `sent.tokens` count a token sent before the report once, at the larger coefficient, if both are above zero.
 
 - The names are the ones `least-cost` reads, and two of the request's own.
 

@@ -891,137 +891,97 @@ async fn affinity_holder_preselection_reconciles_placeholder_overlap_under_has_r
 }
 
 #[tokio::test]
-async fn resumed_cache_aware_draw_preserves_placeholder_overlap_for_kept_rows() {
+async fn resumed_cache_aware_draw_reconciles_a_holder_that_the_first_ask_did_not_offer() {
     let registry = Arc::new(WorkerRegistry::new());
     let workers: Vec<Arc<dyn Worker>> = (0..24)
         .map(|i| {
-            make_grpc_worker(
-                &registry,
-                &format!("grpc://resume-hr-{i}.invalid:50051"),
-                WorkerType::Regular,
-            )
+            let url = format!("grpc://resume-hr-{i}.invalid:50051");
+            make_grpc_worker(&registry, &url, WorkerType::Regular)
         })
         .collect();
-    workers[0].set_overloaded(true);
-    workers[1].set_overloaded(true);
-    for w in &workers[12..24] {
-        w.increment_load();
-        w.increment_load();
+    // Two holders that no filter keeps, one with a placeholder and no request, and ordinary rows.
+    let (refused, offered) = ([0, 1], 2);
+    for row in refused {
+        workers[row as usize].set_overloaded(true);
     }
-
+    for worker in &workers[3..] {
+        worker.increment_load();
+        worker.increment_load();
+    }
     let monitor = new_monitor(&registry);
     let clock = DecisionClock::new();
     let t_send = Instant::now() + Duration::from_secs(10);
     let t_ph = t_send + Duration::from_millis(5);
     let now = t_send + Duration::from_millis(10);
-
-    for (i, w) in workers.iter().enumerate() {
-        let load = if (2..12).contains(&i) {
+    for (i, worker) in (0..).zip(&workers) {
+        let load = if i == offered {
             ph_load(4_000, 0)
         } else {
             idle_load()
         };
-        monitor.apply_pushed_load(w, 0, &load, t_ph);
+        monitor.apply_pushed_load(worker, 0, &load, t_ph);
     }
     monitor.flush_pushed_for_test();
     let loads = monitor.load_snapshot();
 
+    let has_room = json!({ "has-room": {
+        "used": { "load.waiting_uncached_tokens": 1.0, "sent.tokens": 1.0 },
+        "capacity_per_worker": 5_000.0
+    } });
     let spec = spec_from_json(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
-        "profiles": {
-            "p": {
-                "filter": [
-                    "healthy",
-                    "not-overloaded",
-                    {
-                        "has-room": {
-                            "used": {
-                                "load.waiting_uncached_tokens": 1.0,
-                                "sent.tokens": 1.0
-                            },
-                            "capacity_per_worker": 5_000.0
-                        }
-                    }
-                ],
-                "score": [
-                    { "prefix-affinity": { "weight": 0.1, "threshold": 0.0 } },
-                    { "least-requests": { "weight": 1.0 } }
-                ],
-                "pick": { "best": { "sample": 2 } }
-            }
-        },
+        "profiles": { "p": {
+            "filter": ["healthy", "not-overloaded", has_room],
+            "score": [
+                { "prefix-affinity": { "weight": 0.1, "threshold": 0.0 } },
+                { "least-requests": { "weight": 1.0 } }
+            ],
+            "pick": { "best": { "sample": 2 } }
+        } },
         "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
     }));
-    for w in &workers[2..12] {
-        send_to(&spec, w, clock.micros(t_send), 4_000);
-    }
-    let full = [
-        AffinityHolder {
-            row: 0,
-            overlap_blocks: 4,
-            predicted_blocks: 0,
-        },
-        AffinityHolder {
-            row: 1,
-            overlap_blocks: 4,
-            predicted_blocks: 0,
-        },
-    ];
-    let behind = [AffinityHolder {
-        row: 0,
-        overlap_blocks: 2,
+    send_to(
+        &spec,
+        &workers[offered as usize],
+        clock.micros(t_send),
+        4_000,
+    );
+    let holder = |row, overlap_blocks| AffinityHolder {
+        row,
+        overlap_blocks,
         predicted_blocks: 0,
-    }];
+    };
+    let (full, behind) = (refused.map(|row| holder(row, 4)), [holder(offered, 2)]);
 
-    let mut resumed_mixed = 0usize;
+    let records = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, now, Some(&loads), None);
+    let mut resumed = 0;
     for seed in 0..64u64 {
-        let records = PoolRecords::new(&workers, &spec, &clock);
-        let live = Live::at(spec.engine(), &clock, now, Some(&loads), None);
-        let mut first_facts = RequestFacts {
-            seed,
-            named: Some(AffinityRows {
-                holders: &full,
-                cap: Cap::Filled,
-                ..AffinityRows::default()
-            }),
-            ..RequestFacts::default()
+        let ask = |holders, cap| {
+            let mut facts = RequestFacts {
+                seed,
+                named: Some(AffinityRows {
+                    holders,
+                    cap,
+                    ..AffinityRows::default()
+                }),
+                ..RequestFacts::default()
+            };
+            let cx = Constraints::default();
+            decide_or_again(spec.engine(), &records, &workers, &live, &mut facts, &cx)
         };
-        let first = decide_or_again(
-            spec.engine(),
-            &records,
-            &workers,
-            &live,
-            &mut first_facts,
-            &Constraints::default(),
-        );
-        if first.asks_again() != Some(true) {
+        if ask(&full, Cap::Filled).asks_again() != Some(true) {
             continue;
         }
-        let mut second_facts = RequestFacts {
-            seed,
-            named: Some(AffinityRows {
-                holders: &behind,
-                cap: Cap::ReadPast,
-                ..AffinityRows::default()
-            }),
-            ..RequestFacts::default()
-        };
-        let second = decide_or_again(
-            spec.engine(),
-            &records,
-            &workers,
-            &live,
-            &mut second_facts,
-            &Constraints::default(),
-        );
+        let second = ask(&behind, Cap::ReadPast);
         let pick = second.pick().expect("resumed pick");
-        let chosen = pick.targets.first().expect("target").position as usize;
-        if pick.trace.drew_first() && (2..12).contains(&chosen) {
-            resumed_mixed += 1;
-        }
+        let first = pick.targets.first().map(|target| target.position);
+        assert!(pick.trace.drew_first());
+        assert_eq!(first, Some(offered), "seed {seed}");
+        resumed += 1;
     }
-    assert!(resumed_mixed > 0);
+    assert!(resumed > 32, "{resumed}");
 }
 
 #[tokio::test]
@@ -1756,14 +1716,14 @@ async fn folded_token_mass_credits_compatible_placeholder_without_256_clip() {
         loads: vec![
             SchedulerLoadSnapshot {
                 dp_rank: 0,
-                sampled_at: Some(t_rel),
+                is_placeholder: true,
+                num_waiting_uncached_tokens: 9_000,
+                sampled_at: Some(t_ph),
                 ..Default::default()
             },
             SchedulerLoadSnapshot {
                 dp_rank: 1,
-                is_placeholder: true,
-                num_waiting_uncached_tokens: 9_000,
-                sampled_at: Some(t_ph),
+                sampled_at: Some(t_rel),
                 ..Default::default()
             },
         ],
@@ -1994,7 +1954,7 @@ async fn shared_tokens_leave_the_cheaper_term_and_other_rows_keep_their_sum_to_t
         ("capped", vec![(ph_load(333, 0), 100)], &[(90, 1_001)], 333),
         (
             "beside a queue told by depth",
-            vec![(old_queue, 50), (ph_load(1_024, 0), 100)],
+            vec![(ph_load(1_024, 0), 100), (old_queue, 50)],
             &[(90, 1_024)],
             1_024,
         ),
@@ -2121,7 +2081,7 @@ fn cap_by_a_scan(
     };
     let past: Vec<&OverlapRank> = ranks.iter().filter(past).collect();
     match past[..] {
-        [rank] if rank.is_placeholder && rank.waiting_reqs == 0 => {
+        [rank] if rank.is_placeholder && rank.dp_rank == 0 && rank.waiting_reqs == 0 => {
             Some((cutoff(rank), rank.waiting_tokens))
         }
         _ => None,
@@ -2212,7 +2172,7 @@ async fn a_report_that_sums_below_its_placeholder_shares_its_sum_at_most() {
     let t_ph = t0 + Duration::from_millis(100);
     let rank = |dp_rank, waiting_tokens, at| SchedulerLoadSnapshot {
         dp_rank,
-        is_placeholder: dp_rank == 1,
+        is_placeholder: dp_rank == 0,
         num_waiting_uncached_tokens: waiting_tokens,
         sampled_at: Some(at),
         ..Default::default()
@@ -2227,7 +2187,7 @@ async fn a_report_that_sums_below_its_placeholder_shares_its_sum_at_most() {
         vec![
             (
                 worker.url().to_owned(),
-                report(vec![rank(0, -1_000, t0), rank(1, 4_000, t_ph)]),
+                report(vec![rank(0, 4_000, t_ph), rank(1, -1_000, t0)]),
             ),
             (other.url().to_owned(), report(vec![rank(0, 0, t_ph)])),
         ],
@@ -2436,4 +2396,64 @@ async fn a_nested_decision_reconciles_only_rows_that_hold_the_report_of_the_oute
             ("the outer snapshot's", Some(0)),
         ]
     );
+}
+
+#[tokio::test]
+async fn an_estimate_that_waited_behind_another_rank_covers_no_send_made_meanwhile() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let grouped = |name: &str| {
+        let url = format!("grpc://waited-hr-{name}.invalid:50051");
+        make_grpc_worker(&registry, &url, WorkerType::Regular)
+    };
+    let pinned: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://waited-hr-pinned.invalid:50051")
+            .dp_config(1, 2)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .build(),
+    );
+    pinned.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&pinned)).expect("register");
+    let other = grouped("other");
+    other.increment_load();
+    let monitor = new_monitor(&registry);
+    let clock = DecisionClock::new();
+    let read_at = Instant::now() + Duration::from_secs(5);
+    let after = |ms| read_at + Duration::from_millis(ms);
+    let now = after(15);
+
+    // Both ranks are read at once. Rank 0's record leaves then; rank 1's leaves 10 ms later and says
+    // no age, and the 4,000 tokens it holds were sent long before.
+    let (first, second) = (grouped("first"), grouped("second"));
+    monitor.apply_pushed_load(&first, 0, &ph_load(4_000, 0), after(10));
+    monitor.apply_pushed_load(&second, 0, &ph_load(0, 0), read_at);
+    monitor.apply_pushed_load(&second, 1, &ph_load(4_000, 0), after(10));
+    monitor.apply_pushed_load(&pinned, 1, &ph_load(4_000, 0), after(10));
+    monitor.apply_pushed_load(&other, 0, &idle_load(), after(10));
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+
+    let picked = [(&first, 0), (&second, 0), (&pinned, 1)].map(|(worker, dp_rank)| {
+        [5_000.0, 7_999.0, 8_000.0].map(|capacity| {
+            let spec = has_room_spec(1.0, 1.0, capacity, true);
+            let lease = Lease {
+                issued_micros: clock.micros(after(5)),
+                tokens: 4_000,
+                ..Lease::default()
+            };
+            let target = Target {
+                position: 0,
+                id: worker_id(worker.as_ref()),
+                dp_rank,
+                pair: None,
+            };
+            let engine = spec.engine();
+            engine.on_dispatched(&lease, &target, Side::Single, 0);
+            let workers = [Arc::clone(worker), Arc::clone(&other)];
+            pick_pos(&spec, &workers, &snap, &clock, now)
+        })
+    });
+    // Rank 0's estimate was read behind the send. The others stand for 8,000.
+    let refused_below = [Some(1), Some(1), Some(0)];
+    assert_eq!(picked, [[Some(0); 3], refused_below, refused_below]);
 }
