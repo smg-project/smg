@@ -603,8 +603,9 @@ fn node_tenants_shrinks_sparse_many_table_with_hysteresis_and_snapshots_sorted()
     }
     assert!(small.capacity() > 7, "len=2 must stay at the floor");
 
-    // 2. Exact shrink boundaries: cap 56 stays 56 at len=14 (`14*4 == 56`), halves to 28 at len=13,
-    // halves to 14 at len=6, stays there at len=2, demotes to 0 at len=1.
+    // 2. Exact shrink boundaries: cap 56 stays 56 at len=14, where the target of `2 * (14 + 1)`
+    // slots still needs 64 buckets, halves to 28 at len=13, halves to 14 at len=6, stays there at
+    // len=2, demotes to 0 at len=1.
     let map = NodeTenants::new();
     let keys: Vec<_> = (0..30)
         .map(|i| intern_tenant(&format!("http://nt-shrink-{i}:8000")))
@@ -670,7 +671,8 @@ fn node_tenants_shrinks_sparse_many_table_with_hysteresis_and_snapshots_sorted()
     assert_eq!(big.get(&big_keys[0]), Some(1));
     assert_eq!(big.get(&big_keys[1]), Some(2));
 
-    // 4. `snapshot_sorted` across empty, inline, and many states.
+    // 4. `snapshot_sorted` across empty, inline, and many states; the stamps rise in another order
+    // than the names.
     let snap_map = NodeTenants::new();
     assert!(snap_map.snapshot_sorted().is_empty());
     let z = intern_tenant("http://snap-z:8000");
@@ -678,13 +680,13 @@ fn node_tenants_shrinks_sparse_many_table_with_hysteresis_and_snapshots_sorted()
     let m = intern_tenant("http://snap-m:8000");
     snap_map.insert(z.clone(), 30);
     assert_eq!(snap_map.snapshot_sorted(), vec![(Arc::clone(&z), 30)]);
-    snap_map.insert(a.clone(), 10);
-    snap_map.insert(m.clone(), 20);
+    snap_map.insert(a.clone(), 20);
+    snap_map.insert(m.clone(), 10);
     assert_eq!(
         snap_map.snapshot_sorted(),
         vec![
-            (Arc::clone(&a), 10),
-            (Arc::clone(&m), 20),
+            (Arc::clone(&a), 20),
+            (Arc::clone(&m), 10),
             (Arc::clone(&z), 30),
         ]
     );
