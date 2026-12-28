@@ -2288,6 +2288,17 @@
           "description": "When a pair's decode side is picked: `with-prefill` (the default)\nor `after-prefill`.",
           "$ref": "#/$defs/DecodePick",
           "default": "with-prefill"
+        },
+        "overflow": {
+          "description": "Optional bidirectional local overflow rules; absent keeps paired routing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PdOverflowSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -2326,6 +2337,51 @@
           "const": "after-prefill"
         }
       ]
+    },
+    "PdOverflowSpec": {
+      "description": "Bidirectional local overflow (`P↔D`) thresholds under `plans.pd-pair`.\nValidation requires `decode_kv_ceiling_permille < decode_surge_kv_threshold_permille`\nso both directions stay mutually exclusive.",
+      "type": "object",
+      "properties": {
+        "prefill_load_threshold": {
+          "description": "Minimum per-worker load across alive prefills for `P→D` overflow.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "default": 4
+        },
+        "max_overflow_prompt_tokens": {
+          "description": "Maximum prompt size in tokens eligible for `P→D` local overflow.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "default": 12288
+        },
+        "decode_kv_ceiling_permille": {
+          "description": "Maximum KV usage permille (`0..=1000`) on a decode target; strictly below surge threshold.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 450
+        },
+        "decode_surge_kv_threshold_permille": {
+          "description": "Minimum KV usage permille (`1..=1000`) across alive decodes for `D→P` surge overflow.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 680
+        },
+        "prefill_kv_ceiling_permille": {
+          "description": "Maximum KV usage permille (`0..=1000`) on a prefill target for `D→P` overflow.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 650
+        }
+      },
+      "additionalProperties": false
     },
     "BindingSpec": {
       "description": "A binding: the requests it matches, the profile or plan they resolve to,\nand the rules around the decision.",

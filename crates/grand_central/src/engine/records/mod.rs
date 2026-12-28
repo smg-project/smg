@@ -11,7 +11,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     mem,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     ptr,
     rc::Rc,
     sync::{
@@ -26,7 +26,8 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
+    labels::spec_supports_local_overflow,
+    load::state::{load_clock_packed, LoadKey, LoadSnapshot, ScoredRow, ScoredRowTable},
     runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -762,7 +763,7 @@ pub(super) fn stated_signals<'c>(
 }
 
 #[derive(Debug)]
-struct Reported {
+pub(crate) struct Reported {
     /// Named and not held, so the snapshot's place in memory is never taken by a later snapshot and
     /// the rows are never taken for another snapshot's.
     snapshot: Weak<LoadSnapshot>,
@@ -834,7 +835,7 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
         .collect()
 }
 
-type Held = Guard<Option<Arc<Reported>>>;
+pub(crate) type Held = Guard<Option<Arc<Reported>>>;
 
 /// One list of worker objects as the engine reads it: records built once per membership, and the
 /// list's reports as one load snapshot holds them.
@@ -870,6 +871,7 @@ pub struct PoolRecords {
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
+    overflow_slots: Option<Box<FxHashMap<NonZeroU32, u32>>>,
 }
 
 impl PoolRecords {
@@ -890,6 +892,7 @@ impl PoolRecords {
         mut facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> Self {
         let lists = spec.lists();
+        let overflow_enabled = spec.pd_overflow().is_some();
         let mut demand_facts: Option<Box<[DemandFacts]>> = None;
         let mut fixed: Box<[Candidate]> = workers
             .iter()
@@ -932,6 +935,7 @@ impl PoolRecords {
                     engine_kind: listed.map_or(0, |listed| listed.engine_kind),
                     labels: listed.map_or(0, |listed| listed.labels),
                     vision: facts.vision,
+                    local_overflow: overflow_enabled && spec_supports_local_overflow(spec),
                     // No admission window is the record's to know: both bits read open, and a
                     // caller that holds a window writes its own.
                     has_capacity: true,
@@ -977,10 +981,42 @@ impl PoolRecords {
         let kinds = Kinds::of(fixed.len(), stated_at, |places| {
             RoundRobin::set_key(&fixed, places)
         });
+        let states = states.unwrap_or_default();
+        let track_overflow = overflow_enabled
+            && fixed
+                .iter()
+                .any(|row| matches!(row.role, Role::Prefill | Role::Decode));
+        let (overflow_slots, decode_members) = if track_overflow {
+            let mut map = FxHashMap::with_capacity_and_hasher(workers.len(), Default::default());
+            for (at, worker) in workers.iter().enumerate() {
+                let slot = states
+                    .get(at)
+                    .and_then(|state| state.load_key().slot())
+                    .or_else(|| LoadKey::for_url(worker.url()).slot());
+                let Some(slot) = slot else {
+                    map.clear();
+                    break;
+                };
+                if map.insert(slot, at as u32).is_some() {
+                    map.clear();
+                    break;
+                }
+            }
+            let slots = (map.len() == workers.len() && !map.is_empty()).then(|| Box::new(map));
+            let members = if slots.is_some() {
+                DecodeMembers::from_workers(workers)
+            } else {
+                DecodeMembers::default()
+            };
+            (slots, members)
+        } else {
+            (None, DecodeMembers::default())
+        };
         Self {
-            states: states.unwrap_or_default(),
+            states,
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
+            overflow_slots,
             fixed,
             ids,
             demand_facts,
@@ -1003,7 +1039,7 @@ impl PoolRecords {
             conversions: AtomicU64::new(0),
             serial: serial(),
             summary: None,
-            decode_members: DecodeMembers::default(),
+            decode_members,
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
@@ -1016,6 +1052,13 @@ impl PoolRecords {
         if !self.states.is_empty() {
             self.summary = Some(Arc::clone(summary));
         }
+    }
+
+    #[inline]
+    pub(crate) fn overflow_slots(&self) -> Option<(DecodeMembers, &FxHashMap<NonZeroU32, u32>)> {
+        self.overflow_slots
+            .as_deref()
+            .map(|slots| (self.decode_members, slots))
     }
 
     pub(crate) fn set_decode_members(&mut self, members: DecodeMembers) {
@@ -1795,7 +1838,7 @@ impl PoolRecords {
         let unread_table = loads.unread_table();
         let mut unread = vec![None; usize::from(check_unread) * self.fixed.len()];
         let (mut any_unread, mut unread_covered) = (false, check_unread);
-        let rows = self
+        let rows: Box<[Candidate]> = self
             .fixed
             .iter()
             .zip(workers)

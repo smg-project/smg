@@ -109,6 +109,87 @@ pub enum PrefillAcquireError<E> {
     Rejected(PrefillAdmissionRejection),
 }
 
+/// Selection outcome handed to [`acquire_prefill_or_local`].
+pub(crate) enum CandidateOrLocal<C, L> {
+    Prefill(C),
+    Local(L),
+}
+
+/// Admitted outcome of [`acquire_prefill_or_local`]: either a prefill-admitted
+/// disaggregated pair with its [`PrefillAhead`] guard, or a single-worker local
+/// overflow selection that bypasses prefill admission.
+pub(crate) enum PrefillOrLocal<A, L> {
+    Prefill(A, PrefillAhead),
+    Local(L),
+}
+
+/// Like [`acquire_prefill`], but lets a single-worker local overflow selection
+/// bypass prefill admission without queuing or recording a rejection metric.
+pub(crate) async fn acquire_prefill_or_local<C, L, A, E, S, P, H>(
+    admission: Option<&PrefillAdmission>,
+    routing_key: Option<&str>,
+    prefill_of: P,
+    mut select: S,
+    hand_on: H,
+) -> Result<PrefillOrLocal<A, L>, PrefillAcquireError<E>>
+where
+    S: for<'a> FnMut(Option<&PrefillSelectionContext<'a>>) -> Result<CandidateOrLocal<C, L>, E>
+        + Send,
+    P: Fn(&C) -> &Placed + Send + Sync,
+    H: FnOnce(C) -> (A, Option<Unsent>, CountAtSend) + Send,
+    E: PrefillCandidateError + Send,
+{
+    let Some(admission) = admission else {
+        return match select(None).map_err(PrefillAcquireError::Candidate)? {
+            CandidateOrLocal::Prefill(candidate) => {
+                let (handed_on, ahead) =
+                    hold_unbounded(candidate, routing_key, prefill_of, hand_on);
+                Ok(PrefillOrLocal::Prefill(handed_on, ahead))
+            }
+            CandidateOrLocal::Local(local) => Ok(PrefillOrLocal::Local(local)),
+        };
+    };
+
+    let mut verdict = None;
+    let admitted = admission
+        .admit_or_local(routing_key, |capacity| match select(Some(capacity)) {
+            Ok(CandidateOrLocal::Prefill(candidate)) => {
+                let prefill = Arc::clone(prefill_of(&candidate).worker());
+                match capacity.select(prefill, candidate) {
+                    PrefillAdmissionAttempt::Selected(sel) => AttemptOrLocal::Selected(sel),
+                    PrefillAdmissionAttempt::AtCapacity => AttemptOrLocal::AtCapacity,
+                    PrefillAdmissionAttempt::Unavailable => AttemptOrLocal::Unavailable,
+                }
+            }
+            Ok(CandidateOrLocal::Local(local)) => AttemptOrLocal::Local(local),
+            Err(error) if error.is_at_capacity() => AttemptOrLocal::AtCapacity,
+            Err(error) => {
+                verdict = Some(error);
+                AttemptOrLocal::Unavailable
+            }
+        })
+        .await;
+
+    match (admitted, verdict) {
+        (Ok(AdmittedOrLocal::Prefill(admitted)), _) => {
+            let load = PrefillLoadGuard::Admission {
+                _reservation: Arc::new(admitted.reservation),
+            };
+            let (handed_on, unsent, count) = hand_on(admitted.selected);
+            let ahead = PrefillAhead {
+                load,
+                unsent,
+                count,
+            };
+            Ok(PrefillOrLocal::Prefill(handed_on, ahead))
+        }
+        (Ok(AdmittedOrLocal::Local(local)), _) => Ok(PrefillOrLocal::Local(local)),
+        (Err(PrefillAdmissionRejection::Unavailable), Some(error)) => {
+            Err(PrefillAcquireError::Candidate(error))
+        }
+        (Err(rejection), _) => Err(PrefillAcquireError::Rejected(rejection)),
+    }
+}
 /// With admission enabled `select` runs under the admission lock and must filter with
 /// [`PrefillSelectionContext::has_capacity`] before invoking a stateful routing policy.
 pub(crate) async fn acquire_prefill<C, A, E, S, P, H>(
@@ -235,12 +316,39 @@ impl PrefillAdmission {
     where
         F: for<'a> FnMut(&PrefillSelectionContext<'a>) -> PrefillAdmissionAttempt<T> + Send,
     {
+        match self
+            .admit_or_local::<T, std::convert::Infallible, _>(
+                routing_key,
+                |capacity| match attempt(capacity) {
+                    PrefillAdmissionAttempt::Selected(selected) => {
+                        AttemptOrLocal::Selected(selected)
+                    }
+                    PrefillAdmissionAttempt::AtCapacity => AttemptOrLocal::AtCapacity,
+                    PrefillAdmissionAttempt::Unavailable => AttemptOrLocal::Unavailable,
+                },
+            )
+            .await?
+        {
+            AdmittedOrLocal::Prefill(admitted) => Ok(admitted),
+            AdmittedOrLocal::Local(never) => match never {},
+        }
+    }
+
+    async fn admit_or_local<T, L, F>(
+        &self,
+        routing_key: Option<&str>,
+        mut attempt: F,
+    ) -> Result<AdmittedOrLocal<T, L>, PrefillAdmissionRejection>
+    where
+        F: for<'a> FnMut(&PrefillSelectionContext<'a>) -> AttemptOrLocal<T, L> + Send,
+    {
         let (waiter, queued_at) = {
             let mut state = self.inner.state.lock();
             let selection_allowed = state.waiters.is_empty();
 
             match self.try_admit_locked(&state, routing_key, selection_allowed, &mut attempt) {
-                LockedAttempt::Selected(admitted) => return Ok(admitted),
+                LockedAttempt::Selected(admitted) => return Ok(AdmittedOrLocal::Prefill(admitted)),
+                LockedAttempt::Local(local) => return Ok(AdmittedOrLocal::Local(local)),
                 LockedAttempt::Unavailable => {
                     Metrics::record_pd_prefill_admission_rejection("unavailable");
                     return Err(PrefillAdmissionRejection::Unavailable);
@@ -305,6 +413,10 @@ impl PrefillAdmission {
                             let next = ticket.remove_head(&mut state);
                             Some(QueuedAttempt::Selected(admitted, next))
                         }
+                        LockedAttempt::Local(local) => {
+                            let next = ticket.remove_head(&mut state);
+                            Some(QueuedAttempt::Local(local, next))
+                        }
                         LockedAttempt::Unavailable => {
                             let next = ticket.remove_head(&mut state);
                             Some(QueuedAttempt::Unavailable(next))
@@ -321,7 +433,13 @@ impl PrefillAdmission {
                     if let Some(waiter) = next {
                         waiter.notify.notify_one();
                     }
-                    return Ok(admitted);
+                    return Ok(AdmittedOrLocal::Prefill(admitted));
+                }
+                Some(QueuedAttempt::Local(local, next)) => {
+                    if let Some(waiter) = next {
+                        waiter.notify.notify_one();
+                    }
+                    return Ok(AdmittedOrLocal::Local(local));
                 }
                 Some(QueuedAttempt::Unavailable(next)) => {
                     if let Some(waiter) = next {
@@ -347,15 +465,15 @@ impl PrefillAdmission {
         self.inner.state.lock().waiters.len()
     }
 
-    fn try_admit_locked<T, F>(
+    fn try_admit_locked<T, L, F>(
         &self,
         state: &PrefillAdmissionState,
         routing_key: Option<&str>,
         selection_allowed: bool,
         attempt: &mut F,
-    ) -> LockedAttempt<T>
+    ) -> LockedAttempt<T, L>
     where
-        F: for<'a> FnMut(&PrefillSelectionContext<'a>) -> PrefillAdmissionAttempt<T>,
+        F: for<'a> FnMut(&PrefillSelectionContext<'a>) -> AttemptOrLocal<T, L>,
     {
         let selection = attempt(&PrefillSelectionContext {
             max_inflight_requests_per_worker: self.inner.max_inflight_requests_per_worker,
@@ -364,7 +482,7 @@ impl PrefillAdmission {
         });
 
         match selection {
-            PrefillAdmissionAttempt::Selected(PrefillSelection { worker, value }) => {
+            AttemptOrLocal::Selected(PrefillSelection { worker, value }) => {
                 let Some(load_guard) = WorkerLoadGuard::try_new_with_key(
                     Arc::clone(&worker),
                     routing_key,
@@ -383,20 +501,35 @@ impl PrefillAdmission {
                     },
                 })
             }
-            PrefillAdmissionAttempt::AtCapacity => LockedAttempt::AtCapacity,
-            PrefillAdmissionAttempt::Unavailable => LockedAttempt::Unavailable,
+            AttemptOrLocal::Local(local) => LockedAttempt::Local(local),
+            AttemptOrLocal::AtCapacity => LockedAttempt::AtCapacity,
+            AttemptOrLocal::Unavailable => LockedAttempt::Unavailable,
         }
     }
 }
 
-enum LockedAttempt<T> {
-    Selected(AdmittedPrefill<T>),
+enum AttemptOrLocal<T, L> {
+    Selected(PrefillSelection<T>),
+    Local(L),
     AtCapacity,
     Unavailable,
 }
 
-enum QueuedAttempt<T> {
+enum AdmittedOrLocal<T, L> {
+    Prefill(AdmittedPrefill<T>),
+    Local(L),
+}
+
+enum LockedAttempt<T, L> {
+    Selected(AdmittedPrefill<T>),
+    Local(L),
+    AtCapacity,
+    Unavailable,
+}
+
+enum QueuedAttempt<T, L> {
     Selected(AdmittedPrefill<T>, Option<Arc<PrefillWaiter>>),
+    Local(L, Option<Arc<PrefillWaiter>>),
     Unavailable(Option<Arc<PrefillWaiter>>),
 }
 

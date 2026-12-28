@@ -571,7 +571,9 @@ pub(crate) fn restamp_plan_for_attempt(
     stamp: &AttemptStamp,
     workers: &WorkerSelection,
 ) -> Result<(), Response> {
+    plan.align_with_workers(workers);
     stamp.id.restamp(plan)?;
+    let single = matches!(workers, WorkerSelection::Single { .. });
     for request in plan.generate_requests_mut() {
         if let (Some(mask), Some(baseline)) = (stamp.sampling_mask, &stamp.sampling_baseline) {
             baseline.restore_masked(request, mask)?;
@@ -580,10 +582,14 @@ pub(crate) fn restamp_plan_for_attempt(
         if let Some(tool_constraint) = &stamp.tool_constraint {
             tool_constraint.restamp(request, workers)?;
         }
-        if stamp.inject_pd_metadata {
-            maybe_inject_pd_metadata(request, workers);
+        if single {
+            request.clear_pd_metadata();
+        } else {
+            if stamp.inject_pd_metadata {
+                maybe_inject_pd_metadata(request, workers);
+            }
+            maybe_inject_pd_rendezvous(request, workers);
         }
-        maybe_inject_pd_rendezvous(request, workers);
     }
     Ok(())
 }

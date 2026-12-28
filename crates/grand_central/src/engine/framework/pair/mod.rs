@@ -10,18 +10,21 @@ use super::{
 };
 #[cfg(feature = "in-process")]
 use super::{
-    fold_survivors, pair_classes::PartnerClasses, run_side_drawn_written, score_survivors,
-    single_emptied, Buffers, DrawnPair, DrawnSide, Marks, PairDrawn, PairFallback, RefusedPlaces,
-    RowTests, WRITTEN_PAIR_FROM,
+    fold_survivors,
+    pair_classes::PartnerClasses,
+    pair_pools::{LocalAdmits, OverflowLookup},
+    run_side_drawn_written, score_survivors, single_emptied, Buffers, DrawnPair, DrawnSide, Marks,
+    PairDrawn, PairFallback, RefusedPlaces, RowTests, WRITTEN_PAIR_FROM,
 };
-#[cfg(feature = "in-process")]
-use crate::{engine::view::Phase, Draw};
 use crate::{
+    document::spec::PdOverflowSpec,
     engine::{
         decision::{
-            Decision, LiftedVeto, PairSide, Pick, Placing, Shed, ShedReason, Trace,
-            AFFINITY_COLUMN, BINDING, NO_STAGE, PARTNERED, PARTNERS, PREFILL_GONE,
+            Decision, LiftedVeto, PairSide, Pick, Placing, Shed, ShedReason, Survivors, Target,
+            Targets, Trace, AFFINITY_COLUMN, BINDING, MAX_TARGETS, NO_STAGE, PARTNERED, PARTNERS,
+            PREFILL_GONE,
         },
+        demands::{DemandFacts, Demands},
         sticky_sessions::SessionVerdict,
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
@@ -30,6 +33,8 @@ use crate::{
         pickers::target_of,
     },
 };
+#[cfg(feature = "in-process")]
+use crate::{engine::view::Phase, Draw};
 
 mod shadow;
 
@@ -314,6 +319,356 @@ fn healthy_cursor<'a>(cx: &Constraints<'a>) -> impl FnMut(&Candidate) -> bool + 
     move |row| row.health.routable_ignoring_overload() && !(stalled && mask.contains(row.position))
 }
 
+#[inline]
+fn load_stats(candidate: &Candidate) -> (u16, u32) {
+    candidate.load.map_or((0, 0), |l| {
+        (l.kv_usage_permille, l.running.saturating_add(l.queued))
+    })
+}
+
+#[inline]
+fn overflow_worker_load(facts: &RequestFacts<'_>, candidate: &Candidate) -> u32 {
+    let active = facts
+        .in_flight(candidate)
+        .max(candidate.load.map_or(0, |l| l.running));
+    active.saturating_add(candidate.load.map_or(0, |l| l.queued))
+}
+
+#[cfg(feature = "in-process")]
+#[inline]
+fn place_allowed(cx: &Constraints<'_>, pos: u32) -> bool {
+    cx.places
+        .is_none_or(|allowed| allowed.binary_search(&pos).is_ok())
+}
+
+fn decode_pool_surging(
+    decodes: &[Candidate],
+    decode_cx: &Constraints<'_>,
+    #[cfg(feature = "in-process")] lookup: Option<OverflowLookup<'_>>,
+    surge_permille: u16,
+) -> bool {
+    #[cfg(feature = "in-process")]
+    if let Some(lookup) = lookup {
+        for (_kv, slot) in lookup.index.by_kv() {
+            let Some(pos) = lookup.position(slot, decodes.len()) else {
+                continue;
+            };
+            if !place_allowed(decode_cx, pos) || decode_cx.masks(pos) {
+                continue;
+            }
+            let row = &decodes[pos as usize];
+            if !row.health.routable_ignoring_overload() {
+                continue;
+            }
+            let (kv, _) = load_stats(row);
+            if kv < surge_permille {
+                return false;
+            }
+            // Sorted ascending by kv_usage_permille: every remaining row also meets the threshold.
+            return true;
+        }
+        return false;
+    }
+    let mut alive = false;
+    for row in places::rows(decodes, decode_cx) {
+        if !row.health.routable_ignoring_overload() || decode_cx.masks(row.position) {
+            continue;
+        }
+        alive = true;
+        if load_stats(row).0 < surge_permille {
+            return false;
+        }
+    }
+    alive
+}
+
+fn prefill_pool_saturated(
+    facts: &RequestFacts<'_>,
+    prefills: &[Candidate],
+    cx: &Constraints<'_>,
+    #[cfg(feature = "in-process")] lookup: Option<OverflowLookup<'_>>,
+    threshold: u32,
+) -> bool {
+    let mut alive = false;
+    #[cfg(feature = "in-process")]
+    if let Some(lookup) = lookup {
+        for (_load, slot) in lookup.index.by_load() {
+            let Some(pos) = lookup.position(slot, prefills.len()) else {
+                continue;
+            };
+            if !place_allowed(cx, pos) || cx.masks(pos) {
+                continue;
+            }
+            let row = &prefills[pos as usize];
+            if !row.health.routable_ignoring_overload() {
+                continue;
+            }
+            alive = true;
+            let (_, reported) = load_stats(row);
+            if reported >= threshold {
+                // max(in_flight, running) + queued >= running + queued >= threshold for all later rows.
+                return true;
+            }
+            if !row.health.overloaded && overflow_worker_load(facts, row) < threshold {
+                return false;
+            }
+        }
+        return alive;
+    }
+    for row in places::rows(prefills, cx) {
+        if !row.health.routable_ignoring_overload() || cx.masks(row.position) {
+            continue;
+        }
+        alive = true;
+        if !row.health.overloaded && overflow_worker_load(facts, row) < threshold {
+            return false;
+        }
+    }
+    alive
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bounded stack selection applying hard filters, combined-phase demands, and capability checks"
+)]
+fn select_overflow_targets(
+    side: PairSide,
+    profile: Planned<'_>,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    #[cfg(feature = "in-process")] lookup: Option<OverflowLookup<'_>>,
+    demand_facts: Option<&[DemandFacts]>,
+    local_demands: Demands,
+    #[cfg(feature = "in-process")] local_admits: Option<LocalAdmits<'_>>,
+    ceiling_permille: u16,
+    check_capacity: impl Fn(&Candidate) -> bool,
+) -> Option<(Targets, Survivors)> {
+    let mut best: [Option<(u16, u32, u32, Target)>; MAX_TARGETS] = [None; MAX_TARGETS];
+    let mut len = 0usize;
+    let mut eligible = 0u32;
+    let mut stopped_early = false;
+    #[cfg(feature = "in-process")]
+    let sorted = lookup.is_some();
+    #[cfg(not(feature = "in-process"))]
+    let sorted = false;
+    let mut consider = |row: &Candidate| -> bool {
+        let (kv, _) = load_stats(row);
+        if kv > ceiling_permille {
+            return sorted;
+        }
+        if sorted && len == MAX_TARGETS && best[MAX_TARGETS - 1].is_some_and(|last| kv > last.0) {
+            stopped_early = true;
+            return true;
+        }
+        if !row.local_overflow
+            || !row.health.routable()
+            || cx.masks(row.position)
+            || !check_capacity(row)
+            || cx.excluded.contains(&row.id)
+            || facts.tried.contains(&row.id)
+        {
+            return false;
+        }
+        if !local_demands.is_none() {
+            let worker_facts = demand_facts
+                .and_then(|slice| slice.get(row.position as usize))
+                .copied()
+                .unwrap_or_default();
+            if local_demands.unmet_by(row.vision, worker_facts).is_some() {
+                return false;
+            }
+        }
+        #[cfg(feature = "in-process")]
+        if let Some(admits) = local_admits {
+            if !admits.keep(side, row.position) {
+                return false;
+            }
+        }
+        if !profile
+            .hard_filters()
+            .all(|filter| filter.keep(facts, row, cx))
+        {
+            return false;
+        }
+        eligible = eligible.saturating_add(1);
+        let key = (kv, overflow_worker_load(facts, row), row.position);
+        let entry = (key.0, key.1, key.2, target_of(row));
+        let mut pos = len;
+        while pos > 0 {
+            if let Some(prev) = best[pos - 1] {
+                if (prev.0, prev.1, prev.2) <= key {
+                    break;
+                }
+                if pos < MAX_TARGETS {
+                    best[pos] = Some(prev);
+                }
+                pos -= 1;
+            } else {
+                break;
+            }
+        }
+        if pos < MAX_TARGETS {
+            best[pos] = Some(entry);
+            if len < MAX_TARGETS {
+                len += 1;
+            }
+        }
+        false
+    };
+    #[cfg(feature = "in-process")]
+    if let Some(lookup) = lookup {
+        for (_kv, _load, slot) in lookup.index.targets_by_kv() {
+            let Some(pos) = lookup.position(slot, candidates.len()) else {
+                continue;
+            };
+            if !place_allowed(cx, pos) {
+                continue;
+            }
+            if consider(&candidates[pos as usize]) {
+                break;
+            }
+        }
+    } else {
+        for row in places::rows(candidates, cx) {
+            if consider(row) {
+                break;
+            }
+        }
+    }
+    #[cfg(not(feature = "in-process"))]
+    for row in places::rows(candidates, cx) {
+        if consider(row) {
+            break;
+        }
+    }
+    if len == 0 {
+        return None;
+    }
+    let mut targets = Targets::new();
+    targets.set_local_side(side);
+    for item in best.into_iter().take(len).flatten() {
+        targets.push(item.3);
+    }
+    let survivors = if stopped_early {
+        Survivors::NOT_COUNTED
+    } else {
+        Survivors::counted(eligible)
+    };
+    Some((targets, survivors))
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates both opened side profiles, pools, and constraints for local overflow"
+)]
+fn try_pd_overflow(
+    overflow: PdOverflowSpec,
+    plan: super::Plan,
+    facts: &RequestFacts<'_>,
+    prefill_facts: &RequestFacts<'_>,
+    decode_facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    pools: &PairPools<'_>,
+    prefills: &[Candidate],
+    decodes: &[Candidate],
+    cx: &Constraints<'_>,
+    decode_cx: &Constraints<'_>,
+    [prefill_profile, decode_profile]: [Planned<'_>; 2],
+    [prefill_index, decode_index]: [u16; 2],
+) -> Option<Pick> {
+    if !cx.allow_local_overflow
+        || plan != super::Plan::PdPair
+        || pools.part
+        || decode_cx.target_worker.is_some()
+    {
+        return None;
+    }
+    let ov = pools.overflow.copied().unwrap_or_default();
+    if decode_pool_surging(
+        decodes,
+        decode_cx,
+        #[cfg(feature = "in-process")]
+        ov.decode_overflow,
+        overflow.decode_surge_kv_threshold_permille,
+    ) {
+        if let Some((targets, survivors)) = select_overflow_targets(
+            PairSide::Prefill,
+            prefill_profile,
+            prefill_facts,
+            prefills,
+            cx,
+            #[cfg(feature = "in-process")]
+            ov.prefill_overflow,
+            ov.prefill_demands,
+            ov.local_demands,
+            #[cfg(feature = "in-process")]
+            ov.local_admits,
+            overflow.prefill_kv_ceiling_permille,
+            |row| row.has_capacity,
+        ) {
+            return Some(Pick {
+                targets,
+                trace: Trace {
+                    profile: prefill_index,
+                    survivors,
+                    seed: facts.seed,
+                    generation: pool.generation,
+                    ..Trace::default()
+                },
+                session_verdict: SessionVerdict::None,
+            });
+        }
+    }
+
+    let prompt_tokens = ov
+        .overflow_prompt_tokens
+        .unwrap_or_else(|| facts.prompt_size());
+    if prompt_tokens > 0
+        && prompt_tokens <= overflow.max_overflow_prompt_tokens
+        && prefill_pool_saturated(
+            prefill_facts,
+            prefills,
+            cx,
+            #[cfg(feature = "in-process")]
+            ov.prefill_overflow,
+            overflow.prefill_load_threshold,
+        )
+    {
+        if let Some((targets, survivors)) = select_overflow_targets(
+            PairSide::Decode,
+            decode_profile,
+            decode_facts,
+            decodes,
+            decode_cx,
+            #[cfg(feature = "in-process")]
+            ov.decode_overflow,
+            ov.decode_demands,
+            ov.local_demands,
+            #[cfg(feature = "in-process")]
+            ov.local_admits,
+            overflow.decode_kv_ceiling_permille,
+            |row| row.has_room,
+        ) {
+            return Some(Pick {
+                targets,
+                trace: Trace {
+                    profile: decode_index,
+                    survivors,
+                    seed: facts.seed,
+                    generation: pool.generation,
+                    ..Trace::default()
+                },
+                session_verdict: SessionVerdict::None,
+            });
+        }
+    }
+
+    None
+}
+
 impl Engine {
     /// Pair class `0` is outside any pairing on either side, so a host that leaves the classes
     /// unset sheds instead of pairing all with all.
@@ -408,6 +763,26 @@ impl Engine {
             prefill_shown.then(|| prefill_profile.open(&prefill_facts, prefills, pool));
         let _decode_opened =
             decode_shown.then(|| decode_profile.open(&decode_facts, decodes, pool));
+        if let Some(overflow) = self.pd_overflow.as_deref() {
+            if let Some(pick) = try_pd_overflow(
+                *overflow,
+                binding.plan,
+                facts,
+                &prefill_facts,
+                &decode_facts,
+                pool,
+                &pools,
+                prefills,
+                decodes,
+                cx,
+                decode_cx,
+                [prefill_profile, decode_profile],
+                [prefill_index, decode_index],
+            ) {
+                *room = Decision::Pick(pick);
+                return;
+            }
+        }
         debug_assert!(
             pools.table.validate().is_ok(),
             "the pair table is not valid: {}",

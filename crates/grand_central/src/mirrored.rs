@@ -146,6 +146,7 @@ pub fn candidate() -> &'static [&'static str] {
             ec_compatible,
             vision,
             host_local,
+            local_overflow,
             active_sessions,
             key,
             engine,
@@ -249,7 +250,8 @@ pub fn constraints() -> &'static [&'static str] {
             held,
             places,
             target_worker,
-            counted
+            counted,
+            allow_local_overflow,
         }
     )
 }

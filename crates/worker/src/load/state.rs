@@ -19,6 +19,8 @@ use tokio::sync::{watch, Notify};
 
 #[cfg(any(test, feature = "test-util"))]
 pub use super::map::URL_LOOKUPS;
+#[doc(inline)]
+pub use super::overflow::OverflowSideIndex;
 pub use super::scored::{load_clock_packed, LoadKey, ScoredRow, ScoredRowTable, ScoredSummary};
 #[doc(inline)]
 pub use super::scored::{OverlapTable, UnreadTable};
@@ -26,6 +28,7 @@ use super::{
     gauges::{EngineGauges, GaugeUpdate},
     map::PersistentMap,
     monitor::{KEPT_REPORT_LIFE, PUSHED_ONE_WAY_MARGIN},
+    overflow::{OverflowPools, OverflowSample, OverflowSide},
     scored::{ScoredRowCell, ScoredRows},
 };
 use crate::{
@@ -33,7 +36,7 @@ use crate::{
         basic::{BasicWorker, Worker},
         running_window::{StatedWindow, WindowAccumulator},
     },
-    labels::shadow_set,
+    labels::{shadow_set, supports_local_overflow},
     registry::{Generation, WorkerRegistry},
     runtime::DecodeMembers,
     value_bounds::MAX_RANKS,
@@ -569,25 +572,12 @@ impl Reading {
         counts: &mut DecodeCounts,
         local_at_sample: Option<usize>,
     ) {
-        let mut models: Vec<Arc<str>> = Vec::new();
-        let mut push = |model_id: &str| {
-            if !model_id.is_empty()
-                && model_id != UNKNOWN_MODEL_ID
-                && !models.iter().any(|existing| existing.as_ref() == model_id)
-            {
-                models.push(Arc::from(model_id));
-            }
-        };
-        let mut saw_card = false;
-        worker.any_model(&mut |card| {
-            saw_card = true;
-            push(&card.id);
-            false
-        });
-        if !saw_card {
-            push(worker.model_id());
-        }
-        self.measure_decode_with_models(worker, counts, Arc::from(models), local_at_sample);
+        self.measure_decode_with_models(
+            worker,
+            counts,
+            worker_registered_models(worker),
+            local_at_sample,
+        );
     }
 
     fn eligible_unread(&self) -> Option<(u32, u8)> {
@@ -691,6 +681,7 @@ struct LoadEntry {
     published_at: Instant,
     unread: Option<Arc<[Arc<str>]>>,
     sample: Option<Reading>,
+    overflow_sample: Option<Arc<OverflowSample>>,
 }
 
 impl LoadEntry {
@@ -1346,6 +1337,7 @@ pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
     scored_rows: ScoredRows,
     counts: DecodeCounts,
+    overflow: OverflowPools,
     placeholder_waiting: usize,
     prefill_pending: usize,
     unread: UnreadModels,
@@ -1564,6 +1556,18 @@ impl LoadSnapshot {
             ),
             None => (0, count == 0),
         }
+    }
+
+    /// O(1) lookup of the precomputed overflow pressure and target index for `(model, side)`
+    /// when the bucket's scored membership matches `members`.
+    #[inline]
+    pub fn overflow_side_index(
+        &self,
+        model: &str,
+        worker_type: WorkerType,
+        members: DecodeMembers,
+    ) -> Option<&OverflowSideIndex> {
+        self.overflow.side_index(model, worker_type, members)
     }
 
     /// Mean active KV tokens per decode request across the given one-based `slots` in
@@ -1902,6 +1906,7 @@ impl LoadSnapshot {
         let published_at = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
+        let mut overflow = OverflowPools::default();
         let mut placeholder_waiting = 0usize;
         let mut prefill_pending = 0usize;
         let mut unread = UnreadModels::default();
@@ -1913,14 +1918,14 @@ impl LoadSnapshot {
             .rev()
             .filter(|(u, _)| seen.insert(u.clone(), ()).is_none())
             .map(|(url, load)| {
-                let source: Weak<dyn Worker> = match source(&url) {
-                    Some(worker) => Arc::downgrade(&worker),
+                let worker_ref = source(&url);
+                let source: Weak<dyn Worker> = match &worker_ref {
+                    Some(worker) => Arc::downgrade(worker),
                     None => Self::no_source(),
                 };
                 let at = load.sampled_at.unwrap_or(published_at);
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
-                let worker = source.upgrade();
-                let key = if let Some(worker) = worker.as_ref() {
+                let key = if let Some(worker) = worker_ref.as_ref() {
                     sample.unread_lead_ms = unread_lead_ms(worker.as_ref(), sample.load.source);
                     let baseline_at = sample.baseline_at(worker.as_ref());
                     let has_explicit_timestamp = sample.load.sampled_at.is_some()
@@ -1946,15 +1951,28 @@ impl LoadSnapshot {
                     counts.unmeasured += 1;
                     LoadKey::for_url(&url)
                 };
-                let entry = LoadEntry {
+                let mut entry = LoadEntry {
                     source,
                     key,
                     publication,
                     published_at: at,
-                    unread: test_unread_models(&sample, worker.as_deref()),
+                    unread: test_unread_models(&sample, worker_ref.as_deref()),
                     sample: Some(sample),
+                    overflow_sample: None,
                 };
-                sync_scored_row(&mut scored_rows, &entry);
+                if let Some(summary) = sync_scored_row(&mut scored_rows, &entry) {
+                    if let Some(worker) = worker_ref.as_deref() {
+                        if let Some(ov) = make_overflow_sample(
+                            worker,
+                            entry.key.slot(),
+                            worker_registered_models(worker),
+                            summary,
+                        ) {
+                            overflow.insert(&ov);
+                            entry.overflow_sample = Some(ov);
+                        }
+                    }
+                }
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
                 prefill_pending += usize::from(entry.has_prefill_pending());
                 unread.adjust(entry.unread.as_ref(), 1);
@@ -1967,6 +1985,7 @@ impl LoadSnapshot {
             entries,
             scored_rows,
             counts,
+            overflow,
             placeholder_waiting,
             prefill_pending,
             unread,
@@ -2034,23 +2053,88 @@ fn unread_lead_ms(w: &dyn Worker, src: LoadReportSource) -> u8 {
     u8::from(on) * u8::try_from(PUSHED_ONE_WAY_MARGIN.as_millis()).unwrap_or(u8::MAX)
 }
 
-fn sync_scored_row(scored_rows: &mut ScoredRows, entry: &LoadEntry) {
+#[cfg(any(test, feature = "test-util"))]
+fn worker_registered_models(worker: &dyn Worker) -> Arc<[Arc<str>]> {
+    let mut models: Vec<Arc<str>> = Vec::new();
+    let mut push = |model_id: &str| {
+        if !model_id.is_empty()
+            && model_id != UNKNOWN_MODEL_ID
+            && !models.iter().any(|existing| existing.as_ref() == model_id)
+        {
+            models.push(Arc::from(model_id));
+        }
+    };
+    let mut saw_card = false;
+    worker.any_model(&mut |card| {
+        saw_card = true;
+        push(&card.id);
+        false
+    });
+    if !saw_card {
+        push(worker.model_id());
+    }
+    Arc::from(models)
+}
+
+fn make_overflow_sample(
+    worker: &dyn Worker,
+    slot: Option<NonZeroU32>,
+    models: Arc<[Arc<str>]>,
+    summary: ScoredSummary,
+) -> Option<Arc<OverflowSample>> {
+    let side = OverflowSide::from_worker_type(*worker.worker_type())?;
+    let slot = slot?;
+    if models.is_empty() {
+        return None;
+    }
+    Some(Arc::new(OverflowSample {
+        side,
+        models,
+        member_tag: decode_member_tag(worker),
+        slot,
+        kv_permille: summary.kv_usage_permille,
+        reported_load: summary.running.saturating_add(summary.queued),
+        local_overflow: supports_local_overflow(worker),
+    }))
+}
+
+fn retire_overflow_entry(overflow: &mut OverflowPools, entry: &mut LoadEntry) {
+    if let Some(old) = entry.overflow_sample.take() {
+        overflow.remove(&old);
+    }
+}
+
+fn remove_overflow_entry(overflow: &mut OverflowPools, entry: &LoadEntry) {
+    if let Some(old) = entry.overflow_sample.as_deref() {
+        overflow.remove(old);
+    }
+}
+
+fn sync_scored_row(scored_rows: &mut ScoredRows, entry: &LoadEntry) -> Option<ScoredSummary> {
     let cell = entry.scored_cell();
     let source = entry.source.as_ptr() as *const () as usize;
     let (source, stated) = cell.map_or((source, 0), |c| (c.source_addr, c.row.summary.max_running));
-    match cell {
-        Some(c) => scored_rows.set(
-            entry.key.slot(),
-            c,
-            entry.scored_overlap(),
-            entry.eligible_unread(),
-        ),
-        None => scored_rows.clear(entry.key.slot()),
-    }
+    let summary = match cell {
+        Some(cell) => {
+            let summary = cell.row.summary;
+            scored_rows.set(
+                entry.key.slot(),
+                cell,
+                entry.scored_overlap(),
+                entry.eligible_unread(),
+            );
+            Some(summary)
+        }
+        None => {
+            scored_rows.clear(entry.key.slot());
+            None
+        }
+    };
     let kept = entry.sample.as_ref().and_then(|s| s.running_window);
     if let Some((slot, window)) = entry.key.slot().zip(kept).filter(|_| stated == 0) {
         scored_rows.keep_window(slot, (source, window));
     }
+    summary
 }
 
 /// Publisher standing in for the monitor in tests and benchmarks: hands the feed to a reader
@@ -2100,6 +2184,7 @@ impl TestFeed {
                     published_at: at,
                     unread: test_unread_models(&sample, None),
                     sample: Some(sample),
+                    overflow_sample: None,
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
@@ -2170,6 +2255,7 @@ impl TestFeed {
                     published_at: sample.sampled_at,
                     unread: test_unread_models(&sample, None),
                     sample: Some(sample),
+                    overflow_sample: None,
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
@@ -2243,6 +2329,7 @@ impl TestFeed {
                     published_at: sampled_at,
                     unread: test_unread_models(&sample, worker.map(Arc::as_ref)),
                     sample: Some(sample),
+                    overflow_sample: None,
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
@@ -2420,6 +2507,7 @@ impl<G: Generation> LoadState<G> {
             }
             let url = worker.url();
             let mut unread = None;
+            let mut report_models: Option<Arc<[Arc<str>]>> = None;
             let sample = match outcome {
                 LoadOutcome::Start => {
                     if snapshot.update_for(&worker).is_some() {
@@ -2433,7 +2521,10 @@ impl<G: Generation> LoadState<G> {
                 LoadOutcome::Report(mut report, read) => {
                     // Read after `is_current_incarnation`: a replace or removal in between forgets
                     // the set, and measuring without it would leave the named buckets short.
-                    let registered_models = if worker.worker_type() == &WorkerType::Decode {
+                    let registered_models = if matches!(
+                        worker.worker_type(),
+                        WorkerType::Prefill | WorkerType::Decode
+                    ) {
                         let Some(models) = self.registry.registered_models(&worker) else {
                             continue;
                         };
@@ -2511,19 +2602,22 @@ impl<G: Generation> LoadState<G> {
                     report.baseline_slot = resolved
                         .and_then(|baseline| snapshot.baselines.update(prev_slot, baseline));
                     if let Some(models) = registered_models {
-                        let decode_local = match read.decode_window {
-                            DecodeWindow::Unbuffered => {
-                                resolved.map(|b| b.local_at_sample as usize)
-                            }
-                            DecodeWindow::Constant(local) => Some(local as usize),
-                            DecodeWindow::Changed => None,
-                        };
-                        report.measure_decode_with_models(
-                            worker.as_ref(),
-                            &mut snapshot.counts,
-                            models,
-                            decode_local,
-                        );
+                        report_models = Some(Arc::clone(&models));
+                        if worker.worker_type() == &WorkerType::Decode {
+                            let decode_local = match read.decode_window {
+                                DecodeWindow::Unbuffered => {
+                                    resolved.map(|b| b.local_at_sample as usize)
+                                }
+                                DecodeWindow::Constant(local) => Some(local as usize),
+                                DecodeWindow::Changed => None,
+                            };
+                            report.measure_decode_with_models(
+                                worker.as_ref(),
+                                &mut snapshot.counts,
+                                models,
+                                decode_local,
+                            );
+                        }
                     }
                     report.unread_lead_ms = unread_lead_ms(worker.as_ref(), report.load.source);
                     Some(report)
@@ -2559,6 +2653,7 @@ impl<G: Generation> LoadState<G> {
                                         if let Some(sample) = slot.sample.as_mut() {
                                             snapshot.counts.retire_mean(sample);
                                         }
+                                        retire_overflow_entry(&mut snapshot.overflow, slot);
                                         sync_scored_row(&mut snapshot.scored_rows, slot);
                                         if let Some(key) = &key {
                                             touched.push(Arc::clone(key));
@@ -2575,6 +2670,7 @@ impl<G: Generation> LoadState<G> {
                         let was_scored = old.is_scored();
                         if let Some(key) = snapshot.entries.key(url) {
                             snapshot.counts.remove(old);
+                            remove_overflow_entry(&mut snapshot.overflow, old);
                             snapshot.placeholder_waiting -=
                                 usize::from(old.has_placeholder_waiting());
                             snapshot.prefill_pending -= usize::from(old.has_prefill_pending());
@@ -2597,22 +2693,29 @@ impl<G: Generation> LoadState<G> {
                 .entries
                 .get(url)
                 .map_or_else(|| key_for_worker(worker.as_ref()), |old| old.key.clone());
-            let entry = LoadEntry {
+            let mut entry = LoadEntry {
                 source: Arc::downgrade(&worker),
                 key: load_key,
                 publication,
                 published_at: sample.as_ref().map_or(now, |s| now.max(s.sampled_at)),
                 unread,
                 sample,
+                overflow_sample: None,
             };
             advance_complete(&mut snapshot.latest_complete_at, entry.sample.as_ref());
             let now_placeholder = entry.has_placeholder_waiting();
             let now_prefill_pending = entry.has_prefill_pending();
-            sync_scored_row(&mut snapshot.scored_rows, &entry);
+            let pending_overflow = sync_scored_row(&mut snapshot.scored_rows, &entry)
+                .zip(report_models)
+                .and_then(|(summary, models)| {
+                    make_overflow_sample(worker.as_ref(), entry.key.slot(), models, summary)
+                });
+            entry.overflow_sample = pending_overflow.as_ref().map(Arc::clone);
             snapshot.unread.adjust(entry.unread.as_ref(), 1);
             let mut was_scored = false;
             snapshot.entries.upsert(url, entry, |old| {
                 snapshot.counts.remove(old);
+                remove_overflow_entry(&mut snapshot.overflow, old);
                 snapshot.placeholder_waiting -= usize::from(old.has_placeholder_waiting());
                 snapshot.prefill_pending -= usize::from(old.has_prefill_pending());
                 snapshot.unread.adjust(old.unread.as_ref(), -1);
@@ -2621,6 +2724,9 @@ impl<G: Generation> LoadState<G> {
                 }
                 was_scored = old.is_scored();
             });
+            if let Some(ov) = pending_overflow {
+                snapshot.overflow.insert(&ov);
+            }
             snapshot.placeholder_waiting += usize::from(now_placeholder);
             snapshot.prefill_pending += usize::from(now_prefill_pending);
             if let Some(key) = snapshot.entries.key(url) {
@@ -2639,7 +2745,10 @@ impl<G: Generation> LoadState<G> {
         worker: &Arc<dyn Worker>,
         changed: &mut ChangedBuilder,
     ) {
-        if worker.worker_type() != &WorkerType::Decode {
+        if !matches!(
+            worker.worker_type(),
+            WorkerType::Prefill | WorkerType::Decode
+        ) {
             return;
         }
         let Some(models) = self.registry.registered_models(worker) else {
@@ -2657,28 +2766,44 @@ impl<G: Generation> LoadState<G> {
         let url = worker.url();
         let needs_update = snapshot.entries.get(url).is_some_and(|entry| {
             entry.came_from(worker)
-                && entry.sample.as_ref().is_some_and(|sample| {
+                && (entry.sample.as_ref().is_some_and(|sample| {
                     sample.decode_mean.as_ref().is_some_and(|mean| {
                         !Arc::ptr_eq(&mean.models, &models)
                             && mean.models.as_ref() != models.as_ref()
                     })
-                })
+                }) || entry.overflow_sample.as_ref().is_some_and(|ov| {
+                    !Arc::ptr_eq(&ov.models, &models) && ov.models.as_ref() != models.as_ref()
+                }))
         });
         if !needs_update {
             return;
         }
         let key = snapshot.entries.key(url);
         if let Some(entry) = snapshot.entries.get_mut(url) {
+            let mut updated = false;
             if let Some(sample) = entry.sample.as_mut() {
                 if let Some(old_mean) = sample.decode_mean.take() {
                     let contrib = old_mean.contrib;
                     let member_tag = old_mean.member_tag;
                     snapshot.counts.subtract_mean(&old_mean);
-                    sample.decode_mean =
-                        Some(snapshot.counts.add_mean(contrib, models, member_tag));
-                    if let Some(key) = key {
-                        changed.record(key);
-                    }
+                    sample.decode_mean = Some(snapshot.counts.add_mean(
+                        contrib,
+                        Arc::clone(&models),
+                        member_tag,
+                    ));
+                    updated = true;
+                }
+            }
+            if let Some(mut ov) = entry.overflow_sample.take() {
+                snapshot.overflow.remove(&ov);
+                Arc::make_mut(&mut ov).models = models;
+                snapshot.overflow.insert(&ov);
+                entry.overflow_sample = Some(ov);
+                updated = true;
+            }
+            if updated {
+                if let Some(key) = key {
+                    changed.record(key);
                 }
             }
         }
@@ -2754,6 +2879,7 @@ impl<G: Generation> LoadState<G> {
                 let was_prefill_pending = entry.has_prefill_pending();
                 if let Some(key) = snapshot.entries.key(url) {
                     snapshot.counts.remove(entry);
+                    remove_overflow_entry(&mut snapshot.overflow, entry);
                     snapshot.baselines.remove(entry);
                     snapshot.scored_rows.clear(entry.key.slot());
                     snapshot.unread.adjust(entry.unread.as_ref(), -1);
@@ -2799,6 +2925,7 @@ impl<G: Generation> LoadState<G> {
                             if let Some(sample) = entry.sample.as_mut() {
                                 snapshot.counts.retire_mean(sample);
                             }
+                            retire_overflow_entry(&mut snapshot.overflow, entry);
                             sync_scored_row(&mut snapshot.scored_rows, entry);
                             touched.push(Arc::clone(key));
                         }
@@ -2806,6 +2933,7 @@ impl<G: Generation> LoadState<G> {
                     }
                 } else {
                     snapshot.counts.remove(entry);
+                    remove_overflow_entry(&mut snapshot.overflow, entry);
                     snapshot.placeholder_waiting -= usize::from(entry.has_placeholder_waiting());
                     snapshot.prefill_pending -= usize::from(entry.has_prefill_pending());
                     snapshot.unread.adjust(entry.unread.as_ref(), -1);
@@ -2834,12 +2962,14 @@ impl<G: Generation> LoadState<G> {
             if !snapshot.entries.is_empty()
                 || !snapshot.scored_rows.is_empty()
                 || snapshot.counts.used != 0
+                || !snapshot.overflow.is_empty()
                 || snapshot.baselines.used != 0
                 || snapshot.latest_complete_at.is_some()
             {
                 snapshot.entries = PersistentMap::default();
                 snapshot.scored_rows = ScoredRows::default();
                 snapshot.counts = DecodeCounts::default();
+                snapshot.overflow = OverflowPools::default();
                 snapshot.placeholder_waiting = 0;
                 snapshot.prefill_pending = 0;
                 snapshot.unread = UnreadModels::default();

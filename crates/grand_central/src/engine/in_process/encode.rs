@@ -565,6 +565,7 @@ impl EncodeLists<'_> {
                     prefill_places: prefill_records.places_by_id(),
                     decode_places: decode_records.places_by_id(),
                     classes: Some(pair.classes),
+                    ..PairPools::default()
                 };
                 let encode = EncodePool {
                     encoders: rows,

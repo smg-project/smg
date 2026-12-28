@@ -21,7 +21,7 @@ use super::{
     RefusedPlaces,
 };
 use crate::{
-    document::spec::{Assignment, Needs},
+    document::spec::{Assignment, Needs, PdOverflowSpec},
     engine::{
         decision::{
             Decision, LiftedVeto, Overlap, PairSide, Pick, Shed, ShedReason, Survivors, Target,
@@ -79,6 +79,10 @@ pub(crate) mod limits;
 mod pair;
 pub(crate) mod pair_classes;
 mod pair_pools;
+#[cfg(any(test, feature = "in-process"))]
+pub(crate) use pair_pools::PairOverflow;
+#[cfg(feature = "in-process")]
+pub(crate) use pair_pools::{LocalAdmits, OverflowLookup};
 mod places;
 mod profiles;
 mod request_match;
@@ -6016,6 +6020,7 @@ pub struct Engine {
     hears: EventSet,
     stages_hear: EventSet,
     plans: Vec<StagePlan>,
+    pd_overflow: Option<Box<PdOverflowSpec>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7519,6 +7524,19 @@ impl Engine {
             front_rows: RowWords::said(needs.active_sessions, true, window),
             hears,
             stages_hear,
+            pd_overflow: None,
+        }
+    }
+
+    pub(crate) fn set_pd_overflow(&mut self, overflow: Option<PdOverflowSpec>) {
+        self.pd_overflow = overflow.map(Box::new);
+        #[cfg(feature = "in-process")]
+        if overflow.is_some() {
+            for entry in &mut self.bindings {
+                entry.pair_drawn = DrawnPair::No;
+            }
+            self.pairs_drawn = false;
+            self.pairs_drawn_in = [false, false];
         }
     }
 
@@ -7971,7 +7989,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn pair_rows_stand(&self, facts: &RequestFacts<'_>) -> bool {
-        self.rows_stand_by(|| self.pair_entry_of(facts), || false)
+        self.pd_overflow.is_none() && self.rows_stand_by(|| self.pair_entry_of(facts), || false)
     }
 
     #[cfg(feature = "in-process")]

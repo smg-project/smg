@@ -15,7 +15,7 @@ use crate::routers::{
         client::GenerateRequestBuildOptions,
         common::stages::helpers::{self, SamplingDefaultsMask, TagForStart},
         context::{
-            stage_output, AttemptStamp, ClientSelection, EncodeOutputs, ExecutionPlan,
+            stage_output, AttemptStamp, EncodeOutputs, ExecutionPlan, ExecutionPlanKind,
             PlanSettings, RequestContext, RequestType,
         },
         proto_wrapper::{MultimodalData, ProtoGenerateRequest},
@@ -71,7 +71,7 @@ pub(crate) fn build(
     let clients = stage_output(ctx.state.clients.as_ref(), function)?;
 
     let builder_client = clients.builder();
-    let disaggregated = matches!(clients, ClientSelection::Disaggregated { .. });
+    let disaggregated = settings.plan_kind != ExecutionPlanKind::Single;
     let (request_id, id_stamp) = helpers::resolve_request_id_stamp(
         &ctx.input.request_type,
         ctx.input.tenant_request_meta.as_ref(),
@@ -138,10 +138,12 @@ pub(crate) fn build(
         ctx.state.workers.as_ref(),
     );
 
+    let effective = settings.for_selection(ctx.state.workers.as_ref());
+
     helpers::finish_generate_request(
         ctx,
         &mut proto_request,
-        settings.inject_pd_metadata,
+        effective.inject_pd_metadata,
         function,
     )?;
 
@@ -160,7 +162,7 @@ pub(crate) fn build(
         ),
     };
     Ok((
-        ExecutionPlan::generate(settings.plan_kind, proto_request),
+        ExecutionPlan::generate(effective.plan_kind, proto_request),
         AttemptStamp {
             id: id_stamp,
             sampling_mask,

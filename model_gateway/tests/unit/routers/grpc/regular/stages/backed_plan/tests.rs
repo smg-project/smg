@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::routers::grpc::context::ClientSelection;
 
 #[test]
 fn minimax_thinking_mode_matches_template_precedence() {
@@ -178,5 +179,78 @@ async fn the_build_copies_the_constraint_only_for_the_stamp_that_keeps_it() {
     assert_eq!(request.json_schema(), Some(text.as_str()));
     assert!(stamp.is_none());
     assert!(bytes < mib as u64, "no copy of the text: {bytes} bytes");
+    engine.abort();
+}
+
+#[tokio::test]
+async fn pd_plan_settings_build_single_plan_for_single_local_overflow_selection() {
+    use openai_protocol::chat::ChatCompletionRequest;
+    use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
+
+    use crate::routers::grpc::{
+        backend_client::BasicWorkerBuilder,
+        context::{ExecutionPlanKind, WorkerSelection},
+        proto_wrapper::ProtoRequest,
+        regular::stages::testing::{components, mock_backend_client},
+    };
+
+    const MODEL: &str = "test-model";
+    let (client, engine) = mock_backend_client(MODEL).await;
+    let chat: Arc<ChatCompletionRequest> = Arc::new(
+        serde_json::from_value(json!({
+            "model": MODEL, "max_tokens": 7,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("a chat request"),
+    );
+    let decode_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://decode-0:30001")
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .build(),
+    );
+    let mut ctx =
+        RequestContext::for_chat(Arc::clone(&chat), None, MODEL.to_string(), components());
+    ctx.state.workers = Some(WorkerSelection::Single {
+        worker: decode_worker.into(),
+    });
+    ctx.state.clients = Some(ClientSelection::Single { client });
+
+    let (plan, stamp) = build(
+        &mut ctx,
+        Inputs {
+            function: "pd_plan_settings_build_single_plan_for_single_local_overflow_selection",
+            id_prefix: "chatcmpl-",
+            model: MODEL,
+            processed_text: String::new(),
+            return_prompt_text: false,
+            token_ids: vec![1, 2, 3],
+            tool_constraints: None,
+            format_set_aside: FormatSetAside::default(),
+            table_tag: None,
+            first_token_tag: false,
+            require_reasoning: false,
+            multimodal_data: None,
+            sampling_mask: None,
+            settings: PlanSettings {
+                inject_pd_metadata: true,
+                plan_kind: ExecutionPlanKind::PrefillDecode,
+            },
+        },
+        |client, request_id, processed_text, token_ids, options| {
+            client.build_chat_request(request_id, &chat, processed_text, token_ids, options)
+        },
+    )
+    .map_err(|r| r.status())
+    .expect("single local overflow plan builds");
+
+    assert!(matches!(
+        plan,
+        ExecutionPlan::Single(ProtoRequest::Generate(_))
+    ));
+    assert!(
+        stamp.inject_pd_metadata,
+        "stamp retains pipeline PD metadata capability if a retry falls back to a PD pair"
+    );
     engine.abort();
 }

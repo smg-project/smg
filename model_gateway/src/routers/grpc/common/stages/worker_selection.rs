@@ -59,12 +59,14 @@ use crate::{
             pd_admission::{self, PdAdmissionGuard, Tried},
             place_request::seeds,
             placement::{
-                self, CandidateFilter, EngineMiss, OneDecodeRoom, PairFailure, PipelinePin, Placed,
-                PlacementFailure, PlacementInputs, RefusalSite, WorkerRole,
+                self, CandidateFilter, EngineMiss, LocalOverflowInputs, OneDecodeRoom, PairFailure,
+                PipelinePin, Placed, PlacedPdSelection, PlacementFailure, PlacementInputs,
+                RefusalSite, WorkerRole,
             },
             prefill_admission::{
-                acquire_prefill, PrefillAcquireError, PrefillAdmission, PrefillAdmissionRejection,
-                PrefillCandidateError, PrefillSelectionContext,
+                acquire_prefill, acquire_prefill_or_local, CandidateOrLocal, PrefillAcquireError,
+                PrefillAdmission, PrefillAdmissionRejection, PrefillCandidateError, PrefillOrLocal,
+                PrefillSelectionContext,
             },
             prefill_load::PrefillAhead,
             retry::mark_non_retryable,
@@ -94,6 +96,15 @@ use crate::{
 type PdWorkerPair = (Arc<dyn Worker>, Arc<dyn Worker>, RuntimeType);
 
 type PlacedPdPair = (Placed, Placed, RuntimeType);
+
+#[derive(Clone, Copy, Default)]
+enum LocalOverflowMode {
+    #[default]
+    Disabled,
+    Allowed {
+        prompt_tokens: Option<u32>,
+    },
+}
 
 type AdmittedPdPair = (Arc<dyn Worker>, Placed, RuntimeType);
 
@@ -433,15 +444,16 @@ impl WorkerSelectionStage {
         )
     }
 
-    fn admit_selection_within_budget<'a, T, F>(
+    fn admit_selection_within_budget<'a, T, G, F>(
         &'a self,
         ctx: &'a RequestContext,
         accepted: Option<Instant>,
         admission: F,
-    ) -> impl Future<Output = Result<(T, PrefillAhead), Response>> + 'a
+    ) -> impl Future<Output = Result<(T, G), Response>> + 'a
     where
         T: 'a,
-        F: Future<Output = Result<(T, PrefillAhead), Response>> + 'a,
+        G: 'a,
+        F: Future<Output = Result<(T, G), Response>> + 'a,
     {
         self.admit_within_budget(ctx, accepted, admission)
             .map(move |admitted| {
@@ -567,6 +579,7 @@ struct SelectionInputs<'a> {
     paid_admission: Option<Arc<str>>,
     compiled_reading: bool,
     one_decode_room: OneDecodeRoom,
+    overflow_prompt_tokens: Option<u32>,
 }
 
 fn one_decode_room(
@@ -738,6 +751,18 @@ impl<'a> SelectionInputs<'a> {
             intermediate.is_some() || media_refs,
             compiled_reading,
         );
+        let overflow_prompt_tokens = match prep {
+            PreparationOutput::Completion { items, .. } if items.len() > 1 => {
+                Some(u32::try_from(prep.total_input_token_count()).unwrap_or(u32::MAX))
+            }
+            PreparationOutput::Decisions { items, .. } if items.len() > 1 => {
+                Some(u32::try_from(prep.total_input_token_count()).unwrap_or(u32::MAX))
+            }
+            PreparationOutput::Embedding { inputs } if inputs.len() > 1 => {
+                Some(u32::try_from(prep.total_input_token_count()).unwrap_or(u32::MAX))
+            }
+            _ => None,
+        };
         Self {
             intermediate,
             media_refs,
@@ -759,6 +784,7 @@ impl<'a> SelectionInputs<'a> {
             paid_admission,
             compiled_reading,
             one_decode_room,
+            overflow_prompt_tokens,
         }
     }
 
@@ -1051,7 +1077,7 @@ impl WorkerSelectionStage {
             WorkerSelectionMode::PrefillDecode => {
                 let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
-                let (pair, guard) = loop {
+                let (selection, guard) = loop {
                     let lent = self.lends_a_pair_hold().then_some(&hold);
                     let placement = || PlacementInputs {
                         hold: lent,
@@ -1061,7 +1087,7 @@ impl WorkerSelectionStage {
                         .admit_selection_within_budget(
                             ctx,
                             accepted,
-                            self.admit_pd_pair(
+                            self.admit_pd_selection(
                                 inputs.model_id,
                                 placement,
                                 ctx.state.sticky_key.as_deref(),
@@ -1073,6 +1099,9 @@ impl WorkerSelectionStage {
                                     .as_ref()
                                     .and_then(|routing| routing.prefill_image_prefix.as_ref()),
                                 &caller,
+                                LocalOverflowMode::Allowed {
+                                    prompt_tokens: inputs.overflow_prompt_tokens,
+                                },
                             ),
                         )
                         .await;
@@ -1082,7 +1111,7 @@ impl WorkerSelectionStage {
                     drop(admitted);
                     (hold, accepted) = held_turn(turn, accepted).await?;
                 };
-                (disaggregated(pair), Some(guard))
+                (selection, guard)
             }
             WorkerSelectionMode::EncodePrefillDecode => {
                 let hashes = if let Some(EncodeOutputs::PreparedInput(input)) =
@@ -1426,6 +1455,15 @@ impl WorkerSelectionStage {
                 let pinned = |worker: &dyn Worker| media.accepts_refs(worker) && admits(worker);
                 let one_decode_room =
                     plan_one_decode_room(self.mode, plan, ctx.routing.compiled_reading);
+                let overflow_prompt_tokens = match plan {
+                    ExecutionPlan::Batch { requests, .. } if requests.len() > 1 => {
+                        Some(u32::try_from(plan.total_input_token_count()).unwrap_or(u32::MAX))
+                    }
+                    ExecutionPlan::EmbedBatch { requests, .. } if requests.len() > 1 => {
+                        Some(u32::try_from(plan.total_input_token_count()).unwrap_or(u32::MAX))
+                    }
+                    _ => None,
+                };
                 let inputs = PlacementInputs {
                     text,
                     tokens,
@@ -1518,8 +1556,8 @@ impl WorkerSelectionStage {
                     });
                     return Ok(());
                 }
-                let (pair, guard) = self
-                    .admit_pd_pair(
+                let (selection, guard) = self
+                    .admit_pd_selection(
                         model_id,
                         || inputs,
                         ctx.sticky_key.as_deref(),
@@ -1541,10 +1579,17 @@ impl WorkerSelectionStage {
                         .with_partition(partition),
                         ctx.routing.prefill_image_prefix.as_ref(),
                         restated,
+                        if self.mode == WorkerSelectionMode::PrefillDecode {
+                            LocalOverflowMode::Allowed {
+                                prompt_tokens: overflow_prompt_tokens,
+                            }
+                        } else {
+                            LocalOverflowMode::Disabled
+                        },
                     )
                     .await?;
-                ctx.pd_prefill_guard = Some(guard);
-                disaggregated(pair)
+                ctx.pd_prefill_guard = guard;
+                selection
             }
         };
         ensure_selection_meets_partition(&workers, partition, model_id)?;
@@ -1753,6 +1798,7 @@ impl WorkerSelectionStage {
         self.mode == WorkerSelectionMode::PrefillDecode && needs_vision
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair selection's own arguments, and a retry's call"
@@ -1768,6 +1814,50 @@ impl WorkerSelectionStage {
         prefill_image_prefix: Option<&'a PrefillImagePrefix>,
         restated: impl Fn() -> placement::Stated + Send + Copy,
     ) -> Result<(AdmittedPdPair, PrefillAhead), Response> {
+        let (selection, guard) = self
+            .admit_pd_selection(
+                model_id,
+                inputs,
+                sticky_key,
+                wire,
+                media,
+                demand,
+                prefill_image_prefix,
+                restated,
+                LocalOverflowMode::Disabled,
+            )
+            .await?;
+        let WorkerSelection::Disaggregated {
+            prefill,
+            decode,
+            runtime_type,
+            ..
+        } = selection
+        else {
+            panic!("LocalOverflowMode::Disabled never returns WorkerSelection::Single");
+        };
+        Ok((
+            (prefill, decode, runtime_type),
+            guard.expect("disaggregated pair always carries a prefill guard"),
+        ))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair selection's own arguments, a retry's call, and local-overflow mode"
+    )]
+    async fn admit_pd_selection<'a>(
+        &self,
+        model_id: &str,
+        inputs: impl Fn() -> PlacementInputs<'a> + Send + Sync,
+        sticky_key: Option<&str>,
+        wire: Option<WireConstraint>,
+        media: MediaDemands,
+        demand: PairDemands,
+        prefill_image_prefix: Option<&'a PrefillImagePrefix>,
+        restated: impl Fn() -> placement::Stated + Send + Copy,
+        local_overflow: LocalOverflowMode,
+    ) -> Result<(WorkerSelection, Option<PrefillAhead>), Response> {
         // Who decides is read ahead of the admission and held to its end:
         // an answer borrows its asking.
         let mut decider = self.pair_decider();
@@ -1800,21 +1890,42 @@ impl WorkerSelectionStage {
         // Only the first pass can use the controller's answer. At the
         // queue head the gateway selects again under the first miss.
         let mut held = asked;
-        let admitted = acquire_prefill(
+        let admitted = acquire_prefill_or_local(
             self.prefill_admission.as_deref(),
             sticky_key,
             |(prefill, _, _): &PlacedPdPair| prefill,
             move |capacity| {
                 let mut inputs = inputs().at_run(&mut ran);
                 inputs.prefill_image_prefix = prefill_image_prefix;
-                match held.take() {
-                    Some((answer, stated)) => stage.placed_pd_pair_asked(
-                        model, inputs, *wire, capacity, *demand, stated, answer,
+                let selected = match held.take() {
+                    Some((answer, stated)) => stage.placed_pd_selection_asked(
+                        model,
+                        inputs,
+                        *wire,
+                        capacity,
+                        *demand,
+                        stated,
+                        answer,
+                        local_overflow,
                     ),
                     None => with_prefill_image_prefix(prefill_image_prefix, || {
-                        stage.placed_pd_pair(model, inputs, *wire, capacity, *demand, restated)
+                        stage.placed_pd_selection(
+                            model,
+                            inputs,
+                            *wire,
+                            capacity,
+                            *demand,
+                            restated,
+                            local_overflow,
+                        )
                     }),
-                }
+                }?;
+                Ok(match selected {
+                    PlacedPdSelection::Pair(pair) => {
+                        CandidateOrLocal::Prefill((pair.prefill, pair.decode, pair.runtime))
+                    }
+                    PlacedPdSelection::Local(worker) => CandidateOrLocal::Local(worker),
+                })
             },
             |(prefill, decode, runtime)| {
                 let (prefill, unsent, count) = prefill.unsent();
@@ -1822,14 +1933,18 @@ impl WorkerSelectionStage {
             },
         )
         .await;
-        admitted.map_err(|error| {
-            if inputs().hold.is_some_and(placement::RequestHold::waits) {
-                return placement::decision_failed(model_id);
+        match admitted {
+            Ok(PrefillOrLocal::Prefill(pair, guard)) => Ok((disaggregated(pair), Some(guard))),
+            Ok(PrefillOrLocal::Local(worker)) => Ok((WorkerSelection::Single { worker }, None)),
+            Err(error) => {
+                if inputs().hold.is_some_and(placement::RequestHold::waits) {
+                    return Err(placement::decision_failed(model_id));
+                }
+                Err(Self::acquire_failure(model_id, error, |failure| {
+                    self.pd_selection_failure(model_id, failure, media)
+                }))
             }
-            Self::acquire_failure(model_id, error, |failure| {
-                self.pd_selection_failure(model_id, failure, media)
-            })
-        })
+        }
     }
 
     #[inline(always)]
@@ -3499,6 +3614,127 @@ impl WorkerSelectionStage {
     }
 
     #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair selection's own arguments, and local-overflow mode"
+    )]
+    fn placed_pd_selection(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        wire: Option<WireConstraint>,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+        demand: PairDemands,
+        restated: impl FnOnce() -> placement::Stated,
+        local_overflow: LocalOverflowMode,
+    ) -> Result<PlacedPdSelection, PdSelectionFailure> {
+        self.pd_selection_placed(
+            model_id,
+            inputs,
+            wire,
+            prefill_capacity,
+            demand,
+            || demand.stated(restated),
+            || None,
+            local_overflow,
+        )
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair selection's own arguments, the controller's answer, and local-overflow mode"
+    )]
+    fn placed_pd_selection_asked(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        wire: Option<WireConstraint>,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+        demand: PairDemands,
+        stated: placement::Stated,
+        answer: placement::AskedPair<'_>,
+        local_overflow: LocalOverflowMode,
+    ) -> Result<PlacedPdSelection, PdSelectionFailure> {
+        self.pd_selection_placed(
+            model_id,
+            inputs,
+            wire,
+            prefill_capacity,
+            demand,
+            move || stated,
+            move || Some(answer),
+            local_overflow,
+        )
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair selection's own arguments, its stated call, the controller's answer, and local-overflow mode"
+    )]
+    fn pd_selection_placed<'k>(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        wire: Option<WireConstraint>,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+        demand: PairDemands,
+        stated: impl FnOnce() -> placement::Stated,
+        answer: impl FnOnce() -> Option<placement::AskedPair<'k>>,
+        local_overflow: LocalOverflowMode,
+    ) -> Result<PlacedPdSelection, PdSelectionFailure> {
+        // Both pools come from one membership snapshot: separate lookups could straddle a
+        // concurrent replacement and pair workers that never coexisted.
+        let _pool_hold =
+            placement::arm_pair_hold(inputs.hold, &self.policy_registry, model_id, PdWire::Grpc);
+        let snapshot = self.canonical_snapshot(model_id);
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        let (prefill_pool, decode_pool) = PdWire::Grpc.pools();
+        let raw_context = demand.context;
+        let left = demand.with_context(demand.context.left_by(
+            &snapshot,
+            &[prefill_pool, decode_pool],
+            model_id,
+        ));
+        Self::with_pd_pair_inputs(
+            model_id,
+            inputs,
+            wire,
+            left,
+            raw_context,
+            local_overflow,
+            &pairs,
+            |inputs, local| match local {
+                Some(local) => placement::select_pd_selection(
+                    &self.worker_registry,
+                    &self.policy_registry,
+                    model_id,
+                    &pairs,
+                    wire,
+                    prefill_capacity,
+                    inputs,
+                    local,
+                    stated,
+                    answer(),
+                ),
+                None => placement::select_pair(
+                    &self.worker_registry,
+                    &self.policy_registry,
+                    model_id,
+                    &pairs,
+                    wire,
+                    prefill_capacity,
+                    inputs,
+                    stated,
+                    answer(),
+                )
+                .map(PlacedPdSelection::Pair),
+            },
+        )
+    }
+
+    #[cfg(test)]
     fn placed_pd_pair(
         &self,
         model_id: &str,
@@ -3508,84 +3744,23 @@ impl WorkerSelectionStage {
         demand: PairDemands,
         restated: impl FnOnce() -> placement::Stated,
     ) -> Result<PlacedPdPair, PdSelectionFailure> {
-        self.pd_pair_placed(
+        match self.placed_pd_selection(
             model_id,
             inputs,
             wire,
             prefill_capacity,
             demand,
-            || demand.stated(restated),
-            || None,
-        )
-    }
-
-    #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the pair selection's own arguments, and the controller's answer"
-    )]
-    fn placed_pd_pair_asked(
-        &self,
-        model_id: &str,
-        inputs: PlacementInputs<'_>,
-        wire: Option<WireConstraint>,
-        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
-        demand: PairDemands,
-        stated: placement::Stated,
-        answer: placement::AskedPair<'_>,
-    ) -> Result<PlacedPdPair, PdSelectionFailure> {
-        self.pd_pair_placed(
-            model_id,
-            inputs,
-            wire,
-            prefill_capacity,
-            demand,
-            move || stated,
-            move || Some(answer),
-        )
-    }
-
-    #[inline(always)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the pair selection's own arguments, its stated call and the controller's answer"
-    )]
-    fn pd_pair_placed<'k>(
-        &self,
-        model_id: &str,
-        inputs: PlacementInputs<'_>,
-        wire: Option<WireConstraint>,
-        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
-        demand: PairDemands,
-        stated: impl FnOnce() -> placement::Stated,
-        answer: impl FnOnce() -> Option<placement::AskedPair<'k>>,
-    ) -> Result<PlacedPdPair, PdSelectionFailure> {
-        // Both pools come from one membership snapshot: separate lookups could straddle a
-        // concurrent replacement and pair workers that never coexisted.
-        let _pool_hold =
-            placement::arm_pair_hold(inputs.hold, &self.policy_registry, model_id, PdWire::Grpc);
-        let snapshot = self.canonical_snapshot(model_id);
-        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
-        let (prefill_pool, decode_pool) = PdWire::Grpc.pools();
-        let left = demand.with_context(demand.context.left_by(
-            &snapshot,
-            &[prefill_pool, decode_pool],
-            model_id,
-        ));
-        let pair = Self::with_pd_pair_inputs(model_id, inputs, wire, left, &pairs, |inputs| {
-            placement::select_pair(
-                &self.worker_registry,
-                &self.policy_registry,
-                model_id,
-                &pairs,
-                wire,
-                prefill_capacity,
-                inputs,
-                stated,
-                answer(),
-            )
-        })?;
-        Ok((pair.prefill, pair.decode, pair.runtime))
+            restated,
+            LocalOverflowMode::Disabled,
+        )? {
+            PlacedPdSelection::Pair(pair) => Ok((pair.prefill, pair.decode, pair.runtime)),
+            PlacedPdSelection::Local(_) => {
+                Err(PdSelectionFailure::Placement(Box::new(PairFailure {
+                    role: WorkerRole::Decode,
+                    verdict: PlacementFailure::Unavailable,
+                })))
+            }
+        }
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -3597,24 +3772,45 @@ impl WorkerSelectionStage {
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         demand: PairDemands,
     ) -> Result<PdWorkerPair, PdSelectionFailure> {
-        self.placed_pd_pair(
+        match self.placed_pd_selection(
             model_id,
             inputs,
             wire,
             prefill_capacity,
             demand,
             placement::Stated::nothing,
-        )
-        .map(|(prefill, decode, runtime)| (prefill.into_worker(), decode.into_worker(), runtime))
+            LocalOverflowMode::Disabled,
+        )? {
+            PlacedPdSelection::Pair(pair) => Ok((
+                pair.prefill.into_worker(),
+                pair.decode.into_worker(),
+                pair.runtime,
+            )),
+            PlacedPdSelection::Local(_) => {
+                Err(PdSelectionFailure::Placement(Box::new(PairFailure {
+                    role: WorkerRole::Decode,
+                    verdict: PlacementFailure::Unavailable,
+                })))
+            }
+        }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "paired and single-worker local overflow filters share the same pool inputs"
+    )]
     fn with_pd_pair_inputs<R>(
         model_id: &str,
         inputs: PlacementInputs<'_>,
         wire: Option<WireConstraint>,
         demand: PairDemands,
+        raw_context: ContextRequirements,
+        local_overflow: LocalOverflowMode,
         pairs: &PdPairIndex,
-        select: impl FnOnce(PlacementInputs<'_>) -> Result<R, Box<PairFailure>>,
+        select: impl FnOnce(
+            PlacementInputs<'_>,
+            Option<LocalOverflowInputs<'_>>,
+        ) -> Result<R, Box<PairFailure>>,
     ) -> Result<R, PdSelectionFailure> {
         let takes_refs = |worker: &dyn Worker| demand.takes_refs(worker);
         if demand.prefill
@@ -3702,13 +3898,32 @@ impl WorkerSelectionStage {
             pair_unheld_per_side(pairs, wire, demand.context, model_id, &side_takes_media)
         };
         held.map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
+        let local_fits = |worker: &dyn Worker| {
+            smg_worker::labels::supports_local_overflow(worker)
+                && caller.is_none_or(|accepts| accepts(worker))
+                && demand.partition.met_by(worker)
+                && (!(demand.prefill || demand.decode) || vision_capable(worker))
+                && (!demand.refs
+                    || (accepts_media_refs(worker)
+                        && pipeline_admits(demand.pipeline, worker)
+                        && (!demand.hints || multimodal::worker_applies_hints(worker))
+                        && (!demand.detail || multimodal::worker_takes_item_detail(worker))))
+                && raw_context.admits_single(worker, model_id)
+        };
+        let local = match local_overflow {
+            LocalOverflowMode::Disabled => None,
+            LocalOverflowMode::Allowed { prompt_tokens } => Some(LocalOverflowInputs {
+                filter: Some(&local_fits as CandidateFilter<'_>),
+                prompt_tokens,
+            }),
+        };
         // The context demand adds its filter only while a window can refuse
         // it: otherwise the candidates reach the placement as they were.
         let inputs = PlacementInputs {
             candidate_filter: if binds { Some(&fits) } else { candidate_filter },
             ..inputs
         };
-        select(inputs).map_err(PdSelectionFailure::from)
+        select(inputs, local).map_err(PdSelectionFailure::from)
     }
 
     #[expect(

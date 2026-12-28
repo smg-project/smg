@@ -167,6 +167,9 @@ impl<'a> Made<'_, 'a> {
                 counted_on_decode: request.counted_on_decode,
                 demands: request.demands,
                 target_worker: self.named_decode,
+                allow_local_overflow: request
+                    .local_overflow
+                    .is_some_and(|ov| request.admits.is_none() || ov.admits.is_some()),
                 ..Constraints::default()
             },
         }

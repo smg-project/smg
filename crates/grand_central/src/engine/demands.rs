@@ -169,6 +169,22 @@ impl Demands {
         }
     }
 
+    /// Combined demands when one worker runs both prefill and decode locally.
+    #[must_use]
+    pub const fn held_by_local(self) -> Self {
+        let references = match self.references {
+            References::None => self.references_unless_stripped,
+            stated => stated,
+        };
+        Self {
+            vision: self.vision || self.prefill_vision,
+            prefill_vision: false,
+            references,
+            references_unless_stripped: References::None,
+            ..self
+        }
+    }
+
     /// Whether a worker meets every demand ([`Self::unmet_by`]).
     #[must_use]
     pub const fn met_by(self, vision: bool, facts: DemandFacts) -> bool {

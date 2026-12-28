@@ -1,18 +1,80 @@
+#[cfg(feature = "in-process")]
+use std::{num::NonZeroU32, sync::Arc};
+
 use rustc_hash::FxHashMap;
+#[cfg(feature = "in-process")]
+use smg_worker::{identity::basic::Worker, load::state::OverflowSideIndex};
 
 #[cfg(feature = "in-process")]
 use super::pair_classes::PartnerClasses;
 #[cfg(doc)]
 use super::Engine;
 use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
+#[cfg(feature = "in-process")]
+use crate::engine::in_process::request::LocalWorkerRule;
 use crate::{
     engine::{
         decision::PairSide,
+        demands::{DemandFacts, Demands},
         view::{AffinityFacts, Candidate, Phase, RequestFacts, WorkerId},
     },
     load::signals::SignalCells,
     Draw,
 };
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy)]
+pub(crate) struct OverflowLookup<'a> {
+    pub(crate) index: &'a OverflowSideIndex,
+    pub(crate) slots: &'a FxHashMap<NonZeroU32, u32>,
+}
+
+#[cfg(feature = "in-process")]
+impl OverflowLookup<'_> {
+    #[inline]
+    pub(crate) fn position(self, slot: NonZeroU32, len: usize) -> Option<u32> {
+        let &pos = self.slots.get(&slot)?;
+        ((pos as usize) < len).then_some(pos)
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy)]
+pub(crate) struct LocalAdmits<'a> {
+    pub(crate) prefills: &'a [Arc<dyn Worker>],
+    pub(crate) decodes: &'a [Arc<dyn Worker>],
+    pub(crate) rule: LocalWorkerRule<'a>,
+}
+
+#[cfg(feature = "in-process")]
+impl LocalAdmits<'_> {
+    #[inline]
+    pub(crate) fn keep(self, side: PairSide, position: u32) -> bool {
+        let workers = match side {
+            PairSide::Prefill => self.prefills,
+            PairSide::Decode => self.decodes,
+        };
+        workers
+            .get(position as usize)
+            .is_some_and(|worker| (self.rule)(worker.as_ref()))
+    }
+}
+
+/// Optional overflow-only inputs carried behind a single reference on [`PairPools`] so non-overflow
+/// pair decisions avoid copying them.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PairOverflow<'a> {
+    #[cfg(feature = "in-process")]
+    pub(crate) prefill_overflow: Option<OverflowLookup<'a>>,
+    #[cfg(feature = "in-process")]
+    pub(crate) decode_overflow: Option<OverflowLookup<'a>>,
+    pub(crate) prefill_demands: Option<&'a [DemandFacts]>,
+    pub(crate) decode_demands: Option<&'a [DemandFacts]>,
+    pub(crate) local_demands: Demands,
+    pub(crate) overflow_prompt_tokens: Option<u32>,
+    #[cfg(feature = "in-process")]
+    pub(crate) local_admits: Option<LocalAdmits<'a>>,
+}
 
 /// Open prefills and decodes, each row carrying its [`Candidate::pair_class`].
 #[derive(Clone, Copy, Default)]
@@ -35,6 +97,7 @@ pub struct PairPools<'a> {
     pub(crate) decode_places: Option<&'a FxHashMap<WorkerId, u32>>,
     #[cfg(feature = "in-process")]
     pub(crate) classes: Option<&'a PartnerClasses>,
+    pub(crate) overflow: Option<&'a PairOverflow<'a>>,
 }
 
 /// Maps each prefill class to its partner decode classes.

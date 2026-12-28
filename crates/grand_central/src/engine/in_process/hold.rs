@@ -24,8 +24,8 @@ use super::{
 use crate::{
     engine::{
         decision::{
-            Decision, LimitAmount, Overlap, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION,
-            ADMISSION_CLOSED,
+            Decision, LimitAmount, Overlap, PairSide, Pick, Queue, Share, Shed, ShedReason, Trace,
+            ADMISSION, ADMISSION_CLOSED,
         },
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
@@ -257,13 +257,20 @@ impl Booking<'_> {
                 0
             }
         };
-        let side = if self.pools & DECODES == 0 {
-            Side::Single
-        } else {
-            Side::Prefill
+        let local_side = decision.pick().and_then(Pick::local_side);
+        let heard = match local_side {
+            Some(PairSide::Prefill) => pools & FIRST,
+            Some(PairSide::Decode) => pools & DECODES,
+            None => {
+                let side = if self.pools & DECODES == 0 {
+                    Side::Single
+                } else {
+                    Side::Prefill
+                };
+                hears(side, FIRST) | hears(Side::Decode, DECODES)
+            }
         };
-        let heard = hears(side, FIRST) | hears(Side::Decode, DECODES);
-        let to_send = heard & DECODES & !later != 0;
+        let to_send = local_side.is_none() && heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
@@ -317,13 +324,20 @@ impl Booking<'_> {
                 0
             }
         };
-        let side = if self.pools & DECODES == 0 {
-            Side::Single
-        } else {
-            Side::Prefill
+        let local_side = decision.pick().and_then(Pick::local_side);
+        let heard = match local_side {
+            Some(PairSide::Prefill) => pools & FIRST,
+            Some(PairSide::Decode) => pools & DECODES,
+            None => {
+                let side = if self.pools & DECODES == 0 {
+                    Side::Single
+                } else {
+                    Side::Prefill
+                };
+                hears(side, FIRST) | hears(Side::Decode, DECODES)
+            }
         };
-        let heard = hears(side, FIRST) | hears(Side::Decode, DECODES);
-        let to_send = heard & DECODES & !later != 0;
+        let to_send = local_side.is_none() && heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
@@ -383,11 +397,12 @@ impl Booking<'_> {
     }
 
     pub(super) fn keep_pair(self, own: Loaded<'_, '_>, later: bool, of: &mut DecideOutcome) {
+        let later = later && of.pair();
         let on = if later { FIRST | DECODES } else { FIRST };
         let key = of
             .lease
             .as_ref()
-            .map(|leased| Key::Lease(leased.lease.id.0));
+            .and_then(|leased| lease_events::key(&of.decision, &leased.lease));
         match key {
             Some(key) => self.keep(own, on, key, &mut of.decision),
             None => self.end(own),
@@ -481,13 +496,14 @@ pub(super) fn keep_pair_charged(
     let Some(key) = of
         .lease
         .as_ref()
-        .map(|leased| Key::Lease(leased.lease.id.0))
+        .and_then(|leased| lease_events::key(&of.decision, &leased.lease))
     else {
         if let Some(booking) = booking {
             booking.end(own);
         }
         return;
     };
+    let later = later && of.pair();
     match booking {
         Some(booking) => {
             let on = if later { FIRST | DECODES } else { FIRST };

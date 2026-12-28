@@ -147,6 +147,13 @@ fn one_switch(
     catalog: &StageRegistry,
     denied_headers: &[&str],
 ) -> Result<AppliedSpec, SpecError> {
+    if document.plans.pd_pair.overflow.is_some() {
+        return Err(SpecError::BadField {
+            path: "plans.pd-pair.overflow".to_owned(),
+            value: "set".to_owned(),
+            reason: "supported only for in-process routing, not the standalone controller",
+        });
+    }
     let applied = AppliedSpec::validate_digested(document, digest, catalog, denied_headers)?;
     let Some((at, says)) = OverloadSwitch::differs(&document.bindings) else {
         return Ok(applied);

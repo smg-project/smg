@@ -8,8 +8,8 @@ use crate::routers::{
     grpc::{
         common::stages::helpers,
         context::{
-            stage_output, AttemptStamp, BuildOutput, ClientSelection, ExecutionPlan, PlanSettings,
-            PreparationOutput, RequestContext,
+            stage_output, AttemptStamp, BuildOutput, ClientSelection, ExecutionPlan,
+            ExecutionPlanKind, PlanSettings, PreparationOutput, RequestContext,
         },
         spec::{GenerateResponseSpec, ResponseSpec},
     },
@@ -49,7 +49,7 @@ impl GenerateRequestBuildingStage {
             ClientSelection::Disaggregated { prefill, .. } => prefill,
         };
 
-        let disaggregated = matches!(clients, ClientSelection::Disaggregated { .. });
+        let disaggregated = self.settings.plan_kind != ExecutionPlanKind::Single;
         let (request_id, id_stamp) = helpers::resolve_request_id_stamp(
             &ctx.input.request_type,
             ctx.input.tenant_request_meta.as_ref(),
@@ -77,7 +77,9 @@ impl GenerateRequestBuildingStage {
         ctx.state.response.router_stop_obligations = builder_client
             .finalize_generate_request(&mut proto_request, ctx.tokenizer_arc().as_ref());
 
-        if self.settings.inject_pd_metadata {
+        let effective = self.settings.for_selection(ctx.state.workers.as_ref());
+
+        if effective.inject_pd_metadata {
             if let Some(workers) = ctx.state.workers.as_ref() {
                 helpers::maybe_inject_pd_metadata(&mut proto_request, workers);
             }
@@ -88,7 +90,7 @@ impl GenerateRequestBuildingStage {
         }
 
         Ok(BuildOutput {
-            plan: ExecutionPlan::generate(self.settings.plan_kind, proto_request),
+            plan: ExecutionPlan::generate(effective.plan_kind, proto_request),
             spec: ResponseSpec::Generate(spec),
             stamp: AttemptStamp {
                 id: id_stamp,

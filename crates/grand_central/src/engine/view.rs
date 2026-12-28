@@ -1002,6 +1002,8 @@ pub struct Candidate {
     pub vision: bool,
     /// Reachable from one gateway only (a host-local wire).
     pub host_local: bool,
+    /// Opt-in capability: worker can serve standalone generation without PD bootstrap.
+    pub local_overflow: bool,
     /// Session keys with a request in flight on this worker. Last because the
     /// wire numbers its fields in the record's order and this one came after
     /// the contract's first cut.
@@ -1972,6 +1974,8 @@ pub struct Constraints<'a> {
     /// paid the copy of each side's record. The word fits where the
     /// record's last field ended.
     pub(crate) counted: bool,
+    /// Caller opts in to single-worker local overflow decisions on `pd-pair`.
+    pub allow_local_overflow: bool,
 }
 
 impl Constraints<'_> {

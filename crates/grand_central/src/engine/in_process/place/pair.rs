@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{PairSide, ShedReason, Target},
+        decision::{PairSide, Pick, ShedReason, Target},
         decision_engine::{DecideOutcome, DecisionRefused},
         framework::{KeptTurn, LeftTurn, Lent, ShedOver, PAIR_CANARIES},
         in_process::{
@@ -183,7 +183,11 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
         return Err(Unplaced::PrefillsFull);
     }
     let now = dated.unwrap_or_else(Instant::now);
-    let held = |target: &Target| sides::<RULE>(request, lists, target, &kept);
+    let local_side = decided.decision.pick().and_then(Pick::local_side);
+    let held = |target: &Target| match local_side {
+        Some(side) => local_side_worker(request, lists, side, target),
+        None => sides::<RULE>(request, lists, target, &kept),
+    };
     let unsent = Some((&mut call.unsent, RULE.then(pair_turns).flatten()));
     // A pair's pick is leased wherever a count of sends takes a dispatch:
     // its placement owes no send of its own.
@@ -195,8 +199,10 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     Ok(placement.map(|mut placement| {
         request.note_lifted(decided.decision.trace().lifted);
         placement.routing_key = key;
-        let label = decode_label_under(engine, request, call, canary, from, &mut placement);
-        placement.decode_profile = Some(label);
+        if local_side.is_none() {
+            let label = decode_label_under(engine, request, call, canary, from, &mut placement);
+            placement.decode_profile = Some(label);
+        }
         // The call's one count of estimated uncached tokens goes with the
         // pair's lease: its decode decided again states it and takes none.
         if engine.document.spec.engine().matches_by_estimate() {
@@ -204,6 +210,37 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
         }
         placement
     }))
+}
+
+#[cold]
+#[inline(never)]
+fn local_side_worker(
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'_>,
+    side: PairSide,
+    target: &Target,
+) -> Result<Sides, [Option<WorkerId>; 2]> {
+    let list = match side {
+        PairSide::Prefill => lists.prefill,
+        PairSide::Decode => lists.decode,
+    };
+    let worker = list
+        .workers
+        .get(target.position as usize)
+        .and_then(|worker| {
+            let sends = match request.local_overflow.and_then(|ov| ov.admits) {
+                Some(admits) => ready(worker.as_ref()) && admits(worker.as_ref()),
+                None => sendable(request, worker.as_ref()),
+            };
+            sends.then(|| Arc::clone(worker))
+        });
+    match worker {
+        Some(worker) => Ok((worker, None)),
+        None => match side {
+            PairSide::Prefill => Err([Some(target.id), None]),
+            PairSide::Decode => Err([None, Some(target.id)]),
+        },
+    }
 }
 
 /// A worker the decision asked of is taken by its answer there (`kept`), read no second time: the

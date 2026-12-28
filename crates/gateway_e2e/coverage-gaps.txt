@@ -5,6 +5,12 @@ admissions.{}.rate_limits[].tenants.{}.uncached_tokens_per_minute
 admissions.{}.scheduler.queues[].preemptible = always
 bindings[].shadow.live_workers
 plans.pd-pair.decode = after-prefill
+plans.pd-pair.overflow
+plans.pd-pair.overflow.decode_kv_ceiling_permille
+plans.pd-pair.overflow.decode_surge_kv_threshold_permille
+plans.pd-pair.overflow.max_overflow_prompt_tokens
+plans.pd-pair.overflow.prefill_kv_ceiling_permille
+plans.pd-pair.overflow.prefill_load_threshold
 plugins
 plugins.{}.failure
 plugins.{}.failure = closed

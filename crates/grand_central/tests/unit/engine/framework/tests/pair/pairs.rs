@@ -1172,3 +1172,846 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
     }
     assert!(decided > 0, "no pair was decided by its draws");
 }
+
+fn overflow_row(
+    position: u32,
+    id: u64,
+    role: Role,
+    in_flight: u32,
+    queued: u32,
+    kv_permille: Option<u16>,
+) -> Candidate {
+    let mut row = Candidate::ready(position, WorkerId(id), role);
+    row.pair_class = 1;
+    row.in_flight = in_flight;
+    row.local_overflow = true;
+    row.load = kv_permille.map(|kv| view::LoadRow {
+        running: in_flight,
+        queued,
+        kv_usage_permille: kv,
+        active_kv_permille: kv,
+        ..Default::default()
+    });
+    row
+}
+
+fn overflow_engine(overflow: Option<PdOverflowSpec>) -> Engine {
+    let mut engine = Engine::new(
+        vec![least_requests_profile(), least_requests_profile()],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    engine.set_pd_overflow(overflow);
+    engine
+}
+
+fn overflow_constraints() -> Constraints<'static> {
+    Constraints {
+        allow_local_overflow: true,
+        ..Constraints::default()
+    }
+}
+
+#[test]
+fn pd_overflow_omitted_or_unopted_preserves_paired_routing() {
+    let prefills = [overflow_row(0, 10, Role::Prefill, 20, 10, Some(200))];
+    let decodes = [overflow_row(0, 20, Role::Decode, 0, 0, Some(900))];
+    let facts = RequestFacts {
+        model: "m",
+        prompt_tokens: 512,
+        ..RequestFacts::default()
+    };
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        ..PairPools::default()
+    };
+    let pool = PoolFacts::default();
+
+    let disabled = overflow_engine(None);
+    let opted = overflow_constraints();
+    let pick = disabled
+        .decide_pair(&facts, &pool, pools, &opted, &opted, &mut Scratch::new())
+        .pick()
+        .copied()
+        .expect("normal paired pick");
+    assert_eq!(pick.local_side(), None);
+    assert_eq!(pick.targets.first().unwrap().id, WorkerId(10));
+    assert_eq!(
+        pick.targets.first().unwrap().pair.unwrap().decode_id,
+        WorkerId(20)
+    );
+
+    let enabled = overflow_engine(Some(PdOverflowSpec::default()));
+    let unopted = Constraints::default();
+    let pick = enabled
+        .decide_pair(
+            &facts,
+            &pool,
+            pools,
+            &unopted,
+            &unopted,
+            &mut Scratch::new(),
+        )
+        .pick()
+        .copied()
+        .expect("unopted caller stays paired");
+    assert_eq!(pick.local_side(), None);
+    assert_eq!(
+        pick.targets.first().unwrap().pair.unwrap().decode_id,
+        WorkerId(20)
+    );
+}
+
+#[test]
+fn pd_overflow_prefill_to_decode_triggers_and_enforces_guardrails() {
+    let engine = overflow_engine(Some(PdOverflowSpec {
+        prefill_load_threshold: 4,
+        max_overflow_prompt_tokens: 12_288,
+        decode_kv_ceiling_permille: 450,
+        decode_surge_kv_threshold_permille: 680,
+        prefill_kv_ceiling_permille: 650,
+    }));
+    let (pool, cx) = (PoolFacts::default(), overflow_constraints());
+
+    let decide = |prefills: &[Candidate],
+                  decodes: &[Candidate],
+                  prompt_tokens: u32,
+                  tried: &[WorkerId],
+                  override_tokens: Option<u32>| {
+        let facts = RequestFacts {
+            model: "m",
+            prompt_tokens,
+            tried,
+            ..RequestFacts::default()
+        };
+        let overflow = PairOverflow {
+            overflow_prompt_tokens: override_tokens,
+            ..Default::default()
+        };
+        let pools = PairPools {
+            prefills,
+            decodes,
+            overflow: override_tokens.map(|_| &overflow),
+            ..PairPools::default()
+        };
+        engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut Scratch::new())
+    };
+
+    let unsat_prefills = [
+        overflow_row(0, 10, Role::Prefill, 4, 0, Some(200)),
+        overflow_row(1, 11, Role::Prefill, 3, 0, Some(200)),
+    ];
+    let light_decodes = [
+        overflow_row(0, 20, Role::Decode, 1, 0, Some(300)),
+        overflow_row(1, 21, Role::Decode, 0, 0, Some(150)),
+    ];
+    let pick = decide(&unsat_prefills, &light_decodes, 2_048, &[], None)
+        .pick()
+        .copied()
+        .expect("paired pick");
+    assert_eq!(pick.local_side(), None);
+
+    let sat_prefills = [
+        overflow_row(0, 10, Role::Prefill, 4, 0, Some(200)),
+        overflow_row(1, 11, Role::Prefill, 2, 2, Some(200)),
+    ];
+    let pick = decide(&sat_prefills, &light_decodes, 12_288, &[], None)
+        .pick()
+        .copied()
+        .expect("P->D local overflow pick");
+    assert_eq!(pick.local_side(), Some(PairSide::Decode));
+    assert_eq!(pick.trace.profile, 1);
+    let first = pick.targets.first().unwrap();
+    assert_eq!(first.id, WorkerId(21));
+    assert_eq!(first.position, 1);
+    assert!(first.pair.is_none());
+    assert_eq!(pick.targets.len(), 2);
+    assert_eq!(pick.targets.as_slice()[1].id, WorkerId(20));
+
+    let pick = decide(&sat_prefills, &light_decodes, 12_289, &[], None)
+        .pick()
+        .copied()
+        .expect("long prompt stays paired");
+    assert_eq!(pick.local_side(), None);
+
+    let pick = decide(&sat_prefills, &light_decodes, 0, &[], None)
+        .pick()
+        .copied()
+        .expect("unknown prompt size stays paired");
+    assert_eq!(pick.local_side(), None);
+
+    let pick = decide(&sat_prefills, &light_decodes, 64, &[], Some(20_000))
+        .pick()
+        .copied()
+        .expect("oversized batch prompt total stays paired");
+    assert_eq!(pick.local_side(), None);
+
+    let busy_decodes = [
+        overflow_row(0, 20, Role::Decode, 1, 0, Some(451)),
+        overflow_row(1, 21, Role::Decode, 1, 0, Some(600)),
+    ];
+    let pick = decide(&sat_prefills, &busy_decodes, 2_048, &[], None)
+        .pick()
+        .copied()
+        .expect("decode KV above ceiling stays paired");
+    assert_eq!(pick.local_side(), None);
+
+    let mut non_local = light_decodes;
+    non_local[0].local_overflow = false;
+    non_local[1].local_overflow = false;
+    let pick = decide(&sat_prefills, &non_local, 2_048, &[], None)
+        .pick()
+        .copied()
+        .expect("disaggregated-only decodes stay paired");
+    assert_eq!(pick.local_side(), None);
+
+    // Missing load reads uniformly as 0 KV / 0 running / 0 queued without report-presence gating.
+    let unreported_decodes = [overflow_row(0, 20, Role::Decode, 0, 0, None)];
+    let pick = decide(&sat_prefills, &unreported_decodes, 2_048, &[], None)
+        .pick()
+        .copied()
+        .expect("unreported capable decode is eligible at 0 KV");
+    assert_eq!(pick.local_side(), Some(PairSide::Decode));
+    assert_eq!(pick.targets.first().unwrap().id, WorkerId(20));
+
+    let pick = decide(&sat_prefills, &light_decodes, 2_048, &[WorkerId(21)], None)
+        .pick()
+        .copied()
+        .expect("retry overflows onto alternate decode");
+    assert_eq!(pick.local_side(), Some(PairSide::Decode));
+    assert_eq!(pick.targets.first().unwrap().id, WorkerId(20));
+    assert!(pick.targets.first().unwrap().pair.is_none());
+}
+
+#[test]
+fn pd_overflow_decode_to_prefill_and_hard_filters_and_combined_demands() {
+    use crate::engine::demands::{DemandFacts, Demands};
+
+    #[derive(Debug)]
+    struct RejectId(WorkerId);
+    impl Lifecycle for RejectId {}
+    impl Filter for RejectId {
+        fn name(&self) -> &'static str {
+            "reject-id"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, row: &Candidate, _: &Constraints<'_>) -> bool {
+            row.id != self.0
+        }
+    }
+
+    let mut filtered_prefill = least_requests_profile();
+    filtered_prefill
+        .filters
+        .push(Box::new(RejectId(WorkerId(11))));
+    let mut engine = Engine::new(
+        vec![filtered_prefill, least_requests_profile()],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    engine.set_pd_overflow(Some(PdOverflowSpec {
+        prefill_load_threshold: 4,
+        max_overflow_prompt_tokens: 12_288,
+        decode_kv_ceiling_permille: 450,
+        decode_surge_kv_threshold_permille: 680,
+        prefill_kv_ceiling_permille: 650,
+    }));
+
+    let (pool, cx) = (PoolFacts::default(), overflow_constraints());
+    let facts = RequestFacts {
+        model: "m",
+        prompt_tokens: 32_768,
+        ..RequestFacts::default()
+    };
+    let prefills = [
+        overflow_row(0, 10, Role::Prefill, 1, 0, Some(500)),
+        overflow_row(1, 11, Role::Prefill, 0, 0, Some(250)),
+    ];
+    let surging_decodes = [
+        overflow_row(0, 20, Role::Decode, 4, 0, Some(680)),
+        overflow_row(1, 21, Role::Decode, 6, 0, Some(820)),
+    ];
+
+    // Hard filter on prefill profile rejects worker 11 despite lower KV, picking worker 10.
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &surging_decodes,
+        ..PairPools::default()
+    };
+    let pick = engine
+        .decide_pair(&facts, &pool, pools, &cx, &cx, &mut Scratch::new())
+        .pick()
+        .copied()
+        .expect("D->P local overflow respects hard filter");
+    assert_eq!(pick.local_side(), Some(PairSide::Prefill));
+    assert_eq!(pick.targets.first().unwrap().id, WorkerId(10));
+
+    // D->P combined-phase output_window rejects narrow 4K prefill and falls back to pair.
+    let narrow = [
+        DemandFacts {
+            window: 4_096,
+            ..DemandFacts::default()
+        },
+        DemandFacts {
+            window: 4_096,
+            ..DemandFacts::default()
+        },
+    ];
+    let local_demands = Demands {
+        input_window: 512,
+        output_window: 8_192,
+        ..Demands::default()
+    }
+    .held_by_local();
+    let narrow_ov = PairOverflow {
+        prefill_demands: Some(&narrow),
+        local_demands,
+        ..Default::default()
+    };
+    let pools_narrow = PairPools {
+        prefills: &prefills,
+        decodes: &surging_decodes,
+        overflow: Some(&narrow_ov),
+        ..PairPools::default()
+    };
+    let pick = engine
+        .decide_pair(&facts, &pool, pools_narrow, &cx, &cx, &mut Scratch::new())
+        .pick()
+        .copied()
+        .expect("output_window mismatch falls back to pair");
+    assert_eq!(pick.local_side(), None);
+    assert!(pick.targets.first().unwrap().pair.is_some());
+
+    // P->D combined-phase prefill_vision rejects language-only decodes and falls back to pair.
+    let sat_prefills = [overflow_row(0, 10, Role::Prefill, 5, 0, Some(200))];
+    let mut text_only_decode = overflow_row(0, 20, Role::Decode, 0, 0, Some(100));
+    text_only_decode.vision = false;
+    let decodes = [text_only_decode];
+    let short_facts = RequestFacts {
+        model: "m",
+        prompt_tokens: 512,
+        ..RequestFacts::default()
+    };
+    let vision_demands = Demands {
+        prefill_vision: true,
+        ..Demands::default()
+    }
+    .held_by_local();
+    let vision_ov = PairOverflow {
+        local_demands: vision_demands,
+        ..Default::default()
+    };
+    let pools_vision = PairPools {
+        prefills: &sat_prefills,
+        decodes: &decodes,
+        overflow: Some(&vision_ov),
+        ..PairPools::default()
+    };
+    let pick = engine
+        .decide_pair(
+            &short_facts,
+            &pool,
+            pools_vision,
+            &cx,
+            &cx,
+            &mut Scratch::new(),
+        )
+        .pick()
+        .copied()
+        .expect("language-only decode cannot take vision P->D overflow");
+    assert_eq!(pick.local_side(), None);
+
+    // Partial decode surge (< 680) or hot prefills (> 650) stay paired.
+    let partial_surge = [
+        overflow_row(0, 20, Role::Decode, 4, 0, Some(679)),
+        overflow_row(1, 21, Role::Decode, 6, 0, Some(820)),
+    ];
+    let pools_partial = PairPools {
+        prefills: &prefills,
+        decodes: &partial_surge,
+        ..PairPools::default()
+    };
+    let pick = engine
+        .decide_pair(&facts, &pool, pools_partial, &cx, &cx, &mut Scratch::new())
+        .pick()
+        .copied()
+        .expect("non-surging decode stays paired");
+    assert_eq!(pick.local_side(), None);
+
+    let hot_prefills = [
+        overflow_row(0, 10, Role::Prefill, 0, 0, Some(651)),
+        overflow_row(1, 11, Role::Prefill, 0, 0, Some(700)),
+    ];
+    let pools_hot = PairPools {
+        prefills: &hot_prefills,
+        decodes: &surging_decodes,
+        ..PairPools::default()
+    };
+    let pick = engine
+        .decide_pair(&facts, &pool, pools_hot, &cx, &cx, &mut Scratch::new())
+        .pick()
+        .copied()
+        .expect("hot prefills stay paired");
+    assert_eq!(pick.local_side(), None);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop() {
+    use std::{num::NonZeroU32, sync::Arc};
+
+    use rustc_hash::FxHashMap;
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, Worker, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        load::state::{LoadKey, LoadSnapshot},
+        model_card::ModelCard,
+        runtime::DecodeMembers,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+
+    use crate::engine::framework::OverflowLookup;
+
+    let make_worker = |url: &str, kind: WorkerType, local: bool| -> Arc<dyn Worker> {
+        let mut builder = <BasicWorkerBuilder>::new(url)
+            .worker_type(kind)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"));
+        if local {
+            builder = builder.label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true");
+        }
+        Arc::new(builder.build())
+    };
+    let load_resp = |running: i32, queued: i32, kv_permille: u16| WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            num_running_reqs: running,
+            num_waiting_reqs: queued,
+            token_usage: f64::from(kv_permille) / 1000.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let p_workers = vec![
+        make_worker("grpc://p0:30000", WorkerType::Prefill, true),
+        make_worker("grpc://p1:30001", WorkerType::Prefill, true),
+    ];
+    let d_workers = vec![
+        make_worker("grpc://d-plain:30100", WorkerType::Decode, false),
+        make_worker("grpc://d0:30101", WorkerType::Decode, true),
+        make_worker("grpc://d1:30102", WorkerType::Decode, true),
+        make_worker("grpc://d2:30103", WorkerType::Decode, true),
+        make_worker("grpc://d3:30104", WorkerType::Decode, true),
+        make_worker("grpc://d4:30105", WorkerType::Decode, true),
+    ];
+    let all_workers: Vec<Arc<dyn Worker>> =
+        p_workers.iter().chain(d_workers.iter()).cloned().collect();
+    let loads_vec = vec![
+        ("grpc://p0:30000".to_owned(), load_resp(4, 0, 200)),
+        ("grpc://p1:30001".to_owned(), load_resp(3, 2, 150)),
+        ("grpc://d-plain:30100".to_owned(), load_resp(0, 0, 50)),
+        ("grpc://d0:30101".to_owned(), load_resp(0, 0, 100)),
+        ("grpc://d1:30102".to_owned(), load_resp(1, 0, 150)),
+        ("grpc://d2:30103".to_owned(), load_resp(0, 0, 200)),
+        ("grpc://d3:30104".to_owned(), load_resp(0, 0, 250)),
+        ("grpc://d4:30105".to_owned(), load_resp(0, 0, 300)),
+    ];
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(loads_vec, |url| {
+        all_workers.iter().find(|w| w.url() == url).cloned()
+    });
+    let slot_map = |workers: &[Arc<dyn Worker>]| -> FxHashMap<NonZeroU32, u32> {
+        workers
+            .iter()
+            .enumerate()
+            .map(|(at, w)| (LoadKey::for_url(w.url()).slot().unwrap(), at as u32))
+            .collect()
+    };
+    let p_slots = slot_map(&p_workers);
+    let d_slots = slot_map(&d_workers);
+    let p_members = DecodeMembers::from_workers(&p_workers);
+    let d_members = DecodeMembers::from_workers(&d_workers);
+    let p_index = snap
+        .overflow_side_index("m", WorkerType::Prefill, p_members)
+        .expect("prefill overflow index matches members");
+    let d_index = snap
+        .overflow_side_index("m", WorkerType::Decode, d_members)
+        .expect("decode overflow index matches members");
+    assert!(snap
+        .overflow_side_index("m", WorkerType::Decode, DecodeMembers::default())
+        .is_none());
+    let plain_slot = LoadKey::for_url("grpc://d-plain:30100").slot().unwrap();
+    assert!(
+        d_index
+            .targets_by_kv()
+            .all(|(_, _, slot)| slot != plain_slot),
+        "unlabelled worker must be excluded from targets_by_kv"
+    );
+
+    let prefills = [
+        overflow_row(0, 10, Role::Prefill, 4, 0, Some(200)),
+        overflow_row(1, 11, Role::Prefill, 3, 2, Some(150)),
+    ];
+    let mut d_plain = overflow_row(0, 19, Role::Decode, 0, 0, Some(50));
+    d_plain.local_overflow = false;
+    let decodes = [
+        d_plain,
+        overflow_row(1, 20, Role::Decode, 0, 0, Some(100)),
+        overflow_row(2, 21, Role::Decode, 1, 0, Some(150)),
+        overflow_row(3, 22, Role::Decode, 0, 0, Some(200)),
+        overflow_row(4, 23, Role::Decode, 0, 0, Some(250)),
+        overflow_row(5, 24, Role::Decode, 0, 0, Some(300)),
+    ];
+    let engine = overflow_engine(Some(PdOverflowSpec {
+        prefill_load_threshold: 4,
+        max_overflow_prompt_tokens: 12_288,
+        decode_kv_ceiling_permille: 450,
+        decode_surge_kv_threshold_permille: 680,
+        prefill_kv_ceiling_permille: 650,
+    }));
+    let facts = RequestFacts {
+        model: "m",
+        prompt_tokens: 1_024,
+        ..RequestFacts::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), overflow_constraints());
+
+    let sorted_ov = PairOverflow {
+        prefill_overflow: Some(OverflowLookup {
+            index: p_index,
+            slots: &p_slots,
+        }),
+        decode_overflow: Some(OverflowLookup {
+            index: d_index,
+            slots: &d_slots,
+        }),
+        ..Default::default()
+    };
+    let sorted_pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        overflow: Some(&sorted_ov),
+        ..PairPools::default()
+    };
+    let fallback_pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        ..PairPools::default()
+    };
+    let sorted_pick = engine
+        .decide_pair(&facts, &pool, sorted_pools, &cx, &cx, &mut Scratch::new())
+        .pick()
+        .copied()
+        .expect("sorted P->D pick");
+    let fallback_pick = engine
+        .decide_pair(&facts, &pool, fallback_pools, &cx, &cx, &mut Scratch::new())
+        .pick()
+        .copied()
+        .expect("fallback P->D pick");
+    assert_eq!(sorted_pick.local_side(), Some(PairSide::Decode));
+    assert_eq!(sorted_pick.targets, fallback_pick.targets);
+    assert_eq!(sorted_pick.targets.as_slice()[0].id, WorkerId(20));
+    assert_eq!(sorted_pick.targets.as_slice()[3].id, WorkerId(23));
+    assert_eq!(sorted_pick.trace.survivors, Survivors::NOT_COUNTED);
+    assert_eq!(fallback_pick.trace.survivors, Survivors::counted(5));
+
+    // D->P sorted-vs-fallback parity when all decodes surge.
+    let surging_loads = vec![
+        ("grpc://p0:30000".to_owned(), load_resp(1, 0, 500)),
+        ("grpc://p1:30001".to_owned(), load_resp(0, 0, 200)),
+        ("grpc://d-plain:30100".to_owned(), load_resp(2, 0, 700)),
+        ("grpc://d0:30101".to_owned(), load_resp(2, 0, 710)),
+        ("grpc://d1:30102".to_owned(), load_resp(2, 0, 720)),
+        ("grpc://d2:30103".to_owned(), load_resp(2, 0, 730)),
+        ("grpc://d3:30104".to_owned(), load_resp(2, 0, 740)),
+        ("grpc://d4:30105".to_owned(), load_resp(2, 0, 750)),
+    ];
+    let surge_snap = LoadSnapshot::from_loads_with_sources_for_test(surging_loads, |url| {
+        all_workers.iter().find(|w| w.url() == url).cloned()
+    });
+    let sp_idx = surge_snap
+        .overflow_side_index("m", WorkerType::Prefill, p_members)
+        .unwrap();
+    let sd_idx = surge_snap
+        .overflow_side_index("m", WorkerType::Decode, d_members)
+        .unwrap();
+    let dp_prefills = [
+        overflow_row(0, 10, Role::Prefill, 1, 0, Some(500)),
+        overflow_row(1, 11, Role::Prefill, 0, 0, Some(200)),
+    ];
+    let dp_decodes = [
+        overflow_row(0, 19, Role::Decode, 2, 0, Some(700)),
+        overflow_row(1, 20, Role::Decode, 2, 0, Some(710)),
+        overflow_row(2, 21, Role::Decode, 2, 0, Some(720)),
+        overflow_row(3, 22, Role::Decode, 2, 0, Some(730)),
+        overflow_row(4, 23, Role::Decode, 2, 0, Some(740)),
+        overflow_row(5, 24, Role::Decode, 2, 0, Some(750)),
+    ];
+    let dp_sorted_ov = PairOverflow {
+        prefill_overflow: Some(OverflowLookup {
+            index: sp_idx,
+            slots: &p_slots,
+        }),
+        decode_overflow: Some(OverflowLookup {
+            index: sd_idx,
+            slots: &d_slots,
+        }),
+        ..Default::default()
+    };
+    let dp_sorted = engine
+        .decide_pair(
+            &facts,
+            &pool,
+            PairPools {
+                prefills: &dp_prefills,
+                decodes: &dp_decodes,
+                overflow: Some(&dp_sorted_ov),
+                ..PairPools::default()
+            },
+            &cx,
+            &cx,
+            &mut Scratch::new(),
+        )
+        .pick()
+        .copied()
+        .expect("sorted D->P pick");
+    let dp_fallback = engine
+        .decide_pair(
+            &facts,
+            &pool,
+            PairPools {
+                prefills: &dp_prefills,
+                decodes: &dp_decodes,
+                ..PairPools::default()
+            },
+            &cx,
+            &cx,
+            &mut Scratch::new(),
+        )
+        .pick()
+        .copied()
+        .expect("fallback D->P pick");
+    assert_eq!(dp_sorted.local_side(), Some(PairSide::Prefill));
+    assert_eq!(dp_sorted.targets, dp_fallback.targets);
+    assert_eq!(dp_sorted.targets.first().unwrap().id, WorkerId(11));
+    assert_eq!(dp_sorted.trace.survivors, Survivors::counted(2));
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn pd_overflow_in_process_decode_booking_and_admits_fallback() {
+    use std::sync::Arc;
+
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, Worker, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        load::state::LoadSnapshot,
+        model_card::ModelCard,
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::PoolRoutingSummary,
+        test_support::no_health_check,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+    use tokio::sync::watch;
+
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            framework::pair_classes::PartnerClasses, InProcess, Members, PairAdmission, PairLists,
+            PlaceRequest, PublishedList, Unplaced, WorkerData, WorkerLists,
+        },
+        stages::StageRegistry,
+        tracking::lease::{Outcome, ReleaseReason, Side, TransportClass},
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+        fn open_sides(&self) -> (bool, bool) {
+            (true, true)
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    let build_worker = |url: &str, kind: WorkerType| -> Arc<dyn Worker> {
+        let worker: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(kind)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register(Arc::clone(&worker)).unwrap();
+        worker
+    };
+    let p0 = build_worker("grpc://p0:31000", WorkerType::Prefill);
+    let p1 = build_worker("grpc://p1:31001", WorkerType::Prefill);
+    let d0 = build_worker("grpc://d0:31100", WorkerType::Decode);
+    let d1 = build_worker("grpc://d1:31101", WorkerType::Decode);
+    let all = [
+        Arc::clone(&p0),
+        Arc::clone(&p1),
+        Arc::clone(&d0),
+        Arc::clone(&d1),
+    ];
+    let load_resp = |queued: i32, kv_permille: u16| WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            num_waiting_reqs: queued,
+            token_usage: f64::from(kv_permille) / 1000.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (p0.url().to_owned(), load_resp(4, 200)),
+            (p1.url().to_owned(), load_resp(4, 200)),
+            (d0.url().to_owned(), load_resp(0, 350)),
+            (d1.url().to_owned(), load_resp(0, 150)),
+        ],
+        |url| all.iter().find(|w| w.url() == url).cloned(),
+    );
+    let (_feed, loads) = watch::channel(snap);
+
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 3,
+                        "max_overflow_prompt_tokens": 64,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "admissions": {
+                "dcap": {
+                    "load_limits": {
+                        "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 1 },
+                        "queues": [{ "priority": 0, "size": 1, "timeout_ms": 200 }]
+                    }
+                }
+            },
+            "bindings": [
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "rr", "decode": "rr" },
+                    "admission": "dcap"
+                }
+            ]
+        }"#,
+    )
+    .expect("valid decode-limit overflow spec");
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validated spec");
+    let members = Arc::clone(&registry) as Arc<dyn Members>;
+    let (engine, task) = InProcess::start(spec, WorkerData::of(members, Some(loads), None));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives InProcess background task for the duration of this test"
+    )]
+    let bg = tokio::spawn(task);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let prefills: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0), Arc::clone(&d1)]);
+    let p_list = PublishedList::with_summary(
+        Arc::clone(&prefills),
+        PoolRoutingSummary::from_workers(&prefills),
+    );
+    let d_list = PublishedList::with_summary(
+        Arc::clone(&decodes),
+        PoolRoutingSummary::from_workers(&decodes),
+    );
+    let every = [0u32, 1];
+    let classes = PartnerClasses::number(2, [&every[..], &every[..]]);
+    let prompt = [7u32; 8];
+    let local_overflow = crate::engine::LocalOverflow::default();
+    let place_local = |admits: Option<crate::engine::WorkerRule<'_>>| {
+        let lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &Open);
+        let mut req = PlaceRequest::of("m", WorkerLists::Pair(lists));
+        req.prompt.tokens = Some(&prompt);
+        req.local_overflow = Some(&local_overflow);
+        req.admits = admits;
+        engine.place(&req).map(|placed| placed.kept())
+    };
+
+    // Request 1 reserves d1 against load_limits.decode (pool 1) before dispatch.
+    let first = place_local(None).expect("first local decode pick");
+    assert!(first.decode.is_none());
+    assert_eq!(first.worker.url(), d1.url());
+
+    // Competing request 2 before release must not double-book d1; it must take d0.
+    let second = place_local(None).expect("second request avoids booked d1");
+    assert!(second.decode.is_none());
+    assert_eq!(second.worker.url(), d0.url());
+
+    // With both decodes booked at limit 1, a third request is held rather than double-booking.
+    let Err(Unplaced::Held(ticket)) = place_local(None) else {
+        panic!("expected third request to be held while both decodes are booked");
+    };
+    engine.give_up(ticket, ReleaseReason::Abandoned);
+
+    // Cancel request 1 without dispatch: d1's DECODE_POOL booking must be released.
+    drop(first);
+    let mut third = place_local(None).expect("cancelled d1 booking releases cleanly");
+    assert!(third.decode.is_none());
+    assert_eq!(third.worker.url(), d1.url());
+
+    // Dispatch request 3: booking converts to an active send and still blocks a competing request.
+    third.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) = place_local(None) else {
+        panic!("expected competing request to be held while d1 send is in flight");
+    };
+    engine.give_up(ticket, ReleaseReason::Abandoned);
+
+    // Complete request 3: d1's DECODE_POOL send must release cleanly.
+    third.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(third);
+    let fourth = place_local(None).expect("completed d1 send releases cleanly");
+    assert!(fourth.decode.is_none());
+    assert_eq!(fourth.worker.url(), d1.url());
+    drop(fourth);
+    drop(second);
+
+    // Caller supplying `admits` without `local_admits` must not bypass `admits` via local overflow.
+    let block_d1 = |w: &dyn Worker| w.url() != d1.url();
+    let guarded = place_local(Some(&block_d1)).expect("stays paired and respects admits");
+    assert!(guarded.decode.is_some());
+    assert_ne!(guarded.decode.as_ref().unwrap().url(), d1.url());
+    bg.abort();
+}

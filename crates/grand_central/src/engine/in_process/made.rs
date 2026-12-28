@@ -963,6 +963,10 @@ impl Made<'_, '_> {
         AskFlags::of(self.request.passed, self.turnless)
     }
 
+    pub(super) fn local_overflow(&self) -> Option<&super::request::LocalOverflow<'_>> {
+        self.request.local_overflow
+    }
+
     /// Call right after the decision and before any host callback that can place on this
     /// thread (such as sampling's explain-ID read), which rewrites `pair::shed_over`.
     #[inline(always)]

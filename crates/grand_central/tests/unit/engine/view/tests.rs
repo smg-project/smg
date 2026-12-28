@@ -134,11 +134,12 @@ fn a_candidate_rows_fields_take_123_bytes() {
         ec_compatible,
         vision,
         host_local,
+        local_overflow,
         active_sessions,
         key,
         engine,
     );
-    assert_eq!(ends.into_iter().max(), Some(123));
+    assert_eq!(ends.into_iter().max(), Some(124));
 }
 
 #[test]

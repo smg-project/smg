@@ -410,6 +410,21 @@ A request may always ask for less.
 |---|---|---|---|---|
 | `pairing` | string | `off`, `lenient` or `strict` | `lenient` | How strictly a prefill pairs with a decode. |
 | `decode` | string | `with-prefill` or `after-prefill` | `with-prefill` | When a pair's decode side is picked. |
+| `overflow` | map | See below | Unset: off | Optional bidirectional single-worker overflow when one pool is saturated and the peer pool has KV headroom. |
+
+### `plans.pd-pair.overflow`
+
+When set, a saturated prefill or decode pool can dispatch a request locally to one capable worker in the opposite pool without KV transfer.
+Only workers labelled `supports_local_overflow=true` take local picks, and only the gRPC PD router opts in (HTTP PD stays paired).
+Controller-backed policies reject this block at validation, and the validator requires `decode_kv_ceiling_permille < decode_surge_kv_threshold_permille`.
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `prefill_load_threshold` | integer | 1 or above | `4` | Per-worker prefill load (`max(in_flight, running) + queued`) at which every prefill counts as saturated for prefill-to-decode overflow. |
+| `max_overflow_prompt_tokens` | integer | 1 or above | `12288` | Longest prompt in tokens eligible for prefill-to-decode local overflow. |
+| `decode_kv_ceiling_permille` | integer | 0 to 1000, strictly below `decode_surge_kv_threshold_permille` | `450` | Maximum KV cache usage in permille on a decode worker receiving prefill-to-decode overflow. |
+| `decode_surge_kv_threshold_permille` | integer | 1 to 1000 | `680` | KV cache usage in permille at which every decode worker counts as surging for decode-to-prefill overflow. |
+| `prefill_kv_ceiling_permille` | integer | 0 to 1000 | `650` | Maximum KV cache usage in permille on a prefill worker receiving decode-to-prefill overflow. |
 
 ## `bindings[]`
 

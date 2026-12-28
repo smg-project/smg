@@ -980,6 +980,16 @@ impl ProtoGenerateRequest {
         Ok(())
     }
 
+    /// Clears PD bootstrap/rendezvous metadata so a request retried onto a single
+    /// local worker does not carry stale disaggregated parameters.
+    pub fn clear_pd_metadata(&mut self) {
+        match self {
+            Self::Sglang(req) => req.disaggregated_params = None,
+            Self::TokenSpeed(req) => req.kv_bootstrap_info = None,
+            Self::Vllm(_) | Self::Trtllm(_) | Self::Mlx(_) => {}
+        }
+    }
+
     /// Sets a TokenSpeed request's KV bootstrap host, port and room, which its prefill and decode
     /// requests must share; other backends ignore it with a warning.
     pub fn set_kv_bootstrap_info(

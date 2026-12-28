@@ -120,6 +120,12 @@ impl ContextRequirements {
         (ok, Some(read))
     }
 
+    /// Single-worker check enforcing both input and output budget regardless of worker role.
+    pub(crate) fn admits_single(self, worker: &dyn Worker, model_id: &str) -> bool {
+        self.binds_nobody()
+            || bound_window(worker, model_id).is_none_or(|(window, _)| self.holds(window, true))
+    }
+
     /// Unlike `admits`, this requires a known window even for an empty demand.
     pub(crate) fn known_to_admit(self, worker: &dyn Worker, model_id: &str) -> bool {
         bound_window(worker, model_id)

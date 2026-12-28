@@ -6,7 +6,7 @@ pub(crate) use super::framework::admission::booked::{
     booked, key, BookingKey, DECODE_POOL, FIRST_POOL,
 };
 use super::{
-    decision::{Decision, Target},
+    decision::{Decision, PairSide, Pick, Target},
     decision_engine::HeldDecision,
     framework::{
         admission::booked::{Bookings, Key},
@@ -57,6 +57,27 @@ pub(crate) fn held_at_send(held: &HeldDecision<'_>, side: Side, index: u8) -> (u
 /// The side the counts take a single's send on, whatever side its frame names: its end gives back
 /// what its dispatch took.
 pub(crate) const SINGLE_SEND: Side = Side::Single;
+
+#[inline]
+fn single_pool(decision: &Decision) -> u8 {
+    if matches!(
+        decision.pick().and_then(Pick::local_side),
+        Some(PairSide::Decode)
+    ) {
+        DECODE_POOL
+    } else {
+        FIRST_POOL
+    }
+}
+
+#[inline]
+fn single_send_side(decision: &Decision) -> Side {
+    if single_pool(decision) == DECODE_POOL {
+        Side::Decode
+    } else {
+        SINGLE_SEND
+    }
+}
 
 struct SingleSend<'a, 'h> {
     held: &'a HeldDecision<'h>,
@@ -167,7 +188,7 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                 ..Target::default()
             };
             let (side, since) = (dispatch.side, dispatch.since_decision_micros);
-            let counted = SINGLE_SEND;
+            let counted = single_send_side(held.decision);
             let own = stages_hear(held.decision, counted);
             // A single sent to the pick's first target was counted where its issue was told on a
             // controller's file; one sent to another target is counted here.
@@ -225,7 +246,7 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                 let sent = Sent {
                     lease: held.lease,
                     went,
-                    side: SINGLE_SEND,
+                    side: single_send_side(held.decision),
                     index,
                 };
                 send_ended(hearers.sends, held.decision, sent);
@@ -247,7 +268,7 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                 if I::BOOKS {
                     // The booking ends ahead of the stages' word: a stage that panics at it leaves
                     // none.
-                    engine.unbooked(held, FIRST_POOL);
+                    engine.unbooked(held, single_pool(held.decision));
                 }
                 engine.released(held.lease, reason);
             }
@@ -522,13 +543,14 @@ pub(crate) fn ends_behind(held: &HeldDecision<'_>, said: Said) -> Option<(Key, u
     };
     let (pools, leaves) = match said {
         Said::Dispatched(dispatch, _) => match (pair, dispatch.side) {
-            (false, _) | (true, Side::Prefill) => (FIRST_POOL, false),
+            (false, _) => (single_pool(held.decision), false),
+            (true, Side::Prefill) => (FIRST_POOL, false),
             (true, Side::Decode) => (DECODE_POOL, false),
             (true, Side::Single | Side::Encode) => return None,
         },
         Said::Completed(outcome) if pair && outcome.side == Side::Prefill => (0, true),
         Said::Completed(_) => return None,
-        Said::Released(..) if !pair => (FIRST_POOL, false),
+        Said::Released(..) if !pair => (single_pool(held.decision), false),
         Said::Released(side, _) => match released_pools(side, held.decode.chosen) {
             (0, false) => return None,
             ended => ended,

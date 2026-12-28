@@ -6784,6 +6784,7 @@ fn an_encode_requests_ring_is_the_one_of_the_generation_it_holds() {
         None,
         None,
         PlacementInputs::default(),
+        None,
         Stated::nothing(),
         Some(encode),
         |request| {
@@ -9481,6 +9482,7 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
                 tried: &["grpc://gone:1".into()],
                 ..Default::default()
             },
+            None,
             Stated::nothing(),
             Some(encode),
             |request| match request.lists {

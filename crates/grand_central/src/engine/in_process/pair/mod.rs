@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, worker::WorkerType};
 
 use self::side_shadows::ask_sides;
 pub(super) use self::side_shadows::{count_sides, sides_under, Room, SidesSaid};
@@ -31,8 +31,8 @@ use crate::{
         demands::{Demands, UnmetDemand},
         framework::{
             admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
-            written, Apart, Engine, FollowsBy, Issuing, PairPools, PairTurns, PrefillHolders,
-            Scratch, ShedOver, UNWRITTEN_ROOM,
+            written, Apart, Engine, FollowsBy, Issuing, LocalAdmits, OverflowLookup, PairOverflow,
+            PairPools, PairTurns, PrefillHolders, Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -144,6 +144,43 @@ impl GatesRead {
                 None => admission.has_room(at),
             },
         );
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn build_pair_overflow<'a>(
+    loads: Option<&'a Arc<LoadSnapshot>>,
+    model: &str,
+    demands: Demands,
+    (workers, prefill_records): (&'a [Arc<dyn Worker>], &'a PoolRecords),
+    (decode_workers, decode_records): (&'a [Arc<dyn Worker>], &'a PoolRecords),
+    local: Option<&'a super::request::LocalOverflow<'a>>,
+) -> PairOverflow<'a> {
+    let prefill_overflow = loads.and_then(|loads| {
+        let (members, slots) = prefill_records.overflow_slots()?;
+        let index = loads.overflow_side_index(model, WorkerType::Prefill, members)?;
+        Some(OverflowLookup { index, slots })
+    });
+    let decode_overflow = loads.and_then(|loads| {
+        let (members, slots) = decode_records.overflow_slots()?;
+        let index = loads.overflow_side_index(model, WorkerType::Decode, members)?;
+        Some(OverflowLookup { index, slots })
+    });
+    PairOverflow {
+        prefill_overflow,
+        decode_overflow,
+        prefill_demands: (!prefill_records.demand_facts().is_empty())
+            .then_some(prefill_records.demand_facts()),
+        decode_demands: (!decode_records.demand_facts().is_empty())
+            .then_some(decode_records.demand_facts()),
+        local_demands: demands.held_by_local(),
+        overflow_prompt_tokens: local.and_then(|ov| ov.prompt_tokens),
+        local_admits: local.and_then(|ov| ov.admits).map(|rule| LocalAdmits {
+            prefills: workers,
+            decodes: decode_workers,
+            rule,
+        }),
     }
 }
 
@@ -515,7 +552,7 @@ impl<'a> PairLists<'a> {
             counted,
             None,
             false,
-            AskFlags::NONE,
+            None,
             NoStep,
             room,
         );
@@ -559,7 +596,7 @@ impl<'a> PairLists<'a> {
             SessionCountedUnder::default,
             None,
             false,
-            AskFlags::NONE,
+            None,
             stepped,
             room,
         );
@@ -589,10 +626,11 @@ impl<'a> PairLists<'a> {
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
         unread: bool,
-        flags: AskFlags,
+        late: Option<&Made<'_, '_>>,
         mut stepped: impl PairStep,
         room: &mut Decision,
     ) {
+        let flags = late.map_or(AskFlags::NONE, Made::flags);
         let (spec, clock) = (&engine.document.spec, &engine.clock);
         let loaded = engine;
         let mut names;
@@ -860,6 +898,17 @@ impl<'a> PairLists<'a> {
                     .map(|side| side.as_ref().and_then(HeldCells::cells)),
                 None => [None; 2],
             };
+            let overflow_ctx =
+                (cx.allow_local_overflow && spec.pd_overflow().is_some()).then(|| {
+                    build_pair_overflow(
+                        loads,
+                        facts.model,
+                        cx.demands,
+                        (workers, prefill_records),
+                        (decode_workers, decode_records),
+                        late.and_then(Made::local_overflow),
+                    )
+                });
             let spent;
             let (cx, prefill_side, decode_side) = match cut {
                 Some(([prefill_side, decode_side], counted)) => {
@@ -935,6 +984,7 @@ impl<'a> PairLists<'a> {
                 },
                 decode_places: decode_records.places_by_id(),
                 classes: Some(self.classes),
+                overflow: overflow_ctx.as_ref(),
                 ..PairPools::default()
             };
             let p = stated
@@ -1381,6 +1431,30 @@ fn issue_caught(
     id: LeaseId,
     later: bool,
 ) -> Option<(Lease, Session)> {
+    if let Some(pick) = decision.pick().filter(|pick| pick.local_side().is_some()) {
+        let first = pick.targets.first()?;
+        let lease = Lease {
+            id,
+            kind: LeaseKind::Credit,
+            side: Side::Single,
+            target_index: 0,
+            booked: first.id,
+            generation: pick.trace.generation,
+            session: facts.session(),
+            session_verdict: pick.session_verdict,
+            issued_micros: facts.now_micros,
+            tokens: facts.prompt_tokens,
+            chars: facts.prompt_chars,
+            bytes: facts.prompt_bytes,
+        };
+        if lease_events::stages_hear(decision, Side::Single) {
+            let engine = own.document.spec.engine();
+            keeping_turns(engine, || {
+                own.word_caught(|| engine.on_decision_issued(&lease, decision))
+            });
+        }
+        return Some((lease, Session::NONE));
+    }
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
@@ -1728,10 +1802,9 @@ pub(super) fn decide<'p>(
     let held = (target, None);
     let mut decision = undecided();
     let room = &mut decision;
-    let flags = AskFlags::NONE;
     decide_with(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
-        flags, NoStep, room,
+        None, NoStep, room,
     );
     debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
     decision
@@ -1764,7 +1837,7 @@ pub(super) fn decide_with<'p, 'h>(
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
     unread: bool,
-    flags: AskFlags,
+    late: Option<&Made<'_, '_>>,
     stepped: impl PairStep,
     room: &mut Decision,
 ) {
@@ -1780,7 +1853,7 @@ pub(super) fn decide_with<'p, 'h>(
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
-            unread, flags, stepped, room,
+            unread, late, stepped, room,
         );
         return;
     }
@@ -1788,7 +1861,7 @@ pub(super) fn decide_with<'p, 'h>(
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
         own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said, unread,
-        flags, stepped, room,
+        late, stepped, room,
     );
 }
 
@@ -1899,10 +1972,9 @@ pub(super) fn decided<'p, 'h>(
             }
         }
     };
-    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decided_beside::<false>(
         own, lists, request, None, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        flags, shadowed, answer,
+        late, shadowed, answer,
     );
 }
 
@@ -1977,10 +2049,9 @@ pub(super) fn decided_again<'p, 'h, const DEFER: bool>(
     let shadowed = own.document.any_shadow;
     let mut answer = unanswered();
     let (held, into) = (Some(held), &mut answer);
-    let flags = AskFlags::NONE;
     decided_beside::<DEFER>(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        flags, shadowed, into,
+        None, shadowed, into,
     );
     answer
 }
@@ -2003,7 +2074,7 @@ fn decided_beside<'p, 'h, const DEFER: bool>(
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
     unread: bool,
-    flags: AskFlags,
+    late: Option<&Made<'_, '_>>,
     shadowed: bool,
     answer: &mut DecideOutcome,
 ) {
@@ -2015,7 +2086,7 @@ fn decided_beside<'p, 'h, const DEFER: bool>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        flags, NoStep, into,
+        late, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, held.is_some());
@@ -2069,10 +2140,9 @@ fn decided_holding<'p, 'h>(
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
-    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        flags, NoStep, into,
+        late, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -2141,10 +2211,9 @@ fn decided_sizing<'p, 'h>(
     );
     let first = (None, None);
     let into = &mut answer.decision;
-    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        flags, stepped, into,
+        late, stepped, into,
     );
     let facts = &request.facts;
     let step = taken.unwrap_or_else(|| {
@@ -2222,10 +2291,9 @@ fn decided_settling<'p, 'h>(
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
-    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        flags, NoStep, into,
+        late, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);

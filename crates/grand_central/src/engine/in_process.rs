@@ -1986,10 +1986,10 @@ impl Loaded<'_, '_> {
                             let (send, held) = (|t: &_| maker.sends_to(t), (None, None));
                             let tok = overlap::MakerKeys(maker);
                             let cnt = || maker.session_counted_under();
-                            let (none, step) = (made::AskFlags::NONE, pair::StepBy(f));
+                            let step = pair::StepBy(f);
                             pair::decide_with(
                                 o, &lists, r, held, loads, now, tok, no, send, cnt, room, false,
-                                none, step, &mut d,
+                                None, step, &mut d,
                             );
                             d
                         });

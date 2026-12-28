@@ -153,9 +153,14 @@ fn shown<'f>(
 /// decode alongside it. Compare the shadow's first target with its own side's position.
 fn beside(side: PairSide, pick: &Pick, shadow: &Decision) -> (ShadowKind, Option<WorkerId>) {
     let first = shadow.pick().and_then(|pick| pick.targets.first());
-    let taken = pick.targets.first().and_then(|target| match side {
-        PairSide::Prefill => Some(target.position),
-        PairSide::Decode => target.pair.map(|pair| pair.decode_position),
+    let taken = pick.targets.first().and_then(|target| {
+        if let Some(local) = pick.local_side() {
+            return (local == side).then_some(target.position);
+        }
+        match side {
+            PairSide::Prefill => Some(target.position),
+            PairSide::Decode => target.pair.map(|pair| pair.decode_position),
+        }
     });
     let kind = match first {
         Some(first) if Some(first.position) == taken => ShadowKind::Agreed,

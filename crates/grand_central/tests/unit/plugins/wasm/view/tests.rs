@@ -51,6 +51,7 @@ fn candidate_row() -> Candidate {
         ec_compatible: true,
         vision: false,
         host_local: true,
+        local_overflow: false,
         active_sessions: 24,
         key: 25,
         engine: 27,
