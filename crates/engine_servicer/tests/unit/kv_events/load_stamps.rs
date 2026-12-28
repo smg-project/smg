@@ -81,12 +81,11 @@ impl StampLab {
             replay_endpoint: Some(REPLAY.into()),
             topic: None,
         };
+        let mut cfg = RelayConfig::from_sources(vec![source], "kv");
+        cfg.history_batches = 128;
+        cfg.history_bytes = 1 << 20;
         let channel = LIVE_CHANNEL_FOR_TEST.with(|cell| cell.replace(live_channel));
-        let relay = KvEventRelay::with_transport(
-            RelayConfig::from_sources(vec![source], "kv"),
-            None,
-            Arc::new(transport),
-        );
+        let relay = KvEventRelay::with_transport(cfg, None, Arc::new(transport));
         LIVE_CHANNEL_FOR_TEST.with(|cell| cell.set(channel));
         let engine = Arc::new(SilentFor(Mutex::new(tokio::time::Instant::now())));
         assert!(relay
@@ -124,7 +123,7 @@ impl StampLab {
     }
 
     async fn next(&mut self) -> common::KvEventBatch {
-        self.stream.next().await.expect("open").expect("a batch")
+        read(&mut self.stream).await
     }
 
     /// Reads for `time`, in which only `load_only` records may come, each true when it is read;
@@ -214,24 +213,28 @@ async fn a_slow_subscriber_gets_each_batch_of_the_burst_after_a_replay_once() {
         let mut next = 1;
         let mut record_times = Vec::new();
         let mut unstamped = 0;
-        while next <= 60 {
-            let batch = lab.next().await;
-            if let Some(stated) = stated_silence(&batch) {
-                assert_eq!(
-                    u128::from(stated),
-                    read_live.elapsed().as_millis(),
-                    "progress is a live batch read, not one relayed after the replay"
-                );
-                record_times.push(tokio::time::Instant::now());
+        let drained = timeout(Duration::from_secs(10), async {
+            while next <= 60 {
+                let batch = lab.next().await;
+                if let Some(stated) = stated_silence(&batch) {
+                    assert_eq!(
+                        u128::from(stated),
+                        read_live.elapsed().as_millis(),
+                        "progress is a live batch read, not one relayed after the replay"
+                    );
+                    record_times.push(tokio::time::Instant::now());
+                }
+                if !load_only_marker(&batch) {
+                    assert_eq!(batch.sequence_number, next);
+                    assert_eq!(batch.replayed, next <= 9, "batch {next}");
+                    unstamped += u32::from(batch.load.is_none());
+                    next += 1;
+                }
+                tokio::time::advance(Duration::from_millis(7)).await;
             }
-            if !load_only_marker(&batch) {
-                assert_eq!(batch.sequence_number, next);
-                assert_eq!(batch.replayed, next <= 9, "batch {next}");
-                unstamped += u32::from(batch.load.is_none());
-                next += 1;
-            }
-            tokio::time::advance(Duration::from_millis(7)).await;
-        }
+        })
+        .await;
+        assert!(drained.is_ok(), "timed out waiting for batch {next}");
         assert_eq!(lab.relay.counts().subscribers_lagged >= 1, lags);
         assert!(unstamped > 30, "{unstamped}");
         assert!(record_times
@@ -626,13 +629,20 @@ async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnatio
     ]);
 
     let mut snap = snap_lab.subscribe(0).expect("multi-chunk snapshot");
+    const MAX_SNAPSHOT_CHUNKS: u32 = 16;
+    let mut expected_count = None;
     let mut chunks = Vec::new();
     loop {
         let batch = read(&mut snap).await;
         assert_eq!(batch.publisher_incarnation, inc2);
         assert!(!load_only_marker(&batch));
         let marker = batch.snapshot.expect("snapshot chunk");
-        let last = marker.index + 1 == marker.count;
+        let count = *expected_count.get_or_insert(marker.count);
+        assert!((2..=MAX_SNAPSHOT_CHUNKS).contains(&count));
+        assert_eq!(marker.count, count);
+        let index = u32::try_from(chunks.len()).expect("chunk index fits u32");
+        assert_eq!(marker.index, index);
+        let last = index + 1 == count;
         chunks.push(batch);
         if last {
             break;
