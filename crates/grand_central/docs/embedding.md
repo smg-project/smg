@@ -1121,6 +1121,28 @@ These calls belong to a host's own code, not to a spec.
 
 - [The policy spec](policy-spec.md#a-canary-profile) has the rules.
 
+**A peer to read a prefix from.**
+
+- A host says that it names peers where it validates a spec: its catalog is `StageRegistry::builtin().naming_peers()`.
+  Over any other catalog the validator refuses `peer_reads`.
+
+- The host asks `InProcess::peer_source` as it sends a request to its worker, once for each prompt it sends.
+  The call moves no request, and no placing call makes it.
+
+- It takes the worker that computes the prompt, which is a pair's prefill, the model that the request names, the prompt's token ids and `HashSeeds`.
+  It also takes a lookup of a worker by its address, which the host's registry answers by key.
+
+- The answer is a holder's peer endpoint, and how many tokens of the prompt that holder has past the worker's own share.
+
+- The engine finds the holders in the host's index of cache events (`CacheIndex`), among the workers of one group.
+  The host keeps a `PeerGroups` beside that index, and `CacheIndex::peers` hands it out: with the trait's default, no peer is named.
+
+- The host indexes the cache events of each worker that `AppliedSpec::peer_groups` answers a group for.
+
+- It joins the worker to those groups as it numbers it (`PeerGroups::join`).
+  It joins it again when the worker's status or its labels change, and after an edit of the spec.
+  It takes the worker out ahead of its number being taken back (`PeerGroups::leave`).
+
 **A session id the engine issues.**
 
 - A host says that it issues ids where it validates a spec: its catalog is `StageRegistry::builtin().issuing_session_ids()`.

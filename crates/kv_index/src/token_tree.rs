@@ -20,9 +20,8 @@ use tracing::debug;
 use super::common::MATCHED_TENANTS_CAP;
 use super::{
     common::{
-        acquire_leaf_state, ensure_root_node_rows, intern_tenant, EvictGuard, MatchResult,
-        NodeTenants, SizeKey, SizeMap, TenantBitset, TenantEntry, TenantHashBuilder, TenantId,
-        TenantKey,
+        acquire_leaf_state, ensure_root_rows, intern_tenant, EvictGuard, MatchResult, NodeTenants,
+        SizeKey, SizeMap, TenantBitset, TenantEntry, TenantHashBuilder, TenantId, TenantKey,
     },
     RadixTree,
 };
@@ -1243,7 +1242,7 @@ impl TokenTree {
 
         let tenant_id = intern_tenant(tenant);
 
-        ensure_root_node_rows(
+        ensure_root_rows(
             &self.root_tenants,
             &self.root.tenant_last_access_time,
             &self.tenant_token_count,
@@ -1934,7 +1933,7 @@ impl TokenTree {
             .filter(|k| k.as_ref() == tenant)
             .unwrap_or_else(|| intern_tenant(tenant));
 
-        ensure_root_node_rows(
+        ensure_root_rows(
             &self.root_tenants,
             &self.root.tenant_last_access_time,
             &self.tenant_token_count,
