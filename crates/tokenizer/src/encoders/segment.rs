@@ -35,17 +35,10 @@ impl fmt::Display for SegmentText {
     }
 }
 
-impl PartialEq<&str> for SegmentText {
+impl PartialEq<str> for SegmentText {
     #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl From<String> for SegmentText {
-    #[inline]
-    fn from(s: String) -> Self {
-        Self(Cow::Owned(s))
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
     }
 }
 

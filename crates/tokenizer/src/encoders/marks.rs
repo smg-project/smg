@@ -1705,7 +1705,7 @@ mod tests {
                 let segs = segments(&with_mark).unwrap();
                 assert!(segs
                     .iter()
-                    .any(|s| s.allow_special() && s.text_ref().as_str() == "<|c|>"));
+                    .any(|s| s.allow_special() && s.text_ref() == "<|c|>"));
             }
         }
 

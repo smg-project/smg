@@ -256,10 +256,10 @@ impl PendingStubCache {
             return None;
         };
         if !open.allow_special()
-            || open.text_ref().as_str() != OPEN_TOKEN
+            || open.text_ref() != OPEN_TOKEN
             || chan.allow_special()
             || !sep.allow_special()
-            || sep.text_ref().as_str() != SEP_TOKEN
+            || sep.text_ref() != SEP_TOKEN
         {
             return None;
         }
@@ -3676,7 +3676,7 @@ pub(crate) mod tests {
         }
         assert!(segments
             .iter()
-            .any(|s| s.text_ref().as_str() == "message" && !s.allow_special()));
+            .any(|s| s.text_ref() == "message" && !s.allow_special()));
     }
 
     #[test]
@@ -3702,7 +3702,7 @@ pub(crate) mod tests {
 
         let injected_segments: Vec<&PromptSegment> = segments
             .iter()
-            .filter(|s| s.text_ref().as_str() == injected)
+            .filter(|s| s.text_ref() == injected)
             .collect();
         assert_eq!(injected_segments.len(), 3);
         assert!(injected_segments.iter().all(|s| !s.allow_special()));
@@ -6665,15 +6665,15 @@ pub(crate) mod tests {
         assert!(rendered
             .segments
             .iter()
-            .any(|s| !s.allow_special() && s.text_ref().as_str() == "hi<|sep|>"));
+            .any(|s| !s.allow_special() && s.text_ref() == "hi<|sep|>"));
         assert!(rendered
             .segments
             .iter()
-            .any(|s| !s.allow_special() && s.text_ref().as_str() == "fn&amp;&quot;1"));
+            .any(|s| !s.allow_special() && s.text_ref() == "fn&amp;&quot;1"));
         assert!(rendered
             .segments
             .iter()
-            .any(|s| !s.allow_special() && s.text_ref().as_str() == "v&\"1"));
+            .any(|s| !s.allow_special() && s.text_ref() == "v&\"1"));
         // Only the exact structural markers carry `allow_special == true`.
         for seg in &rendered.segments {
             if seg.allow_special() {
@@ -6742,12 +6742,9 @@ pub(crate) mod tests {
             "message role=\"system\" type=\"response-format\"",
         ] {
             assert!(
-                rendered
-                    .segments
-                    .iter()
-                    .any(|s| s.text_ref().as_str() == piece
-                        && !s.allow_special()
-                        && s.text_ref().is_borrowed()),
+                rendered.segments.iter().any(|s| s.text_ref() == piece
+                    && !s.allow_special()
+                    && s.text_ref().is_borrowed()),
                 "missing borrowed coalesced message tag {piece:?}"
             );
         }
@@ -6756,7 +6753,7 @@ pub(crate) mod tests {
                 rendered
                     .segments
                     .iter()
-                    .filter(|s| s.text_ref().as_str() == key
+                    .filter(|s| s.text_ref() == key
                         && !s.allow_special()
                         && s.text_ref().is_borrowed())
                     .count()
@@ -6767,7 +6764,7 @@ pub(crate) mod tests {
         let index_vals: Vec<(&str, bool)> = rendered
             .segments
             .windows(3)
-            .filter(|w| w[0].text_ref().as_str() == " index" && w[1].text_ref().as_str() == "=\"")
+            .filter(|w| w[0].text_ref() == " index" && w[1].text_ref() == "=\"")
             .map(|w| {
                 assert!(!w[2].allow_special(), "index {:?}", w[2].text_ref());
                 (w[2].text_ref().as_str(), w[2].text_ref().is_borrowed())
@@ -6811,13 +6808,13 @@ pub(crate) mod tests {
                 .segments
                 .windows(11)
                 .filter(|w| {
-                    w[0].text_ref().as_str() == " key"
-                        && w[2].text_ref().as_str() == key
-                        && w[4].text_ref().as_str() == " type"
+                    w[0].text_ref() == " key"
+                        && w[2].text_ref() == key
+                        && w[4].text_ref() == " type"
                         && w[8].allow_special()
-                        && w[8].text_ref().as_str() == SEP_TOKEN
+                        && w[8].text_ref() == SEP_TOKEN
                         && w[10].allow_special()
-                        && w[10].text_ref().as_str() == CLOSE_TOKEN
+                        && w[10].text_ref() == CLOSE_TOKEN
                 })
                 .map(|w| {
                     assert_eq!(w[6].text_ref().as_str(), ty, "key {key}");
@@ -6860,9 +6857,7 @@ pub(crate) mod tests {
         let borrowed_nulls = rendered
             .segments
             .iter()
-            .filter(|s| {
-                s.text_ref().as_str() == "null" && !s.allow_special() && s.text_ref().is_borrowed()
-            })
+            .filter(|s| s.text_ref() == "null" && !s.allow_special() && s.text_ref().is_borrowed())
             .count();
         assert_eq!(
             borrowed_nulls, 34,
