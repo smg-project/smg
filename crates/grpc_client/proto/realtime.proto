@@ -1,0 +1,449 @@
+syntax = "proto3";
+
+package smg.grpc.realtime.v1;
+
+// Optional, versioned bidirectional Realtime engine contract (v1).
+//
+// Served on the same gRPC listener as an engine's existing service
+// (VllmEngine, SglangScheduler, TrtllmService, TokenSpeedScheduler).
+// Unary-input Generate and older workers remain untouched: a worker that does
+// not mount this service answers UNIMPLEMENTED and is treated as ineligible.
+// This service is strictly the data-plane audio/transcript stream between the
+// SMG gateway and a worker; it is not Grand Central's control stream.
+//
+// Wire rules:
+// - No OpenAI JSON or base64 travels on this wire. Audio is raw binary PCM.
+// - Frames carry contiguous, independent sequence numbers (`seq`) starting at
+//   1 and incrementing by 1 per frame in each direction (client -> server and
+//   server -> client). A missing, zero, duplicate, or out-of-order `seq` is a
+//   fatal PROTOCOL_VIOLATION.
+//
+// Identifiers:
+// - `session_id`: gateway-chosen opaque ID unique per bidirectional stream
+//   (1..=128 printable ASCII bytes, no whitespace), set in OpenSession and
+//   echoed in OpenAck.
+// - `utterance_generation`: monotonic 1-based counter per session identifying
+//   one utterance turn. Generation 1 opens with OpenAck. Commit closes the
+//   current generation for further appends and finalizes it; Clear discards
+//   uncommitted audio and invalidates any pending/late output for generations
+//   <= `utterance_generation`; Cancel aborts an active/committed utterance.
+//   The next utterance uses `utterance_generation + 1`. Callers must drop any
+//   late server event whose `utterance_generation` is behind the cleared or
+//   cancelled frontier.
+// - `engine_request_id`: worker-assigned identifier of the underlying engine
+//   ZMQ submission (for example, one resumable request ID per utterance on
+//   vLLM, or one unique child request ID per cumulative window on SGLang).
+//   For engines that issue multiple concurrent or overlapping child requests,
+//   `engine_request_id` MUST be prefix-free (e.g. a UUID or fixed-width index
+//   with a terminal delimiter such as `rt:<uuid>:w0001:`), because SGLang
+//   0.5.23 matches AbortReq by `req.rid.startswith(recv_req.rid)`.
+// - `submission_ordinal`: 1-based ordinal of the engine submission within the
+//   utterance, used for deterministic trace correlation (Bellwether).
+//
+// Boundary between engine deltas and public client events:
+// - TranscriptPartial may arrive both before and after CommitUtterance when an
+//   engine emits incremental updates mid-utterance (e.g. vLLM 5 s segments or
+//   SGLang 2 s windows; advertised via `emits_pre_commit_partials`).
+// - TranscriptPartial.text and TranscriptFinal.text carry decoded transcript
+//   text with model-specific wrappers stripped (such as
+//   `language <Lang><asr_text>` prefixes and per-segment EOS `<|im_end|>`);
+//   `detected_language` reports the parsed language separately.
+// - TranscriptPartial carries an explicit `PartialKind`:
+//   * STABLE_DELTA: committed incremental text that will never be revised
+//     backward. The gateway may emit it directly as a public delta event
+//     (e.g. `conversation.item.input_audio_transcription.delta`).
+//   * PROVISIONAL_DELTA / PROVISIONAL_TEXT: engine-internal mutable hypothesis
+//     sent only when OpenSession.include_provisional_partials is true. The
+//     gateway must NEVER publish provisional text as a final transcript or as
+//     a committed public delta; it exists solely for internal first-partial
+//     telemetry kept separate from client-visible latency.
+// - TranscriptFinal is emitted at most once per committed utterance and carries
+//   the complete final transcript and usage. For an engine that emits stable
+//   deltas, TranscriptFinal.text must agree with the accumulated stable deltas
+//   plus any flushed tail without duplicate words.
+// - Servicers must suppress any trailing overlap-pipeline tokens emitted after
+//   Clear/Cancel, fence post-abort continuations so a late Add cannot create
+//   an orphan resumable session (vLLM 0.35.0), pause engine-silence watchdogs
+//   while a resumable session is parked between segments, and validate all
+//   required multimodal wire fields (including `audio_token_id`,
+//   `feature_attention_mask`, `mrope_positions`, and homogeneous frame width
+//   for concurrent SGLang 0.5.23 prefills) before sending over ZMQ.
+//
+// Size limits and PCM layout:
+// - PCM_S16LE carries signed 16-bit little-endian linear PCM. One sample frame
+//   is `2 * channels` bytes (2 bytes for mono).
+// - AudioAppend.pcm must be non-empty, a multiple of the sample frame size,
+//   and at most the negotiated `SessionLimits.max_audio_chunk_bytes`.
+// - AudioAppend.sample_offset equals the cumulative sample frames previously
+//   accepted in `utterance_generation`; CommitUtterance.total_samples equals
+//   the total sample frames accepted in `utterance_generation`. Mismatches are
+//   rejected explicitly so silent audio drops cannot pass undetected.
+// - The gateway decodes base64 once and resamples once to the worker's
+//   advertised `native_input_format` (or another listed supported format).
+//
+// Half-close and terminal behavior:
+// - Client half-close (EOF on the outbound stream without CloseSession):
+//   * Before OpenSession: server emits SessionClosed(CLIENT_HALF_CLOSE) and
+//     ends the stream with OK.
+//   * With a committed utterance in flight: server finishes the committed
+//     utterance (TranscriptFinal), then emits SessionClosed(CLIENT_HALF_CLOSE)
+//     and ends the stream with OK.
+//   * With only uncommitted audio: server discards the uncommitted audio
+//     (never commits implicitly), emits SessionClosed(CLIENT_HALF_CLOSE), and
+//     ends the stream with OK.
+// - Explicit CloseSession: server stops remaining work, discards uncommitted
+//   audio, emits SessionClosed(CLIENT_REQUESTED), and ends the stream with OK.
+// - Fatal SessionError (`fatal = true`): server emits no further partials or
+//   finals, follows with SessionClosed, and ends the stream with OK.
+// - Non-fatal SessionError (`fatal = false`, e.g. EMPTY_COMMIT): the session
+//   remains open; the client may continue sending frames.
+// - `retryable = true` is valid ONLY on pre-open admission refusals before any
+//   session state or audio is accepted (e.g. CAPACITY_EXHAUSTED, DRAINING,
+//   WARMING_UP). Accepted audio is never silently replayed.
+// - Client stream cancellation (HTTP/2 RST_STREAM): server aborts active engine
+//   work and releases the local session slot immediately.
+service RealtimeService {
+  // Read the worker's native realtime capabilities once at registration or
+  // metadata refresh (never per request). A worker without native support
+  // returns `supported = false` with `unsupported_reason`, or UNIMPLEMENTED on
+  // older servers that do not mount this service.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+
+  // Open one long-lived bidirectional realtime session bound to a single slot
+  // and DP rank until close.
+  rpc Session(stream ClientFrame) returns (stream ServerFrame);
+}
+
+// =====================
+// Enums
+// =====================
+
+enum RealtimeBackendKind {
+  REALTIME_BACKEND_KIND_UNSPECIFIED = 0;
+  // Engine accepts binary PCM natively over gRPC and drives a headless engine.
+  // Distinct from an HTTP worker carrying the legacy `realtime=true` relay label.
+  NATIVE_GRPC = 1;
+}
+
+enum RealtimeOperation {
+  REALTIME_OPERATION_UNSPECIFIED = 0;
+  TRANSCRIPTION = 1;
+}
+
+enum AudioEncoding {
+  AUDIO_ENCODING_UNSPECIFIED = 0;
+  // Signed 16-bit little-endian linear PCM.
+  PCM_S16LE = 1;
+}
+
+enum TurnDetectionMode {
+  TURN_DETECTION_MODE_UNSPECIFIED = 0;
+  // Client delimits turns explicitly with CommitUtterance / ClearUtterance.
+  MANUAL = 1;
+}
+
+enum PartialKind {
+  PARTIAL_KIND_UNSPECIFIED = 0;
+  // Committed incremental text safe to forward as a public delta.
+  STABLE_DELTA = 1;
+  // Engine-internal mutable hypothesis delta; do not emit as public delta/final.
+  PROVISIONAL_DELTA = 2;
+  // Engine-internal full mutable tail replacement; do not emit as public delta/final.
+  PROVISIONAL_TEXT = 3;
+}
+
+enum CloseReason {
+  CLOSE_REASON_UNSPECIFIED = 0;
+  CLOSE_REASON_CLIENT_REQUESTED = 1;
+  CLOSE_REASON_CLIENT_HALF_CLOSE = 2;
+  CLOSE_REASON_SERVER_SHUTDOWN = 3;
+  CLOSE_REASON_DRAINING = 4;
+  CLOSE_REASON_IDLE_TIMEOUT = 5;
+  CLOSE_REASON_SETUP_TIMEOUT = 6;
+  CLOSE_REASON_PROTOCOL_ERROR = 7;
+  CLOSE_REASON_SESSION_LIMIT_EXCEEDED = 8;
+  CLOSE_REASON_ENGINE_ERROR = 9;
+  CLOSE_REASON_CANCELLED = 10;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_UNSUPPORTED = 1;
+  ERROR_CODE_INVALID_FRAME = 2;
+  ERROR_CODE_PROTOCOL_VIOLATION = 3;
+  ERROR_CODE_DUPLICATE_OPEN = 4;
+  ERROR_CODE_NOT_OPEN = 5;
+  ERROR_CODE_UNSUPPORTED_VERSION = 6;
+  ERROR_CODE_UNSUPPORTED_MODEL = 7;
+  ERROR_CODE_UNSUPPORTED_OPERATION = 8;
+  ERROR_CODE_UNSUPPORTED_AUDIO_FORMAT = 9;
+  ERROR_CODE_INVALID_AUDIO_DATA = 10;
+  ERROR_CODE_FRAME_TOO_LARGE = 11;
+  ERROR_CODE_BUFFER_EXCEEDED = 12;
+  ERROR_CODE_UTTERANCE_TOO_LONG = 13;
+  ERROR_CODE_EMPTY_COMMIT = 14;
+  ERROR_CODE_CAPACITY_EXHAUSTED = 15;
+  ERROR_CODE_DRAINING = 16;
+  ERROR_CODE_WARMING_UP = 17;
+  ERROR_CODE_STALE_GENERATION = 18;
+  ERROR_CODE_NOT_READY = 19;
+  ERROR_CODE_RANK_UNAVAILABLE = 20;
+  ERROR_CODE_ENGINE_FAILURE = 21;
+  ERROR_CODE_CANCELLED = 22;
+  ERROR_CODE_INTERNAL = 23;
+  // Continuation exceeded the engine's max_model_len; servicer aborts any
+  // parked session so KV cache is not leaked.
+  ERROR_CODE_CONTEXT_LENGTH_EXCEEDED = 24;
+  // Engine is paused and not accepting new sessions (retryable pre-open).
+  ERROR_CODE_ENGINE_PAUSED = 25;
+  // Operation disallowed in the session's current state (e.g. buffered audio).
+  ERROR_CODE_INVALID_STATE = 26;
+}
+
+// =====================
+// Shared descriptors
+// =====================
+
+message AudioFormat {
+  AudioEncoding encoding = 1;
+  uint32 sample_rate_hz = 2;
+  uint32 channels = 3;
+}
+
+message SessionLimits {
+  // Maximum encoded ClientFrame payload size in bytes.
+  uint32 max_frame_bytes = 1;
+  // Maximum AudioAppend.pcm length in bytes.
+  uint32 max_audio_chunk_bytes = 2;
+  // Maximum pending buffered PCM bytes per session.
+  uint64 max_buffered_bytes = 3;
+  // Maximum pending buffered audio duration per session in milliseconds.
+  uint32 max_buffered_audio_ms = 4;
+  // Hard maximum duration of one utterance in milliseconds (0 = no fixed cap).
+  uint32 max_utterance_duration_ms = 5;
+  // Maximum time to receive OpenSession after stream creation in milliseconds.
+  uint32 setup_timeout_ms = 6;
+  // Maximum idle time between client frames while no committed utterance is pending.
+  uint32 idle_timeout_ms = 7;
+  // Model context window in tokens (0 = unspecified); caps long resumable runs.
+  uint32 max_context_tokens = 8;
+}
+
+// =====================
+// Capability discovery
+// =====================
+
+message GetCapabilitiesRequest {}
+
+message GetCapabilitiesResponse {
+  // True only when this worker can serve native realtime sessions.
+  bool supported = 1;
+  // Preferred protocol version implemented by the worker (1).
+  uint32 protocol_version = 2;
+  // Lowest protocol version accepted by the worker (1).
+  uint32 min_protocol_version = 3;
+  // Highest protocol version accepted by the worker (1).
+  uint32 max_protocol_version = 4;
+  // Required when `supported` is false; describes why the worker is ineligible.
+  string unsupported_reason = 5;
+  RealtimeBackendKind backend_kind = 6;
+  // Engine identifier (e.g. "vllm", "sglang", "trtllm", "tokenspeed", "mlx").
+  string engine = 7;
+  // Served model identifier currently loaded on the worker.
+  string model_id = 8;
+  // Optional resolved checkpoint revision or digest.
+  string model_revision = 9;
+  repeated RealtimeOperation operations = 10;
+  repeated AudioFormat supported_input_formats = 11;
+  // Preferred format requiring no worker-side resampling.
+  AudioFormat native_input_format = 12;
+  repeated TurnDetectionMode supported_turn_detection = 13;
+  // Local atomic session slot capacity on this worker (0 when unsupported).
+  uint32 max_sessions = 14;
+  // Total DP ranks reachable through this listener (>= 1 when supported).
+  uint32 data_parallel_size = 15;
+  // Explicit routable DP rank indices; empty implies `[0]`.
+  repeated uint32 available_dp_ranks = 16;
+  SessionLimits limits = 17;
+  // False during warmup or drain even when realtime support is configured.
+  bool ready = 18;
+  // Whether the worker can emit PROVISIONAL_* partials when requested.
+  bool emits_provisional_partials = 19;
+  bool supports_language_hint = 20;
+  bool supports_prompt_hint = 21;
+  // Whether the worker emits STABLE_DELTA partials before CommitUtterance.
+  bool emits_pre_commit_partials = 22;
+  // Engine's nominal streaming segment/window cadence in milliseconds (e.g.
+  // 5000 for vLLM Qwen3-ASR, 2000 for SGLang Qwen3-ASR), when fixed.
+  optional uint32 segment_duration_ms = 23;
+}
+
+// =====================
+// Client -> Server
+// =====================
+
+message ClientFrame {
+  // Contiguous per-stream sequence number starting at 1 (+1 per frame).
+  uint64 seq = 1;
+  oneof payload {
+    OpenSession open = 2;
+    AudioAppend append = 3;
+    CommitUtterance commit = 4;
+    ClearUtterance clear = 5;
+    CancelUtterance cancel = 6;
+    CloseSession close = 7;
+  }
+}
+
+message OpenSession {
+  string session_id = 1;
+  uint32 protocol_version = 2;
+  string model_id = 3;
+  RealtimeOperation operation = 4;
+  AudioFormat input_format = 5;
+  TurnDetectionMode turn_detection = 6;
+  // Explicit DP rank pin when placed by the router/controller; unset lets the
+  // worker choose and report the pinned rank in OpenAck.dp_rank.
+  optional uint32 dp_rank = 7;
+  optional string language = 8;
+  optional string prompt = 9;
+  // Opt in to engine-internal PROVISIONAL_* partials for telemetry.
+  bool include_provisional_partials = 10;
+}
+
+message AudioAppend {
+  uint64 utterance_generation = 1;
+  // Raw binary PCM bytes matching OpenAck.accepted_input_format.
+  bytes pcm = 2;
+  // Cumulative sample frames accepted in this utterance prior to `pcm`.
+  uint64 sample_offset = 3;
+}
+
+message CommitUtterance {
+  uint64 utterance_generation = 1;
+  // Optional gateway-assigned item ID echoed on UtteranceCommitted and TranscriptFinal.
+  string item_id = 2;
+  // Total sample frames appended to this utterance.
+  uint64 total_samples = 3;
+}
+
+message ClearUtterance {
+  // Discards buffered audio and invalidates pending/late output for generations
+  // <= `utterance_generation`. Next active generation is `utterance_generation + 1`.
+  uint64 utterance_generation = 1;
+}
+
+message CancelUtterance {
+  // Aborts an active or committed utterance without closing the session.
+  uint64 utterance_generation = 1;
+  string reason = 2;
+}
+
+message CloseSession {
+  CloseReason reason = 1;
+  string message = 2;
+}
+
+// =====================
+// Server -> Client
+// =====================
+
+message ServerFrame {
+  // Contiguous per-stream sequence number starting at 1 (+1 per frame).
+  uint64 seq = 1;
+  oneof payload {
+    OpenAck open_ack = 2;
+    UtteranceCommitted committed = 3;
+    UtteranceCleared cleared = 4;
+    TranscriptPartial partial = 5;
+    TranscriptFinal final = 6;
+    SessionError error = 7;
+    SessionClosed closed = 8;
+  }
+}
+
+message OpenAck {
+  string session_id = 1;
+  uint32 protocol_version = 2;
+  string model_id = 3;
+  string model_revision = 4;
+  string engine = 5;
+  // DP rank pinned for the lifetime of this session.
+  uint32 dp_rank = 6;
+  AudioFormat accepted_input_format = 7;
+  uint64 initial_generation = 8;
+  SessionLimits limits = 9;
+  // Live session slot count on this worker including this session.
+  uint32 active_sessions = 10;
+  uint32 max_sessions = 11;
+}
+
+message UtteranceCommitted {
+  uint64 utterance_generation = 1;
+  string item_id = 2;
+  uint64 total_samples = 3;
+  uint32 audio_duration_ms = 4;
+}
+
+message UtteranceCleared {
+  uint64 utterance_generation = 1;
+  uint64 next_generation = 2;
+  uint64 discarded_samples = 3;
+}
+
+message TranscriptPartial {
+  uint64 utterance_generation = 1;
+  // Strictly monotonic 1-based sequence within `utterance_generation`.
+  uint64 partial_seq = 2;
+  PartialKind kind = 3;
+  string text = 4;
+  string engine_request_id = 5;
+  uint64 submission_ordinal = 6;
+  uint32 audio_end_ms = 7;
+  uint32 token_count = 8;
+}
+
+message TranscriptUsage {
+  // Computed by the servicer from accepted PCM bytes before buffer reset.
+  uint32 input_audio_ms = 1;
+  // Sum of incremental prompt tokens submitted across this utterance (not a
+  // frozen segment-0 count).
+  uint32 input_tokens = 2;
+  // Non-special decoded output tokens (excluding per-segment EOS tokens).
+  uint32 output_tokens = 3;
+  uint32 total_tokens = 4;
+  uint32 cached_tokens = 5;
+  // Cumulative audio milliseconds processed across re-encoded windows (equals
+  // input_audio_ms for single-pass resumable adapters).
+  uint32 reencoded_audio_ms = 6;
+  // Audio placeholder/feature tokens submitted for this utterance, computed
+  // from preprocessed feature counts when the engine omits them.
+  uint32 audio_tokens = 7;
+}
+
+message TranscriptFinal {
+  uint64 utterance_generation = 1;
+  string item_id = 2;
+  string text = 3;
+  string engine_request_id = 4;
+  uint64 submission_ordinal = 5;
+  TranscriptUsage usage = 6;
+  optional string detected_language = 7;
+}
+
+message SessionError {
+  ErrorCode code = 1;
+  string message = 2;
+  bool fatal = 3;
+  // True only for pre-open admission refusals before state/audio is accepted.
+  bool retryable = 4;
+  optional uint32 retry_after_ms = 5;
+  optional uint64 utterance_generation = 6;
+  string engine_request_id = 7;
+}
+
+message SessionClosed {
+  CloseReason reason = 1;
+  string message = 2;
+  optional uint64 last_completed_generation = 3;
+}

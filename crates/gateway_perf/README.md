@@ -223,14 +223,22 @@ or hub id>`.
 - **Some paths have a per-process band**: the `tools` path's allocation count can differ by
   a few calls per request between two processes of ONE binary (a hash order decided at
   start); a change there is one that moves every head cell out of the base cells' range.
-- **Warnings** at the end of a run (failed requests, script misses = answers served by the
-  engine simulator instead of the script, unreadable script counters, missing jemalloc
-  statistics) mean the cell did not measure what it should: the run exits 2 with its tables
-  on disk; read `cells.json` before using its row. `cpu`, `alloc`, `mem` and `bed smoke`
-  read the mock engines' script counters before and after their load and judge the difference
-  (as `live` does), so a startup probe miss is not charged and in `bed smoke` one path's miss
-  is not charged to the next; counters that cannot be read at either point or go down during
-  the load count as unreadable.
+- **Warnings** at the end of a run (failed requests, unreadable client summary counters, script
+  misses = answers served by the engine simulator instead of the script, unreadable script
+  counters, missing jemalloc statistics) mean the cell did not measure what it should: the run
+  exits 2 with its tables on disk; read `cells.json` before using its row. Every loaded cell,
+  soak window and `bed smoke` path requires the client's `summary.json` to state `sent`, `ok`,
+  `failed`, `skipped` and `unfinished` as unsigned integers: any missing or non-unsigned-integer
+  counter is recorded as 0 but warns on the cell or soak record (and fails the `bed smoke` path).
+  A `bed smoke` path also fails when `unfinished` or `skipped` is above 0, and names the nonzero
+  count on its line.
+  `cpu`, `alloc`, `mem` and `bed smoke`
+  read the mock engines' script counters before and after their load and judge each worker's
+  difference on its own (as `live` does), so a startup probe miss is not charged and in `bed
+  smoke` one path's miss is not charged to the next; a worker unreadable at either point (or
+  whose answer does not state both `hits` and `misses` as unsigned integers) adds nothing to
+  hits or misses and counts once per failed read, and a worker whose hits or misses went down
+  during the load adds nothing and counts as unreadable.
 
 Measured spreads on one shared many-core machine (1-minute load 19-36), the same binary on
 both sides, three interleaved repeats per side, 10,000 requests per cell, the gateway pinned
@@ -266,17 +274,23 @@ absent there and the exact allocation counts carry the judgement; the artifact's
 
 ## The capacity rule of `perf-live`
 
-A step holds when TTFT p99, end-to-end p99 and the error rate are within the SLO flags and
-the achieved rate is within 95 % of the offered one. The capacity is the HIGHEST offered step
+A step holds when TTFT p99, end-to-end p99 and the error rate (failed, skipped and cut-off
+requests over the requests due, `sent + skipped`) are within the SLO flags, the
+achieved rate is within 95 % of the offered one, and the client's `summary.json` states `sent`,
+`ok`, `failed`, `skipped` and `unfinished` as unsigned integers (any missing or
+non-unsigned-integer counter keeps the step from holding). The capacity is the HIGHEST offered step
 that holds; the strict reading (the last holding step before the first failing one) is printed
 beside it, with the failing steps below the hold named. Steps run on a fresh gateway each, so a
 step never inherits the previous step's queue. `live` reads the mock engines' script counters
 (hits, misses, unreadable counters, and queued answers left) before the client starts and after
-it stops, and judges the step on the difference, so the bring-up probe is not counted: a step
-with script misses (answers served by the engine simulator instead of the script), unreadable
-counters, or counters that went down during the step (counted as unreadable) does not hold.
-When any step of any side has misses or unreadable counters, `live` writes `live.json` and
-`live.md` and exits 2, as `cpu`, `alloc` and `mem` do; SLO breaches on clean steps still exit 0.
+it stops, and judges each worker's difference on its own, so the bring-up probe is not counted:
+a step with script misses (answers served by the engine simulator instead of the script),
+unreadable counters (including a worker answer without both `hits` and `misses` as unsigned
+integers), or a worker whose counters went down during the step (counted as unreadable, adding
+nothing to hits or misses) does not hold.
+When any step of any side has script misses, unreadable script counters, or unreadable client
+summary counters, `live` writes `live.json` and `live.md` and exits 2, as `cpu`, `alloc` and
+`mem` do; SLO breaches on steps with readable summaries and clean script counters still exit 0.
 
 ## The crate
 
@@ -297,7 +311,9 @@ When any step of any side has misses or unreadable counters, `live` writes `live
 
 A run directory holds `cells/<side>/<path>/<repeat>/` (the bed's logs, `summary.json` of the
 client, `perf.csv`, `cell.json`), `cells.json`, `results.json`, `numbers.md`, `gate.md`
-(`live.md` / `live.json` for a ramp). `python3 scripts/bench_gate.py compare --gates <toml>
+(`live.md` / `live.json` for a ramp). A `summary.json` left in the output folder by an earlier
+run is removed before the load client starts, so a client that ends without writing fails the
+run instead of reusing it. `python3 scripts/bench_gate.py compare --gates <toml>
 <run>/results.json` re-evaluates a run with the Python gate.
 
 Ports: a free block from 29700 (gateway, +1 metrics, +9 the mock admin API, +10.. the

@@ -511,11 +511,18 @@ def test_handshake_sglang_managed_defaults_none_and_survives_epd_advertise(monke
     advertised = epd_plugin.advertise(ready, scheduler)
     assert isinstance(advertised, wire.WireEngineCoreReadyResponse)
     assert advertised.data_parallel_size == 4
-    assert advertised.sglang_managed == {
+    expected_managed = {
         "version": 1,
         "role": "prefill",
         "layout": epd_plugin.native.LAYOUT,
+        "envelope": "b64",
     }
+    if epd_plugin.native.supports_compact_layout():
+        expected_managed["layouts"] = [
+            epd_plugin.native.LAYOUT,
+            epd_plugin.native.LAYOUT_COMPACT,
+        ]
+    assert advertised.sglang_managed == expected_managed
     decoded = msgspec.msgpack.decode(wire.encode(advertised))
     assert decoded["sglang_managed"] == advertised.sglang_managed
     assert decoded["data_parallel_size"] == 4

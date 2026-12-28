@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::{
     bed::{enqueue, script_delta, Bed, ScriptCounts},
-    cells::{run_client, ClientRun, Settings},
+    cells::{read_summary_counters, run_client, unreadable_counters_message, ClientRun, Settings},
     counters::snapshot,
     hms,
     paths::{answer, PathSpec},
@@ -26,6 +26,14 @@ pub struct Slo {
     pub achieved_fraction: f64,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes &T"
+)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Step {
@@ -34,6 +42,8 @@ pub struct Step {
     pub sent: u64,
     pub ok: u64,
     pub failed: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: u64,
     pub ttft_p50_ms: Option<f64>,
     pub ttft_p99_ms: Option<f64>,
     pub e2e_p50_ms: Option<f64>,
@@ -44,14 +54,12 @@ pub struct Step {
     pub rss_mb_end: f64,
     pub loadavg: f64,
     pub script: ScriptCounts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_summary_counters: Vec<String>,
 }
 
 fn opt(v: Option<f64>) -> String {
     v.map_or_else(|| "None".to_string(), py_float)
-}
-
-fn count(v: &Value, key: &str) -> u64 {
-    v.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
 fn quantile(v: &Value, group: &str, q: &str) -> Option<f64> {
@@ -84,9 +92,14 @@ pub fn judge_step(
     slo: &Slo,
     script: ScriptCounts,
 ) -> Step {
-    let sent = count(summary, "sent");
-    let failed =
-        count(summary, "failed") + count(summary, "skipped") + count(summary, "unfinished");
+    let counters = read_summary_counters(summary);
+    let sent = counters.sent;
+    let skipped = counters.skipped;
+    let due = sent.saturating_add(skipped);
+    let failed = counters
+        .failed
+        .saturating_add(skipped)
+        .saturating_add(counters.unfinished);
     let ttft = quantile(summary, "ttft_ms", "p99");
     let e2e = quantile(summary, "e2e_ms", "p99");
     let achieved = summary
@@ -108,9 +121,9 @@ pub fn judge_step(
             py_float(slo.e2e_p99_ms)
         ));
     }
-    if sent > 0 && failed as f64 / sent as f64 > slo.error_rate {
+    if due > 0 && failed as f64 / due as f64 > slo.error_rate {
         reasons.push(format!(
-            "errors {failed}/{sent} > {}",
+            "errors {failed}/{due} > {}",
             py_g(slo.error_rate, 6)
         ));
     }
@@ -121,13 +134,22 @@ pub fn judge_step(
             py_g(offered, 6)
         ));
     }
+    let unreadable_summary_counters: Vec<String> = counters
+        .unreadable
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    if let Some(msg) = unreadable_counters_message(&unreadable_summary_counters) {
+        reasons.push(msg);
+    }
     reasons.extend(script_reasons(&script));
     Step {
         offered,
         achieved,
         sent,
-        ok: count(summary, "ok"),
+        ok: counters.ok,
         failed,
+        skipped,
         ttft_p50_ms: quantile(summary, "ttft_ms", "p50"),
         ttft_p99_ms: ttft,
         e2e_p50_ms: quantile(summary, "e2e_ms", "p50"),
@@ -138,6 +160,7 @@ pub fn judge_step(
         rss_mb_end: 0.0,
         loadavg: 0.0,
         script,
+        unreadable_summary_counters,
     }
 }
 
@@ -172,7 +195,8 @@ pub fn capacity(mut steps: Vec<Step>) -> Capacity {
         None => Vec::new(),
     };
     Capacity {
-        rule: "hold: the highest offered step that holds (SLO met, script counters clean); \
+        rule: "hold: the highest offered step that holds (SLO met, client summary counters \
+               readable, script counters clean); \
                strict = the last holding step before the first failing one"
             .to_string(),
         hold,
@@ -264,13 +288,22 @@ fn step_line(step: &Step) -> String {
     )
 }
 
-pub fn script_warnings(path: &str, report: &[(&str, Capacity)]) -> Vec<String> {
+fn step_invalid_reasons(step: &Step) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if let Some(msg) = unreadable_counters_message(&step.unreadable_summary_counters) {
+        reasons.push(msg);
+    }
+    reasons.extend(script_reasons(&step.script));
+    reasons
+}
+
+pub fn step_warnings(path: &str, report: &[(&str, Capacity)]) -> Vec<String> {
     report
         .iter()
         .flat_map(|(side, cap)| {
             cap.steps.iter().flat_map(move |step| {
                 let who = format!("{side}/{path}/rate-{}", py_g(step.offered, 6));
-                script_reasons(&step.script)
+                step_invalid_reasons(step)
                     .into_iter()
                     .map(move |w| format!("{who}: {w}"))
             })
@@ -278,13 +311,14 @@ pub fn script_warnings(path: &str, report: &[(&str, Capacity)]) -> Vec<String> {
         .collect()
 }
 
-/// 2 when any step of any side had script misses or unreadable counters (as `cpu`, `alloc`
-/// and `mem` do); 0 otherwise, including when saturated steps fail their SLO with clean counters.
+/// 2 when any step of any side had script misses, unreadable script counters, or unreadable client
+/// summary counters (as `cpu`, `alloc` and `mem` do); 0 otherwise, including when saturated steps
+/// fail their SLO with readable summaries and clean script counters.
 pub fn live_exit_code(report: &[(&str, Capacity)]) -> i32 {
     let invalid = report
         .iter()
         .flat_map(|(_, cap)| &cap.steps)
-        .any(|s| !script_reasons(&s.script).is_empty());
+        .any(|s| !step_invalid_reasons(s).is_empty());
     if invalid {
         2
     } else {
@@ -298,6 +332,26 @@ fn finish_live(
     ramp: &Ramp,
     steps: Vec<(&str, Vec<Step>)>,
     step_summary: Option<&Path>,
+) -> Result<i32> {
+    finish_live_with(
+        settings,
+        spec,
+        ramp,
+        steps,
+        step_summary,
+        |line| println!("{line}"),
+        |line| eprintln!("{line}"),
+    )
+}
+
+fn finish_live_with(
+    settings: &Settings,
+    spec: &PathSpec,
+    ramp: &Ramp,
+    steps: Vec<(&str, Vec<Step>)>,
+    step_summary: Option<&Path>,
+    mut out: impl FnMut(&str),
+    mut err: impl FnMut(&str),
 ) -> Result<i32> {
     let report: Vec<(&str, Capacity)> = steps
         .into_iter()
@@ -315,7 +369,7 @@ fn finish_live(
     )?;
     let text = live_markdown(spec, ramp, &report, &settings.flags_text());
     fs::write(settings.out.join("live.md"), &text)?;
-    println!("\n{text}");
+    out(&format!("\n{text}"));
     if let Some(summary) = step_summary.filter(|p| !p.as_os_str().is_empty()) {
         use std::io::Write;
         let mut file = fs::OpenOptions::new()
@@ -324,14 +378,14 @@ fn finish_live(
             .open(summary)?;
         file.write_all(text.as_bytes())?;
     }
-    let warnings = script_warnings(spec.name, &report);
+    let warnings = step_warnings(spec.name, &report);
     let rc = live_exit_code(&report);
     if !warnings.is_empty() {
-        println!("WARNINGS:\n  {}", warnings.join("\n  "));
-        eprintln!(
+        out(&format!("WARNINGS:\n  {}", warnings.join("\n  ")));
+        err(&format!(
             "gateway-perf: {} step warning(s); the run did not measure what it should",
             warnings.len()
-        );
+        ));
     }
     Ok(rc)
 }
@@ -411,7 +465,7 @@ pub fn live_markdown(
                 opt(s.e2e_p50_ms),
                 opt(s.e2e_p99_ms),
                 s.failed,
-                s.sent,
+                s.sent.saturating_add(s.skipped),
                 opt(s.cpu_ms_per_request.map(round3)),
                 s.rss_mb_end,
                 script_cell(&s.script),

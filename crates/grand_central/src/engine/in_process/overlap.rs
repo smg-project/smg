@@ -27,6 +27,7 @@ use smg_worker::identity::basic::Worker;
 use smg_worker::UNKNOWN_MODEL_ID;
 
 use self::list_rows::{ListRows, RowsByAddress, RowsById};
+use super::peer_groups::PeerGroups;
 #[cfg(test)]
 use crate::tracking::prefix_predictor::tests::note_walk_steps;
 use crate::{
@@ -61,7 +62,7 @@ const TABLE_STANDS_MICROS: u64 = 1_000_000;
 
 /// The index numbers a table maps. An index hands numbers out from zero and
 /// takes them back, so a number at or past this one is read as not indexed.
-const NUMBERS: usize = 1 << 16;
+pub(super) const NUMBERS: usize = 1 << 16;
 
 const HOLDERS_STREAM: u64 = 0x3c6e_f372_fe94_f82b;
 
@@ -84,6 +85,11 @@ pub trait CacheIndex: Send + Sync {
     /// `None` while it holds no place for it; the place is made ahead of the first block, so a
     /// number says nothing of what was heard.
     fn worker_number(&self, address: &str) -> Option<u32>;
+
+    /// Which of its workers read from each other. A host that keeps the default names no peer.
+    fn peers(&self) -> Option<&PeerGroups> {
+        None
+    }
 
     /// A lookup it changed under names nobody, so a number never names its former worker.
     fn numbers_reused(&self) -> u64 {
@@ -487,6 +493,10 @@ impl Affinity {
     #[cfg(feature = "follower")]
     pub(super) fn set_asks_controller(&self) {
         self.mode.fetch_or(Self::ASKS_CONTROLLER, Ordering::Release);
+    }
+
+    pub(super) fn index(&self, model: &str) -> Option<Arc<dyn CacheIndex>> {
+        self.indexes.get()?.index(model)
     }
 
     #[inline]
@@ -1239,7 +1249,7 @@ fn rows_by_id(ids: &[WorkerId]) -> FxHashMap<WorkerId, u32> {
     ascending.iter().filter_map(found).collect()
 }
 
-fn set(mask: &mut [u64], at: usize) {
+pub(super) fn set(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
         *word |= 1 << (at % 64);
     }
@@ -1318,14 +1328,7 @@ impl Table {
         // The index is its workers' model's, by the id they registered
         // under: a request may name the model by another.
         let registered = first.model_id();
-        let mut named = None;
-        first.any_model(&mut |card| {
-            let id = card.id == model;
-            if id || (named.is_none() && card.matches(model)) {
-                named = Some(card.id.clone());
-            }
-            id
-        });
+        let named = first.canonical_model_id(model);
         let named = named.as_deref().unwrap_or(registered);
         table.canonical = (named != model).then(|| named.into());
         let settings = spec.index_for(named);
@@ -2434,7 +2437,7 @@ fn is_set(mask: &[u64], at: usize) -> bool {
         .is_some_and(|word| word & (1 << (at % 64)) != 0)
 }
 
-fn unset(mask: &mut [u64], at: usize) {
+pub(super) fn unset(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
         *word &= !(1 << (at % 64));
     }

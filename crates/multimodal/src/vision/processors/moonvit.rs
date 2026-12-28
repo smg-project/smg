@@ -1425,7 +1425,10 @@ mod tests {
         let image = DynamicImage::ImageRgb8(
             RgbImage::from_raw(28, 14, generated_bytes(28 * 14 * 3, 3)).unwrap(),
         );
-        let mut cases = vec![([0.2, 0.5, 0.48145466], [0.26862954, 0.5, 0.1])];
+        let mut cases = vec![
+            ([0.2, 0.5, 0.48145466], [0.26862954, 0.5, 0.1]),
+            ([0.5; 3], [1.0 / 255.0; 3]),
+        ];
         for mean in [0.2, 0.4, 0.5, 0.48145466] {
             for std in [0.1, 0.25, 0.5, 0.26862954] {
                 cases.push(([mean; 3], [std; 3]));

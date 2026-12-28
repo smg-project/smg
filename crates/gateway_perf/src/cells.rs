@@ -1,13 +1,13 @@
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -134,8 +134,57 @@ pub struct CellRecord {
     pub warnings: Vec<String>,
 }
 
-fn count(v: &Value, key: &str) -> u64 {
-    v.get(key).and_then(Value::as_u64).unwrap_or(0)
+pub(crate) const SUMMARY_COUNTERS: [&str; 5] = ["sent", "ok", "failed", "skipped", "unfinished"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SummaryCounters {
+    pub(crate) sent: u64,
+    pub(crate) ok: u64,
+    pub(crate) failed: u64,
+    pub(crate) skipped: u64,
+    pub(crate) unfinished: u64,
+    pub(crate) unreadable: Vec<&'static str>,
+}
+
+/// Reads the five client request counters strictly as unsigned integers, recording any missing
+/// or non-unsigned-integer key as unreadable in canonical order while defaulting its value to 0.
+pub(crate) fn read_summary_counters(summary: &Value) -> SummaryCounters {
+    let mut unreadable = Vec::new();
+    let mut read = |key: &'static str| -> u64 {
+        match summary.get(key).and_then(Value::as_u64) {
+            Some(n) => n,
+            None => {
+                unreadable.push(key);
+                0
+            }
+        }
+    };
+    let sent = read("sent");
+    let ok = read("ok");
+    let failed = read("failed");
+    let skipped = read("skipped");
+    let unfinished = read("unfinished");
+    SummaryCounters {
+        sent,
+        ok,
+        failed,
+        skipped,
+        unfinished,
+        unreadable,
+    }
+}
+
+pub(crate) fn unreadable_counters_message<S: AsRef<str>>(names: &[S]) -> Option<String> {
+    if names.is_empty() {
+        None
+    } else {
+        let joined = names
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("client summary counters unreadable ({joined})"))
+    }
 }
 
 fn number(v: &Value, path: &[&str]) -> Option<f64> {
@@ -157,6 +206,7 @@ pub struct ClientRun<'a> {
 }
 
 pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result<Value> {
+    let summary_path = run.out.join("summary.json");
     let mut cmd = if settings.bed.gen_cores.is_empty() {
         Command::new(&settings.bed.load_bin)
     } else {
@@ -187,7 +237,15 @@ pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result
         .args(run.spec.client)
         .args(run.extra)
         .arg("--out")
-        .arg(run.out.join("summary.json"));
+        .arg(&summary_path);
+    match fs::remove_file(&summary_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("removing earlier summary {}", summary_path.display()));
+        }
+    }
     let stdout = fs::File::create(run.out.join("client.out"))?;
     let stderr = fs::File::create(run.out.join("client.err"))?;
     let status = cmd
@@ -196,7 +254,6 @@ pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result
         .stderr(stderr)
         .status()?;
     let rc = i64::from(status.code().unwrap_or(-1));
-    let summary_path = run.out.join("summary.json");
     if !summary_path.exists() {
         bail!(
             "the client wrote no summary (rc {rc}); see {}",
@@ -275,7 +332,7 @@ fn measure_with(
         )?,
         None => {
             wait(Duration::from_secs(seconds));
-            json!({"sent": 0, "ok": 0, "failed": 0, "skipped": 0, "statuses": {}, "errors": {}})
+            json!({"sent": 0, "ok": 0, "failed": 0, "skipped": 0, "unfinished": 0, "statuses": {}, "errors": {}})
         }
     };
     wait(Duration::from_secs(1));
@@ -348,11 +405,12 @@ pub fn cell(
 
 fn fill_record(record: &mut CellRecord, loaded: bool, m: &Measured, gateway_log: &str) {
     let s = &m.summary;
-    record.sent = count(s, "sent");
-    record.ok = count(s, "ok");
-    record.failed = count(s, "failed");
-    record.skipped = count(s, "skipped");
-    record.unfinished = count(s, "unfinished");
+    let counters = read_summary_counters(s);
+    record.sent = counters.sent;
+    record.ok = counters.ok;
+    record.failed = counters.failed;
+    record.skipped = counters.skipped;
+    record.unfinished = counters.unfinished;
     record.statuses = s.get("statuses").cloned().unwrap_or_else(|| json!({}));
     record.errors = s.get("errors").cloned().unwrap_or_else(|| json!({}));
     record.achieved_rps = number(s, &["achieved_rps"]);
@@ -381,6 +439,11 @@ fn fill_record(record: &mut CellRecord, loaded: bool, m: &Measured, gateway_log:
             "{} requests cut off at the client's drain",
             record.unfinished
         ));
+    }
+    if loaded {
+        if let Some(msg) = unreadable_counters_message(&counters.unreadable) {
+            bad.push(msg);
+        }
     }
     if let Some(script) = &m.script {
         if loaded && script.misses > 0 {
@@ -736,8 +799,28 @@ pub fn soak_record(
         (key("peak_rss_mb_after_burst"), after_burst.hwm_mb()),
         (key("allocator_live_mb_after_last_window"), last.live_mb()),
     ]);
-    let failed: u64 = summaries.iter().map(|s| count(s, "failed")).sum();
-    let unfinished: u64 = summaries.iter().map(|s| count(s, "unfinished")).sum();
+    let mut sent = 0u64;
+    let mut ok = 0u64;
+    let mut failed = 0u64;
+    let mut unfinished = 0u64;
+    let mut unreadable_mask = [false; SUMMARY_COUNTERS.len()];
+    for summary in &summaries {
+        let counters = read_summary_counters(summary);
+        sent = sent.saturating_add(counters.sent);
+        ok = ok.saturating_add(counters.ok);
+        failed = failed.saturating_add(counters.failed);
+        unfinished = unfinished.saturating_add(counters.unfinished);
+        for (slot, name) in unreadable_mask.iter_mut().zip(SUMMARY_COUNTERS) {
+            if counters.unreadable.contains(&name) {
+                *slot = true;
+            }
+        }
+    }
+    let unreadable: Vec<&'static str> = SUMMARY_COUNTERS
+        .into_iter()
+        .zip(unreadable_mask)
+        .filter_map(|(name, missing)| missing.then_some(name))
+        .collect();
     let mut bad = Vec::new();
     if failed > 0 {
         bad.push(format!("{failed} failed requests"));
@@ -746,6 +829,9 @@ pub fn soak_record(
         bad.push(format!(
             "{unfinished} requests cut off at the client's drain"
         ));
+    }
+    if let Some(msg) = unreadable_counters_message(&unreadable) {
+        bad.push(msg);
     }
     if script.misses > 0 {
         bad.push(format!(
@@ -768,8 +854,8 @@ pub fn soak_record(
         loadavg_1: rows.last().map_or(0.0, |r| r.snap.loadavg),
         rows,
         values,
-        sent: summaries.iter().map(|s| count(s, "sent")).sum(),
-        ok: summaries.iter().map(|s| count(s, "ok")).sum(),
+        sent,
+        ok,
         failed,
         unfinished,
         client_rc: summaries
@@ -1028,6 +1114,15 @@ fn smoke_paths_run(
     bed: &Bed,
     paths: &[PathSpec],
 ) -> Result<Vec<(bool, ScriptCounts)>> {
+    smoke_paths_run_with(settings, bed, paths, |line| println!("{line}"))
+}
+
+fn smoke_paths_run_with(
+    settings: &Settings,
+    bed: &Bed,
+    paths: &[PathSpec],
+    mut emit: impl FnMut(&str),
+) -> Result<Vec<(bool, ScriptCounts)>> {
     let mut outcomes = Vec::with_capacity(paths.len());
     for spec in paths {
         let sdir = settings.out.join("smoke").join(spec.name);
@@ -1057,25 +1152,42 @@ fn smoke_paths_run(
             })
             .map(|l| l.chars().take(300).collect::<String>())
             .unwrap_or_default();
-        let ok = count(&summary, "ok") > 0
-            && count(&summary, "failed") == 0
+        let counters = read_summary_counters(&summary);
+        let ok = counters.unreadable.is_empty()
+            && counters.ok > 0
+            && counters.failed == 0
+            && counters.unfinished == 0
+            && counters.skipped == 0
             && counts.misses == 0
             && counts.unreadable == 0;
-        println!(
-            "{} {}: sent {}, ok {}, failed {}, statuses {}, frames/req {}, script hits {} misses {} unreadable {}",
+        let unfinished = if counters.unfinished > 0 {
+            format!(", unfinished {}", counters.unfinished)
+        } else {
+            String::new()
+        };
+        let skipped = if counters.skipped > 0 {
+            format!(", skipped {}", counters.skipped)
+        } else {
+            String::new()
+        };
+        let unreadable = unreadable_counters_message(&counters.unreadable)
+            .map(|msg| format!(", {msg}"))
+            .unwrap_or_default();
+        emit(&format!(
+            "{} {}: sent {}, ok {}, failed {}{unfinished}{skipped}, statuses {}, frames/req {}, script hits {} misses {} unreadable {}{unreadable}",
             if ok { "ok  " } else { "FAIL" },
             spec.name,
-            count(&summary, "sent"),
-            count(&summary, "ok"),
-            count(&summary, "failed"),
+            counters.sent,
+            counters.ok,
+            counters.failed,
             summary.get("statuses").map(Value::to_string).unwrap_or_default(),
             number(&summary, &["frames_per_request"]).map(crate::py_float).unwrap_or_else(|| "None".to_string()),
             counts.hits,
             counts.misses,
             counts.unreadable
-        );
+        ));
         if !first.is_empty() {
-            println!("     {first}");
+            emit(&format!("     {first}"));
         }
         outcomes.push((ok, counts));
     }
