@@ -1728,16 +1728,15 @@ struct RecoveryObserver {
 }
 
 impl WorkerReadinessObserver for RecoveryObserver {
-    /// Loads published facts only: routing reads call this, and a loss must start no pass. The
-    /// overloaded state hides a stall.
+    /// One load: routing reads call this. Only `Unavailable` is a loss for certain. A stale state
+    /// hides what a retired handle moved, and an open breaker or a stall reads like one, so the
+    /// pass that this starts may find nothing.
     fn on_readiness_changed(&self) {
-        let ready = self.runtime.upgrade().is_some_and(|runtime| {
-            matches!(
-                runtime.published_routing(),
-                PublishedRouting::Available | PublishedRouting::Overloaded
-            ) && runtime.stall_reason().is_none()
-        });
-        if ready && !self.recovery.seen.swap(true, SeqCst) {
+        let lost = self
+            .runtime
+            .upgrade()
+            .is_none_or(|runtime| runtime.published_routing() == PublishedRouting::Unavailable);
+        if !lost && !self.recovery.seen.swap(true, SeqCst) {
             defer_or_release(Box::new(WakeOnDrop(Arc::clone(&self.recovery.wake))));
         }
     }
@@ -2402,20 +2401,22 @@ impl Held {
         self.of.iter().all(closed)
     }
 
-    /// If the runtime read panics or finds none, this worker waits for the periodic sweep.
-    fn watch(&mut self, recovery: Option<&Arc<Recovery>>) {
+    /// A pass calls this before it reads the worker, so no recovery falls between the two. While
+    /// the runtime read panics or finds none, a recovery waits for the periodic sweep.
+    fn watch(&mut self, recovery: Option<&Arc<Recovery>>, payloads: &mut DeferredPayloads) {
         let Some(recovery) = recovery.filter(|_| self.recovery.is_none()) else {
             return;
         };
-        defer_contained(|| {
+        let read = || {
             #[cfg(test)]
             tests::run_the_join_step(true, &*self.worker);
-            self.recovery = self.worker.runtime_state().map(|runtime| {
-                runtime.register_readiness_observer(Arc::new(RecoveryObserver {
-                    runtime: Arc::downgrade(&runtime),
-                    recovery: Arc::clone(recovery),
-                }))
-            });
+            self.worker.runtime_state()
+        };
+        self.recovery = caught(read, payloads).flatten().map(|runtime| {
+            runtime.register_readiness_observer(Arc::new(RecoveryObserver {
+                runtime: Arc::downgrade(&runtime),
+                recovery: Arc::clone(recovery),
+            }))
         });
     }
 
@@ -3008,7 +3009,7 @@ enum Update<'a> {
     /// A named value aged out: restate those workers alone.
     Refresh,
     Sweep,
-    /// [`Update::Sweep`] ahead of its time: only closed workers are stepped.
+    /// [`Update::Sweep`] ahead of its time, see [`Admitted::recovered`].
     Recovery,
 }
 
@@ -3788,7 +3789,6 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            held.watch(self.recovery.get());
             if let Some(resumed) = held.join(load_limits, pool, key, wake, Some((workers, parked)))
             {
                 mark_dirty(dirty, key, held.ranks);
@@ -3894,8 +3894,9 @@ impl Admitted {
         swept
     }
 
-    /// The sweep's pass, early because a worker recovered. It steps closed workers only, so a
-    /// loss of readiness still waits for [`Self::swept`].
+    /// The sweep's pass, early because a worker may have recovered. It leaves an open worker to
+    /// [`Self::swept`], also one that is no longer ready, unless its value aged out or its last
+    /// report is unread.
     pub(crate) fn recovered(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
         self.whole_pass(Update::Recovery, clock, now)
     }
@@ -4181,7 +4182,6 @@ impl Admitted {
                         if woke {
                             **deferred_reopened = true;
                         }
-                        held.watch(self.recovery.get());
                         deferred_workers.push(old);
                         sync_unobservable(unobservable, *key, held);
                         if published.is_none() {
@@ -4318,11 +4318,17 @@ impl Admitted {
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
-                if early && !held.closed() {
+                let pend = !refresh && retry.contains_key(&key);
+                if is_sweep {
+                    held.watch(self.recovery.get(), payloads);
+                }
+                // Orders are woken after this pass, so it judges an open worker anew if a value
+                // aged out or its last report is unread.
+                let outdated = pend || held.due(now_micros);
+                if early && !outdated && !held.closed() {
                     through = through.min(old);
                     continue;
                 }
-                let pend = !refresh && retry.contains_key(&key);
                 let retained = pend
                     .then(|| retry.get(&key).and_then(Option::as_ref).cloned())
                     .flatten()

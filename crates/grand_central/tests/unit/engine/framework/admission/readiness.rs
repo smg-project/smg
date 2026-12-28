@@ -6,6 +6,7 @@ use std::{
     future::Future,
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     pin::pin,
+    rc::Rc,
     sync::{
         atomic::{AtomicU8, AtomicUsize, Ordering::SeqCst},
         Arc,
@@ -23,7 +24,9 @@ use smg_worker::{
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
     model_card::ModelCard,
     runtime::StallReason,
-    test_support::{no_health_check, panicking_reads, ready_worker, PANIC_URL},
+    test_support::{
+        no_health_check, panicking_reads, ready_worker, without_runtime_state, PANIC_URL,
+    },
     worker::{NamedValue, WorkerStatus},
 };
 use tokio::sync::Notify;
@@ -83,6 +86,26 @@ fn sent(_: &mut Admitted) -> LoadLimitRule {
 
 fn queued(_: &mut Admitted) -> LoadLimitRule {
     load_limit(&[(QUEUED, 1.0)], 4.0, None)
+}
+
+fn in_flight(_: &mut Admitted) -> LoadLimitRule {
+    load_limit(&[(CostTerm::InFlight, 1.0)], 4.0, None)
+}
+
+/// An idle report for each worker, whose signal's value ends [`MAX_AGE`] behind the instant.
+fn held_loads(sampled: &[(&Arc<dyn Worker>, Instant)]) -> Arc<LoadSnapshot> {
+    let reports = sampled.iter().map(|&(worker, at)| {
+        let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+        (worker.url().to_owned(), report)
+    });
+    LoadSnapshot::from_loads_for_test(reports.collect())
 }
 
 impl Bed {
@@ -161,11 +184,12 @@ fn breaker_worker() -> Arc<BasicWorker> {
 }
 
 #[test]
-fn every_kind_of_recovery_tells_the_ticket_task_and_no_loss_does() {
+fn every_kind_of_recovery_tells_the_ticket_task_and_no_loss_closes_a_worker_early() {
     let worker = breaker_worker();
     let list: List = Arc::from([Arc::clone(&worker) as Arc<dyn Worker>]);
     let bed = bed(sent);
     bed.staffed(&list);
+    bed.swept(0);
 
     let status = |status| {
         let worker = Arc::clone(&worker);
@@ -201,8 +225,11 @@ fn every_kind_of_recovery_tells_the_ticket_task_and_no_loss_does() {
             let case = format!("{kind}, overloaded={overloaded}");
             at += 1;
             turn(true);
-            assert!(!bed.told(), "{case}: a loss starts no pass");
-            assert!(bed.open(&list[0]), "{case}: and closes nothing itself");
+            // The published state does not tell an open breaker or a stall from a stale mark.
+            let may_tell = ["breaker", "stall"].contains(kind);
+            assert!(!bed.told() || may_tell, "{case}: a loss starts no pass");
+            bed.recovered(at);
+            assert!(bed.open(&list[0]), "{case}: an early pass closes nothing");
             bed.swept(at);
             assert!(!bed.open(&list[0]), "{case}: the sweep closes it");
             assert!(!bed.told(), "{case}: nor does the sweep that closes it");
@@ -242,18 +269,7 @@ fn an_early_pass_keeps_an_open_workers_next_expiry() {
     let list: List = Arc::from([Arc::clone(&back), Arc::clone(&open)]);
     let bed = bed(|admitted| expiring_queued_rule(admitted, 4.0));
     // The open worker's value ages out first.
-    let reports = [(&back, bed.at(2)), (&open, bed.start)].map(|(worker, at)| {
-        let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
-        report.sampled_at = Some(at);
-        report.loads[0].values = vec![NamedValue {
-            name: "held".into(),
-            unit: "tokens".into(),
-            value: 0.0,
-            age_ms: None,
-        }];
-        (worker.url().to_owned(), report)
-    });
-    let loads = LoadSnapshot::from_loads_for_test(reports.into_iter().collect());
+    let loads = held_loads(&[(&back, bed.at(2)), (&open, bed.start)]);
     bed.staffed_as(MODEL, &list, Some(&loads), bed.at(2));
     back.set_status(WorkerStatus::NotReady);
     bed.swept(3);
@@ -264,6 +280,62 @@ fn an_early_pass_keeps_an_open_workers_next_expiry() {
         bed.admitted.valid_through.load(SeqCst),
         bed.clock.micros(bed.start + MAX_AGE),
         "the next request still checks the open worker's value in time"
+    );
+}
+
+#[test]
+fn an_early_pass_judges_an_open_worker_whose_value_is_due() {
+    let [back, due] = workers();
+    let list: List = Arc::from([Arc::clone(&back), Arc::clone(&due)]);
+    let bed = bed(|admitted| {
+        let mut rule = expiring_queued_rule(admitted, 4.0);
+        rule.terms.sent_requests = 1.0;
+        rule
+    });
+    let loads = held_loads(&[(&back, bed.at(2)), (&due, bed.start)]);
+    bed.staffed_as(MODEL, &list, Some(&loads), bed.at(2));
+    back.set_status(WorkerStatus::NotReady);
+    bed.swept(3);
+    back.set_status(WorkerStatus::Ready);
+    assert!(bed.open(&due));
+    let end = u32::try_from(MAX_AGE.as_secs()).expect("seconds");
+    bed.recovered(end + 1);
+    assert!(bed.open(&back));
+    assert!(
+        !bed.open(&due),
+        "no turn is handed out on a value that aged out"
+    );
+}
+
+#[test]
+fn an_early_pass_reads_an_open_workers_pending_report() {
+    let mask = Arc::new(AtomicU8::new(0));
+    let [back, inner] = workers();
+    let full = panicking_reads(inner, Arc::clone(&mask));
+    let list: List = Arc::from([Arc::clone(&back), Arc::clone(&full)]);
+    let bed = bed(queued);
+    let loads = |queued: i32, at: Instant| {
+        let reports = [(&back, 0), (&full, queued)].map(|(worker, queued)| {
+            let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+            report.sampled_at = Some(at);
+            (worker.url().to_owned(), report)
+        });
+        LoadSnapshot::from_loads_for_test(reports.into_iter().collect())
+    };
+    let (idle, busy) = (loads(0, bed.start), loads(9, bed.at(1)));
+    bed.staffed_as(MODEL, &list, Some(&idle), bed.start);
+    back.set_status(WorkerStatus::NotReady);
+    bed.swept(1);
+    mask.store(PANIC_URL, SeqCst);
+    assert_eq!(bed.admitted.reported(&busy, &bed.clock, bed.at(1)), 1);
+    mask.store(0, SeqCst);
+    assert!(bed.open(&full), "still judged by its idle report");
+    back.set_status(WorkerStatus::Ready);
+    bed.recovered(1);
+    assert!(bed.open(&back));
+    assert!(
+        !bed.open(&full),
+        "no turn is handed out on the report it replaced"
     );
 }
 
@@ -322,28 +394,29 @@ fn an_early_pass_retires_a_recovered_worker_that_no_live_list_names() {
 }
 
 #[test]
-fn an_early_pass_opens_nothing_for_a_join_that_panicked_before_its_list_was_recorded() {
+fn a_join_that_panicked_before_its_list_was_recorded_leaves_no_observer_and_no_room() {
     let [joined, fails] = workers();
     let list: List = Arc::from([Arc::clone(&joined), fails]);
-    let bed = bed(|_| load_limit(&[(CostTerm::InFlight, 1.0)], 4.0, None));
+    let bed = bed(in_flight);
     let unwound = {
-        // Two reads for each worker: the observer's, then the load limit's own.
         let reads = Cell::new(0);
         let _hook = on_join_runtime_state(move |_| {
             reads.set(reads.get() + 1);
-            if reads.get() == 4 {
+            if reads.get() == 2 {
                 panic_any("the second worker's load limit reads its runtime");
             }
         });
         catch_unwind(AssertUnwindSafe(|| bed.staffed(&list)))
     };
     assert!(unwound.is_err());
-    joined.set_status(WorkerStatus::NotReady);
-    joined.set_status(WorkerStatus::Ready);
-    assert!(bed.told(), "the first worker's observer outlives the join");
-    bed.recovered(1);
-    assert_eq!(bed.counted(), 0);
-    assert!(bed.admitted.kept.lock().workers.is_empty());
+    for _ in 0..2 {
+        joined.set_status(WorkerStatus::NotReady);
+        joined.set_status(WorkerStatus::Ready);
+        assert!(!bed.told());
+        bed.recovered(1);
+        assert_eq!(bed.counted(), 0);
+        assert!(bed.admitted.kept.lock().workers.is_empty());
+    }
 }
 
 #[test]
@@ -377,29 +450,79 @@ fn an_early_pass_reads_a_pending_report_before_it_opens_the_worker() {
 }
 
 #[test]
-fn a_runtime_read_that_panics_leaves_the_worker_to_the_sweep_until_the_next_list() {
+fn a_first_list_reads_a_runtime_only_for_a_limit_on_requests_in_flight() {
+    for (rule, own) in [(sent as fn(&mut Admitted) -> _, 0), (in_flight, 1)] {
+        let list: List = Arc::from(workers::<3>());
+        let bed = bed(rule);
+        let reads = Rc::new(Cell::new(0));
+        let counts = Rc::clone(&reads);
+        let _hook = on_join_runtime_state(move |_| counts.set(counts.get() + 1));
+        bed.staffed(&list);
+        assert_eq!(reads.take(), 3 * own, "a request attaches no observer");
+        bed.swept(1);
+        assert_eq!(reads.take(), 3, "the sweep attaches them");
+        bed.swept(2);
+        assert_eq!(reads.take(), 0);
+    }
+}
+
+#[test]
+fn a_runtime_read_that_panics_is_a_fault_and_is_tried_again_at_the_next_sweep() {
     let [worker] = workers();
     let list: List = Arc::from([Arc::clone(&worker)]);
     let bed = bed(sent);
+    bed.staffed(&list);
     {
         let _hook = on_join_runtime_state(|_| panic_any("a runtime read"));
-        bed.staffed(&list);
+        assert_eq!(bed.swept(1), 1);
+        assert_eq!(bed.swept(2), 1);
     }
-    assert!(bed.open(&worker), "the join is as without the read");
+    assert!(bed.open(&worker), "the pass judges the worker all the same");
     worker.set_status(WorkerStatus::NotReady);
-    bed.swept(1);
+    assert_eq!(bed.swept(3), 0);
+    worker.set_status(WorkerStatus::Ready);
+    assert!(bed.told());
+}
+
+#[test]
+fn a_worker_without_a_runtime_is_no_fault_and_waits_for_the_sweep() {
+    let [inner] = workers();
+    let worker = without_runtime_state(inner);
+    let list: List = Arc::from([Arc::clone(&worker)]);
+    let bed = bed(sent);
+    bed.staffed(&list);
+    worker.set_status(WorkerStatus::NotReady);
+    assert_eq!(bed.swept(1), 0);
     worker.set_status(WorkerStatus::Ready);
     assert!(!bed.told());
     assert!(!bed.open(&worker));
-    bed.swept(2);
+    assert_eq!(bed.swept(2), 0);
     assert!(bed.open(&worker));
+}
 
-    let again: List = Arc::from([Arc::clone(&worker)]);
-    bed.staffed_as(MODEL, &again, None, bed.at(2));
-    worker.set_status(WorkerStatus::NotReady);
-    bed.swept(3);
-    worker.set_status(WorkerStatus::Ready);
-    assert!(bed.told(), "the next list attached the observer");
+#[test]
+fn a_recovery_through_a_retired_handle_is_told_at_each_step() {
+    let [retired, current] = [(); 2].map(|()| breaker_worker());
+    assert!(current.inherit_shared_state_from(retired.as_ref()));
+    retired.abort_background_tasks();
+    let list: List = Arc::from([current as Arc<dyn Worker>]);
+    let bed = bed(sent);
+    bed.staffed(&list);
+    bed.swept(1);
+    retired.set_status(WorkerStatus::NotReady);
+    assert!(retired.set_stall(Some(StallReason::Unreachable)));
+    bed.told();
+    bed.swept(2);
+    assert!(!bed.open(&list[0]));
+
+    retired.set_status(WorkerStatus::Ready);
+    assert!(bed.told(), "the state is stale, so it may be a recovery");
+    bed.recovered(2);
+    assert!(!bed.open(&list[0]), "it is still stalled");
+    assert!(retired.set_stall(None));
+    assert!(bed.told(), "the pass cleared the stale mark");
+    bed.recovered(2);
+    assert!(bed.open(&list[0]));
 }
 
 #[test]
@@ -417,7 +540,7 @@ fn a_replacement_whose_runtime_read_panics_fails_neither_the_sweep_nor_another_m
         {
             let _hook = on_join_runtime_state(|_| panic_any("a runtime read"));
             if by_sweep {
-                assert_eq!(bed.swept(1), 0);
+                assert_eq!(bed.swept(1), 1, "the observer's read is a fault of its own");
             } else {
                 bed.staffed_as("other", &other, None, bed.at(1));
             }

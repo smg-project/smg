@@ -1045,9 +1045,9 @@ impl InProcess {
     pub(super) fn admitted_recovered(&self, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            let (_deferred, faults) = admitted.recovered(&self.clock, now);
+            let (deferred, faults) = admitted.recovered(&self.clock, now);
             self.note_upkeep(faults);
-            self.tickets.reported(&*document, now);
+            deferred.finish(|| self.tickets.reported(&*document, now));
         }
     }
 

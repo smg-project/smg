@@ -1,9 +1,11 @@
 //! The ticket task runs the sweep's pass early when a worker is ready again.
 
 use std::{
+    cell::Cell,
     future::Future,
     panic::panic_any,
     pin::pin,
+    rc::Rc,
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -19,7 +21,10 @@ use crate::{
     engine::{
         decision::Decision,
         framework::admission::on_rebind,
-        in_process::{tickets::tests::take_wake, WorkerLists},
+        in_process::{
+            tickets::tests::{at_the_file, take_wake},
+            WorkerLists,
+        },
         PlaceRequest, Ticket, Turn, Unplaced,
     },
     stages::registry::StageRegistry,
@@ -200,4 +205,45 @@ fn a_sweep_takes_the_recovery_that_it_covers() {
         !engine.recovery.take(),
         "the next recovery wakes the task again"
     );
+}
+
+fn count_order_wakes(count: &Rc<Cell<usize>>) {
+    let count = Rc::clone(count);
+    at_the_file(move || {
+        count.set(count.get() + 1);
+        count_order_wakes(&count);
+    });
+}
+
+#[test]
+fn an_early_pass_wakes_every_order_only_if_it_opened_a_worker() {
+    let (lost, full) = (ready_worker(&url(0), MODEL), ready_worker(&url(1), MODEL));
+    let list = PublishedList::new(Arc::from([Arc::clone(&lost), Arc::clone(&full)]));
+    let engine = leaked(one_request(2));
+    drop(
+        engine
+            .place(&asks(MODEL, &list, None))
+            .expect("an idle pool"),
+    );
+    let start = Instant::now();
+    lost.set_status(WorkerStatus::NotReady);
+    engine.upkeep(start + Duration::from_secs(1));
+    let _taken = engine
+        .place(&asks(MODEL, &list, None))
+        .expect("one is idle");
+    let Err(Unplaced::Held(_ticket)) = engine.place(&asks(MODEL, &list, None)) else {
+        panic!("the pool is full");
+    };
+    let wakes = Rc::new(Cell::new(0));
+    count_order_wakes(&wakes);
+    engine.wake_tickets(start + Duration::from_secs(1));
+    let deferred = wakes.take();
+    assert!(full.set_stall(Some(StallReason::Unreachable)));
+    let wake = engine.ticket_wake();
+    assert!(take_wake(&wake), "a stall may be a stale state");
+    engine.wake_tickets(start + Duration::from_secs(1));
+    assert_eq!(wakes.take(), deferred, "the pass opened nothing");
+    lost.set_status(WorkerStatus::Ready);
+    engine.wake_tickets(start + Duration::from_secs(1));
+    assert!(wakes.take() > deferred);
 }
