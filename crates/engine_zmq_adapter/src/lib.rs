@@ -39,6 +39,8 @@ pub use engine_zmq_client::{
     },
     EngineCount,
 };
+#[cfg(feature = "test-util")]
+pub use engine_zmq_client::{with_bind_observer, BindObserver};
 pub use eos::{fold_tokenizer_eos_backstop, EosTokenIds};
 pub use sglang::{
     cache_partition_fields_arg, to_sglang_response, SglangGenerateStream, SglangProfileStart,

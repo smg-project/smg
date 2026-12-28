@@ -145,6 +145,28 @@ fn startup_states_read() -> usize {
     STARTUP_STATES_READ.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, feature = "test-util"))]
+pub type BindObserver = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(any(test, feature = "test-util"))]
+tokio::task_local! {
+    static BIND_OBSERVER: BindObserver;
+}
+
+/// Run `fut` with `observer` notified right after each local ZMQ socket bind on this task.
+#[cfg(any(test, feature = "test-util"))]
+pub async fn with_bind_observer<F: std::future::Future>(
+    observer: BindObserver,
+    fut: F,
+) -> F::Output {
+    BIND_OBSERVER.scope(observer, fut).await
+}
+
+#[cfg(any(test, feature = "test-util"))]
+fn notify_bound(endpoint: &str) {
+    let _ = BIND_OBSERVER.try_with(|obs| obs(endpoint));
+}
+
 impl EngineStartupState {
     fn is_ready_received(&self) -> bool {
         #[cfg(test)]
@@ -241,7 +263,11 @@ pub async fn connect_handshake(
     let payload = Bytes::from(encode_msgpack(&init_message)?);
 
     let mut handshake_socket = RouterSocket::new();
-    handshake_socket.bind(handshake_address).await?;
+    let handshake_bound = handshake_socket.bind(handshake_address).await?;
+    #[cfg(any(test, feature = "test-util"))]
+    notify_bound(&handshake_bound.to_string());
+    #[cfg(not(any(test, feature = "test-util")))]
+    let _ = handshake_bound;
 
     let mut engines: BTreeMap<EngineId, EngineStartupState> = BTreeMap::new();
     let mut ready_owed = 0_usize;
@@ -362,9 +388,13 @@ async fn bind_local_sockets(
 ) -> Result<(String, RouterSocket, String, PullSocket)> {
     let mut input_socket = RouterSocket::new();
     let input_address = input_socket.bind(local_input_address).await?.to_string();
+    #[cfg(any(test, feature = "test-util"))]
+    notify_bound(&input_address);
 
     let mut output_socket = PullSocket::new();
     let output_address = output_socket.bind(local_output_address).await?.to_string();
+    #[cfg(any(test, feature = "test-util"))]
+    notify_bound(&output_address);
 
     Ok((input_address, input_socket, output_address, output_socket))
 }
@@ -1188,3 +1218,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod bind_observer_tests;
