@@ -70,17 +70,30 @@ type PendingReply = Result<Value, NativeCallError>;
 #[derive(Clone)]
 pub struct NativeEncoderLink {
     state: Arc<NativeState>,
-    commands: mpsc::Sender<(u64, ZmqMessage)>,
+    commands: mpsc::Sender<(CommandKind, ZmqMessage)>,
+}
+
+enum CommandKind {
+    Control,
+    Execute(u64),
+    Ping(u64),
 }
 
 struct PendingEntry {
     sender: oneshot::Sender<PendingReply>,
-    dispatched: bool,
+    dispatch_order: Option<u64>,
+}
+
+#[derive(Default)]
+struct PendingLedger {
+    entries: HashMap<u64, PendingEntry>,
+    next_dispatch_order: u64,
+    last_ping_dispatch: Option<(u64, u64)>,
 }
 
 struct NativeState {
     sequence: AtomicU64,
-    pending: Mutex<HashMap<u64, PendingEntry>>,
+    pending: Mutex<PendingLedger>,
     connected: AtomicBool,
     alive: AtomicBool,
     failed: AtomicBool,
@@ -102,8 +115,8 @@ struct PendingCall {
 
 impl Drop for PendingCall {
     fn drop(&mut self) {
-        if let Ok(mut pending) = self.state.pending.lock() {
-            pending.remove(&self.sequence);
+        if let Ok(mut ledger) = self.state.pending.lock() {
+            ledger.entries.remove(&self.sequence);
         }
     }
 }
@@ -182,14 +195,26 @@ impl NativeEncoderLink {
             reason = "server runtime owns the native IPC writer"
         )]
         tokio::spawn(async move {
-            while let Some((sequence, mut message)) = rx.recv().await {
+            while let Some((kind, mut message)) = rx.recv().await {
                 for attempt in 0..20 {
                     match commands.send(message).await {
                         Ok(()) => {
-                            if sequence != 0 {
-                                if let Ok(mut pending) = writer.pending.lock() {
-                                    if let Some(entry) = pending.get_mut(&sequence) {
-                                        entry.dispatched = true;
+                            match kind {
+                                CommandKind::Control => {}
+                                CommandKind::Execute(sequence) => {
+                                    if let Ok(mut ledger) = writer.pending.lock() {
+                                        ledger.next_dispatch_order += 1;
+                                        let order = ledger.next_dispatch_order;
+                                        if let Some(entry) = ledger.entries.get_mut(&sequence) {
+                                            entry.dispatch_order = Some(order);
+                                        }
+                                    }
+                                }
+                                CommandKind::Ping(sequence) => {
+                                    if let Ok(mut ledger) = writer.pending.lock() {
+                                        ledger.next_dispatch_order += 1;
+                                        let order = ledger.next_dispatch_order;
+                                        ledger.last_ping_dispatch = Some((sequence, order));
                                     }
                                 }
                             }
@@ -202,13 +227,15 @@ impl NativeEncoderLink {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                         Err(zeromq::ZmqError::ReturnToSender { .. }) => {
-                            if let Ok(mut pending) = writer.pending.lock() {
-                                if let Some(entry) = pending.remove(&sequence) {
-                                    let _ = entry.sender.send(Err(NativeCallError::NotSent(
-                                        Status::unavailable(
-                                            "native encoder IPC peer not connected",
-                                        ),
-                                    )));
+                            if let CommandKind::Execute(sequence) = kind {
+                                if let Ok(mut ledger) = writer.pending.lock() {
+                                    if let Some(entry) = ledger.entries.remove(&sequence) {
+                                        let _ = entry.sender.send(Err(NativeCallError::NotSent(
+                                            Status::unavailable(
+                                                "native encoder IPC peer not connected",
+                                            ),
+                                        )));
+                                    }
                                 }
                             }
                             break;
@@ -258,7 +285,9 @@ impl NativeEncoderLink {
                             Ok(ReceiveOutcome::Pong(seq)) => {
                                 if accept_pong(&mut sent_pings, seq) {
                                     last_reply = Instant::now();
-                                    pending_ping = None;
+                                    if pending_ping.is_some_and(|(ping_seq, _)| ping_seq == seq) {
+                                        pending_ping = None;
+                                    }
                                     if state.connected.load(Ordering::Acquire)
                                         && !state.failed.load(Ordering::Acquire)
                                         && !state.alive.swap(true, Ordering::AcqRel)
@@ -281,9 +310,9 @@ impl NativeEncoderLink {
                         )
                     ), if heartbeat_enabled => {
                         let reason = if let Some((ping_seq, _)) = pending_ping.take() {
-                            if state.has_dispatched_pending_before(ping_seq) {
-                                // Only a dispatched execute predating this ping can block it on
-                                // the FIFO command stream; newer executes must not mask a wedge.
+                            if state.has_dispatched_pending_before_ping(ping_seq) {
+                                // Only a dispatched execute sent ahead of this ping on the
+                                // single writer can block it; newer executes must not mask a wedge.
                                 last_reply = Instant::now();
                                 None
                             } else {
@@ -300,7 +329,7 @@ impl NativeEncoderLink {
                                 let frame = ZmqMessage::from(Bytes::from(format!(
                                     r#"{{"operation":"ping","sequence":{seq}}}"#
                                 )));
-                                sender.try_send((seq, frame))
+                                sender.try_send((CommandKind::Ping(seq), frame))
                             }) {
                                 Some(Ok(())) => {
                                     if sent_pings.len() == MAX_TRACKED_PINGS {
@@ -354,7 +383,7 @@ impl NativeEncoderLink {
         }
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self.state.pending.lock().map_err(|_| {
+            let mut ledger = self.state.pending.lock().map_err(|_| {
                 NativeCallError::NotSent(Status::internal("native reply ledger poisoned"))
             })?;
             if self.state.failed.load(Ordering::Acquire) {
@@ -362,11 +391,11 @@ impl NativeEncoderLink {
                     "native encoder connection failed",
                 )));
             }
-            pending.insert(
+            ledger.entries.insert(
                 sequence,
                 PendingEntry {
                     sender: tx,
-                    dispatched: false,
+                    dispatch_order: None,
                 },
             );
         }
@@ -374,7 +403,12 @@ impl NativeEncoderLink {
             state: self.state.clone(),
             sequence,
         };
-        if self.commands.send((sequence, message)).await.is_err() {
+        if self
+            .commands
+            .send((CommandKind::Execute(sequence), message))
+            .await
+            .is_err()
+        {
             self.state
                 .fail(Status::unavailable("native encoder command stream closed"));
             return Err(NativeCallError::NotSent(Status::unavailable(
@@ -422,14 +456,14 @@ impl NativeEncoderLink {
     /// `execute`, so its waiters wake.
     pub fn notify_forget(&self, rid: &str) {
         if let Some(frame) = self.control_frame("forget", rid) {
-            let _ = self.commands.try_send((0, frame));
+            let _ = self.commands.try_send((CommandKind::Control, frame));
         }
     }
 
     /// Enqueue a FIFO cancellation wakeup behind `execute` without waiting for a separate reply.
     async fn send_cancel(&self, rid: &str) {
         if let Some(frame) = self.control_frame("cancel", rid) {
-            let _ = self.commands.send((0, frame)).await;
+            let _ = self.commands.send((CommandKind::Control, frame)).await;
         }
     }
 }
@@ -446,15 +480,19 @@ impl NativeState {
     fn has_dispatched_pending(&self) -> bool {
         self.pending
             .lock()
-            .is_ok_and(|pending| pending.values().any(|entry| entry.dispatched))
+            .is_ok_and(|ledger| ledger.entries.values().any(|e| e.dispatch_order.is_some()))
     }
 
-    fn has_dispatched_pending_before(&self, seq: u64) -> bool {
-        self.pending.lock().is_ok_and(|pending| {
-            pending
-                .iter()
-                .any(|(&s, entry)| entry.dispatched && s < seq)
-        })
+    fn has_dispatched_pending_before_ping(&self, ping_seq: u64) -> bool {
+        self.pending
+            .lock()
+            .is_ok_and(|ledger| match ledger.last_ping_dispatch {
+                Some((seq, ping_order)) if seq == ping_seq => ledger
+                    .entries
+                    .values()
+                    .any(|e| e.dispatch_order.is_some_and(|order| order < ping_order)),
+                _ => ledger.entries.values().any(|e| e.dispatch_order.is_some()),
+            })
     }
 
     /// Decode one JSON reply frame from Python and resolve the matching pending waiter.
@@ -475,6 +513,7 @@ impl NativeState {
             .pending
             .lock()
             .map_err(|_| Status::internal("native reply ledger poisoned"))?
+            .entries
             .remove(&reply.sequence);
         if let Some(entry) = entry {
             let result = reply.error.map_or(Ok(reply.result), |error| {
@@ -504,8 +543,8 @@ impl NativeState {
 
     fn fail_closed(&self, error: Status) {
         self.failed.store(true, Ordering::Release);
-        if let Ok(mut pending) = self.pending.lock() {
-            for (_, entry) in pending.drain() {
+        if let Ok(mut ledger) = self.pending.lock() {
+            for (_, entry) in ledger.entries.drain() {
                 let _ = entry
                     .sender
                     .send(Err(NativeCallError::Ambiguous(error.clone())));

@@ -3400,7 +3400,7 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
 
     let hb = HeartbeatConfig {
         interval: Duration::from_millis(30),
-        timeout: Duration::from_millis(80),
+        timeout: Duration::from_millis(200),
     };
     let mut h =
         EncoderHarness::start_with_heartbeat(test_config(), true, CANCEL_RECEIPT_GRACE, None, hb)
@@ -3440,7 +3440,7 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
         .await;
     };
     let exec_seq = exec_cmd["sequence"].as_u64().unwrap();
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    tokio::time::sleep(Duration::from_millis(280)).await;
     assert!(
         h.runtime.ready(),
         "in-flight execute must suppress idle liveness NOT_SERVING flip"
@@ -3469,7 +3469,25 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
     let post_exec = recv_cmd(h.pull.as_mut().unwrap()).await;
     assert_eq!(post_exec["operation"], "execute");
     let post_exec_seq = post_exec["sequence"].as_u64().unwrap();
-    assert!(post_exec_seq > unanswered_ping["sequence"].as_u64().unwrap());
+    let unanswered_ping_seq = unanswered_ping["sequence"].as_u64().unwrap();
+    assert!(post_exec_seq > unanswered_ping_seq);
+    h.wait_for(|| h.runtime.native.state.has_dispatched_pending())
+        .await;
+    assert!(
+        h.runtime.ready(),
+        "runtime must still be ready when the post-ping execute is dispatched"
+    );
+    assert!(
+        h.runtime.native.state.has_dispatched_pending(),
+        "post-ping execute must already be dispatched before the ping deadline expires"
+    );
+    assert!(
+        !h.runtime
+            .native
+            .state
+            .has_dispatched_pending_before_ping(unanswered_ping_seq),
+        "execute dispatched after the ping must not be treated as predating it"
+    );
     h.wait_for(|| !h.runtime.ready()).await;
     assert!(
         !h.runtime.ready(),
@@ -3592,12 +3610,115 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
 }
 
 #[tokio::test]
+async fn writer_dispatch_order_handles_inverted_sequence_allocation() {
+    let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, None).await;
+    h.mark_ready().await;
+
+    // Inverted allocation vs enqueue order: execute obtains a higher sequence than ping yet
+    // enters the writer channel first and is dispatched ahead of ping.
+    let ping_seq = h.runtime.native.next_sequence();
+    let exec_seq = h.runtime.native.next_sequence();
+    assert!(exec_seq > ping_seq);
+    let exec_header = Bytes::from(
+        serde_json::to_vec(&json!({
+            "operation": "execute",
+            "rid": "inverted-order",
+            "sequence": exec_seq,
+        }))
+        .unwrap(),
+    );
+    let (pending_exec, _exec_rx) = h
+        .runtime
+        .native
+        .enqueue(exec_seq, exec_header, None)
+        .await
+        .expect("enqueue execute ahead of lower-seq ping");
+    h.runtime
+        .native
+        .commands
+        .send((
+            CommandKind::Ping(ping_seq),
+            ZmqMessage::from(Bytes::from(format!(
+                r#"{{"operation":"ping","sequence":{ping_seq}}}"#
+            ))),
+        ))
+        .await
+        .unwrap();
+    let got_exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let got_ping = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(got_exec["sequence"].as_u64(), Some(exec_seq));
+    assert_eq!(got_ping["sequence"].as_u64(), Some(ping_seq));
+    h.wait_for(|| {
+        h.runtime
+            .native
+            .state
+            .pending
+            .lock()
+            .unwrap()
+            .last_ping_dispatch
+            .is_some_and(|(seq, _)| seq == ping_seq)
+    })
+    .await;
+    assert!(
+        h.runtime
+            .native
+            .state
+            .has_dispatched_pending_before_ping(ping_seq),
+        "higher-sequence execute dispatched ahead of lower-sequence ping must suppress timeout"
+    );
+    drop(pending_exec);
+
+    // Reverse inversion: execute obtains a lower sequence than ping2 yet is dispatched behind it.
+    let exec2_seq = h.runtime.native.next_sequence();
+    let ping2_seq = h.runtime.native.next_sequence();
+    assert!(exec2_seq < ping2_seq);
+    h.runtime
+        .native
+        .commands
+        .send((
+            CommandKind::Ping(ping2_seq),
+            ZmqMessage::from(Bytes::from(format!(
+                r#"{{"operation":"ping","sequence":{ping2_seq}}}"#
+            ))),
+        ))
+        .await
+        .unwrap();
+    let exec2_header = Bytes::from(
+        serde_json::to_vec(&json!({
+            "operation": "execute",
+            "rid": "post-ping-order",
+            "sequence": exec2_seq,
+        }))
+        .unwrap(),
+    );
+    let (_pending_exec2, _exec2_rx) = h
+        .runtime
+        .native
+        .enqueue(exec2_seq, exec2_header, None)
+        .await
+        .expect("enqueue execute behind ping");
+    let got_ping2 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let got_exec2 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(got_ping2["sequence"].as_u64(), Some(ping2_seq));
+    assert_eq!(got_exec2["sequence"].as_u64(), Some(exec2_seq));
+    h.wait_for(|| h.runtime.native.state.has_dispatched_pending())
+        .await;
+    assert!(
+        !h.runtime
+            .native
+            .state
+            .has_dispatched_pending_before_ping(ping2_seq),
+        "execute dispatched behind ping must not suppress ping timeout"
+    );
+}
+
+#[tokio::test]
 async fn overlapping_unsent_encodes_without_pull_peer_do_not_mask_idle_liveness() {
     let mut cfg = test_config();
     cfg.execution_capacity = 2;
     let hb = HeartbeatConfig {
         interval: Duration::from_millis(30),
-        timeout: Duration::from_millis(80),
+        timeout: Duration::from_millis(200),
     };
     // No PULL peer is connected, so every execute fails with NotSent (~95ms each).
     let mut h =
@@ -3640,7 +3761,7 @@ async fn overlapping_unsent_encodes_without_pull_peer_do_not_mask_idle_liveness(
             Instant::now() < deadline,
             "overlapping unsent encodes must not mask a disconnected encoder from idle liveness"
         );
-        let pending_len = h.runtime.native.state.pending.lock().unwrap().len();
+        let pending_len = h.runtime.native.state.pending.lock().unwrap().entries.len();
         if pending_len >= 2 {
             assert!(
                 !h.runtime.native.state.has_dispatched_pending(),
@@ -3649,7 +3770,17 @@ async fn overlapping_unsent_encodes_without_pull_peer_do_not_mask_idle_liveness(
             overlap_observed = true;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
-        if !h.runtime.ready() && !h.runtime.native.state.pending.lock().unwrap().is_empty() {
+        if !h.runtime.ready()
+            && !h
+                .runtime
+                .native
+                .state
+                .pending
+                .lock()
+                .unwrap()
+                .entries
+                .is_empty()
+        {
             dropped_while_pending = true;
         }
     }
