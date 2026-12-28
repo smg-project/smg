@@ -99,52 +99,6 @@ fn test_matched_tenants_across_cardinalities() {
     let mut printed = String::new();
     Tree::append_subtree(&tree.root, true, &mut printed);
     assert!(printed.contains("shared prefix node") && printed.contains("card-str-1"));
-
-    let rate_tree = Tree::new();
-    rate_tree.insert_text("stamp-rate-probe", "rate-tenant");
-    let node = Arc::clone(
-        rate_tree
-            .root
-            .children
-            .get(&'s')
-            .expect("rate node")
-            .value(),
-    );
-    let mut prev = node.tenant_last_access_time.get("rate-tenant").expect("ts");
-    let (mut sampled, mut skipped) = (0usize, 0usize);
-    for iter in 0..10_000 {
-        let before = EPOCH_COUNTER.load(Ordering::Relaxed);
-        let _ = rate_tree.match_prefix_with_counts("stamp-rate-probe");
-        let after = EPOCH_COUNTER.load(Ordering::Relaxed);
-        let now = node.tenant_last_access_time.get("rate-tenant").expect("ts");
-        if now != prev {
-            assert_eq!(
-                now & 0x7,
-                0,
-                "sampled touch wrote non-multiple-of-8 epoch {now}"
-            );
-        }
-        if after == before + 1 {
-            if before & 0x7 == 0 {
-                assert_eq!(now, before);
-                sampled += 1;
-            } else {
-                assert_eq!(now, prev);
-                skipped += 1;
-            }
-            if sampled > 0 && skipped > 0 {
-                break;
-            }
-        }
-        prev = now;
-        if iter & 0x3f == 0x3f {
-            thread::yield_now();
-        }
-    }
-    assert!(
-        sampled > 0 && skipped > 0,
-        "expected both sampled and skipped uncontended draws, got sampled={sampled} skipped={skipped}"
-    );
 }
 
 #[test]
@@ -232,7 +186,7 @@ fn test_from_snapshot_preserves_epochs_and_local_writes_overwrite_them() {
 }
 
 #[test]
-fn test_merge_snapshot_compares_raw_oversized_and_ordinary_epochs() {
+fn test_merge_snapshot_drops_a_corrupt_root_epoch_and_compares_epochs_ahead_of_the_clock() {
     let local_snap = TreeSnapshot {
         nodes: vec![
             SnapshotNode {
@@ -280,7 +234,7 @@ fn test_merge_snapshot_compares_raw_oversized_and_ordinary_epochs() {
     assert_eq!(local.prefix_match_tenant("bravo", "t1"), "bravo");
 
     let ahead = EPOCH_COUNTER.load(Ordering::Relaxed) + 100_000;
-    let oversized = Tree::from_snapshot(&TreeSnapshot {
+    let ahead_tree = Tree::from_snapshot(&TreeSnapshot {
         nodes: vec![
             SnapshotNode {
                 edge: String::new(),
@@ -299,7 +253,7 @@ fn test_merge_snapshot_compares_raw_oversized_and_ordinary_epochs() {
             },
         ],
     });
-    oversized.merge_snapshot(&TreeSnapshot {
+    ahead_tree.merge_snapshot(&TreeSnapshot {
         nodes: vec![
             SnapshotNode {
                 edge: String::new(),
@@ -313,13 +267,13 @@ fn test_merge_snapshot_compares_raw_oversized_and_ordinary_epochs() {
             },
         ],
     });
-    let oa = Arc::clone(oversized.root.children.get(&'a').expect("a").value());
-    let ob = Arc::clone(oversized.root.children.get(&'b').expect("b").value());
+    let oa = Arc::clone(ahead_tree.root.children.get(&'a').expect("a").value());
+    let ob = Arc::clone(ahead_tree.root.children.get(&'b').expect("b").value());
     assert_eq!(oa.tenant_last_access_time.get("t1"), Some(ahead));
     assert_eq!(ob.tenant_last_access_time.get("t1"), Some(ahead - 1));
-    oversized.evict_tenant_by_size(1 + NODE_WEIGHT);
-    assert_eq!(oversized.prefix_match_tenant("a", "t1"), "a");
-    assert_eq!(oversized.prefix_match_tenant("b", "t1"), "");
+    ahead_tree.evict_tenant_by_size(1 + NODE_WEIGHT);
+    assert_eq!(ahead_tree.prefix_match_tenant("a", "t1"), "a");
+    assert_eq!(ahead_tree.prefix_match_tenant("b", "t1"), "");
 }
 
 #[test]

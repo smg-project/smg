@@ -222,7 +222,6 @@ fn eviction_order_matches_a_plain_model() {
     let restored = |epoch| if epoch > MAX_CREDIBLE_EPOCH { 0 } else { epoch };
     let names: Vec<String> = ('a'..='j').map(|c| format!("{c}-leaf")).collect();
 
-    // 100 fixed seeds of 2,000 steps each.
     for seed in 0..100u64 {
         let mut rng = seed ^ 0xA5A5_5A5A_1234_5678;
         let now = clock();

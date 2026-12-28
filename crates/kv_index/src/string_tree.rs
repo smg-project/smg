@@ -272,6 +272,14 @@ fn credible_epoch(epoch: u64, clock: u64) -> u64 {
     }
 }
 
+/// Moves the clock past `newest` in a step of 8 or a multiple: matches sample 1 epoch in 8, and a
+/// restore must not shift which of them that is.
+fn move_clock_past(newest: u64) {
+    let _ = EPOCH_COUNTER.try_update(Ordering::Relaxed, Ordering::Relaxed, |clock| {
+        (clock <= newest).then(|| newest + 8 - (newest - clock) % 8)
+    });
+}
+
 /// Shared prefix-extension guard serialized against [`EvictGuard`].
 struct ExtendGuard<'a>(&'a AtomicU32);
 impl<'a> ExtendGuard<'a> {
@@ -2279,13 +2287,7 @@ fn snapshot_tenant_map(node: &NodeRef) -> TenantHashMap<u64> {
 }
 
 fn snapshot_tenants(node: &NodeRef) -> Vec<(TenantId, u64)> {
-    let mut tenants: Vec<(TenantId, u64)> = node
-        .tenant_last_access_time
-        .iter()
-        .map(|entry| (Arc::clone(entry.key()), *entry.value()))
-        .collect();
-    tenants.sort_by(|a, b| a.0.cmp(&b.0));
-    tenants
+    node.tenant_last_access_time.snapshot_sorted()
 }
 
 fn collect_sorted_children(node: &NodeRef) -> Vec<NodeRef> {
@@ -2361,8 +2363,7 @@ impl Tree {
             }
         }
 
-        let newest = newest.unwrap_or_else(|| tree.newest_epoch());
-        EPOCH_COUNTER.fetch_max(newest + 1, Ordering::Relaxed);
+        move_clock_past(newest.unwrap_or_else(|| tree.newest_epoch()));
         tree
     }
 

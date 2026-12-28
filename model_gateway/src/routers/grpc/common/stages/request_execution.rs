@@ -226,6 +226,9 @@ fn pd_side_labels(workers: &WorkerSelection) -> (&'static str, &'static str) {
     }
 }
 
+/// Past this, a batch starts no further lookup of a peer: a name is advice, and the send waits.
+const PEER_LOOKUPS: Duration = Duration::from_millis(1);
+
 #[expect(
     clippy::manual_async_fn,
     reason = "an inline mark on an async fn stops at the function that makes the future; on the async block it reaches the body"
@@ -330,6 +333,9 @@ pub(crate) fn execute_plan<'a>(
             ctx.sticky_key.as_deref(),
             grouped_dp_sticky,
         );
+        let namespace = ctx.routing.cache_namespace;
+        let plan = &mut execution_plan;
+        selection.name_peers(plan, workers, &ctx.model_id, namespace, PEER_LOOKUPS);
         // The Prefill admission slot worker selection took for this attempt. It
         // is released when the Prefill phase ends, not with the load guards.
         let prefill_guard = ctx.pd_prefill_guard.take();
@@ -2042,6 +2048,8 @@ fn parallel_pd_requests(
     let mut prefill_request = proto_request;
     let mut decode_request = prefill_request.clone_without_mm_pixels_or_prepared_prompt();
     decode_request.clear_encode_bootstrap_info();
+    // A decode engine takes the prompt from its prefill and reads from no peer.
+    decode_request.set_peer_source(None);
     if let Some(rank) = workers.prefill_worker().and_then(|w| w.dp_rank()) {
         prefill_request.set_data_parallel_rank(rank as i32);
     }
@@ -3426,6 +3434,22 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_pairs_prefill_alone_is_told_the_peer_to_read_from() {
+        let source = smg_grand_central::engine::PeerSource::new("10.0.0.2:7100".into(), 2048);
+        let mut request = tokenspeed_request(1, None);
+        assert!(request.set_peer_source(Some(source)));
+        let (prefill, decode) = parallel_pd_requests(request, &tokenspeed_pair());
+        let holder = |request| match request {
+            ProtoGenerateRequest::TokenSpeed(request) => {
+                request.peer_prefix_hint.map(|hint| hint.holder)
+            }
+            _ => panic!("expected TokenSpeed requests"),
+        };
+        assert_eq!(holder(prefill).as_deref(), Some("10.0.0.2:7100"));
+        assert_eq!(holder(decode), None);
     }
 
     #[test]

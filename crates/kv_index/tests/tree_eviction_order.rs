@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, MutexGuard,
+        mpsc, Arc, Mutex, MutexGuard,
     },
     thread,
 };
@@ -33,13 +33,6 @@ fn lock_unpoisoned(lock: &'static Mutex<()>) -> MutexGuard<'static, ()> {
 
 fn token_page(start: u32, page_size: usize) -> Vec<u32> {
     (start..start + page_size as u32).collect()
-}
-
-/// The epoch that the next touch of a string tree draws.
-fn string_clock() -> u64 {
-    let probe = Tree::new();
-    probe.insert_text("probe", "t1");
-    probe.snapshot().nodes[1].tenants[0].1 + 1
 }
 
 fn live_token_paths(tree: &TokenTree, tenant: &str) -> Vec<Vec<u32>> {
@@ -1689,17 +1682,42 @@ fn string_tree_match_prefix_with_counts_samples_every_eighth_epoch() {
             .expect("rate-tenant entry")
             .1
     };
-    let mut prev = ts_of();
-    let mut refreshed = 0usize;
-    for _ in 0..(8 * STRING_MATCH_SAMPLE_PERIOD) {
+    let init_ts = ts_of();
+    let mut prev = init_ts;
+    for step in 0..(8 * STRING_MATCH_SAMPLE_PERIOD) {
+        let drawn = init_ts + 1 + step as u64;
         let _ = tree.match_prefix_with_counts("stamp-rate-probe");
         let now = ts_of();
-        if now != prev {
-            refreshed += 1;
+        if drawn & 0x7 == 0 {
+            assert_eq!(
+                now, drawn,
+                "sampled touch did not store drawn multiple-of-8 epoch {drawn}"
+            );
             prev = now;
+        } else {
+            assert_eq!(now, prev, "unsampled touch modified stamp on epoch {drawn}");
         }
     }
-    assert_eq!(refreshed, 8);
+
+    // A sampled lookup must also lower a far-future imported timestamp.
+    let snapshot = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", 1)], 2),
+            snap_node("alpha", &[("t1", u64::MAX)], 0),
+            snap_node("bravo", &[("t1", u64::MAX - 1)], 0),
+        ],
+    };
+    let restored = Tree::from_snapshot(&snapshot);
+    let alpha_ts = || restored.snapshot().nodes[1].tenants[0].1;
+    let imported = alpha_ts();
+    for _ in 0..STRING_MATCH_SAMPLE_PERIOD {
+        let _ = restored.match_prefix_with_counts("alpha");
+    }
+    let stamp = alpha_ts();
+    assert!(
+        stamp != imported && stamp < u64::MAX - 1,
+        "sampled lookup left the imported stamp {imported} at {stamp}"
+    );
 }
 
 #[test]
@@ -1767,7 +1785,7 @@ fn string_tree_merge_snapshot_with_extreme_root_epoch_preserves_ordinary_lru() {
 fn string_tree_merge_snapshot_compares_epochs_ahead_of_the_clock_by_timestamp() {
     let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
     let one_leaf = 1 + STRING_NODE_WEIGHT;
-    let ahead = string_clock() + 100_000;
+    let ahead = 1 << 40;
 
     let local_snap = TreeSnapshot {
         nodes: vec![
@@ -1807,45 +1825,63 @@ fn string_tree_merge_snapshot_compares_epochs_ahead_of_the_clock_by_timestamp() 
     assert_eq!(promote_local.prefix_match_tenant("b", "t1"), "b");
 }
 
+/// The epoch that the next touch draws; asking draws the one before it.
+fn string_clock() -> u64 {
+    let probe = Tree::new();
+    probe.insert_text("probe", "t1");
+    probe.snapshot().nodes[1].tenants[0].1 + 1
+}
+
+/// The epoch that the next touch draws after a restore whose newest epoch is `newest`: the clock
+/// moves in steps of 8 until it is past it.
+fn clock_past(newest: u64, mut clock: u64) -> u64 {
+    while clock <= newest {
+        clock += 8;
+    }
+    clock
+}
+
 #[test]
-fn string_tree_restore_moves_the_clock_past_the_epochs_it_keeps_and_no_further() {
+fn string_tree_restore_moves_the_clock_just_past_the_epochs_it_keeps() {
     let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
     let before = string_clock();
-    let (near, far) = (before + 1_000, before + 1_000_000);
+    let (near, far) = (before + 1_003, before + 1_000_000);
     let restored = Tree::from_snapshot(&TreeSnapshot {
         nodes: vec![
             snap_node("", &[("t1", u64::MAX)], 5),
+            snap_node("0-near", &[("t1", near)], 0),
             snap_node("alpha", &[("t1", 3)], 1),
             snap_node("-leaf", &[("t1", far)], 0),
             snap_node("apple", &[("t1", 4)], 0),
             snap_node("bravo", &[("t1", far), ("t1", 5)], 0),
             snap_node("corrupt", &[("t1", u64::MAX)], 0),
-            snap_node("delta", &[("t1", near)], 0),
         ],
     });
     let kept = [
         ("", 0),
+        ("0-near", near),
         ("apple", 4),
         ("bravo", 5),
         ("corrupt", 0),
-        ("delta", near),
     ];
     let kept = kept.map(|(path, epoch)| (path.to_string(), vec![(tenant("t1"), epoch)]));
     assert_eq!(restored.iter_entries().collect::<Vec<_>>(), kept);
-    assert_eq!(restored.prefix_match_tenant("apple", "t1"), "apple");
-    let hit = &restored.snapshot().nodes[1];
-    assert_eq!((hit.edge.as_str(), hit.tenants[0].1), ("apple", near + 1));
+    assert_eq!(string_clock() - 1, clock_past(near, before));
 
-    let restored = Tree::from_snapshot(&TreeSnapshot {
-        nodes: vec![
-            snap_node("", &[("t1", 1)], 2),
-            snap_node("alpha", &[("t1", 3)], 0),
-            snap_node("bravo", &[("t1", far)], 0),
-        ],
-    });
-    assert_eq!(restored.prefix_match_tenant("alpha", "t1"), "alpha");
-    let hit = &restored.snapshot().nodes[1];
-    assert_eq!((hit.edge.as_str(), hit.tenants[0].1), ("alpha", far + 1));
+    for ahead in 0..=16 {
+        let before = string_clock();
+        let restored = Tree::from_snapshot(&TreeSnapshot {
+            nodes: vec![
+                snap_node("", &[("t1", 1)], 2),
+                snap_node("alpha", &[("t1", 3)], 0),
+                snap_node("bravo", &[("t1", before + ahead)], 0),
+            ],
+        });
+        assert_eq!(restored.prefix_match_tenant("alpha", "t1"), "alpha");
+        let hit = &restored.snapshot().nodes[1];
+        let expected = clock_past(before + ahead, before);
+        assert_eq!((hit.edge.as_str(), hit.tenants[0].1), ("alpha", expected));
+    }
 }
 
 #[test]
@@ -1856,27 +1892,106 @@ fn string_tree_restore_ignores_each_replaced_or_corrupt_epoch_alone() {
     // hide a fault in the other cases.
     let cases = [
         (
-            "a tenant listed twice",
+            "listed twice",
             vec![snap_node("a", &[("t1", far), ("t1", 0)], 0)],
         ),
         (
-            "a replaced subtree",
+            "replaced subtree",
             vec![
                 snap_node("ab", &[("t1", far)], 0),
                 snap_node("ac", &[("t1", 0)], 0),
             ],
         ),
-        (
-            "a corrupt epoch",
-            vec![snap_node("a", &[("t1", u64::MAX)], 0)],
-        ),
+        ("corrupt", vec![snap_node("a", &[("t1", u64::MAX)], 0)]),
     ];
     for (case, leaves) in cases {
+        // The epoch that stays comes first, so a restore that drops it with the other one shows.
         let before = string_clock();
-        let mut nodes = vec![snap_node("", &[("t1", 0)], leaves.len() as u32)];
+        let near = before + 100;
+        let mut nodes = vec![
+            snap_node("", &[("t1", 0)], leaves.len() as u32 + 1),
+            snap_node("0-near", &[("t1", near)], 0),
+        ];
         nodes.extend(leaves);
         let restored = Tree::from_snapshot(&TreeSnapshot { nodes });
-        assert_eq!(string_clock(), before + 1, "{case} moved the clock");
-        assert_eq!(restored.snapshot().nodes[1].tenants[0].1, 0, "{case}");
+        assert_eq!(string_clock() - 1, clock_past(near, before), "{case}");
+        assert_eq!(restored.snapshot().nodes[2].tenants[0].1, 0, "{case}");
+    }
+}
+
+/// Restores a snapshot of a bare root whose epoch is `newest`.
+fn restore_root(tree: &Tree, newest: u64) {
+    tree.merge_snapshot(&TreeSnapshot {
+        nodes: vec![snap_node("", &[("t1", newest)], 0)],
+    });
+}
+
+#[test]
+fn string_tree_matches_refresh_a_leaf_with_a_restore_of_another_thread_before_each() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    // A clock that steps to just past each restored epoch skips every match for 7 residues of 8.
+    for residue in 0..8 {
+        let tree = Tree::new();
+        tree.insert_text("a-hot", "t1");
+        tree.insert_text("b-cold", "t1");
+        let first = (string_clock() / 8 + 1) * 8 + residue;
+        let (restore, orders) = mpsc::channel();
+        let (restored, restores) = mpsc::channel();
+        thread::scope(|scope| {
+            let tree = &tree;
+            scope.spawn(move || {
+                for newest in orders {
+                    restore_root(tree, newest);
+                    restored.send(()).expect("matcher is gone");
+                }
+            });
+            for round in 0..8 {
+                restore.send(first + round * 24).expect("restorer is gone");
+                restores.recv().expect("no restore");
+                assert_eq!(tree.match_prefix_with_counts("a-hot").matched_char_count, 5);
+            }
+            drop(restore);
+        });
+        tree.evict_tenant_by_size(tree.total_char_size() - 1);
+        assert_eq!(
+            tree.prefix_match_tenant("a-hot", "t1"),
+            "a-hot",
+            "{residue}"
+        );
+        assert_eq!(tree.prefix_match_tenant("b-cold", "t1"), "", "{residue}");
+    }
+}
+
+#[test]
+fn string_tree_restores_racing_matches_keep_the_sample() {
+    const RESTORES: u64 = 400;
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    // Shifts add up, so one round in 8 could hide them.
+    for round in 0..8 {
+        let start = string_clock();
+        let matched: u64 = thread::scope(|scope| {
+            let restorer = Arc::new(scope.spawn(move || {
+                let tree = Tree::new();
+                (1..=RESTORES).for_each(|nth| restore_root(&tree, start + nth * 1_000_003));
+            }));
+            let matchers = [Arc::clone(&restorer), restorer].map(|restorer| {
+                scope.spawn(move || {
+                    let empty = Tree::new();
+                    let mut matched = 0;
+                    while !restorer.is_finished() {
+                        empty.match_prefix_with_counts("each match draws one epoch");
+                        matched += 1;
+                    }
+                    matched
+                })
+            });
+            matchers
+                .map(|matcher| matcher.join().expect("matcher"))
+                .iter()
+                .sum()
+        });
+        let moved = string_clock() - 1 - start;
+        assert!(moved > RESTORES * 1_000_003, "{round}: moved by {moved}");
+        assert_eq!(moved % 8, matched % 8, "{round}: the sample shifted");
     }
 }
