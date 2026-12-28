@@ -193,7 +193,7 @@ fn a_restate_that_lost_its_exchange_to_a_clear_judges_the_worker_again() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark and kept it, and a clear ran before its exchange.
     let mark = over_bit(0, 0);
-    member.restated(mark, mark);
+    member.restated(mark, mark, member.readiness_gen.load(SeqCst));
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,
@@ -214,7 +214,7 @@ fn a_restate_keeps_no_mark_that_a_clear_dropped_since_its_read() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark at 10; a release cleared it at 4 and picks raised it to 6.
     let mark = over_bit(0, 0);
-    member.restated(mark, mark);
+    member.restated(mark, mark, member.readiness_gen.load(SeqCst));
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,

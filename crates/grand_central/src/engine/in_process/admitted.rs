@@ -1042,6 +1042,23 @@ impl InProcess {
         admission::DeferredDrops::default()
     }
 
+    pub(super) fn admitted_readiness_wake(&self, document: &InForce, now: Instant) -> bool {
+        let Some(admitted) = document.spec.engine().admitted() else {
+            return false;
+        };
+        if !admitted.has_pending_readiness() {
+            return false;
+        }
+        let (refresh_woke, refresh_faults) = admitted.refresh(&self.clock, now);
+        let (ready_woke, ready_faults) = admitted.restated_readiness(&self.clock, now);
+        self.note_upkeep(refresh_faults + ready_faults);
+        if refresh_woke || ready_woke {
+            self.tickets.reported(document, now);
+            return true;
+        }
+        false
+    }
+
     /// Call once ahead of the first request and at each change of the count. The engine states the
     /// amounts anew at its next upkeep; until the one behind the first count, `auto` reads as 0.
     pub fn set_hosts(&self, hosts: NonZeroU32) {

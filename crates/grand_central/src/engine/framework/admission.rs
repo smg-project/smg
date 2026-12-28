@@ -23,8 +23,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{
+        LoadObserverGuard, ReadinessObserverGuard, WorkerLoadObserver, WorkerReadinessObserver,
+        WorkerRuntime,
+    },
 };
+use tokio::sync::Notify;
 
 use super::{
     contained,
@@ -35,8 +39,7 @@ use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
     engine::{
         records::{
-            object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
-            DecisionClock,
+            stated_rank, stated_ranks, stated_report, stated_role, stated_signals, DecisionClock,
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, SignalSource, WorkerId},
     },
@@ -1121,6 +1124,7 @@ pub(super) struct Since {
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    readiness_gen: AtomicU64,
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -1657,6 +1661,64 @@ impl WorkerLoadObserver for InFlightMemberObserver {
     }
 }
 
+/// Leaf queue of workers needing an off-path readiness restate (`kept -> judging -> keys`).
+#[derive(Debug, Default)]
+pub(super) struct PendingReadiness {
+    has: AtomicBool,
+    keys: Mutex<FxHashSet<Key>>,
+    wake: OnceLock<Arc<Notify>>,
+}
+
+impl PendingReadiness {
+    fn push(&self, key: Key) {
+        {
+            let mut keys = self.keys.lock();
+            keys.insert(key);
+            self.has.store(true, SeqCst);
+        }
+        if let Some(wake) = self.wake.get() {
+            wake.notify_one();
+        }
+    }
+
+    fn take(&self) -> FxHashSet<Key> {
+        if !self.has.load(SeqCst) {
+            return FxHashSet::default();
+        }
+        let mut keys = self.keys.lock();
+        self.has.store(false, SeqCst);
+        std::mem::take(&mut *keys)
+    }
+
+    fn clear(&self) {
+        if !self.has.load(SeqCst) {
+            return;
+        }
+        let mut keys = self.keys.lock();
+        keys.clear();
+        self.has.store(false, SeqCst);
+    }
+}
+
+#[derive(Debug)]
+struct ReadinessMemberObserver {
+    since: Weak<Since>,
+    key: Key,
+    pending: Arc<PendingReadiness>,
+}
+
+impl WorkerReadinessObserver for ReadinessMemberObserver {
+    fn on_readiness_changed(&self) {
+        let Some(since) = self.since.upgrade() else {
+            return;
+        };
+        since.readiness_gen.fetch_add(1, SeqCst);
+        if since.load.over.load(SeqCst) & (RETIRED | NOT_READY) == NOT_READY {
+            self.pending.push(self.key);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Member {
     load_limits: Arc<LoadLimits>,
@@ -1664,9 +1726,11 @@ struct Member {
     since: Arc<Since>,
     parts: Vec<Option<(f64, f64, f64, f64)>>,
     last_in_flight: i64,
+    ready_gen: u64,
     warned: u8,
     unobservable: bool,
     _observer: Option<LoadObserverGuard>,
+    _readiness_observer: Option<ReadinessObserverGuard>,
 }
 
 impl Drop for Member {
@@ -1797,9 +1861,15 @@ pub(super) fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayload
 
 fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<bool> {
     caught(
-        || object_stated(worker).0.routable_ignoring_overload(),
+        || worker.routing_state().eligible_ignoring_overload(),
         payloads,
     )
+}
+
+fn resolve_runtime(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> {
+    #[cfg(test)]
+    tests::run_the_join_step(true, worker);
+    worker.runtime_state()
 }
 
 fn park_due(held: &mut Held, now_micros: u64) -> u64 {
@@ -1828,6 +1898,7 @@ fn object(worker: &Arc<dyn Worker>) -> *const () {
 #[derive(Debug)]
 struct Held {
     worker: Arc<dyn Worker>,
+    runtime: Option<Arc<WorkerRuntime>>,
     /// Address this binding is filed under in `Kept::by_url`.
     filed: Box<str>,
     role: Role,
@@ -1850,10 +1921,17 @@ struct Held {
 
 impl Held {
     fn of(worker: &Arc<dyn Worker>) -> Self {
+        let mut held = Self::of_fields(worker);
+        held.runtime = resolve_runtime(&**worker);
+        held
+    }
+
+    fn of_fields(worker: &Arc<dyn Worker>) -> Self {
         let filed = worker.url();
         let spec = &worker.metadata().spec;
         Self {
             worker: Arc::clone(worker),
+            runtime: None,
             filed: Box::from(filed),
             role: stated_role(spec),
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
@@ -1948,7 +2026,7 @@ impl Held {
             Option<&LoadSnapshot>,
             Option<&LoadSnapshot>,
         ),
-        (clock, now, columns): (&DecisionClock, u64, &[SignalColumn]),
+        (clock, now, columns, pending): (&DecisionClock, u64, &[SignalColumn], &PendingReadiness),
         (force, check_ready, was_pending): (bool, bool, bool),
         (retry, cleared, payloads): (&mut RetryMap, &mut Vec<Key>, &mut DeferredPayloads),
     ) -> (u64, bool, bool) {
@@ -1968,7 +2046,7 @@ impl Held {
             let changed = read.unwrap_or(false)
                 || force
                 || (check_ready && self.readiness_changed(payloads)?);
-            self.refresh_until(key, now, columns, (changed, !read_ok), payloads)
+            self.refresh_until(key, now, columns, (changed, !read_ok), pending, payloads)
         })();
         let Some((until, woke)) = step else {
             retain_retry(retry, key, self, (!read_ok).then_some(given).flatten());
@@ -1992,8 +2070,12 @@ impl Held {
         (id, first): Key,
         now_micros: u64,
         (wake_sized, mut url_faulted): (bool, bool),
+        pending: &PendingReadiness,
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
+        for m in &mut self.of {
+            m.ready_gen = m.since.readiness_gen.load(SeqCst);
+        }
         let worker = &self.worker;
         let ready = worker_ready(&**worker, payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
@@ -2010,7 +2092,7 @@ impl Held {
             let Some(window) = caught(|| running_window(&**worker, report.as_ref()), payloads)
             else {
                 if !ready {
-                    self.mark_not_ready();
+                    self.mark_not_ready(Some(((id, first), pending)));
                 }
                 return None;
             };
@@ -2020,11 +2102,13 @@ impl Held {
         };
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
+        let mut raced_not_ready = false;
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
             let entries = &load_limits.hold.entries;
             let load = &since.load;
+            let ready_gen = member.ready_gen;
             let sized_pool = load_limits.sized_pool(pool);
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
@@ -2228,7 +2312,8 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let (mut cleared, mut gained) = since.restated(was, is);
+            let (mut cleared, mut gained, raced) = since.restated(was, is, ready_gen);
+            raced_not_ready |= raced;
             drop(judging);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
@@ -2281,17 +2366,30 @@ impl Held {
                 }
             }
         }
+        if raced_not_ready {
+            pending.push((id, first));
+        }
         Some(reopened_for_waiters)
     }
 
     #[cold]
-    fn mark_not_ready(&mut self) {
+    fn mark_not_ready(&mut self, race: Option<(Key, &PendingReadiness)>) {
+        let mut raced = false;
         for m in &mut self.of {
             m.parts.fill(None);
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+                if race.is_some() {
+                    raced |= m.since.readiness_gen.load(SeqCst) != m.ready_gen;
+                }
             }
+            if race.is_none() {
+                m._readiness_observer = None;
+            }
+        }
+        if let Some((key, pending)) = race.filter(|_| raced) {
+            pending.push(key);
         }
     }
 
@@ -2318,13 +2416,14 @@ impl Held {
         new: Self,
         key: Key,
         wake: Option<&InFlightWake>,
+        pending: &Arc<PendingReadiness>,
     ) -> (Arc<dyn Worker>, bool) {
         let old = std::mem::replace(self, new);
         let mut reopened = false;
         for member in old.of {
             reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
             member.since.gone();
-            let _ = self.join(&member.load_limits, member.pool, key, wake, None);
+            let _ = self.join(&member.load_limits, member.pool, key, wake, pending, None);
         }
         (old.worker, reopened)
     }
@@ -2365,16 +2464,14 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
+        pending: &Arc<PendingReadiness>,
         rejoin: Option<(&Workers, &ParkedMap)>,
     ) -> Option<Option<ParkedKey>> {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
             let reads_if = pool == 0 && load_limits.reads_in_flight();
-            #[cfg(test)]
-            tests::run_the_join_step(reads_if, &*self.worker);
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
-            let unobservable = reads_if && runtime.is_none();
+            let unobservable = reads_if && self.runtime.is_none();
             let resumed = self.resumed_parked(load_limits, pool, (id, first), unobservable, rejoin);
             let (since, resumed_key) = match resumed {
                 Some((since, pk)) => (since, Some(pk)),
@@ -2406,16 +2503,28 @@ impl Held {
                         unobservable,
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
+                        readiness_gen: AtomicU64::new(0),
                     });
                     (since, None)
                 }
             };
-            let observer = runtime.map(|runtime| {
-                let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
+            let observer = match self.runtime.as_ref() {
+                Some(runtime) if reads_if => {
+                    let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
+                        since: Arc::downgrade(&since),
+                        wake: wake.cloned(),
+                    });
+                    Some(runtime.register_load_observer(obs))
+                }
+                _ => None,
+            };
+            let readiness_observer = self.runtime.as_ref().map(|runtime| {
+                let obs: Arc<dyn WorkerReadinessObserver> = Arc::new(ReadinessMemberObserver {
                     since: Arc::downgrade(&since),
-                    wake: wake.cloned(),
+                    key: (id, first),
+                    pending: Arc::clone(pending),
                 });
-                runtime.register_load_observer(obs)
+                runtime.register_readiness_observer(obs)
             });
             if resumed_key.is_some() {
                 since.reactivate();
@@ -2433,9 +2542,11 @@ impl Held {
                 since,
                 parts: load_limits.no_parts(),
                 last_in_flight: 0,
+                ready_gen: 0,
                 warned: 0,
                 unobservable,
                 _observer: observer,
+                _readiness_observer: readiness_observer,
             });
             return Some(resumed_key);
         }
@@ -2764,27 +2875,24 @@ impl Drop for DeferredDrops {
     }
 }
 
-/// Rebinds `held` and returns the old worker to drop after the pass publishes.
+/// Rebinds `held` to `incoming` and returns the old worker to drop after the pass publishes.
+/// Callers build `incoming` first, so a panicking read leaves `held` and the index unchanged.
 fn rebind_held(
     held: &mut Held,
-    worker: &Arc<dyn Worker>,
+    mut incoming: Held,
     key: Key,
-    wake: Option<&InFlightWake>,
+    (wake, pending): (Option<&InFlightWake>, &Arc<PendingReadiness>),
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
 ) -> (Arc<dyn Worker>, bool) {
     let old_valid = held.valid_through;
-    // Build incoming before touching the index so a panicking read leaves both unchanged.
-    #[cfg(test)]
-    tests::run_the_rebind_step(worker);
-    let mut incoming = Held::of(worker);
     incoming.valid_through = 0;
     if held.filed != incoming.filed {
         unindex_url(by_url, &held.filed, key);
         index_url(by_url, &incoming.filed, key);
     }
     update_expiry(expiries, key, old_valid, 0);
-    held.stand_as(incoming, key, wake)
+    held.stand_as(incoming, key, wake, pending)
 }
 
 fn mark_dirty(dirty: &mut FxHashMap<Key, u16>, key: Key, ranks: u16) {
@@ -3071,6 +3179,8 @@ pub(crate) struct Admitted {
     turning: Mutex<()>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
+    /// Made on first use: a validated spec that never serves allocates none.
+    pending_readiness: OnceLock<Arc<PendingReadiness>>,
 }
 
 impl Drop for Admitted {
@@ -3114,6 +3224,7 @@ impl Admitted {
             turning: Mutex::default(),
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
+            pending_readiness: OnceLock::new(),
         }
     }
 
@@ -3135,6 +3246,18 @@ impl Admitted {
 
     pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {
         let _ = self.in_flight_wake.set(InFlightWake { id, wake });
+    }
+
+    fn pending_readiness(&self) -> &Arc<PendingReadiness> {
+        self.pending_readiness.get_or_init(Arc::default)
+    }
+
+    pub(crate) fn share_readiness_wake(&self, wake: Arc<Notify>) {
+        let _ = self.pending_readiness().wake.set(wake);
+    }
+
+    pub(crate) fn has_pending_readiness(&self) -> bool {
+        self.pending_readiness().has.load(SeqCst)
     }
 
     pub(crate) const fn sized(&self) -> bool {
@@ -3633,7 +3756,7 @@ impl Admitted {
         let listed = keys.zip(workers.iter());
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
-        let wake = self.in_flight_wake.get();
+        let (wake, pending) = (self.in_flight_wake.get(), self.pending_readiness());
         let mut resumed_parked = Vec::new();
         for ((_, key), worker) in members {
             let held = match held.entry(key) {
@@ -3643,8 +3766,12 @@ impl Admitted {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
                         // object; a sweep rebind reads `latest` if a snapshot is kept.
+                        #[cfg(test)]
+                        tests::run_the_rebind_step(worker);
+                        let incoming = Held::of(worker);
                         mark_dirty(dirty, key, held.ranks);
-                        let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
+                        let (old, woke) =
+                            rebind_held(held, incoming, key, (wake, pending), by_url, expiries);
                         retry.remove(&key);
                         if woke {
                             *reopened = true;
@@ -3660,8 +3787,14 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            if let Some(resumed) = held.join(load_limits, pool, key, wake, Some((workers, parked)))
-            {
+            if let Some(resumed) = held.join(
+                load_limits,
+                pool,
+                key,
+                wake,
+                pending,
+                Some((workers, parked)),
+            ) {
                 mark_dirty(dirty, key, held.ranks);
                 if let Some(pk) = resumed {
                     resumed_parked.push(pk);
@@ -3915,6 +4048,10 @@ impl Admitted {
             Update::Refresh => (None, None, false, None),
             Update::Sweep => (None, None, true, None),
         };
+        if is_sweep {
+            self.pending_readiness().clear();
+        }
+        let mut failed_rebinds = Vec::new();
         if let Some((deferred_workers, deferred_reopened, _)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
             let mut expired_lists: FxHashMap<(u64, usize, Key), Vec<WeakWorkers>> =
@@ -3995,12 +4132,25 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
+                        #[cfg(test)]
+                        tests::run_the_rebind_step(stands);
+                        let mut incoming = Held::of_fields(stands);
+                        incoming.runtime = if is_sweep {
+                            let Some(rt) = caught(|| resolve_runtime(&**stands), payloads) else {
+                                held.mark_not_ready(None);
+                                failed_rebinds.push(*key);
+                                continue;
+                            };
+                            rt
+                        } else {
+                            resolve_runtime(&**stands)
+                        };
                         mark_dirty(dirty, *key, held.ranks);
                         let (old, woke) = rebind_held(
                             held,
-                            stands,
+                            incoming,
                             *key,
-                            self.in_flight_wake.get(),
+                            (self.in_flight_wake.get(), self.pending_readiness()),
                             by_url,
                             expiries,
                         );
@@ -4066,7 +4216,12 @@ impl Admitted {
         } else {
             published.and_then(|loads| loads.changed_since(*last_cursor))
         };
-        let ctx = (clock, now_micros, &*self.columns);
+        let ctx = (
+            clock,
+            now_micros,
+            &*self.columns,
+            &**self.pending_readiness(),
+        );
         let mut cleared = Vec::new();
         let through = if let Some(changed_urls) = incremental {
             let mut pending = if retry.is_empty() {
@@ -4124,6 +4279,13 @@ impl Admitted {
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
+                if failed_rebinds.contains(&key) {
+                    keep_stale(&mut stale_gens, known, held);
+                    let keep = park_due(held, now_micros);
+                    update_expiry(expiries, key, old, keep);
+                    through = through.min(keep);
+                    continue;
+                }
                 let pend = !refresh && retry.contains_key(&key);
                 let retained = pend
                     .then(|| retry.get(&key).and_then(Option::as_ref).cloned())
@@ -4319,9 +4481,14 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                let Some((until, woke)) =
-                    held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
-                else {
+                let Some((until, woke)) = held.refresh_until(
+                    key,
+                    now_micros,
+                    &self.columns,
+                    (false, false),
+                    self.pending_readiness(),
+                    payloads,
+                ) else {
                     park_due(held, now_micros);
                     retry.entry(key).or_insert(None);
                     continue;
@@ -4404,7 +4571,13 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
+                    match held.restate(
+                        key,
+                        now_micros,
+                        (wake_sized, false),
+                        self.pending_readiness(),
+                        defer.sink(),
+                    ) {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
                             retry.entry(key).or_insert(None);
@@ -4418,6 +4591,65 @@ impl Admitted {
         drop(kept);
         drop(defer);
         (reopened_for_waiters | self.takes_owed(), faults)
+    }
+
+    /// Restate workers queued by [`ReadinessMemberObserver`] outside the request path.
+    #[inline(never)]
+    #[must_use]
+    pub(crate) fn restated_readiness(&self, clock: &DecisionClock, now: Instant) -> (bool, u64) {
+        let pending = self.pending_readiness();
+        let keys = pending.take();
+        if keys.is_empty() {
+            return (false, 0);
+        }
+        let now_micros = clock.micros(now);
+        let mut payloads = DeferredPayloads::default();
+        let mut defer = LoadDefer::enter(&mut payloads);
+        let mut kept = self.kept.lock();
+        let Kept {
+            known,
+            workers,
+            expiries,
+            retry,
+            ..
+        } = &mut *kept;
+        let mut reopened = false;
+        let mut touched = false;
+        for key in keys {
+            let Some(held) = workers.get_mut(&key) else {
+                continue;
+            };
+            touched = true;
+            let old = held.valid_through;
+            match held.restate_until(
+                key,
+                now_micros,
+                &self.columns,
+                (false, false),
+                pending,
+                defer.sink(),
+            ) {
+                Some((until, woke)) => {
+                    update_expiry(expiries, key, old, until);
+                    reopened |= woke;
+                }
+                None => {
+                    let keep = park_due(held, now_micros);
+                    update_expiry(expiries, key, old, keep);
+                    retry.entry(key).or_insert(None);
+                }
+            }
+        }
+        if touched {
+            self.latched(known, defer.sink());
+            self.valid_through
+                .store(next_live_expiry(workers, expiries), Release);
+        }
+        let woke = reopened | self.takes_owed();
+        let faults = defer.sink().faults;
+        drop(kept);
+        drop(defer);
+        (woke, faults)
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep
@@ -5027,7 +5259,7 @@ pub(crate) use tests::{
     at_the_room_step, clear_set_step,
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
-    on_set_step,
+    on_join_runtime_state, on_set_step,
 };
 
 #[cfg(test)]

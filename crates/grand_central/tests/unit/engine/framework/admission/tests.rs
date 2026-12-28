@@ -51,6 +51,7 @@ pub(super) mod look;
 mod measure;
 mod own_ceiling;
 mod ranks;
+mod readiness;
 mod restate_panics;
 mod shared;
 mod signals;
@@ -1256,6 +1257,7 @@ pub(crate) fn clear_set_step() {
 thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_ROOM_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_RESTATE_CAS: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_the_rejudge_step() {
@@ -1276,6 +1278,16 @@ pub(super) fn run_the_room_step() {
 
 pub(crate) fn at_the_room_step(step: impl FnOnce() + 'static) {
     AT_THE_ROOM_STEP.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_restate_cas_step() {
+    if let Some(step) = AT_THE_RESTATE_CAS.try_with(RefCell::take).ok().flatten() {
+        step();
+    }
+}
+
+pub(super) fn at_the_restate_cas(step: impl FnOnce() + 'static) {
+    AT_THE_RESTATE_CAS.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
@@ -3742,7 +3754,7 @@ pub(super) fn count_sender_probe() {
     SENDER_PROBES.with(|count| count.set(count.get() + 1));
 }
 
-struct JoinHookGuard;
+pub(crate) struct JoinHookGuard;
 
 impl Drop for JoinHookGuard {
     fn drop(&mut self) {
@@ -3750,7 +3762,7 @@ impl Drop for JoinHookGuard {
     }
 }
 
-fn on_join_runtime_state(step: impl Fn(&dyn Worker) + 'static) -> JoinHookGuard {
+pub(crate) fn on_join_runtime_state(step: impl Fn(&dyn Worker) + 'static) -> JoinHookGuard {
     AT_THE_JOIN.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
     JoinHookGuard
 }

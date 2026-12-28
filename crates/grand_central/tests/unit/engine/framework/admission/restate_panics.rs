@@ -264,6 +264,7 @@ async fn url_panic_in_read_still_restates_other_worker_and_publishes_latch() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn routing_state_and_status_panics_still_restate_other_worker_across_passes() {
     for panic_bit in [PANIC_ROUTING_STATE, PANIC_STATUS] {
+        let expected_faults = u64::from(panic_bit != PANIC_STATUS);
         for panicker in [0_usize, 1] {
             let other = 1 - panicker;
             let registry = Arc::new(WorkerRegistry::new());
@@ -343,8 +344,8 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             }
             masks[panicker].store(panic_bit, SeqCst);
 
-            // Publication pass (`Held::restate` -> `object_stated`).
-            assert_eq!(admitted.reported(&inc1, &clock, t1), 1);
+            // Publication pass (`Held::restate` -> `worker_ready`).
+            assert_eq!(admitted.reported(&inc1, &clock, t1), expected_faults);
             assert_eq!(
                 admitted
                     .verdicts(&load_limits, Some(-100))
@@ -355,10 +356,10 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             assert!(load_limits.open(), "latch must open on publication");
             assert_restating_even(&admitted, &load_limits, 0, &ids);
 
-            // Report-only sweep (`Held::readiness_changed` -> `object_stated`).
+            // Report-only sweep (`Held::readiness_changed` -> `worker_ready`).
             workers[other].set_status(WorkerStatus::NotReady);
             let t2 = t1 + Duration::from_secs(1);
-            assert_eq!(report_only.swept(&clock, t2).1, 1);
+            assert_eq!(report_only.swept(&clock, t2).1, expected_faults);
             let ro_other = report_only
                 .member_of(&ro_limits, 0, (ids[other], 0))
                 .expect("other member");
@@ -369,7 +370,7 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             );
             workers[other].set_status(WorkerStatus::Ready);
             let t3 = t2 + Duration::from_secs(1);
-            assert_eq!(report_only.swept(&clock, t3).1, 1);
+            assert_eq!(report_only.swept(&clock, t3).1, expected_faults);
             assert_eq!(
                 ro_other.load.over.load(SeqCst) & NOT_READY,
                 0,
@@ -401,14 +402,18 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             masks[panicker].store(panic_bit, SeqCst);
             assert_eq!(
                 admitted.reported(&post_exp, &clock, t_exp),
-                1,
-                "bit={panic_bit} panicker={panicker}: restate_expired panic must count one fault"
+                expected_faults,
+                "bit={panic_bit} panicker={panicker}: restate_expired fault count must match worker reads"
             );
             let mut counted = Vec::new();
             admitted.uses(|u| counted.push((u.used, u.workers)));
+            let expected_counted = if panic_bit == PANIC_STATUS {
+                [(0.0, 0)]
+            } else {
+                [(10.0, 1)]
+            };
             assert_eq!(
-                counted,
-                [(10.0, 1)],
+                counted, expected_counted,
                 "bit={panic_bit} panicker={panicker}: other worker's expired report must uncount in restate_expired"
             );
             assert_restating_even(&admitted, &load_limits, 0, &ids);
@@ -592,6 +597,7 @@ fn url_panic_in_missing_window_warning_still_restates_other_worker_and_publishes
 #[test]
 fn restate_panic_in_restated_of_still_restates_decode_and_publishes_latch() {
     for panic_bit in [PANIC_ROUTING_STATE, PANIC_STATUS, PANIC_METADATA] {
+        let expected_faults = u64::from(panic_bit != PANIC_STATUS);
         let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
         let prefill = panicking_worker(0, Some(2), Arc::clone(&masks[0]));
         let decode = panicking_worker(1, Some(2), Arc::clone(&masks[1]));
@@ -671,12 +677,21 @@ fn restate_panic_in_restated_of_still_restates_decode_and_publishes_latch() {
             admitted
                 .restated_of(&target, &clock, t1 + Duration::from_millis(50))
                 .1,
-            1,
-            "bit={panic_bit}: restated_of must count exactly one fault"
+            expected_faults,
+            "bit={panic_bit}: restated_of fault count must match worker reads"
         );
-        assert!(
+        let decode_member = admitted
+            .member_of(&load_limits, 1, (decode_ids[0], 0))
+            .expect("decode member");
+        assert_eq!(
+            decode_member.load.over.load(SeqCst) & NOT_READY,
+            0,
+            "bit={panic_bit}: restated_of must clear decode NOT_READY"
+        );
+        assert_eq!(
             load_limits.open(),
-            "bit={panic_bit}: restated_of must still restate decode and publish latch"
+            panic_bit != PANIC_STATUS,
+            "bit={panic_bit}: latch reflects decode recovery and prefill readiness"
         );
         assert_restating_even(&admitted, &load_limits, 0, &prefill_ids);
         assert_restating_even(&admitted, &load_limits, 1, &decode_ids);

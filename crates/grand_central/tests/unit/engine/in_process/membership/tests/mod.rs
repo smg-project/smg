@@ -49,6 +49,7 @@ use crate::{
 mod counts;
 pub(in crate::engine::in_process) mod fills;
 mod left;
+mod status;
 
 const MODEL: &str = "model-a";
 
