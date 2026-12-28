@@ -697,6 +697,16 @@ impl TokenSpeedHandshakes {
                 .all(|(engine, rank)| engine.ready_response.data_parallel_rank == rank)
             {
                 encoders = by_rank;
+            } else if encoders.len() > 1
+                && encoders
+                    .iter()
+                    .any(|engine| engine.engine_id.engine_index().is_none())
+            {
+                warn!(
+                    encoders = encoders.len(),
+                    "Encode rooms follow the encoders' connection order: their declared ranks are \
+                     not 0 to n-1, and an identity is not an engine index"
+                );
             }
             encoders
                 .into_iter()
@@ -2190,6 +2200,7 @@ pub(crate) mod tests {
 
         let a = || EngineId::from(b"enc-a");
         let b = || EngineId::from(b"enc-b");
+        let c = || EngineId::from(b"enc-c");
         let indexed = EngineId::from_engine_index;
         let encoders_of = |peers: Vec<(EngineId, u32)>, generates: Option<u32>| {
             let engine = |engine_id, rank, kind: &str| {
@@ -2209,6 +2220,11 @@ pub(crate) mod tests {
             TokenSpeedHandshakes::declared(&engines).encoders
         };
         assert_eq!(encoders_of(vec![(a(), 1), (b(), 0)], None), [b(), a()]);
+        assert_eq!(
+            encoders_of(vec![(a(), 1), (b(), 2), (c(), 0)], None),
+            [c(), a(), b()],
+            "a rotation, not a swap"
+        );
         assert_eq!(
             encoders_of(vec![(indexed(4), 1), (b(), 0)], None),
             [b(), indexed(4)],
