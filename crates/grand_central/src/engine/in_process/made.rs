@@ -71,6 +71,8 @@ pub(super) struct Made<'r, 'a> {
     pub(super) side_trees: bool,
     pub(super) turnless: [bool; 2],
     pub(super) key_from: Cell<KeyRead>,
+    /// Set while the request's ticket on file claims the estimate that the turn's word copies.
+    pub(super) claimed: Cell<bool>,
     /// The decode a pair's request names where the decision counts it behind its picked prefill
     /// ([`Call::named_decode`]); stated as [`Constraints::target_worker`]. `None` otherwise.
     pub(super) named_decode: Option<u32>,
@@ -221,6 +223,7 @@ impl<'r, 'a> Made<'r, 'a> {
             side_trees: false,
             turnless: [false; 2],
             key_from: Cell::new(KeyRead::NONE),
+            claimed: Cell::new(false),
             named_decode: None,
             #[cfg(feature = "follower")]
             asking: None,

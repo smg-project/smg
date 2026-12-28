@@ -755,6 +755,7 @@ pub(super) fn charge_looking<'d>(
         if !charged_here {
             made.mark_uncharged();
         }
+        made.claimed.set(charged.cached() != 0);
         let word = turned((under, charged), list, place, (tenant, body_tokens));
         Some(word.holding(cached))
     });

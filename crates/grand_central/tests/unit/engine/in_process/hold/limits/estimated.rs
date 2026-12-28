@@ -1,11 +1,13 @@
 use std::{
     borrow::Cow,
     cell::Cell,
+    fmt,
     num::NonZeroU32,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     time::Duration,
 };
 
+use parking_lot::Mutex;
 use smg_worker::identity::basic::Worker;
 
 use super::{
@@ -17,11 +19,15 @@ use super::{
     *,
 };
 use crate::{
-    document::spec::AppliedSpec,
+    document::spec::{AppliedSpec, FilterSpec},
     engine::{
         decision::LimitAmount,
-        framework::admission::{booked::tests::charged as kept_words, AdmissionResult},
-        in_process::single::tests::lending,
+        framework::{
+            admission::{booked::tests::charged as kept_words, AdmissionResult},
+            Filter,
+        },
+        in_process::{single::tests::lending, tickets::tests::at_the_file},
+        view::{Candidate, Constraints},
         Demands, Prompt, PromptEntry, TokenKey,
     },
     stages::registry::StageRegistry,
@@ -1013,6 +1019,12 @@ async fn a_put_out_estimated_request_across_a_spec_push_preserves_its_split_unti
 
         let (again, _) = stating_req(Some(back));
         let mut again = again.expect("back's turn");
+        // A failed end ahead of the put-back untrued the estimate; else the turn's lease holds it.
+        if matches!(order, Order::EndFailedThenPushThenPutOut) {
+            stand(engine, 2.0 * whole, 0.0);
+        } else {
+            stand(engine, whole, whole);
+        }
         again.sent(Side::Single);
         again.ended(Side::Single, good(PROMPT));
         stand(engine, whole, whole);
@@ -1488,10 +1500,468 @@ async fn shed_put_back_turn_moves_cached_estimate_to_uncached() {
         engine.sweep(Instant::now() + Duration::from_secs(6));
         let spent = inputs(engine);
         assert!(
-            spent[0] > 6_000.0 && spent[1] == 0.0,
+            spent[0] > 6_000.0 && spent[0] <= 2.0 * whole && spent[1] == 0.0,
             "follow-up sweep should not double-settle: {spent:?}"
         );
         drop(out);
+    }
+}
+
+#[tokio::test]
+async fn sweep_or_drop_during_redeemed_put_back_without_scheduler_does_not_double_settle() {
+    type Hook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+    struct MidDecide {
+        hook: Hook,
+        fired: Arc<AtomicBool>,
+        keep: bool,
+    }
+    impl fmt::Debug for MidDecide {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("MidDecide")
+        }
+    }
+    impl Filter for MidDecide {
+        fn name(&self) -> &'static str {
+            "mid_decide"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            if let Some(run) = self.hook.lock().take() {
+                self.fired.store(true, Relaxed);
+                run();
+            }
+            self.keep
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum Mid {
+        Sweep,
+        DropHold,
+    }
+    #[derive(Clone, Copy)]
+    enum End {
+        PickGood,
+        PickFail,
+        Shed,
+    }
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let whole = f64::from(PROMPT);
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+
+    for mid in [Mid::Sweep, Mid::DropHold] {
+        for end in [End::PickGood, End::PickFail, End::Shed] {
+            let document = putting_out(holding(stock("cache_aware"), 1, load_limits.clone(), 8));
+            let engine = lent(&limited_by(document, &by_kind(12_000)));
+            {
+                let doc = engine.in_force();
+                let adm = doc.spec.engine().admitted().expect("admission on");
+                adm.limits_of(0)[0].freeze_refill();
+            }
+            let mut warm = engine
+                .place(&stating(0, None, &members, &entry))
+                .expect("warm");
+            let holder = Arc::clone(&warm.worker);
+            warm.sent(Side::Single);
+            warm.ended(Side::Single, good(0));
+            drop(warm);
+            assert_eq!(inputs(engine), [whole, 0.0]);
+
+            let other = |worker: &dyn Worker| worker.url() != holder.url();
+            let bare = |priority: i32| {
+                let request = PlaceRequest {
+                    admits: if priority == -100 { Some(&other) } else { None },
+                    ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+                };
+                engine.preemptible(|| engine.place(&request))
+            };
+            let stays = [0, 1].map(|_| {
+                let (placed, wait) = bare(-100);
+                (placed.expect("room on other"), wait)
+            });
+            let on_holder = |worker: &dyn Worker| worker.url() == holder.url();
+            let holder_stay = engine
+                .place(&PlaceRequest {
+                    admits: Some(&on_holder),
+                    ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+                })
+                .expect("first slot on holder");
+            let (out, out_wait) =
+                engine.preemptible(|| engine.place(&stating(-100, None, &members, &entry)));
+            let mut out = out.expect("room");
+            assert!(Arc::ptr_eq(&out.worker, &holder));
+            let out_wait = out_wait.expect("listed");
+            assert_eq!(inputs(engine), [whole, whole]);
+            out.sent(Side::Single);
+            let (arrival, _) = bare(-5);
+            assert!(matches!(arrival, Err(Unplaced::Held(_))));
+            assert!(!out_wait.first_byte(), "an arrival put it out first");
+
+            let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+                panic!("put back");
+            };
+            out.ended(
+                Side::Single,
+                Outcome::reported(502, TransportClass::ServerError),
+            );
+            assert_eq!(inputs(engine), [whole, whole]);
+
+            let hold = engine.turn(back);
+            let mut hold_left = Some(hold);
+            let hook: Hook = Arc::new(Mutex::new(Some(match mid {
+                Mid::Sweep => Box::new(move || {
+                    engine.sweep(Instant::now() + Duration::from_secs(6));
+                }),
+                Mid::DropHold => {
+                    let taken = hold_left.take().expect("hold present");
+                    Box::new(move || drop(taken))
+                }
+            })));
+            let fired = Arc::new(AtomicBool::new(false));
+            let mut next = limiting(stock("round_robin"), by_kind(12_000));
+            next.generation = 2;
+            for profile in next.profiles.values_mut() {
+                profile
+                    .filter
+                    .push(FilterSpec::Name("mid_decide".to_owned()));
+            }
+            let mut catalog = StageRegistry::builtin().holding_requests();
+            let hook_for_filter = Arc::clone(&hook);
+            let fired_for_filter = Arc::clone(&fired);
+            let keep = !matches!(end, End::Shed);
+            catalog
+                .filter("mid_decide", move || {
+                    Box::new(MidDecide {
+                        hook: Arc::clone(&hook_for_filter),
+                        fired: Arc::clone(&fired_for_filter),
+                        keep,
+                    })
+                })
+                .expect("free filter name");
+            let applied = AppliedSpec::validate_in(&next, &catalog, &[]).expect("gen 2 validates");
+            engine.apply(applied).expect("gen 2 without scheduler");
+
+            let placed = engine.place(&stating(-100, Some(back), &members, &entry));
+            assert!(fired.load(Relaxed), "mid-decision filter must run");
+
+            let expected = match end {
+                End::PickGood => {
+                    let mut again = placed.expect("pick succeeds");
+                    again.sent(Side::Single);
+                    again.ended(Side::Single, good(PROMPT));
+                    [whole, whole]
+                }
+                End::PickFail => {
+                    let mut again = placed.expect("pick succeeds");
+                    again.sent(Side::Single);
+                    again.ended(
+                        Side::Single,
+                        Outcome::reported(502, TransportClass::ServerError),
+                    );
+                    [2.0 * whole, 0.0]
+                }
+                End::Shed => {
+                    assert!(matches!(placed, Err(Unplaced::Shed { .. })));
+                    [2.0 * whole, 0.0]
+                }
+            };
+            assert_eq!(inputs(engine), expected);
+            if let Some(hold) = hold_left {
+                assert_eq!(hold.await, Turn::Now);
+                engine.sweep(Instant::now() + Duration::from_secs(6));
+            }
+            assert_eq!(inputs(engine), expected);
+            drop((out, out_wait, stays, holder_stay));
+        }
+    }
+}
+
+#[tokio::test]
+async fn sweep_ahead_of_a_redeemed_put_backs_take_does_not_double_settle() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let whole = f64::from(PROMPT);
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = putting_out(holding(stock("cache_aware"), 1, load_limits, 8));
+    let engine = lent(&limited_by(document, &by_kind(12_000)));
+    {
+        let doc = engine.in_force();
+        let adm = doc.spec.engine().admitted().expect("admission on");
+        adm.limits_of(0)[0].freeze_refill();
+    }
+    let mut warm = engine
+        .place(&stating(0, None, &members, &entry))
+        .expect("warm");
+    let holder = Arc::clone(&warm.worker);
+    warm.sent(Side::Single);
+    warm.ended(Side::Single, good(0));
+    drop(warm);
+
+    let other = |worker: &dyn Worker| worker.url() != holder.url();
+    let bare = |priority: i32, ticket: Option<Ticket>| {
+        let request = PlaceRequest {
+            admits: if priority == -100 { Some(&other) } else { None },
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        };
+        engine.preemptible(|| engine.place(&request))
+    };
+    let stays = [0, 1].map(|_| {
+        let (placed, wait) = bare(-100, None);
+        (placed.expect("room on other"), wait)
+    });
+    let on_holder = |worker: &dyn Worker| worker.url() == holder.url();
+    let holder_stay = engine
+        .place(&PlaceRequest {
+            admits: Some(&on_holder),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .expect("first slot on holder");
+    let (out, out_wait) =
+        engine.preemptible(|| engine.place(&stating(-100, None, &members, &entry)));
+    let mut out = out.expect("room");
+    assert!(Arc::ptr_eq(&out.worker, &holder));
+    let out_wait = out_wait.expect("listed");
+    out.sent(Side::Single);
+    let (arrival, _) = bare(-5, None);
+    let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
+        panic!("arrival takes a ticket");
+    };
+    assert!(!out_wait.first_byte(), "an arrival put it out first");
+
+    let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+        panic!("put back");
+    };
+    out.ended(
+        Side::Single,
+        Outcome::reported(502, TransportClass::ServerError),
+    );
+
+    let turn = engine.turn(back);
+    drop((out_wait, stays, holder_stay));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(arrived).await, Turn::Now);
+    let (arrival, _) = bare(-5, Some(arrived));
+    drop(arrival.expect("arrival's turn"));
+    engine.sweep(Instant::now());
+    assert_eq!(turn.await, Turn::Now);
+    assert_eq!(inputs(engine), [whole, whole]);
+
+    // The sweep ends the expired turn between the read of its word and the take of its ticket.
+    let swept = Arc::new(AtomicBool::new(false));
+    let ran = Arc::clone(&swept);
+    at_the_file(move || {
+        engine.sweep(Instant::now() + Duration::from_secs(6));
+        ran.store(true, Relaxed);
+    });
+    let mut again = engine
+        .place(&stating(-100, Some(back), &members, &entry))
+        .expect("placed behind the sweep");
+    assert!(swept.load(Relaxed), "the sweep ran at the file");
+    assert_eq!(inputs(engine), [2.0 * whole, 0.0]);
+    again.sent(Side::Single);
+    again.ended(Side::Single, good(PROMPT));
+    assert_eq!(inputs(engine), [whole, whole]);
+    drop(out);
+}
+
+#[tokio::test]
+async fn a_queued_tickets_estimate_stays_with_its_lease_behind_a_sweep_ahead_of_its_take() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+    let whole = f64::from(PROMPT);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    // No end of such a ticket untrues its estimate, so the word its turn made keeps it.
+    let swept = Arc::new(AtomicBool::new(false));
+    let ran = Arc::clone(&swept);
+    at_the_file(move || {
+        engine.sweep(Instant::now() + Duration::from_secs(6));
+        ran.store(true, Relaxed);
+    });
+    let mut placed = engine
+        .place(&stating(-100, Some(ticket), &members, &entry))
+        .expect("placed behind the sweep");
+    assert!(swept.load(Relaxed), "the sweep ran at the file");
+    stand(engine, whole, whole);
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(PROMPT));
+    stand(engine, whole, whole);
+}
+
+/// Fills both workers with sends that no queue holds, so the request whose turn came waits again on
+/// its ticket.
+#[track_caller]
+fn waits_again(
+    engine: &'static InProcess,
+    members: &PublishedList,
+    entry: &Entry<'_>,
+    turned: Ticket,
+) -> Vec<Placement<'static>> {
+    let mut sends = Vec::new();
+    for worker in members.workers().iter() {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        let bare = PlaceRequest {
+            admits: Some(&admits),
+            ..request(0, 0, None, WorkerLists::Single(members.lent()))
+        };
+        for _ in 0..2 {
+            let mut send = engine.place(&bare).expect("no queue holds it").kept();
+            send.sent(Side::Single);
+            sends.push(send);
+        }
+    }
+    let again = engine.place(&stating(-100, Some(turned), members, entry));
+    let Err(Unplaced::Held(again)) = again.map(|_| ()) else {
+        panic!("the workers took other sends since its turn came");
+    };
+    assert_eq!(again.id, turned.id, "it keeps its ticket");
+    sends
+}
+
+fn short() -> Outcome {
+    Outcome {
+        tokens_in: 1_000,
+        tokens_out: 1,
+        tokens_cached: 1_000,
+        ..Outcome::reported(200, TransportClass::Ok)
+    }
+}
+
+#[tokio::test]
+async fn a_turn_that_waits_again_behind_a_push_refunds_unused_cached_tokens() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+    let whole = f64::from(PROMPT);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let sends = waits_again(engine, &members, &entry, ticket);
+    stand(engine, whole, whole);
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = holding(stock("round_robin"), 1, load_limits, 8);
+    let mut next = limited_by(document, &by_kind(12_000));
+    next.generation = 2;
+    engine.apply(validated(&next)).expect("gen 2");
+    drop(sends);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
+    let mut placed = placed.expect("its second turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, short());
+    stand(engine, whole, 1_000.0);
+}
+
+#[tokio::test]
+async fn a_put_back_that_waits_again_keeps_its_estimate_until_it_ends() {
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Good,
+        PushedThenShort,
+        Failed,
+        GivenUp,
+    }
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let whole = f64::from(PROMPT);
+    let requests = json!({ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] });
+    let sized = json!({ "limit": PROMPT * 4, "metrics": [{ "name": "sent.uncached_tokens" }] });
+    let ends = [End::Good, End::PushedThenShort, End::Failed, End::GivenUp];
+    for (rules, end) in [json!([requests]), json!([requests, sized])]
+        .iter()
+        .flat_map(|rules| ends.map(|end| (rules, end)))
+    {
+        let load_limits = json!({ "single": rules });
+        let mut document = putting_out(holding(stock("cache_aware"), 1, load_limits, 8));
+        let batch = document.admissions.get_mut("batch").expect("batch");
+        for queue in &mut batch.scheduler.as_mut().expect("a scheduler").queues {
+            queue.timeout_ms = Some(60_000);
+        }
+        let mut document = limited_by(document, &by_kind(12_000));
+        let engine = lent(&document);
+        let mut warm = engine
+            .place(&stating(0, None, &members, &entry))
+            .expect("warm");
+        let holder = Arc::clone(&warm.worker);
+        warm.sent(Side::Single);
+        warm.ended(Side::Single, good(0));
+        drop(warm);
+
+        let bare = |priority: i32, ticket: Option<Ticket>, on: Option<bool>| {
+            let admits = |worker: &dyn Worker| (worker.url() == holder.url()) == (on == Some(true));
+            let request = PlaceRequest {
+                admits: on.is_some().then_some(&admits),
+                ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+            };
+            let (placed, wait) = engine.preemptible(|| engine.place(&request));
+            (placed.map(Placement::kept), wait)
+        };
+        let stays = [false, false, true].map(|on| bare(-100, None, Some(on)));
+        assert!(stays.iter().all(|(placed, _)| placed.is_ok()));
+        let (out, out_wait) =
+            engine.preemptible(|| engine.place(&stating(-100, None, &members, &entry)));
+        let (mut out, out_wait) = (out.expect("room"), out_wait.expect("listed"));
+        out.sent(Side::Single);
+        let (Err(Unplaced::Held(arrived)), _) = bare(-5, None, None) else {
+            panic!("an arrival takes a ticket");
+        };
+        assert!(!out_wait.first_byte(), "an arrival put it out first");
+        let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+            panic!("put back");
+        };
+        let failed = || Outcome::reported(502, TransportClass::ServerError);
+        out.ended(Side::Single, failed());
+        let turn = engine.turn(back);
+        drop((out_wait, stays));
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(arrived).await, Turn::Now);
+        drop(bare(-5, Some(arrived), None).0.expect("the arrival's turn"));
+        engine.sweep(Instant::now());
+        assert_eq!(turn.await, Turn::Now);
+        stand(engine, whole, whole);
+
+        let sends = waits_again(engine, &members, &entry, back);
+        stand(engine, whole, whole);
+        if matches!(end, End::GivenUp) {
+            engine.give_up(back, ReleaseReason::ClientGone);
+            stand(engine, 2.0 * whole, 0.0);
+            continue;
+        }
+        if matches!(end, End::PushedThenShort) {
+            document.generation = 2;
+            engine.apply(validated(&document)).expect("gen 2");
+        }
+        drop(sends);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(back).await, Turn::Now);
+        let placed = engine.place(&stating(-100, Some(back), &members, &entry));
+        let mut placed = placed.expect("its second turn came");
+        placed.sent(Side::Single);
+        let (outcome, spent) = match end {
+            End::Good => (good(PROMPT), [whole, whole]),
+            End::PushedThenShort => (short(), [whole, 1_000.0]),
+            End::Failed | End::GivenUp => (failed(), [2.0 * whole, 0.0]),
+        };
+        placed.ended(Side::Single, outcome);
+        stand(engine, spent[0], spent[1]);
     }
 }
 

@@ -23,9 +23,6 @@ pub(super) use self::{
     charged_here::{clear_taken_cached, pop_taken, push_taken, untrue_taken},
     found::UNCHARGED,
 };
-/// A turned ticket's spec number, its cached estimate, whether a document of this file charged it,
-/// and the word of that charge.
-pub(crate) type TurnWord = (u64, u32, bool, Charged);
 /// Ticket removed by [`Tickets::admit_with_aged`]: optional booked-turn `(model, aged)`, ID, and `Paid` record.
 pub(crate) type TakenTicket = (Option<(Arc<str>, bool)>, u64, Paid);
 use self::{
@@ -3598,7 +3595,7 @@ impl Tickets {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<TurnWord> {
+    ) -> Option<(u64, u32, bool, Charged)> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
             return file
@@ -3627,15 +3624,27 @@ impl Tickets {
         }
         file.charged_here.take_cached(id)
     }
+    /// `true` if this call took the estimate off the ticket on file (for a pick, or to untrue a
+    /// put-back's claim on no pick).
     #[cold]
-    pub(crate) fn finish_turn(&self, id: u64, picked: bool, r: &impl Rooms, now: Instant) {
-        let mut f = self.file.lock();
-        let o = f.origin;
-        if let Some(t) = f.tickets.get_mut(&id) {
-            let ok = picked || t.charged.cached() != 0;
-            (ok && std::mem::replace(&mut t.charged_cached, 0) != 0 && !picked)
-                .then(|| untrued_at(o, r, t, now));
+    pub(crate) fn finish_turn(
+        &self,
+        id: u64,
+        picked: bool,
+        rooms: &impl Rooms,
+        now: Instant,
+    ) -> bool {
+        let mut file = self.file.lock();
+        let origin = file.origin;
+        let Some(ticket) = file.tickets.get_mut(&id) else {
+            return false;
+        };
+        let armed = ticket.charged.cached() != 0;
+        let took = (picked || armed) && std::mem::replace(&mut ticket.charged_cached, 0) != 0;
+        if took && !picked {
+            untrued_at(origin, rooms, ticket, now);
         }
+        took
     }
 
     pub(crate) fn own_for(

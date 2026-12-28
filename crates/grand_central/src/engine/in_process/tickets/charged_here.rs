@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use super::Stands;
 use super::{
     Asked, Carried, Counts, GatewayId, Room, Rooms, SpareWaiters, Ticket, TicketEnd, Tickets,
-    TurnWord, DISPATCH_TTL,
+    DISPATCH_TTL,
 };
 use crate::engine::framework::limits::Charged;
 
@@ -260,7 +260,7 @@ impl ChargedHere {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<TurnWord> {
+    ) -> Option<(u64, u32, bool, Charged)> {
         let p = self.0.get(&id)?;
         let charged = p.filed_under != super::UNCHARGED;
         let word = p.charged.only(*p.admission == *admission);

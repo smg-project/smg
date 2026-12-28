@@ -253,8 +253,8 @@ fn behind_charge<'a>(
     );
     if charged {
         if asker.is_none() {
+            let word = hold::finish_turn(own, &decision, late, word, now);
             hold::charged(own, &decision, Key::Seed(decision.trace().seed), word);
-            (word.cached() != 0).then(|| hold::finish_turn(own, &decision, late, now));
         }
         left(said, asker, &decision, word);
     }
