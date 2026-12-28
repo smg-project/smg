@@ -908,7 +908,12 @@ class RunModeTests(unittest.TestCase):
     """`run <shard>` runs every invocation of the shard and fails at the end if any did."""
 
     def run_shard(
-        self, failing_calls: set[int], shard: str = "tokenizer", **env: str
+        self,
+        failing_calls: set[int],
+        shard: str = "tokenizer",
+        *,
+        mode: str = "run",
+        **env: str,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         """Run a shard without metadata reads under a cargo stub on PATH that
         records each call's arguments and exits 101 on the calls numbered in ``failing_calls``."""
@@ -927,7 +932,7 @@ class RunModeTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             done = subprocess.run(
-                ["bash", str(SCRIPT), "run", shard],
+                ["bash", str(SCRIPT), mode, shard],
                 capture_output=True,
                 text=True,
                 cwd=REPO,
@@ -1047,6 +1052,31 @@ class RunModeTests(unittest.TestCase):
                         if mode != "on":
                             expected.append(f"test --no-fail-fast {docs}")
                         self.assertEqual(calls.read_text().splitlines(), expected)
+
+    def test_bindings_shard_disables_dep_optimization_in_build_and_run(self):
+        cfg = LintModeTests.LINT_CFG_FLAGS
+        done_build, build_calls = self.run_shard(set(), "bindings", mode="build")
+        self.assertEqual(done_build.returncode, 0, done_build.stderr)
+        self.assertEqual(build_calls, [f"test {cfg} -p smg-python --no-run"])
+
+        for extra_env in ({}, {"SMG_CI_NEXTEST": "1"}):
+            with self.subTest(extra_env=extra_env):
+                done_run, run_calls = self.run_shard(set(), "bindings", mode="run", **extra_env)
+                self.assertEqual(done_run.returncode, 0, done_run.stderr)
+                self.assertEqual(run_calls, [f"test --no-fail-fast {cfg} -p smg-python"])
+
+        # Other shards retain default workspace dependency optimization in both modes.
+        for shard in ("tokenizer", "protocols"):
+            with self.subTest(shard=shard):
+                done_build, calls_build = self.run_shard(set(), shard, mode="build")
+                self.assertEqual(done_build.returncode, 0, done_build.stderr)
+                self.assertTrue(calls_build)
+                self.assertTrue(all("opt-level=0" not in call for call in calls_build), calls_build)
+
+                done_run, calls_run = self.run_shard(set(), shard, mode="run")
+                self.assertEqual(done_run.returncode, 0, done_run.stderr)
+                self.assertTrue(calls_run)
+                self.assertTrue(all("opt-level=0" not in call for call in calls_run), calls_run)
 
 
 class LintModeTests(unittest.TestCase):
