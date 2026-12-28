@@ -28,7 +28,7 @@ async fn a_batch_of_ranks_queues_one_load_for_each_model_and_template() {
         Arc::new(worker.models(cards).build())
     };
     let card = |id: &str, template: &str| ModelCard::new(id).with_chat_template(template);
-    let same = || vec![card("a", "a.jinja"), card("b", "b.jinja")];
+    let same = || vec![card("a", "a.jinja"), card("b", "a.jinja")];
     let mut data = create_worker_workflow_data(
         WorkerSpec::new(url),
         WorkerRegistrationMode::Upsert,
@@ -61,7 +61,7 @@ async fn a_batch_of_ranks_queues_one_load_for_each_model_and_template() {
         queued,
         [
             load("a", "a.jinja"),
-            load("b", "b.jinja"),
+            load("b", "a.jinja"),
             load("a", "other.jinja"),
         ]
     );
