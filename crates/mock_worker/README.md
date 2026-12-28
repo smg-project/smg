@@ -406,7 +406,8 @@ group of its own that waits for `--zmq-count` members, and its seat in the
 cohort's group stays empty, so neither the late rank nor its surviving siblings
 complete a lockstep step. Each surviving rank still declares `--zmq-count` in
 its `HELLO`, so a frontend that takes the count from `HELLO` still waits for
-the failed rank while a frontend given the count is served by the survivors.
+the failed rank, and so does a frontend given `--zmq-count` itself (the
+gateway's `dp_size`); only one told to expect the survivors' count is served.
 Known limits: prefill ranks do not read `fail`,
 and structured `RequestError` causes (`validation_error`, `engine_paused`) are
 not emitted. A rank waits for the frontend to
