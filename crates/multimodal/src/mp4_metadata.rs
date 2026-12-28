@@ -8,6 +8,8 @@ use std::{
 };
 
 const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ADMISSION_MOOV_BYTES: usize = 1024 * 1024;
+const MAX_ADMISSION_FRAMES: usize = MAX_ADMISSION_MOOV_BYTES * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ContainerVideoInfo {
@@ -102,7 +104,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<ContainerVideoInfo>> {
     Ok(None)
 }
 
-fn boxes(data: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+fn parse_boxes(data: &[u8], strict: bool) -> Option<Vec<([u8; 4], &[u8])>> {
     let mut out = Vec::new();
     let mut offset = 0usize;
     while offset + 8 <= data.len() {
@@ -122,7 +124,15 @@ fn boxes(data: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
         out.push((kind, &data[offset + header..offset + size]));
         offset += size;
     }
-    Some(out)
+    (!strict || offset == data.len()).then_some(out)
+}
+
+fn boxes(data: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+    parse_boxes(data, false)
+}
+
+fn strict_boxes(data: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+    parse_boxes(data, true)
 }
 
 fn child<'a>(list: &[([u8; 4], &'a [u8])], kind: [u8; 4]) -> Option<&'a [u8]> {
@@ -211,8 +221,21 @@ impl AdmissionTrack {
             .iter()
             .enumerate()
             .filter(|&(i, ticks)| !self.durations[..i].contains(ticks))
-            .map(|(_, &ticks)| self.frames as f64 / (ticks as f64 / f64::from(self.timescale)))
+            .map(|(_, &ticks)| {
+                let num = u64::from(self.timescale) * self.frames as u64;
+                let g = gcd(num, ticks);
+                (num / g) as f64 / (ticks / g) as f64
+            })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackTiming {
+    samples: u64,
+    first: i128,
+    last: i128,
+    span: u64,
+    max_delta: u64,
 }
 
 fn sample_runs(table: &[u8]) -> Option<std::slice::Iter<'_, [u8; 8]>> {
@@ -223,7 +246,7 @@ fn sample_runs(table: &[u8]) -> Option<std::slice::Iter<'_, [u8; 8]>> {
 
 // Walk the intersections of the decode-time and composition-offset runs.
 // No allocation or loop is proportional to a declared sample count.
-fn track_timing(stts: &[u8], ctts: Option<&[u8]>, frames: usize) -> Option<(u64, u64, u64)> {
+fn track_timing(stts: &[u8], ctts: Option<&[u8]>, frames: usize) -> Option<TrackTiming> {
     let (mut offsets, signed) = match ctts {
         Some(table) if matches!(table.first(), Some(0 | 1)) => {
             (Some(sample_runs(table)?), table[0] == 1)
@@ -275,7 +298,13 @@ fn track_timing(stts: &[u8], ctts: Option<&[u8]>, frames: usize) -> Option<(u64,
     if count != frames || left != 0 || offsets.is_some_and(|mut it| it.next().is_some()) {
         return None;
     }
-    Some((ticks, u64::try_from(last - first).ok()?, max_delta))
+    Some(TrackTiming {
+        samples: ticks,
+        first,
+        last,
+        span: u64::try_from(last - first).ok()?,
+        max_delta,
+    })
 }
 
 fn sample_count(stsz: Option<&[u8]>, stz2: Option<&[u8]>) -> Option<usize> {
@@ -291,29 +320,59 @@ fn sample_count(stsz: Option<&[u8]>, stz2: Option<&[u8]>) -> Option<usize> {
         _ => return None,
     };
     let frames = be_u32(table, 8)? as usize;
-    // The 1 MiB movie header limit fits at most two 4-bit sizes per byte.
-    // Bound even a fixed-size count before a worker materialises timestamps.
-    (frames > 0 && frames <= 2 * 1024 * 1024 && table.len() == 12 + (frames * bits).div_ceil(8))
-        .then_some(frames)
+    (frames > 0
+        && frames <= MAX_ADMISSION_FRAMES
+        && table.len() == 12 + (frames * bits).div_ceil(8))
+    .then_some(frames)
 }
 
-/// Parse all H.264/HEVC/AV1 video tracks from a `moov` box for pre-decode admission.
+fn contains_nested_trak(children: &[([u8; 4], &[u8])], depth: usize) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    for &(kind, payload) in children {
+        if kind == *b"trak" {
+            return true;
+        }
+        if matches!(
+            &kind,
+            b"mdia" | b"minf" | b"stbl" | b"edts" | b"udta" | b"dinf"
+        ) && boxes(payload).is_some_and(|sub| contains_nested_trak(&sub, depth - 1))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse all H.264/HEVC/AV1 video tracks from a `moov` box (at most 1 MiB) for pre-decode admission.
+/// Returns `None` when the container exceeds bounds or uses an unsupported layout (such as non-audio
+/// auxiliary tracks), signaling callers to fall back to decode-time limits.
 pub fn admission_tracks(moov: &[u8]) -> Option<Vec<AdmissionTrack>> {
-    let top = boxes(moov)?;
+    if moov.len() > MAX_ADMISSION_MOOV_BYTES {
+        return None;
+    }
+    let top = strict_boxes(moov)?;
     let (movie_scale, movie_ticks) = header_timescale_duration(sole_child(&top, *b"mvhd")??)?;
     if !time_scale_kept(movie_scale) || movie_ticks == 0 || child(&top, *b"mvex").is_some() {
         return None;
     }
+    if top
+        .iter()
+        .filter(|(kind, _)| kind == b"udta")
+        .any(|(_, payload)| boxes(payload).is_some_and(|sub| contains_nested_trak(&sub, 8)))
+    {
+        return None;
+    }
     let mut tracks = Vec::new();
     for (_, trak) in top.iter().filter(|(kind, _)| kind == b"trak") {
-        let trak = boxes(trak)?;
-        if child(&trak, *b"trak").is_some() {
+        let trak = strict_boxes(trak)?;
+        if contains_nested_trak(&trak, 8) {
             return None;
         }
-        let mdia = boxes(sole_child(&trak, *b"mdia")??)?;
+        let mdia = strict_boxes(sole_child(&trak, *b"mdia")??)?;
         match sole_child(&mdia, *b"hdlr")??.get(8..12)? {
             b"soun" => continue,
-            // Bound repeated sampling and grid calculation per clip.
             b"vide" if tracks.len() < 16 => {}
             _ => return None,
         }
@@ -321,12 +380,13 @@ pub fn admission_tracks(moov: &[u8]) -> Option<Vec<AdmissionTrack>> {
         if !time_scale_kept(timescale) || duration == 0 {
             return None;
         }
-        let minf = boxes(sole_child(&mdia, *b"minf")??)?;
-        let stbl = boxes(sole_child(&minf, *b"stbl")??)?;
+        let minf = strict_boxes(sole_child(&mdia, *b"minf")??)?;
+        let stbl = strict_boxes(sole_child(&minf, *b"stbl")??)?;
         let stsd = sole_child(&stbl, *b"stsd")??;
         let (width, height, _) = sample_entry_info(stsd)?;
         if be_u32(stsd, 4)? != 1
             || be_u32(stsd, 8)? as usize != stsd.len() - 8
+            || stsd.len() - 8 < 86
             || !matches!(
                 &stsd[12..16],
                 b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01"
@@ -335,24 +395,32 @@ pub fn admission_tracks(moov: &[u8]) -> Option<Vec<AdmissionTrack>> {
             return None;
         }
         let frames = sample_count(sole_child(&stbl, *b"stsz")?, sole_child(&stbl, *b"stz2")?)?;
-        let (samples, span, max_delta) = track_timing(
+        let timing = track_timing(
             sole_child(&stbl, *b"stts")??,
             sole_child(&stbl, *b"ctts")?,
             frames,
         )?;
-        let durations = [samples, span, duration];
-        let reorder = max_delta * MAX_REORDER_FRAMES;
-        if durations.iter().any(|d| d.abs_diff(samples) > reorder) {
+        let durations = [timing.samples, timing.span, duration];
+        let reorder = timing.max_delta * MAX_REORDER_FRAMES;
+        if durations
+            .iter()
+            .any(|d| d.abs_diff(timing.samples) > reorder)
+        {
             return None;
         }
         if let Some(edts) = sole_child(&trak, *b"edts")? {
-            let (segment, start) = single_edit(sole_child(&boxes(edts)?, *b"elst")??)?;
-            // Muxers round the whole track to a movie tick. A cut, a rate
-            // change or several edits cannot be priced from whole-track FPS.
+            let (segment, start) = single_edit(sole_child(&strict_boxes(edts)?, *b"elst")??)?;
+            let start = u64::try_from(start).ok()?;
+            let edit_end_scaled = i128::from(start) * i128::from(movie_scale)
+                + i128::from(segment) * i128::from(timescale);
+            let last_scaled = timing.last * i128::from(movie_scale);
+            // Whole-track edit must cover [first, last) and match sample-derived duration within 1 movie tick.
             if segment == 0
                 || segment > movie_ticks
-                || u64::try_from(start).ok()? > reorder
-                || !durations.iter().any(|&ticks| {
+                || start > reorder
+                || i128::from(start) > timing.first
+                || edit_end_scaled + i128::from(timescale) <= last_scaled
+                || ![timing.samples, timing.span].iter().any(|&ticks| {
                     let scaled = u128::from(ticks) * u128::from(movie_scale);
                     scaled.abs_diff(u128::from(segment) * u128::from(timescale))
                         < u128::from(timescale)
@@ -360,7 +428,7 @@ pub fn admission_tracks(moov: &[u8]) -> Option<Vec<AdmissionTrack>> {
             {
                 return None;
             }
-        } else if duration != samples && duration != span {
+        } else if duration != timing.samples && duration != timing.span {
             return None;
         }
         tracks.push(AdmissionTrack {
@@ -1159,8 +1227,26 @@ mod tests {
         let times = table(0, &[2, 1, 1, 2]);
         let u_ctts = table(0, &[1, 0, 2, 1]);
         let s_ctts = table(1, &[1, u32::MAX, 2, 0]);
-        assert_eq!(track_timing(&times, Some(&u_ctts), 3), Some((4, 5, 2)));
-        assert_eq!(track_timing(&times, Some(&s_ctts), 3), Some((4, 5, 2)));
+        assert_eq!(
+            track_timing(&times, Some(&u_ctts), 3),
+            Some(TrackTiming {
+                samples: 4,
+                first: 0,
+                last: 5,
+                span: 5,
+                max_delta: 2,
+            })
+        );
+        assert_eq!(
+            track_timing(&times, Some(&s_ctts), 3),
+            Some(TrackTiming {
+                samples: 4,
+                first: -1,
+                last: 4,
+                span: 5,
+                max_delta: 2,
+            })
+        );
         let bad_ctts = [
             table(0, &[2, 1]),
             table(0, &[4, 1]),
@@ -1198,5 +1284,200 @@ mod tests {
             assert!(admission_tracks(&bad).is_none(), "{name:?} at {offset}");
         }
         assert!((0..moov.len()).all(|n| admission_tracks(&moov[..n]).is_none()));
+    }
+
+    #[test]
+    fn admission_enforces_moov_cap_edit_bounds_and_exact_fps() {
+        let moov = admission_movie(*b"avc1", 448, vec![(12, 2)]);
+
+        let pad_exact = MAX_ADMISSION_MOOV_BYTES - moov.len() - 8;
+        let mut at_cap = moov.clone();
+        at_cap.extend_from_slice(&boxed(*b"free", &vec![0u8; pad_exact]));
+        assert_eq!(at_cap.len(), MAX_ADMISSION_MOOV_BYTES);
+        assert!(admission_tracks(&at_cap).is_some());
+
+        let mut over_cap = moov.clone();
+        over_cap.extend_from_slice(&boxed(*b"free", &vec![0u8; pad_exact + 1]));
+        assert_eq!(over_cap.len(), MAX_ADMISSION_MOOV_BYTES + 1);
+        assert!(admission_tracks(&over_cap).is_none());
+
+        for media_time in [2u32, 24] {
+            let mut shifted = moov.clone();
+            let elst = shifted.windows(4).position(|k| k == b"elst").unwrap();
+            shifted[elst + 16..elst + 20].copy_from_slice(&media_time.to_be_bytes());
+            assert!(
+                admission_tracks(&shifted).is_none(),
+                "media_time={media_time}"
+            );
+        }
+
+        let mut short_mdhd_edit = moov.clone();
+        let mdhd = short_mdhd_edit
+            .windows(4)
+            .position(|k| k == b"mdhd")
+            .unwrap();
+        short_mdhd_edit[mdhd + 20..mdhd + 24].copy_from_slice(&12u32.to_be_bytes());
+        let elst = short_mdhd_edit
+            .windows(4)
+            .position(|k| k == b"elst")
+            .unwrap();
+        short_mdhd_edit[elst + 12..elst + 16].copy_from_slice(&1500u32.to_be_bytes());
+        assert!(admission_tracks(&short_mdhd_edit).is_none());
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/videos/testsrc_128x96_8fps_1s.mp4");
+        let fixture_bytes = std::fs::read(&fixture).expect("fixture");
+        let fixture_moov = child(&boxes(&fixture_bytes).unwrap(), *b"moov")
+            .unwrap()
+            .to_vec();
+        let fixture_tracks = admission_tracks(&fixture_moov).expect("real ctts+elst fixture");
+        assert_eq!(fixture_tracks.len(), 1);
+        assert_eq!(
+            (
+                fixture_tracks[0].width,
+                fixture_tracks[0].height,
+                fixture_tracks[0].frames
+            ),
+            (128, 96, 8)
+        );
+        let mut tail_cut = fixture_moov;
+        let elst = tail_cut.windows(4).position(|k| k == b"elst").unwrap();
+        tail_cut[elst + 16..elst + 20].copy_from_slice(&0u32.to_be_bytes());
+        assert!(admission_tracks(&tail_cut).is_none());
+
+        let exact_file = movie(205, 12, 41, 320, 240, None, vec![(41, 12)]);
+        let reader_fps = read(written(&exact_file).path())
+            .expect("readable")
+            .expect("reader accepts")
+            .frames_per_second()
+            .expect("fps");
+        let mut exact_moov = child(&boxes(&exact_file).unwrap(), *b"moov")
+            .unwrap()
+            .to_vec();
+        let sz = exact_moov.windows(4).position(|k| k == b"stsz").unwrap();
+        exact_moov[sz + 8..sz + 12].copy_from_slice(&1u32.to_be_bytes());
+        let tracks = admission_tracks(&exact_moov).expect("admission accepts");
+        let rates: Vec<f64> = tracks[0].frame_rates().collect();
+        assert_eq!(rates.len(), 1);
+        assert_eq!(rates[0].to_bits(), reader_fps.to_bits());
+        assert!(41.0 / rates[0] * 5.0 >= 12.0);
+    }
+
+    #[test]
+    fn admission_rejects_trailing_bytes_truncated_stsd_and_covers_stz2_soun_mvex_nested() {
+        let moov = admission_movie(*b"avc1", 448, vec![(12, 2)]);
+
+        for tail in 1..8usize {
+            let mut with_tail = moov.clone();
+            with_tail.extend_from_slice(&b"\x00\x00\x00\x08trak"[..tail]);
+            assert!(admission_tracks(&with_tail).is_none(), "moov tail={tail}");
+        }
+        let mut trak_tail = moov.clone();
+        let trak_pos = trak_tail.windows(4).position(|k| k == b"trak").unwrap() - 4;
+        let trak_len = u32::from_be_bytes(trak_tail[trak_pos..trak_pos + 4].try_into().unwrap());
+        trak_tail[trak_pos..trak_pos + 4].copy_from_slice(&(trak_len + 5).to_be_bytes());
+        trak_tail.extend_from_slice(b"\x00\x00\x00\x08x");
+        assert!(admission_tracks(&trak_tail).is_none());
+
+        let build_moov = |sample_tail_len: usize, size_box: Vec<u8>| {
+            let mut mvhd = vec![0u8; 8];
+            mvhd.extend_from_slice(&1000u32.to_be_bytes());
+            mvhd.extend_from_slice(&3000u32.to_be_bytes());
+            mvhd.extend_from_slice(&[0u8; 80]);
+            let mut mdhd = vec![0u8; 8];
+            mdhd.extend_from_slice(&8u32.to_be_bytes());
+            mdhd.extend_from_slice(&24u32.to_be_bytes());
+            mdhd.extend_from_slice(&[0u8; 4]);
+            let mut hdlr = vec![0u8; 4];
+            hdlr.extend_from_slice(b"vide");
+            hdlr.extend_from_slice(&[0u8; 13]);
+            let mut avc1 = vec![0u8; 24];
+            avc1.extend_from_slice(&320u16.to_be_bytes());
+            avc1.extend_from_slice(&240u16.to_be_bytes());
+            avc1.extend_from_slice(&vec![0u8; sample_tail_len]);
+            let mut stsd = 1u32.to_be_bytes().to_vec();
+            stsd.extend_from_slice(&boxed(*b"avc1", &avc1));
+            let mut stts = 1u32.to_be_bytes().to_vec();
+            stts.extend_from_slice(&12u32.to_be_bytes());
+            stts.extend_from_slice(&2u32.to_be_bytes());
+            let stbl = [
+                boxed(*b"stsd", &full(0, &stsd)),
+                boxed(*b"stts", &full(0, &stts)),
+                size_box,
+            ]
+            .concat();
+            let mdia = [
+                boxed(*b"mdhd", &full(0, &mdhd)),
+                boxed(*b"hdlr", &full(0, &hdlr)),
+                boxed(*b"minf", &boxed(*b"stbl", &stbl)),
+            ]
+            .concat();
+            [
+                boxed(*b"mvhd", &full(0, &mvhd)),
+                boxed(*b"trak", &boxed(*b"mdia", &mdia)),
+            ]
+            .concat()
+        };
+
+        let const_stsz = || {
+            let mut body = 1u32.to_be_bytes().to_vec();
+            body.extend_from_slice(&12u32.to_be_bytes());
+            boxed(*b"stsz", &full(0, &body))
+        };
+        assert!(admission_tracks(&build_moov(0, const_stsz())).is_none());
+        assert!(admission_tracks(&build_moov(50, const_stsz())).is_some());
+
+        for (bits, payload_len, ok) in [
+            (4u8, 6usize, true),
+            (8, 12, true),
+            (16, 24, true),
+            (4, 5, false),
+            (12, 18, false),
+        ] {
+            let mut body = vec![0, 0, 0, bits];
+            body.extend_from_slice(&12u32.to_be_bytes());
+            body.extend_from_slice(&vec![0u8; payload_len]);
+            let stz2 = boxed(*b"stz2", &full(0, &body));
+            assert_eq!(
+                admission_tracks(&build_moov(50, stz2)).is_some(),
+                ok,
+                "stz2 bits={bits} len={payload_len}"
+            );
+        }
+
+        let handler_trak = |kind: &[u8; 4]| {
+            let mut hdlr = vec![0u8; 4];
+            hdlr.extend_from_slice(kind);
+            hdlr.extend_from_slice(&[0u8; 13]);
+            boxed(
+                *b"trak",
+                &boxed(*b"mdia", &boxed(*b"hdlr", &full(0, &hdlr))),
+            )
+        };
+        let mut with_soun = moov.clone();
+        with_soun.extend_from_slice(&handler_trak(b"soun"));
+        assert_eq!(admission_tracks(&with_soun).unwrap().len(), 1);
+
+        let mut with_meta = moov.clone();
+        with_meta.extend_from_slice(&handler_trak(b"meta"));
+        assert!(admission_tracks(&with_meta).is_none());
+
+        let mut with_mvex = moov.clone();
+        with_mvex.extend_from_slice(&boxed(*b"mvex", &[]));
+        assert!(admission_tracks(&with_mvex).is_none());
+
+        let mut with_udta_trak = moov.clone();
+        with_udta_trak.extend_from_slice(&boxed(*b"udta", &handler_trak(b"soun")));
+        assert!(admission_tracks(&with_udta_trak).is_none());
+
+        let mut nested_direct = moov.clone();
+        let inner = handler_trak(b"soun");
+        let trak_pos = nested_direct.windows(4).position(|k| k == b"trak").unwrap() - 4;
+        let trak_len =
+            u32::from_be_bytes(nested_direct[trak_pos..trak_pos + 4].try_into().unwrap());
+        nested_direct[trak_pos..trak_pos + 4]
+            .copy_from_slice(&(trak_len + inner.len() as u32).to_be_bytes());
+        nested_direct.extend_from_slice(&inner);
+        assert!(admission_tracks(&nested_direct).is_none());
     }
 }

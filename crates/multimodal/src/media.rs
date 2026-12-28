@@ -533,9 +533,9 @@ impl MediaConnector {
         modality: crate::Modality,
         remaining: usize,
     ) -> Result<Bytes, MediaConnectorError> {
-        let url = Url::parse(source)
-            .map_err(|_| MediaConnectorError::InvalidUrl("invalid media URL".into()))?;
-        if !url.username().is_empty() || url.password().is_some() {
+        let url =
+            Url::parse(source).map_err(|err| MediaConnectorError::InvalidUrl(err.to_string()))?;
+        if has_url_credentials(&url) {
             return Err(MediaConnectorError::InvalidUrl(
                 "unexpected URL credentials".into(),
             ));
@@ -549,7 +549,7 @@ impl MediaConnector {
                 ))
             }
         };
-        self.fetch_http_bytes(&url, timeout, limit.min(remaining), media)
+        self.fetch_http_bytes_inner(&url, timeout, limit.min(remaining), media, true)
             .await
     }
 
@@ -906,6 +906,18 @@ impl MediaConnector {
         limit: usize,
         media: &'static str,
     ) -> Result<Bytes, MediaConnectorError> {
+        self.fetch_http_bytes_inner(url, budget, limit, media, false)
+            .await
+    }
+
+    async fn fetch_http_bytes_inner(
+        &self,
+        url: &Url,
+        budget: Duration,
+        limit: usize,
+        media: &'static str,
+        reject_credentials: bool,
+    ) -> Result<Bytes, MediaConnectorError> {
         if !fetched_scheme(url.scheme()) {
             return Err(MediaConnectorError::UnsupportedScheme(
                 url.scheme().to_string(),
@@ -917,7 +929,14 @@ impl MediaConnector {
         let mut attempt = 0u32;
         loop {
             match self
-                .fetch_http_bytes_once(url, budget, limit, media, &mut reserved_peak)
+                .fetch_http_bytes_once(
+                    url,
+                    budget,
+                    limit,
+                    media,
+                    reject_credentials,
+                    &mut reserved_peak,
+                )
                 .await
             {
                 Ok(bytes) => return Ok(bytes),
@@ -948,11 +967,12 @@ impl MediaConnector {
         budget: Duration,
         limit: usize,
         media: &'static str,
+        reject_credentials: bool,
         reserved_peak: &mut usize,
     ) -> Result<Bytes, MediaConnectorError> {
         let started = Instant::now();
         let timed_out = || MediaConnectorError::Timeout {
-            url: url.to_string(),
+            url: redact_url_credentials(url),
             budget,
         };
         let remaining = || -> Result<Option<Duration>, MediaConnectorError> {
@@ -968,6 +988,18 @@ impl MediaConnector {
         let mut current = url.clone();
         let mut redirects = 0;
         loop {
+            if reject_credentials && has_url_credentials(&current) {
+                let reason = MediaConnectorError::InvalidUrl("unexpected URL credentials".into());
+                return Err(if redirects == 0 {
+                    reason
+                } else {
+                    MediaConnectorError::DisallowedRedirect {
+                        url: redact_url_credentials(url),
+                        target: redact_url_credentials(&current),
+                        reason: reason.to_string(),
+                    }
+                });
+            }
             let _hop = within_budget(remaining()?, self.resolver.admit(&self.policy, &current))
                 .await
                 .ok_or_else(timed_out)?
@@ -976,8 +1008,8 @@ impl MediaConnector {
                         reason
                     } else {
                         MediaConnectorError::DisallowedRedirect {
-                            url: url.to_string(),
-                            target: current.to_string(),
+                            url: redact_url_credentials(url),
+                            target: redact_url_credentials(&current),
                             reason: reason.to_string(),
                         }
                     }
@@ -999,12 +1031,12 @@ impl MediaConnector {
                 redirects += 1;
                 if redirects > MAX_REDIRECTS {
                     return Err(MediaConnectorError::TooManyRedirects {
-                        url: url.to_string(),
+                        url: redact_url_credentials(url),
                         limit: MAX_REDIRECTS,
                     });
                 }
                 current = target.map_err(|reason| MediaConnectorError::DisallowedRedirect {
-                    url: url.to_string(),
+                    url: redact_url_credentials(url),
                     target: reason.target,
                     reason: reason.reason,
                 })?;
@@ -1205,7 +1237,7 @@ fn redirect_target(response: &reqwest::Response) -> Option<Result<Url, RefusedRe
     if !fetched_scheme(target.scheme()) {
         return Some(Err(RefusedRedirect {
             reason: MediaConnectorError::UnsupportedScheme(target.scheme().to_string()).to_string(),
-            target: target.to_string(),
+            target: redact_url_credentials(&target),
         }));
     }
     Some(Ok(target))
@@ -1326,6 +1358,17 @@ fn is_retryable_fetch_status(status: StatusCode) -> bool {
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
     )
+}
+
+fn has_url_credentials(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+fn redact_url_credentials(url: &Url) -> String {
+    let mut sanitized = url.clone();
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    sanitized.into()
 }
 
 fn redact_url_for_log(url: &Url) -> String {
