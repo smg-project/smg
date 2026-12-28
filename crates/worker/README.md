@@ -359,14 +359,14 @@ So a hook must keep to this:
 
 - **Return promptly.** Every other report on the channel waits for it.
 - **Never poll or wait for a call on the same channel.** A call that reports
-  waits for the lock that is held for the hook. If the hook polls that call or
-  waits for it, neither ends, and every later report hangs too. One poll is
-  enough when the reply has arrived or the dial fails at once. While the hook
-  hears of a call's failed dial, a call that has to dial waits for the dial
-  lock. A call that does none of this can still hang with the hook, because it
-  needs a worker of the runtime:
-  - A hook that spawns the call on its own worker and blocks that worker keeps
-    the call from running, even if nothing else reports.
+  waits for the lock that is held for the hook. If the hook waits for that
+  call, or polls it until it reports, neither ends, and every later report
+  hangs too. One poll is enough when the reply has arrived or the dial fails at
+  once. While the hook hears of a call's failed dial, a call that has to dial
+  waits for the dial lock. A call that does none of this can still hang with
+  the hook, because it needs a worker of the runtime:
+  - A hook that spawns the call and then blocks its own worker can keep the
+    call from running, even if nothing else reports.
   - Reports that wait for the hook block workers. Once they block all of them,
     the call cannot end. One can be enough on a runtime that is otherwise idle:
     if it blocks the worker that polls for I/O, no other wakes up to take over.
