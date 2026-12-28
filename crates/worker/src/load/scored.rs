@@ -495,6 +495,15 @@ mod tests {
 
     use super::*;
 
+    impl LoadKey {
+        /// What [`Self::for_url`] gives once every slot is taken.
+        pub(crate) fn without_slot(url: &str) -> Self {
+            let (url, slot) = (Arc::from(url), None);
+            let lease = Arc::new(LoadKeyLease { url, slot });
+            Self { slot, lease }
+        }
+    }
+
     #[test]
     fn load_key_shares_slot_reuses_freed_and_survives_concurrent_drop_race() {
         let a1 = LoadKey::for_url("http://scored-key-a:8000");

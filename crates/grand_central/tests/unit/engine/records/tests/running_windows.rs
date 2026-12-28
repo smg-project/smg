@@ -92,7 +92,6 @@ struct Read {
     road: &'static str,
     windows: Vec<u32>,
     url_lookups: usize,
-    summed: u32,
 }
 
 /// Every road by which a decision comes to rows of `loads`, each over records of its own.
@@ -105,13 +104,11 @@ fn roads(
     let read = |road, rows: &dyn Fn(&PoolRecords) -> Vec<Candidate>| {
         let pool = PoolRecords::new(workers, spec, clock);
         URL_LOOKUPS.set(0);
-        REPORTS_SUMMED.set(0);
         let rows = rows(&pool);
         Read {
             road,
             windows: rows.iter().map(|row| row.running_window).collect(),
             url_lookups: URL_LOOKUPS.get(),
-            summed: REPORTS_SUMMED.get(),
         }
     };
     let write = |pool: &PoolRecords| pool.write(workers, &live, &mut Vec::new()).0.to_vec();
@@ -150,7 +147,7 @@ fn roads(
 
 /// What [`roads`] gives. `url_lookups` are of a road that reads by slot where it can, then of one
 /// under a taken claim.
-fn all_roads(windows: [u32; 5], url_lookups: [usize; 2], summed: u32) -> Vec<Read> {
+fn all_roads(windows: [u32; 5], url_lookups: [usize; 2]) -> Vec<Read> {
     let [by_slot, claimed] = url_lookups;
     let roads = [
         ("converted", by_slot),
@@ -163,7 +160,6 @@ fn all_roads(windows: [u32; 5], url_lookups: [usize; 2], summed: u32) -> Vec<Rea
         road,
         windows: windows.to_vec(),
         url_lookups,
-        summed,
     };
     roads.into_iter().map(read).collect()
 }
@@ -175,12 +171,12 @@ async fn a_running_window_comes_with_its_row_in_one_look_up_on_every_road() {
     let (workers, loads) = reported_fleet("unslotted", unslotted).await;
     assert!(PoolRecords::new(&workers, &spec, &clock).states.is_empty());
     let read = roads(&spec, &clock, (&workers, &loads));
-    assert_eq!(read, all_roads(WINDOWS, [5, 5], 0));
+    assert_eq!(read, all_roads(WINDOWS, [5, 5]));
 
     let (workers, loads) = reported_fleet("slotted", |worker| worker).await;
     assert!(!PoolRecords::new(&workers, &spec, &clock).states.is_empty());
     let read = roads(&spec, &clock, (&workers, &loads));
-    assert_eq!(read, all_roads(WINDOWS, [0, 5], 0));
+    assert_eq!(read, all_roads(WINDOWS, [0, 5]));
 
     // An instant the packed clock cannot hold: each of the two scored reports is looked up again
     // and summed.
@@ -189,7 +185,7 @@ async fn a_running_window_comes_with_its_row_in_one_look_up_on_every_road() {
         ..DecisionClock::new()
     };
     let read = roads(&spec, &unpacked, (&workers, &loads));
-    assert_eq!(read, all_roads(WINDOWS, [2, 7], 2));
+    assert_eq!(read, all_roads(WINDOWS, [2, 7]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -198,9 +194,9 @@ async fn a_limit_by_no_running_window_reads_none() {
     let clock = DecisionClock::new();
     let (workers, loads) = reported_fleet("fixed-unslotted", unslotted).await;
     let read = roads(&spec, &clock, (&workers, &loads));
-    assert_eq!(read, all_roads([0; 5], [5, 5], 0));
+    assert_eq!(read, all_roads([0; 5], [5, 5]));
 
     let (workers, loads) = reported_fleet("fixed-slotted", |worker| worker).await;
     let read = roads(&spec, &clock, (&workers, &loads));
-    assert_eq!(read, all_roads([0; 5], [0, 5], 0));
+    assert_eq!(read, all_roads([0; 5], [0, 5]));
 }

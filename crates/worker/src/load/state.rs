@@ -1548,11 +1548,15 @@ impl LoadSnapshot {
         key: Option<&LoadKey>,
         worker: &dyn Worker,
     ) -> (Option<&ScoredRow>, Option<NonZeroU32>) {
-        let key = key.filter(|key| key.slot().is_some());
-        let key = key.or_else(|| Some(&self.entries.get(worker.url())?.key));
-        let row = key.and_then(|key| self.scored_rows.table().get(key, worker));
+        let Some((key, slot)) = key.and_then(|key| Some((key, key.slot()?))) else {
+            let entry = self.entries.get(worker.url());
+            let entry = entry.filter(|entry| entry.matches_worker(worker));
+            let row = entry.and_then(|entry| self.scored_rows.get_by_slot(entry.key.slot()));
+            return (row, entry.and_then(|e| e.sample.as_ref()?.running_window));
+        };
+        let row = self.scored_rows.table().get(key, worker);
         let stated = row.and_then(|row| NonZeroU32::new(row.summary.max_running));
-        let kept = || self.scored_rows.window(key?.slot()?, worker);
+        let kept = || self.scored_rows.window(slot, worker);
         (row, stated.or_else(kept))
     }
 
@@ -6167,17 +6171,22 @@ mod tests {
         );
     }
 
-    /// The scored row's own window and the kept one, which the slot gives as the URL does.
+    /// The scored row's own window and the kept one, which the worker's key gives as the URL does.
     fn row_and_kept(
         snapshot: &LoadSnapshot,
         worker: &Arc<dyn Worker>,
     ) -> (Option<u32>, Option<u32>) {
         let (row, window) = snapshot.scored_row_and_window(None, worker.as_ref());
-        let key = key_for_worker(worker.as_ref());
+        let entry = snapshot.entries.get(worker.url());
+        let key = entry.map_or_else(
+            || key_for_worker(worker.as_ref()),
+            |entry| entry.key.clone(),
+        );
         URL_LOOKUPS.set(0);
-        let (by_slot, kept) = snapshot.scored_row_and_window(Some(&key), worker.as_ref());
-        assert_eq!(URL_LOOKUPS.get(), 0, "a slot needs no lookup by URL");
-        assert_eq!(by_slot.map(ptr::from_ref), row.map(ptr::from_ref));
+        let (by_key, kept) = snapshot.scored_row_and_window(Some(&key), worker.as_ref());
+        let lookups = usize::from(key.slot().is_none());
+        assert_eq!(URL_LOOKUPS.get(), lookups, "a slot needs no lookup by URL");
+        assert_eq!(by_key.map(ptr::from_ref), row.map(ptr::from_ref));
         assert_eq!(kept, window);
         let scored = snapshot.scored_row_for(worker.as_ref());
         assert_eq!(row.map(ptr::from_ref), scored.map(ptr::from_ref));
@@ -6189,49 +6198,77 @@ mod tests {
 
     #[test]
     fn a_kept_window_stands_beside_its_row_and_outlives_it() {
+        for slotted in [true, false] {
+            let (registry, state) = setup();
+            let worker = ready_worker("http://w-win:8080", "m");
+            registry.register(Arc::clone(&worker)).unwrap();
+            let read = || row_and_kept(&state.snapshot(), &worker);
+            let report = |windows: &[(i32, bool)]| {
+                let outcome = windowed_outcome(2, windows, tick());
+                state.publish(vec![(Arc::clone(&worker), outcome)]);
+            };
+            // An entry without a slot has no scored row.
+            let row = |window: u32| slotted.then_some(window);
+            assert_eq!(read(), (None, None));
+            start_idle(&state, &worker);
+            if !slotted {
+                state.rebuild(|snapshot, changed| {
+                    let entry = snapshot.entries.get_mut(worker.url()).expect("started");
+                    entry.key = LoadKey::without_slot(worker.url());
+                    changed.record(Arc::from(worker.url()));
+                });
+            }
+            assert_eq!(read(), (None, None), "a start states no window");
+
+            report(&[(3, false), (3, false)]);
+            assert_eq!(read(), (row(6), Some(6)), "slotted: {slotted}");
+            let replacement = ready_worker(worker.url(), "m");
+            let replaced = || row_and_kept(&state.snapshot(), &replacement);
+            assert_eq!(replaced(), (None, None));
+            report(&[(3, false)]);
+            assert_eq!(read(), (row(0), Some(6)), "a partial report keeps it");
+            assert_eq!(replaced(), (None, None));
+            report(&[(4, false), (4, false)]);
+            assert_eq!(read(), (row(8), Some(8)), "a whole report takes its place");
+            report(&[(0, false), (0, false)]);
+            assert_eq!(read(), (row(0), None), "a whole report of none ends it");
+
+            report(&[(3, false), (3, false)]);
+            state.publish(vec![(Arc::clone(&worker), Failed)]);
+            assert_eq!(read(), (None, Some(6)), "an idle worker's failed poll");
+            assert_eq!(replaced(), (None, None));
+            report(&[(3, false), (3, false)]);
+            state.recover(Vec::new());
+            assert_eq!(read(), (None, Some(6)), "a report set aside at a restart");
+
+            state.publish(vec![(Arc::clone(&worker), Empty)]);
+            assert_eq!(read(), (None, None), "a withdrawal");
+            assert!(state.snapshot().scored_rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_lookup_by_url_takes_the_kept_window_from_the_entry_it_found() {
         let (registry, state) = setup();
-        let worker = ready_worker("http://w-win:8080", "m");
+        let worker = ready_worker("http://w-win-url:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
-        let read = || row_and_kept(&state.snapshot(), &worker);
-        let report = |windows: &[(i32, bool)]| {
+        for windows in [&[(3, false), (3, false)][..], &[(3, false)]] {
             let outcome = windowed_outcome(2, windows, tick());
             state.publish(vec![(Arc::clone(&worker), outcome)]);
+        }
+        let mut snapshot = LoadSnapshot::clone(&state.snapshot());
+        let key = key_for_worker(worker.as_ref());
+        let window = |snapshot: &LoadSnapshot, key| {
+            let (_, window) = snapshot.scored_row_and_window(key, worker.as_ref());
+            window.map(NonZeroU32::get)
         };
-        assert_eq!(read(), (None, None));
-        start_idle(&state, &worker);
-        assert_eq!(read(), (None, None), "a start states no window");
-
-        report(&[(3, false), (3, false)]);
-        assert_eq!(read(), (Some(6), Some(6)));
-        let replacement = ready_worker(worker.url(), "m");
-        assert_eq!(row_and_kept(&state.snapshot(), &replacement), (None, None));
-        report(&[(3, false)]);
-        assert_eq!(
-            read(),
-            (Some(0), Some(6)),
-            "a partial report keeps the window"
-        );
-        assert_eq!(row_and_kept(&state.snapshot(), &replacement), (None, None));
-        report(&[(4, false), (4, false)]);
-        assert_eq!(read(), (Some(8), Some(8)), "a whole report takes its place");
-        report(&[(0, false), (0, false)]);
-        assert_eq!(
-            read(),
-            (Some(0), None),
-            "a whole report of no window ends it"
-        );
-
-        report(&[(3, false), (3, false)]);
-        state.publish(vec![(Arc::clone(&worker), Failed)]);
-        assert_eq!(read(), (None, Some(6)), "an idle worker's failed poll");
-        assert_eq!(row_and_kept(&state.snapshot(), &replacement), (None, None));
-        report(&[(3, false), (3, false)]);
-        state.recover(Vec::new());
-        assert_eq!(read(), (None, Some(6)), "a report set aside at a restart");
-
-        state.publish(vec![(Arc::clone(&worker), Empty)]);
-        assert_eq!(read(), (None, None), "a withdrawal");
-        assert!(state.snapshot().scored_rows.is_empty());
+        assert_eq!(window(&snapshot, Some(&key)), Some(6));
+        // With nothing left by slot, a second lookup there comes back without a window.
+        snapshot.scored_rows.clear(key.slot());
+        assert_eq!(window(&snapshot, Some(&key)), None);
+        URL_LOOKUPS.set(0);
+        assert_eq!(window(&snapshot, None), Some(6));
+        assert_eq!(URL_LOOKUPS.get(), 1);
     }
 
     #[test]
