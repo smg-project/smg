@@ -8,11 +8,14 @@ use ndarray::Array4;
 use serde_json::Value;
 
 use super::llava::{CLIP_MEAN, CLIP_STD};
-use crate::vision::{
-    processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
-    scratch,
-    transforms::{self, TransformError},
-    PreProcessorConfig,
+use crate::{
+    buffer_pool::{self, PooledFrame},
+    vision::{
+        processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
+        scratch,
+        transforms::{self, TransformError},
+        PreProcessorConfig,
+    },
 };
 
 pub(crate) const IMAGE_SIZE: u32 = 728;
@@ -243,15 +246,15 @@ impl Step3VLProcessor {
         Ok(plan)
     }
 
-    fn normalized_square(
+    fn normalized_square_bytes(
         &self,
-        rgb: &RgbImage,
+        raw: &[u8],
+        (width, height): (u32, u32),
         side: u32,
         planes: &mut Vec<f32>,
     ) -> Result<(), TransformError> {
-        let (width, height) = rgb.dimensions();
         if (width, height) == (side, side) {
-            let (pixels, _) = transforms::rgb_pixels(rgb).as_chunks::<3>();
+            let (pixels, _) = raw.as_chunks::<3>();
             // Eight pixels a step: an array a step keeps the extend trusted, so every float is
             // written once.
             let (eights, rest) = pixels.as_chunks::<8>();
@@ -262,7 +265,7 @@ impl Step3VLProcessor {
             }
         } else {
             transforms::resize_bilinear_torch_aa_normalized(
-                transforms::rgb_pixels(rgb),
+                raw,
                 width,
                 height,
                 side,
@@ -272,6 +275,28 @@ impl Step3VLProcessor {
             )?;
         }
         Ok(())
+    }
+
+    fn resize_pil_pooled(
+        raw: &[u8],
+        src: (u32, u32),
+        dst: (u32, u32),
+    ) -> Result<Option<PooledFrame>, TransformError> {
+        if src == dst {
+            return Ok(None);
+        }
+        let len = (dst.0 as usize)
+            .checked_mul(dst.1 as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| {
+                TransformError::ShapeError(format!(
+                    "PIL bilinear RGB resize {}x{} overflows buffer size",
+                    dst.0, dst.1
+                ))
+            })?;
+        let mut frame = PooledFrame(buffer_pool::take(len));
+        transforms::resize_bilinear_pil_rgb_pooled_into(raw, src, dst, &mut frame.0)?;
+        Ok(Some(frame))
     }
 
     fn process(
@@ -293,42 +318,47 @@ impl Step3VLProcessor {
             Some(side) => Cow::Owned(transforms::paste_rgb(&source, side, side, 0, 0, black)),
             None => source,
         };
-        let view = if padded.dimensions() == plan.view {
-            padded
-        } else {
-            Cow::Owned(transforms::resize_bilinear_pil_rgb(
-                transforms::rgb_pixels(&padded),
-                padded.width(),
-                padded.height(),
-                plan.view.0,
-                plan.view.1,
-            )?)
+        let view_frame = Self::resize_pil_pooled(
+            transforms::rgb_pixels(&padded),
+            padded.dimensions(),
+            plan.view,
+        )?;
+        let (view_raw, view_dim) = match &view_frame {
+            Some(frame) => (frame.0.as_slice(), plan.view),
+            None => (transforms::rgb_pixels(&padded), padded.dimensions()),
         };
-        self.normalized_square(&view, IMAGE_SIZE, views)?;
+        self.normalized_square_bytes(view_raw, view_dim, IMAGE_SIZE, views)?;
 
         if let Some(grid) = plan.crops {
-            let cut = if view.dimensions() == grid.source {
-                Cow::Borrowed(view.as_ref())
-            } else {
-                Cow::Owned(transforms::resize_bilinear_pil_rgb(
-                    transforms::rgb_pixels(&view),
-                    view.width(),
-                    view.height(),
-                    grid.source.0,
-                    grid.source.1,
-                )?)
+            let cut_frame = Self::resize_pil_pooled(view_raw, view_dim, grid.source)?;
+            let (cut_raw, (cut_w, cut_h)) = match &cut_frame {
+                Some(frame) => (frame.0.as_slice(), grid.source),
+                None => (view_raw, view_dim),
             };
             let columns = window_starts(grid.source.0, grid.window);
             let rows = window_starts(grid.source.1, grid.window);
             for (row, &y) in rows.iter().enumerate() {
                 for (column, &x) in columns.iter().enumerate() {
-                    let crop = transforms::crop_rgb(&cut, x, y, grid.window, grid.window);
+                    let crop = transforms::crop_rgb_bytes(
+                        cut_raw,
+                        cut_w,
+                        cut_h,
+                        x,
+                        y,
+                        grid.window,
+                        grid.window,
+                    );
                     let crop = if crop.dimensions() == (grid.window, grid.window) {
                         crop
                     } else {
                         transforms::paste_rgb(&crop, grid.window, grid.window, 0, 0, black)
                     };
-                    self.normalized_square(&crop, PATCH_SIZE, crops)?;
+                    self.normalized_square_bytes(
+                        transforms::rgb_pixels(&crop),
+                        crop.dimensions(),
+                        PATCH_SIZE,
+                        crops,
+                    )?;
                     newlines.push(i64::from(
                         column + 1 == columns.len() && row + 1 < rows.len(),
                     ));
@@ -654,7 +684,12 @@ mod tests {
             let rgb = RgbImage::from_raw(side, side, bytes.clone()).unwrap();
             let mut planes = vec![-1.0];
             processor
-                .normalized_square(&rgb, side, &mut planes)
+                .normalized_square_bytes(
+                    transforms::rgb_pixels(&rgb),
+                    rgb.dimensions(),
+                    side,
+                    &mut planes,
+                )
                 .unwrap();
             let pixels = (side * side) as usize;
             assert_eq!(planes.len(), 1 + 3 * pixels, "side {side}");
@@ -860,5 +895,199 @@ mod tests {
             let strip = DynamicImage::new_rgb8(width, height);
             assert!(processor.preprocess(&[&strip]).is_err(), "{width}x{height}");
         }
+    }
+
+    #[test]
+    fn pooled_cut_and_view_reuse_seeded_buffer_and_overwrite_all_crops() {
+        use crate::{
+            buffer_pool::{allocation_capacity, with_pool, BufferPool},
+            test_support::lcg_bytes,
+            vision::execution::on_caller,
+        };
+        static SEEDED_CUT_POOL: BufferPool = BufferPool::new();
+        static BATCH_POOL: BufferPool = BufferPool::new();
+        static VIEW_POOL: BufferPool = BufferPool::new();
+
+        let crops_bits = |mut out: PreprocessedEncoderInputs| -> Vec<u32> {
+            match out.model_specific.remove(PATCH_PIXEL_VALUES) {
+                Some(ModelSpecificValue::Tensor { data, .. }) => {
+                    data.into_iter().map(f32::to_bits).collect()
+                }
+                other => panic!("unexpected crops tensor: {other:?}"),
+            }
+        };
+        let processor = Step3VLProcessor::new();
+        let img_v = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(1008, 1009, lcg_bytes(1008 * 1009 * 3, 11)).expect("img_v"),
+        );
+        let img_h = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(1513, 504, lcg_bytes(1513 * 504 * 3, 17)).expect("img_h"),
+        );
+        let cut_v_bytes = 1008 * 1008 * 3;
+        let cut_h_bytes = 1512 * 504 * 3;
+        let cut_cap = allocation_capacity(cut_v_bytes);
+        assert_eq!(cut_cap, allocation_capacity(cut_h_bytes));
+
+        let ref_cut_v = transforms::resize_bilinear_pil_rgb(
+            img_v.as_rgb8().expect("v").as_raw(),
+            1008,
+            1009,
+            1008,
+            1008,
+        )
+        .expect("ref cut v");
+        let ref_cut_h = transforms::resize_bilinear_pil_rgb(
+            img_h.as_rgb8().expect("h").as_raw(),
+            1513,
+            504,
+            1512,
+            504,
+        )
+        .expect("ref cut h");
+
+        let seeded = vec![0xA5_u8; cut_cap];
+        let ptr = seeded.as_ptr();
+        SEEDED_CUT_POOL.recycle(seeded);
+        assert_eq!(SEEDED_CUT_POOL.trim_if_quiet(), 0);
+        let Some(frame) = with_pool(&SEEDED_CUT_POOL, || {
+            on_caller(|| {
+                Step3VLProcessor::resize_pil_pooled(
+                    img_v.as_rgb8().expect("v").as_raw(),
+                    (1008, 1009),
+                    (1008, 1008),
+                )
+            })
+        })
+        .expect("pooled resize ok") else {
+            panic!("expected pooled frame");
+        };
+        assert_eq!(SEEDED_CUT_POOL.held(), 0, "resize must take seeded buffer");
+        assert_eq!(frame.0.as_ptr(), ptr, "resize must reuse seeded buffer");
+        assert_eq!(frame.0.capacity(), cut_cap);
+        assert_eq!(frame.0.as_slice(), ref_cut_v.as_raw().as_slice());
+        with_pool(&SEEDED_CUT_POOL, || drop(frame));
+        assert_eq!(SEEDED_CUT_POOL.trim_if_quiet(), 0);
+        assert_eq!(SEEDED_CUT_POOL.held(), cut_cap);
+
+        let mut want_batch = crops_bits(
+            processor
+                .preprocess(&[&DynamicImage::ImageRgb8(ref_cut_v)])
+                .expect("ref v"),
+        );
+        want_batch.extend_from_slice(&crops_bits(
+            processor
+                .preprocess(&[&DynamicImage::ImageRgb8(ref_cut_h)])
+                .expect("ref h"),
+        ));
+
+        let batch_seeded = vec![0xA5_u8; cut_cap];
+        let batch_ptr = batch_seeded.as_ptr();
+        BATCH_POOL.recycle(batch_seeded);
+        assert_eq!(BATCH_POOL.trim_if_quiet(), 0);
+        let batch_out = with_pool(&BATCH_POOL, || {
+            on_caller(|| processor.preprocess(&[&img_v, &img_h]))
+        })
+        .expect("batch preprocess ok");
+        assert_eq!(BATCH_POOL.trim_if_quiet(), 0, "batch must use seeded cut");
+        assert_eq!(BATCH_POOL.held(), cut_cap, "batch must recycle cut once");
+        let batch_reused = BATCH_POOL.take(cut_h_bytes);
+        assert_eq!(batch_reused.as_ptr(), batch_ptr);
+        BATCH_POOL.recycle(batch_reused);
+        assert_eq!(crops_bits(batch_out), want_batch, "stale/poisoned cut leak");
+
+        let no_crops = Step3VLProcessor::with_crops(false);
+        let view_img = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(3025, 252, lcg_bytes(3025 * 252 * 3, 23)).expect("view_img"),
+        );
+        let view_dim = no_crops.plan(3025, 252).view;
+        let view_bytes = view_dim.0 as usize * view_dim.1 as usize * 3;
+        let view_seeded = vec![0xA5_u8; allocation_capacity(view_bytes)];
+        let view_ptr = view_seeded.as_ptr();
+        VIEW_POOL.recycle(view_seeded);
+        assert_eq!(VIEW_POOL.trim_if_quiet(), 0);
+        let _ = with_pool(&VIEW_POOL, || {
+            on_caller(|| no_crops.preprocess(&[&view_img]))
+        })
+        .expect("view resize ok");
+        assert_eq!(VIEW_POOL.trim_if_quiet(), 0, "view resize must use pool");
+        let view_reused = VIEW_POOL.take(view_bytes);
+        assert_eq!(view_reused.as_ptr(), view_ptr);
+        VIEW_POOL.recycle(view_reused);
+
+        let par_src = lcg_bytes(1009 * 1009 * 3, 53);
+        let mut par_out = vec![0xA5_u8; 1008 * 1008 * 3];
+        transforms::resize_bilinear_pil_rgb_pooled_into(
+            &par_src,
+            (1009, 1009),
+            (1008, 1008),
+            &mut par_out,
+        )
+        .expect("parallel pooled resize ok");
+        assert_eq!(
+            par_out,
+            transforms::resize_bilinear_pil_rgb(&par_src, 1009, 1009, 1008, 1008)
+                .expect("parallel ref ok")
+                .into_raw()
+        );
+    }
+
+    #[test]
+    fn mid_request_error_returns_taken_buffers_once() {
+        use crate::{
+            buffer_pool::{allocation_capacity, with_pool, BufferPool},
+            test_support::lcg_bytes,
+            vision::execution::on_caller,
+        };
+        static ERR_POOL: BufferPool = BufferPool::new();
+        static PREFLIGHT_POOL: BufferPool = BufferPool::new();
+
+        let cap = allocation_capacity(1008 * 1008 * 3);
+        let seeded = vec![0xA5_u8; cap];
+        let ptr = seeded.as_ptr();
+        ERR_POOL.recycle(seeded);
+        assert_eq!(ERR_POOL.trim_if_quiet(), 0);
+        assert!(with_pool(&ERR_POOL, || {
+            on_caller(|| Step3VLProcessor::resize_pil_pooled(&[0_u8; 3], (2, 2), (1008, 1008)))
+        })
+        .is_err());
+        assert_eq!(ERR_POOL.trim_if_quiet(), 0, "guard must return on error");
+        assert_eq!(ERR_POOL.held(), cap, "error must return buffer once");
+        let reused = ERR_POOL.take(1008 * 1008 * 3);
+        assert_eq!(reused.as_ptr(), ptr);
+        ERR_POOL.recycle(reused);
+
+        let processor = Step3VLProcessor::new();
+        let valid = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(1008, 1009, lcg_bytes(1008 * 1009 * 3, 31)).expect("valid"),
+        );
+        let refused = DynamicImage::new_rgb8(6048, 64);
+        assert!(with_pool(&PREFLIGHT_POOL, || {
+            on_caller(|| processor.preprocess(&[&valid, &refused]))
+        })
+        .is_err());
+        assert_eq!(PREFLIGHT_POOL.held(), 0);
+    }
+
+    #[test]
+    fn roads_without_pil_resize_do_not_touch_pool() {
+        use crate::{
+            buffer_pool::{with_pool, BufferPool},
+            test_support::lcg_bytes,
+            vision::execution::on_caller,
+        };
+        static NOOP_POOL: BufferPool = BufferPool::new();
+
+        let processor = Step3VLProcessor::new();
+        let small = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(512, 512, lcg_bytes(512 * 512 * 3, 37)).expect("small"),
+        );
+        let exact = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(1008, 504, lcg_bytes(1008 * 504 * 3, 41)).expect("exact"),
+        );
+        let _ =
+            with_pool(&NOOP_POOL, || on_caller(|| processor.preprocess(&[&small]))).expect("ok");
+        let _ =
+            with_pool(&NOOP_POOL, || on_caller(|| processor.preprocess(&[&exact]))).expect("ok");
+        assert_eq!(NOOP_POOL.held(), 0);
     }
 }

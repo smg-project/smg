@@ -1888,7 +1888,10 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
         }))
     };
     let small = pixels(640, 480);
-    for (sent_images, width, height, crops) in [(2, 1024, 768, 4), (4, 1920, 1080, 8)] {
+    for (sent_images, width, height, crops, pool_calls, pool_bytes) in [
+        (2, 1024, 768, 4, 2, 5 << 20),
+        (4, 1920, 1080, 8, 2, 9 << 20),
+    ] {
         let next = pixels(width, height);
         for _ in 0..2 {
             drop(step3.preprocess(&[&next]).expect("preprocess"));
@@ -1908,9 +1911,13 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
         );
         assert_eq!(
             (without.calls, without.bytes),
-            (with.calls + 1, with.bytes + crops_bytes),
-            "{width}x{height} behind {sent_images} sent views: the call allocates its crops of \
-             {crops_bytes} bytes beside the returned storage, not its views of {views_bytes}"
+            (
+                with.calls + 1 - pool_calls,
+                with.bytes + crops_bytes - pool_bytes
+            ),
+            "{width}x{height} behind {sent_images} sent views: the second call allocates \
+             {crops_bytes} crop bytes beside the returned storage (not {views_bytes} view bytes) \
+             while reusing the {pool_calls} pooled buffers ({pool_bytes} bytes) filled by the first"
         );
     }
 }
