@@ -165,6 +165,7 @@ The contract was written for it: it has a push of the document "for every fallba
 
 ### Decision 7: shadow and explain
 
+A document names a shadow under a binding's `compare`: a second profile whose decisions are only counted.
 The engine runs a single request's shadow, and counts as skipped one that reads affinity rows of its own.
 Inside a lent placement map a head stands by the live profile's test of a worker.
 So a shadow that reads the live rows is counted as skipped too where the engine cannot tell that both profiles hold a worker to one test.
@@ -184,7 +185,7 @@ Under the rule its shadow starts from the session pins the live side read, and w
 A shadow with a picker of its own runs its own profile beside a side the assignment alone placed.
 A shadow that reads a ring where neither live side does is stated its own place on the lent ring ahead of that run, as a single request's shadow is.
 A host reads the shadow counts in one call of the engine (`InProcess::shadow_counts`).
-A gateway shows them at each scrape of its metrics endpoint, as the series `smg_policy_shadow_decisions_total`.
+A gateway shows them at each scrape of its metrics endpoint, as the series `smg_policy_compare_decisions_total`.
 A served controller shows its own under that name at each scrape of its endpoint.
 A gateway takes a document that names a pair's shadows.
 A served controller asks each side's shadow at a pair's first decision, and counts it behind the filing of the pair's leases.

@@ -927,7 +927,7 @@ It is taken once a call, ahead of the binding.
 | `sessions` | One rule of the block `sessions`, by its name. |
 | `labels` | The labels that a worker must carry to serve the binding's requests. |
 | `override` | Whether a request may name the profile that decides it: `locked` or `allowed`. |
-| `shadow` | A second profile that decides beside the live one. Its choice is only counted, and no request is sent twice. |
+| `compare` | A second profile that decides beside the live one. Its choice is only counted, and no request is sent twice. |
 | `canary` | A second profile that decides a share of the requests. Exactly one of `percent`, `tenants` and `header` chooses the share. |
 
 The rules:

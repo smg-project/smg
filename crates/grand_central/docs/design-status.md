@@ -39,7 +39,7 @@ The record writer and its tests are 3,354 more.
 | `canary` | **[partly]** | [below](#what-is-missing-part-by-part) |
 | An `admission` switched on | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A request that names its profile (`override: allowed`) | **[partly]** | [below](#what-is-missing-part-by-part) |
-| `shadow`, `explain.sample` | **[partly]** | [below](#what-is-missing-part-by-part) |
+| `compare`, `explain.sample` | **[partly]** | [below](#what-is-missing-part-by-part) |
 | The ten presets and the conversion from routing settings | **[built]** | |
 | A worker's `policy` label names its model's policy | **[partly]** | [below](#what-is-missing-part-by-part) |
 | The stage interfaces and a builder's own stages | **[built]** | |
@@ -135,7 +135,7 @@ The record writer and its tests are 3,354 more.
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
   an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3), beside `match.uncached_tokens` too
 
-- `shadow`, `explain.sample`: the engine runs a single request's shadow, but not one that reads affinity rows of its own;
+- `compare`, `explain.sample`: the engine runs a single request's shadow, as it calls the profile that `compare` names, but not one that reads affinity rows of its own;
   it runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, in a host's own process and through a served controller;
   a gateway takes a document that names them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7)
 

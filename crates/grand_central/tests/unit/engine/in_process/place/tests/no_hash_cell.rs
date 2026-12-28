@@ -212,7 +212,7 @@ fn a_request_under_a_document_that_reads_what_workers_hold_is_made_as_before() {
     shadowed
         .profiles
         .insert("slice".into(), slice.expect("the sliced profile"));
-    shadowed.bindings[0].shadow = Some(ShadowSpec::Profile("slice".into()));
+    shadowed.bindings[0].compare = Some(ShadowSpec::Profile("slice".into()));
     let mut stages = StageRegistry::builtin();
     let added = stages.scorer("reads-holders", || Box::new(Holds));
     added.expect("a free name");

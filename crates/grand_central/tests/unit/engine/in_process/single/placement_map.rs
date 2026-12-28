@@ -317,7 +317,7 @@ fn a_heads_holders_are_asked_that_profiles_test_beside_a_shadow_too() {
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
     document.bindings[1].profile = Some("roomed".into());
-    document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
+    document.bindings[1].compare = Some(ShadowSpec::Profile("plain".to_owned()));
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
     assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");

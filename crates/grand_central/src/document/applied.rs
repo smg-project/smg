@@ -154,7 +154,7 @@ impl AppliedSpec {
             && document
                 .bindings
                 .iter()
-                .all(|binding| binding.shadow.is_none());
+                .all(|binding| binding.compare.is_none());
         let no_block = depth.read == HashDepth::Unread && !engine.needs().affinity;
         Self {
             engine,
@@ -717,7 +717,7 @@ fn keyed_profiles(binding: &BindingSpec) -> Vec<&str> {
             .chain(named.sides().filter_map(keyed))
     }
     let mut names: Vec<&str> = binding.profile.iter().flat_map(keyed_of).collect();
-    match &binding.shadow {
+    match &binding.compare {
         Some(ShadowSpec::Profile(name)) => names.push(name),
         Some(ShadowSpec::Sides(sides)) => {
             let sides = sides

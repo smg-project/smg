@@ -14,7 +14,7 @@ fn a_shadow_reads_its_live_rows_only_where_it_would_be_handed_them() {
         let mut profile = profile.expect("the preset's profile");
         turn(&mut profile);
         document.profiles.insert("second".into(), profile);
-        document.bindings[0].shadow = Some(spec::ShadowSpec::Profile("second".into()));
+        document.bindings[0].compare = Some(spec::ShadowSpec::Profile("second".into()));
         let engine = document.validate().expect("a binding with a shadow");
         let due = engine.shadow_for("m", Phase::Single);
         due.map(|(at, rows)| (rows, engine.shadow_cap_at(at)))
@@ -101,7 +101,7 @@ fn a_shadow_that_reads_the_record_in_a_column_is_asked_under_its_live_profiles_s
             ("second".to_owned(), whole(shadow)),
         ]
         .into();
-        document.bindings[0].shadow = Some(spec::ShadowSpec::Profile("second".into()));
+        document.bindings[0].compare = Some(spec::ShadowSpec::Profile("second".into()));
         let engine = document.validate().expect("a binding with a shadow");
         assert_eq!(engine.affinity_rows_cap("m", Phase::Single), 0);
         engine.shadow_for("m", Phase::Single).map(|(_, rows)| rows)
@@ -158,7 +158,7 @@ fn a_shadow_of_other_filters_is_named_rows_of_its_own_under_a_sample() {
         let mut second = live.clone();
         shadow(&mut second);
         document.profiles.insert("second".into(), second);
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("second".into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile("second".into()));
         let engine = document.validate_in(&catalog, &[]);
         engine.expect("a binding with a shadow")
     };
@@ -249,7 +249,7 @@ fn a_shadow_of_another_reading_of_its_holders_is_named_rows_of_its_own() {
         let mut second = live.clone();
         shadow(&mut second);
         document.profiles.insert("second".into(), second);
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("second".into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile("second".into()));
         let engine = document.validate_in(&catalog, &[]);
         let engine = engine.expect("a binding with a shadow");
         engine.shadow_for("m", Phase::Single).map(|(_, rows)| rows)
@@ -279,7 +279,7 @@ fn a_pool_is_ruled_for_its_shadow_where_the_live_profile_rules_by_none() {
     let alone = document.validate().expect("the preset validates");
     assert_eq!(alone.pool_rule_for("m", Phase::Single), None);
     document.profiles.insert("second".into(), second);
-    document.bindings[0].shadow = Some(spec::ShadowSpec::Profile("second".into()));
+    document.bindings[0].compare = Some(spec::ShadowSpec::Profile("second".into()));
     let engine = document.validate().expect("a binding with a shadow");
     assert_eq!(engine.warm_up_rule_for("m", Phase::Single), None);
     assert_eq!(engine.pool_rule_for("m", Phase::Single), rule);
@@ -300,7 +300,7 @@ fn a_pool_keeps_the_record_for_its_shadow_where_the_live_profile_is_named_no_row
     let alone = document.validate().expect("the preset validates");
     assert_eq!(alone.pool_record_for("m", Phase::Single), None);
     document.profiles.insert("second".into(), second.clone());
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("second".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("second".into()));
     let engine = document.validate().expect("a binding with a shadow");
     assert!(!engine.reads_sent_for("m", Phase::Single));
     assert_eq!(engine.pool_record_for("m", Phase::Single), Some(false));
@@ -383,7 +383,7 @@ fn shadow_needs_join_the_matching_bindings_live_needs() {
         .expect("the affinity profile");
     profile.pick = spec::PickStage::Best(spec::BestParams { sample: 13 }).into();
     document.profiles.insert("second".into(), profile);
-    document.bindings[0].shadow = Some(spec::ShadowSpec::Profile("second".into()));
+    document.bindings[0].compare = Some(spec::ShadowSpec::Profile("second".into()));
     let engine = document
         .validate()
         .expect("a binding with affinity in its shadow");
@@ -649,7 +649,7 @@ fn decode_shadowed_document(decode: &str, shadow: spec::ProfileSpec) -> PolicySp
     let mut document = document.expect("the stock presets");
     document.profiles.insert("decode-next".into(), shadow);
     let sides = [("decode".to_owned(), "decode-next".to_owned())];
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into()));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(sides.into()));
     document
 }
 

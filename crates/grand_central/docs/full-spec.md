@@ -269,7 +269,7 @@ bindings:                          # read in order, and the first match wins; de
     sessions:                      # the name of a rule of the block sessions; unset = no sticky rule
     labels: []                     # a worker must carry every label to serve the binding's requests; each listed in view.labels
     override: locked               # allowed | locked: may a request name the profile that decides it
-    shadow:                        # a profile's name, or a map by role: it decides beside the live one and is only counted
+    compare:                       # a profile's name, or a map by role: it decides beside the live one and is only counted
 
     canary:                        # a second profile that decides a share of the requests
       profile:                     # a profile's name, or a map of role to profile name
@@ -438,7 +438,7 @@ pick:
 
 Under the plan `single` a binding's `profile` is one name.
 Under `pd-pair` it is a map with a profile for `prefill` and for `decode`, and under `epd` for `encode` too.
-A `shadow` and a canary's `profile` are written the same way.
+A `compare` profile and a canary's `profile` are written the same way.
 
 ```text
 bindings:
@@ -450,8 +450,8 @@ bindings:
       decode: decode-live
     admission: batch
     sessions: sticky
-    shadow:                        # prefill, decode or both; a profile that no live decision uses
-      decode: decode-shadow
+    compare:                       # prefill, decode or both; a profile that no live decision uses
+      decode: decode-trial
     canary:
       profile:                     # prefill, decode or both; a role left out keeps the binding's own
         prefill: prefill-next

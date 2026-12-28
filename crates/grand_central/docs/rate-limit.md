@@ -306,7 +306,7 @@ Its answers may hold 400,000 tokens.
 
 - **One charge a request.**
   It falls at the request's first decision, or ahead of the one pick or the draw that decides its place.
-  Retries, recognized tickets, pair decodes and shadows charge nothing.
+  Retries, recognized tickets, pair decodes and compare profiles charge nothing.
   A canary's request is charged once, under its binding's admission.
 
 - **An ask made again inside one attempt.**
