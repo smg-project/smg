@@ -925,7 +925,7 @@ pub(in crate::service::controller) fn shadowed(generation: u64) -> AppliedSpec {
     let twin = document.profiles.values().next().cloned();
     let twin = twin.expect("the preset's profile");
     document.profiles.insert("twin".into(), twin);
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     document.generation = generation;
     AppliedSpec::validate(&document).expect("the document validates")
 }
@@ -959,7 +959,7 @@ fn shadow_series(metrics: &Metrics, store: &MemoryStore) -> (String, [Option<u64
     );
     let kinds = ["agreed", "other-target", "other-outcome", "skipped"].map(|kind| {
         let series = format!(
-            "smg_policy_shadow_decisions_total{{binding=\"0\",side=\"single\",kind=\"{kind}\"}} "
+            "smg_policy_compare_decisions_total{{binding=\"0\",side=\"single\",kind=\"{kind}\"}} "
         );
         let line = rendered.lines().find(|line| line.starts_with(&series))?;
         line.rsplit(' ').next()?.parse().ok()
@@ -976,20 +976,21 @@ fn a_served_controllers_shadow_decisions_render_as_the_engines_family() {
     store.apply(unshadowed).expect("above the unbound start");
     let (rendered, kinds) = shadow_series(&metrics, &store);
     assert_eq!(kinds, [None; 4], "no binding names a shadow");
-    assert!(!rendered.contains("smg_policy_shadow_decisions_total{"));
+    assert!(!rendered.contains("smg_policy_compare_decisions_total{"));
 
     store.apply(shadowed(2)).expect("a later generation");
     let (rendered, kinds) = shadow_series(&metrics, &store);
     assert_eq!(kinds, [Some(0); 4], "a zero series from the first scrape");
     assert_eq!(
         POLICY_SHADOW_DECISIONS_TOTAL,
-        "smg_policy_shadow_decisions_total"
+        "smg_policy_compare_decisions_total"
     );
-    let help = format!("# HELP smg_policy_shadow_decisions_total {POLICY_SHADOW_DECISIONS_HELP}\n");
+    let help =
+        format!("# HELP smg_policy_compare_decisions_total {POLICY_SHADOW_DECISIONS_HELP}\n");
     assert!(rendered.contains(&help), "{rendered}");
-    assert!(rendered.contains("# TYPE smg_policy_shadow_decisions_total counter"));
+    assert!(rendered.contains("# TYPE smg_policy_compare_decisions_total counter"));
     let series = |rendered: &str| {
-        let family = |line: &&str| line.starts_with("smg_policy_shadow_decisions_total{");
+        let family = |line: &&str| line.starts_with("smg_policy_compare_decisions_total{");
         rendered.lines().filter(family).count()
     };
     assert_eq!(series(&rendered), 4, "one side of one binding");
@@ -1014,7 +1015,7 @@ fn a_served_controllers_shadow_decisions_render_as_the_engines_family() {
     );
     assert_eq!(series(&rendered), 4, "the series stand");
     let skipped =
-        "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"skipped\"} 2";
+        "smg_policy_compare_decisions_total{binding=\"0\",side=\"single\",kind=\"skipped\"} 2";
     assert!(rendered.contains(skipped), "{rendered}");
 }
 

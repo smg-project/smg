@@ -3745,7 +3745,7 @@ fn evict_by_size_zero_count_cleanup_restores_root_on_delayed_credit() {
     tree.insert_tokens(&leaf1, "t0");
 
     let t0 = intern_tenant("t0");
-    ensure_root_node_rows(
+    ensure_root_rows(
         &tree.root_tenants,
         &tree.root.tenant_last_access_time,
         &tree.tenant_token_count,
@@ -9846,7 +9846,7 @@ fn match_and_insert_lfu_replay_serializes_with_concurrent_split() {
         evict_child_for: Option<&str>,
     ) {
         let splitter_key = intern_tenant(splitter);
-        ensure_root_node_rows(
+        ensure_root_rows(
             &tree.root_tenants,
             &tree.root.tenant_last_access_time,
             &tree.tenant_token_count,
@@ -10367,7 +10367,7 @@ fn evict_by_size_waits_for_fresh_leaf_credit_preventing_phantom_tokens() {
                 inserter.join().unwrap();
                 evictor.join().unwrap();
             } else {
-                ensure_root_node_rows(
+                ensure_root_rows(
                     &tree.root_tenants,
                     &tree.root.tenant_last_access_time,
                     &tree.tenant_token_count,

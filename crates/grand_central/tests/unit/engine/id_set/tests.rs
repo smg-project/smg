@@ -955,7 +955,7 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: main
-    shadow: shadow_main
+    compare: shadow_main
 "#,
     )
     .expect("single shadow spec parses");
@@ -1012,7 +1012,7 @@ bindings:
   - match: { model: "*" }
     plan: pd-pair
     profile: { prefill: side, decode: side }
-    shadow: { prefill: shadow_side, decode: shadow_side }
+    compare: { prefill: shadow_side, decode: shadow_side }
 "#,
     )
     .expect("pair spec parses");

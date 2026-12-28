@@ -398,7 +398,7 @@ fn publisher_restart_and_large_gap_clear_reclaim_blocks_and_reuse_arena_memory()
         seq = far;
 
         assert_eq!(store.resyncs(ResyncReason::GapCleared), cycle);
-        assert!(!store.cursor(id, 0).expect("heard").degraded);
+        assert!(store.cursor(id, 0).expect("heard").degraded);
         assert_eq!(store.indexed_blocks(id, 0), 0);
         assert!(held(&store, MODEL, &wave_b.branch_contents[0]).is_empty());
 
@@ -642,4 +642,467 @@ fn single_dp_rank_restart_reclaims_only_restarted_rank_and_keeps_sibling_live() 
 
     store.resync(r1, Some(1), ResyncReason::DataLoss);
     assert_fully_reclaimed(&store, baseline, "final sibling clear");
+}
+
+#[test]
+fn a_large_unrecovered_gap_clears_blocks_and_marks_lane_degraded_until_resync_or_removal() {
+    let store = Kept::new();
+    let a = admitted(&store, "a");
+    let pre_gap = chain(&[1, 2, 3]);
+    let post_gap = chain(&[7, 8]);
+    assert_eq!(
+        store.drive(a, 0, batch(1), &stored(None, &pre_gap)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(held(&store, MODEL, &[1, 2, 3]), BTreeMap::from([(a, 3)]));
+
+    let far = 2 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        store.drive(a, 0, batch(far), &stored(None, &post_gap[..1])),
+        BatchOutcome::Gap {
+            expected: 2,
+            received: far,
+        }
+    );
+    assert_eq!(
+        store.drive(a, 0, batch(far), &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        held(&store, MODEL, &[1, 2, 3]),
+        BTreeMap::new(),
+        "no phantom pre-gap blocks stay credited"
+    );
+    assert_eq!(held(&store, MODEL, &[7]), BTreeMap::from([(a, 1)]));
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    assert_eq!(store.resyncs(ResyncReason::GapCleared), 1);
+    #[cfg(feature = "controller")]
+    {
+        assert_eq!(store.kv().lane_metrics().get(&a), Some(&(1, true)));
+        let summary = store.kv().summary(&[]);
+        assert_eq!((summary.live, summary.resyncing), (0, 1));
+    }
+
+    assert_eq!(
+        store.drive(
+            a,
+            0,
+            batch(far + 1),
+            &stored(Some(post_gap[0].seq_hash), &post_gap[1..])
+        ),
+        BatchOutcome::Applied
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+
+    let partial = snapshot_facts(far + 5, true);
+    store.resync(a, None, ResyncReason::Snapshot);
+    assert_eq!(
+        store.drive(a, 0, partial, &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    #[cfg(feature = "controller")]
+    {
+        assert_eq!(store.kv().lane_metrics().get(&a), Some(&(1, true)));
+        let summary = store.kv().summary(&[]);
+        assert_eq!((summary.live, summary.resyncing), (0, 1));
+    }
+
+    let whole = snapshot_facts(far + 10, false);
+    store.resync(a, None, ResyncReason::Snapshot);
+    assert_eq!(
+        store.drive(a, 0, whole, &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(!store.cursor(a, 0).expect("heard").degraded);
+    #[cfg(feature = "controller")]
+    {
+        assert_eq!(store.kv().lane_metrics().get(&a), Some(&(1, false)));
+        let summary = store.kv().summary(&[]);
+        assert_eq!((summary.live, summary.resyncing), (1, 0));
+    }
+
+    let far2 = far + 11 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        store.drive(a, 0, batch(far2), &stored(None, &post_gap[..1])),
+        BatchOutcome::Gap {
+            expected: far + 11,
+            received: far2,
+        }
+    );
+    assert_eq!(
+        store.drive(a, 0, batch(far2), &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    assert_eq!(
+        store.drive(a, 0, batch(far2 + 1), &[Event::Cleared]),
+        BatchOutcome::Applied
+    );
+    assert_eq!(store.indexed_blocks(a, 0), 0);
+    assert!(!store.cursor(a, 0).expect("heard").degraded);
+    #[cfg(feature = "controller")]
+    {
+        assert_eq!(store.kv().lane_metrics().get(&a), Some(&(0, false)));
+        let summary = store.kv().summary(&[]);
+        assert_eq!((summary.live, summary.resyncing), (1, 0));
+    }
+
+    let far3 = far2 + 2 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        store.drive(a, 0, batch(far3), &stored(None, &post_gap[..1])),
+        BatchOutcome::Gap {
+            expected: far2 + 2,
+            received: far3,
+        }
+    );
+    assert_eq!(
+        store.drive(a, 0, batch(far3), &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    assert_eq!(
+        store.drive(a, 0, batch(far3 - 2), &stored(None, &post_gap[..1])),
+        BatchOutcome::Skipped
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    store.reconnected(a);
+    assert_eq!(
+        store.drive(a, 0, batch(far3 - 2), &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(!store.cursor(a, 0).expect("heard").degraded);
+
+    let far4 = far3 - 1 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        store.drive(a, 0, batch(far4), &stored(None, &post_gap[..1])),
+        BatchOutcome::Gap {
+            expected: far3 - 1,
+            received: far4,
+        }
+    );
+    assert_eq!(
+        store.drive(a, 0, batch(far4), &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    #[cfg(feature = "controller")]
+    assert_eq!(store.kv().summary(&[]).resyncing, 1);
+
+    let revision = store.row(a).expect("row").revision;
+    store.remove(a, revision).expect("removed");
+    assert_eq!(store.cursor(a, 0), None);
+    #[cfg(feature = "controller")]
+    {
+        assert!(!store.kv().lane_metrics().contains_key(&a));
+        let summary = store.kv().summary(&[]);
+        assert_eq!((summary.lanes, summary.live, summary.resyncing), (0, 0, 0));
+    }
+}
+
+#[test]
+fn rank_cursor_admit_clear_separates_restart_from_cache_clear() {
+    use crate::worker_host::kv_cursor::{BatchAdmission, RankCursor};
+
+    let mut cursor = RankCursor::default();
+    assert_eq!(cursor.admit(1, false, 0), BatchAdmission::Apply);
+    let far = 2 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        cursor.admit(far, false, 0),
+        BatchAdmission::Replay { expected: 2 }
+    );
+    assert_eq!(
+        cursor.admit(far, false, 0),
+        BatchAdmission::Unrecovered {
+            missed: far - 2,
+            cleared: true,
+        }
+    );
+    assert_eq!(
+        cursor.view(),
+        KvCursor {
+            applied: far,
+            replay_pending: false,
+            degraded: true,
+            publisher_incarnation: 0,
+        }
+    );
+    assert_eq!(
+        cursor.admit_clear(far - 2, false, true, 0),
+        BatchAdmission::Stale
+    );
+    assert!(cursor.view().degraded);
+    assert_eq!(
+        cursor.admit_clear(far + 1, false, false, 0),
+        BatchAdmission::Apply
+    );
+    assert!(cursor.view().degraded);
+    assert_eq!(
+        cursor.admit_clear(far + 2, false, true, 0),
+        BatchAdmission::Apply
+    );
+    assert!(!cursor.view().degraded);
+
+    assert_eq!(
+        cursor.admit_clear(far + 6, false, true, 0),
+        BatchAdmission::Replay { expected: far + 3 }
+    );
+    assert_eq!(
+        cursor.admit_clear(far + 6, false, true, 0),
+        BatchAdmission::Unrecovered {
+            missed: 3,
+            cleared: false,
+        }
+    );
+    assert!(!cursor.view().degraded);
+
+    let far2 = far + 7 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        cursor.admit_clear(far2, false, true, 0),
+        BatchAdmission::Replay { expected: far + 7 }
+    );
+    assert_eq!(
+        cursor.admit_clear(far2, false, true, 0),
+        BatchAdmission::Unrecovered {
+            missed: far2 - (far + 7),
+            cleared: true,
+        }
+    );
+    assert!(!cursor.view().degraded);
+
+    let far3 = far2 + 2 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        cursor.admit(far3, false, 0),
+        BatchAdmission::Replay { expected: far2 + 1 }
+    );
+    assert_eq!(
+        cursor.admit(far3, false, 0),
+        BatchAdmission::Unrecovered {
+            missed: far3 - (far2 + 1),
+            cleared: true,
+        }
+    );
+    assert!(cursor.view().degraded);
+    assert_eq!(
+        cursor.admit_clear(far3 - 2, true, true, 0),
+        BatchAdmission::Restart
+    );
+    assert!(!cursor.view().degraded);
+
+    let far4 = far3 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        cursor.admit(far4, false, 0),
+        BatchAdmission::Replay { expected: far3 - 1 }
+    );
+    assert_eq!(
+        cursor.admit(far4, false, 0),
+        BatchAdmission::Unrecovered {
+            missed: far4 - (far3 - 1),
+            cleared: true,
+        }
+    );
+    assert!(cursor.view().degraded);
+    assert_eq!(
+        cursor.admit_clear(far4 - 2, false, false, 0),
+        BatchAdmission::Stale
+    );
+    assert!(cursor.view().degraded);
+    cursor.reconnected();
+    assert_eq!(
+        cursor.admit_clear(far4 - 2, false, false, 0),
+        BatchAdmission::Restart
+    );
+    assert!(!cursor.view().degraded);
+}
+
+#[test]
+fn kv_adapter_clears_degraded_only_on_effective_cache_clears() {
+    use std::sync::Arc;
+
+    use smg_worker::{
+        common_proto::{
+            kv_cache_event::Data, KvBlock, KvBlocksStored, KvCacheCleared, KvCacheEvent,
+            KvEventBatch,
+        },
+        kv_events::{batch_facts, port::KvEventSink, KvEventHost},
+        registry::WorkerRegistry,
+    };
+
+    use crate::{
+        store::{MemoryStore, Registrant, Signals, WorkerFacts},
+        worker_host::{KvHost, KvTables, Members, Objects},
+    };
+
+    fn make_batch(sequence_number: u64, events: Vec<Data>) -> KvEventBatch {
+        KvEventBatch {
+            sequence_number,
+            events: events
+                .into_iter()
+                .map(|data| KvCacheEvent {
+                    data: Some(data),
+                    ..KvCacheEvent::default()
+                })
+                .collect(),
+            ..KvEventBatch::default()
+        }
+    }
+
+    fn store_event(block_hash: i64, width: i32) -> Data {
+        Data::Stored(KvBlocksStored {
+            blocks: vec![KvBlock {
+                block_hash,
+                token_ids: (0..width as u32)
+                    .map(|i| block_hash as u32 * 64 + i)
+                    .collect(),
+                block_size: width,
+                ..KvBlock::default()
+            }],
+            ..KvBlocksStored::default()
+        })
+    }
+
+    fn clear_event(ownership: Option<&str>) -> Data {
+        Data::Cleared(KvCacheCleared {
+            ownership: ownership.map(str::to_owned),
+        })
+    }
+
+    let store = MemoryStore::new();
+    let tables = Arc::new(KvTables::default());
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Arc::new(Objects::new(Arc::clone(&registry)).with_kv_tables(Arc::clone(&tables)));
+    let url = "grpc://w-clear:1";
+    let row = objects
+        .upsert(
+            &store,
+            WorkerFacts {
+                key: url.into(),
+                engine: url.into(),
+                incarnation: 1,
+                models: vec![MODEL.into()],
+                dp_size: 1,
+                signals: Signals {
+                    events: true,
+                    ..Signals::default()
+                },
+                ..WorkerFacts::default()
+            },
+            Registrant::Control,
+        )
+        .expect("upsert")
+        .id();
+    let worker = registry.get_by_url(url).expect("worker");
+    let host = KvHost::new(Arc::clone(&objects));
+    let ticket = host.enroll(&worker, MODEL);
+    let (sink, feed_id) = host.open(ticket, &worker, MODEL).expect("open feed");
+    assert_eq!(feed_id, row);
+
+    let feed = |b: &KvEventBatch| sink.admit(feed_id, 0, batch_facts(b), b);
+
+    assert_eq!(
+        feed(&make_batch(1, vec![store_event(1, 16)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(tables.indexed_blocks(row, 0), 1);
+    assert!(!tables.cursor(row, 0).expect("heard").degraded);
+
+    let far = 2 + GAP_CLEAR_THRESHOLD + 1;
+    let gap = make_batch(far, vec![store_event(2, 16)]);
+    assert_eq!(
+        feed(&gap),
+        BatchOutcome::Gap {
+            expected: 2,
+            received: far,
+        }
+    );
+    assert_eq!(feed(&gap), BatchOutcome::Applied);
+    assert_eq!(tables.indexed_blocks(row, 0), 1);
+    assert!(tables.cursor(row, 0).expect("heard").degraded);
+    #[cfg(feature = "controller")]
+    {
+        assert_eq!(tables.lane_metrics().get(&row), Some(&(1, true)));
+        assert_eq!(tables.summary(&[]).resyncing, 1);
+    }
+
+    assert_eq!(
+        feed(&make_batch(far + 1, vec![clear_event(Some("kvcr"))])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(tables.indexed_blocks(row, 0), 1);
+    assert!(tables.cursor(row, 0).expect("heard").degraded);
+
+    assert_eq!(
+        feed(&make_batch(far + 2, vec![clear_event(Some("KVCR"))])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(tables.indexed_blocks(row, 0), 1);
+    assert!(tables.cursor(row, 0).expect("heard").degraded);
+
+    assert_eq!(
+        feed(&make_batch(far, vec![clear_event(Some("engine"))])),
+        BatchOutcome::Skipped
+    );
+    assert_eq!(tables.indexed_blocks(row, 0), 1);
+    assert!(tables.cursor(row, 0).expect("heard").degraded);
+
+    assert_eq!(
+        feed(&make_batch(far + 3, vec![clear_event(Some("engine"))])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(tables.indexed_blocks(row, 0), 0);
+    assert!(!tables.cursor(row, 0).expect("heard").degraded);
+    #[cfg(feature = "controller")]
+    {
+        assert_eq!(tables.lane_metrics().get(&row), Some(&(0, false)));
+        let summary = tables.summary(&[]);
+        assert_eq!((summary.live, summary.resyncing), (1, 0));
+    }
+
+    let far2 = far + 4 + GAP_CLEAR_THRESHOLD + 1;
+    let kvcr_gap = make_batch(far2, vec![clear_event(Some("kvcr")), store_event(3, 16)]);
+    assert_eq!(
+        feed(&kvcr_gap),
+        BatchOutcome::Gap {
+            expected: far + 4,
+            received: far2,
+        }
+    );
+    assert_eq!(feed(&kvcr_gap), BatchOutcome::Applied);
+    assert!(tables.cursor(row, 0).expect("heard").degraded);
+
+    let clear_and_store = make_batch(far2 + 1, vec![clear_event(None), store_event(4, 32)]);
+    assert_eq!(feed(&clear_and_store), BatchOutcome::Applied);
+    assert!(!tables.cursor(row, 0).expect("heard").degraded);
+    assert_eq!(tables.indexed_blocks(row, 0), 1);
+    assert_eq!(tables.block_size(MODEL), Some(32));
+
+    let far3 = far2 + 2 + GAP_CLEAR_THRESHOLD + 1;
+    let engine_gap = make_batch(far3, vec![clear_event(Some("engine"))]);
+    assert_eq!(
+        feed(&engine_gap),
+        BatchOutcome::Gap {
+            expected: far2 + 2,
+            received: far3,
+        }
+    );
+    assert_eq!(feed(&engine_gap), BatchOutcome::Applied);
+    assert!(!tables.cursor(row, 0).expect("heard").degraded);
+    assert_eq!(tables.indexed_blocks(row, 0), 0);
+
+    let small_gap = make_batch(far3 + 5, vec![store_event(5, 32)]);
+    assert_eq!(
+        feed(&small_gap),
+        BatchOutcome::Gap {
+            expected: far3 + 1,
+            received: far3 + 5,
+        }
+    );
+    assert_eq!(feed(&small_gap), BatchOutcome::Applied);
+    assert!(tables.cursor(row, 0).expect("heard").degraded);
+    assert_eq!(
+        feed(&make_batch(far3 + 3, vec![clear_event(None)])),
+        BatchOutcome::Applied
+    );
+    assert!(!tables.cursor(row, 0).expect("heard").degraded);
+    assert_eq!(tables.resyncs(ResyncReason::PublisherRestart), 1);
 }

@@ -506,7 +506,7 @@ fn a_canary_a_shadow_and_a_named_profile_decide_among_the_labelled_workers() {
         assert_eq!(went(&list, placed), (4, "next"));
     }
 
-    let shadowed = with_second(r#"["tier=gold","zone=c"]"#, r#""shadow":"next""#);
+    let shadowed = with_second(r#"["tier=gold","zone=c"]"#, r#""compare":"next""#);
     let (list, members) = busy(&[4]);
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     for _ in 0..8 {

@@ -894,16 +894,27 @@ pub(crate) fn init_metrics() {
          kept on their holder by the price of the prefix it holds (--balance-prefix-margin-tokens)"
     );
     describe_counter!(
+        "smg_peer_prefix_sources_total",
+        "Prompts given a peer that their worker may read a cached prefix from \
+         (index.<model>.peer_reads of the policy spec), retries included, and once for all the \
+         samples of a prompt; one whose send then fails is counted too"
+    );
+    describe_counter!(
+        "smg_peer_prefix_source_tokens_total",
+        "Tokens the named peers held past their workers' own share of the prompts, by the KV index \
+         at the send: what the reads could add, not what the engines read"
+    );
+    describe_counter!(
         "smg_policy_inflight_reconciled_total",
         "Policy bookings released at the per-poll in-flight reconciliation because their \
          completion never arrived, by policy"
     );
     describe_counter!(
-        "smg_policy_shadow_decisions_total",
-        "Shadow decisions of Grand Central beside live ones, by the binding's place in the \
+        "smg_policy_compare_decisions_total",
+        "Compare profiles' decisions beside the live ones, by the binding's place in the \
          policy document from 0 (15 stands for every binding from the sixteenth on), by the side \
-         the shadow is asked beside (single, prefill, decode, decode-again) and by kind \
-         (agreed, other-target, other-outcome, skipped); a shadow that panicked is not counted"
+         the profile is asked beside (single, prefill, decode, decode-again) and by kind \
+         (agreed, other-target, other-outcome, skipped); a decision that panicked is not counted"
     );
     describe_counter!(POLICY_FAULTS_TOTAL, POLICY_FAULTS_HELP);
     describe_histogram!(
@@ -1140,7 +1151,7 @@ pub(super) fn record_policy_shadow_activity(engine: &InProcess, published: &Shad
         let grew = count.count.saturating_sub(*last);
         *last = count.count;
         counter!(
-            "smg_policy_shadow_decisions_total",
+            "smg_policy_compare_decisions_total",
             "binding" => count.binding.to_string(),
             "side" => count.side.as_str(),
             "kind" => count.kind.as_str()
@@ -2351,6 +2362,12 @@ impl Metrics {
                 |first_token| first_token.record(seconds),
             );
         });
+    }
+
+    /// Count a prompt given a peer to read `tokens` tokens of its prefix from.
+    pub fn record_peer_source(tokens: u32) {
+        counter!("smg_peer_prefix_sources_total").increment(1);
+        counter!("smg_peer_prefix_source_tokens_total").increment(tokens.into());
     }
 
     /// Count an affinity pick the held prefix's price kept on its holder when the spill gate's

@@ -300,8 +300,14 @@ async def test_encoder_shutdown_drains_and_exits_on_stuck_active(monkeypatch):
             events.append("stop")
 
     class FakeProc:
+        def __init__(self):
+            self.alive = True
+
         def is_alive(self):
-            return False
+            return self.alive
+
+        def terminate(self):
+            self.alive = False
 
         def join(self, timeout=None):
             pass
@@ -325,6 +331,7 @@ async def test_encoder_shutdown_drains_and_exits_on_stuck_active(monkeypatch):
     monkeypatch.setattr(epd_encoder, "launch_runtime", lambda args, max_active: backend)
 
     async def fake_serve_native(cfg, b, reserve_cpu):
+        events.append("serve_native")
         signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
         await asyncio.Future()
 
@@ -345,6 +352,7 @@ async def test_encoder_shutdown_drains_and_exits_on_stuck_active(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         await epd_launcher.serve(config, args)
     assert exc.value.code == 1
+    assert "serve_native" in events
     assert "drain" in events
     assert "stop" not in events
 

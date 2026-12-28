@@ -23,7 +23,7 @@ A *soft* filter steps aside when it would drop the last ones.
 
 No filter takes a parameter under its bare name.
 `has-room` can be written with a rule.
-`has-capacity` can be written as `{has-capacity: {refuse_when_all_overloaded: true}}`.
+`has-capacity` can be written with `limits`, `refuse_when_all_overloaded`, and `refusal`.
 
 ### When every worker is overloaded
 
@@ -38,7 +38,7 @@ No filter takes a parameter under its bare name.
 - The binding's own profiles, its canary and every profile a request can name share one rule.
   A bare `has-capacity` inherits the rule, so one `true` makes the binding refuse.
   Conflicting explicit values fail validation.
-- A [shadow](policy-spec.md#a-shadow-profile) uses the rule it would have if promoted.
+- A [compare profile](policy-spec.md#a-compare-profile) uses the rule it would have if promoted.
   Its setting never changes the live decision.
   A former profile can still be an override if another binding keeps it.
   An audit uses the overrides in the audited revision.
@@ -721,7 +721,7 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
   On its sample it is named the sample's rows, and every holder under `proportional`, a `temperature` or a `decay`.
   On the full path it is named every holder, or none where it holds a plugin stage.
 
-- A second binding of one model's requests, a canary and a shadow ask for the same rows as the profile beside them.
+- A second binding of one model's requests, a canary and a compare profile ask for the same rows as the profile beside them.
   [What a match on the request changes](policy-spec.md#what-a-match-on-the-request-changes) lists what makes two profiles' rows the same.
 
 - It runs at 16 or more rows and more than twice the sample size.

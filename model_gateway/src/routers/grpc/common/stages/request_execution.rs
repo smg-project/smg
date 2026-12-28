@@ -43,7 +43,7 @@ use crate::{
                 Charges,
             },
             pd_admission,
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{deregistered_response, PdSide, SidePhase},
             placement::{CountAtSend, Placed, RequestEnd},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
             retry::mark_non_retryable,
@@ -226,6 +226,9 @@ fn pd_side_labels(workers: &WorkerSelection) -> (&'static str, &'static str) {
     }
 }
 
+/// Past this, a batch starts no further lookup of a peer: a name is advice, and the send waits.
+const PEER_LOOKUPS: Duration = Duration::from_millis(1);
+
 #[expect(
     clippy::manual_async_fn,
     reason = "an inline mark on an async fn stops at the function that makes the future; on the async block it reaches the body"
@@ -277,7 +280,13 @@ pub(crate) fn execute_plan<'a>(
                         |runtime| plan_sub_requests_on(&execution_plan, Some(runtime)),
                     )
                 };
-                pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests).await?
+                let admission =
+                    pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests)
+                        .await?;
+                if admission.as_ref().is_some_and(|claim| claim.waited) {
+                    pair_still_registered(ctx.workers.as_ref(), selection.worker_registry())?;
+                }
+                admission
             }
             None => None,
         };
@@ -330,6 +339,9 @@ pub(crate) fn execute_plan<'a>(
             ctx.sticky_key.as_deref(),
             grouped_dp_sticky,
         );
+        let namespace = ctx.routing.cache_namespace;
+        let plan = &mut execution_plan;
+        selection.name_peers(plan, workers, &ctx.model_id, namespace, PEER_LOOKUPS);
         // The Prefill admission slot worker selection took for this attempt. It
         // is released when the Prefill phase ends, not with the load guards.
         let prefill_guard = ctx.pd_prefill_guard.take();
@@ -738,6 +750,21 @@ fn batch_decode_sent(
     let decode = workers.decode()?;
     behind.guards.map_decode(|ahead| decode.sent(ahead));
     Some(Instant::now())
+}
+
+/// A side can leave the registry while its request waits for a decode room.
+fn pair_still_registered(
+    workers: Option<&WorkerSelection>,
+    registry: &WorkerRegistry,
+) -> Result<(), Response> {
+    let prefill = workers.and_then(WorkerSelection::prefill_worker);
+    let decode = workers.and_then(WorkerSelection::decode_worker);
+    for (side, worker) in [(PdSide::Prefill, prefill), (PdSide::Decode, decode)] {
+        if let Some(gone) = worker.filter(|worker| !registry.is_current_handle(worker)) {
+            return Err(deregistered_response(side, gone.as_ref()));
+        }
+    }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2042,6 +2069,8 @@ fn parallel_pd_requests(
     let mut prefill_request = proto_request;
     let mut decode_request = prefill_request.clone_without_mm_pixels_or_prepared_prompt();
     decode_request.clear_encode_bootstrap_info();
+    // A decode engine takes the prompt from its prefill and reads from no peer.
+    decode_request.set_peer_source(None);
     if let Some(rank) = workers.prefill_worker().and_then(|w| w.dp_rank()) {
         prefill_request.set_data_parallel_rank(rank as i32);
     }
@@ -3426,6 +3455,22 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_pairs_prefill_alone_is_told_the_peer_to_read_from() {
+        let source = smg_grand_central::engine::PeerSource::new("10.0.0.2:7100".into(), 2048);
+        let mut request = tokenspeed_request(1, None);
+        assert!(request.set_peer_source(Some(source)));
+        let (prefill, decode) = parallel_pd_requests(request, &tokenspeed_pair());
+        let holder = |request| match request {
+            ProtoGenerateRequest::TokenSpeed(request) => {
+                request.peer_prefix_hint.map(|hint| hint.holder)
+            }
+            _ => panic!("expected TokenSpeed requests"),
+        };
+        assert_eq!(holder(prefill).as_deref(), Some("10.0.0.2:7100"));
+        assert_eq!(holder(decode), None);
     }
 
     #[test]
@@ -8333,6 +8378,7 @@ pub(crate) mod tests {
             language_model_reads_grids: false,
             cache_partition: CachePartitionDemand::default(),
             runtime_pin: None,
+            compiled_reading: false,
         };
         let wire = WireConstraint {
             runtime: RuntimeType::Vllm,

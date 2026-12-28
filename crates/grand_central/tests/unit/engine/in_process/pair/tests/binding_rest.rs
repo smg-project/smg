@@ -177,7 +177,7 @@ fn read_whole(mut document: PolicySpec) -> PolicySpec {
     let twin = twin.profiles["least_load"].clone();
     document.profiles.insert("twin".into(), twin);
     let sides = [("decode".to_owned(), "twin".to_owned())];
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into()));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(sides.into()));
     document
 }
 

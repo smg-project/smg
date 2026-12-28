@@ -231,11 +231,19 @@ async def test_serve_native_ipc_roundtrip_and_clean_shutdown(tmp_path):
     }
     task = asyncio.create_task(epd_encoder.serve_native(cfg, backend))
     try:
-        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {"ready": True}
+        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
+            "ready": True,
+            "heartbeat": True,
+        }
         await push.send_json({"sequence": 1, "operation": "cancel", "rid": "missing"})
         assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
             "sequence": 1,
             "result": None,
+        }
+        await push.send_json({"sequence": 2, "operation": "ping"})
+        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
+            "sequence": 2,
+            "result": {"pong": True},
         }
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -244,6 +252,60 @@ async def test_serve_native_ipc_roundtrip_and_clean_shutdown(tmp_path):
         push.close()
         pull.close()
         ctx.term()
+
+
+@pytest.mark.asyncio
+async def test_serve_native_heartbeat_handshake_and_ping_pong(monkeypatch):
+    """serve_native advertises heartbeat support on ready and answers ping with pong."""
+    backend = SimpleNamespace(encoder=_FakeEncoder(), scheduler=SimpleNamespace())
+    owner = epd_encoder.NativeEncoder({"max_receivers": 2}, backend)
+    assert await owner.dispatch({"operation": "ping", "sequence": 1}, b"") == {"pong": True}
+
+    published = []
+    pong_sent = asyncio.Event()
+    incoming = [json.dumps({"sequence": 7, "operation": "ping"}).encode("utf-8")]
+
+    async def _recv_multipart():
+        if incoming:
+            return [incoming.pop(0)]
+        await asyncio.wait_for(pong_sent.wait(), timeout=2)
+        raise asyncio.CancelledError
+
+    def _send_json(payload):
+        async def _emit():
+            published.append(payload)
+            if payload.get("sequence") == 7:
+                pong_sent.set()
+
+        return asyncio.create_task(_emit())
+
+    sock = SimpleNamespace(
+        setsockopt=lambda *_a: None,
+        connect=lambda *_a: None,
+        close=lambda *_a: None,
+        recv_multipart=_recv_multipart,
+        send_json=_send_json,
+    )
+    zmq_asyncio = SimpleNamespace(
+        Context=lambda: SimpleNamespace(socket=lambda *_: sock, term=lambda: None)
+    )
+    zmq_mod = SimpleNamespace(PULL=1, PUSH=2, LINGER=3, asyncio=zmq_asyncio)
+    monkeypatch.setitem(sys.modules, "zmq", zmq_mod)
+    monkeypatch.setitem(sys.modules, "zmq.asyncio", zmq_asyncio)
+
+    cfg = {
+        "native_commands": "ipc:///tmp/cmd.sock",
+        "native_events": "ipc:///tmp/evt.sock",
+        "max_control_bytes": 4096,
+        "max_artifact_bytes": 4096,
+        "max_receivers": 2,
+    }
+    with pytest.raises(asyncio.CancelledError):
+        await epd_encoder.serve_native(cfg, backend)
+    assert published == [
+        {"ready": True, "heartbeat": True},
+        {"sequence": 7, "result": {"pong": True}},
+    ]
 
 
 def test_launcher_complete_and_window_validation():
@@ -714,7 +776,10 @@ async def test_serve_native_bounded_shutdown_on_hung_task(tmp_path, monkeypatch)
     }
     task = asyncio.create_task(epd_encoder.serve_native(cfg, backend))
     try:
-        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {"ready": True}
+        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
+            "ready": True,
+            "heartbeat": True,
+        }
         await push.send_json(
             {
                 "sequence": 1,
@@ -989,7 +1054,7 @@ def test_materialized_video_and_timing_metadata(monkeypatch):
     assert torch.equal(result.mm_inputs["video_grid_thw"], torch.tensor([[2, 2, 2]]))
 
 
-def test_encoder_main_sets_mooncake_send_timeout_default(monkeypatch):
+def test_encoder_main_initializes_tracing_and_sets_mooncake_send_timeout(monkeypatch):
     args = SimpleNamespace(
         nnodes=1,
         pp_size=1,
@@ -1019,26 +1084,29 @@ def test_encoder_main_sets_mooncake_send_timeout_default(monkeypatch):
         SimpleNamespace(EVENTS_ENV="E", ROLE_ENV="R", load_role_hooks=lambda: None),
     )
     monkeypatch.setattr(epd_launcher, "ROLE_ENV", "SMG_TEST_ROLE")
-    seen_env = []
-    monkeypatch.setattr(
-        epd_launcher,
-        "serve",
-        lambda cfg, a: asyncio.sleep(
-            0, result=seen_env.append(os.environ.get("SGLANG_ENCODER_SEND_TIMEOUT"))
-        ),
+    events = []
+    monkeypatch.setitem(
+        sys.modules,
+        "smg.servicer",
+        SimpleNamespace(init_servicer_tracing=lambda: events.append("tracing")),
     )
+
+    async def fake_serve(_cfg, _args):
+        events.append(("serve", os.environ.get("SGLANG_ENCODER_SEND_TIMEOUT")))
+
+    monkeypatch.setattr(epd_launcher, "serve", fake_serve)
     # Record unset variables so teardown restores direct launcher writes.
     for name in (epd_launcher.ROLE_ENV, "SGLANG_ENCODER_SEND_TIMEOUT"):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
     before_keys = set(os.environ)
     epd_launcher.encoder_main(args)
-    assert seen_env == ["15"]
+    assert events == ["tracing", ("serve", "15")]
     assert set(os.environ) - before_keys <= {epd_launcher.ROLE_ENV, "SGLANG_ENCODER_SEND_TIMEOUT"}
 
     monkeypatch.setenv("SGLANG_ENCODER_SEND_TIMEOUT", "42")
     epd_launcher.encoder_main(args)
-    assert seen_env == ["15", "42"]
+    assert events == ["tracing", ("serve", "15"), "tracing", ("serve", "42")]
 
 
 @pytest.mark.asyncio
@@ -3461,7 +3529,7 @@ async def test_serve_runs_warmup_before_serve_native_and_validates_warmup_env(
     with pytest.raises(ServicerConfigError, match=WARMUP_ENV):
         await epd_launcher.serve(base_cfg(), args)
 
-    # Fatal server exit during warmup cancels warmup, skips serve_native(), and releases resources.
+    # Non-fatal server exit during warmup cancels warmup, skips serve_native(), and releases resources.
     order.clear()
     monkeypatch.delenv(WARMUP_ENV, raising=False)
     monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _args, _max_active: backend)
@@ -3484,19 +3552,45 @@ async def test_serve_runs_warmup_before_serve_native_and_validates_warmup_env(
     )
 
     class FailingServer(FakeServer):
-        def last_error(self):
-            return "startup watchdog fired" if not stall_queue.empty() else None
+        def running(self):
+            return stall_queue.empty()
+
+        def stop(self, _timeout):
+            order.append("server_stop")
 
     monkeypatch.setitem(
         sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=FailingServer)
     )
     monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _args, _max_active: stall_backend)
-    with pytest.raises(RuntimeError, match="startup watchdog fired"):
+    with pytest.raises(RuntimeError, match="server exited"):
         await epd_launcher.serve(base_cfg(), args)
 
     assert "serve_native" not in order
+    assert "server_stop" in order
     assert "backend_stop" in order
     assert "release_prepared" in order
+
+    # Fatal server.last_error() during warmup reaps followers and exits immediately even at active=0.
+    order.clear()
+
+    class _FatalExit(BaseException):
+        pass
+
+    def fake_exit(code):
+        assert "server_stop" not in order
+        assert "backend_stop" not in order
+        raise _FatalExit(code)
+
+    monkeypatch.setattr(epd_launcher.os, "_exit", fake_exit)
+    monkeypatch.setattr(
+        FailingServer,
+        "last_error",
+        lambda self: "startup watchdog fired" if not stall_queue.empty() else None,
+    )
+    with pytest.raises(_FatalExit) as exc:
+        await epd_launcher.serve(base_cfg(), args)
+    assert exc.value.args == (1,)
+    assert "serve_native" not in order
 
 
 @pytest.mark.asyncio

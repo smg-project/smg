@@ -54,7 +54,7 @@ use tokio::{net::TcpListener, time::Instant};
 use tonic::{Code, Status};
 use tracing::{info, warn};
 
-use crate::{ServerThread, ServicerError, Shutdown};
+use crate::{realtime::RealtimeAccountingSnapshot, ServerThread, ServicerError, Shutdown};
 
 const CONTENT_TYPE_PROMETHEUS: &str = "text/plain; version=0.0.4; charset=utf-8";
 pub(crate) const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
@@ -210,6 +210,7 @@ impl ServicerState {
 pub(crate) struct Snapshot {
     pub(crate) active: usize,
     pub(crate) state: Option<ServicerState>,
+    pub(crate) realtime: Option<RealtimeAccountingSnapshot>,
 }
 
 pub(crate) struct Identity {
@@ -224,6 +225,9 @@ pub(crate) struct Identity {
     pub(crate) processes_media: bool,
     /// Whether the engine reports cached prompt tokens by source, which registers that family.
     pub(crate) reports_cache_hits: bool,
+    /// Whether a native realtime session backend is mounted: realtime families are registered only
+    /// then so unary-only servicers export no realtime series.
+    pub(crate) serves_realtime: bool,
 }
 
 /// The handles of one data-parallel rank.
@@ -270,6 +274,7 @@ struct Recorded {
     media_items: Option<[Histogram; MEDIA_MODALITIES.len()]>,
     media_stages: Option<[Histogram; MediaStage::ALL.len()]>,
     media_outcomes: Option<[Counter; MediaOutcome::ALL.len()]>,
+    realtime: Option<RealtimeHandles>,
 }
 
 struct Registrar {
@@ -385,6 +390,236 @@ pub(crate) mod names {
     pub(crate) const MEDIA_ITEMS_PER_REQUEST: &str = "smg_servicer_media_items_per_request";
     pub(crate) const MEDIA_PROCESSING_SECONDS: &str = "smg_servicer_media_processing_seconds";
     pub(crate) const MEDIA_REQUESTS_TOTAL: &str = "smg_servicer_media_requests_total";
+    pub(crate) const REALTIME_OPEN_SLOTS: &str = "smg_servicer_realtime_open_slots";
+    pub(crate) const REALTIME_PENDING_OPENS: &str = "smg_servicer_realtime_pending_opens";
+    pub(crate) const REALTIME_PROCESSING_UTTERANCES: &str =
+        "smg_servicer_realtime_processing_utterances";
+    pub(crate) const REALTIME_BACKLOG_SECONDS: &str = "smg_servicer_realtime_backlog_seconds";
+    pub(crate) const REALTIME_BUFFERED_BYTES: &str = "smg_servicer_realtime_buffered_bytes";
+    pub(crate) const REALTIME_MAX_SESSIONS: &str = "smg_servicer_realtime_max_sessions";
+    pub(crate) const REALTIME_SESSIONS_OPENED_TOTAL: &str =
+        "smg_servicer_realtime_sessions_opened_total";
+    pub(crate) const REALTIME_SESSIONS_REJECTED_TOTAL: &str =
+        "smg_servicer_realtime_sessions_rejected_total";
+    pub(crate) const REALTIME_SESSIONS_CLOSED_TOTAL: &str =
+        "smg_servicer_realtime_sessions_closed_total";
+    pub(crate) const REALTIME_UTTERANCES_TOTAL: &str = "smg_servicer_realtime_utterances_total";
+    pub(crate) const REALTIME_AUDIO_BYTES_TOTAL: &str = "smg_servicer_realtime_audio_bytes_total";
+    pub(crate) const REALTIME_STALE_EVENTS_DROPPED_TOTAL: &str =
+        "smg_servicer_realtime_stale_events_dropped_total";
+    pub(crate) const REALTIME_UTTERANCE_DURATION_SECONDS: &str =
+        "smg_servicer_realtime_utterance_duration_seconds";
+    pub(crate) const REALTIME_SESSION_DURATION_SECONDS: &str =
+        "smg_servicer_realtime_session_duration_seconds";
+    pub(crate) const REALTIME_PREPROCESS_DURATION_SECONDS: &str =
+        "smg_servicer_realtime_preprocess_duration_seconds";
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RealtimeRejectReason {
+    CapacityExhausted = 0,
+    Draining = 1,
+    WarmingUp = 2,
+    NotReady = 3,
+    UnsupportedVersion = 4,
+    UnsupportedModel = 5,
+    UnsupportedOperation = 6,
+    UnsupportedAudioFormat = 7,
+    RankUnavailable = 8,
+    DuplicateOpen = 9,
+    InvalidFrame = 10,
+    EnginePaused = 11,
+    EngineFailure = 12,
+    Internal = 13,
+}
+
+impl RealtimeRejectReason {
+    const ALL: [Self; 14] = [
+        Self::CapacityExhausted,
+        Self::Draining,
+        Self::WarmingUp,
+        Self::NotReady,
+        Self::UnsupportedVersion,
+        Self::UnsupportedModel,
+        Self::UnsupportedOperation,
+        Self::UnsupportedAudioFormat,
+        Self::RankUnavailable,
+        Self::DuplicateOpen,
+        Self::InvalidFrame,
+        Self::EnginePaused,
+        Self::EngineFailure,
+        Self::Internal,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::CapacityExhausted => "capacity_exhausted",
+            Self::Draining => "draining",
+            Self::WarmingUp => "warming_up",
+            Self::NotReady => "not_ready",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::UnsupportedModel => "unsupported_model",
+            Self::UnsupportedOperation => "unsupported_operation",
+            Self::UnsupportedAudioFormat => "unsupported_audio_format",
+            Self::RankUnavailable => "rank_unavailable",
+            Self::DuplicateOpen => "duplicate_open",
+            Self::InvalidFrame => "invalid_frame",
+            Self::EnginePaused => "engine_paused",
+            Self::EngineFailure => "engine_failure",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RealtimeCloseLabel {
+    Unspecified = 0,
+    ClientRequested = 1,
+    ClientHalfClose = 2,
+    ServerShutdown = 3,
+    Draining = 4,
+    IdleTimeout = 5,
+    SetupTimeout = 6,
+    ProtocolError = 7,
+    SessionLimitExceeded = 8,
+    EngineError = 9,
+    Cancelled = 10,
+    ClientDisconnected = 11,
+}
+
+impl RealtimeCloseLabel {
+    const ALL: [Self; 12] = [
+        Self::Unspecified,
+        Self::ClientRequested,
+        Self::ClientHalfClose,
+        Self::ServerShutdown,
+        Self::Draining,
+        Self::IdleTimeout,
+        Self::SetupTimeout,
+        Self::ProtocolError,
+        Self::SessionLimitExceeded,
+        Self::EngineError,
+        Self::Cancelled,
+        Self::ClientDisconnected,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::ClientRequested => "client_requested",
+            Self::ClientHalfClose => "client_half_close",
+            Self::ServerShutdown => "server_shutdown",
+            Self::Draining => "draining",
+            Self::IdleTimeout => "idle_timeout",
+            Self::SetupTimeout => "setup_timeout",
+            Self::ProtocolError => "protocol_error",
+            Self::SessionLimitExceeded => "session_limit_exceeded",
+            Self::EngineError => "engine_error",
+            Self::Cancelled => "cancelled",
+            Self::ClientDisconnected => "client_disconnected",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RealtimeUtteranceOutcome {
+    Completed = 0,
+    Cleared = 1,
+    Cancelled = 2,
+    EmptyCommit = 3,
+    Error = 4,
+    Aborted = 5,
+}
+
+impl RealtimeUtteranceOutcome {
+    const ALL: [Self; 6] = [
+        Self::Completed,
+        Self::Cleared,
+        Self::Cancelled,
+        Self::EmptyCommit,
+        Self::Error,
+        Self::Aborted,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cleared => "cleared",
+            Self::Cancelled => "cancelled",
+            Self::EmptyCommit => "empty_commit",
+            Self::Error => "error",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
+struct RealtimeHandles {
+    open_slots: Gauge,
+    pending_opens: Gauge,
+    processing_utterances: Gauge,
+    backlog_seconds: Gauge,
+    buffered_bytes: Gauge,
+    max_sessions: Gauge,
+    sessions_opened: Counter,
+    sessions_rejected: [Counter; RealtimeRejectReason::ALL.len()],
+    sessions_closed: [Counter; RealtimeCloseLabel::ALL.len()],
+    utterances: [Counter; RealtimeUtteranceOutcome::ALL.len()],
+    audio_bytes: Counter,
+    stale_events_dropped: Counter,
+    utterance_duration: Histogram,
+    session_duration: Histogram,
+    preprocess_duration: Histogram,
+}
+
+impl RealtimeHandles {
+    fn new(registrar: &Registrar) -> Self {
+        Self {
+            open_slots: registrar.gauge(names::REALTIME_OPEN_SLOTS, &[]),
+            pending_opens: registrar.gauge(names::REALTIME_PENDING_OPENS, &[]),
+            processing_utterances: registrar.gauge(names::REALTIME_PROCESSING_UTTERANCES, &[]),
+            backlog_seconds: registrar.gauge(names::REALTIME_BACKLOG_SECONDS, &[]),
+            buffered_bytes: registrar.gauge(names::REALTIME_BUFFERED_BYTES, &[]),
+            max_sessions: registrar.gauge(names::REALTIME_MAX_SESSIONS, &[]),
+            sessions_opened: registrar.counter(names::REALTIME_SESSIONS_OPENED_TOTAL, &[]),
+            sessions_rejected: RealtimeRejectReason::ALL.map(|reason| {
+                registrar.counter(
+                    names::REALTIME_SESSIONS_REJECTED_TOTAL,
+                    &[("reason", reason.label())],
+                )
+            }),
+            sessions_closed: RealtimeCloseLabel::ALL.map(|reason| {
+                registrar.counter(
+                    names::REALTIME_SESSIONS_CLOSED_TOTAL,
+                    &[("reason", reason.label())],
+                )
+            }),
+            utterances: RealtimeUtteranceOutcome::ALL.map(|outcome| {
+                registrar.counter(
+                    names::REALTIME_UTTERANCES_TOTAL,
+                    &[("outcome", outcome.label())],
+                )
+            }),
+            audio_bytes: registrar.counter(names::REALTIME_AUDIO_BYTES_TOTAL, &[]),
+            stale_events_dropped: registrar
+                .counter(names::REALTIME_STALE_EVENTS_DROPPED_TOTAL, &[]),
+            utterance_duration: registrar
+                .histogram(names::REALTIME_UTTERANCE_DURATION_SECONDS, &[]),
+            session_duration: registrar.histogram(names::REALTIME_SESSION_DURATION_SECONDS, &[]),
+            preprocess_duration: registrar
+                .histogram(names::REALTIME_PREPROCESS_DURATION_SECONDS, &[]),
+        }
+    }
+
+    fn set_snapshot(&self, snapshot: RealtimeAccountingSnapshot) {
+        self.open_slots.set(f64::from(snapshot.open_slots));
+        self.pending_opens.set(f64::from(snapshot.pending_opens));
+        self.processing_utterances
+            .set(f64::from(snapshot.processing_utterances));
+        self.backlog_seconds
+            .set(snapshot.backlog_ms as f64 / 1_000.0);
+        self.buffered_bytes.set(snapshot.buffered_bytes as f64);
+        self.max_sessions.set(f64::from(snapshot.max_sessions));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -620,6 +855,90 @@ impl ServicerMetrics {
         }
     }
 
+    pub(crate) fn realtime_session_opened(&self) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.sessions_opened.increment(1);
+        }
+    }
+
+    pub(crate) fn realtime_session_rejected(&self, reason: RealtimeRejectReason) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.sessions_rejected[reason as usize].increment(1);
+        }
+    }
+
+    pub(crate) fn realtime_session_closed(
+        &self,
+        reason: RealtimeCloseLabel,
+        duration: Option<Duration>,
+    ) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.sessions_closed[reason as usize].increment(1);
+            if let Some(duration) = duration {
+                handles.session_duration.record(duration);
+            }
+        }
+    }
+
+    pub(crate) fn realtime_utterance(
+        &self,
+        outcome: RealtimeUtteranceOutcome,
+        duration: Option<Duration>,
+    ) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.utterances[outcome as usize].increment(1);
+            if let Some(duration) = duration {
+                handles.utterance_duration.record(duration);
+            }
+        }
+    }
+
+    pub(crate) fn realtime_audio_bytes(&self, bytes: u64) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.audio_bytes.increment(bytes);
+        }
+    }
+
+    pub(crate) fn realtime_stale_event_dropped(&self) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.stale_events_dropped.increment(1);
+        }
+    }
+
+    pub(crate) fn realtime_preprocess(&self, duration: Duration) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.preprocess_duration.record(duration);
+        }
+    }
+
     pub(crate) fn request_not_started(&self, status: &Status) {
         let Some(recorded) = &self.recorded else {
             return;
@@ -672,6 +991,9 @@ impl ServicerMetrics {
             .set(u32::try_from(snapshot.active).unwrap_or(u32::MAX));
         for state in ServicerState::ALL {
             recorded.state[state as usize].set(u8::from(snapshot.state == Some(state)));
+        }
+        if let (Some(handles), Some(realtime)) = (&recorded.realtime, snapshot.realtime) {
+            handles.set_snapshot(realtime);
         }
         for (slot, totals) in self.totals.iter().enumerate() {
             if let Some(handles) = recorded.ranks.get(slot) {
@@ -732,7 +1054,7 @@ impl Recorded {
             identity.max_model_len
         };
         let token_buckets = one_two_five_buckets(max_model_len);
-        let buckets: [(&str, &[f64]); 10] = [
+        let buckets: [(&str, &[f64]); 13] = [
             (names::MEDIA_ITEMS_PER_REQUEST, MEDIA_ITEMS_BUCKETS),
             (names::MEDIA_PROCESSING_SECONDS, TTFT_BUCKETS),
             (names::TIME_TO_FIRST_TOKEN_SECONDS, TTFT_BUCKETS),
@@ -746,6 +1068,15 @@ impl Recorded {
             (names::REQUEST_GENERATION_TOKENS, &token_buckets),
             (names::REQUEST_PARAMS_MAX_TOKENS, &token_buckets),
             (names::REQUEST_PARAMS_N, PARAMS_N_BUCKETS),
+            (
+                names::REALTIME_UTTERANCE_DURATION_SECONDS,
+                REQUEST_LATENCY_BUCKETS,
+            ),
+            (
+                names::REALTIME_SESSION_DURATION_SECONDS,
+                REQUEST_LATENCY_BUCKETS,
+            ),
+            (names::REALTIME_PREPROCESS_DURATION_SECONDS, TTFT_BUCKETS),
         ];
         let mut builder = PrometheusBuilder::new().upkeep_timeout(UPKEEP_INTERVAL);
         for (name, edges) in buckets {
@@ -817,6 +1148,9 @@ impl Recorded {
                     registrar.counter(names::MEDIA_REQUESTS_TOTAL, &[("outcome", outcome.label())])
                 })
             }),
+            realtime: identity
+                .serves_realtime
+                .then(|| RealtimeHandles::new(&registrar)),
             registrar,
         })
     }
@@ -961,6 +1295,66 @@ fn describe(registrar: &Registrar) {
     registrar.describe_counter(
         names::METRICS_SCRAPES_TOTAL,
         "Scrapes answered, by HTTP status code.",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_OPEN_SLOTS,
+        "Currently admitted native realtime sessions holding a local slot (sampled at scrape).",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_PENDING_OPENS,
+        "Native realtime streams waiting to finish initial OpenSession admission (sampled at scrape).",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_PROCESSING_UTTERANCES,
+        "Committed native realtime utterances currently executing in the backend (sampled at scrape).",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_BACKLOG_SECONDS,
+        "Queued and in-flight native realtime audio duration in seconds across open sessions (sampled at scrape).",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_BUFFERED_BYTES,
+        "Aggregate bytes reserved for queued native realtime PCM audio across open sessions (sampled at scrape).",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_MAX_SESSIONS,
+        "Configured local slot cap for concurrent native realtime sessions.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_SESSIONS_OPENED_TOTAL,
+        "Native realtime sessions that completed atomic admission.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_SESSIONS_REJECTED_TOTAL,
+        "Native realtime session opens rejected before OpenAck, by reason.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_SESSIONS_CLOSED_TOTAL,
+        "Native realtime sessions that ended, by close reason.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_UTTERANCES_TOTAL,
+        "Native realtime utterances settled, by outcome.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_AUDIO_BYTES_TOTAL,
+        "Accepted inbound raw PCM audio bytes across native realtime sessions.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_STALE_EVENTS_DROPPED_TOTAL,
+        "Late backend realtime events dropped because their utterance generation was fenced.",
+    );
+    registrar.describe_histogram(
+        names::REALTIME_UTTERANCE_DURATION_SECONDS,
+        "Seconds from CommitUtterance to terminal completion, cancellation, or error.",
+    );
+    registrar.describe_histogram(
+        names::REALTIME_SESSION_DURATION_SECONDS,
+        "Seconds from OpenAck to session termination.",
+    );
+    registrar.describe_histogram(
+        names::REALTIME_PREPROCESS_DURATION_SECONDS,
+        "Seconds spent executing offloaded blocking realtime PCM preprocessing.",
     );
 }
 

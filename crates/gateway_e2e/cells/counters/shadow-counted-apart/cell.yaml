@@ -1,4 +1,4 @@
-shows: A shadow's decisions are counted under its own binding alone, add no selection, and send no request to any worker.
+shows: A compare profile's decisions are counted under its own binding alone, add no selection, and send no request to any worker.
 
 workers:
   - name: a
@@ -20,16 +20,16 @@ expect:
   - metric:
       name: smg_worker_selection_total
       is: 10
-  # One shadow decision for each shadowed request, none for a bare one.
+  # One compare decision for each compared request, none for a bare one.
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0" }
       is: 6
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       is: 6
   # The twin's one worker meets the live turn every second request.
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: agreed }
       is: 3

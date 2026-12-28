@@ -12,7 +12,7 @@ use smg_worker::{
 use tracing::warn;
 
 use super::index_backend::KvIndex;
-use crate::policies::normalize_model_key;
+use crate::policies::{normalize_model_key, PolicyRegistry};
 
 mod admission;
 #[cfg(test)]
@@ -47,6 +47,7 @@ pub struct KvEventMonitor {
     pub(crate) indexers: Arc<DashMap<String, Arc<KvIndex>>>,
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
     collector: KvEventCollector<IndexHost>,
+    sink: Arc<IndexSink>,
     stats_task: parking_lot::Mutex<Option<PeriodicTask>>,
 }
 
@@ -182,9 +183,10 @@ impl KvEventMonitor {
     pub fn new() -> Self {
         let indexers = Arc::new(DashMap::new());
         let block_sizes = Arc::new(DashMap::new());
+        let sink = Arc::new(IndexSink::new(Arc::clone(&block_sizes)));
         let host = Arc::new(IndexHost {
             indexers: Arc::clone(&indexers),
-            sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+            sink: Arc::clone(&sink),
             block_sizes: Arc::clone(&block_sizes),
             shared_engines: true,
         });
@@ -192,6 +194,7 @@ impl KvEventMonitor {
             indexers,
             block_sizes,
             collector: KvEventCollector::new(host),
+            sink,
             stats_task: parking_lot::Mutex::new(None),
         }
     }
@@ -264,6 +267,39 @@ impl KvEventMonitor {
     /// Start or restart a worker's stream from a retryable step; caller retires stalls on terminal failure.
     pub async fn on_worker_added_retrying(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
         self.collector.on_worker_added_retrying(worker, kind).await;
+    }
+
+    /// From here on a worker that is numbered joins the peer groups that `policies` answers for it.
+    pub(crate) fn follow_peers(&self, policies: &Arc<PolicyRegistry>) {
+        let policies = Arc::downgrade(policies);
+        let groups_of = move |worker: &dyn Worker| {
+            let policies = policies.upgrade();
+            policies.map_or_else(Vec::new, |policies| policies.peer_groups(worker))
+        };
+        let _ = self.sink.peer_groups.set(Box::new(groups_of));
+    }
+
+    /// Puts `worker` into its peer groups again, for an edit of the spec or a change of the worker.
+    /// One that `workers` replaced since is left to its successor.
+    pub(crate) fn regroup_peer<G: Generation>(
+        &self,
+        workers: &WorkerRegistry<G>,
+        worker: &Arc<dyn Worker>,
+    ) {
+        workers.with_current_worker(worker, || {
+            if let Some(index) = self.get_indexer(normalize_model_key(worker.model_id())) {
+                self.sink.join_peers(&index, worker.as_ref());
+            }
+        });
+    }
+
+    /// Moves a registered worker's stream to the kind `desired` answers, if it has another.
+    pub async fn reconcile_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+        desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+    ) {
+        self.collector.reconcile_worker(worker, desired).await;
     }
 
     /// Ends the KV event stream under `worker_url`, unless that stream belongs to the worker the
