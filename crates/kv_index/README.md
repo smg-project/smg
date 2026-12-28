@@ -601,7 +601,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_event_lag_seconds` | Event batch age when applied (omits relay snapshot chunks and replayed batches) |
 | `smg_kv_event_degraded_ranks` | Ranks currently marked degraded after an unreplayed gap |
 | `smg_kv_event_subscriptions_total` | Total KV-event stream subscriptions |
-| `smg_worker_stalled{reason}` | Active liveness veto on a worker (`unreachable`, `wedged`) |
+| `smg_worker_stalled{reason}` | Active liveness veto on a worker (`unreachable`, `wedged`); not a transport cooldown, which `smg_worker_state` counts as `unreachable` |
 | `smg_worker_stall_transitions_total` | Times a liveness veto was set on a worker |
 | `smg_worker_overload_fallback_total` | Requests routed via overload fallback when all candidates exceed thresholds |
 

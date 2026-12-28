@@ -24,7 +24,7 @@ use crate::{
             },
             utils::{
                 account_pd_side_failure, dead_rendezvous_of, mark_error_reason,
-                stream_failure::UpstreamClass,
+                stream_failure::{cool_down_if_disconnected, UpstreamClass},
                 tonic_ext::{is_receive_bound_refusal, is_the_engines_own_report, TonicStatusExt},
                 DeadRendezvous,
             },
@@ -320,6 +320,7 @@ async fn collect_stream_responses<S: FanoutChild>(
                 // so a replayed request charges the worker once; the engine's own report is not
                 // charged.
                 if let Some(worker) = stream.worker() {
+                    cool_down_if_disconnected(worker, &status);
                     UpstreamClass::account_collected_failure(worker.as_ref(), &status);
                     if let Some(sample) = status
                         .breaker_status()

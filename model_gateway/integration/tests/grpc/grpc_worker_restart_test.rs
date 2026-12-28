@@ -1,7 +1,7 @@
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -18,17 +18,19 @@ use smg::{
     routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory, RouterTrait},
     tenant::TenantKey,
 };
+use smg_grpc_client::h2;
 use smg_worker::{
     health::{
         circuit_breaker::{CircuitBreakerConfig, CircuitState},
         manager::{WorkerManager, WorkerManagerConfig},
     },
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+    runtime::WorkerLoadObserver,
     test_support::RefusedAddress,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     sync::oneshot,
     task::JoinHandle,
 };
@@ -470,4 +472,94 @@ async fn a_transport_reset_on_the_last_attempt_is_answered_like_the_attempts_bef
         "{ATTEMPTS} transport failures under a threshold of {}",
         ATTEMPTS + 1
     );
+}
+
+/// Takes one call as an engine does, and dies with its connection behind the answer's headers.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a peer that cannot take the call fails the test"
+)]
+async fn die_under_one_call(listener: TcpListener) {
+    let (socket, _) = listener.accept().await.expect("a connection");
+    let mut peer = h2::server::handshake(socket).await.expect("a handshake");
+    let call = peer.accept().await.expect("a call");
+    let (_request, mut answer) = call.expect("a request");
+    let head = http::Response::builder()
+        .header("content-type", "application/grpc")
+        .body(())
+        .expect("the answer's headers");
+    let _body = answer.send_response(head, false).expect("headers sent");
+    // The second ping follows the headers on the wire, so its pong says they were read.
+    let mut pings = peer.ping_pong().expect("the connection's pings");
+    let read = async {
+        for _ in 0..2 {
+            pings.ping(h2::Ping::opaque()).await.expect("a pong");
+        }
+    };
+    tokio::select! {
+        () = read => {}
+        closed = std::future::poll_fn(|cx| peer.poll_closed(cx)) => {
+            closed.expect("the caller keeps the connection");
+        }
+    }
+}
+
+/// What the worker's state says at the instant a request's place on it comes back.
+#[derive(Debug)]
+struct PlaceBack {
+    worker: Arc<dyn Worker>,
+    seen: Mutex<Vec<(bool, CircuitState)>>,
+}
+
+impl WorkerLoadObserver for PlaceBack {
+    fn on_load_incremented(&self) {}
+
+    fn on_load_decremented(&self) {
+        let stalled = self.worker.routing_state().stalled;
+        let seen = (stalled, self.worker.circuit_breaker_state());
+        if let Ok(mut all) = self.seen.lock() {
+            all.push(seen);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_dies_is_out_before_its_requests_give_their_places_back() {
+    let tenant = TenantRequestMeta::new(TenantKey::new("restart-test-tenant"));
+    for stream in [false, true] {
+        let address = RefusedAddress::reserve();
+        let engine = MockEngine::start(&address);
+        // The breaker opens at its first failure, so its state shows when the charge was made.
+        let (router, worker, mut manager) = build_router(address.port(), 1, None).await;
+        common::wait_until("the worker's first promotion", RECOVERY_BOUND, || {
+            worker.status() == WorkerStatus::Ready
+        })
+        .await;
+        manager.shutdown().await;
+        engine.kill().await;
+
+        let place = Arc::new(PlaceBack {
+            worker: Arc::clone(&worker),
+            seen: Mutex::default(),
+        });
+        let runtime = worker.runtime_state().expect("a gateway worker's state");
+        let _guard = runtime.register_load_observer(Arc::clone(&place) as _);
+        let mut body = completion_request();
+        body.stream = stream;
+        let answered = async {
+            let answer = router.route_completion(None, &tenant, body, MODEL).await;
+            let text = to_bytes(answer.into_body(), 64 * 1024).await;
+            String::from_utf8_lossy(&text.expect("the answer")).into_owned()
+        };
+        let died = tokio::time::timeout(RECOVERY_BOUND, die_under_one_call(address.listen()));
+        let (answer, died) = tokio::join!(answered, died);
+        assert!(died.is_ok(), "no call reached the peer: {answer}");
+        assert!(!answer.contains("start_generation_failed"), "{answer}");
+        let seen = place.seen.lock().expect("no writer is left").clone();
+        assert_eq!(
+            seen,
+            [(true, CircuitState::Open)],
+            "stream {stream}: {answer}"
+        );
+    }
 }

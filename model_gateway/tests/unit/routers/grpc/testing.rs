@@ -14,7 +14,7 @@ use smg_data_connector::{
     MemoryConversationStorage, MemoryResponseStorage, ResponseStorage,
 };
 use smg_mcp::{McpConfig, McpOrchestrator};
-use smg_worker::identity::basic::WorkerType;
+use smg_worker::{identity::basic::WorkerType, test_support::RefusedAddress};
 
 use crate::{
     app_context::AppContext,
@@ -274,4 +274,47 @@ pub(crate) fn unreadable_model_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("config.json"), "no model configuration").expect("config.json");
     dir
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PeerEnd {
+    Dies,
+    ResetsTheStream,
+    RefusesByGoaway,
+}
+
+/// The status of a call whose worker ends it below gRPC.
+pub(crate) async fn call_ended(end: PeerEnd) -> tonic::Status {
+    use smg_grpc_client::{h2, VllmEngineClient};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let url = format!("grpc://{}", listener.local_addr().expect("its address"));
+    let worker = async {
+        let (socket, _) = listener.accept().await.expect("a connection");
+        let mut peer = h2::server::handshake(socket).await.expect("a handshake");
+        if matches!(end, PeerEnd::RefusesByGoaway) {
+            peer.abrupt_shutdown(h2::Reason::ENHANCE_YOUR_CALM);
+        } else {
+            let call = peer.accept().await.expect("a call");
+            let (_request, mut answer) = call.expect("a request");
+            if matches!(end, PeerEnd::Dies) {
+                return;
+            }
+            answer.send_reset(h2::Reason::CANCEL);
+        }
+        let _ = std::future::poll_fn(|cx| peer.poll_closed(cx)).await;
+    };
+    let call = async {
+        let client = VllmEngineClient::connect(&url).await.expect("a client");
+        client.health_check().await.expect_err("the peer ended it")
+    };
+    tokio::join!(worker, call).1
+}
+
+pub(crate) async fn call_refused() -> tonic::Status {
+    let nobody = RefusedAddress::reserve();
+    let dialed = smg_grpc_client::connect_channel(&format!("grpc://{}", nobody.addr())).await;
+    tonic::Status::from_error(dialed.err().expect("nobody listens"))
 }

@@ -1,3 +1,5 @@
+use std::error::Error;
+
 use axum::response::Response;
 use http::StatusCode;
 use llm_multimodal::MediaErrorCode;
@@ -53,6 +55,10 @@ pub(crate) trait TonicStatusExt {
     fn breaker_status(&self) -> Option<u16>;
 
     fn end_status(&self) -> Option<(u16, bool)>;
+
+    /// How the connection to the worker failed. `None` where the peer still spoke, a stream reset or
+    /// a GOAWAY included, and for a call that never left the gateway.
+    fn connection_failure(&self) -> Option<&'static str>;
 
     fn constraint_failure_response(&self) -> Option<Response>;
 
@@ -244,6 +250,22 @@ impl TonicStatusExt for tonic::Status {
     fn end_status(&self) -> Option<(u16, bool)> {
         self.breaker_status()
             .map(|status| (status, !self.is_no_answer()))
+    }
+
+    fn connection_failure(&self) -> Option<&'static str> {
+        if is_keep_alive_timeout(self) {
+            return Some("keep-alive timeout");
+        }
+        let mut cause = self.source();
+        while let Some(error) = cause {
+            let fault = error.downcast_ref::<smg_grpc_client::h2::Error>();
+            if fault.is_some_and(|fault| fault.is_io()) {
+                return Some("connection lost");
+            }
+            cause = error.source();
+        }
+        let dialed = policy_refusal(self).is_none() && dial_failure_without_peer(self).is_some();
+        dialed.then_some("connect failed")
     }
 
     fn constraint_failure_response(&self) -> Option<Response> {

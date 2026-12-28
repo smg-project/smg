@@ -68,7 +68,7 @@ use crate::{
             sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
             utils::{
                 account_pd_side_failure,
-                stream_failure::UpstreamClass,
+                stream_failure::{cool_down_if_disconnected, UpstreamClass},
                 tonic_ext::{is_receive_bound_refusal, TonicResultExt, TonicStatusExt},
             },
             zmq_client::CacheSessionHeaders,
@@ -1559,6 +1559,7 @@ pub(super) async fn execute_single(
 
     let stream = result.map_err(|e| {
         if let Some(worker) = workers.single() {
+            cool_down_if_disconnected(worker, &e);
             UpstreamClass::account_dispatch_failure(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
@@ -1705,6 +1706,11 @@ async fn execute_embed(
     } else {
         Box::pin(embed_in_window(calls)).await
     };
+    if let Some(worker) = worker {
+        for status in answers.iter().filter_map(|answer| answer.as_ref().err()) {
+            cool_down_if_disconnected(worker, status);
+        }
+    }
     let sample = worker.and_then(|worker| batch_breaker_status(&answers, worker.as_ref()));
     if let Some(status) = sample {
         workers.record_outcome(ledger, status);
@@ -8805,3 +8811,7 @@ mod classic_sticky_rank_rows;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/batch_decode_sent.rs"]
 mod batch_decode_sent;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/transport_cooldown.rs"]
+mod transport_cooldown;

@@ -860,3 +860,39 @@ fn a_reading_that_panicked_is_an_internal_error_under_its_code_and_charges_no_wo
     );
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 }
+
+#[tokio::test]
+async fn a_stream_lost_with_its_connection_takes_its_regular_worker_out() {
+    use crate::routers::grpc::testing::{call_ended, PeerEnd};
+
+    let lost = call_ended(PeerEnd::Dies).await;
+    let reset = call_ended(PeerEnd::ResetsTheStream).await;
+    for (status, out) in [
+        (lost.clone(), true),
+        (reset, false),
+        (tonic::Status::internal(ENGINE_ERROR_MESSAGE), false),
+    ] {
+        let (worker, _) = account_on_a_fresh_worker(status.clone());
+        assert_eq!(worker.routing_state().stalled, out, "{status:?}");
+    }
+
+    let sides = [WorkerType::Prefill, WorkerType::Decode].map(|side| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("grpc://engine-under-test:8000")
+                .worker_type(side)
+                .health_config(no_health_check())
+                .build(),
+        )
+    });
+    let [prefill, decode] = &sides;
+    let selection = WorkerSelection::Disaggregated {
+        encode_assignments: None,
+        prefill: Arc::clone(prefill),
+        decode: Arc::clone(decode).into(),
+        runtime_type: Default::default(),
+    };
+    let source = StreamSource::new(Some(&selection), &dispatch(), metrics_labels::ENDPOINT_CHAT);
+    source.account(&StreamFailure::upstream(lost.clone(), 1));
+    source.account(&StreamFailure::prefill(lost));
+    assert!(sides.iter().all(|side| side.is_available()));
+}

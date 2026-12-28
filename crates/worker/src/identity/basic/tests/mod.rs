@@ -3,6 +3,7 @@ mod no_client;
 mod published_routing;
 mod readiness_observer;
 mod running_window_label;
+mod transport_cooldown;
 
 use std::{thread, time::Duration};
 

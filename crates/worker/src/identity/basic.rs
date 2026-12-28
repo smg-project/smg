@@ -59,7 +59,7 @@ use crate::{
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
-        routing_state_series, EngineActivity, AVAILABLE_CODE, BREAKER_OPEN_BIT,
+        routing_state_series, EngineActivity, AVAILABLE_CODE, BREAKER_OPEN_BIT, COOLDOWN_BIT,
         ROUTING_STATE_SERIES, SERIES_MASK, STALE_BIT,
     },
     worker::{
@@ -73,7 +73,8 @@ pub use crate::{
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
 
-pub(crate) const GRPC_CONNECT_FAILED: &str = "Failed to connect to gRPC server: ";
+/// Starts the reason of a gRPC connect that failed, and of no local refusal to connect.
+pub const GRPC_CONNECT_FAILED: &str = "Failed to connect to gRPC server: ";
 
 async fn connect_zmq_backend(
     connector: Arc<dyn EngineConnector>,
@@ -1402,6 +1403,29 @@ impl BasicWorker {
         self.breaker_state(rt) != CircuitState::Open
     }
 
+    /// Whether a published transport cooldown still runs. The first read past its end publishes the
+    /// state without it, from the facts, so a newer failure's cooldown stands.
+    #[inline(never)]
+    pub(crate) fn cooling_down(&self, rt: &Arc<WorkerRuntime>) -> bool {
+        if rt.published_state() & COOLDOWN_BIT == 0 {
+            return false;
+        }
+        let running = rt.in_transport_cooldown();
+        if !running && !self.superseded.load(Ordering::Acquire) {
+            self.publish_state_under(rt, false, None);
+        }
+        running
+    }
+
+    /// Returns `true` when this starts a cooldown, `false` when it extends one.
+    pub(crate) fn start_transport_cooldown(&self, rt: &Arc<WorkerRuntime>) -> bool {
+        let in_flight = rt.begin_routing_mutation();
+        let started = rt.extend_transport_cooldown();
+        self.publish_state_under(rt, false, Some(in_flight));
+        self.signal_liveness();
+        started
+    }
+
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
     /// every fact that moved.
     fn publish_state_under(
@@ -1427,11 +1451,15 @@ impl BasicWorker {
         if forget_previous {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
-        let (status, stall) = (rt.status(), rt.stall_reason());
+        let cooling = rt.in_transport_cooldown();
+        let doubt = cooling.then_some(StallReason::Unreachable);
+        let (status, stall) = (rt.status(), rt.stall_reason().or(doubt));
         let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
         let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
-        let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
+        let code = series
+            | (u8::from(circuit_open) * BREAKER_OPEN_BIT)
+            | (u8::from(cooling) * COOLDOWN_BIT);
         let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
         let (prev, notify) =
             rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
@@ -1575,6 +1603,9 @@ impl BasicWorker {
             shared_runtime.forget_load_records();
             shared_runtime.note_engine_stall(false);
             shared_runtime.replace_activity(self.engine_activity.load_full());
+            let in_flight = shared_runtime.begin_routing_mutation();
+            shared_runtime.clear_transport_cooldown();
+            self.publish_state_with(Some(in_flight));
         }
     }
 
@@ -2173,7 +2204,8 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false, None);
         }
-        rt.status() == WorkerStatus::Ready
+        !self.cooling_down(&rt)
+            && rt.status() == WorkerStatus::Ready
             && !rt.is_overloaded()
             && rt.stall_reason().is_none()
             && self.breaker_allows(&rt)
@@ -2181,7 +2213,11 @@ impl Worker for BasicWorker {
 
     fn is_healthy_and_eligible(&self) -> bool {
         let rt = self.runtime.load();
-        rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && rt.stall_reason().is_none()
+        rt.published_state() == AVAILABLE_CODE
+            || (!self.cooling_down(&rt)
+                && rt.status() == WorkerStatus::Ready
+                && !rt.is_overloaded()
+                && rt.stall_reason().is_none())
     }
 
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
@@ -2222,7 +2258,7 @@ impl Worker for BasicWorker {
             load: rt.load(),
             processed: rt.processed_requests(),
             overloaded: rt.is_overloaded(),
-            stalled: rt.stall_reason().is_some(),
+            stalled: self.cooling_down(&rt) || rt.stall_reason().is_some(),
         }
     }
 

@@ -441,7 +441,9 @@ impl LivenessProbeGate {
 }
 
 fn ready_unreachable_probed(snapshot: &ProbeSnapshot, config: &WorkerManagerConfig) -> bool {
-    snapshot.worker.stall_reason() == Some(StallReason::Unreachable)
+    let cooling = |rt: Arc<WorkerRuntime>| rt.in_transport_cooldown();
+    (snapshot.worker.stall_reason() == Some(StallReason::Unreachable)
+        || snapshot.worker.runtime_state().is_some_and(cooling))
         && snapshot.status == WorkerStatus::Ready
         && matches!(
             ProbeSlot::of_snapshot(

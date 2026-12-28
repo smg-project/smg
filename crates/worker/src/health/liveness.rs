@@ -8,8 +8,8 @@
 //! This module turns those failures into a routing veto and clears it on the
 //! first successful contact.
 //!
-//! Two vetoes, both read by routing through [`Worker::stall_reason`]
-//! (the second reached by two rules):
+//! [`on_request_transport_failure`] takes a worker out for a fixed time. Two vetoes end by a rule,
+//! both read by routing through [`Worker::stall_reason`] (the second reached by two rules):
 //!
 //! - **unreachable**: a connection failure (load poll, KV event stream) while
 //!   nothing has been heard from the worker for the stall threshold. Any
@@ -160,6 +160,9 @@ const DEFAULT_UNREACHABLE_TRIAL: Duration = Duration::from_secs(30);
 const TRIAL_CAUSE: &str = "unreachable trial";
 
 pub(crate) const SWEEP_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Past [`DEFAULT_STALL`] and a sweep: by default, a dead worker is vetoed before this ends.
+pub(crate) const TRANSPORT_COOLDOWN_MS: u64 = 2_500;
 
 /// This many in flight with no token for the wedge threshold is a wedge even when nothing new
 /// arrives; fewer could be a long prefill.
@@ -852,9 +855,34 @@ fn on_contact_failed_on(
     }
 }
 
+/// Takes `worker` out of routing after a request failed with its transport, whatever was last heard
+/// from it. It comes back by itself, 2.5 seconds later, with its breaker and its stall veto as they
+/// were. Call it while the request still counts on the worker, or a request that waits for that
+/// place is sent to a dead one.
+pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static str) {
+    let Some(rt) = worker.runtime_state() else {
+        return;
+    };
+    with_live_worker(&rt, worker, true, |target| {
+        let basic = target.as_any().downcast_ref::<BasicWorker>();
+        if basic.is_some_and(|basic| basic.start_transport_cooldown(&rt)) {
+            warn!(
+                worker_url = %target.redacted_url(),
+                cause,
+                "Worker out of routing after a request failed with its transport"
+            );
+        }
+    });
+}
+
 pub(crate) fn sweep(worker: &Arc<dyn Worker>) {
     let (stall, wedge, stale) = thresholds();
     sweep_with(worker, stall, wedge, stale);
+    // After the rules above: a dead worker is vetoed before its cooldown reads as over.
+    let basic = worker.as_any().downcast_ref::<BasicWorker>();
+    if let (Some(basic), Some(rt)) = (basic, worker.runtime_state()) {
+        basic.cooling_down(&rt);
+    }
 }
 
 pub(crate) fn sweep_with(

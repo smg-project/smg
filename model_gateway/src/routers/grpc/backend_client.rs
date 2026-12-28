@@ -37,7 +37,7 @@ use smg_worker::{
         http_client::STALE_POOL_TLS_POLICY,
     },
     identity::{
-        basic::{ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
+        basic::{ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt, GRPC_CONNECT_FAILED},
         builder,
         endpoint::Endpoint,
         error::{WorkerError, WorkerResult},
@@ -947,6 +947,16 @@ fn behind(connection: Arc<dyn EngineConnection>) -> Behind {
 
 const NOT_THE_GATEWAYS_REASON: &str = "its engine connection is not the gateway's backend client";
 
+const BACK_CONNECT_FAILED: &str = "the gateway's client behind the host's connection: ";
+
+/// Why no call can reach the worker. `None` for the gateway's own checks ahead of a connect.
+pub(crate) fn connect_failure(error: &WorkerError) -> Option<&'static str> {
+    let failed = [GRPC_CONNECT_FAILED, BACK_CONNECT_FAILED];
+    matches!(error, WorkerError::ConnectionFailed { reason, .. }
+        if failed.iter().any(|start| reason.starts_with(start)))
+    .then_some("connect failed")
+}
+
 #[cold]
 fn not_the_gateways(worker: &dyn Worker) -> WorkerError {
     WorkerError::ConnectionFailed {
@@ -961,7 +971,7 @@ async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<Backen
         Ok(None) => Err(not_the_gateways(worker)),
         Err(reason) => Err(WorkerError::ConnectionFailed {
             url: worker.url().to_string(),
-            reason: format!("the gateway's client behind the host's connection: {reason}"),
+            reason: format!("{BACK_CONNECT_FAILED}{reason}"),
         }),
     }
 }

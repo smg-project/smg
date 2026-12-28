@@ -275,11 +275,17 @@ const _: () = {
 /// Set by a retired instance when a fact it still writes moves; a stale code answers no routing
 /// read from the fast path, and the next publish by a registered instance clears it.
 pub(super) const STALE_BIT: u8 = 0x80;
-pub(super) const SERIES_MASK: u8 = !(STALE_BIT | BREAKER_OPEN_BIT);
+
+/// Set with a series code while a transport cooldown runs. It ends by the clock, so a reader that
+/// sees the bit checks the end itself.
+pub(super) const COOLDOWN_BIT: u8 = 0x20;
+pub(super) const SERIES_MASK: u8 = !(STALE_BIT | BREAKER_OPEN_BIT | COOLDOWN_BIT);
 const _: () = assert!(
     BREAKER_OPEN_BIT as usize > ROUTING_STATE_SERIES.len()
         && STALE_BIT as usize > ROUTING_STATE_SERIES.len()
+        && COOLDOWN_BIT as usize > ROUTING_STATE_SERIES.len()
         && BREAKER_OPEN_BIT & STALE_BIT == 0
+        && COOLDOWN_BIT & (STALE_BIT | BREAKER_OPEN_BIT) == 0
 );
 
 /// Summary of a worker's published routing state for O(1) pool checks.
@@ -356,7 +362,7 @@ impl PoolRoutingSnapshot {
         self.count(PublishedRouting::Available) > 0
     }
 
-    /// Definite O(1) availability verdict, or `None` when an open-breaker or stale member needs a live check.
+    /// Definite O(1) availability verdict, or `None` when an open-breaker, cooling or stale member needs a live check.
     #[inline]
     pub const fn has_available(self) -> Option<bool> {
         match self.counts {
@@ -375,7 +381,7 @@ impl PoolRoutingSnapshot {
             && self.count(PublishedRouting::Other) == 0
     }
 
-    /// Definite O(1) verdict for `selection_overloaded`, or `None` when an open-breaker or stale member needs a live check.
+    /// Definite O(1) verdict for `selection_overloaded`, or `None` when an open-breaker, cooling or stale member needs a live check.
     #[inline]
     pub const fn selection_overloaded(self, saturated_by_policy: bool) -> Option<bool> {
         let [avail, over, _, over_open, stalled, other] = self.counts;
@@ -948,9 +954,11 @@ pub struct WorkerRuntime {
     /// outside `publish_lock` and `prefill`.
     liveness_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
-    /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
-    /// and `STALE_BIT` when a retired instance marked it.
+    /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open,
+    /// `COOLDOWN_BIT` in a transport cooldown and `STALE_BIT` when a retired instance marked it.
     published_state: AtomicU8,
+    /// In [`super::health::liveness::now_ms`] milliseconds; no cooldown runs once it has passed.
+    transport_cooldown_until_ms: AtomicU64,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
@@ -1639,6 +1647,7 @@ impl WorkerRuntime {
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
+            transport_cooldown_until_ms: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
             has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries {
@@ -1845,6 +1854,26 @@ impl WorkerRuntime {
         self.set_stall_locked(&mut self.unreachable_since_ms.lock(), reason)
     }
 
+    /// Returns `true` when no cooldown was running. The later of two ends stands.
+    pub(crate) fn extend_transport_cooldown(&self) -> bool {
+        let now = super::health::liveness::now_ms();
+        let until = now + super::health::liveness::TRANSPORT_COOLDOWN_MS;
+        let before = self
+            .transport_cooldown_until_ms
+            .fetch_max(until, Ordering::AcqRel);
+        before <= now
+    }
+
+    /// Whether a failed request's transport still keeps the worker out of routing.
+    pub fn in_transport_cooldown(&self) -> bool {
+        let until = self.transport_cooldown_until_ms.load(Ordering::Acquire);
+        until != 0 && until > super::health::liveness::now_ms()
+    }
+
+    pub(crate) fn clear_transport_cooldown(&self) {
+        self.transport_cooldown_until_ms.store(0, Ordering::Release);
+    }
+
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
     pub(crate) fn mark_liveness_signalled(&self) -> bool {
         !self.liveness_signalled.swap(true, Ordering::AcqRel)
@@ -1856,8 +1885,8 @@ impl WorkerRuntime {
         self.liveness_signalled.swap(false, Ordering::AcqRel);
     }
 
-    /// The code of the `smg_worker_state` series published last (0 when none was), with `STALE_BIT`
-    /// and `BREAKER_OPEN_BIT` set as they apply.
+    /// The code of the `smg_worker_state` series published last (0 when none was), with `STALE_BIT`,
+    /// `BREAKER_OPEN_BIT` and `COOLDOWN_BIT` set as they apply.
     pub fn published_state(&self) -> u8 {
         self.published_state.load(Ordering::Acquire)
     }

@@ -4,14 +4,6 @@ not_under:
   - file: not-under-reported-load.yaml
     why: Counted by its load report, a dead worker's two requests stay counted, so `waiting` gets its turn only when one of the survivor's own requests ends.
 
-gateway:
-  # The breaker opens at the first response that fails with its worker. With
-  # the default of ten failures the dead worker, which has nothing in flight,
-  # stays in the pick, and `waiting` is sent to it (#13439). Once that is
-  # fixed, the cell drops these flags.
-  # One runtime thread: the failed attempt charges the breaker before `waiting` runs its pick.
-  args: [--cb-failure-threshold, "1", --runtime-worker-threads, "1"]
-
 workers:
   # One decode pass every 250 ms: a request of N output tokens runs N passes.
   - name: a

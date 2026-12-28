@@ -12,7 +12,7 @@ use crate::routers::{
         context::{DispatchContext, ExecutionResult, FinalResponse},
         proto_wrapper::{ProtoGenerateComplete, ProtoResponseVariant},
         spec::{DecisionQuestionSpec, ResponseSpec},
-        utils::tonic_ext::TonicStatusExt,
+        utils::{stream_failure::cool_down_if_disconnected, tonic_ext::TonicStatusExt},
     },
 };
 
@@ -35,6 +35,9 @@ async fn collect_score(
     let mut complete = None;
     while let Some(response) = stream.next().await {
         let response = response.map_err(|status| {
+            if let Some(worker) = stream.worker() {
+                cool_down_if_disconnected(worker, &status);
+            }
             status.to_http_error(
                 "worker_stream_failed",
                 format!("Decisions scoring failed: {}", status.message()),
@@ -162,3 +165,7 @@ impl ProcessStage for DecisionsResponseProcessingStage {
         "DecisionsResponseProcessing"
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/decisions/response_processing/tests.rs"]
+mod tests;
