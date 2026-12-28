@@ -8091,7 +8091,20 @@ impl Engine {
 
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_alone(&self) -> bool {
-        self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0
+        self.owes_sends_unadmitted() && !self.ends_sends()
+    }
+
+    /// No limit here reads an end: a later push's `sent.` limit trusts them. A document where
+    /// draws of two alone place ends none and starts such a limit from zero, unless a shadow or a
+    /// charge of tokens keeps its leases.
+    #[cfg(feature = "in-process")]
+    fn ends_sends_under_reports(&self) -> bool {
+        let plain = |of: &Binding| of.plan == Plan::Single && of.shadow.is_none();
+        let drawn = |profile: &Arc<Profile>| DRAWS_TWO.contains(&profile.picker.name());
+        let drawn_alone = self.bindings.iter().all(|entry| plain(&entry.binding))
+            && self.profiles.iter().all(drawn);
+        let unleased = self.owes_sends_unadmitted() && !self.trues_up();
+        self.seat_flags & ADMISSIONS != 0 && !(drawn_alone && unleased)
     }
 
     #[cfg(feature = "in-process")]
@@ -8167,12 +8180,8 @@ impl Engine {
         let holding = self.sent_credits.iter().any(credits);
         #[cfg(feature = "in-process")]
         {
-            let ends = self.ends_sends();
             let load_limits = self.admitted_reads_sends();
-            debug_assert!(
-                !load_limits || ends,
-                "a load limit that reads sends ends them"
-            );
+            let ends = self.ends_sends_under_reports();
             self.tells = match (load_limits, ends, holding) {
                 (true, _, true) => Tells::LoadLimitsHolding,
                 (true, _, false) => Tells::LoadLimits,
@@ -8216,7 +8225,7 @@ impl Engine {
         let hears = hears.with(EventKind::Dispatched);
         #[cfg(feature = "in-process")]
         if let Some(admitted) = &self.admitted {
-            let hears = if admitted.has_load_limits() {
+            let hears = if self.ends_sends() {
                 hears.with(EventKind::Completed)
             } else {
                 hears

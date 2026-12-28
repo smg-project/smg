@@ -2237,6 +2237,44 @@ mod in_process {
     }
 
     #[test]
+    fn a_power_of_two_placement_under_the_default_overload_limits_allocates_as_classic_does() {
+        use smg_grand_central::{
+            document::{PolicySettings, RoutingSettings},
+            tracking::Placed,
+        };
+
+        let settings = RoutingSettings {
+            policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+            ..RoutingSettings::default()
+        };
+        let mut document = settings.policy_document().expect("the settings' document");
+        document.generation = 1;
+        assert!(!document.admissions.is_empty(), "the protection is on");
+        let engine = engine_under(document, "power_of_two", None);
+        let list = ready_list(2);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        let classic = || drop(Placed::from(Arc::clone(&list[0])).guard(None));
+        let placed = || {
+            let placement = engine.place(&request).expect("a worker of the list");
+            let placed = Placed::try_from(placement).expect("a single placement");
+            drop(placed.guard(None));
+        };
+        for _ in 0..3 * SENDS_KEPT {
+            placed();
+        }
+        classic();
+        let ((), of_classic) = allocations_during(classic);
+        for _ in 0..256 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(placed);
+            let counted = (allocations, frees() - freed);
+            assert_eq!(counted, (of_classic, of_classic), "no lease and no end");
+        }
+    }
+
+    #[test]
     fn a_request_decided_inside_a_lent_placement_map_allocates_its_owed_send_alone() {
         for n in [8usize, 64] {
             let map = Arc::new(PlacementMap::default());
