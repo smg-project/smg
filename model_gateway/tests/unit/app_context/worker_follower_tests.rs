@@ -3511,7 +3511,7 @@ const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"single":[{"limit":4,"metrics":[{"name":"load.queued"},{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":1,"timeout_ms":300}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 

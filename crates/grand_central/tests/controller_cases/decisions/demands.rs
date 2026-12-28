@@ -134,9 +134,7 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
     store.apply(spec).expect("above the unbound start");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let gateway = addresses
@@ -638,9 +636,7 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
     store.apply(spec).expect("above the unbound start");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let gateway = addresses

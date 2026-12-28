@@ -546,7 +546,6 @@ async fn an_unleased_send_still_drains_owed_wake_after_a_later_admission_panics(
             "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },

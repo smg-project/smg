@@ -2331,8 +2331,8 @@ fn deepseek_v41_zero_copy_fast_road_and_merge_shapes() {
     }
 }
 
-/// Through `HuggingFaceTokenizer` (`DeepseekV41ForCausalLM`), 100 KB renders skip `to_vec()` and
-/// preserve `wo_eos` parity. Today: 6 calls borrowed (string) and 7 owned (single text part).
+/// Through `HuggingFaceTokenizer` (`DeepseekV41ForCausalLM`), 100 KB renders skip `to_vec()`,
+/// preserve `wo_eos` parity, and allocate only the prompt text and control-span buffers.
 #[test]
 fn deepseek_v41_tokenizer_entry_skips_message_clone() {
     use serde_json::json;
@@ -2394,7 +2394,7 @@ fn deepseek_v41_tokenizer_entry_skips_message_clone() {
         });
         assert_eq!(out_own.text, out_bor.text);
 
-        // `continue_final_message: true` inserts `wo_eos` without mutating borrowed input.
+        // `continue_final_message: true` omits trailing EOS without mutating borrowed input.
         let cont_msgs = vec![
             json!({ "role": "user", "content": "hi" }),
             json!({ "role": "assistant", "content": "partial" }),
@@ -2423,7 +2423,7 @@ fn deepseek_v41_tokenizer_entry_skips_message_clone() {
 
         assert_eq!(
             (calls_bor, calls_own),
-            (6, 7),
+            (2, 2),
             "warm 100 KB V4.1 gateway entry borrowed str vs owned single-part allocs"
         );
     })
@@ -2854,7 +2854,7 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         "41 extra fields (40 keys + unused_payload) must add 0 allocs ({extra_calls} vs {plain_calls})"
     );
     assert_eq!(
-        plain_calls, 8,
+        plain_calls, 4,
         "100 KB single-turn XTML render made {plain_calls} allocs"
     );
     // `plain_calls` catches extra reallocations (including joined-output regrowth);
@@ -2907,7 +2907,7 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         "20-turn in-order tool run must stay on the no-clone road ({d_extra_calls} vs {d_calls})"
     );
     assert_eq!(
-        d_calls, 34,
+        d_calls, 27,
         "20-turn tool XTML render made {d_calls} allocs"
     );
 }

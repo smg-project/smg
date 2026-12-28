@@ -45,7 +45,7 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
                 "load_limits":{{"{pool}":[{{"limit":1,"metrics":[{used}]}}]}},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},{plan},"admission":"batch"}}]}}"#
     );
@@ -60,7 +60,7 @@ pub(crate) fn in_flight_spec(limit: u32, size: u16) -> PolicySpec {
             "admissions":{{"batch":{{
                 "load_limits":{{"prefill":[{{"limit":{limit},
                     "metrics":[{{"name":"candidate.in_flight"}}]}}]}},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":{size},"timeout_ms":60000}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
                 "profile":{{"prefill":"p","decode":"p"}},"admission":"batch"}}]}}"#
@@ -1111,7 +1111,7 @@ fn logging_at_a_share(registry: &Arc<WorkerRegistry>) -> PolicyRegistry {
 }
 
 fn logged(policies: &PolicyRegistry) -> [u64; 2] {
-    ["passed", "would-hold"].map(|result| {
+    ["passed", "held"].map(|result| {
         let row = format!(
             r#"smg_policy_admission_requests_total{{admission="batch",band="-100",result="{result}"}} "#
         );
@@ -1120,18 +1120,20 @@ fn logged(policies: &PolicyRegistry) -> [u64; 2] {
 }
 
 #[tokio::test]
-async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
+async fn an_admission_at_a_share_books_a_request_until_its_send() {
     let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
     let policies = logging_at_a_share(&registry);
-    let place = || ask(&registry, &policies, None).expect("no request waits under count-only");
-    let unsent = [place(), place(), place(), place()];
+    let place = || ask(&registry, &policies, None);
+    let unsent = [place().expect("1"), place().expect("2")];
+    assert!(place().is_err(), "third request holds");
+    assert!(place().is_err(), "fourth request holds");
     assert_eq!(
         logged(&policies),
         [2, 2],
         "two parts bring the worker to this host's half ahead of a send"
     );
     drop(unsent);
-    let next = place();
+    let next = place().expect("room reopened");
     assert_eq!(
         logged(&policies),
         [3, 2],
@@ -1148,7 +1150,7 @@ fn keeping_spec() -> PolicySpec {
                               "rule_placed":"untold"}},
         "admissions":{"batch":{
             "load_limits":{"single":[{"limit":2,"metrics":[{"name":"sent.requests"}]}]},
-            "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+            "scheduler":{"retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":0,"size":1,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch",
             "sessions":"sticky"}]}"#;

@@ -32,7 +32,7 @@ use crate::{
         join_segments,
         kimi_k25_tools::apply_kimi_k25_tools,
         kimi_k3_xtml::{
-            apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt, KimiXtml,
+            apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt_cow, KimiXtml,
             PendingStubCache, RenderedXtml, SYSTEM_REWRITES,
         },
         marks, mistral_v15, PromptSegment, RendererProfile, TemplateAnswers,
@@ -1474,7 +1474,7 @@ impl TiktokenTokenizer {
         // a piecewise encode job. The renderer reads none of `params.special_tokens`, so
         // `apply_chat_template`'s injection is a no-op here.
         let RenderedXtml { segments, pending } =
-            render_kimi_k3_xtml_prompt(model, &messages, &params, assistant_prefix)?;
+            render_kimi_k3_xtml_prompt_cow(model, messages, &params, assistant_prefix)?;
         let text = join_segments(&segments);
         // Piecewise encoding makes the stub's own count its share of the full
         // encode: its ids, resolved once here (cached per tokenizer on the two
@@ -2139,96 +2139,6 @@ impl Decoder for TiktokenTokenizer {
             UnknownId::Reject,
         )))
     }
-
-    fn decode_window_owners(
-        &self,
-        query: &crate::traits::WindowOwnersQuery<'_>,
-    ) -> Option<crate::traits::WindowOwners> {
-        let ids = query.ids;
-        let held = query.prefix_index.min(ids.len());
-        let skip_special_tokens = query.skip_special_tokens;
-        let finish = query.finish;
-        let emitted = query.emitted;
-        let prefix = query.prefix;
-        let mut pending_dense = Vec::with_capacity(ids.len().saturating_sub(held) + 1);
-        let mut kept: Vec<(u32, TokenIdType)> = Vec::with_capacity(ids.len());
-        let mut dense = 0u32;
-        let mut base_dense = 0u32;
-        for (tok_idx, &id) in ids.iter().enumerate() {
-            if tok_idx == held {
-                base_dense = dense;
-                pending_dense.push(0);
-            }
-            if skip_special_tokens && self.skip_token_ids.contains(&id) {
-                if tok_idx >= held {
-                    pending_dense.push(dense - base_dense);
-                }
-                continue;
-            }
-            kept.push((dense, id));
-            dense += 1;
-            if tok_idx >= held {
-                pending_dense.push(dense - base_dense);
-            }
-        }
-        if pending_dense.is_empty() {
-            base_dense = dense;
-            pending_dense.push(0);
-        }
-        let mut raw_bytes = Vec::new();
-        let mut raw_owners = Vec::new();
-        if let Some(table) = &self.byte_level {
-            for (d, id) in kept {
-                let (bytes, _) = table.token_bytes(id)?;
-                raw_bytes.extend_from_slice(bytes);
-                raw_owners.extend(std::iter::repeat_n((d, d + 1), bytes.len()));
-            }
-        } else {
-            let core = self.tokenizer.get().ok()?;
-            for (d, id) in kept {
-                let chunk = core.decode_bytes(&[id]).ok()?;
-                raw_bytes.extend_from_slice(&chunk);
-                raw_owners.extend(std::iter::repeat_n((d, d + 1), chunk.len()));
-            }
-        }
-        if finish.is_some() {
-            let end = cut_start(&raw_bytes);
-            raw_bytes.truncate(end);
-            raw_owners.truncate(end);
-        }
-        let (full_text, full_owners) =
-            crate::tracked_decode::decode_lossy_utf8_tracked(&raw_bytes, &raw_owners);
-        let seeded_prefix;
-        let prefix = if prefix.is_empty() && held > 0 {
-            seeded_prefix = self.decode(&ids[..held], skip_special_tokens).ok()?;
-            seeded_prefix.as_str()
-        } else {
-            prefix
-        };
-        let skip_bytes = if full_text.starts_with(prefix) {
-            prefix.len()
-        } else if finish.is_some() {
-            let rest = past_emitted(&full_text, prefix).into_text();
-            full_text.len() - rest.len()
-        } else {
-            let mut split_at = prefix.len().min(full_text.len());
-            while !full_text.is_char_boundary(split_at) && split_at > 0 {
-                split_at -= 1;
-            }
-            split_at
-        };
-        if &full_text[skip_bytes..] != emitted {
-            return None;
-        }
-        let byte_owners = full_owners[skip_bytes..]
-            .iter()
-            .map(|&(s, e)| (s.saturating_sub(base_dense), e.saturating_sub(base_dense)))
-            .collect();
-        Some(crate::traits::WindowOwners {
-            byte_owners,
-            pending_dense,
-        })
-    }
 }
 
 /// Detect tiktoken's "unknown token id" error so we can surface a clean error
@@ -2444,8 +2354,10 @@ impl TokenizerTrait for TiktokenTokenizer {
     /// The profile's, or the Jinja template's; this tokenizer resolves no
     /// media handling of its own.
     fn renderer_capabilities(&self) -> RendererCapabilities {
-        self.template_answers()
-            .renderer_capabilities(RendererProfile::TEMPLATE_CAPABILITIES.media_handling)
+        self.template_answers().renderer_capabilities(
+            RendererProfile::TEMPLATE_CAPABILITIES.media_handling,
+            RendererProfile::TEMPLATE_CAPABILITIES.tool_call_arguments_policies,
+        )
     }
 
     fn native_thinking_mode(
@@ -2550,6 +2462,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        encoders::kimi_k3_xtml::render_kimi_k3_xtml_prompt,
         sequence::Sequence,
         traits::{Decoder, Encoder, Tokenizer},
     };

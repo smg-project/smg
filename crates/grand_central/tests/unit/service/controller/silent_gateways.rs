@@ -10,9 +10,12 @@ use super::{
     oneshot, timeout, valid, watch, Arc, Controller, Duration, Instant, Scope, TcpListener,
     TcpStream,
 };
-use crate::service::{
-    client::{Link, ANSWER_WAIT, KEEPALIVE},
-    controller::{gateways::Seen, service::Shared},
+use crate::{
+    service::{
+        client::{Link, ANSWER_WAIT, KEEPALIVE},
+        controller::{gateways::Seen, service::Shared},
+    },
+    tests::shutdown,
 };
 
 const GATEWAY: &str = "gateway-a";
@@ -72,9 +75,7 @@ where
     let (silence, silent) = watch::channel(false);
     let (relayed, _relay) = relay(listener, silent).await;
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = Box::pin(controller.serve(async {
-        let _ = stopped.await;
-    }));
+    let serve = Box::pin(controller.serve(shutdown::requested(stopped)));
     let run = async {
         while shared.leading(Instant::now()).is_none() {
             tokio::time::sleep(READ_EVERY).await;

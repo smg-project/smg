@@ -717,7 +717,7 @@ async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
     a_page_and_one(&leader.0);
     let mut parts = snapshot(&leader, Instant::now());
     assert_eq!(parts.len(), 2, "two parts of rows");
-    let told = leading.standing_sent().map(Box::new);
+    let told = Some(Box::new(leading.standing_sent()));
     parts[0].snapshot.as_mut().expect("a part").generation = told;
     standing.send_replace(bed.holds("leader-1", 1));
     let named = standby.shared.leader_elsewhere();
@@ -761,7 +761,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     leading
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
-    let told = leading.standing_sent().map(Box::new);
+    let told = Some(Box::new(leading.standing_sent()));
     let mut parts = snapshot(&leader, now);
     assert_eq!(parts.len(), 2);
     parts[0].snapshot.as_mut().expect("a part").generation = told.clone();
@@ -830,7 +830,11 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
         assert!(why.contains(said), "{what}: {why}");
         assert_eq!(standby.follower.place(), place, "{what}");
         assert_eq!(held_by(&standby.follower), before, "{what}");
-        assert_eq!(following.standing_sent(), None, "{what}");
+        assert_eq!(
+            following.standing_sent(),
+            worker_wire::generation_told(0),
+            "{what}"
+        );
     }
     let applied = AtomicBool::new(false);
     let script = async {
@@ -1828,4 +1832,206 @@ async fn a_leader_that_says_nothing_is_left_at_the_quiet_bound() {
     assert_eq!((ended.next, ended.applied), (Next::Wait, false));
     let why = format!("the leader opened no stream for {quiet:?}");
     assert_eq!(ended.why.as_deref(), Some(why.as_str()));
+}
+
+#[tokio::test]
+async fn a_standby_stream_drops_sync_and_asks_again_on_a_lower_empty_snapshot_then_recovers() {
+    use crate::service::controller::{
+        policy::generations::{
+            tests::{LEAST_LOAD, RANDOM},
+            Format,
+        },
+        wire::spec_document,
+    };
+
+    let mut bed = Bed::new().await;
+    let (_elector, standing, mut standby, _own) = standing_by_over(&bed, FIVE);
+    standby.pace = Pace::new(Duration::ZERO);
+    let prior = door(&led());
+    prior
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("prior generation 1");
+    standby
+        .shared
+        .generations
+        .following(&prior.sent(1))
+        .expect("standby follows generation 1")
+        .land(None)
+        .expect("generation 1 lands");
+    assert_eq!(standby.shared.generations.generation(), 1);
+    let leader = led();
+    let leading = door(&leader);
+    let now = Instant::now();
+    let mut empty_parts = snapshot(&leader, now);
+    empty_parts[0].snapshot.as_mut().expect("a part").generation =
+        Some(Box::new(worker_wire::generation_told(0)));
+
+    standing.send_replace(bed.holds("leader-1", 1));
+    let named = standby.shared.leader_elsewhere();
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let opened = bed.opened().await;
+        opened.says(resync()).await;
+        for part in &empty_parts {
+            opened.says(part.clone()).await;
+        }
+        opened
+    };
+    let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
+    assert_eq!((ended.next, ended.applied), (Next::Wait, false));
+    assert!(
+        ended
+            .why
+            .as_deref()
+            .is_some_and(|why| why.contains("not above the one this replica runs")),
+        "{:?}",
+        ended.why
+    );
+    assert!(
+        standby.lag.lag().unsynced_at(Instant::now()),
+        "standby reports unsynced while generations disagree"
+    );
+    assert_eq!(standby.shared.generations.generation(), 1);
+
+    leading
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("leader gen 1");
+    leading
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("leader gen 2");
+    let mut next_parts = snapshot(&leader, Instant::now());
+    next_parts[0].snapshot.as_mut().expect("a part").generation = Some(Box::new(leading.sent(2)));
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let opened = bed.opened().await;
+        opened.says(resync()).await;
+        for part in &next_parts {
+            opened.says(part.clone()).await;
+        }
+        opened.refuses(Status::aborted("deposed")).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
+    assert_eq!((ended.next, ended.applied), (Next::Lease, true));
+    assert_eq!(standby.shared.generations.generation(), 2);
+    assert_eq!(
+        spec_document(standby.shared.generations.document(0).expect("held")),
+        spec_document(leading.document(0).expect("held"))
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_snapshot_forces_a_snapshot_request_on_retry_with_retained_cursor() {
+    use crate::service::controller::policy::generations::{
+        tests::{LEAST_LOAD, RANDOM},
+        Format,
+    };
+
+    let mut bed = Bed::new().await;
+    let (_elector, standing, mut standby, _own) = standing_by_over(&bed, FIVE);
+    standby.pace = Pace::new(Duration::ZERO);
+    let leader = led();
+    let now = Instant::now();
+    follow(&standby.follower, &leader.1, now);
+    let retained = standby.follower.place();
+    assert!(retained.seq > 0 && retained.term == 1, "{retained:?}");
+
+    let prior = door(&led());
+    prior
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("prior generation 1");
+    standby
+        .shared
+        .generations
+        .following(&prior.sent(1))
+        .expect("standby follows generation 1")
+        .land(None)
+        .expect("generation 1 lands");
+
+    let mut empty_parts = snapshot(&leader, now);
+    empty_parts[0].snapshot.as_mut().expect("a part").generation =
+        Some(Box::new(worker_wire::generation_told(0)));
+
+    standing.send_replace(bed.holds("leader-1", 1));
+    assert_eq!(standby.lag.lag().asks(), 0);
+    let named = standby.shared.leader_elsewhere();
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let mut opened = bed.opened().await;
+        let Some(Frame::Hello(first_hello)) = opened.frame().await else {
+            panic!("first stream hello");
+        };
+        assert_eq!(
+            (first_hello.last_applied_seq, first_hello.last_applied_term),
+            (retained.seq, retained.term)
+        );
+        opened.says(resync()).await;
+        for part in &empty_parts {
+            opened.says(part.clone()).await;
+        }
+        opened
+    };
+    let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
+    assert_eq!((ended.next, ended.applied), (Next::Wait, false));
+    assert!(standby.lag.lag().unsynced_at(Instant::now()));
+    assert_eq!(
+        standby.lag.lag().asks(),
+        1,
+        "a refused snapshot counts as a restore request"
+    );
+
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let mut opened = bed.opened().await;
+        let Some(Frame::Hello(retry_hello)) = opened.frame().await else {
+            panic!("retry stream hello");
+        };
+        assert_eq!(
+            retry_hello.last_applied_term, 0,
+            "retry hello after snapshot refusal must request a snapshot, not resume cursor"
+        );
+        assert!(retry_hello.last_applied_seq >= 1);
+        opened.says(heartbeat(retained)).await;
+        opened
+    };
+    let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
+    assert_eq!((ended.next, ended.applied), (Next::Wait, false));
+    assert!(
+        ended
+            .why
+            .as_deref()
+            .is_some_and(|why| why.contains("no snapshot in answer to a restore request")),
+        "{:?}",
+        ended.why
+    );
+    assert!(
+        standby.lag.lag().unsynced_at(Instant::now()),
+        "heartbeat must not restore sync while snapshot refusal stands"
+    );
+
+    let leading = door(&leader);
+    leading
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("leader gen 1");
+    leading
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("leader gen 2");
+    let mut next_parts = snapshot(&leader, Instant::now());
+    next_parts[0].snapshot.as_mut().expect("a part").generation = Some(Box::new(leading.sent(2)));
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let mut opened = bed.opened().await;
+        let Some(Frame::Hello(recover_hello)) = opened.frame().await else {
+            panic!("recovery stream hello");
+        };
+        assert_eq!(recover_hello.last_applied_term, 0);
+        opened.says(resync()).await;
+        for part in &next_parts {
+            opened.says(part.clone()).await;
+        }
+        opened.refuses(Status::aborted("deposed")).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
+    assert_eq!((ended.next, ended.applied), (Next::Lease, true));
+    assert_eq!(standby.shared.generations.generation(), 2);
+    assert!(!standby.asks.load(Relaxed));
 }

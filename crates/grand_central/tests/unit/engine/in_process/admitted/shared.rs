@@ -13,7 +13,7 @@ use super::{
     hosted, load_limits_of, paired, pool, request, side, stock,
 };
 use crate::{
-    document::spec::{AdmissionMode, AppliedSpec, PolicySpec},
+    document::spec::{AppliedSpec, PolicySpec},
     engine::{
         framework::admission::edges::tests::logged,
         in_process::{lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists},
@@ -35,11 +35,7 @@ fn at_a_share(document: PolicySpec, share: f64, load_limits: Value) -> PolicySpe
 }
 
 fn sharing(document: PolicySpec, share: f64, load_limits: Value) -> &'static InProcess {
-    let mut document = at_a_share(document, share, load_limits);
-    for admission in document.admissions.values_mut() {
-        let scheduler = admission.scheduler.as_mut().expect("a scheduler");
-        scheduler.mode = AdmissionMode::Enforce;
-    }
+    let document = at_a_share(document, share, load_limits);
     let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     Box::leak(Box::new(InProcess::new(
@@ -246,21 +242,30 @@ fn a_pair_keeps_to_its_share_of_each_sides_load_limit() {
 fn a_count_only_admission_counts_by_the_share_across_the_upkeeps_pass() {
     let engine = hosted(&at_a_share(stock("round_robin"), 0.25, queued_and_sent()));
     let (_list, members) = staffed(engine);
-    let mut flying: Vec<_> = (0..8).map(|_| sent(engine, &members, -100)).collect();
+    let mut flying: Vec<_> = (0..6).map(|_| sent(engine, &members, -100)).collect();
+    for _ in 0..2 {
+        assert!(matches!(
+            engine.place(&request(-100, 0, WorkerLists::Single(members.lent()))),
+            Err(Unplaced::Held(_))
+        ));
+    }
     assert_eq!(
         counted(engine, Some(-100)),
         (6, 2),
         "a quarter of each worker's 12"
     );
-    drop(flying.pop());
     swept(engine);
-    assert_eq!(load_limits_of(engine), [(7.0, 24.0, 2)]);
-    flying.push(sent(engine, &members, -100));
+    assert_eq!(load_limits_of(engine), [(6.0, 24.0, 2)]);
+    assert!(matches!(
+        engine.place(&request(-100, 0, WorkerLists::Single(members.lent()))),
+        Err(Unplaced::Held(_))
+    ));
     assert_eq!(
         counted(engine, Some(-100)),
         (6, 3),
-        "the seven are this host's own behind the pass"
+        "the six are this host's own behind the pass"
     );
+    drop(flying.pop());
     drop(flying);
 }
 
@@ -273,7 +278,7 @@ fn the_tokens_left_to_prefill_stay_on_the_hosts_side_across_the_upkeeps_pass() {
     let members = PublishedList::new(Arc::clone(&list));
     asked(engine, &members);
     let ids = [7_u32; 300];
-    let sent = || {
+    let place = || {
         let prompt = Prompt {
             tokens: Some(&ids),
             ..Prompt::NONE
@@ -282,25 +287,32 @@ fn the_tokens_left_to_prefill_stay_on_the_hosts_side_across_the_upkeeps_pass() {
             prompt,
             ..request(-100, 0, WorkerLists::Single(members.lent()))
         };
-        let mut placement = engine.place(&request).expect("a placement");
-        placement.sent(Side::Single);
-        placement
+        engine.place(&request)
     };
-    let mut flying: Vec<_> = (0..4).map(|_| sent()).collect();
+    let mut flying: Vec<_> = (0..2)
+        .map(|_| {
+            let mut placement = place().expect("a placement");
+            placement.sent(Side::Single);
+            placement
+        })
+        .collect();
+    for _ in 0..2 {
+        assert!(matches!(place(), Err(Unplaced::Held(_))));
+    }
     assert_eq!(
         counted(engine, Some(-100)),
         (2, 2),
         "a quarter of each worker's 1,200"
     );
-    drop(flying.pop());
     swept(engine);
-    assert_eq!(load_limits_of(engine), [(900.0, 2400.0, 2)]);
-    flying.push(sent());
+    assert_eq!(load_limits_of(engine), [(600.0, 2400.0, 2)]);
+    assert!(matches!(place(), Err(Unplaced::Held(_))));
     assert_eq!(
         counted(engine, Some(-100)),
         (2, 3),
-        "the three prompts are this host's own behind the pass"
+        "the two prompts are this host's own behind the pass"
     );
+    drop(flying.pop());
     drop(flying);
 }
 
@@ -362,11 +374,9 @@ fn stating_hosts() -> StageRegistry {
 }
 
 fn following(document: PolicySpec, number: u64) -> AppliedSpec {
-    let mut document = admitting(document, number, queued_and_sent());
-    for admission in document.admissions.values_mut() {
+    let document = admitting(document, number, queued_and_sent());
+    for admission in document.admissions.values() {
         assert!(admission.share_is_auto(), "a share left out");
-        let scheduler = admission.scheduler.as_mut().expect("a scheduler");
-        scheduler.mode = AdmissionMode::Enforce;
     }
     let applied = AppliedSpec::validate_in(&document, &stating_hosts(), &[]);
     applied.expect("the document validates")
@@ -540,18 +550,30 @@ fn an_engine_awaits_a_count_under_auto_alone() {
 #[test]
 fn a_count_only_hold_under_auto_counts_what_it_would_hold_until_a_count() {
     let document = admitting(stock("round_robin"), 1, queued_and_sent());
-    let catalog = StageRegistry::builtin().stating_hosts();
+    let catalog = StageRegistry::builtin().holding_requests().stating_hosts();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
     let (_list, members) = staffed(engine);
     assert!(engine.awaits_hosts());
-    let mut flying: Vec<_> = (0..4).map(|_| sent(engine, &members, -100)).collect();
+    let mut flying = vec![sent(engine, &members, -100)];
+    let mut tickets = Vec::new();
+    for _ in 0..3 {
+        let Err(Unplaced::Held(ticket)) =
+            engine.place(&request(-100, 0, WorkerLists::Single(members.lent())))
+        else {
+            panic!("requests behind the first wait until host count arrives");
+        };
+        tickets.push(ticket);
+    }
     assert_eq!(
         counted(engine, Some(-100)),
         (1, 3),
-        "all four were placed, three would have waited"
+        "first passed, three held until host count"
     );
+    for ticket in tickets {
+        engine.give_up(ticket, ReleaseReason::ClientGone);
+    }
     engine.set_hosts(count(1));
     swept(engine);
     flying.push(sent(engine, &members, -100));
@@ -565,15 +587,8 @@ fn a_count_only_hold_under_auto_counts_what_it_would_hold_until_a_count() {
 
 #[test]
 fn a_host_that_states_no_count_is_one_host_alone() {
-    let enforced = |mut document: PolicySpec| {
-        for admission in document.admissions.values_mut() {
-            let scheduler = admission.scheduler.as_mut().expect("a scheduler");
-            scheduler.mode = AdmissionMode::Enforce;
-        }
-        document
-    };
     let alone = || StageRegistry::builtin().holding_requests();
-    let left_out = enforced(admitting(stock("round_robin"), 1, queued_and_sent()));
+    let left_out = admitting(stock("round_robin"), 1, queued_and_sent());
     let mut written = left_out.clone();
     for admission in written.admissions.values_mut() {
         assert!(admission.share_is_auto(), "a share left out");

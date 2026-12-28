@@ -1721,11 +1721,15 @@ message DeregisterWorkerRequest {
   // The id and the revision the caller read, as in PatchWorkerRequest.
   fixed64 worker_id = 1;
   uint64 revision = 2;
-  // Drain (no new leases, Removed after the last Completed) instead of an
-  // immediate removal that releases its leases. Where the controller counts
-  // no lease the row stays DRAINING until a call without the flag removes
-  // it or the URL's next incarnation replaces it. A drain of a draining row
-  // writes nothing and answers the row unmoved.
+  // Drain (no new leases, then Removed automatically) instead of an immediate
+  // removal that releases its leases. When the worker holds counted leases the
+  // row leaves after its last lease ends or when its drain window
+  // (`drain_settle_secs`, or the default window) elapses, whichever comes
+  // first. Where the controller counts no lease the row stays DRAINING for its
+  // drain window unless a call without the flag removes it or the URL's next
+  // incarnation replaces it; a zero window removes immediately. A drain of a
+  // draining row writes nothing and answers the row unmoved without extending
+  // its deadline.
   bool drain = 3;
 }
 

@@ -9,7 +9,7 @@ fn hashing(own: bool, view_block_size: Option<u32>) -> InProcess {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.view.block_size = view_block_size;
     if own {
-        let held = admitting("enforce");
+        let held = admitting();
         (document.tenants, document.admissions) = (held.tenants, held.admissions);
         let batch = document.admissions.get_mut("batch").expect("the admission");
         let scheduler = batch.scheduler.as_mut().expect("a scheduler");

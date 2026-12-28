@@ -212,7 +212,6 @@ fn the_spec_that_the_refusal_names_passes_this_gateways_check() {
     let admission = serde_json::json!({
         "load_limits": { "prefill": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 5 },
             "queues": [{ "size": 50, "timeout_ms": 10_000 }],
         },

@@ -61,6 +61,7 @@ use crate::{
     tracking::lease::{Membership, Signal},
 };
 
+mod ended_credit;
 mod named_columns;
 
 const MODEL: &str = "model-a";
@@ -2328,4 +2329,12 @@ async fn untold_stays_bounded_by_live_workers_under_registry_churn_without_publi
         pending, 0,
         "departed workers must not accumulate in untold without load publishes"
     );
+}
+
+#[cfg(feature = "controller")]
+impl InProcess {
+    pub(crate) fn keeper_revisions(&self) -> (usize, usize) {
+        let state = self.keeper_dispatch.state.lock();
+        (state.revisions.len(), state.revisions.capacity())
+    }
 }

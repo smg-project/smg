@@ -1497,6 +1497,7 @@ async def relay(
         bool(incarnation)
         and "publisher_incarnation" in common_pb2.KvEventBatch.DESCRIPTOR.fields_by_name
     )
+    has_replayed = "replayed" in common_pb2.KvEventBatch.DESCRIPTOR.fields_by_name
 
     def stamped(proto: common_pb2.KvEventBatch) -> common_pb2.KvEventBatch:
         if has_incarnation:
@@ -1584,6 +1585,8 @@ async def relay(
                             stream.cursor = replayed_seq
                             stream.replayed = (cursor + 1, replayed_seq)
                             if proto is not None:
+                                if has_replayed:
+                                    proto.replayed = True
                                 yield stamped(proto)
                         if stream.cursor < seq - 1:
                             raise RelayFailure(

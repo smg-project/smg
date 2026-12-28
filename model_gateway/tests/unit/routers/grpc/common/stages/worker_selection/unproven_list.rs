@@ -29,7 +29,7 @@ fn holding_spec_wide(mode: WorkerSelectionMode) -> PolicySpec {
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
                 "load_limits":{{"{pool}":[{{"limit":4,"metrics":[{{"name":"sent.requests"}}]}}]}},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":4,"timeout_ms":30000}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},{plan},"admission":"batch"}}]}}"#
     );

@@ -1401,8 +1401,9 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
     register_aliased_pd_workers(&ctx.worker_registry);
 
     let mut request = responses_request("model-alias");
-    let (model_id, _) =
+    let (model_id, _, effort_refusal) =
         canonicalize_responses_request(&ctx.worker_registry, &mut request, "model-alias");
+    assert!(effort_refusal.is_none());
     assert_eq!(
         request.model, "canonical-model",
         "the Responses layer must see the canonical model ID"
@@ -1414,11 +1415,12 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
 
     // The canonical ID is left alone, and costs no copy.
     let mut already_canonical = responses_request("canonical-model");
-    let (model_id, _) = canonicalize_responses_request(
+    let (model_id, _, effort_refusal) = canonicalize_responses_request(
         &ctx.worker_registry,
         &mut already_canonical,
         "canonical-model",
     );
+    assert!(effort_refusal.is_none());
     assert_eq!(already_canonical.model, "canonical-model");
     assert!(matches!(model_id, Cow::Borrowed(_)));
 }

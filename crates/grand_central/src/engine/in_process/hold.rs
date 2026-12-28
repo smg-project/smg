@@ -584,7 +584,7 @@ fn step_as<'m>(
     if facts.attempt != 0 || !first_ask(late) {
         return Step::Go;
     }
-    // An admission that keeps no booking is under `count-only`.
+    // Only an admission that keeps bookings enforces.
     let enforce = keeps && load_limits.hold().enforce;
     let ticket = stated(late, asker, enforce);
     let part = Part {

@@ -101,7 +101,7 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
         Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
     let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
-    let catalog = StageRegistry::builtin();
+    let catalog = StageRegistry::builtin().holding_requests();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
     let engine = spec.engine();
     let admitted = engine.admitted().expect("an admission that is on");

@@ -551,6 +551,7 @@ impl Writer {
     /// The cell's swap pays each reader's borrow of the outgoing world into its count before it
     /// returns, so the count read here is every reader's.
     pub(super) fn replaced(&mut self, world: Arc<StoreSnapshot>) {
+        self.publications += 1;
         if let Err(held) = Arc::try_unwrap(world) {
             self.worlds.push(held);
         }
@@ -679,7 +680,6 @@ impl Writer {
     fn publish(&mut self) -> Arc<StoreSnapshot> {
         self.worlds
             .retain_mut(|world| Arc::get_mut(world).is_none());
-        self.publications += 1;
         self.world()
     }
 

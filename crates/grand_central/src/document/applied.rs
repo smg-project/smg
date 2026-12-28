@@ -7,8 +7,8 @@ use super::{Build, BuildFor, NamedBuilds};
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
-    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, ProfileNames, ProfileSpec,
-    ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
+    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, PeerReadSpec, ProfileNames,
+    ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
@@ -414,6 +414,15 @@ impl AppliedSpec {
     #[inline]
     pub(crate) const fn view_block_size(&self) -> Option<u32> {
         self.built_from.view.block_size
+    }
+
+    /// The peer reads of `model`'s index settings, or the default where they write none.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn peer_reads_for(&self, model: &str) -> &PeerReadSpec {
+        static DEFAULT: PeerReadSpec = PeerReadSpec::DEFAULT;
+        index_matching(&self.index, model)
+            .and_then(|(_, spec)| spec.peer_reads.as_ref())
+            .unwrap_or(&DEFAULT)
     }
 
     /// The most specific matching index settings, or the default.

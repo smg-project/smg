@@ -731,3 +731,74 @@ async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
         drop((stays, holder_stay, out));
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn returning_turn_shed_when_requeue_cap_full_keeps_cached_and_uncached_budgets() {
+    use crate::engine::decision::ShedReason;
+
+    let whole = f64::from(PROMPT);
+    for (label, load_limits) in [
+        (
+            "unsized",
+            json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] }),
+        ),
+        (
+            "sized",
+            json!({ "single": [
+                { "limit": 1.5, "metrics": [{ "name": "sent.requests" }] },
+                { "limit": PROMPT * 4, "metrics": [{ "name": "sent.uncached_tokens" }] },
+            ] }),
+        ),
+    ] {
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let tokens = prompt(0);
+        let entry = Entry::of(&tokens);
+        let document = holding(stock("cache_aware"), 1, load_limits, 1);
+        let engine = lent(&limited_by(document, &by_kind(12_000)));
+        let admission = engine.standing_spec().engine().admitted().expect("batch");
+        admission.limits_of(0)[0].freeze_refill();
+
+        let mut warm = engine
+            .place(&stating(0, None, &members, &entry))
+            .expect("warm placement");
+        warm.sent(Side::Single);
+        warm.ended(Side::Single, good(0));
+        drop(warm);
+        engine.sweep(Instant::now());
+        stand(engine, whole, 0.0);
+
+        let bare = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let blocker1 = engine.place(&bare).expect("first blocker");
+        let blocker2 = engine.place(&bare).expect("second blocker fills limit");
+        let Err(Unplaced::Held(t1)) = engine.place(&stating(-100, None, &members, &entry)) else {
+            panic!("{label}: t1 must wait behind full worker");
+        };
+        stand(engine, whole, whole);
+
+        drop((blocker1, blocker2));
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(t1).await, Turn::Now);
+
+        // Unheld bodyless sends refill w0 without changing token budgets, then t2 fills queue_size=1.
+        let bare_unheld = request(0, 0, None, WorkerLists::Single(members.lent()));
+        let mut refill1 = engine.place(&bare_unheld).expect("first unheld refill");
+        refill1.sent(Side::Single);
+        let mut refill2 = engine.place(&bare_unheld).expect("second unheld refill");
+        refill2.sent(Side::Single);
+        let Err(Unplaced::Held(t2)) = engine.place(&bare) else {
+            panic!("{label}: t2 fills queue_size=1 while w0 is full");
+        };
+
+        let Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        }) = engine.place(&stating(-100, Some(t1), &members, &entry))
+        else {
+            panic!("{label}: stale turn must shed with FlowLimit when requeue cap is full");
+        };
+        stand(engine, whole, whole);
+        drop((refill1, refill2));
+        engine.give_up(t2, ReleaseReason::ClientGone);
+    }
+}

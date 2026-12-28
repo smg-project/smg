@@ -1,7 +1,10 @@
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::hash_map::RandomState, hash::BuildHasher, pin::Pin, sync::Arc, time::Duration,
+};
 
 use futures::Stream;
-use tonic::{Request, Response, Status};
+use smg_grpc_client::INSTANCE_ID_METADATA_KEY;
+use tonic::{metadata::AsciiMetadataValue, Request, Response, Status};
 use tonic_health::pb::{
     health_check_response::ServingStatus, health_server::Health, HealthCheckRequest,
     HealthCheckResponse,
@@ -15,15 +18,19 @@ type HealthWatchStream = Pin<Box<dyn Stream<Item = Result<HealthCheckResponse, S
 pub(crate) struct HealthReporter {
     services: Vec<String>,
     serving: Arc<dyn Fn() -> bool + Send + Sync>,
+    instance_id: Option<AsciiMetadataValue>,
 }
 
 impl HealthReporter {
     /// `services` are the names answered (the empty name is the whole server);
     /// `serving` is evaluated per probe.
     pub(crate) fn new(services: &[&str], serving: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        let hash = RandomState::new();
+        let id = format!("{:016x}{:016x}", hash.hash_one(0u64), hash.hash_one(1u64));
         Self {
             services: services.iter().map(|s| s.to_string()).collect(),
             serving,
+            instance_id: AsciiMetadataValue::try_from(id).ok(),
         }
     }
 
@@ -48,9 +55,15 @@ impl Health for HealthReporter {
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
         let status = self.status(&request.into_inner().service)?;
-        Ok(Response::new(HealthCheckResponse {
+        let mut response = Response::new(HealthCheckResponse {
             status: status as i32,
-        }))
+        });
+        if let Some(instance_id) = &self.instance_id {
+            response
+                .metadata_mut()
+                .insert(INSTANCE_ID_METADATA_KEY, instance_id.clone());
+        }
+        Ok(response)
     }
 
     async fn watch(

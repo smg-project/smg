@@ -2429,6 +2429,33 @@ async def test_a_gap_is_filled_from_that_ranks_replay_before_later_batches(bridg
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [{"publisher_incarnation": 77}], indirect=True)
+async def test_the_batches_of_a_gap_replay_are_marked_replayed_and_live_ones_are_not(bridge):
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(1, 0)
+    assert (await read(call)).replayed is False
+    await bridge.publish(1, 3)  # 1 and 2 skipped
+    identity, start = await bridge.replay_request(1)
+    assert start == 1
+    await bridge.publish(0, 0)
+    for seq in (1, 2, 3):  # the replay overlaps the live batch 3
+        await bridge.replay_send(1, identity, seq)
+    await bridge.replay_send(1, identity, -1)
+    marks = []
+    for _ in range(4):
+        batch = await read(call)
+        assert batch.publisher_incarnation == 77  # a marked batch keeps the relay's stamp
+        marks.append((batch.dp_rank, batch.sequence_number, batch.replayed))
+    # Rank 1's replay is marked; rank 0's live batch, forwarded after it, is not.
+    assert marks == [(1, 1, True), (1, 2, True), (1, 3, True), (0, 0, False)]
+    await bridge.publish(1, 4)
+    batch = await read(call)
+    assert (batch.sequence_number, batch.replayed) == (4, False)
+    call.cancel()
+
+
+@pytest.mark.asyncio
 async def test_live_batches_the_replay_already_covered_are_duplicates_not_a_restart(bridge):
     """A gap's replay usually runs past the live batch that exposed it, and the
     live batches the publisher sent meanwhile are queued on the SUB socket:

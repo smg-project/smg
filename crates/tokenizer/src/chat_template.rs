@@ -9,8 +9,8 @@ use std::{
     fs, io, iter,
     ops::Range,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
 };
 
@@ -41,7 +41,10 @@ use serde_json::{
 };
 
 use crate::{
-    encoders::marks, native::AddedTokens, python_chat::PythonChatRenderer, traits::SpecialTokens,
+    encoders::{kimi_k3_xtml::render_tool_declare_json, marks, render_request_tools_schemas},
+    native::AddedTokens,
+    python_chat::PythonChatRenderer,
+    traits::SpecialTokens,
 };
 
 mod emit_split;
@@ -1090,6 +1093,22 @@ pub struct ChatTemplateParams<'a> {
     pub prepared_tools: Option<&'a PreparedTools>,
 }
 
+/// Maximum byte length retained in one native tool-schema slot on [`PreparedTools`].
+/// Checked before charging [`TojsonBudget`] so oversized single schemas stay uncached.
+pub(crate) const MAX_NATIVE_TOOLS_TEXT_BYTES: usize = 128 * 1024;
+
+/// Output format of a native tool-schema text slot on [`PreparedTools`].
+/// All variants share one [`TojsonBudget`] (`4 * compact_json_len` minus key reserve).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeToolsFormat {
+    /// Newline-joined spaced JSON schemas shared by DeepSeek V3.2, V4, and V4.1.
+    DeepseekSchemas,
+    /// Compact sorted-key tool-declaration JSON for Kimi K3 XTML.
+    KimiK3Declare,
+}
+
+type NativeToolsBuilder = fn(&[JsonValue]) -> Result<String>;
+
 /// The tools of a request converted for the render once, so a caller can keep
 /// the conversion per distinct tool set and hand it to every request that
 /// carries the same tools instead of having the render convert the values
@@ -1103,25 +1122,46 @@ pub struct PreparedTools {
     /// as these were, for a checkpoint whose own tokenizer class reads them
     /// so ([`Self::key_sorted`]); made on the first such render.
     key_sorted: OnceLock<Box<PreparedTools>>,
+    /// Lazily cached DeepSeek tool-schema text, capped at
+    /// [`MAX_NATIVE_TOOLS_TEXT_BYTES`] and charged to [`TojsonBudget`].
+    deepseek_schemas: OnceLock<Option<Box<str>>>,
+    /// Lazily cached compact sorted-key Kimi K3 tool-declaration JSON, capped
+    /// at [`MAX_NATIVE_TOOLS_TEXT_BYTES`] and charged to [`TojsonBudget`].
+    kimi_k3_declare: OnceLock<Option<Box<str>>>,
 }
 
 impl PreparedTools {
     /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
-    /// JSON length) capping list/nested texts and all owned option keys (reserving
-    /// `8 B` per tool slot for tool keys); top-level tool texts sit outside the cap.
+    /// JSON length) capping list/nested/native texts and all owned option keys
+    /// (reserving `8 B` per tool slot for tool keys); top-level tool texts sit
+    /// outside the cap.
     pub const KEPT_TOJSON_TEXTS_PER_TOOL: usize = KEPT_TOJSON_TEXTS_PER_TOOL;
 
     /// Converts `tools` into prepared sequence and map values. One lazily sized
-    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list and
-    /// shallow (depth <= 2) map texts plus all owned option keys, reserving `8 B`
-    /// per tool slot so top-level tool texts (outside the cap) keep standard keys.
+    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list,
+    /// shallow (depth <= 2) map, and native tool-schema texts plus all owned
+    /// option keys, reserving `8 B` per tool slot so top-level tool texts
+    /// (outside the cap) keep standard keys.
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
             limit: AtomicUsize::new(0),
             used: AtomicUsize::new(0),
             sizing: Mutex::new(()),
+            marks: AtomicU8::new(MARKS_UNSET),
         });
+        #[cfg(test)]
+        {
+            let key = Arc::as_ptr(&budget) as usize;
+            Self::native_build_counts()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+            Self::marks_verdict_counts()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+        }
         let items = budget
             .tools
             .iter()
@@ -1141,6 +1181,8 @@ impl PreparedTools {
             budget,
             value,
             key_sorted: OnceLock::new(),
+            deepseek_schemas: OnceLock::new(),
+            kimi_k3_declare: OnceLock::new(),
         }
     }
 
@@ -1170,6 +1212,238 @@ impl PreparedTools {
         std::ptr::eq(self.tools().as_ptr(), tools.as_ptr()) && self.tools().len() == tools.len()
     }
 
+    /// Cached verdict of whether `tools` holds no control mark when `tools`
+    /// is the exact slice this `PreparedTools` was built from.
+    #[inline]
+    pub(crate) fn marks_clean_for(&self, tools: &[JsonValue]) -> Option<bool> {
+        if !self.is_of(tools) {
+            return None;
+        }
+        match self.budget.marks.load(Ordering::Relaxed) {
+            MARKS_CLEAN => Some(true),
+            MARKS_DIRTY => Some(false),
+            _ => Some(self.compute_marks_clean()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_marks_clean(&self) -> bool {
+        let _guard = self
+            .budget
+            .sizing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.budget.marks.load(Ordering::Relaxed) {
+            MARKS_CLEAN => return true,
+            MARKS_DIRTY => return false,
+            _ => {}
+        }
+        #[cfg(test)]
+        {
+            let mut counts = Self::marks_verdict_counts()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *counts
+                .entry(Arc::as_ptr(&self.budget) as usize)
+                .or_insert(0) += 1;
+        }
+        let clean = !marks::slice_carries_marks(self.tools());
+        self.budget.marks.store(
+            if clean { MARKS_CLEAN } else { MARKS_DIRTY },
+            Ordering::Relaxed,
+        );
+        clean
+    }
+
+    #[cfg(test)]
+    fn marks_verdict_counts() -> &'static Mutex<HashMap<usize, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn marks_verdict_builds(&self) -> usize {
+        Self::marks_verdict_counts()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(Arc::as_ptr(&self.budget) as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn native_slot_and_builder(
+        &self,
+        format: NativeToolsFormat,
+    ) -> (&OnceLock<Option<Box<str>>>, NativeToolsBuilder) {
+        match format {
+            NativeToolsFormat::DeepseekSchemas => (&self.deepseek_schemas, |slice| {
+                Ok(render_request_tools_schemas(slice))
+            }),
+            NativeToolsFormat::KimiK3Declare => (&self.kimi_k3_declare, render_tool_declare_json),
+        }
+    }
+
+    /// Renders and lazily caches `format`'s native tool-schema text for `self`'s
+    /// non-empty `TojsonBudget` slice. Outputs past [`MAX_NATIVE_TOOLS_TEXT_BYTES`]
+    /// stay uncached; smaller ones charge `TojsonBudget` first. A kept text is
+    /// returned borrowed from its first fill on; other non-empty slices and
+    /// uncached renders return `Cow::Owned`; errors leave the slot unset.
+    #[inline]
+    pub(crate) fn native_tools_text(
+        &self,
+        tools: &[JsonValue],
+        format: NativeToolsFormat,
+    ) -> Result<Cow<'_, str>> {
+        let (slot, build) = self.native_slot_and_builder(format);
+        self.native_tools_text_in(tools, slot, build)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_tools_text_with_for_test(
+        &self,
+        tools: &[JsonValue],
+        format: NativeToolsFormat,
+        build: NativeToolsBuilder,
+    ) -> Result<Cow<'_, str>> {
+        let (slot, _) = self.native_slot_and_builder(format);
+        self.native_tools_text_in(tools, slot, build)
+    }
+
+    #[inline]
+    fn native_tools_text_in<'a>(
+        &self,
+        tools: &[JsonValue],
+        slot: &'a OnceLock<Option<Box<str>>>,
+        build: NativeToolsBuilder,
+    ) -> Result<Cow<'a, str>> {
+        if tools.is_empty() {
+            return Ok(Cow::Borrowed(""));
+        }
+        if !self.is_of(tools) {
+            return build(tools).map(Cow::Owned);
+        }
+        if let Some(cached) = slot.get() {
+            return match cached {
+                Some(text) => Ok(Cow::Borrowed(text)),
+                None => build(tools).map(Cow::Owned),
+            };
+        }
+        self.fill_native_tools_text(tools, slot, build)
+    }
+
+    /// Caller must verify `!tools.is_empty()` and `self.is_of(tools)`.
+    #[cold]
+    #[inline(never)]
+    fn fill_native_tools_text<'a>(
+        &self,
+        tools: &[JsonValue],
+        slot: &'a OnceLock<Option<Box<str>>>,
+        build: NativeToolsBuilder,
+    ) -> Result<Cow<'a, str>> {
+        debug_assert!(!tools.is_empty() && self.is_of(tools));
+        let resolved = {
+            let guard = self
+                .budget
+                .sizing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = slot.get() {
+                cached.as_deref().map(Cow::Borrowed)
+            } else {
+                #[cfg(test)]
+                {
+                    let mut counts = Self::native_build_counts()
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *counts
+                        .entry(Arc::as_ptr(&self.budget) as usize)
+                        .or_insert(0) += 1;
+                }
+                let text = build(self.tools())?;
+                if text.len() <= MAX_NATIVE_TOOLS_TEXT_BYTES
+                    && self.budget.try_charge_with(
+                        CacheKind::Native,
+                        text.len(),
+                        0,
+                        None,
+                        Some(&guard),
+                    )
+                {
+                    let stored = slot.get_or_init(|| Some(text.into_boxed_str()));
+                    stored.as_deref().map(Cow::Borrowed)
+                } else {
+                    let _ = slot.set(None);
+                    Some(Cow::Owned(text))
+                }
+            }
+        };
+        match resolved {
+            Some(text) => Ok(text),
+            None => build(self.tools()).map(Cow::Owned),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_native_tools_text(&self, format: NativeToolsFormat) -> bool {
+        self.native_slot_and_builder(format)
+            .0
+            .get()
+            .is_some_and(Option::is_some)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_slot_retained_bytes(&self, format: NativeToolsFormat) -> Option<usize> {
+        self.native_slot_and_builder(format)
+            .0
+            .get()
+            .and_then(Option::as_deref)
+            .map(str::len)
+    }
+
+    #[cfg(test)]
+    fn native_build_counts() -> &'static Mutex<HashMap<usize, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_builds(&self) -> usize {
+        Self::native_build_counts()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(Arc::as_ptr(&self.budget) as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_used(&self) -> usize {
+        self.budget.used.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn budget_cap_for_native(&self) -> usize {
+        let limit = self.budget.ensure_exact_limit(None);
+        let reserve = self
+            .budget
+            .tools
+            .len()
+            .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES);
+        limit.saturating_sub(reserve)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn precharge_budget_for_test(&self, bytes: usize) -> bool {
+        self.budget.try_charge(CacheKind::Native, bytes, 0, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compact_json_len_for_test(&self) -> usize {
+        compact_json_len(&self.budget.tools)
+    }
+
     /// These tools with the keys of every map in them sorted, at every depth
     /// (a tool's `function` before its `type`, a schema's `properties` before
     /// its `type`), prepared as these were: what a checkpoint whose own
@@ -1197,12 +1471,17 @@ impl PreparedTools {
 }
 
 /// Per-slot byte headroom reserved inside [`TojsonBudget`] for top-level tool
-/// option keys so added list/nested texts cannot starve standard tool indents.
+/// option keys so added list/nested/native texts cannot starve standard tool indents.
 const RESERVED_TOOL_KEY_BYTES: usize = 8;
 
 /// High bit of [`TojsonBudget::limit`] marking exact `compact_json_len` sizing.
 const EXACT_LIMIT_BIT: usize = 1usize << (usize::BITS - 1);
 const LIMIT_VALUE_MASK: usize = !EXACT_LIMIT_BIT;
+
+/// Lazy marks-clean states stored in [`TojsonBudget::marks`].
+const MARKS_UNSET: u8 = 0;
+const MARKS_CLEAN: u8 = 1;
+const MARKS_DIRTY: u8 = 2;
 
 /// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
 /// charge via `min_json_len` and upgraded to exact `compact_json_len` on overflow.
@@ -1211,11 +1490,13 @@ struct TojsonBudget {
     /// Monotone lazy cap: `0` unsized, else `KEPT_TOJSON_TEXTS_PER_TOOL * min_json_len`
     /// upgraded once to `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len | EXACT_LIMIT_BIT`.
     limit: AtomicUsize,
-    /// Capped bytes reserved by list/nested texts and every entry's owned option
-    /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
+    /// Capped bytes reserved by list/nested/native texts and every entry's owned
+    /// option keys (never exceeds `limit`); top-level tool texts sit outside it.
     used: AtomicUsize,
-    /// Serializes one-time lower-bound and exact sizing in separate critical sections.
+    /// Serializes one-time lower-bound sizing, exact sizing, marks checks, and native slot fills.
     sizing: Mutex<()>,
+    /// Lazily cached verdict (`0` unset, `1` clean, `2` marked) of `tools`.
+    marks: AtomicU8,
 }
 
 /// Which cache node owns a [`TojsonCache`], deciding what bytes reserve budget.
@@ -1228,13 +1509,12 @@ enum CacheKind {
     Tool,
     /// Shallow nested map (`depth 1..=2`): reserves text plus keys within unreserved budget.
     Nested,
+    /// Native encoder tool-schema text slot: reserves text bytes within unreserved budget.
+    Native,
 }
 
 impl TojsonBudget {
-    #[cold]
-    #[inline(never)]
-    fn ensure_min_limit(&self) -> (usize, bool) {
-        let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+    fn ensure_min_limit_locked(&self, _guard: &MutexGuard<'_, ()>) -> (usize, bool) {
         let cur = self.limit.load(Ordering::Acquire);
         if cur != 0 {
             return (cur & LIMIT_VALUE_MASK, (cur & EXACT_LIMIT_BIT) != 0);
@@ -1250,8 +1530,16 @@ impl TojsonBudget {
 
     #[cold]
     #[inline(never)]
-    fn ensure_exact_limit(&self, compact_list_len: Option<usize>) -> usize {
-        let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+    fn ensure_min_limit(&self) -> (usize, bool) {
+        let guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ensure_min_limit_locked(&guard)
+    }
+
+    fn ensure_exact_limit_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+        compact_list_len: Option<usize>,
+    ) -> usize {
         let cur = self.limit.load(Ordering::Acquire);
         if (cur & EXACT_LIMIT_BIT) != 0 {
             return cur & LIMIT_VALUE_MASK;
@@ -1271,6 +1559,13 @@ impl TojsonBudget {
         exact
     }
 
+    #[cold]
+    #[inline(never)]
+    fn ensure_exact_limit(&self, compact_list_len: Option<usize>) -> usize {
+        let guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ensure_exact_limit_locked(&guard, compact_list_len)
+    }
+
     fn try_charge(
         &self,
         kind: CacheKind,
@@ -1278,9 +1573,22 @@ impl TojsonBudget {
         key_bytes: usize,
         compact_list_len: Option<usize>,
     ) -> bool {
+        self.try_charge_with(kind, text_bytes, key_bytes, compact_list_len, None)
+    }
+
+    fn try_charge_with(
+        &self,
+        kind: CacheKind,
+        text_bytes: usize,
+        key_bytes: usize,
+        compact_list_len: Option<usize>,
+        held: Option<&MutexGuard<'_, ()>>,
+    ) -> bool {
         let Some(charge) = (match kind {
             CacheKind::Tool => Some(key_bytes),
-            CacheKind::List | CacheKind::Nested => text_bytes.checked_add(key_bytes),
+            CacheKind::List | CacheKind::Nested | CacheKind::Native => {
+                text_bytes.checked_add(key_bytes)
+            }
         }) else {
             return false;
         };
@@ -1289,7 +1597,7 @@ impl TojsonBudget {
         }
         let reserve = match kind {
             CacheKind::Tool => 0,
-            CacheKind::List | CacheKind::Nested => self
+            CacheKind::List | CacheKind::Nested | CacheKind::Native => self
                 .tools
                 .len()
                 .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
@@ -1298,11 +1606,17 @@ impl TojsonBudget {
         let mut exact_checked = (raw & EXACT_LIMIT_BIT) != 0;
         let mut limit = if compact_list_len.is_some() && !exact_checked {
             exact_checked = true;
-            self.ensure_exact_limit(compact_list_len)
+            match held {
+                Some(g) => self.ensure_exact_limit_locked(g, compact_list_len),
+                None => self.ensure_exact_limit(compact_list_len),
+            }
         } else if raw != 0 {
             raw & LIMIT_VALUE_MASK
         } else {
-            let (lim, exact) = self.ensure_min_limit();
+            let (lim, exact) = match held {
+                Some(g) => self.ensure_min_limit_locked(g),
+                None => self.ensure_min_limit(),
+            };
             exact_checked = exact;
             lim
         };
@@ -1326,7 +1640,10 @@ impl TojsonBudget {
             if exact_checked {
                 return false;
             }
-            limit = self.ensure_exact_limit(compact_list_len);
+            limit = match held {
+                Some(g) => self.ensure_exact_limit_locked(g, compact_list_len),
+                None => self.ensure_exact_limit(compact_list_len),
+            };
             cap = limit.saturating_sub(reserve);
             exact_checked = true;
         }
@@ -2181,6 +2498,23 @@ pub(crate) fn serialize_with_python_json<T: Serialize>(
         ensure_ascii,
         PRESERVE_MARKS.with(std::cell::Cell::get),
     )
+}
+
+/// Like [`serialize_with_python_json`], ignoring thread-local `PRESERVE_MARKS`
+/// so cross-thread cached native tool text never depends on render-thread state.
+pub(crate) fn serialize_with_python_json_plain<T: Serialize>(
+    value: &T,
+    indent: Option<&[u8]>,
+    separators: JsonSeparators,
+    ensure_ascii: bool,
+) -> std::result::Result<String, MinijinjaError> {
+    serialize_with_python_json_marks(value, indent, separators, ensure_ascii, false)
+}
+
+#[cfg(test)]
+pub(crate) fn with_preserve_marks_for_test<R>(val: bool, f: impl FnOnce() -> R) -> R {
+    let _guard = PreserveMarks(PRESERVE_MARKS.with(|cell| cell.replace(val)));
+    f()
 }
 
 fn serialize_with_python_json_marks<T: Serialize>(
@@ -3485,6 +3819,15 @@ fn contested<'a>(spellings: &[&str], mut added: impl Iterator<Item = (&'a str, b
     })
 }
 
+/// Lex output literals with the same whitespace rules as `build_environment`.
+fn render_whitespace() -> WhitespaceConfig {
+    WhitespaceConfig {
+        trim_blocks: true,
+        lstrip_blocks: true,
+        ..WhitespaceConfig::default()
+    }
+}
+
 /// What `source`, a chat template, writes by itself: its raw text and its
 /// string literals, each piece a text of its own, then each run of two or
 /// more pieces that stand side by side, joined, and last every piece in
@@ -3513,14 +3856,7 @@ fn written_text(source: &str, built: impl Fn(usize) -> bool) -> Vec<String> {
     let mut pieces = 0_usize;
     // Every piece in the order of the source, with nothing between.
     let mut glued = String::with_capacity(source.len());
-    // A newline after a block or a comment that ends a line is not written,
-    // nor the blanks before a block that begins one.
-    let whitespace = WhitespaceConfig {
-        trim_blocks: true,
-        lstrip_blocks: true,
-        ..WhitespaceConfig::default()
-    };
-    for item in tokenize(source, false, SyntaxConfig, whitespace) {
+    for item in tokenize(source, false, SyntaxConfig, render_whitespace()) {
         let Ok((token, span)) = item else {
             return vec![source.to_owned()];
         };
@@ -5166,13 +5502,33 @@ fn tag_final_message(message: &mut JsonValue, marker: &str) -> Result<()> {
 /// template trimmed the marker's trailing space. The text must end right
 /// there (whitespace aside), so the cut belongs to the final message;
 /// transformers only checks that the text appears somewhere in the prompt.
-fn cut_at_final_message(mut rendered: String, text: &str, marker: &str) -> Result<String> {
+fn cut_at_final_message(
+    mut rendered: String,
+    text: &str,
+    marker: &str,
+    marked: bool,
+) -> Result<String> {
     let tag_at = rendered
         .rfind(marker.trim_end())
         .filter(|&at| {
-            rendered[..at]
-                .trim_end_matches(python_isspace)
-                .ends_with(text.trim_matches(python_isspace))
+            let prefix = &rendered[..at];
+            if !marked {
+                let text = text.trim_matches(python_isspace);
+                return prefix.trim_end_matches(python_isspace).ends_with(text);
+            }
+            // A template or validated control span may bracket part of the final text
+            // with control marks. Compare visible characters while keeping marks intact.
+            let mut visible_prefix = prefix
+                .chars()
+                .rev()
+                .filter(|c| !matches!(*c, marks::START | marks::END))
+                .skip_while(|c| python_isspace(*c));
+            let visible_text = marks::strip(text);
+            visible_text
+                .trim_matches(python_isspace)
+                .chars()
+                .rev()
+                .all(|c| visible_prefix.next() == Some(c))
         })
         .ok_or_else(|| anyhow!("the final message does not appear in the rendered chat"))?;
     let cut = if rendered[tag_at..].starts_with(marker) {
@@ -5181,6 +5537,11 @@ fn cut_at_final_message(mut rendered: String, text: &str, marker: &str) -> Resul
         rendered[..tag_at].trim_end_matches(python_isspace).len()
     };
     rendered.truncate(cut);
+    if marked && !marks::are_balanced(&rendered) {
+        return Err(anyhow!(
+            "marked continuation produced unbalanced control marks"
+        ));
+    }
     Ok(rendered)
 }
 
@@ -5204,10 +5565,18 @@ fn render_continuing_final_message(
     messages: &[JsonValue],
     params: ChatTemplateParams,
     output_len: &RenderedLength,
+    marked: bool,
+    force_fallback: bool,
 ) -> Result<(String, bool)> {
-    continue_final_message(messages, params, |messages, params| {
-        render_messages(env, messages.iter(), params, output_len).map(|(text, _)| text)
-    })
+    continue_final_message(
+        messages,
+        params,
+        marked,
+        force_fallback,
+        |messages, params| {
+            render_messages(env, messages.iter(), params, output_len).map(|(text, _)| text)
+        },
+    )
 }
 
 /// Continue a message with the same marker, cut and fallback rules for both
@@ -5215,6 +5584,8 @@ fn render_continuing_final_message(
 pub(crate) fn continue_final_message(
     messages: &[JsonValue],
     params: ChatTemplateParams,
+    marked: bool,
+    force_fallback: bool,
     render: impl Fn(&[JsonValue], ChatTemplateParams) -> Result<String>,
 ) -> Result<(String, bool)> {
     if params.add_generation_prompt {
@@ -5225,24 +5596,28 @@ pub(crate) fn continue_final_message(
     let Some((last, head)) = messages.split_last() else {
         return Err(anyhow!("no final message to continue"));
     };
-    let marker = continuation_marker(messages, &params);
-    let continued = (|| {
-        let text =
-            final_text(last).ok_or_else(|| anyhow!("the final message has no text to continue"))?;
-        let mut tagged = last.clone();
-        tag_final_message(&mut tagged, &marker)?;
-        let params = ChatTemplateParams {
-            continue_final_message: false,
-            ..params
-        };
-        let mut tagged_messages = head.to_vec();
-        tagged_messages.push(tagged);
-        let rendered = render(&tagged_messages, params)?;
-        cut_at_final_message(rendered, text, &marker)
-    })();
-    let reason = match continued {
-        Ok(prompt) => return Ok((prompt, true)),
-        Err(reason) => reason,
+    let reason = if force_fallback {
+        anyhow!("final message requires continuation fallback")
+    } else {
+        let marker = continuation_marker(messages, &params);
+        let continued = (|| {
+            let text = final_text(last)
+                .ok_or_else(|| anyhow!("the final message has no text to continue"))?;
+            let mut tagged = last.clone();
+            tag_final_message(&mut tagged, &marker)?;
+            let params = ChatTemplateParams {
+                continue_final_message: false,
+                ..params
+            };
+            let mut tagged_messages = head.to_vec();
+            tagged_messages.push(tagged);
+            let rendered = render(&tagged_messages, params)?;
+            cut_at_final_message(rendered, text, &marker, marked)
+        })();
+        match continued {
+            Ok(prompt) => return Ok((prompt, true)),
+            Err(reason) => reason,
+        }
     };
     if last
         .get("reasoning_content")
@@ -5286,10 +5661,19 @@ fn render_chat_template(
     messages: Cow<'_, [serde_json::Value]>,
     params: ChatTemplateParams,
     output_len: &RenderedLength,
+    marked: bool,
     wide: WideOwnedMessage,
+    force_continuation_fallback: bool,
 ) -> Result<(String, bool)> {
     if params.continue_final_message {
-        return render_continuing_final_message(env, &messages, params, output_len);
+        return render_continuing_final_message(
+            env,
+            &messages,
+            params,
+            output_len,
+            marked,
+            force_continuation_fallback,
+        );
     }
     match messages {
         Cow::Borrowed(messages) => render_messages(env, messages.iter(), params, output_len),
@@ -6012,7 +6396,9 @@ impl ChatTemplateProcessor {
             Cow::Borrowed(messages),
             params,
             &self.output_len,
+            false,
             WideOwnedMessage::Lazy,
+            false,
         )
         .map(|(prompt, _)| prompt)
     }
@@ -6244,6 +6630,8 @@ pub struct ChatTemplateState {
     /// The templates are compiled with their control spellings marked (see
     /// [`Self::mark_controls`]).
     marked: bool,
+    /// This template uses the Flash output literals and legacy reasoning split.
+    glm_flash_marked: bool,
     /// Every name the default template reads (see [`Self::reads`]); `None`
     /// where the template did not parse, the names being unknown.
     names_read: Option<HashSet<String>>,
@@ -6312,6 +6700,7 @@ impl ChatTemplateState {
             output_len: RenderedLength::default(),
             processor: None,
             marked: false,
+            glm_flash_marked: false,
             names_read,
             writes_built_constants,
             original_source,
@@ -6530,6 +6919,7 @@ impl ChatTemplateState {
             output_len: RenderedLength::default(),
             processor: None,
             marked: false,
+            glm_flash_marked: false,
             names_read: None,
             writes_built_constants: false,
             original_source: None,
@@ -6590,9 +6980,26 @@ impl ChatTemplateState {
         params: ChatTemplateParams,
         wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
+        self.apply_messages_with_continuation_fallback(messages, params, wide, false)
+    }
+
+    /// [`Self::apply_messages`] with `force_continuation_fallback` skipping the
+    /// tentative continuation cut when the caller already rejected it as lossy.
+    pub(crate) fn apply_messages_with_continuation_fallback(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        wide: WideOwnedMessage,
+        force_continuation_fallback: bool,
+    ) -> Result<(String, bool)> {
         let switch = self.kwargs_switch(params.template_kwargs);
-        self.template_for(&params)
-            .render_with_continuation(messages, params, switch, wide)
+        self.template_for(&params).render_with_continuation(
+            messages,
+            params,
+            switch,
+            wide,
+            force_continuation_fallback,
+        )
     }
 
     /// The template a request renders through (see
@@ -6612,6 +7019,17 @@ impl ChatTemplateState {
             &self.processor
         };
         selected.as_deref().unwrap_or(self)
+    }
+
+    /// Inspect the source of the template `template_for_tools` selects.
+    pub(crate) fn with_template_source_for_tools<T>(
+        &self,
+        has_tools: bool,
+        f: impl FnOnce(&str) -> T,
+    ) -> Option<T> {
+        let state = self.template_for_tools(has_tools);
+        let tmpl = state.env.as_ref()?.get_template("chat").ok()?;
+        Some(f(state.source_of(&tmpl)))
     }
 
     /// The content format of the template a request renders through
@@ -6651,6 +7069,7 @@ impl ChatTemplateState {
         params: ChatTemplateParams,
         switch: Option<bool>,
         mut wide: WideOwnedMessage,
+        force_continuation_fallback: bool,
     ) -> Result<(String, bool)> {
         // A render call carries no template of its own, so the words name
         // what holds for every caller: the model has none, and only its
@@ -6761,11 +7180,27 @@ impl ChatTemplateState {
                     thinking: None,
                     ..params
                 };
-                return render_chat_template(env, messages, params, &self.output_len, wide);
+                return render_chat_template(
+                    env,
+                    messages,
+                    params,
+                    &self.output_len,
+                    self.marked,
+                    wide,
+                    force_continuation_fallback,
+                );
             }
         }
 
-        render_chat_template(env, messages, params, &self.output_len, wide)
+        render_chat_template(
+            env,
+            messages,
+            params,
+            &self.output_len,
+            self.marked,
+            wide,
+            force_continuation_fallback,
+        )
     }
 
     /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
@@ -6786,7 +7221,18 @@ impl ChatTemplateState {
     /// than in its output would compare against the marked spelling; the
     /// templates of such a family write their spellings only.
     pub(crate) fn mark_controls(&mut self, controls: &AddedTokens) -> Result<()> {
-        if let Some(env) = &self.env {
+        self.mark_structural_controls(controls, false)
+    }
+
+    /// Mixed checkpoints may select Flash for just one of the two tool modes.
+    pub(crate) fn mark_structural_controls(
+        &mut self,
+        controls: &AddedTokens,
+        flash: bool,
+    ) -> Result<()> {
+        if flash && self.is_glm_flash()? {
+            self.mark_flash_literals(controls, &mut Vec::new())?;
+        } else if let Some(env) = &self.env {
             let tmpl = env.get_template("chat")?;
             let source = self.source_of(&tmpl).to_owned();
             if let Cow::Owned(marked) = marks::mark_controls(&source, controls) {
@@ -6799,8 +7245,119 @@ impl ChatTemplateState {
             .into_iter()
             .flatten()
         {
-            nested.mark_controls(controls)?;
+            nested.mark_structural_controls(controls, flash)?;
         }
+        Ok(())
+    }
+
+    /// Whether the selected template needs the Flash continuation rules.
+    pub(crate) fn glm_flash_marked(&self, params: &ChatTemplateParams) -> bool {
+        self.template_for(params).glm_flash_marked
+    }
+
+    /// Match the original template before compiling the marked copy.
+    fn is_glm_flash(&self) -> Result<bool> {
+        use crate::encoders::glm53;
+        let Some(env) = &self.env else {
+            return Ok(false);
+        };
+        let template = env.get_template("chat")?;
+        Ok(glm53::Template::detect(self.source_of(&template)) == Some(glm53::Template::Flash))
+    }
+
+    /// Share a retained vocabulary when both active templates match Flash.
+    pub(crate) fn mark_glm_flash_outputs(
+        &mut self,
+        controls: &AddedTokens,
+        special_tokens: &SpecialTokens,
+    ) -> Result<Option<Vec<String>>> {
+        use crate::encoders::glm53;
+        for has_tools in [false, true] {
+            if !self.template_for_tools(has_tools).is_glm_flash()? {
+                return Ok(None);
+            }
+        }
+        let mut written = Vec::new();
+        if self.tool_use.is_none() || self.processor.is_none() {
+            self.mark_flash_literals(controls, &mut written)?;
+        } else {
+            // Both modes select a child, so the default contributes no spellings.
+            self.marked = true;
+        }
+        for secondary in [&mut self.tool_use, &mut self.processor]
+            .into_iter()
+            .flatten()
+        {
+            secondary.mark_flash_literals(controls, &mut written)?;
+        }
+        let named = [
+            &special_tokens.bos_token,
+            &special_tokens.eos_token,
+            &special_tokens.unk_token,
+            &special_tokens.pad_token,
+        ];
+        for spelling in glm53::FLASH_CONTROL_SPELLINGS
+            .iter()
+            .copied()
+            .chain(named.into_iter().flatten().map(String::as_str))
+            .filter(|spelling| !spelling.is_empty())
+        {
+            if !written.iter().any(|s| s == spelling) {
+                written.push(spelling.to_owned());
+            }
+        }
+        Ok(Some(written))
+    }
+
+    /// Flash compares unmarked delimiters in statements. Mark only output data
+    /// and the decoded strings in print expressions, then quote those strings again.
+    fn mark_flash_literals(
+        &mut self,
+        controls: &AddedTokens,
+        written: &mut Vec<String>,
+    ) -> Result<()> {
+        if let Some(env) = &self.env {
+            let template = env.get_template("chat")?;
+            let source = self.source_of(&template);
+            let mut marked = String::with_capacity(source.len());
+            let mut cursor = 0;
+            let mut printing = false;
+            for item in tokenize(source, false, SyntaxConfig, render_whitespace()) {
+                let (token, span) = item?;
+                match token {
+                    Token::VariableStart => printing = true,
+                    Token::VariableEnd => printing = false,
+                    _ => {}
+                }
+                let slice = match &token {
+                    Token::TemplateData(data) => *data,
+                    Token::Str(s) if printing => *s,
+                    Token::String(s) if printing => s.as_ref(),
+                    _ => continue,
+                };
+                let Cow::Owned(literal) = marks::mark_controls(slice, controls) else {
+                    continue;
+                };
+                for range in controls.ranges(slice) {
+                    let spelling = &slice[range];
+                    if !written.iter().any(|s| s == spelling) {
+                        written.push(spelling.to_owned());
+                    }
+                }
+                marked.push_str(&source[cursor..span.start_offset as usize]);
+                if printing {
+                    marked.push_str(&serde_json::to_string(&literal)?);
+                } else {
+                    marked.push_str(&literal);
+                }
+                cursor = span.end_offset as usize;
+            }
+            marked.push_str(&source[cursor..]);
+            self.env = Some(build_environment(marked)?);
+            self.original_source = None;
+        }
+        self.marked = true;
+        self.glm_flash_marked = true;
         Ok(())
     }
 
@@ -6973,6 +7530,7 @@ impl ChatTemplateState {
             output_len: RenderedLength::default(),
             processor: None,
             marked: false,
+            glm_flash_marked: false,
             names_read: None,
             writes_built_constants: false,
             original_source: None,
@@ -7354,6 +7912,7 @@ impl ChatTemplateState {
         self.tool_use = None;
         self.processor = None;
         self.marked = false;
+        self.glm_flash_marked = false;
         self.settle_by_behaviour(boolean_toggle);
         Ok(())
     }
@@ -7470,12 +8029,8 @@ impl ChatTemplateState {
     /// written. Resolved when the template is bound (see
     /// `Self::writes_tool_call_arguments_as_text`).
     pub fn raw_tool_call_arguments(&self) -> bool {
-        // In a named pair the `tool_use` template is the one with the
-        // tool-call branch, and every request that renders a tool call goes
-        // through it; the default template (plain chat, as a rule) has no
-        // answer of its own, and a processor's template is taken as the
-        // default only when it answers as `tool_use` does (see
-        // `Self::from_checkpoint`).
+        // Preserve the named pair's shared answer for custom templates. A
+        // known object-only slot takes precedence during request preparation.
         self.tool_use
             .as_ref()
             .map_or(self.raw_tool_call_arguments, |tool_use| {

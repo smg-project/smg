@@ -27,7 +27,7 @@ fn holding_part_over(host: Arc<dyn CacheIndexes>, queues: &str) -> &'static InPr
           "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
         "admissions":{"batch":{
           "load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-          "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},QUEUES}}},
+          "scheduler":{"retry_after_s":{"min":1,"max":2},QUEUES}}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":1200}},"profile":"cold"},
           {"match":{"model":"*","uncached_tokens":{"min":512}},"profile":"part",
