@@ -2709,6 +2709,7 @@ impl CacheAwarePolicy {
         Self::draw(all, cap);
     }
 
+    /// Moves the ties at `depth` to the front of `overlap`; returns their number, gathered or not.
     #[expect(
         clippy::too_many_arguments,
         reason = "hot-path tie gather threads selection inputs and a lazy RNG hook"

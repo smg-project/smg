@@ -7209,6 +7209,135 @@ fn messages_with_distinct_images_spread_across_workers_and_keep_affinity() {
     assert_eq!(followup_worker, first_worker);
 }
 
+#[test]
+fn decisions_with_distinct_images_spread_across_workers_and_keep_affinity() {
+    use std::collections::HashSet;
+
+    use openai_protocol::{common::GenerationRequest, decisions::DecisionsRequest};
+    use serde_json::json;
+
+    let make = |input: serde_json::Value| -> DecisionsRequest {
+        serde_json::from_value(json!({
+            "model": "decision-model",
+            "input": input,
+            "questions": [{"type": "predicate", "instructions": "Is this acceptable?"}],
+        }))
+        .unwrap()
+    };
+    let img = |id: usize| {
+        json!({
+            "type": "input_image",
+            "image_url": format!("data:image/png;base64,img{id:04}"),
+        })
+    };
+
+    // 60 requests sharing one short prompt before distinct images spread across all 8 workers.
+    // Increment each chosen worker's in-flight load in waves of 8 so tie-breaking is deterministic
+    // while max - min load stays <= 1 (well below balance_abs_threshold = 32).
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+    let workers = make_workers(&[
+        "http://w0:8000",
+        "http://w1:8000",
+        "http://w2:8000",
+        "http://w3:8000",
+        "http://w4:8000",
+        "http://w5:8000",
+        "http://w6:8000",
+        "http://w7:8000",
+    ]);
+    let mut seen_workers = HashSet::new();
+    let mut in_flight = Vec::with_capacity(8);
+    for i in 0..60 {
+        let req = make(json!([{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "classify what appears in this image."},
+                img(i)
+            ]
+        }]));
+        let key = req.routing_text();
+        let chosen = policy
+            .select_worker(
+                &workers,
+                &SelectWorkerInfo {
+                    request_text: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        seen_workers.insert(chosen);
+        workers[chosen].increment_load();
+        in_flight.push(chosen);
+        if in_flight.len() == workers.len() {
+            for idx in in_flight.drain(..) {
+                workers[idx].decrement_load();
+            }
+        }
+    }
+    for idx in in_flight.drain(..) {
+        workers[idx].decrement_load();
+    }
+    assert_eq!(seen_workers.len(), 8);
+
+    // Repeating an identical image request and extending it with a follow-up evidence message
+    // both keep worker affinity.
+    let first_req = make(json!([{
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "evaluate this chart"},
+            img(999)
+        ]
+    }]));
+    let first_key = first_req.routing_text();
+    let first_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&first_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let repeat_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&first_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(repeat_worker, first_worker);
+
+    let extended_req = make(json!([
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "evaluate this chart"},
+                img(999)
+            ]
+        },
+        {
+            "role": "user",
+            "content": "Focus on the fourth quarter."
+        }
+    ]));
+    let extended_key = extended_req.routing_text();
+    let followup_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&extended_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(followup_worker, first_worker);
+}
+
 /// The class the request's selection tag holds for the worker `info` picks,
 /// with the decisions counter's lines.
 async fn picked_class(
@@ -8393,6 +8522,82 @@ fn top_group_draw_leaves_out_shallower_holders_when_too_few_ties_are_in_the_pool
 }
 
 #[test]
+fn top_group_reads_each_tie_once_and_falls_back_to_the_deepest_holders_left() {
+    let info = SelectWorkerInfo::default();
+    let urls: Vec<String> = (0..15)
+        .map(|i| format!("http://left-w{i:02}:8000"))
+        .collect();
+    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let list: Arc<[Arc<dyn Worker>]> = make_workers(&refs).into();
+    let indexer = Arc::new(KvIndex::chain());
+    // Six ties at depth 8, five holders at depth 5 and four at depth 3.
+    let pairs: Vec<(u32, u32)> = list
+        .iter()
+        .zip([8; 6].into_iter().chain([5; 5]).chain([3; 4]))
+        .map(|(w, depth)| (indexer.intern_worker(w.url()).unwrap(), depth))
+        .collect();
+    let named_table = Arc::new(NamedTable::build(&list, &indexer, 1_000));
+    let stranger = make_worker("http://left-other:8000");
+    // A read of a holder whose place another worker has is counted, and gives no candidate.
+    let top = |gone: std::ops::Range<usize>, cap: Option<usize>| -> (Vec<usize>, f64, u64) {
+        let mut workers = list.to_vec();
+        workers[gone].fill(Arc::clone(&stranger));
+        let misplaced = AtomicU64::new(0);
+        let table = PoolTable::Named {
+            table: Arc::clone(&named_table),
+            named: NamedList {
+                list: &list,
+                positions: None,
+            },
+            misplaced: &misplaced,
+        };
+        let mut out = Vec::new();
+        CacheAwarePolicy::top_group(&workers, &table, &mut pairs.clone(), cap, &info, &mut out);
+        let depth = out[0].raw_score;
+        assert!(out.iter().all(|c| c.raw_score == depth), "one depth");
+        let got = out.iter().map(|c| c.idx).collect();
+        (got, depth, misplaced.load(Ordering::Relaxed))
+    };
+
+    for cap in [None, Some(6), Some(2), Some(1)] {
+        let (draws, take) = (5_000, cap.unwrap_or(5).min(5));
+        let mut counts = [0usize; 15];
+        for _ in 0..draws {
+            let (got, depth, reads) = top(0..6, cap);
+            assert_eq!(reads, 6, "cap={cap:?}: each refused tie is read once");
+            assert_eq!((got.len(), depth), (take, 5.0));
+            for idx in got {
+                counts[idx] += 1;
+            }
+        }
+        let expected = (draws * take) as f64 / 5.0;
+        assert!(
+            counts[6..11]
+                .iter()
+                .all(|&c| (c as f64 - expected).abs() <= 0.15 * expected),
+            "cap={cap:?}: uniform over the holders left: {counts:?}"
+        );
+    }
+    for cap in [None, Some(2)] {
+        let (got, depth, reads) = top(6..15, cap);
+        assert_eq!((got.len(), depth), (cap.unwrap_or(6), 8.0));
+        assert_eq!(
+            reads, 0,
+            "cap={cap:?}: the ties are enough, no other is read"
+        );
+    }
+
+    // The six ties are refused by their state, unless the request is admitted already.
+    for worker in &list[..6] {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let (got, depth, _) = top(0..0, None);
+    assert_eq!((got.len(), depth), (5, 5.0));
+    let (got, depth, _) = crate::policies::with_pre_admitted(|| top(0..0, None));
+    assert_eq!((got.len(), depth), (6, 8.0));
+}
+
+#[test]
 fn holders_at_draw_is_uniform_deterministic_and_zero_alloc_on_partial_pool() {
     use rand::{rngs::StdRng, SeedableRng};
     use smg_external_router::metrics::handles::force_on_this_thread;
@@ -8523,23 +8728,29 @@ fn holders_at_skips_rng_when_cap_is_zero_or_covers_ties() {
     use rand::{rngs::StdRng, SeedableRng};
 
     let info = SelectWorkerInfo::default();
-    let urls: Vec<String> = (0..10)
+    let urls: Vec<String> = (0..13)
         .map(|i| format!("http://rng-w{i:02}:8000"))
         .collect();
     let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
     let workers = make_workers(&refs);
     let indexer = Arc::new(KvIndex::chain());
-    let ids: Vec<(u32, u32)> = workers
+    let holders: Vec<(u32, u32)> = workers
         .iter()
-        .map(|w| (indexer.intern_worker(w.url()).unwrap(), 8))
+        .enumerate()
+        .map(|(i, w)| {
+            let depth = if i < 10 { 8 } else { 4 };
+            (indexer.intern_worker(w.url()).unwrap(), depth)
+        })
         .collect();
+    let (ids, shallower) = holders.split_at(10);
     let table = PoolTable::Workers(Arc::new(WorkersTable::build(&workers, &indexer, 1_000)));
 
-    let run = |ties: &[(u32, u32)], cap: Option<usize>| -> (usize, usize) {
+    // The holders gathered, the RNGs made and the ties returned.
+    let run = |ties: &[(u32, u32)], cap: Option<usize>| -> (usize, usize, usize) {
         let calls = Cell::new(0usize);
-        let mut pairs = ties.to_vec();
+        let mut pairs = [&shallower[..2], ties, &shallower[2..]].concat();
         let mut out = Vec::new();
-        CacheAwarePolicy::holders_at(
+        let tied = CacheAwarePolicy::holders_at(
             &workers,
             &table,
             &mut pairs,
@@ -8552,12 +8763,17 @@ fn holders_at_skips_rng_when_cap_is_zero_or_covers_ties() {
                 StdRng::seed_from_u64(0x42)
             },
         );
-        (out.len(), calls.get())
+        let mut rest = pairs.split_off(tied);
+        rest.sort_unstable();
+        assert_eq!(rest, shallower, "cap={cap:?}: the ties stand in front");
+        (out.len(), calls.get(), tied)
     };
 
-    assert_eq!(run(&ids, Some(0)), (0, 0), "cap=Some(0) makes 0 RNG calls");
-    assert_eq!(run(&[], Some(0)), (0, 0), "tied=0, cap=Some(0): 0 calls");
-    assert_eq!(run(&ids, Some(10)), (10, 0), "take==tied makes 0 RNG calls");
-    assert_eq!(run(&ids, None), (10, 0), "cap=None makes 0 RNG calls");
-    assert_eq!(run(&ids, Some(4)), (4, 1), "take<tied makes 1 RNG call");
+    assert_eq!(run(ids, Some(0)), (0, 0, 10), "cap=Some(0) makes no RNG");
+    assert_eq!(run(&[], Some(0)), (0, 0, 0), "tied=0, cap=Some(0): no RNG");
+    assert_eq!(run(ids, Some(10)), (10, 0, 10), "take==tied makes no RNG");
+    assert_eq!(run(ids, Some(12)), (10, 0, 10), "nor does a cap above tied");
+    assert_eq!(run(ids, None), (10, 0, 10), "cap=None makes no RNG");
+    assert_eq!(run(ids, Some(4)), (4, 1, 10), "take<tied counts every tie");
+    assert_eq!(run(ids, Some(1)), (1, 1, 10), "a cap of 1 still draws");
 }
