@@ -1,8 +1,8 @@
-//! Responses API gateway cases not covered by other tests, against pages read 2026-12-28:
-//! - SSE `event:` framing, contiguous 0-based `sequence_number`, the 9-event text order,
-//!   and `resp_`/`msg_` id continuity:
+//! Responses API gateway cases not covered by other tests (pages read 2026-12-28):
+//! - SSE `event:` framing, 0-based `sequence_number`, 9-event text order, `resp_`/`msg_` ids:
 //!   `https://developers.openai.com/api/reference/resources/responses/streaming-events`.
-//! - The gRPC router's cancel transitions and refusals, and a repeat delete answering 404:
+//! - Documented background-only cancel and `response.deleted` body, plus the gRPC router's
+//!   own cancel refusal codes and repeat-delete 404:
 //!   `https://developers.openai.com/api/reference/resources/responses/methods/cancel` and
 //!   `https://developers.openai.com/api/reference/resources/responses/methods/delete`.
 
@@ -225,7 +225,7 @@ async fn responses_stream_emits_documented_events_in_order_with_typed_ids() {
 }
 
 #[tokio::test]
-async fn responses_cancel_state_machine_and_repeat_delete_hold_documented_codes() {
+async fn responses_cancel_state_machine_and_repeat_delete() {
     let context = common::create_test_context(regular_grpc_config()).await;
     let router = grpc_router(&context, vec![]).await;
     let app = common::test_app::create_test_app_with_context(Arc::from(router), context.clone());
@@ -272,8 +272,12 @@ async fn responses_cancel_state_machine_and_repeat_delete_hold_documented_codes(
         assert_eq!(body["error"]["code"], expected_code, "{uri}: {body}");
     }
 
-    let (status, _) = call_json(&app, Method::DELETE, "/v1/responses/resp_done").await;
-    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call_json(&app, Method::DELETE, "/v1/responses/resp_done").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], "resp_done", "{body}");
+    assert_eq!(body["object"], "response.deleted", "{body}");
+    assert_eq!(body["deleted"], true, "{body}");
+
     let (status, body) = call_json(&app, Method::DELETE, "/v1/responses/resp_done").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");

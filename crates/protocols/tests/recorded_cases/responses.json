@@ -16,9 +16,7 @@
       "kind": "by_design",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Accepted by design on ResponsesRequest (crates/protocols/src/responses.rs): the entry check enforces max_output_tokens >= 1 so self-hosted and non-OpenAI models can generate answers below 16 tokens.",
-      "case_ids": [
-        "request_max_output_tokens_below_16_accepted"
-      ]
+      "case_ids": ["request_max_output_tokens_below_16_accepted"]
     },
     {
       "id": "top_p_zero_refused",
@@ -28,9 +26,7 @@
       "kind": "by_design",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused by design in validate_top_p_value (crates/protocols/src/sampling_params.rs), which enforces 0.0 < top_p <= 1.0.",
-      "case_ids": [
-        "request_top_p_zero_refused"
-      ]
+      "case_ids": ["request_top_p_zero_refused"]
     },
     {
       "id": "model_required",
@@ -40,9 +36,7 @@
       "kind": "by_design",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Required by design on ResponsesRequest (crates/protocols/src/responses.rs) so the gateway always has an explicit model identifier for routing.",
-      "case_ids": [
-        "request_missing_model_refused"
-      ]
+      "case_ids": ["request_missing_model_refused"]
     },
     {
       "id": "unknown_top_level_parameter_refused",
@@ -52,9 +46,7 @@
       "kind": "by_design",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused by design via the custom Deserialize implementation and #[serde(deny_unknown_fields)] on ResponsesRequest (crates/protocols/src/responses.rs) so misspelled or unsupported top-level parameters fail at extraction.",
-      "case_ids": [
-        "request_unknown_top_level_parameter_refused"
-      ]
+      "case_ids": ["request_unknown_top_level_parameter_refused"]
     },
     {
       "id": "mcp_duplicate_server_label_refused",
@@ -64,9 +56,7 @@
       "kind": "by_design",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused by design in validate_response_tools_at (crates/protocols/src/responses.rs) so MCP tool declarations resolve unambiguously by server_label.",
-      "case_ids": [
-        "request_tool_mcp_duplicate_server_label_refused"
-      ]
+      "case_ids": ["request_tool_mcp_duplicate_server_label_refused"]
     },
     {
       "id": "service_tier_fast_and_ultrafast_refused",
@@ -76,10 +66,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused today while the published reference documents fast and ultrafast; kept until whether to accept those tiers is decided.",
-      "case_ids": [
-        "request_service_tier_fast_refused",
-        "request_service_tier_ultrafast_refused"
-      ]
+      "case_ids": ["request_service_tier_fast_refused", "request_service_tier_ultrafast_refused"]
     },
     {
       "id": "storage_routing_refused",
@@ -89,9 +76,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused today while the published reference lists storage_routing; kept until whether to accept it is decided.",
-      "case_ids": [
-        "request_storage_routing_refused"
-      ]
+      "case_ids": ["request_storage_routing_refused"]
     },
     {
       "id": "tools_clock_and_video_read_refused",
@@ -101,10 +86,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused today while the published reference lists clock and video_read tools; kept until whether to support them is decided.",
-      "case_ids": [
-        "request_tool_clock_refused",
-        "request_tool_video_read_refused"
-      ]
+      "case_ids": ["request_tool_clock_refused", "request_tool_video_read_refused"]
     },
     {
       "id": "input_audio_content_part_refused",
@@ -114,9 +96,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused today while the published reference documents input_audio content parts; kept until whether to accept them is decided.",
-      "case_ids": [
-        "request_input_audio_part_refused"
-      ]
+      "case_ids": ["request_input_audio_part_refused"]
     },
     {
       "id": "input_required_even_with_prompt",
@@ -126,9 +106,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused today while the published reference marks input optional; kept until whether to make input optional is decided.",
-      "case_ids": [
-        "request_prompt_without_input_refused"
-      ]
+      "case_ids": ["request_prompt_without_input_refused"]
     },
     {
       "id": "empty_input_refused",
@@ -138,10 +116,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused today in validate_response_input (crates/protocols/src/responses.rs) without a documented deviation rationale; kept until whether to accept empty input is decided.",
-      "case_ids": [
-        "request_empty_input_text_refused",
-        "request_empty_input_items_refused"
-      ]
+      "case_ids": ["request_empty_input_text_refused", "request_empty_input_items_refused"]
     },
     {
       "id": "max_tool_calls_zero_refused",
@@ -151,9 +126,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused today via crate::common::impl_lazy_validate! (opt_range min = 1 on max_tool_calls in crates/protocols/src/responses.rs) without a documented deviation rationale; kept until whether to accept 0 is decided.",
-      "case_ids": [
-        "request_max_tool_calls_zero_refused"
-      ]
+      "case_ids": ["request_max_tool_calls_zero_refused"]
     },
     {
       "id": "conversation_id_format_enforced",
@@ -163,9 +136,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Refused today in validate_conversation_id (crates/protocols/src/responses.rs) without a documented deviation rationale; kept until whether to relax the prefix check is decided.",
-      "case_ids": [
-        "request_conversation_bad_prefix_refused"
-      ]
+      "case_ids": ["request_conversation_bad_prefix_refused"]
     },
     {
       "id": "context_management_bounds_unchecked",
@@ -188,9 +159,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Accepted today (see crates/protocols/src/responses.rs) while the published reference limits safety_identifier to 128 characters; kept until whether to enforce the length bound is decided.",
-      "case_ids": [
-        "request_safety_identifier_over_128_chars_accepted"
-      ]
+      "case_ids": ["request_safety_identifier_over_128_chars_accepted"]
     },
     {
       "id": "stream_options_without_stream_true_accepted",
@@ -200,9 +169,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Accepted today while the published reference restricts stream_options to requests with stream: true; kept until whether to refuse it when stream is not true is decided.",
-      "case_ids": [
-        "request_stream_options_with_stream_omitted_accepted"
-      ]
+      "case_ids": ["request_stream_options_with_stream_omitted_accepted"]
     },
     {
       "id": "unvalidated_json_option_fields",
@@ -212,9 +179,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Accepted today as untyped JSON values in crates/protocols/src/responses.rs while the published reference constrains their keys and enum values; kept until whether to type-check them is decided.",
-      "case_ids": [
-        "request_unvalidated_json_option_fields_accepted"
-      ]
+      "case_ids": ["request_unvalidated_json_option_fields_accepted"]
     },
     {
       "id": "reasoning_omitted_effort_synthesizes_medium",
@@ -224,9 +189,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Synthesized today by serde default_reasoning_effort in crates/protocols/src/responses.rs; kept until whether to preserve omitted effort as None is decided.",
-      "case_ids": [
-        "request_reasoning_omitted_effort_synthesizes_medium"
-      ]
+      "case_ids": ["request_reasoning_omitted_effort_synthesizes_medium"]
     },
     {
       "id": "reasoning_experimental_dropped",
@@ -236,9 +199,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "reason": "Dropped today because ResponseReasoningParam has no experimental field and does not deny unknown fields; kept until whether to model or reject it is decided.",
-      "case_ids": [
-        "request_reasoning_experimental_dropped"
-      ]
+      "case_ids": ["request_reasoning_experimental_dropped"]
     },
     {
       "id": "response_emits_penalty_fields",
@@ -248,10 +209,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/retrieve",
       "reason": "Emitted unconditionally by the custom Serialize implementation on ResponsesResponse (crates/protocols/src/responses.rs); kept until whether to remove or omit those fields from Response objects is decided.",
-      "case_ids": [
-        "response_unary_queued_background_shape",
-        "response_parse_documented_200_object"
-      ]
+      "case_ids": ["response_unary_queued_background_shape", "response_parse_documented_200_object"]
     },
     {
       "id": "usage_input_tokens_details_omits_cache_write_tokens",
@@ -261,9 +219,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/retrieve",
       "reason": "Omitted today because InputTokensDetails in crates/protocols/src/responses.rs holds only cached_tokens; kept until whether to add cache_write_tokens is decided.",
-      "case_ids": [
-        "response_unary_reasoning_and_function_call_shape"
-      ]
+      "case_ids": ["response_unary_reasoning_and_function_call_shape"]
     },
     {
       "id": "incomplete_reason_reasoning_deadline_exceeded_unsupported",
@@ -273,9 +229,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/retrieve",
       "reason": "Rejected on deserialization today while the published Response schema includes reasoning_deadline_exceeded; kept until whether to add the enum variant is decided.",
-      "case_ids": [
-        "response_parse_incomplete_reason_reasoning_deadline_exceeded_refused"
-      ]
+      "case_ids": ["response_parse_incomplete_reason_reasoning_deadline_exceeded_refused"]
     },
     {
       "id": "response_instructions_array_unsupported",
@@ -285,9 +239,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/retrieve",
       "reason": "Rejected on deserialization today while the published Response schema allows an input-item array for instructions; kept until whether to widen the field type is decided.",
-      "case_ids": [
-        "response_parse_instructions_array_refused"
-      ]
+      "case_ids": ["response_parse_instructions_array_refused"]
     },
     {
       "id": "response_omits_access_programs_and_output_text_logprobs",
@@ -297,9 +249,7 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/retrieve",
       "reason": "Omitted today in ResponsesResponse and ResponseContentPart::OutputText (crates/protocols/src/responses.rs) while the published get-response schema lists both as non-optional; kept until whether to serialize access_programs and empty logprobs arrays is decided.",
-      "case_ids": [
-        "response_unary_text_shape"
-      ]
+      "case_ids": ["response_unary_text_shape"]
     },
     {
       "id": "incomplete_response_sets_completed_at",
@@ -309,8 +259,20 @@
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/retrieve",
       "reason": "Stamped today on all terminal statuses in ResponsesResponseBuilder::build (crates/protocols/src/builders/responses/response.rs) while the published reference restricts completed_at to completed responses; kept until whether to emit null on non-completed terminal statuses is decided.",
+      "case_ids": ["response_unary_incomplete_shape"]
+    },
+    {
+      "id": "tool_choice_validation_omits_error_param",
+      "field": "tool_choice",
+      "today": "Refusals from validate_tool_choice_with_tools for tool_choice without tools, an undeclared function tool_choice, and an invalid tool_choice.allowed_tools.mode report error.param as null (while their error messages name tool_choice).",
+      "documented": "The create-response schema declares tool_choice as a top-level parameter with allowed_tools.mode restricted to auto or required; the reference states no error.param path format for tool_choice refusals.",
+      "kind": "undecided",
+      "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
+      "reason": "validate_tool_choice_with_tools runs inside struct-level validate_responses_cross_parameters (crates/protocols/src/responses.rs), so ValidatedJson maps __all__ to error.param: null; kept as-is until changing the reported parameter path is decided.",
       "case_ids": [
-        "response_unary_incomplete_shape"
+        "request_tool_choice_required_without_tools_refused",
+        "request_tool_choice_undeclared_function_refused",
+        "request_tool_choice_allowed_tools_invalid_mode_refused"
       ]
     }
   ],
@@ -326,11 +288,7 @@
       },
       "expect": {
         "outcome": "accept",
-        "re_serialized": {
-          "/model": "gpt-5.4",
-          "/input": "Hello",
-          "/store": true
-        }
+        "re_serialized": {"/model": "gpt-5.4", "/input": "Hello", "/store": true}
       },
       "note": "Minimal text input is accepted and normalizes omitted store to true."
     },
@@ -416,21 +374,12 @@
       "body": {
         "model": "gpt-5.4",
         "input": [
-          {
-            "role": "developer",
-            "content": "Be brief."
-          },
-          {
-            "role": "system",
-            "content": "Follow instructions."
-          },
+          {"role": "developer", "content": "Be brief."},
+          {"role": "system", "content": "Follow instructions."},
           {
             "role": "user",
             "content": [
-              {
-                "type": "input_text",
-                "text": "describe and summarize"
-              },
+              {"type": "input_text", "text": "describe and summarize"},
               {
                 "type": "input_image",
                 "image_url": "https://example.com/a.png",
@@ -456,10 +405,7 @@
                 "annotations": [],
                 "logprobs": []
               },
-              {
-                "type": "refusal",
-                "refusal": "Cannot fulfill part."
-              }
+              {"type": "refusal", "refusal": "Cannot fulfill part."}
             ]
           },
           {
@@ -470,11 +416,7 @@
             "arguments": "{\"q\":\"x\"}",
             "status": "completed"
           },
-          {
-            "type": "function_call_output",
-            "call_id": "call_prev_1",
-            "output": "{\"ok\":true}"
-          }
+          {"type": "function_call_output", "call_id": "call_prev_1", "output": "{\"ok\":true}"}
         ]
       },
       "expect": {
@@ -507,12 +449,7 @@
         "input": [
           {
             "role": "user",
-            "content": [
-              {
-                "type": "input_audio",
-                "audio_url": "data:audio/wav;base64,AA=="
-              }
-            ]
+            "content": [{"type": "input_audio", "audio_url": "data:audio/wav;base64,AA=="}]
           }
         ]
       },
@@ -532,9 +469,7 @@
       "departure": "input_required_even_with_prompt",
       "body": {
         "model": "gpt-5.4",
-        "prompt": {
-          "id": "pmpt_123"
-        }
+        "prompt": {"id": "pmpt_123"}
       },
       "expect": {
         "outcome": "refuse",
@@ -572,9 +507,7 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "conversation": {
-          "id": "conv_abc123"
-        },
+        "conversation": {"id": "conv_abc123"},
         "include": [
           "code_interpreter_call.outputs",
           "computer_call_output.output.image_url",
@@ -633,9 +566,7 @@
         "service_tier": "flex",
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false
-        },
+        "stream_options": {"include_obfuscation": false},
         "temperature": 0.5,
         "top_logprobs": 5,
         "top_p": 0.75,
@@ -698,9 +629,7 @@
       },
       "expect": {
         "outcome": "accept",
-        "re_serialized": {
-          "/max_output_tokens": 1
-        }
+        "re_serialized": {"/max_output_tokens": 1}
       }
     },
     {
@@ -803,9 +732,7 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "include": [
-          "bogus.field"
-        ]
+        "include": ["bogus.field"]
       },
       "expect": {
         "outcome": "refuse",
@@ -823,9 +750,7 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "metadata": {
-          "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk": "v"
-        }
+        "metadata": {"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk": "v"}
       },
       "expect": {
         "outcome": "refuse",
@@ -843,9 +768,7 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "metadata": {
-          "k": 42
-        }
+        "metadata": {"k": 42}
       },
       "expect": {
         "outcome": "refuse",
@@ -867,11 +790,7 @@
           "format": {
             "type": "json_schema",
             "name": "ans",
-            "schema": {
-              "type": "object",
-              "properties": {},
-              "additionalProperties": false
-            },
+            "schema": {"type": "object", "properties": {}, "additionalProperties": false},
             "strict": true
           },
           "verbosity": "low"
@@ -895,19 +814,9 @@
         "model": "gpt-5.4",
         "input": "hi",
         "tools": [
-          {
-            "type": "function",
-            "name": "f",
-            "parameters": {
-              "type": "object"
-            },
-            "strict": false
-          }
+          {"type": "function", "name": "f", "parameters": {"type": "object"}, "strict": false}
         ],
-        "tool_choice": {
-          "type": "function",
-          "name": "f"
-        }
+        "tool_choice": {"type": "function", "name": "f"}
       },
       "expect": {
         "outcome": "accept",
@@ -928,33 +837,12 @@
         "model": "gpt-5.4",
         "input": "hi",
         "tools": [
-          {
-            "type": "web_search"
-          },
-          {
-            "type": "file_search",
-            "vector_store_ids": [
-              "vs_1"
-            ]
-          },
-          {
-            "type": "code_interpreter",
-            "container": {
-              "type": "auto"
-            }
-          },
-          {
-            "type": "computer"
-          },
-          {
-            "type": "mcp",
-            "server_label": "srv1",
-            "server_url": "https://example.com/mcp"
-          },
-          {
-            "type": "custom",
-            "name": "c1"
-          },
+          {"type": "web_search"},
+          {"type": "file_search", "vector_store_ids": ["vs_1"]},
+          {"type": "code_interpreter", "container": {"type": "auto"}},
+          {"type": "computer"},
+          {"type": "mcp", "server_label": "srv1", "server_url": "https://example.com/mcp"},
+          {"type": "custom", "name": "c1"},
           {
             "type": "namespace",
             "name": "ns1",
@@ -963,33 +851,20 @@
               {
                 "type": "function",
                 "name": "inner_fn",
-                "parameters": {
-                  "type": "object"
-                },
+                "parameters": {"type": "object"},
                 "strict": false
               }
             ]
           },
-          {
-            "type": "shell"
-          },
-          {
-            "type": "apply_patch"
-          },
-          {
-            "type": "tool_search"
-          },
-          {
-            "type": "image_generation"
-          }
+          {"type": "shell"},
+          {"type": "apply_patch"},
+          {"type": "tool_search"},
+          {"type": "image_generation"}
         ]
       },
       "expect": {
         "outcome": "accept",
-        "re_serialized": {
-          "/tool_choice": "auto",
-          "/parallel_tool_calls": true
-        }
+        "re_serialized": {"/tool_choice": "auto", "/parallel_tool_calls": true}
       },
       "note": "Documented hosted, MCP, custom, and namespace tools are accepted and normalize omitted tool_choice to auto."
     },
@@ -998,6 +873,7 @@
       "page": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "read_on": "2026-12-28",
       "field": "tool_choice",
+      "departure": "tool_choice_validation_omits_error_param",
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
@@ -1017,23 +893,14 @@
       "page": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "read_on": "2026-12-28",
       "field": "tool_choice",
+      "departure": "tool_choice_validation_omits_error_param",
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
         "tools": [
-          {
-            "type": "function",
-            "name": "f",
-            "parameters": {
-              "type": "object"
-            },
-            "strict": false
-          }
+          {"type": "function", "name": "f", "parameters": {"type": "object"}, "strict": false}
         ],
-        "tool_choice": {
-          "type": "function",
-          "name": "missing"
-        }
+        "tool_choice": {"type": "function", "name": "missing"}
       },
       "expect": {
         "outcome": "refuse",
@@ -1049,28 +916,17 @@
       "page": "https://developers.openai.com/api/reference/resources/responses/methods/create",
       "read_on": "2026-12-28",
       "field": "tool_choice",
+      "departure": "tool_choice_validation_omits_error_param",
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
         "tools": [
-          {
-            "type": "function",
-            "name": "f",
-            "parameters": {
-              "type": "object"
-            },
-            "strict": false
-          }
+          {"type": "function", "name": "f", "parameters": {"type": "object"}, "strict": false}
         ],
         "tool_choice": {
           "type": "allowed_tools",
           "mode": "none",
-          "tools": [
-            {
-              "type": "function",
-              "name": "f"
-            }
-          ]
+          "tools": [{"type": "function", "name": "f"}]
         }
       },
       "expect": {
@@ -1092,16 +948,8 @@
         "model": "gpt-5.4",
         "input": "hi",
         "tools": [
-          {
-            "type": "mcp",
-            "server_label": "Docs",
-            "server_url": "https://example.com/a"
-          },
-          {
-            "type": "mcp",
-            "server_label": "docs",
-            "server_url": "https://example.com/b"
-          }
+          {"type": "mcp", "server_label": "Docs", "server_url": "https://example.com/a"},
+          {"type": "mcp", "server_label": "docs", "server_url": "https://example.com/b"}
         ]
       },
       "expect": {
@@ -1121,11 +969,7 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "tools": [
-          {
-            "type": "clock"
-          }
-        ]
+        "tools": [{"type": "clock"}]
       },
       "expect": {
         "outcome": "refuse",
@@ -1144,12 +988,7 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "tools": [
-          {
-            "type": "video_read",
-            "execution": "client"
-          }
-        ]
+        "tools": [{"type": "video_read", "execution": "client"}]
       },
       "expect": {
         "outcome": "refuse",
@@ -1206,9 +1045,7 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "storage_routing": {
-          "routing_key": "rk1"
-        }
+        "storage_routing": {"routing_key": "rk1"}
       },
       "expect": {
         "outcome": "refuse",
@@ -1231,9 +1068,7 @@
       },
       "expect": {
         "outcome": "accept",
-        "re_serialized": {
-          "/context_management": []
-        }
+        "re_serialized": {"/context_management": []}
       }
     },
     {
@@ -1245,18 +1080,11 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "context_management": [
-          {
-            "type": "compaction",
-            "compact_threshold": 100
-          }
-        ]
+        "context_management": [{"type": "compaction", "compact_threshold": 100}]
       },
       "expect": {
         "outcome": "accept",
-        "re_serialized": {
-          "/context_management/0/compact_threshold": 100
-        }
+        "re_serialized": {"/context_management/0/compact_threshold": 100}
       }
     },
     {
@@ -1287,18 +1115,12 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "stream_options": {
-          "include_obfuscation": false
-        }
+        "stream_options": {"include_obfuscation": false}
       },
       "expect": {
         "outcome": "accept",
-        "re_serialized": {
-          "/stream_options/include_obfuscation": false
-        },
-        "absent_pointers": [
-          "/stream"
-        ]
+        "re_serialized": {"/stream_options/include_obfuscation": false},
+        "absent_pointers": ["/stream"]
       }
     },
     {
@@ -1310,27 +1132,14 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "access_programs": {
-          "cyber": "bogus_program"
-        },
-        "background_options": {
-          "completion_window": "99h"
-        },
-        "image": {
-          "context_compression": "maximum"
-        },
+        "access_programs": {"cyber": "bogus_program"},
+        "background_options": {"completion_window": "99h"},
+        "image": {"context_compression": "maximum"},
         "moderation": {
           "model": "omni-moderation-latest",
-          "policy": {
-            "input": {
-              "mode": "allow"
-            }
-          }
+          "policy": {"input": {"mode": "allow"}}
         },
-        "prompt_cache_options": {
-          "mode": "manual",
-          "ttl": "7d"
-        }
+        "prompt_cache_options": {"mode": "manual", "ttl": "7d"}
       },
       "expect": {
         "outcome": "accept",
@@ -1353,16 +1162,11 @@
       "body": {
         "model": "gpt-5.4",
         "input": "hi",
-        "reasoning": {
-          "summary": "detailed"
-        }
+        "reasoning": {"summary": "detailed"}
       },
       "expect": {
         "outcome": "accept",
-        "re_serialized": {
-          "/reasoning/effort": "medium",
-          "/reasoning/summary": "detailed"
-        }
+        "re_serialized": {"/reasoning/effort": "medium", "/reasoning/summary": "detailed"}
       }
     },
     {
@@ -1376,22 +1180,13 @@
         "input": "hi",
         "reasoning": {
           "effort": null,
-          "experimental": {
-            "persistent": {
-              "deadline": "24h"
-            }
-          }
+          "experimental": {"persistent": {"deadline": "24h"}}
         }
       },
       "expect": {
         "outcome": "accept",
-        "re_serialized": {
-          "/reasoning": {}
-        },
-        "absent_pointers": [
-          "/reasoning/effort",
-          "/reasoning/experimental"
-        ]
+        "re_serialized": {"/reasoning": {}},
+        "absent_pointers": ["/reasoning/effort", "/reasoning/experimental"]
       }
     }
   ],
@@ -1456,12 +1251,7 @@
         "/presence_penalty": 0.0,
         "/metadata": {}
       },
-      "absent_pointers": [
-        "/access_programs",
-        "/conversation",
-        "/output/0/phase",
-        "/output/0/content/0/logprobs"
-      ],
+      "absent_pointers": ["/access_programs", "/conversation", "/output/0/phase", "/output/0/content/0/logprobs"],
       "note": "Pins every always-present field serialized by ResponsesResponseBuilder (including non-spec frequency_penalty and presence_penalty; see response_emits_penalty_fields); omits conversation when unlinked and omits access_programs and output_text logprobs under response_omits_access_programs_and_output_text_logprobs."
     },
     {
@@ -1523,9 +1313,7 @@
         "/status": "incomplete",
         "/incomplete_details/reason": "max_output_tokens"
       },
-      "absent_pointers": [
-        "/conversation"
-      ],
+      "absent_pointers": ["/conversation"],
       "note": "ResponsesResponseBuilder::build stamps an integer completed_at even when status is incomplete (incomplete_response_sets_completed_at)."
     },
     {
@@ -1546,9 +1334,7 @@
         "/frequency_penalty": 0.0,
         "/presence_penalty": 0.0
       },
-      "absent_pointers": [
-        "/conversation"
-      ],
+      "absent_pointers": ["/conversation"],
       "note": "Queued background response keeps completed_at and usage null while ResponsesResponseBuilder::build still emits default 0.0 penalty fields (response_emits_penalty_fields)."
     }
   ],
@@ -1587,39 +1373,24 @@
         ],
         "parallel_tool_calls": true,
         "previous_response_id": null,
-        "reasoning": {
-          "effort": null,
-          "summary": null,
-          "context": null
-        },
+        "reasoning": {"effort": null, "summary": null, "context": null},
         "store": true,
         "temperature": 1.0,
-        "text": {
-          "format": {
-            "type": "text"
-          }
-        },
+        "text": {"format": {"type": "text"}},
         "tool_choice": "auto",
         "tools": [],
         "top_p": 1.0,
         "truncation": "disabled",
         "usage": {
           "input_tokens": 328,
-          "input_tokens_details": {
-            "cached_tokens": 0,
-            "cache_write_tokens": 0
-          },
+          "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
           "output_tokens": 52,
-          "output_tokens_details": {
-            "reasoning_tokens": 0
-          },
+          "output_tokens_details": {"reasoning_tokens": 0},
           "total_tokens": 380
         },
         "user": null,
         "metadata": {},
-        "conversation": {
-          "id": "conv_1"
-        },
+        "conversation": {"id": "conv_1"},
         "service_tier": "auto",
         "access_programs": null
       },
@@ -1636,9 +1407,7 @@
           "/presence_penalty": null,
           "/output/0/content/0/logprobs": []
         },
-        "absent_pointers": [
-          "/access_programs"
-        ]
+        "absent_pointers": ["/access_programs"]
       },
       "note": "Verifies ResponsesResponse deserializes a documented 200 Response wire payload (including access_programs: null and output_text logprobs: []), drops access_programs (see response_omits_access_programs_and_output_text_logprobs), and re-serializes null penalty fields when absent from the input."
     },
@@ -1652,9 +1421,7 @@
         "object": "response",
         "created_at": 1741476777,
         "status": "incomplete",
-        "incomplete_details": {
-          "reason": "reasoning_deadline_exceeded"
-        },
+        "incomplete_details": {"reason": "reasoning_deadline_exceeded"},
         "model": "gpt-6.3-astra",
         "output": []
       },
@@ -1673,12 +1440,7 @@
         "object": "response",
         "created_at": 1741476777,
         "status": "completed",
-        "instructions": [
-          {
-            "role": "developer",
-            "content": "be brief"
-          }
-        ],
+        "instructions": [{"role": "developer", "content": "be brief"}],
         "model": "gpt-6.3-astra",
         "output": []
       },
