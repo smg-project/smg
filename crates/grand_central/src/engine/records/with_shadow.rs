@@ -122,8 +122,7 @@ fn decide_as<const APART: bool, const FOUND: bool>(
                 written_hard = HardExclusions::default();
                 next.hard_excluded = super::vetoes::preserve_hard(
                     engine,
-                    facts.model,
-                    facts.phase,
+                    facts,
                     pool.fixed(),
                     cx,
                     &mut written_hard,

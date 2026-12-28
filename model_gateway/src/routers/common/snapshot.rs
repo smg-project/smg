@@ -13,7 +13,7 @@ use smg_worker::{
     identity::basic::Worker,
     load,
     pd::pairing::PdPairingMode,
-    registry::{self, url_fingerprint, Generation, PublishedModelAlias, RoutingSnapshot},
+    registry::{self, Generation, PublishedModelAlias, RoutingSnapshot},
 };
 use symphony::grammar::GrammarStart;
 
@@ -69,6 +69,7 @@ const KEPT_SPELLINGS: usize = 4;
 pub struct ModelWorkerSnapshot {
     routing: Arc<RoutingSnapshot>,
     lent: [OnceLock<PublishedList>; RoutingPool::COUNT],
+    native_realtime_lent: OnceLock<PublishedList>,
     pd_pairs: [[OnceLock<Arc<PdPairIndex>>; PdPairingMode::COUNT]; PdWire::COUNT],
     window_floors: [OnceLock<(Box<str>, WindowFloor)>; RoutingPool::COUNT],
     labels: [OnceLock<(Box<str>, ModelLabels)>; KEPT_SPELLINGS],
@@ -90,6 +91,7 @@ impl ModelWorkerSnapshot {
         Self {
             routing,
             lent: std::array::from_fn(|_| OnceLock::new()),
+            native_realtime_lent: OnceLock::new(),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             window_floors: std::array::from_fn(|_| OnceLock::new()),
             labels: std::array::from_fn(|_| OnceLock::new()),
@@ -264,39 +266,36 @@ impl ModelWorkerSnapshot {
         self.lent[pool.index()]
             .get_or_init(|| {
                 let workers = Arc::clone(self.pool(pool));
-                let mut facts = stated_facts(&workers);
-                if pool == RoutingPool::GrpcPipelineRegular {
-                    let view = self.routing.model_native_realtime_view().or_else(|| {
-                        self.routing
-                            .native_realtime_view(UNKNOWN_MODEL_ID)
-                            .filter(|v| v.worker_count() == workers.len())
-                    });
-                    if let Some(view) = view {
-                        if view.worker_count() == workers.len() {
-                            for fact in &mut facts {
-                                fact.demands.support.native_realtime = true;
-                            }
-                        } else if let Some(index) = view.member_index() {
-                            let native = view.workers();
-                            for (worker, fact) in workers.iter().zip(&mut facts) {
-                                let matched = worker.is_native_realtime_capable()
-                                    && index
-                                        .worker_by_url_fingerprint(
-                                            native,
-                                            url_fingerprint(worker.url()),
-                                        )
-                                        .is_some_and(|w| Arc::ptr_eq(w, worker));
-                                fact.demands.support.native_realtime = matched;
-                            }
-                        }
-                    }
-                }
+                let facts = stated_facts(&workers);
                 let summary = self.routing.pool_summary(pool).cloned();
                 let index = self.routing.pool_member_index(pool).cloned();
                 PublishedList::stating_with_summary(workers, facts, summary)
                     .with_member_index(index)
             })
             .lent()
+    }
+
+    /// Separate `PublishedList` over the pre-filtered native Realtime subset so ordinary pool
+    /// demand kinds stay unchanged and mixed-pool placements remain eligible for bounded draws.
+    pub(crate) fn lent_native_realtime(&self, model_id: &str) -> Option<LentList<'_>> {
+        let view = self.routing.model_native_realtime_view().or_else(|| {
+            (model_id == UNKNOWN_MODEL_ID)
+                .then(|| self.routing.native_realtime_view(UNKNOWN_MODEL_ID))
+                .flatten()
+        })?;
+        Some(
+            self.native_realtime_lent
+                .get_or_init(|| {
+                    let workers = Arc::clone(view.workers_arc());
+                    let mut facts = stated_facts(&workers);
+                    for fact in &mut facts {
+                        fact.demands.support.native_realtime = true;
+                    }
+                    PublishedList::stating_with_summary(workers, facts, view.summary_arc().cloned())
+                        .with_member_index(view.member_index_arc().cloned())
+                })
+                .lent(),
+        )
     }
 }
 

@@ -58,7 +58,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
 
     use super::super::{StalledDigest, StalledTrack};
     use crate::{
-        engine::view::{Candidate, HardExclusions, MaskDigest, Phase},
+        engine::view::{Candidate, HardExclusions, MaskDigest, Phase, RequestFacts},
         stages::StageRegistry,
     };
 
@@ -161,16 +161,16 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
             assert_eq!(got, want);
         };
     check_cached(&mut table, base, &[], &[0]);
-    check_cached(&mut table, base, &[0, 1, 12, 45], &[0, 3]);
+    check_cached(&mut table, base, &[0, 1, 4, 5, 12, 45], &[0, 3]);
     assert_eq!(table.index_builds, 1);
     check_cached(
         &mut table,
         short + Duration::from_secs(1),
-        &[0, 1, 12],
+        &[0, 1, 4, 5, 12],
         &[0, 3],
     );
     assert_eq!(table.index_builds, 1, "expiration must not rebuild index");
-    check_cached(&mut table, base, &[0, 1, 12], &[0, 3]);
+    check_cached(&mut table, base, &[0, 1, 4, 5, 12], &[0, 3]);
     assert_eq!(table.index_builds, 2, "backward clock must rebuild index");
 
     let mut uncached_by_engine = FxHashMap::default();
@@ -196,10 +196,10 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
     };
     assert!(!validate("power_of_two")
         .engine()
-        .needs_hard_retry_digest(MODEL, Phase::Single));
+        .needs_hard_retry_digest_matching(MODEL, Phase::Single, || None));
     assert!(validate("round_robin")
         .engine()
-        .needs_hard_retry_digest(MODEL, Phase::Single));
+        .needs_hard_retry_digest_matching(MODEL, Phase::Single, || None));
     let no_healthy: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["not-tried"],"pick":"round-robin"}},
@@ -209,7 +209,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
     assert!(!AppliedSpec::validate(&no_healthy)
         .expect("valid")
         .engine()
-        .needs_hard_retry_digest(MODEL, Phase::Single));
+        .needs_hard_retry_digest_matching(MODEL, Phase::Single, || None));
 
     // A power-of-two binding with `override: allowed` beside an unused round-robin profile does
     // not need the digest on its base deciding engine (overrides swap to a named document first).
@@ -226,7 +226,45 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
     assert!(!AppliedSpec::validate_in(&mixed, &catalog, &[])
         .expect("valid")
         .engine()
-        .needs_hard_retry_digest(MODEL, Phase::Single));
+        .needs_hard_retry_digest_matching(MODEL, Phase::Single, || None));
+
+    // Conditional request-matched bindings evaluate only the matched binding, not every taker.
+    let conditional: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+            "p2c":{"filter":["healthy"],"score":["least-requests"],"pick":"power-of-two"},
+            "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[
+            {"match":{"model":"*","prompt_tokens":{"min":100}},"profile":"rr"},
+            {"match":{"model":"*"},"profile":"p2c"}
+        ]}"#,
+    )
+    .expect("valid conditional spec");
+    let cond_spec = AppliedSpec::validate(&conditional).expect("valid");
+    let cond_engine = cond_spec.engine();
+    assert_eq!(cond_engine.binding_position(MODEL, Phase::Single), None);
+    assert!(cond_engine.matches_requests());
+    let rr_facts = RequestFacts {
+        model: MODEL,
+        prompt_tokens: 100,
+        ..RequestFacts::default()
+    };
+    let p2c_facts = RequestFacts {
+        model: MODEL,
+        prompt_tokens: 10,
+        ..RequestFacts::default()
+    };
+    assert!(
+        cond_engine.needs_hard_retry_digest_matching(MODEL, Phase::Single, || {
+            cond_engine.binding_position_of(&rr_facts, Phase::Single)
+        })
+    );
+    assert!(
+        !cond_engine.needs_hard_retry_digest_matching(MODEL, Phase::Single, || {
+            cond_engine.binding_position_of(&p2c_facts, Phase::Single)
+        })
+    );
 }
 
 fn asked(

@@ -1715,6 +1715,7 @@ struct LocalExclusions {
     checked_listener_count: usize,
     preferred_reps: HashMap<String, WorkerId>,
     engine_gen: Option<Weak<RoutingSnapshot>>,
+    engine_native_only: bool,
     engine_listener_count: usize,
     cached_engine_ids: Vec<WorkerId>,
     cached_engine_index: HashMap<String, usize>,
@@ -1789,25 +1790,52 @@ impl LocalExclusions {
         true
     }
 
-    fn ensure_engine_ids(&mut self, routing: &Arc<RoutingSnapshot>, pool: RoutingPool) {
+    fn ensure_engine_ids(
+        &mut self,
+        routing: &Arc<RoutingSnapshot>,
+        pool: RoutingPool,
+        native_view: Option<NativeRealtimeView<'_>>,
+    ) {
         if self.listeners.is_empty() {
             return;
         }
-        if !same_routing_gen(self.engine_gen.as_ref(), routing) {
+        let native_only = native_view.is_some();
+        if !same_routing_gen(self.engine_gen.as_ref(), routing)
+            || self.engine_native_only != native_only
+        {
             self.engine_gen = Some(Arc::downgrade(routing));
+            self.engine_native_only = native_only;
             self.engine_listener_count = 0;
             self.cached_engine_ids.clear();
             self.cached_engine_index.clear();
         }
         if self.engine_listener_count < self.listeners.len() {
+            let member_filter =
+                native_view.and_then(|v| v.member_index().map(|i| (v.workers(), i)));
+            let in_view = |w: &Arc<dyn Worker>| {
+                member_filter.is_none_or(|(workers, index)| {
+                    index
+                        .worker_by_url_fingerprint(workers, url_fingerprint(w.url()))
+                        .is_some_and(|m| Arc::ptr_eq(m, w))
+                })
+            };
             for base in &self.listeners[self.engine_listener_count..] {
                 let ranks = routing.ranks_at(pool, base);
                 let rep = self
                     .preferred_reps
                     .get(base)
                     .copied()
-                    .filter(|wanted| ranks.iter().any(|w| worker_id(w.as_ref()) == *wanted))
-                    .or_else(|| ranks.first().map(|w| worker_id(w.as_ref())));
+                    .filter(|wanted| {
+                        ranks
+                            .iter()
+                            .any(|w| worker_id(w.as_ref()) == *wanted && in_view(w))
+                    })
+                    .or_else(|| {
+                        ranks
+                            .iter()
+                            .find(|w| in_view(w))
+                            .map(|w| worker_id(w.as_ref()))
+                    });
                 if let Some(id) = rep {
                     let idx = self.cached_engine_ids.len();
                     self.cached_engine_ids.push(id);
@@ -2686,414 +2714,468 @@ impl GatewayRealtimePlacer {
         let native_workers = view.workers();
         let has_engine = self.policy_registry.engine().is_some();
         let fast_filter = is_default_native_filter(filter);
+        let allow_vetoed_slow = !after_miss && has_engine;
         let mut last_summary_snap = None;
         let mut probed_due = false;
-        if fast_filter {
-            if let (Some(summary), Some(index), Some(cap)) = (
-                view.summary_arc(),
-                view.member_index(),
-                self.tracker.lookup_model_capacity(model_id, routing),
-            ) {
-                let agg_id = Arc::as_ptr(&cap.agg) as usize;
-                'retry: for _ in 0..4 {
-                    let Some((snap, snap_seq)) = summary.try_snapshot_with_sequence() else {
-                        continue;
-                    };
-                    last_summary_snap = Some(snap);
-                    let untracked = snap.has_untracked_indeterminate();
-                    let due = snap.has_due_breaker_probe();
-                    let indeterminate = untracked || due;
-                    let eligible_available = snap.count(PublishedRouting::Available);
-                    let eligible_overloaded = snap.count(PublishedRouting::Overloaded);
-                    let eligible_stalled = snap.stalled();
-                    let may_be_overloaded = eligible_overloaded > 0;
-                    let allow_vetoed = !after_miss && has_engine;
-                    let allow_overloaded = allow_vetoed && may_be_overloaded;
-                    let allow_stalled = allow_vetoed && eligible_stalled > 0;
-                    if eligible_available == 0 && !allow_overloaded && !allow_stalled {
-                        if due && !probed_due {
-                            probed_due = true;
-                            match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
-                                BreakerProbeOutcome::Drained | BreakerProbeOutcome::NoneDue => {
-                                    continue 'retry;
-                                }
-                                BreakerProbeOutcome::InProgress if !untracked => {
-                                    if !summary.sequence_unchanged(snap_seq) {
-                                        continue 'retry;
-                                    }
-                                    return Ok(PoolAction::WaitForSlot);
-                                }
-                                _ => break,
-                            }
-                        }
-                        if !untracked && due && summary.is_breaker_probe_in_progress() {
-                            return Ok(PoolAction::WaitForSlot);
-                        }
-                        if indeterminate {
-                            break;
-                        }
-                        return Err(self.unavailable_or_shed(
-                            requested_model,
-                            model_id,
-                            native_workers,
-                            None,
-                            may_be_overloaded && record_shed,
-                        ));
-                    }
-                    let need_gated = !(eligible_available == 0
-                        && (allow_overloaded || allow_stalled)
-                        && local.is_empty());
-                    let gated = if need_gated {
-                        let Some(gated) = cap.agg.try_read_with_sequence() else {
+        let mut saw_probe_in_progress = false;
+        let mut revalidated_fast = false;
+        let mut cached_slow = None;
+        let stats = 'classify: loop {
+            if fast_filter {
+                if let (Some(summary), Some(index), Some(cap)) = (
+                    view.summary_arc(),
+                    view.member_index(),
+                    self.tracker.lookup_model_capacity(model_id, routing),
+                ) {
+                    let agg_id = Arc::as_ptr(&cap.agg) as usize;
+                    'retry: for _ in 0..4 {
+                        let Some((snap, snap_seq)) = summary.try_snapshot_with_sequence() else {
                             continue;
                         };
-                        Some(gated)
-                    } else {
-                        None
-                    };
-                    #[cfg(test)]
-                    tests::after_classify_snapshot();
-                    let mut caller_excl_eligible = 0usize;
-                    let mut caller_excl_available = 0usize;
-                    let mut caller_excl_avail_on_full = 0usize;
-                    let mut caller_excl_overloaded = 0usize;
-                    let mut caller_excl_over_on_full = 0usize;
-                    let mut caller_excl_stalled = 0usize;
-                    let mut caller_excl_stalled_on_full = 0usize;
-                    let mut seen_caller: Option<HashSet<&str>> = (caller_excluded.len() > 8)
-                        .then(|| HashSet::with_capacity(caller_excluded.len()));
-                    let mut caller_by_base: Option<HashMap<&str, (usize, usize, usize)>> =
-                        (!local.listeners.is_empty() && !caller_excluded.is_empty())
-                            .then(HashMap::new);
-                    for (at, url) in caller_excluded.iter().enumerate() {
-                        let duplicate = if let Some(seen) = seen_caller.as_mut() {
-                            !seen.insert(url.as_str())
+                        last_summary_snap = Some(snap);
+                        let untracked = snap.has_untracked_indeterminate();
+                        let due = snap.has_due_breaker_probe();
+                        let indeterminate = untracked || due;
+                        let eligible_available = snap.count(PublishedRouting::Available);
+                        let eligible_overloaded = snap.count(PublishedRouting::Overloaded);
+                        let eligible_stalled = snap.stalled();
+                        let may_be_overloaded = eligible_overloaded > 0;
+                        let allow_vetoed = !after_miss && has_engine;
+                        let allow_overloaded = allow_vetoed && may_be_overloaded;
+                        let allow_stalled = allow_vetoed && eligible_stalled > 0;
+                        if eligible_available == 0 && !allow_overloaded && !allow_stalled {
+                            if due && !probed_due {
+                                probed_due = true;
+                                match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
+                                    BreakerProbeOutcome::Drained | BreakerProbeOutcome::NoneDue => {
+                                        continue 'retry;
+                                    }
+                                    BreakerProbeOutcome::InProgress => {
+                                        saw_probe_in_progress = true;
+                                        if !untracked {
+                                            if !summary.sequence_unchanged(snap_seq) {
+                                                continue 'retry;
+                                            }
+                                            return Ok(PoolAction::WaitForSlot);
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if !untracked && due && summary.is_breaker_probe_in_progress() {
+                                return Ok(PoolAction::WaitForSlot);
+                            }
+                            if indeterminate {
+                                break;
+                            }
+                            return Err(self.unavailable_or_shed(
+                                requested_model,
+                                model_id,
+                                native_workers,
+                                None,
+                                may_be_overloaded && record_shed,
+                            ));
+                        }
+                        let need_gated = !(eligible_available == 0
+                            && (allow_overloaded || allow_stalled)
+                            && local.is_empty());
+                        let gated = if need_gated {
+                            let Some(gated) = cap.agg.try_read_with_sequence() else {
+                                continue;
+                            };
+                            Some(gated)
                         } else {
-                            caller_excluded[..at].iter().any(|prev| prev == url)
+                            None
                         };
-                        if duplicate {
-                            continue;
-                        }
-                        if let Some(worker) = index
-                            .worker_by_url_fingerprint(native_workers, url_fingerprint(url))
-                            .filter(|w| w.url() == url.as_str())
-                        {
-                            caller_excl_eligible += 1;
-                            let base = worker.base_url();
-                            let avail = if indeterminate {
-                                worker.runtime_state().is_some_and(|rt| {
-                                    rt.published_routing() == PublishedRouting::Available
-                                })
+                        #[cfg(test)]
+                        tests::after_classify_snapshot();
+                        let mut caller_excl_eligible = 0usize;
+                        let mut caller_excl_available = 0usize;
+                        let mut caller_excl_avail_on_full = 0usize;
+                        let mut caller_excl_overloaded = 0usize;
+                        let mut caller_excl_over_on_full = 0usize;
+                        let mut caller_excl_stalled = 0usize;
+                        let mut caller_excl_stalled_on_full = 0usize;
+                        let mut seen_caller: Option<HashSet<&str>> = (caller_excluded.len() > 8)
+                            .then(|| HashSet::with_capacity(caller_excluded.len()));
+                        let mut caller_by_base: Option<HashMap<&str, (usize, usize, usize)>> =
+                            (!local.listeners.is_empty() && !caller_excluded.is_empty())
+                                .then(HashMap::new);
+                        for (at, url) in caller_excluded.iter().enumerate() {
+                            let duplicate = if let Some(seen) = seen_caller.as_mut() {
+                                !seen.insert(url.as_str())
                             } else {
-                                worker.is_available()
+                                caller_excluded[..at].iter().any(|prev| prev == url)
                             };
-                            if avail {
-                                caller_excl_available += 1;
-                                if need_gated
-                                    && view
-                                        .listener_summary(base)
-                                        .is_some_and(|s| s.is_gated_by(&cap.agg))
-                                {
-                                    caller_excl_avail_on_full += 1;
-                                }
-                                if let Some(by_base) = caller_by_base.as_mut() {
-                                    by_base.entry(base).or_default().0 += 1;
-                                }
-                            } else if may_be_overloaded && worker.is_published_overloaded() {
-                                caller_excl_overloaded += 1;
-                                if need_gated
-                                    && view
-                                        .listener_summary(base)
-                                        .is_some_and(|s| s.is_gated_by(&cap.agg))
-                                {
-                                    caller_excl_over_on_full += 1;
-                                }
-                                if let Some(by_base) = caller_by_base.as_mut() {
-                                    by_base.entry(base).or_default().1 += 1;
-                                }
-                            } else if eligible_stalled > 0 && worker.is_published_stalled() {
-                                caller_excl_stalled += 1;
-                                if need_gated
-                                    && view
-                                        .listener_summary(base)
-                                        .is_some_and(|s| s.is_gated_by(&cap.agg))
-                                {
-                                    caller_excl_stalled_on_full += 1;
-                                }
-                                if let Some(by_base) = caller_by_base.as_mut() {
-                                    by_base.entry(base).or_default().2 += 1;
+                            if duplicate {
+                                continue;
+                            }
+                            if let Some(worker) = index
+                                .worker_by_url_fingerprint(native_workers, url_fingerprint(url))
+                                .filter(|w| w.url() == url.as_str())
+                            {
+                                caller_excl_eligible += 1;
+                                let base = worker.base_url();
+                                let avail = if indeterminate {
+                                    worker.runtime_state().is_some_and(|rt| {
+                                        rt.published_routing() == PublishedRouting::Available
+                                    })
+                                } else {
+                                    worker.is_available()
+                                };
+                                if avail {
+                                    caller_excl_available += 1;
+                                    if need_gated
+                                        && view
+                                            .listener_summary(base)
+                                            .is_some_and(|s| s.is_gated_by(&cap.agg))
+                                    {
+                                        caller_excl_avail_on_full += 1;
+                                    }
+                                    if let Some(by_base) = caller_by_base.as_mut() {
+                                        by_base.entry(base).or_default().0 += 1;
+                                    }
+                                } else if may_be_overloaded && worker.is_published_overloaded() {
+                                    caller_excl_overloaded += 1;
+                                    if need_gated
+                                        && view
+                                            .listener_summary(base)
+                                            .is_some_and(|s| s.is_gated_by(&cap.agg))
+                                    {
+                                        caller_excl_over_on_full += 1;
+                                    }
+                                    if let Some(by_base) = caller_by_base.as_mut() {
+                                        by_base.entry(base).or_default().1 += 1;
+                                    }
+                                } else if eligible_stalled > 0 && worker.is_published_stalled() {
+                                    caller_excl_stalled += 1;
+                                    if need_gated
+                                        && view
+                                            .listener_summary(base)
+                                            .is_some_and(|s| s.is_gated_by(&cap.agg))
+                                    {
+                                        caller_excl_stalled_on_full += 1;
+                                    }
+                                    if let Some(by_base) = caller_by_base.as_mut() {
+                                        by_base.entry(base).or_default().2 += 1;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if caller_excl_eligible >= eligible_total {
-                        return Err(RealtimePlacementError::AllEligibleExcluded {
-                            model: requested_model.to_owned(),
-                            retry_after_secs: 1,
-                        });
-                    }
-                    if !summary.sequence_unchanged(snap_seq)
-                        || gated
-                            .as_ref()
-                            .is_some_and(|g| !cap.agg.sequence_unchanged(g.seq))
-                    {
-                        continue;
-                    }
-                    let avail_unexcluded = eligible_available.saturating_sub(caller_excl_available);
-                    let over_unexcluded =
-                        eligible_overloaded.saturating_sub(caller_excl_overloaded);
-                    let stalled_unexcluded = eligible_stalled.saturating_sub(caller_excl_stalled);
-                    let has_vetoed_unexcluded = (allow_overloaded && over_unexcluded > 0)
-                        || (allow_stalled && stalled_unexcluded > 0);
-                    if avail_unexcluded == 0 && !has_vetoed_unexcluded {
-                        if due && !probed_due {
-                            probed_due = true;
-                            match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
-                                BreakerProbeOutcome::Drained | BreakerProbeOutcome::NoneDue => {
-                                    continue 'retry;
-                                }
-                                BreakerProbeOutcome::InProgress if !untracked => {
-                                    if !summary.sequence_unchanged(snap_seq) {
+                        if caller_excl_eligible >= eligible_total {
+                            return Err(RealtimePlacementError::AllEligibleExcluded {
+                                model: requested_model.to_owned(),
+                                retry_after_secs: 1,
+                            });
+                        }
+                        if !summary.sequence_unchanged(snap_seq)
+                            || gated
+                                .as_ref()
+                                .is_some_and(|g| !cap.agg.sequence_unchanged(g.seq))
+                        {
+                            continue;
+                        }
+                        let avail_unexcluded =
+                            eligible_available.saturating_sub(caller_excl_available);
+                        let over_unexcluded =
+                            eligible_overloaded.saturating_sub(caller_excl_overloaded);
+                        let stalled_unexcluded =
+                            eligible_stalled.saturating_sub(caller_excl_stalled);
+                        let has_vetoed_unexcluded = (allow_overloaded && over_unexcluded > 0)
+                            || (allow_stalled && stalled_unexcluded > 0);
+                        if avail_unexcluded == 0 && !has_vetoed_unexcluded {
+                            if due && !probed_due {
+                                probed_due = true;
+                                match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
+                                    BreakerProbeOutcome::Drained | BreakerProbeOutcome::NoneDue => {
                                         continue 'retry;
                                     }
-                                    return Ok(PoolAction::WaitForSlot);
+                                    BreakerProbeOutcome::InProgress => {
+                                        saw_probe_in_progress = true;
+                                        if !untracked {
+                                            if !summary.sequence_unchanged(snap_seq) {
+                                                continue 'retry;
+                                            }
+                                            return Ok(PoolAction::WaitForSlot);
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
                                 }
-                                _ => break,
                             }
+                            if !untracked && due && summary.is_breaker_probe_in_progress() {
+                                return Ok(PoolAction::WaitForSlot);
+                            }
+                            if indeterminate {
+                                break;
+                            }
+                            return Err(self.unavailable_or_shed(
+                                requested_model,
+                                model_id,
+                                native_workers,
+                                Some(caller_excluded),
+                                may_be_overloaded && record_shed,
+                            ));
                         }
-                        if !untracked && due && summary.is_breaker_probe_in_progress() {
-                            return Ok(PoolAction::WaitForSlot);
+                        // Let Grand Central evaluate vetoed-only pools before parking so configured
+                        // overload refusals or liveness lifts survive stale caller exclusions.
+                        if avail_unexcluded == 0 && has_vetoed_unexcluded && local.is_empty() {
+                            return Ok(PoolAction::Proceed);
                         }
-                        if indeterminate {
-                            break;
-                        }
-                        return Err(self.unavailable_or_shed(
-                            requested_model,
-                            model_id,
-                            native_workers,
-                            Some(caller_excluded),
-                            may_be_overloaded && record_shed,
-                        ));
-                    }
-                    // Let Grand Central evaluate vetoed-only pools before parking so configured
-                    // overload refusals or liveness lifts survive stale caller exclusions.
-                    if avail_unexcluded == 0 && has_vetoed_unexcluded && local.is_empty() {
-                        return Ok(PoolAction::Proceed);
-                    }
-                    let Some(gated) = gated else {
-                        return Ok(PoolAction::Proceed);
-                    };
-                    let state_key = (agg_id, gated.release_seq, snap_seq, allow_vetoed);
-                    let incremental = local.checked_state == Some(state_key);
-                    let start = if incremental {
-                        local.checked_listener_count
-                    } else {
-                        0
-                    };
-                    let mut next_ungated = Vec::new();
-                    let mut extra_avail_full = 0usize;
-                    let mut extra_over_full = 0usize;
-                    let mut extra_stalled_full = 0usize;
-                    let prior_ungated: &[String] = if incremental {
-                        &local.ungated_listeners
-                    } else {
-                        &[]
-                    };
-                    for base in prior_ungated
-                        .iter()
-                        .chain(local.listeners.get(start..).unwrap_or_default())
-                    {
-                        let Some(max) = view.listener_max_sessions(base) else {
-                            continue;
+                        let Some(gated) = gated else {
+                            return Ok(PoolAction::Proceed);
                         };
-                        let Some(listener_summary) = view.listener_summary(base) else {
-                            break 'retry;
+                        let state_key = (agg_id, gated.release_seq, snap_seq, allow_vetoed);
+                        let incremental = local.checked_state == Some(state_key);
+                        let start = if incremental {
+                            local.checked_listener_count
+                        } else {
+                            0
                         };
-                        let (excl_avail, excl_over, excl_stalled) = caller_by_base
-                            .as_ref()
-                            .and_then(|by_base| by_base.get(base.as_str()).copied())
-                            .unwrap_or((0, 0, 0));
-                        if self.tracker.has_room_by_base(base, max) {
-                            let Some(lsnap) = listener_summary.try_snapshot() else {
-                                continue 'retry;
-                            };
-                            if !summary.sequence_unchanged(snap_seq) {
-                                continue 'retry;
-                            }
-                            if lsnap.count(PublishedRouting::Available) > excl_avail
-                                || (allow_overloaded
-                                    && lsnap.count(PublishedRouting::Overloaded) > excl_over)
-                                || (allow_stalled && lsnap.stalled() > excl_stalled)
-                            {
-                                return Ok(PoolAction::ClearAndContinue);
-                            }
-                        } else if !listener_summary.is_gated_by(&cap.agg) {
-                            let Some(lsnap) = listener_summary.try_snapshot() else {
-                                continue 'retry;
-                            };
-                            extra_avail_full += lsnap
-                                .count(PublishedRouting::Available)
-                                .saturating_sub(excl_avail);
-                            if may_be_overloaded {
-                                extra_over_full += lsnap
-                                    .count(PublishedRouting::Overloaded)
-                                    .saturating_sub(excl_over);
-                            }
-                            if eligible_stalled > 0 {
-                                extra_stalled_full += lsnap.stalled().saturating_sub(excl_stalled);
-                            }
-                            next_ungated.push(base.clone());
-                        }
-                    }
-                    for url in &local.urls {
-                        let skipped_by_caller = seen_caller.as_ref().map_or_else(
-                            || caller_excluded.iter().any(|entry| entry == url),
-                            |seen| seen.contains(url.as_str()),
-                        );
-                        if skipped_by_caller {
-                            continue;
-                        }
-                        if let Some(worker) = index
-                            .worker_by_url_fingerprint(native_workers, url_fingerprint(url))
-                            .filter(|w| w.url() == url.as_str())
+                        let mut next_ungated = Vec::new();
+                        let mut extra_avail_full = 0usize;
+                        let mut extra_over_full = 0usize;
+                        let mut extra_stalled_full = 0usize;
+                        let prior_ungated: &[String] = if incremental {
+                            &local.ungated_listeners
+                        } else {
+                            &[]
+                        };
+                        for base in prior_ungated
+                            .iter()
+                            .chain(local.listeners.get(start..).unwrap_or_default())
                         {
-                            let base = worker.base_url();
-                            let avail = if indeterminate {
-                                worker.runtime_state().is_some_and(|rt| {
-                                    rt.published_routing() == PublishedRouting::Available
-                                })
-                            } else {
-                                worker.is_available()
+                            let Some(max) = view.listener_max_sessions(base) else {
+                                continue;
                             };
-                            let over =
-                                !avail && allow_overloaded && worker.is_published_overloaded();
-                            let stalled =
-                                !avail && !over && allow_stalled && worker.is_published_stalled();
-                            if (avail || over || stalled) && !local.listener_set.contains(base) {
+                            let Some(listener_summary) = view.listener_summary(base) else {
+                                break 'retry;
+                            };
+                            let (excl_avail, excl_over, excl_stalled) = caller_by_base
+                                .as_ref()
+                                .and_then(|by_base| by_base.get(base.as_str()).copied())
+                                .unwrap_or((0, 0, 0));
+                            if self.tracker.has_room_by_base(base, max) {
+                                let Some(lsnap) = listener_summary.try_snapshot() else {
+                                    continue 'retry;
+                                };
                                 if !summary.sequence_unchanged(snap_seq) {
                                     continue 'retry;
                                 }
-                                if view
-                                    .listener_max_sessions(base)
-                                    .is_some_and(|max| self.tracker.has_room_by_base(base, max))
+                                if lsnap.count(PublishedRouting::Available) > excl_avail
+                                    || (allow_overloaded
+                                        && lsnap.count(PublishedRouting::Overloaded) > excl_over)
+                                    || (allow_stalled && lsnap.stalled() > excl_stalled)
                                 {
                                     return Ok(PoolAction::ClearAndContinue);
                                 }
-                                if view
-                                    .listener_summary(base)
-                                    .is_some_and(|s| !s.is_gated_by(&cap.agg))
+                            } else if !listener_summary.is_gated_by(&cap.agg) {
+                                let Some(lsnap) = listener_summary.try_snapshot() else {
+                                    continue 'retry;
+                                };
+                                extra_avail_full += lsnap
+                                    .count(PublishedRouting::Available)
+                                    .saturating_sub(excl_avail);
+                                if may_be_overloaded {
+                                    extra_over_full += lsnap
+                                        .count(PublishedRouting::Overloaded)
+                                        .saturating_sub(excl_over);
+                                }
+                                if eligible_stalled > 0 {
+                                    extra_stalled_full +=
+                                        lsnap.stalled().saturating_sub(excl_stalled);
+                                }
+                                next_ungated.push(base.clone());
+                            }
+                        }
+                        for url in &local.urls {
+                            let skipped_by_caller = seen_caller.as_ref().map_or_else(
+                                || caller_excluded.iter().any(|entry| entry == url),
+                                |seen| seen.contains(url.as_str()),
+                            );
+                            if skipped_by_caller {
+                                continue;
+                            }
+                            if let Some(worker) = index
+                                .worker_by_url_fingerprint(native_workers, url_fingerprint(url))
+                                .filter(|w| w.url() == url.as_str())
+                            {
+                                let base = worker.base_url();
+                                let avail = if indeterminate {
+                                    worker.runtime_state().is_some_and(|rt| {
+                                        rt.published_routing() == PublishedRouting::Available
+                                    })
+                                } else {
+                                    worker.is_available()
+                                };
+                                let over =
+                                    !avail && allow_overloaded && worker.is_published_overloaded();
+                                let stalled = !avail
+                                    && !over
+                                    && allow_stalled
+                                    && worker.is_published_stalled();
+                                if (avail || over || stalled) && !local.listener_set.contains(base)
                                 {
-                                    if avail {
-                                        extra_avail_full += 1;
-                                    } else if over {
-                                        extra_over_full += 1;
-                                    } else {
-                                        extra_stalled_full += 1;
+                                    if !summary.sequence_unchanged(snap_seq) {
+                                        continue 'retry;
+                                    }
+                                    if view
+                                        .listener_max_sessions(base)
+                                        .is_some_and(|max| self.tracker.has_room_by_base(base, max))
+                                    {
+                                        return Ok(PoolAction::ClearAndContinue);
+                                    }
+                                    if view
+                                        .listener_summary(base)
+                                        .is_some_and(|s| !s.is_gated_by(&cap.agg))
+                                    {
+                                        if avail {
+                                            extra_avail_full += 1;
+                                        } else if over {
+                                            extra_over_full += 1;
+                                        } else {
+                                            extra_stalled_full += 1;
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    if !summary.sequence_unchanged(snap_seq)
-                        || !cap.agg.sequence_unchanged(gated.seq)
-                    {
-                        continue;
-                    }
-                    // Tracked breaker transitions bump `snap_seq`, so preserve cursor progress
-                    // when only tracked due deadlines remain unprobed behind a healthy spare.
-                    if !untracked {
-                        local.ungated_listeners = next_ungated;
-                        local.checked_state = Some(state_key);
-                        local.checked_listener_count = local.listeners.len();
-                    }
-                    let avail_unexcluded_full = gated
-                        .available
-                        .saturating_sub(caller_excl_avail_on_full)
-                        .saturating_add(extra_avail_full);
-                    if avail_unexcluded > avail_unexcluded_full {
-                        return Ok(PoolAction::Proceed);
-                    }
-                    let over_unexcluded_full = gated
-                        .overloaded
-                        .saturating_sub(caller_excl_over_on_full)
-                        .saturating_add(extra_over_full);
-                    if allow_overloaded && over_unexcluded > over_unexcluded_full {
-                        return Ok(PoolAction::Proceed);
-                    }
-                    let stalled_unexcluded_full = gated
-                        .stalled
-                        .saturating_sub(caller_excl_stalled_on_full)
-                        .saturating_add(extra_stalled_full);
-                    if allow_stalled && stalled_unexcluded > stalled_unexcluded_full {
-                        return Ok(PoolAction::Proceed);
-                    }
-                    if due && !probed_due {
-                        probed_due = true;
-                        match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
-                            BreakerProbeOutcome::Drained | BreakerProbeOutcome::NoneDue => {
-                                continue 'retry;
-                            }
-                            BreakerProbeOutcome::InProgress if !untracked => {
-                                if !summary.sequence_unchanged(snap_seq) {
+                        if !summary.sequence_unchanged(snap_seq)
+                            || !cap.agg.sequence_unchanged(gated.seq)
+                        {
+                            continue;
+                        }
+                        // Tracked breaker transitions bump `snap_seq`, so preserve cursor progress
+                        // when only tracked due deadlines remain unprobed behind a healthy spare.
+                        if !untracked {
+                            local.ungated_listeners = next_ungated;
+                            local.checked_state = Some(state_key);
+                            local.checked_listener_count = local.listeners.len();
+                        }
+                        let avail_unexcluded_full = gated
+                            .available
+                            .saturating_sub(caller_excl_avail_on_full)
+                            .saturating_add(extra_avail_full);
+                        if avail_unexcluded > avail_unexcluded_full {
+                            return Ok(PoolAction::Proceed);
+                        }
+                        let over_unexcluded_full = gated
+                            .overloaded
+                            .saturating_sub(caller_excl_over_on_full)
+                            .saturating_add(extra_over_full);
+                        if allow_overloaded && over_unexcluded > over_unexcluded_full {
+                            return Ok(PoolAction::Proceed);
+                        }
+                        let stalled_unexcluded_full = gated
+                            .stalled
+                            .saturating_sub(caller_excl_stalled_on_full)
+                            .saturating_add(extra_stalled_full);
+                        if allow_stalled && stalled_unexcluded > stalled_unexcluded_full {
+                            return Ok(PoolAction::Proceed);
+                        }
+                        if due && !probed_due {
+                            probed_due = true;
+                            match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
+                                BreakerProbeOutcome::Drained | BreakerProbeOutcome::NoneDue => {
                                     continue 'retry;
                                 }
-                                return Ok(PoolAction::WaitForSlot);
+                                BreakerProbeOutcome::InProgress => {
+                                    saw_probe_in_progress = true;
+                                    if !untracked {
+                                        if !summary.sequence_unchanged(snap_seq) {
+                                            continue 'retry;
+                                        }
+                                        return Ok(PoolAction::WaitForSlot);
+                                    }
+                                    break;
+                                }
+                                _ => break,
                             }
-                            _ => break,
                         }
-                    }
-                    if !untracked && due && summary.is_breaker_probe_in_progress() {
+                        if !untracked && due && summary.is_breaker_probe_in_progress() {
+                            return Ok(PoolAction::WaitForSlot);
+                        }
+                        if indeterminate {
+                            break;
+                        }
                         return Ok(PoolAction::WaitForSlot);
                     }
-                    if indeterminate {
-                        break;
-                    }
-                    return Ok(PoolAction::WaitForSlot);
                 }
             }
-        }
-        // Fallback only when a non-BasicWorker, untracked stale state, unprobeable breaker, custom
-        // filter, or rapid churn occurs; skip `supports_dp_rank` revalidation when `fast_filter` matches.
-        let allow_vetoed_slow = !after_miss && has_engine;
-        let summary = view.summary_arc();
-        let stats = loop {
-            let before_seq = (!probed_due)
-                .then(|| {
-                    summary
-                        .and_then(|s| s.try_snapshot_with_sequence())
-                        .map(|(_, seq)| seq)
-                })
-                .flatten();
-            let Some(stats) = classify_native_pool_slow(
-                view,
-                model_id,
-                (!fast_filter).then_some(filter),
-                allow_vetoed_slow,
-                caller_excluded,
-                local,
-                &self.tracker,
-            ) else {
-                return Ok(PoolAction::Proceed);
+            if let Some(prev) = cached_slow.take() {
+                break prev;
+            }
+            // Fallback only when a non-BasicWorker, untracked stale state, unprobeable breaker,
+            // custom filter, or rapid churn occurs; skip `supports_dp_rank` revalidation when
+            // `fast_filter` matches.
+            let summary = view.summary_arc();
+            break loop {
+                let before_seq = summary
+                    .and_then(|s| s.try_snapshot_with_sequence())
+                    .map(|(_, seq)| seq);
+                let Some(stats) = classify_native_pool_slow(
+                    view,
+                    model_id,
+                    (!fast_filter).then_some(filter),
+                    allow_vetoed_slow,
+                    caller_excluded,
+                    local,
+                    &self.tracker,
+                ) else {
+                    return Ok(PoolAction::Proceed);
+                };
+                if !probed_due {
+                    probed_due = true;
+                    if let Some(summary) = summary {
+                        match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
+                            BreakerProbeOutcome::Drained => {
+                                last_summary_snap = None;
+                                if fast_filter && !revalidated_fast {
+                                    revalidated_fast = true;
+                                    continue 'classify;
+                                }
+                                continue;
+                            }
+                            BreakerProbeOutcome::InProgress => {
+                                saw_probe_in_progress = true;
+                                last_summary_snap = None;
+                                break stats;
+                            }
+                            BreakerProbeOutcome::NoneDue
+                                if before_seq
+                                    .is_some_and(|seq| !summary.sequence_unchanged(seq)) =>
+                            {
+                                last_summary_snap = None;
+                                if fast_filter && !revalidated_fast {
+                                    revalidated_fast = true;
+                                    continue 'classify;
+                                }
+                                continue;
+                            }
+                            BreakerProbeOutcome::NoneDue
+                                if before_seq.is_none() && fast_filter && !revalidated_fast =>
+                            {
+                                revalidated_fast = true;
+                                last_summary_snap = None;
+                                cached_slow = Some(stats);
+                                continue 'classify;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if fast_filter
+                    && !revalidated_fast
+                    && before_seq
+                        .is_some_and(|seq| summary.is_some_and(|s| !s.sequence_unchanged(seq)))
+                {
+                    revalidated_fast = true;
+                    last_summary_snap = None;
+                    cached_slow = Some(stats);
+                    continue 'classify;
+                }
+                break stats;
             };
-            if !probed_due {
-                probed_due = true;
-                if let Some(summary) = summary {
-                    match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
-                        BreakerProbeOutcome::Drained => {
-                            last_summary_snap = None;
-                            continue;
-                        }
-                        BreakerProbeOutcome::InProgress | BreakerProbeOutcome::NoneDue
-                            if before_seq.is_none_or(|seq| !summary.sequence_unchanged(seq)) =>
-                        {
-                            last_summary_snap = None;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            break stats;
         };
         let may_be_overloaded = stats.eligible_overloaded > 0
             || last_summary_snap
@@ -3106,9 +3188,10 @@ impl GatewayRealtimePlacer {
             return Err(self.missing_native_worker_error(requested_model, model_id, snapshot));
         }
         if stats.eligible_available == 0 && !has_vetoed {
-            if view
-                .summary()
-                .is_some_and(PoolRoutingSummary::is_breaker_probe_in_progress)
+            if saw_probe_in_progress
+                || view
+                    .summary()
+                    .is_some_and(PoolRoutingSummary::is_breaker_probe_in_progress)
             {
                 return Ok(PoolAction::WaitForSlot);
             }
@@ -3129,9 +3212,10 @@ impl GatewayRealtimePlacer {
         let has_vetoed_unexcluded = (allow_overloaded && stats.eligible_overloaded_unexcluded > 0)
             || (allow_stalled && stats.eligible_stalled_unexcluded > 0);
         if stats.eligible_available_unexcluded == 0 && !has_vetoed_unexcluded {
-            if view
-                .summary()
-                .is_some_and(PoolRoutingSummary::is_breaker_probe_in_progress)
+            if saw_probe_in_progress
+                || view
+                    .summary()
+                    .is_some_and(PoolRoutingSummary::is_breaker_probe_in_progress)
             {
                 return Ok(PoolAction::WaitForSlot);
             }
@@ -3469,30 +3553,27 @@ impl GatewayRealtimePlacer {
     ) -> Result<NativeStep, RealtimePlacementError> {
         let pool = RoutingPool::GrpcPipelineRegular;
         let routing_arc = snapshot.routing_arc();
-        let pool_len = snapshot.pool(pool).len();
         let native_view = routing_arc.native_realtime_view(model_id);
-        let all_native = native_view.is_some_and(|view| view.worker_count() == pool_len);
-        // Avoid passing an opaque `admits` closure (which forces a full-pool `hold_ahead` scan
-        // under round-robin) when the snapshot's indexed native demand covers eligibility.
+        // Use the pre-filtered native Realtime `PublishedList` (avoiding an opaque `admits`
+        // closure and keeping mixed-pool `pool.draw` bounded) whenever the view covers the filter.
         let use_indexed_demand = is_default_native_filter(filter)
             && native_view.is_some_and(|view| {
                 view.all_support(filter.operation)
-                    && (all_native || routing_arc.model_native_realtime_view().is_some())
+                    && (routing_arc.model_native_realtime_view().is_some()
+                        || model_id == UNKNOWN_MODEL_ID)
             });
         if use_indexed_demand {
             local.ensure_exact_ids(routing_arc, pool, request.exclude_workers);
-            local.ensure_engine_ids(routing_arc, pool);
+            local.ensure_engine_ids(routing_arc, pool, native_view);
         } else {
             local.ensure_rank_ids(routing_arc, pool);
         }
         let local = &*local;
         let (tried_ids, tried_engines, native_demand) = if use_indexed_demand {
-            let has_exclusions =
-                !local.cached_exact_ids.is_empty() || !local.cached_engine_ids.is_empty();
             (
                 local.cached_exact_ids.as_slice(),
                 local.cached_engine_ids.as_slice(),
-                !all_native || has_exclusions,
+                true,
             )
         } else {
             (local.cached_rank_ids.as_slice(), &[][..], false)
@@ -3628,7 +3709,7 @@ impl GatewayRealtimePlacer {
         let routing_arc = snapshot.routing_arc();
         local.ensure_exact_ids(routing_arc, pool, request.exclude_workers);
         if compact_engines {
-            local.ensure_engine_ids(routing_arc, pool);
+            local.ensure_engine_ids(routing_arc, pool, None);
         } else {
             local.ensure_rank_ids(routing_arc, pool);
         }

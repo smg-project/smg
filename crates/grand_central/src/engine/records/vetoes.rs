@@ -3,7 +3,7 @@
 
 use crate::engine::{
     framework::Engine,
-    view::{Candidate, Constraints, HardExclusions, MaskDigest, Phase},
+    view::{Candidate, Constraints, HardExclusions, MaskDigest, Phase, RequestFacts},
 };
 
 /// Call only for standing vetoes, with all rows written for this decision in its thread's buffer. A
@@ -45,14 +45,15 @@ pub(crate) fn written<'a>(
 #[inline(never)]
 pub(super) fn preserve_hard<'b, 'a: 'b>(
     engine: &Engine,
-    model: &str,
-    phase: Phase,
+    facts: &RequestFacts<'_>,
     fixed: &[Candidate],
     cx: &Constraints<'a>,
     slot: &'b mut HardExclusions<'a>,
 ) -> Option<&'b HardExclusions<'a>> {
     let hard = cx.hard_excluded?;
-    if !engine.needs_hard_retry_digest(model, phase) {
+    if !engine.needs_hard_retry_digest_matching(facts.model, facts.phase, || {
+        engine.binding_position_of(facts, facts.phase)
+    }) {
         return cx.hard_excluded;
     }
     let digest = hard

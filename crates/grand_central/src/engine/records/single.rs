@@ -330,14 +330,8 @@ impl PoolRecords {
         let mut next = vetoes::written(engine, facts.model, facts.phase, rows, cx);
         if next.stalled.is_empty() && cx.has_hard_exclusions() {
             written_hard = HardExclusions::default();
-            next.hard_excluded = vetoes::preserve_hard(
-                engine,
-                facts.model,
-                facts.phase,
-                self.fixed(),
-                cx,
-                &mut written_hard,
-            );
+            next.hard_excluded =
+                vetoes::preserve_hard(engine, facts, self.fixed(), cx, &mut written_hard);
         }
         if ASKED {
             engine.decide_by_request(facts, pool_facts, rows, &next, scratch)
@@ -646,14 +640,8 @@ fn by_canary_as<const VETOED: bool>(
             let mut next = vetoes::written(engine, facts.model, facts.phase, rows, cx);
             if next.stalled.is_empty() && cx.has_hard_exclusions() {
                 written_hard = HardExclusions::default();
-                next.hard_excluded = vetoes::preserve_hard(
-                    engine,
-                    facts.model,
-                    facts.phase,
-                    pool.fixed(),
-                    cx,
-                    &mut written_hard,
-                );
+                next.hard_excluded =
+                    vetoes::preserve_hard(engine, facts, pool.fixed(), cx, &mut written_hard);
             }
             written = next;
             &written

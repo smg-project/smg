@@ -1052,10 +1052,10 @@ impl PoolRoutingSummary {
             return true;
         }
         let weak = Arc::downgrade(self);
+        let mut clear = DrainScheduleGuard::armed(Weak::clone(&weak));
         // Best-effort batched breaker recovery: exits once due entries drain or the summary drops,
         // and may terminate safely on runtime shutdown.
         handle.spawn(async move {
-            let mut clear = DrainScheduleGuard::armed(Weak::clone(&weak));
             let mut ran_batch = false;
             while let Some(summary) = weak.upgrade() {
                 let Some(gated) = &summary.gates else {
@@ -6651,5 +6651,16 @@ pub(crate) mod tests {
         );
         assert!(!gated.probe_lock.is_locked());
         gated.drain_scheduled.store(false, Ordering::Release);
+
+        // Dropping an unpolled drain task when a runtime shuts down must release `drain_scheduled`.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let enter = rt.enter();
+        assert!(summary.schedule_breaker_drain(gated));
+        assert!(gated.drain_scheduled.load(Ordering::Acquire));
+        drop(enter);
+        drop(rt);
+        assert!(!gated.drain_scheduled.load(Ordering::Acquire));
     }
 }

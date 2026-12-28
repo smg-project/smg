@@ -718,6 +718,14 @@ fn placed_by_engine_saying<'k, const COUNTED: bool>(
     realtime: RealtimeAsk,
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> (Result<Placed, SingleMiss>, Option<GivenUp>) {
+    let native_list = realtime == RealtimeAsk::NativeGrpc;
+    let observed = if native_list {
+        snapshot
+            .lent_native_realtime(model_id)
+            .map_or_else(|| &snapshot.pool(pool)[..], |lent| lent.workers)
+    } else {
+        &snapshot.pool(pool)[..]
+    };
     let given_up = std::cell::Cell::new(None);
     let given_up_ref = &given_up;
     let places = {
@@ -735,7 +743,7 @@ fn placed_by_engine_saying<'k, const COUNTED: bool>(
             let wait = ask_wait(held.as_ref());
             let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
-            let seen = cache_trace::observe(snapshot.pool(pool));
+            let seen = cache_trace::observe(observed);
             let place = move || {
                 consenting(engine, move || match held {
                     Some(_) => {
@@ -782,8 +790,19 @@ fn placed_by_engine_saying<'k, const COUNTED: bool>(
     let says = |placed: Result<Placed, SingleMiss>, issued: &IssuedSession<'_>| {
         placed.map(|placed| placed.issuing(issued))
     };
-    let placed = with_single_request(
-        engine, model_id, snapshot, pool, ring, wire, inputs, stated, realtime, places, says,
+    let placed = with_single_request_over(
+        engine,
+        model_id,
+        snapshot,
+        pool,
+        native_list,
+        ring,
+        wire,
+        inputs,
+        stated,
+        realtime,
+        places,
+        says,
     );
     (placed, given_up.get())
 }
@@ -818,10 +837,40 @@ fn with_single_request<R>(
     with: impl FnOnce(&mut PlaceRequest<'_>) -> R,
     says: impl FnOnce(R, &IssuedSession<'_>) -> R,
 ) -> R {
+    with_single_request_over(
+        engine, model_id, snapshot, pool, false, ring, wire, inputs, stated, realtime, with, says,
+    )
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the placement's own arguments, native-list flag, and the engine whose word says who is lent a value"
+)]
+fn with_single_request_over<R>(
+    engine: &InProcess,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    native_list: bool,
+    ring: Option<&dyn LentRing>,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+    realtime: RealtimeAsk,
+    with: impl FnOnce(&mut PlaceRequest<'_>) -> R,
+    says: impl FnOnce(R, &IssuedSession<'_>) -> R,
+) -> R {
     use std::cell::Cell;
 
     let own;
-    let mut lent = snapshot.lent(pool);
+    let mut lent = if native_list {
+        snapshot
+            .lent_native_realtime(model_id)
+            .unwrap_or_else(|| snapshot.lent(pool))
+    } else {
+        snapshot.lent(pool)
+    };
     if lent.workers.is_empty() {
         own = smg_grand_central::engine::ListCell::default();
         lent.cell = &own;

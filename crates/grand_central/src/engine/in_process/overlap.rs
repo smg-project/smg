@@ -2244,7 +2244,7 @@ impl Table {
         &self,
         sent: &[TenantId],
         blocks: u32,
-        (workers, note): (&[Arc<dyn Worker>], FillNote<'_>),
+        (workers, eligible): (&[Arc<dyn Worker>], Eligible<'_>),
         facts: &RequestFacts<'_>,
         column: &mut Column,
     ) {
@@ -2253,30 +2253,48 @@ impl Table {
         if blocks == 0 || sent.is_empty() {
             return;
         }
-        let mut run = |filter: NoteFilter<'_>, excluded: Option<HardExclude<'_>>| {
+        let mut run = |mask: Option<&[u64]>| {
             for address in sent {
                 self.by_address.rows_at(workers, address, |row| {
                     if let Some(entry) = column.write(row) {
                         entry.predicted_blocks = blocks;
-                        column.note(row, blocks, filter, excluded);
+                        column.note(row, blocks, mask);
                     }
                 });
             }
         };
-        match note {
-            FillNote::Masked(Eligible::All) => run(NoteFilter::All, None),
-            FillNote::Masked(Eligible::Bits(bits)) => run(NoteFilter::Bits(bits), None),
-            FillNote::Masked(Eligible::Places([])) => run(NoteFilter::Skip, None),
-            FillNote::Masked(eligible @ Eligible::Places(_)) => {
-                with_buffers(|b| {
-                    let mask = eligible.mask(workers.len(), &mut b.within, &mut false);
-                    run(mask.map_or(NoteFilter::All, NoteFilter::Bits), None);
-                });
+        match eligible {
+            Eligible::All => run(None),
+            Eligible::Bits(bits) => run(Some(bits)),
+            Eligible::Places([]) => run(Some(&[])),
+            Eligible::Places(_) => {
+                with_buffers(|b| run(eligible.mask(workers.len(), &mut b.within, &mut false)));
             }
-            FillNote::Direct(None) => run(NoteFilter::Skip, None),
-            FillNote::Direct(Some(filter)) => {
-                run(NoteFilter::direct(filter.eligible), filter.excluded);
-            }
+        }
+    }
+
+    #[cold]
+    fn fill_sent_direct(
+        &self,
+        sent: &[TenantId],
+        blocks: u32,
+        workers: &[Arc<dyn Worker>],
+        filter: &ColumnFilter<'_>,
+        facts: &RequestFacts<'_>,
+        column: &mut Column,
+    ) {
+        let later = millis(facts.now_micros.saturating_sub(self.read_at));
+        column.stand(self.serial, &self.column, workers.len(), later);
+        if blocks == 0 || sent.is_empty() {
+            return;
+        }
+        for address in sent {
+            self.by_address.rows_at(workers, address, |row| {
+                if let Some(entry) = column.write(row) {
+                    entry.predicted_blocks = blocks;
+                    column.note_direct(row, blocks, filter);
+                }
+            });
         }
     }
 
@@ -2355,7 +2373,45 @@ impl Table {
         &self,
         facts: &RequestFacts<'_>,
         pred: Option<&[u64]>,
-        (side, note): (bool, FillNote<'_>),
+        (side, eligible): (bool, Eligible<'_>),
+        buffers: &mut Buffers,
+        column: &mut Column,
+        rows: usize,
+    ) -> Option<PrefixRead> {
+        self.fill_inner::<false>(facts, pred, (side, eligible), None, buffers, column, rows)
+    }
+
+    #[cold]
+    fn fill_direct(
+        &self,
+        facts: &RequestFacts<'_>,
+        filter: &ColumnFilter<'_>,
+        buffers: &mut Buffers,
+        column: &mut Column,
+        rows: usize,
+    ) -> Option<PrefixRead> {
+        self.fill_inner::<true>(
+            facts,
+            None,
+            (false, Eligible::All),
+            Some(filter),
+            buffers,
+            column,
+            rows,
+        )
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared monomorphized column fill separating direct filtered tracking from masked reads"
+    )]
+    fn fill_inner<const DIRECT: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
+        pred: Option<&[u64]>,
+        (side, eligible): (bool, Eligible<'_>),
+        direct: Option<&ColumnFilter<'_>>,
         buffers: &mut Buffers,
         column: &mut Column,
         rows: usize,
@@ -2389,12 +2445,18 @@ impl Table {
             if !self.numbered() {
                 kept.clear();
             }
-            let (filter, excluded) = note.resolve(!kept.is_empty(), rows, within, &mut built);
+            let mask = (!DIRECT && !kept.is_empty())
+                .then(|| eligible.mask(rows, within, &mut built))
+                .flatten();
             for &(number, blocks) in kept.iter() {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
                 if let Some(entry) = column.write(row) {
                     entry.overlap_blocks = blocks;
-                    column.note(row, blocks, filter, excluded);
+                    if let (true, Some(filter)) = (DIRECT, direct) {
+                        column.note_direct(row, blocks, filter);
+                    } else {
+                        column.note(row, blocks, mask);
+                    }
                 }
             }
         }
@@ -2414,14 +2476,20 @@ impl Table {
             queued[..n].copy_from_slice(&extra[..n]);
             queued_len = n as u8;
         }
-        let (filter, excluded) = note.resolve(!deepest.is_empty(), rows, within, &mut built);
+        let mask = (!DIRECT && !deepest.is_empty())
+            .then(|| eligible.mask(rows, within, &mut built))
+            .flatten();
         for &id in deepest.iter() {
             let Some(row) = self.spoken_row(id, facts.hash_kind, reader) else {
                 continue;
             };
             if let Some(entry) = column.write(row) {
                 entry.predicted_blocks = blocks;
-                column.note(row, blocks, filter, excluded);
+                if let (true, Some(filter)) = (DIRECT, direct) {
+                    column.note_direct(row, blocks, filter);
+                } else {
+                    column.note(row, blocks, mask);
+                }
             }
         }
         Some(PrefixRead {
@@ -2453,55 +2521,6 @@ pub(super) type HardExclude<'a> = (&'a HardExclusions<'a>, &'a [Candidate]);
 pub(super) struct ColumnFilter<'a> {
     pub(super) eligible: Eligible<'a>,
     pub(super) excluded: Option<HardExclude<'a>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum FillNote<'a> {
-    Masked(Eligible<'a>),
-    Direct(Option<&'a ColumnFilter<'a>>),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum NoteFilter<'a> {
-    Skip,
-    All,
-    Bits(&'a [u64]),
-    Places(&'a [u32]),
-}
-
-impl<'a> NoteFilter<'a> {
-    fn direct(eligible: Eligible<'a>) -> Self {
-        match eligible {
-            Eligible::All => Self::All,
-            Eligible::Bits(bits) => Self::Bits(bits),
-            Eligible::Places([]) => Self::Skip,
-            Eligible::Places(places) => Self::Places(places),
-        }
-    }
-}
-
-impl<'a> FillNote<'a> {
-    fn resolve(
-        self,
-        active: bool,
-        rows: usize,
-        within: &'a mut Vec<u64>,
-        built: &mut bool,
-    ) -> (NoteFilter<'a>, Option<HardExclude<'a>>) {
-        if !active {
-            return (NoteFilter::Skip, None);
-        }
-        match self {
-            Self::Masked(eligible) => {
-                let filter = eligible
-                    .mask(rows, within, built)
-                    .map_or(NoteFilter::All, NoteFilter::Bits);
-                (filter, None)
-            }
-            Self::Direct(None) => (NoteFilter::Skip, None),
-            Self::Direct(Some(filter)) => (NoteFilter::direct(filter.eligible), filter.excluded),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2611,24 +2630,25 @@ impl Column {
     }
 
     #[inline(always)]
-    fn note(
-        &mut self,
-        row: u32,
-        blocks: u32,
-        filter: NoteFilter<'_>,
-        excluded: Option<HardExclude<'_>>,
-    ) {
+    fn note(&mut self, row: u32, blocks: u32, mask: Option<&[u64]>) {
+        if blocks > self.deepest && mask.is_none_or(|bits| is_set(bits, row as usize)) {
+            self.deepest = blocks;
+        }
+    }
+
+    #[inline]
+    fn note_direct(&mut self, row: u32, blocks: u32, filter: &ColumnFilter<'_>) {
         if blocks <= self.deepest {
             return;
         }
-        let in_set = match filter {
-            NoteFilter::Skip => return,
-            NoteFilter::All => true,
-            NoteFilter::Bits(bits) => is_set(bits, row as usize),
-            NoteFilter::Places(places) => places.binary_search(&row).is_ok(),
+        let in_set = match filter.eligible {
+            Eligible::All => true,
+            Eligible::Bits(bits) => is_set(bits, row as usize),
+            Eligible::Places([]) => return,
+            Eligible::Places(places) => places.binary_search(&row).is_ok(),
         };
         if in_set
-            && excluded.is_none_or(|(hard, fixed)| {
+            && filter.excluded.is_none_or(|(hard, fixed)| {
                 fixed
                     .get(row as usize)
                     .is_some_and(|candidate| hard.admits(row, candidate.engine))
@@ -5325,13 +5345,81 @@ pub(super) fn decide_hashed<'p, 'h, A: Again>(
 ) -> Decision {
     let sends = |t: &Target, _: &str| sends_to(t);
     decide_hashed_lent::<A>(
-        affinity, pool, spec, workers, ids, facts, places, None, token_key, text_key, sends,
-        hashed, kept, now, decide,
+        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends, hashed,
+        kept, now, decide,
     )
 }
 
 #[expect(clippy::too_many_arguments, reason = "what `decide_hashed` takes")]
 pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
+    affinity: &Affinity,
+    pool: &PoolAffinity,
+    spec: &AppliedSpec,
+    workers: &[Arc<dyn Worker>],
+    ids: &[WorkerId],
+    facts: &mut RequestFacts<'_>,
+    places: Option<&[u32]>,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    text_key: impl FnOnce() -> Option<TextKey<'p>>,
+    sends_to: impl Fn(&Target, &str) -> bool,
+    hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+    kept: &impl Keeps<'r>,
+    now: impl FnOnce() -> Instant,
+    decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
+) -> Decision {
+    decide_hashed_lent_inner::<false, A>(
+        affinity, pool, spec, workers, ids, facts, places, None, token_key, text_key, sends_to,
+        hashed, kept, now, decide,
+    )
+}
+
+#[cold]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "same arguments as `decide_hashed_lent` plus the direct column eligibility filter"
+)]
+pub(super) fn decide_hashed_lent_filtered<'p, 'h, 'r, A: Again>(
+    affinity: &Affinity,
+    pool: &PoolAffinity,
+    spec: &AppliedSpec,
+    workers: &[Arc<dyn Worker>],
+    ids: &[WorkerId],
+    facts: &mut RequestFacts<'_>,
+    places: Option<&[u32]>,
+    column_filter: &ColumnFilter<'_>,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    text_key: impl FnOnce() -> Option<TextKey<'p>>,
+    sends_to: impl Fn(&Target, &str) -> bool,
+    hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+    kept: &impl Keeps<'r>,
+    now: impl FnOnce() -> Instant,
+    decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
+) -> Decision {
+    decide_hashed_lent_inner::<true, A>(
+        affinity,
+        pool,
+        spec,
+        workers,
+        ids,
+        facts,
+        places,
+        Some(column_filter),
+        token_key,
+        text_key,
+        sends_to,
+        hashed,
+        kept,
+        now,
+        decide,
+    )
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared monomorphized `decide_hashed_lent` separating unfiltered from filtered column tracking"
+)]
+fn decide_hashed_lent_inner<'p, 'h, 'r, const FILTERED: bool, A: Again>(
     affinity: &Affinity,
     pool: &PoolAffinity,
     spec: &AppliedSpec,
@@ -5385,7 +5473,7 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
             let model = table.canonical.as_deref().unwrap_or(&table.model);
             let sends = |t: &Target| sends_to(t, model);
             let keys = (token_key, text_key);
-            table.decide::<A>(
+            table.decide_inner::<FILTERED, A>(
                 workers,
                 facts,
                 places,
@@ -5429,7 +5517,6 @@ pub(super) fn decide_behind<'p, 'h>(
         workers,
         ids,
         facts,
-        None,
         None,
         token_key,
         text_key,
@@ -5499,7 +5586,7 @@ fn column(
         now: facts.now_micros,
     };
     with_buffers(|b| {
-        let all = (true, FillNote::Masked(Eligible::All));
+        let all = (true, Eligible::All);
         pool.with_table(&asked, |t| {
             t.fill(facts, None, all, b, column, workers.len())
         })
@@ -5582,13 +5669,7 @@ fn walk_side<'w>(
     sent.match_and_insert_with(&key.tokens, |found| {
         let (matched, _) = tokens_behind(sent, key, found);
         let blocks = table.blocks_of(matched, facts);
-        table.fill_sent(
-            &found.matched_tenants,
-            blocks,
-            (workers.0, FillNote::Masked(workers.1)),
-            facts,
-            column,
-        );
+        table.fill_sent(&found.matched_tenants, blocks, workers, facts, column);
         next(column, decided);
         decided.as_ref().and_then(&address)
     });
@@ -5683,7 +5764,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         let prefill_pred = prefill_hashes.as_deref();
         let fill = |table: Option<&Table>, list: Option<SideList<'_>>, c: &mut Column, (p, q)| {
             let (rows, table) = (list?.workers.len(), table?);
-            with_buffers(|b| table.fill(listed, p, (true, FillNote::Masked(q)), b, c, rows))
+            with_buffers(|b| table.fill(listed, p, (true, q), b, c, rows))
         };
         let (p, d) = ((prefill_pred, places), (None, Eligible::All));
         let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column, p);
@@ -5810,7 +5891,7 @@ pub(super) fn decide_by_columns<'a, 'p, S>(
                 prefill_hashes = table
                     .prefill_key(facts, &token_key)
                     .map(|key| table.prefill_hashes(&key, facts));
-                let (pred, side) = (prefill_hashes.as_deref(), (true, FillNote::Masked(places)));
+                let (pred, side) = (prefill_hashes.as_deref(), (true, places));
                 with_buffers(|b| {
                     table.fill(facts, pred, side, b, prefill_column, list.workers.len())
                 })
@@ -5918,20 +5999,32 @@ thread_local! {
     static COLUMN_DEEPEST: Cell<Option<NotedColumn>> = const { Cell::new(None) };
 }
 
-fn with_noted_column<R>(next: Option<NotedColumn>, f: impl FnOnce() -> R) -> R {
-    if next.is_none() && !COLUMN_SET.with(Cell::get) {
-        return f();
-    }
-    struct Guard(Option<NotedColumn>, bool);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            COLUMN_DEEPEST.with(|cell| cell.set(self.0));
-            COLUMN_SET.with(|flag| flag.set(self.1));
-        }
-    }
+#[cold]
+#[inline(never)]
+fn swap_noted_cold(next: Option<NotedColumn>) -> (Option<NotedColumn>, bool) {
     let was_set = COLUMN_SET.with(|flag| flag.replace(next.is_some()));
     let prev = COLUMN_DEEPEST.with(|cell| cell.replace(next));
-    let _guard = Guard(prev, was_set);
+    (prev, was_set)
+}
+
+#[cold]
+#[inline(never)]
+fn restore_noted_cold(prev: Option<NotedColumn>, was_set: bool) {
+    COLUMN_DEEPEST.with(|cell| cell.set(prev));
+    COLUMN_SET.with(|flag| flag.set(was_set));
+}
+
+fn with_noted_column<R>(next: Option<NotedColumn>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<(Option<NotedColumn>, bool)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some((prev, was_set)) = self.0 {
+                restore_noted_cold(prev, was_set);
+            }
+        }
+    }
+    let saved = (next.is_some() || COLUMN_SET.with(Cell::get)).then(|| swap_noted_cold(next));
+    let _guard = Guard(saved);
     f()
 }
 
@@ -6228,7 +6321,8 @@ impl Table {
         clippy::too_many_arguments,
         reason = "the list, the request's facts and its places, the buffers, its entry in each tree and the target its caller takes, its hashes where its making left them out, the pass's test of a holder, the decision's instant, and the decision"
     )]
-    fn decide<'p, 'h, 'r, A: Again>(
+    #[inline(always)]
+    fn decide_inner<'p, 'h, 'r, const FILTERED: bool, A: Again>(
         &self,
         workers: &[Arc<dyn Worker>],
         facts: &mut RequestFacts<'_>,
@@ -6254,22 +6348,25 @@ impl Table {
                 if let Some((sent, key)) = self.column_key(token_key) {
                     let decide = |facts: &mut RequestFacts<'_>| decide(facts, false);
                     let tree = (sent, &key);
-                    return self.decide_by_column_in_tree(
-                        tree,
-                        workers,
-                        facts,
-                        places,
-                        column_filter,
-                        buffers,
-                        sends_to,
-                        decide,
-                    );
+                    return if let (true, Some(filter)) = (FILTERED, column_filter) {
+                        self.decide_by_column_in_tree_filtered(
+                            tree, workers, facts, places, filter, buffers, sends_to, decide,
+                        )
+                    } else {
+                        self.decide_by_column_in_tree(
+                            tree, workers, facts, buffers, sends_to, decide,
+                        )
+                    };
                 }
             }
             let whole = hashed().map(|hashes| hashes.over(facts));
             let facts = whole.as_ref().unwrap_or(facts);
             let decide = |facts: &mut RequestFacts<'_>| decide(facts, false);
-            return self.decide_by_column(facts, places, column_filter, buffers, sends_to, decide);
+            return if let (true, Some(filter)) = (FILTERED, column_filter) {
+                self.decide_by_column_filtered(facts, places, filter, buffers, sends_to, decide)
+            } else {
+                self.decide_by_column(facts, buffers, sends_to, decide)
+            };
         }
         if let Some(placed) = self.placed.as_ref() {
             let lent = token_key(1).map(|key| (placed, key));
@@ -6654,6 +6751,31 @@ impl Table {
     fn decide_by_column(
         &self,
         facts: &RequestFacts<'_>,
+        buffers: &mut Buffers,
+        sends_to: impl Fn(&Target) -> bool,
+        decide: impl FnOnce(&mut RequestFacts<'_>) -> Decision,
+    ) -> Decision {
+        self.decide_by_column_inner::<false>(facts, None, None, buffers, sends_to, decide)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decide_by_column_filtered(
+        &self,
+        facts: &RequestFacts<'_>,
+        places: Option<&[u32]>,
+        filter: &ColumnFilter<'_>,
+        buffers: &mut Buffers,
+        sends_to: impl Fn(&Target) -> bool,
+        decide: impl FnOnce(&mut RequestFacts<'_>) -> Decision,
+    ) -> Decision {
+        self.decide_by_column_inner::<true>(facts, places, Some(filter), buffers, sends_to, decide)
+    }
+
+    #[inline(always)]
+    fn decide_by_column_inner<const FILTERED: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
         places: Option<&[u32]>,
         column_filter: Option<&ColumnFilter<'_>>,
         buffers: &mut Buffers,
@@ -6662,32 +6784,28 @@ impl Table {
     ) -> Decision {
         let mut column = mem::take(&mut buffers.column);
         let n = self.column.len();
-        let read = self.fill(
-            facts,
-            None,
-            (false, FillNote::Direct(column_filter)),
-            buffers,
-            &mut column,
-            n,
-        );
+        let read = if let (true, Some(filter)) = (FILTERED, column_filter) {
+            self.fill_direct(facts, filter, buffers, &mut column, n)
+        } else {
+            self.fill(facts, None, (false, Eligible::All), buffers, &mut column, n)
+        };
         let rows = column.rows();
-        let mut decision = match column_filter {
-            None => decide(&mut RequestFacts {
+        let mut decision = if let (true, Some(filter)) = (FILTERED, column_filter) {
+            let entry = NotedColumn {
+                key: noted_key(rows, places, filter.excluded),
+                blocks: column.deepest(),
+            };
+            with_noted_column(Some(entry), || {
+                decide(&mut RequestFacts {
+                    affinity: rows,
+                    ..*facts
+                })
+            })
+        } else {
+            decide(&mut RequestFacts {
                 affinity: rows,
                 ..*facts
-            }),
-            Some(filter) => {
-                let entry = NotedColumn {
-                    key: noted_key(rows, places, filter.excluded),
-                    blocks: column.deepest(),
-                };
-                with_noted_column(Some(entry), || {
-                    decide(&mut RequestFacts {
-                        affinity: rows,
-                        ..*facts
-                    })
-                })
-            }
+            })
         };
         if self.states {
             state(
@@ -6723,11 +6841,62 @@ impl Table {
     }
 
     #[inline(never)]
+    fn decide_by_column_in_tree(
+        &self,
+        (sent, key): (&TokenTree, &TokenKey<'_>),
+        workers: &[Arc<dyn Worker>],
+        facts: &RequestFacts<'_>,
+        buffers: &mut Buffers,
+        sends_to: impl Fn(&Target) -> bool,
+        decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+    ) -> Decision {
+        self.decide_by_column_in_tree_inner::<false>(
+            (sent, key),
+            workers,
+            facts,
+            None,
+            None,
+            buffers,
+            sends_to,
+            decide,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
         reason = "tree walk, workers, facts, column eligibility filter, buffers, send check, and decision callback"
     )]
-    fn decide_by_column_in_tree(
+    fn decide_by_column_in_tree_filtered(
+        &self,
+        (sent, key): (&TokenTree, &TokenKey<'_>),
+        workers: &[Arc<dyn Worker>],
+        facts: &RequestFacts<'_>,
+        places: Option<&[u32]>,
+        filter: &ColumnFilter<'_>,
+        buffers: &mut Buffers,
+        sends_to: impl Fn(&Target) -> bool,
+        decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+    ) -> Decision {
+        self.decide_by_column_in_tree_inner::<true>(
+            (sent, key),
+            workers,
+            facts,
+            places,
+            Some(filter),
+            buffers,
+            sends_to,
+            decide,
+        )
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared monomorphized tree column walk separating unfiltered from filtered tracking"
+    )]
+    fn decide_by_column_in_tree_inner<const FILTERED: bool>(
         &self,
         (sent, key): (&TokenTree, &TokenKey<'_>),
         workers: &[Arc<dyn Worker>],
@@ -6741,23 +6910,22 @@ impl Table {
         let mut column = mem::take(&mut buffers.column);
         let mut over = |column: &Column| {
             let rows = column.rows();
-            let mut decision = match column_filter {
-                None => decide(&mut RequestFacts {
+            let mut decision = if let (true, Some(filter)) = (FILTERED, column_filter) {
+                let entry = NotedColumn {
+                    key: noted_key(rows, places, filter.excluded),
+                    blocks: column.deepest(),
+                };
+                with_noted_column(Some(entry), || {
+                    decide(&mut RequestFacts {
+                        affinity: rows,
+                        ..*facts
+                    })
+                })
+            } else {
+                decide(&mut RequestFacts {
                     affinity: rows,
                     ..*facts
-                }),
-                Some(filter) => {
-                    let entry = NotedColumn {
-                        key: noted_key(rows, places, filter.excluded),
-                        blocks: column.deepest(),
-                    };
-                    with_noted_column(Some(entry), || {
-                        decide(&mut RequestFacts {
-                            affinity: rows,
-                            ..*facts
-                        })
-                    })
-                }
+                })
             };
             if self.states {
                 state(
@@ -6770,16 +6938,31 @@ impl Table {
             decision
         };
         let mut decided = None;
-        let w = (workers, FillNote::Direct(column_filter));
+        let w = (workers, Eligible::All);
         sent.match_and_insert_with(&key.tokens, |found| {
             let (matched, _) = tokens_behind(sent, key, found);
             let blocks = self.blocks_of(matched, facts);
-            self.fill_sent(&found.matched_tenants, blocks, w, facts, &mut column);
+            if let (true, Some(filter)) = (FILTERED, column_filter) {
+                self.fill_sent_direct(
+                    &found.matched_tenants,
+                    blocks,
+                    workers,
+                    filter,
+                    facts,
+                    &mut column,
+                );
+            } else {
+                self.fill_sent(&found.matched_tenants, blocks, w, facts, &mut column);
+            }
             let decision = decided.insert(over(&column));
             sent_address(workers, decision, &sends_to)
         });
         let decision = decided.unwrap_or_else(|| {
-            self.fill_sent(&[], 0, w, facts, &mut column);
+            if let (true, Some(filter)) = (FILTERED, column_filter) {
+                self.fill_sent_direct(&[], 0, workers, filter, facts, &mut column);
+            } else {
+                self.fill_sent(&[], 0, w, facts, &mut column);
+            }
             over(&column)
         });
         buffers.column = column;

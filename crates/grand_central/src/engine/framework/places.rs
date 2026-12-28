@@ -92,7 +92,7 @@ pub(super) fn rows<'a>(
             candidates,
         },
         (places, Some(excluded)) => {
-            debug_assert_exclusions(Some(*excluded));
+            debug_assert_exclusions(Some(excluded));
             let (all, places): (Range<u32>, &[u32]) = match places {
                 None => (0..candidates.len() as u32, &[]),
                 Some(places) => (0..0, places),
@@ -125,43 +125,37 @@ pub(super) fn held<'a>(
 
 #[inline]
 pub(super) fn open(kept: &mut Vec<u32>, candidates: &[Candidate], cx: &Constraints<'_>) {
-    match (cx.places, cx.hard_excluded) {
-        (None, None) => kept.extend(0..candidates.len() as u32),
-        (None, Some(excluded)) => open_unexcluded(kept, candidates, *excluded),
-        (Some(places), excluded) => among(kept, candidates, places, excluded.copied()),
+    if cx.is_restricted() {
+        open_restricted(kept, candidates, cx);
+    } else {
+        kept.extend(0..candidates.len() as u32);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn open_unexcluded(kept: &mut Vec<u32>, candidates: &[Candidate], excluded: HardExclusions<'_>) {
-    debug_assert_exclusions(Some(excluded));
-    kept.extend(
-        (0_u32..)
-            .zip(candidates)
-            .filter_map(|(at, c)| excluded.admits(at, c.engine).then_some(at)),
-    );
-}
-
-#[cold]
-#[inline(never)]
-fn among(
-    kept: &mut Vec<u32>,
-    candidates: &[Candidate],
-    places: &[u32],
-    excluded: Option<HardExclusions<'_>>,
-) {
-    debug_assert_ascending(places);
-    debug_assert_exclusions(excluded);
-    kept.extend(places.iter().copied().filter(|&at| {
-        candidates
-            .get(at as usize)
-            .is_some_and(|c| excluded.is_none_or(|ex| ex.admits(at, c.engine)))
-    }));
+fn open_restricted(kept: &mut Vec<u32>, candidates: &[Candidate], cx: &Constraints<'_>) {
+    debug_assert_exclusions(cx.hard_excluded);
+    match (cx.places, cx.hard_excluded) {
+        (None, Some(excluded)) => kept.extend(
+            (0_u32..)
+                .zip(candidates)
+                .filter_map(|(at, c)| excluded.admits(at, c.engine).then_some(at)),
+        ),
+        (Some(places), excluded) => {
+            debug_assert_ascending(places);
+            kept.extend(places.iter().copied().filter(|&at| {
+                candidates
+                    .get(at as usize)
+                    .is_some_and(|c| excluded.is_none_or(|ex| ex.admits(at, c.engine)))
+            }));
+        }
+        (None, None) => kept.extend(0..candidates.len() as u32),
+    }
 }
 
 #[inline]
-fn debug_assert_exclusions(excluded: Option<HardExclusions<'_>>) {
+fn debug_assert_exclusions(excluded: Option<&HardExclusions<'_>>) {
     if let Some(ex) = excluded {
         debug_assert_ascending(ex.places);
         debug_assert_ascending(ex.engines);

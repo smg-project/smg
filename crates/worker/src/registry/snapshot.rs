@@ -557,10 +557,24 @@ impl<'a> NativeRealtimeView<'a> {
         self.0.workers.as_ref()
     }
 
+    /// Borrowed `Arc` slice of indexed regular gRPC workers eligible for this view (O(1)).
+    #[inline]
+    #[must_use]
+    pub fn workers_arc(self) -> &'a Workers {
+        &self.0.workers
+    }
+
     /// URL-fingerprint member index covering [`Self::workers`].
     #[must_use]
     pub fn member_index(self) -> Option<&'a PoolMemberIndex> {
         self.0.member_index.as_deref()
+    }
+
+    /// Borrowed `Arc` handle to the URL-fingerprint member index covering [`Self::workers`].
+    #[inline]
+    #[must_use]
+    pub fn member_index_arc(self) -> Option<&'a Arc<PoolMemberIndex>> {
+        self.0.member_index.as_ref()
     }
 
     /// Count of distinct worker entries in this view (O(1)).

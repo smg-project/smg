@@ -2489,11 +2489,11 @@ fn probe_cursor_stalled_lift_and_incremental_engine_exclusions() {
     for host in 0..4_usize {
         assert!(excl.insert_listener(format!("grpc://dp-{host}:50051")));
     }
-    excl.ensure_engine_ids(&routing, RoutingPool::GrpcPipelineRegular);
+    excl.ensure_engine_ids(&routing, RoutingPool::GrpcPipelineRegular, None);
     assert_eq!(excl.cached_engine_ids.len(), 4);
     assert_eq!(excl.engine_listener_count, 4);
     assert!(excl.insert_listener("grpc://dp-4:50051".to_owned()));
-    excl.ensure_engine_ids(&routing, RoutingPool::GrpcPipelineRegular);
+    excl.ensure_engine_ids(&routing, RoutingPool::GrpcPipelineRegular, None);
     assert_eq!(excl.cached_engine_ids.len(), 5);
     assert_eq!(excl.engine_listener_count, 5);
     let ranks0 = routing.ranks_at(RoutingPool::GrpcPipelineRegular, "grpc://dp-0:50051");
@@ -2893,6 +2893,22 @@ async fn embedded_round_robin_uses_indexed_demand_and_enforces_hard_exclusions()
     .expect("valid spec");
     policies.set_engine(engine_under(&workers, &spec));
 
+    // Ordinary pool `lent` must keep `native_realtime == false` so runtime demand kinds do not
+    // split; `lent_native_realtime` exposes strictly the 40 native workers for bounded draws.
+    let snap = workers.generation(MODEL);
+    let regular = snap.lent(RoutingPool::GrpcPipelineRegular);
+    assert_eq!(regular.workers.len(), 41);
+    assert!(regular
+        .facts
+        .is_none_or(|facts| facts.iter().all(|f| !f.demands.support.native_realtime)));
+    let native_list = snap.lent_native_realtime(MODEL).expect("native list");
+    assert_eq!(native_list.workers.len(), 40);
+    assert!(native_list
+        .facts
+        .expect("native facts")
+        .iter()
+        .all(|f| f.demands.support.native_realtime));
+
     let excluded = [native[0].url().to_owned()];
     let _hold_first = placer
         .tracker
@@ -2927,4 +2943,69 @@ async fn embedded_round_robin_uses_indexed_demand_and_enforces_hard_exclusions()
         exhausted,
         Err(RealtimePlacementError::CapacityExhausted { .. })
     ));
+}
+
+#[tokio::test]
+async fn embedded_target_worker_header_skips_excluded_and_full_listeners() {
+    let (workers, policies, placer) = make_placer();
+    let _plain = register(
+        &workers,
+        BasicWorkerBuilder::new("grpc://tgt-plain:50080")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_health_check()),
+    );
+    let a = register(&workers, native_worker("grpc://tgt-a:50081", 1));
+    let b = register(&workers, native_worker("grpc://tgt-b:50082", 1));
+    let mut spec = PolicySpec::preset("consistent_hashing").expect("preset");
+    spec.generation = 1;
+    policies.set_engine(engine_under(&workers, &spec));
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-smg-target-worker", HeaderValue::from_static("0"));
+    let first = placer
+        .place(&RealtimePlacementRequest {
+            headers: Some(&headers),
+            setup_timeout: Duration::ZERO,
+            ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+        })
+        .await
+        .expect("first target");
+    let (first_url, other_url, first_worker) = if first.worker.url() == a.url() {
+        (a.url().to_owned(), b.url().to_owned(), Arc::clone(&a))
+    } else {
+        (b.url().to_owned(), a.url().to_owned(), Arc::clone(&b))
+    };
+    drop(first);
+
+    // Caller exact-URL exclusion must be skipped when counting target index 0.
+    let excluded = [first_url];
+    let picked = placer
+        .place(&RealtimePlacementRequest {
+            headers: Some(&headers),
+            exclude_workers: &excluded,
+            setup_timeout: Duration::ZERO,
+            ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+        })
+        .await
+        .expect("skip excluded target");
+    assert_eq!(picked.worker.url(), other_url);
+    drop(picked);
+
+    // Full listener excluded via `tried_engines` on retry must also be skipped when counting 0.
+    let _hold = placer
+        .tracker
+        .try_reserve_pending(first_worker.as_ref(), 1)
+        .expect("occupy first");
+    let picked = placer
+        .place(&RealtimePlacementRequest {
+            headers: Some(&headers),
+            setup_timeout: Duration::ZERO,
+            ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+        })
+        .await
+        .expect("skip full target");
+    assert_eq!(picked.worker.url(), other_url);
 }

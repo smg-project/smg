@@ -1639,4 +1639,41 @@ fn stale_tried_engines_at_attempt_zero_takes_no_round_robin_turn() {
         .map(|i| workers[(start + i) % workers.len()])
         .collect();
     assert_eq!(firsts, expected);
+
+    // Exact native retries with identical surviving workers share one round-robin rotation even
+    // when one carries an extra departed or duplicate worker ID in `tried`.
+    let mut run_exact = |tried: Vec<u64>| {
+        let mut frame = frame_for(BOOKED, seq, u64::from(seq));
+        seq += 1;
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.attempt = 1;
+        facts.tried = tried;
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("t")
+                .id
+        })
+    };
+    let base_tried = vec![workers[9].0, workers[10].0, workers[11].0];
+    let mut with_departed = base_tried.clone();
+    with_departed.push(workers[9].0);
+    with_departed.push(0xDEAD_BEEF_CAFE_0002);
+    let pick_a = run_exact(base_tried);
+    let pick_b = run_exact(with_departed);
+    assert_ne!(
+        pick_a, pick_b,
+        "departed or duplicate exact IDs must not split round-robin retry rotation"
+    );
 }

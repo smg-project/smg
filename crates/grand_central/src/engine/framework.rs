@@ -4580,7 +4580,7 @@ fn hard_retry_turn_key(
     key.write_u64(stalled.sum);
     let (mut excl_count, mut excl_xor, mut excl_sum) = (0usize, 0u64, 0u64);
     if tests.is_none_or(RowTests::tests_tried) {
-        for &id in cx.excluded.iter().chain(facts.tried) {
+        for &id in cx.excluded {
             let mixed = id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
             excl_count += 1;
             excl_xor ^= mixed;
@@ -8524,40 +8524,54 @@ impl Engine {
         self.reads_as::<true>(model, phase)
     }
 
-    /// Whether any profile reachable on this post-override deciding engine for `(model, phase)` is
-    /// a catalog `round-robin` picker applying `Healthy` filtering (and thus consuming
-    /// `HardExclusions::stalled_digest`).
     #[cfg(feature = "in-process")]
-    pub(crate) fn needs_hard_retry_digest(&self, model: &str, phase: Phase) -> bool {
+    fn profile_needs_hard_retry_digest(&self, at: usize) -> bool {
+        self.set_turns.get(at).copied().unwrap_or(false)
+            && self
+                .row_tests
+                .get(at)
+                .copied()
+                .flatten()
+                .is_none_or(RowTests::has_healthy)
+    }
+
+    #[cfg(feature = "in-process")]
+    fn entry_needs_hard_retry_digest(&self, entry: &Entry, phase: Phase) -> bool {
+        profile_index(&entry.binding, phase)
+            .is_some_and(|i| self.profile_needs_hard_retry_digest(usize::from(i)))
+            || shadow_index(&entry.binding, phase)
+                .is_some_and(|i| self.profile_needs_hard_retry_digest(usize::from(i)))
+            || entry
+                .canary
+                .as_ref()
+                .is_some_and(|canary| self.profile_needs_hard_retry_digest(canary.at()))
+    }
+
+    /// Whether the profile matched on this post-override deciding engine for `(model, phase)` (or
+    /// `find()` when request-matched bindings exist) is a catalog `round-robin` picker applying
+    /// `Healthy` filtering (and thus consuming `HardExclusions::stalled_digest`).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn needs_hard_retry_digest_matching(
+        &self,
+        model: &str,
+        phase: Phase,
+        find: impl FnOnce() -> Option<u32>,
+    ) -> bool {
         if !self.turns_a_set {
             return false;
         }
-        let profile_uses = |at: usize| {
-            self.set_turns.get(at).copied().unwrap_or(false)
-                && self
-                    .row_tests
-                    .get(at)
-                    .copied()
-                    .flatten()
-                    .is_none_or(RowTests::has_healthy)
-        };
         if phase != Phase::Single {
-            return (0..self.set_turns.len()).any(profile_uses);
+            return (0..self.set_turns.len()).any(|at| self.profile_needs_hard_retry_digest(at));
         }
-        let entry_uses = |entry: &Entry| {
-            profile_index(&entry.binding, phase).is_some_and(|i| profile_uses(usize::from(i)))
-                || shadow_index(&entry.binding, phase).is_some_and(|i| profile_uses(usize::from(i)))
-                || entry
-                    .canary
-                    .as_ref()
-                    .is_some_and(|canary| profile_uses(canary.at()))
-        };
-        match self.resolve(model, phase) {
-            Some((entry, _, _)) => entry_uses(entry),
-            None => self
-                .takers(model, phase)
-                .into_iter()
-                .any(|(entry, _)| entry_uses(entry)),
+        match self.binding_position(model, phase) {
+            Some(at) => self
+                .bindings
+                .get(at as usize)
+                .is_some_and(|entry| self.entry_needs_hard_retry_digest(entry, phase)),
+            None if self.matches_requests() => find()
+                .and_then(|at| self.bindings.get(at as usize))
+                .is_some_and(|entry| self.entry_needs_hard_retry_digest(entry, phase)),
+            None => false,
         }
     }
 

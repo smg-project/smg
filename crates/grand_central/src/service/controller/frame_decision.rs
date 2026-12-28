@@ -387,20 +387,27 @@ fn decide_at(
             let list = (reach, records);
             let has_native_exclusions = frame.native_realtime()
                 && (!frame.tried().is_empty() || !frame.tried_engines().is_empty());
-            let track_stalled =
-                if has_native_exclusions && spec.engine().needs_hard_retry_digest(model, phase) {
-                    let place_engines = records.place_engines();
-                    if !frame.tried_engines().is_empty() && !place_engines.is_empty() {
-                        Some(StalledTrack::ByEngine {
-                            place_engines,
-                            by_engine: stalled_by_engine,
-                        })
-                    } else {
-                        Some(StalledTrack::TotalOnly)
-                    }
+            let needs_digest = has_native_exclusions
+                && spec
+                    .engine()
+                    .needs_hard_retry_digest_matching(model, phase, || {
+                        let mut facts = frame.facts(&read, 0, 0);
+                        facts.held_tokens = already_estimated.unwrap_or(0);
+                        spec.engine().binding_position_of(&facts, phase)
+                    });
+            let track_stalled = if needs_digest {
+                let place_engines = records.place_engines();
+                if !frame.tried_engines().is_empty() && !place_engines.is_empty() {
+                    Some(StalledTrack::ByEngine {
+                        place_engines,
+                        by_engine: stalled_by_engine,
+                    })
                 } else {
-                    None
-                };
+                    Some(StalledTrack::TotalOnly)
+                }
+            } else {
+                None
+            };
             let (projected, stalled_digest) =
                 taken_of_digest(places, joins, leaving, list, asking, vetoes, track_stalled);
             let decided = match projected {

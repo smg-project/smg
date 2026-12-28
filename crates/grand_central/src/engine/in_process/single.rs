@@ -896,12 +896,12 @@ pub(super) fn decide_pin(
     let cx = &request.constraints;
     if cx.subset_hint.is_some()
         || cx.is_restricted()
+        || request.facts.session_key.is_none()
+        || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()))
         || (cx.demands.native_realtime
             && (!request.facts.tried.is_empty()
                 || request.facts.attempt != 0
                 || late.is_some_and(|m| !m.request.tried_engines.is_empty())))
-        || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()))
-        || request.facts.session_key.is_none()
     {
         return None;
     }
@@ -1148,27 +1148,46 @@ fn looked_up<A: overlap::Again>(
         },
         room,
     );
-    let column_filter = tracks_deepest.then(|| overlap::ColumnFilter {
-        eligible: overlap::Eligible::from_places(cx.places, records),
-        excluded: cx.hard_excluded.map(|hard| (hard, records.fixed())),
-    });
-    let decision = overlap::decide_hashed_lent::<A>(
-        &own.affinity,
-        members.affinity().of_rows(rows, spec),
-        spec,
-        workers,
-        records.ids(),
-        facts,
-        cx.places,
-        column_filter.as_ref(),
-        |page| maker.token_key(page),
-        || maker.text_key(),
-        |target, _| maker.sends_to(target),
-        || late?.hashed_whole(spec),
-        &hand,
-        || now,
-        decide,
-    );
+    let decision = if tracks_deepest {
+        let column_filter = overlap::ColumnFilter {
+            eligible: overlap::Eligible::from_places(cx.places, records),
+            excluded: cx.hard_excluded.map(|hard| (hard, records.fixed())),
+        };
+        overlap::decide_hashed_lent_filtered::<A>(
+            &own.affinity,
+            members.affinity().of_rows(rows, spec),
+            spec,
+            workers,
+            records.ids(),
+            facts,
+            cx.places,
+            &column_filter,
+            |page| maker.token_key(page),
+            || maker.text_key(),
+            |target, _| maker.sends_to(target),
+            || late?.hashed_whole(spec),
+            &hand,
+            || now,
+            decide,
+        )
+    } else {
+        overlap::decide_hashed_lent::<A>(
+            &own.affinity,
+            members.affinity().of_rows(rows, spec),
+            spec,
+            workers,
+            records.ids(),
+            facts,
+            cx.places,
+            |page| maker.token_key(page),
+            || maker.text_key(),
+            |target, _| maker.sends_to(target),
+            || late?.hashed_whole(spec),
+            &hand,
+            || now,
+            decide,
+        )
+    };
     if let Some(kept) = kept {
         *kept = hand.took();
     }
