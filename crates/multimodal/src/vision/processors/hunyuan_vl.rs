@@ -972,6 +972,20 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         let ptr = seeded.as_ptr();
         WIRE_POOL.recycle(seeded);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let Cow::Owned(live) = with_pool(&WIRE_POOL, || {
+                on_caller(|| proc.patch_pixels(&img, (32, 32)))
+            }) else {
+                panic!("expected owned resized frame");
+            };
+            assert_eq!(
+                live.as_rgb8().expect("rgb8").as_raw().as_ptr(),
+                ptr,
+                "live resized frame must own the seeded pooled buffer before recycling"
+            );
+            with_pool(&WIRE_POOL, || buffer_pool::recycle_image(live));
+        }
         let seeded_wire = vec![0xA5_u8; wire_cap];
         let wire_ptr = seeded_wire.as_ptr();
         WIRE_POOL.recycle(seeded_wire);
