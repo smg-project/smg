@@ -42,7 +42,7 @@ async fn a_batch_of_ranks_queues_one_load_for_each_model_and_template() {
         rank(0, same()),
         rank(1, same()),
         rank(2, same()),
-        rank(3, vec![card("a", "other.jinja")]),
+        rank(3, vec![card("a", "other.jinja"), card("b", "a.jinja")]),
     ]);
     SubmitTokenizerJobStep
         .execute(&mut WorkflowContext::new(WorkflowInstanceId::new(), data))
