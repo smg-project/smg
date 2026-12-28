@@ -182,17 +182,20 @@ fn a_standby_warns_once_of_each_broken_state_of_its_file_until_it_passes() {
     settles(&mut file);
     assert_eq!(faulted(&bed, &lines, NOT_READ), (1, false), "put right");
 
-    for (nth, broken) in [&b"{ no policy"[..], b"{ no policy at all"]
-        .into_iter()
-        .enumerate()
-    {
+    let unknown = LEAST_LOAD.replace("[healthy]", "[nowhere]");
+    let broken = [
+        &b"{ no policy"[..],
+        b"{ no policy at all",
+        unknown.as_bytes(),
+    ];
+    for (nth, broken) in broken.into_iter().enumerate() {
         replace(&bed.path, broken);
         settles(&mut file);
         assert_eq!(faulted(&bed, &lines, NOT_RUN), (nth + 1, true));
     }
     replace(&bed.path, LEAST_LOAD.as_bytes());
     settles(&mut file);
-    assert_eq!(faulted(&bed, &lines, NOT_RUN), (2, false), "put right");
+    assert_eq!(faulted(&bed, &lines, NOT_RUN), (3, false), "put right");
     assert_eq!(faulted(&bed, &lines, NOT_READ).0, 1);
     assert_eq!(fails(&mut file, NO_DESCRIPTOR), Look::Settling);
     fails_twice(&mut file, NO_DESCRIPTOR);
@@ -208,7 +211,7 @@ fn a_standby_warns_once_of_each_broken_state_of_its_file_until_it_passes() {
     replace(&bed.path, &with_line(LEAST_LOAD, 1));
     settles(&mut file);
     let of_its_line = faulted(&bed, &lines, NOT_RUN);
-    assert_eq!(of_its_line, (2, false), "refused for its line alone");
+    assert_eq!(of_its_line, (3, false), "refused for its line alone");
     assert_eq!(bed.rejected(), 0, "a standby refuses nothing");
 }
 
