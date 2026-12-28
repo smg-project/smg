@@ -351,6 +351,19 @@ fn a_refresh_writes_the_cards_under_the_publication_lock() {
 }
 
 #[test]
+fn a_wrapper_names_a_model_by_the_cards_it_shows() {
+    let wrapper = WritesCards {
+        inner: ready_worker("http://a:8000", "m"),
+        registry: None,
+        written_under_lock: parking_lot::Mutex::new(None),
+        on_models: parking_lot::Mutex::new(None),
+    };
+    wrapper.set_models(vec![ModelCard::new("n").with_alias("second")]);
+    assert_eq!(wrapper.canonical_model_id("second").as_deref(), Some("n"));
+    assert_eq!(wrapper.canonical_model_id("m"), None);
+}
+
+#[test]
 fn a_fleet_read_beside_its_flag_keeps_a_body_edit_published_between_them() {
     use std::{sync::mpsc, thread, time::Duration};
 
