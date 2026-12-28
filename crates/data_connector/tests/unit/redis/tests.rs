@@ -68,7 +68,7 @@ fn store_if_open_script_writes_an_existing_hash_without_a_status_and_refuses_a_m
         "if status == 'completed' or status == 'incomplete' or status == 'failed' or \
              status == 'cancelled' then return 'closed' end"
     ));
-    assert!(script.trim_end().ends_with("return 'stored'"));
+    assert!(script.trim_end().ends_with("return 'stored' .. refused"));
 }
 
 #[test]
@@ -78,16 +78,16 @@ fn store_if_open_script_writes_the_output_item_keys_and_the_expiry_with_the_fiel
     for write in [
         "for i = 7, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end",
         "for k = 2, items do",
-        "if ARGV[5] == '' then redis.call('SET', KEYS[k], ARGV[4]) \
-             else redis.call('SETEX', KEYS[k], ARGV[5], ARGV[4]) end",
-        "if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[5]) end",
+        "if ARGV[5] == '' then aid('SET', KEYS[k], ARGV[4]) \
+             else aid('SETEX', KEYS[k], ARGV[5], ARGV[4]) end",
+        "if ARGV[5] ~= '' then aid('EXPIRE', KEYS[1], ARGV[5]) end",
     ] {
         let at = script
             .find(write)
             .unwrap_or_else(|| panic!("the script writes: {write}"));
         assert!(at > check, "written after the status check: {write}");
     }
-    assert!(script.trim_end().ends_with("return 'stored'"));
+    assert!(script.trim_end().ends_with("return 'stored' .. refused"));
 }
 
 #[test]
@@ -121,15 +121,17 @@ end";
             let first = script.find(write).expect("a write of the script");
             assert!(check < first, "the check runs before any write: {write}");
         }
-        let at = |call: &str| script.find(call).expect("a write of the script");
-        assert_eq!(
-            at("'EXPIRE', KEYS[1]") < at("'HSET'"),
-            checks_status,
-            "only a hash that exists already takes its expiry before the object: {script}"
-        );
-        assert!(at("'HSET'") < at("'SETEX'"), "no item key goes first");
+        let order = ["'HSET'", "'SETEX'", "'EXPIRE', KEYS[1]"]
+            .map(|write| script.find(write).expect("a write of the script"));
+        assert!(order.is_sorted(), "the object goes first: {script}");
         assert_eq!(script.contains("return 'closed'"), checks_status);
-        assert!(script.trim_end().ends_with("return 'stored'"));
+        let (soft, end) = if checks_status {
+            (true, "return 'stored' .. refused")
+        } else {
+            (false, "return 'stored'")
+        };
+        assert_eq!(script.contains("redis.pcall"), soft, "{script}");
+        assert!(script.trim_end().ends_with(end));
     }
 }
 
@@ -1819,7 +1821,7 @@ struct FakeRedisState {
     fail_key: Option<String>,
     fail_key_once: Option<(String, String)>,
     fail_key_after_load: Option<(String, String)>,
-    refuse: Option<&'static str>,
+    refuse: &'static [&'static str],
 }
 
 impl FakeRedisState {
@@ -1854,46 +1856,90 @@ impl FakeRedisState {
         }
     }
 
-    /// The store script without its tenant check and identifier entry, its writes in its order.
-    fn run_store_if_open(&mut self, keys: &[String], argv: &[String]) -> &'static str {
+    /// The store script without its tenant check and identifier entry. The order of its writes and
+    /// whether a refused one ends the run are read from its text.
+    fn run_store_if_open(&mut self, keys: &[String], argv: &[String]) -> String {
         assert_eq!(argv[5], "", "no index takes the expiry of the record");
         let Some(raw) = self.hashes.get(&keys[0]) else {
-            return "+missing";
+            return "+missing".into();
         };
         let raw: Value = serde_json::from_str(raw).unwrap();
         let status = raw["status"].as_str().unwrap_or("");
         if TERMINAL_RESPONSE_STATUSES.contains(&status) {
-            return "+closed";
+            return "+closed".into();
+        }
+        let seconds = argv[4].parse::<i64>().ok();
+        let mut writes = vec![("HSET", "'HSET', KEYS[1]")];
+        if keys.len() > 1 {
+            writes.push(match seconds {
+                Some(_) => ("SETEX", "'SETEX', KEYS[k]"),
+                None => ("SET", "'SET', KEYS[k]"),
+            });
+        }
+        if seconds.is_some() {
+            writes.push(("EXPIRE", "'EXPIRE', KEYS[1]"));
         }
         let script = store_if_open_script();
-        let mut steps = ["'EXPIRE', KEYS[1]", "'HSET'", "'SETEX'"].map(|call| script.find(call));
-        let [expiry, object, _] = steps;
-        steps.sort_unstable();
-        let seconds = argv[4].parse::<i64>().ok();
-        for step in steps {
-            let command = match seconds {
-                None if step == expiry => continue,
-                _ if step == expiry => "EXPIRE",
-                _ if step == object => "HSET",
-                _ if keys.len() == 1 => continue,
-                None => "SET",
-                Some(_) => "SETEX",
-            };
-            if self.refuse == Some(command) {
-                return "-NOPERM this user has no permissions to run the command";
+        writes.sort_by_key(|(_, call)| script.find(call).expect("a write of the script"));
+        let mut answer = "+stored".to_string();
+        for (command, call) in writes {
+            if self.refuse.contains(&command) {
+                if script.contains(&format!("redis.call({call}")) {
+                    return "-NOPERM User secret-user has no permissions".into();
+                }
+                answer = format!("{answer} {command}");
+                continue;
             }
             let pttl = seconds.map_or(-1, |seconds| seconds * 1000);
-            if step == expiry {
-                self.pttls.insert(keys[0].clone(), pttl);
-            } else if step == object {
-                self.hashes.insert(keys[0].clone(), argv[7].clone());
-            } else {
-                let items = keys[1..].iter().map(|key| (key.clone(), pttl));
-                self.pttls.extend(items);
+            match command {
+                "HSET" => {
+                    let mut fields = argv[6..].chunks(2);
+                    let object = fields.find(|field| field[0] == "raw_response").unwrap();
+                    self.hashes.insert(keys[0].clone(), object[1].clone());
+                }
+                "EXPIRE" => {
+                    self.pttls.insert(keys[0].clone(), pttl);
+                }
+                _ => {
+                    let items = keys[1..].iter().map(|key| (key.clone(), pttl));
+                    self.pttls.extend(items);
+                }
             }
         }
-        "+stored"
+        answer
     }
+}
+
+/// Keeps the warnings of the thread it is the default of.
+#[derive(Clone, Default)]
+struct Warnings(Arc<parking_lot::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = String::new();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                line.push_str(&format!("{field}={value:?} "));
+            },
+        );
+        self.0.lock().push(line);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 async fn read_resp_array<R: tokio::io::AsyncBufRead + Unpin>(
@@ -2150,83 +2196,118 @@ async fn a_closing_write_of_an_unstored_record_sets_its_window_though_its_answer
 }
 
 #[tokio::test]
-async fn a_refused_command_of_a_closing_write_leaves_no_item_key_without_its_object() {
+async fn only_a_refused_object_fails_a_write_over_an_open_record_and_changes_nothing() {
     const KEPT: i64 = 2_000_000_000;
-    for (refused, retention_days, answer, status, left) in [
-        ("EXPIRE", Some(30), "error", "in_progress", KEPT),
-        ("HSET", Some(30), "error", "in_progress", 600_000),
-        ("SETEX", Some(30), "error", "completed", 600_000),
-        ("HSET", None, "error", "in_progress", 600_000),
-        ("SETEX", None, "closed", "completed", 600_000),
-    ] {
-        let case = format!("{refused} refused, retention {retention_days:?}");
+    const FULL: i64 = 2_592_000_000;
+    const WINDOW: i64 = 600_000;
+    type Case = (
+        bool,
+        Option<u64>,
+        &'static [&'static str],
+        &'static str,
+        i64,
+        Option<i64>,
+    );
+    let cases: [Case; 14] = [
+        (true, Some(30), &["EXPIRE"], "EXPIRE", KEPT, Some(FULL)),
+        (false, Some(30), &["HSET"], "error", KEPT, None),
+        (false, None, &["HSET"], "error", -1, None),
+        (true, Some(30), &["HSET"], "error", KEPT, None),
+        (true, None, &["HSET"], "error", -1, None),
+        (false, Some(30), &["EXPIRE"], "EXPIRE", KEPT, Some(WINDOW)),
+        (false, None, &["EXPIRE"], "EXPIRE", -1, Some(WINDOW)),
+        (false, Some(30), &["SETEX"], "SETEX", WINDOW, None),
+        (false, None, &["SETEX"], "SETEX", WINDOW, None),
+        (true, Some(30), &["SETEX"], "SETEX", FULL, None),
+        (false, None, &["SET"], "", WINDOW, Some(WINDOW)),
+        (true, None, &["SET"], "SET", -1, None),
+        (
+            true,
+            Some(30),
+            &["SETEX", "EXPIRE"],
+            "SETEX EXPIRE",
+            KEPT,
+            None,
+        ),
+        (false, None, &["SETEX", "EXPIRE"], "SETEX EXPIRE", -1, None),
+    ];
+    for (store, retention_days, refuse, outcome, left, item_left) in cases {
+        let case = format!("store {store}, retention {retention_days:?}, {refuse:?} refused");
         let (url, state) = spawn_fake_redis().await;
         let storage = fake_redis_storage_keeping(url, retention_days);
         let id = ResponseId::from("resp_1");
-        let open = json!({"status": "in_progress", "store": false, "output": []});
+        let open = json!({"status": "in_progress", "store": store, "output": []});
         let standing = retention_days.map_or(-1, |_| KEPT);
         state.lock().put_response("resp_1", &open, standing);
-        state.lock().refuse = Some(refused);
-
-        let closed = json!({"status": "completed", "store": false, "output": [{"id": "rs_1"}]});
-        let first = storage
-            .update_response_object_if_open(&id, closed.clone())
-            .await;
-        let answered = match &first {
-            Err(ResponseStorageError::StorageError(_)) => "error",
-            Ok(ConditionalStore::Closed(_)) => "closed",
-            _ => "other",
+        state.lock().refuse = refuse;
+        let closed = json!({"status": "completed", "store": store,
+            "output": [{"id": "rs_1"}, {"id": "msg_1"}]});
+        let write = async || {
+            if store {
+                let mut response = StoredResponse::new(None);
+                response.id = id.clone();
+                response.raw_response = closed.clone();
+                storage.store_response_if_open(response).await
+            } else {
+                let object = closed.clone();
+                storage.update_response_object_if_open(&id, object).await
+            }
         };
-        assert_eq!(answered, answer, "{case}: {first:?}");
+
+        let warnings = Warnings::default();
+        let first = {
+            let _default = tracing::subscriber::set_default(warnings.clone());
+            write().await
+        };
+        let object: Value = serde_json::from_str(&state.lock().hashes["response:resp_1"]).unwrap();
+        if outcome == "error" {
+            assert!(
+                matches!(first, Err(ResponseStorageError::StorageError(_))),
+                "{case}: {first:?}"
+            );
+            assert_eq!(object, open, "{case}");
+        } else {
+            assert!(
+                matches!(first, Ok(ConditionalStore::Stored)),
+                "{case}: {first:?}"
+            );
+            assert_eq!(object, closed, "{case}");
+        }
         {
             let guard = state.lock();
-            let stored: Value = serde_json::from_str(&guard.hashes["response:resp_1"]).unwrap();
-            assert_eq!(stored["status"], status, "{case}");
             assert_eq!(guard.pttls["response:resp_1"], left, "{case}");
-            assert_eq!(guard.pttls.get("output_item:rs_1"), None, "{case}");
+            for key in ["output_item:rs_1", "output_item:msg_1"] {
+                assert_eq!(guard.pttls.get(key).copied(), item_left, "{case}: {key}");
+            }
         }
-
-        state.lock().refuse = None;
-        let retried = storage.update_response_object_if_open(&id, closed).await;
-        if status == "completed" {
+        let warnings = warnings.0.lock().clone();
+        if matches!(outcome, "" | "error") {
+            assert!(warnings.is_empty(), "{case}: {warnings:?}");
+        } else {
+            let [warning] = warnings.as_slice() else {
+                panic!("{case}: one warning for the write: {warnings:?}");
+            };
             assert!(
-                matches!(retried, Ok(ConditionalStore::Closed(_))),
-                "{case}: {retried:?}"
+                warning.contains("response_id=\"resp_1\"")
+                    && warning.contains(&format!("refused=\"{outcome}\"")),
+                "{case}: {warning}"
             );
-            continue;
+            assert!(!warning.contains("secret-user"), "{case}: {warning}");
         }
-        assert!(
-            matches!(retried, Ok(ConditionalStore::Stored)),
-            "{case}: {retried:?}"
-        );
-        for key in ["response:resp_1", "output_item:rs_1"] {
-            assert_eq!(state.lock().pttls[key], 600_000, "{case}: {key}");
+
+        state.lock().refuse = &[];
+        if outcome == "error" {
+            let second = write().await;
+            assert!(
+                matches!(second, Ok(ConditionalStore::Stored)),
+                "{case}: {second:?}"
+            );
+        } else if !store {
+            let window = Duration::from_secs(600);
+            storage.expire_response(&id, window).await.unwrap();
+            let left = state.lock().pttls["response:resp_1"];
+            assert_eq!(left, WINDOW, "{case}: the call after the close sets it");
         }
-    }
-}
-
-#[tokio::test]
-async fn an_unstored_record_closes_without_a_window_where_the_server_never_allows_an_expiry() {
-    let (url, state) = spawn_fake_redis().await;
-    let storage = fake_redis_storage_keeping(url, None);
-    let id = ResponseId::from("resp_1");
-    let open = json!({"status": "in_progress", "store": false, "output": []});
-    state.lock().put_response("resp_1", &open, -1);
-    state.lock().refuse = Some("EXPIRE");
-
-    let closed = json!({"status": "completed", "store": false, "output": [{"id": "rs_1"}]});
-    let stored = storage
-        .update_response_object_if_open(&id, closed.clone())
-        .await;
-    assert!(matches!(stored, Ok(ConditionalStore::Stored)), "{stored:?}");
-    assert_eq!(state.lock().hashes["response:resp_1"], closed.to_string());
-    storage
-        .expire_response(&id, Duration::from_secs(600))
-        .await
-        .unwrap();
-    for key in ["response:resp_1", "output_item:rs_1"] {
-        let left = state.lock().pttls[key];
-        assert_eq!(left, 600_000, "{key}: the call after the close sets it");
     }
 }
 
