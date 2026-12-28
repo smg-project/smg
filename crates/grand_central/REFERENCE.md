@@ -189,8 +189,9 @@ Each refusal that prints "is not in this build" has an item here.
   The families keep their pools' sizes, for such a model those that a binding of it places.
   The drawn family holds the request to its own labelled workers, or sheds it.
 
-- A binding's labels on two kinds of call at an SMG gateway, which read no binding by design.
-  They are a provider's request, and a call that the gateway sends to every worker or to the first healthy one.
+- A binding's labels on two kinds of call at an SMG gateway, by design.
+  A provider's request reads its binding for the rate limits of its `admission` alone.
+  A call that the gateway sends to every worker, or to the first healthy one, reads no binding.
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
 - A match by a request's estimated uncached tokens (`match.uncached_tokens`) under a host that states no estimate, and beside the things below.

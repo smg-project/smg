@@ -73,9 +73,21 @@ impl Worker {
             "the worker `{name}`: `tokenizer: remote` is not served on `--grpc-wire trtllm`: \
              that wire states no tokenizer path"
         );
+        ensure!(
+            self.provider != Some(None),
+            "the worker `{name}`: `provider` is null: write `openai`, or leave the key out"
+        );
+        let provider = self.is_provider();
         let unsupported = first_written([
             (self.ranks.is_some(), "`workers[].ranks`"),
-            (self.provider.is_some(), "`workers[].provider`"),
+            (
+                provider && !self.starts_later(),
+                "`workers[].provider` without `joins: later`",
+            ),
+            (
+                provider && (self.speaks_grpc() || self.is_disaggregated()),
+                "`workers[].provider` with `wire: grpc` or a `role`",
+            ),
         ]);
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word)).with_context(|| format!("the worker `{name}`"));
@@ -128,6 +140,10 @@ impl Worker {
 
     pub(crate) fn remote_tokenizer(&self) -> bool {
         self.tokenizer.flatten() == Some(TokenizerSource::Remote)
+    }
+
+    pub(crate) fn is_provider(&self) -> bool {
+        self.provider.flatten().is_some()
     }
 
     pub(crate) fn starts_later(&self) -> bool {

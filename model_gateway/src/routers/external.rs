@@ -19,15 +19,19 @@ use smg_external_router::{
     worker::{ExternalWorker, LoadHold, SelectWorkerRequest, WorkerSource, WorkerStats},
     ExternalContext, ExternalRouter, ExternalRouterSpec, RetryConfig,
 };
+use smg_grand_central::engine::InProcess;
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{
     common::{
-        placement::{CountAtSend, Placed},
+        placement::{self, CountAtSend, Placed},
         worker_selection::WorkerSelector,
     },
     grpc::utils::{error_reason_for_response, error_type_for_response, route_to_endpoint},
-    http::tenant_rate_limit::{self, TenantCharge},
+    http::{
+        tenant_rate_limit::{self, TenantCharge},
+        usage,
+    },
     inference_pool::{pool_unavailable, scope_of_extensions, scope_of_meta},
     RouterTrait,
 };
@@ -35,6 +39,7 @@ use crate::{
     app_context::AppContext,
     middleware::TenantRequestMeta,
     observability::metrics::{bool_to_static_str, metrics_labels, Metrics},
+    policies::PolicyRegistry,
     rate_limit::RateLimitManager,
     routers::common::snapshot::WorkerRegistry,
 };
@@ -249,6 +254,7 @@ pub struct ExternalRouterAdapter {
     inner: Arc<dyn ExternalRouter>,
     rate_limit_manager: Option<Arc<RateLimitManager>>,
     worker_registry: Arc<WorkerRegistry>,
+    policy_registry: Arc<PolicyRegistry>,
 }
 
 impl ExternalRouterAdapter {
@@ -263,6 +269,7 @@ impl ExternalRouterAdapter {
             inner,
             rate_limit_manager: ctx.rate_limit_manager.clone(),
             worker_registry: ctx.worker_registry.clone(),
+            policy_registry: ctx.policy_registry.clone(),
         }))
     }
 
@@ -272,6 +279,7 @@ impl ExternalRouterAdapter {
 
     async fn route_reserved<T, F, Fut>(
         &self,
+        headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
         request: T,
         route: &'static str,
@@ -305,17 +313,58 @@ impl ExternalRouterAdapter {
             model_id,
         )
         .await;
-        let response = match denial {
-            Some(denied) => {
+        // Every provider's router answers a streamed interaction with 501 and calls no provider.
+        let unserved = is_stream && route == "/v1/interactions";
+        let engine = self.policy_registry.engine();
+        let limiting = engine.filter(|engine| engine.limits_rates() && !unserved);
+        let response = match (denial, limiting) {
+            (Some(denied), _) => {
                 self.record_denied(requested_model, route, is_stream, &denied);
                 denied
             }
-            None => dispatch(request).await,
+            (None, Some(engine)) => {
+                let models = (requested_model, model_id);
+                let caller = (headers, tenant_meta);
+                Box::pin(self.route_charged(engine, caller, request, route, models, dispatch)).await
+            }
+            (None, None) => dispatch(request).await,
         };
         // A buffered answer is the provider's body, held whole already (the
         // router read it without a bound), so the re-read is unbounded.
         tenant_rate_limit::resolve(reservation.as_ref(), route, is_stream, response, usize::MAX)
             .await
+    }
+
+    /// The road under a spec that states a rate limit, apart from every other request's: a request
+    /// that no spec limits pays one check.
+    async fn route_charged<T, F, Fut>(
+        &self,
+        engine: &'static InProcess,
+        caller: (Option<&HeaderMap>, &TenantRequestMeta),
+        mut request: T,
+        route: &'static str,
+        (requested_model, model_id): (&str, &str),
+        dispatch: F,
+    ) -> Response
+    where
+        T: TenantCharge + Send,
+        F: FnOnce(T) -> Fut + Send,
+        Fut: Future<Output = Response> + Send,
+    {
+        let is_stream = request.is_stream();
+        let callers = self.policy_registry.callers();
+        match placement::charge_provider(engine, callers, caller, &request, model_id) {
+            Ok(Some(charge)) => {
+                let asked = request.ask_usage_frame();
+                let response = dispatch(request).await;
+                usage::correct_by_answer(charge, route, is_stream, asked, response).await
+            }
+            Ok(None) => dispatch(request).await,
+            Err(denied) => {
+                self.record_denied(requested_model, route, is_stream, &denied);
+                denied
+            }
+        }
     }
 
     /// A denied request never reaches the provider router, so its request and refusal are counted
@@ -389,6 +438,7 @@ impl RouterTrait for ExternalRouterAdapter {
         model_id: &str,
     ) -> Response {
         self.route_reserved(
+            headers,
             tenant_meta,
             Arc::unwrap_or_clone(body),
             "/v1/chat/completions",
@@ -405,7 +455,8 @@ impl RouterTrait for ExternalRouterAdapter {
         body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
-        self.route_reserved(tenant_meta, body, "/v1/responses", model_id, |body| {
+        let route = "/v1/responses";
+        self.route_reserved(headers, tenant_meta, body, route, model_id, |body| {
             self.inner
                 .route_responses(headers, tenant_meta, body, model_id)
         })
@@ -423,7 +474,8 @@ impl RouterTrait for ExternalRouterAdapter {
         // request, so the gateway's `rid` extension is cleared here.
         let mut body = Arc::unwrap_or_clone(body);
         body.rid = None;
-        self.route_reserved(tenant_meta, body, "/v1/messages", model_id, |body| {
+        let route = "/v1/messages";
+        self.route_reserved(headers, tenant_meta, body, route, model_id, |body| {
             self.inner
                 .route_messages(headers, tenant_meta, body, model_id)
         })
@@ -441,7 +493,8 @@ impl RouterTrait for ExternalRouterAdapter {
             .or_else(|| body.get_model())
             .unwrap_or_default()
             .to_owned();
-        self.route_reserved(tenant_meta, body, "/v1/interactions", &model, |body| {
+        let route = "/v1/interactions";
+        self.route_reserved(headers, tenant_meta, body, route, &model, |body| {
             self.inner
                 .route_interactions(headers, tenant_meta, body, model_id)
         })

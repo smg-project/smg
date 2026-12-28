@@ -5,6 +5,7 @@ mod binding_labels;
 mod budget;
 mod by_canary;
 mod call;
+pub(super) mod charge;
 mod document;
 pub(super) mod encode;
 mod first_ask;

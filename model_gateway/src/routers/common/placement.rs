@@ -25,10 +25,6 @@ pub(crate) use smg_external_router::error::{
 };
 #[cfg(test)]
 use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
-pub(crate) use smg_grand_central::{
-    engine::Preemptible,
-    tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
-};
 use smg_grand_central::{
     engine::{
         Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
@@ -40,6 +36,10 @@ use smg_grand_central::{
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
     tracking::{KeyRead, Placement, PlacementSide},
+};
+pub(crate) use smg_grand_central::{
+    engine::{Preemptible, TokenCharge},
+    tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
 };
 use smg_worker::{
     health::overload::{
@@ -59,7 +59,7 @@ use crate::{
     config::policy_document::extend_refusal_headers,
     middleware::{
         scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down, sse_keepalive,
-        ReportedRefusal,
+        ReportedRefusal, TenantRequestMeta,
     },
     observability::{
         cache_trace,
@@ -82,7 +82,9 @@ use crate::{
             overload,
             pair_index::PdPairIndex,
             pd_admission,
-            place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
+            place_request::{
+                named_profile, place_request, tried_ids, Callers, TriedIds, PROFILE_HEADER,
+            },
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
             snapshot::{
@@ -94,6 +96,7 @@ use crate::{
             common::stages::pd_protocol::PdProtocol,
             utils::{error_reason_for_response, error_type_for_response},
         },
+        http::{router::take_paid_admission, tenant_rate_limit::TenantCharge},
     },
 };
 
@@ -966,6 +969,46 @@ pub(crate) fn select_single(
 ) -> Result<Placed, SingleMiss> {
     let own = OwnPlacer(policies.engine());
     own.select_single(registry, policies, model_id, pool, wire, inputs, stated)
+}
+
+/// Charges a request that goes to a provider's router in the rate limits of its admission, in this
+/// gateway's own engine. No profile, hold or load limit is asked.
+pub(crate) fn charge_provider(
+    engine: &'static InProcess,
+    callers: &Callers,
+    (headers, caller): (Option<&HeaderMap>, &TenantRequestMeta),
+    request: &impl TenantCharge,
+    model: &str,
+) -> Result<Option<TokenCharge>, Response> {
+    use std::cell::Cell;
+
+    let sized = engine.spec().engine().needs_for_phase(Phase::Single);
+    let hinted = || header_utils::parse_routing_tokens_hint(headers);
+    let tokens = sized.prompt_size.then(hinted).flatten();
+    let text = (sized.prompt_size && tokens.is_none()).then(|| request.routing_text());
+    let stated = callers.states(Stated::nothing(), Some(caller));
+    let paid = Cell::new(take_paid_admission(caller));
+    let (amount, block) = (Cell::new(None), Cell::new(None));
+    let mut asked = PlaceRequest::of(model, WorkerLists::None);
+    if let Some(headers) = headers {
+        asked.headers = headers;
+    }
+    asked.prompt.tokens = tokens.as_deref();
+    asked.prompt.text = text.as_deref();
+    asked.tenant_hash = stated.tenant;
+    asked.paid_admission = Some(&paid);
+    asked.refusal_amount_kept = Some(&amount);
+    asked.refusal_block_kept = Some(&block);
+    let size = || request.estimated_input_tokens(text.as_deref());
+    engine.charge(&asked, size).map_err(|refused| {
+        let details = RefusalDetails {
+            amount: asked.refusal_amount(),
+            block: asked.refusal_block(),
+        };
+        let answer = refused.refusal();
+        let answer = answer.and_then(|refusal| refusal_answer(refusal, Some(&details)));
+        answer.unwrap_or_else(|| decision_failed(model))
+    })
 }
 
 #[derive(Clone, Copy)]
