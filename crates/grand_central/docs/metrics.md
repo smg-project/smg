@@ -735,6 +735,12 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   Mostly a byte went first, and nobody was put out.
   A lease whose worker failed by itself ends so too.
 
+- `smg_policy_admission_preempt_tries_total{result}` stands on a controller's page alone, under a spec with an admission, at zero too.
+  `sent` counts the frames that named a lease, `put-out` and `lost` how a named lease ended, and `untold` the names that no frame carried.
+
+- A frame names a lease alone, so that series has no `admission` label.
+  While `lost` rises, waiting requests do not get the room that they evicted for.
+
 - A gateway may refuse a request just as its worker's answer ends.
   That request was put out, and its lease counts as a lost try.
 
