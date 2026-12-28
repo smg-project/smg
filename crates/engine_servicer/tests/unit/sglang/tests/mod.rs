@@ -4684,6 +4684,7 @@ async fn prepared_decode_cancel_sends_abort_and_quarantines_silent_scheduler() {
                 request: generate_request(rid, true, Vec::new()),
                 external: None,
                 manifest: None,
+                trace_headers: None,
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             registration,
@@ -4765,6 +4766,7 @@ async fn prepared_decode_continues_streaming_past_handoff_deadline_after_first_o
                 request: generate_request(rid, true, Vec::new()),
                 external: None,
                 manifest: None,
+                trace_headers: None,
                 deadline: Instant::now() + Duration::from_millis(200),
             },
             registration,
@@ -4816,6 +4818,7 @@ async fn prepared_decode_continues_streaming_past_handoff_deadline_after_first_o
                 request: generate_request(buffered_rid, false, Vec::new()),
                 external: None,
                 manifest: None,
+                trace_headers: None,
                 deadline: Instant::now() + Duration::from_millis(200),
             },
             registration,
@@ -4870,6 +4873,7 @@ async fn prepared_decode_retains_terminal_error_until_slow_reader_drains_full_qu
                 request: generate_request(rid, true, Vec::new()),
                 external: None,
                 manifest: None,
+                trace_headers: None,
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             registration,
@@ -4936,6 +4940,7 @@ async fn prepared_decode_rejects_expired_admission_before_submit() {
                 request: generate_request(rid, true, Vec::new()),
                 external: None,
                 manifest: None,
+                trace_headers: None,
                 deadline: Instant::now() - Duration::from_millis(10),
             },
             registration,
@@ -4974,6 +4979,7 @@ async fn prepared_full_queue_delivers_quarantine_error_after_buffered_chunks() {
                 request: generate_request(rid, true, Vec::new()),
                 external: None,
                 manifest: None,
+                trace_headers: None,
                 deadline: Instant::now() + Duration::from_secs(5),
             },
             registration,
@@ -5049,6 +5055,7 @@ async fn prepared_prefill_abort_before_layout_and_decode_generate_roundtrip() {
                     0,
                 )),
                 manifest: None,
+                trace_headers: None,
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             registration,
@@ -5415,6 +5422,7 @@ async fn prepared_publish_layout_ignores_mismatched_binding_and_cancels_matching
                     0,
                 )),
                 manifest: None,
+                trace_headers: None,
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             registration,
@@ -5521,6 +5529,7 @@ async fn prepared_read_metadata_drops_malformed_frames_without_failing_runtime()
                     0,
                 )),
                 manifest: None,
+                trace_headers: None,
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             registration,
@@ -5663,6 +5672,165 @@ async fn prefill_frame(rid: &str, plan: PrefillStart) -> TokenizedGenerateReqInp
     wait_until(|| server.state.shared.registry.active() == 0).await;
     server.stop(Duration::from_secs(5)).unwrap();
     add
+}
+
+#[tokio::test]
+async fn managed_prepared_prefill_and_decode_forward_trace_context_metadata() {
+    use prost::Message;
+    use smg_grpc_client::sglang_managed::{proto, VERSION};
+
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let expected = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        ("tracestate".to_string(), "vendor=a".to_string()),
+    ]);
+
+    // Prefill path
+    {
+        let Harness {
+            server,
+            mut engine_in,
+            mut engine_out,
+            mut client,
+            _dir,
+            ..
+        } = managed_harness("prefill").await;
+
+        let mut req = tonic::Request::new(prefill_request(
+            "prefill-traced",
+            PrefillStart {
+                encoder_receive_endpoint: "http://127.0.0.1:5000".into(),
+                image_count: 1,
+                ..Default::default()
+            },
+        ));
+        req.metadata_mut()
+            .insert("traceparent", TRACEPARENT.parse().unwrap());
+        req.metadata_mut()
+            .insert("tracestate", "vendor=a".parse().unwrap());
+        let mut stream = client.generate(req).await.unwrap().into_inner();
+        let frames = engine_in.recv_frames().bounded().await.unwrap();
+        assert_eq!(
+            SglangRequestType::from_frame(frames[0].as_ref()),
+            Some(SglangRequestType::Add)
+        );
+        assert_eq!(frames.len(), 3, "managed prefill must include RequestMeta");
+        let meta: RequestMeta = decode_msgpack(frames[2].as_ref()).unwrap();
+        assert_eq!(meta.trace_headers, Some(expected.clone()));
+        let mut ended = batch("prefill-traced", vec![], 0, Some("abort"), None);
+        ended.finished_messages = vec![Some("ended".into())];
+        ended.finished_status = vec![Some(400)];
+        send(&mut engine_out, &ended).await;
+        assert_eq!(
+            stream.message().bounded().await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        let mut plain_stream = client
+            .generate(prefill_request(
+                "prefill-plain",
+                PrefillStart {
+                    encoder_receive_endpoint: "http://127.0.0.1:5000".into(),
+                    image_count: 1,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let plain_frames = engine_in.recv_frames().bounded().await.unwrap();
+        assert_eq!(
+            plain_frames.len(),
+            2,
+            "managed prefill without trace metadata must omit RequestMeta"
+        );
+        let mut plain_ended = batch("prefill-plain", vec![], 0, Some("abort"), None);
+        plain_ended.finished_messages = vec![Some("ended".into())];
+        plain_ended.finished_status = vec![Some(400)];
+        send(&mut engine_out, &plain_ended).await;
+        assert_eq!(
+            plain_stream.message().bounded().await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        wait_until(|| server.state.shared.registry.active() == 0).await;
+        server.stop(Duration::from_secs(5)).unwrap();
+    }
+
+    // Decode path
+    {
+        let Harness {
+            server,
+            mut engine_in,
+            mut engine_out,
+            mut client,
+            _dir,
+            ..
+        } = managed_harness("decode").await;
+        let binding = prepared_binding("prefill-d", "decode-traced");
+        let manifest = proto::PreparedDecodeInput {
+            version: VERSION,
+            binding: Some(binding.clone()),
+            unpadded_ids: vec![1, 151_655, 2],
+            padded_ids: vec![1, 1_000_001, 2],
+            images: vec![proto::ImageMetadata {
+                occurrence: 0,
+                full_identity: vec![7; 32],
+                pad_values: vec![1_000_001],
+                offsets: vec![proto::Offset { start: 1, end: 1 }],
+                native_format: 1,
+                native_hash: 1,
+                ..Default::default()
+            }],
+            mrope_positions: Some(proto::IntegerArray {
+                shape: vec![3, 3],
+                values: vec![0; 9],
+            }),
+            mrope_delta: Some(proto::IntegerArray {
+                shape: vec![1],
+                values: vec![0],
+            }),
+            image_token_id: 151_655,
+            ..Default::default()
+        };
+        let mut decode_req = generate_request("decode-traced", false, Vec::new());
+        decode_req.prepared_control = PrefillStart {
+            version: VERSION,
+            timeout_ms: 30_000,
+            binding: Some(binding),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        decode_req.prepared_input = manifest.encode_to_vec();
+        let mut req = tonic::Request::new(decode_req);
+        req.metadata_mut()
+            .insert("traceparent", TRACEPARENT.parse().unwrap());
+        req.metadata_mut()
+            .insert("tracestate", "vendor=a".parse().unwrap());
+        let mut stream = client.generate(req).await.unwrap().into_inner();
+        let frames = engine_in.recv_frames().bounded().await.unwrap();
+        assert_eq!(
+            SglangRequestType::from_frame(frames[0].as_ref()),
+            Some(SglangRequestType::Add)
+        );
+        assert_eq!(frames.len(), 3, "managed decode must include RequestMeta");
+        let meta: RequestMeta = decode_msgpack(frames[2].as_ref()).unwrap();
+        assert_eq!(meta.trace_headers, Some(expected));
+        send(
+            &mut engine_out,
+            &batch("decode-traced", vec![42], 1, Some("stop"), None),
+        )
+        .await;
+        assert_eq!(
+            chunk(stream.message().bounded().await.unwrap().unwrap()).token_ids,
+            vec![42]
+        );
+        assert_eq!(
+            complete(stream.message().bounded().await.unwrap().unwrap()).output_ids,
+            vec![42]
+        );
+        wait_until(|| server.state.shared.registry.active() == 0).await;
+        server.stop(Duration::from_secs(5)).unwrap();
+    }
 }
 
 #[tokio::test]

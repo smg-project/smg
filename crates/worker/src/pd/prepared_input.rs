@@ -85,6 +85,27 @@ impl PreparedInputCapability {
         self.layout_contract == layout || self.supported_layouts.iter().any(|item| item == layout)
     }
 
+    /// Stable PD pairing key for [`PAIRING_KEY_LABEL`] so managed and unmanaged workers never mix
+    /// even when pairing is off. Mooncake transfers KV across differing single-host TP sizes so
+    /// its topology slot is normalized, and `supported_layouts` stays out so v1/v2 workers pair
+    /// during rolling upgrades.
+    pub fn pairing_key(&self) -> String {
+        let topology = if self.kv_backend == "mooncake" {
+            "single-host"
+        } else {
+            self.topology_contract.as_str()
+        };
+        serde_json::to_string(&(
+            &self.model_revision,
+            &self.processor_contract,
+            &self.layout_contract,
+            &self.embedding_dtype,
+            &self.kv_backend,
+            topology,
+        ))
+        .unwrap_or_default()
+    }
+
     fn contracts_align(&self, other: &Self) -> bool {
         self.version == VERSION
             && other.version == VERSION
@@ -364,6 +385,94 @@ mod tests {
             assert!(
                 !changed_prefill.pairs_pd(&decode),
                 "mismatched {fact} on prefill must reject PD pair"
+            );
+        }
+    }
+
+    #[test]
+    fn supports_layout_checks_primary_and_advertised_layouts() {
+        let legacy = capability("decode");
+        assert!(legacy.supports_layout(LAYOUT));
+        assert!(!legacy.supports_layout(LAYOUT_COMPACT));
+
+        let compact = PreparedInputCapability {
+            supported_layouts: vec![LAYOUT.into(), LAYOUT_COMPACT.into()],
+            ..legacy
+        };
+        assert!(compact.supports_layout(LAYOUT));
+        assert!(compact.supports_layout(LAYOUT_COMPACT));
+        assert!(!compact.supports_layout("sglang_native_manifest_v99"));
+    }
+
+    #[test]
+    fn pairing_key_distinguishes_contract_fields_and_normalizes_mooncake_topology() {
+        type Change = fn(&mut PreparedInputCapability);
+        let mooncake_tp1 = PreparedInputCapability {
+            kv_backend: "mooncake".into(),
+            ..capability("prefill")
+        };
+        assert_eq!(
+            mooncake_tp1.pairing_key(),
+            r#"["revision-a","processor-a","sglang_native_manifest_v1","float16","mooncake","single-host"]"#
+        );
+
+        let mooncake_tp4 = PreparedInputCapability {
+            tp_size: 4,
+            topology_contract: "single-host-tp4".into(),
+            ..mooncake_tp1.clone()
+        };
+        assert_eq!(mooncake_tp1.pairing_key(), mooncake_tp4.pairing_key());
+
+        let nixl_tp1 = PreparedInputCapability {
+            kv_backend: "nixl".into(),
+            ..capability("prefill")
+        };
+        let nixl_tp4 = PreparedInputCapability {
+            tp_size: 4,
+            topology_contract: "single-host-tp4".into(),
+            ..nixl_tp1.clone()
+        };
+        assert_ne!(nixl_tp1.pairing_key(), nixl_tp4.pairing_key());
+        assert_eq!(
+            nixl_tp4.pairing_key(),
+            r#"["revision-a","processor-a","sglang_native_manifest_v1","float16","nixl","single-host-tp4"]"#
+        );
+
+        let invariant = PreparedInputCapability {
+            version: VERSION + 1,
+            role: "decode".into(),
+            embedding_backend: "embeddings-b".into(),
+            bootstrap_host: "10.0.0.9".into(),
+            bootstrap_port: 8998,
+            receive_endpoint: "10.0.0.9:5000".into(),
+            tp_size: 8,
+            ready: true,
+            supported_layouts: vec![LAYOUT.into(), LAYOUT_COMPACT.into()],
+            ..nixl_tp1.clone()
+        };
+        assert_eq!(nixl_tp1.pairing_key(), invariant.pairing_key());
+
+        let key_changes: [(&str, Change); 6] = [
+            ("model revision", |c| c.model_revision = "revision-b".into()),
+            ("processor contract", |c| {
+                c.processor_contract = "processor-b".into();
+            }),
+            ("layout contract", |c| {
+                c.layout_contract = LAYOUT_COMPACT.into();
+            }),
+            ("embedding dtype", |c| c.embedding_dtype = "float32".into()),
+            ("kv backend", |c| c.kv_backend = "backend-b".into()),
+            ("topology contract", |c| {
+                c.topology_contract = "single-host-tp2".into();
+            }),
+        ];
+        for (fact, change) in key_changes {
+            let mut changed = nixl_tp1.clone();
+            change(&mut changed);
+            assert_ne!(
+                nixl_tp1.pairing_key(),
+                changed.pairing_key(),
+                "changing {fact} must change pairing_key"
             );
         }
     }

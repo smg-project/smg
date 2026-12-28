@@ -205,7 +205,9 @@ impl Serialize for OnWire<'_> {
         let mut wire = serializer.serialize_tuple(21)?;
         wire.serialize_element(request_id)?;
         match (prompt_token_ids, self.layout) {
-            (Some(ids), VllmLayout::TokenArray) => wire.serialize_element(&TokenArray(ids))?,
+            (Some(ids), VllmLayout::TokenArray | VllmLayout::PackedLogprobs) => {
+                wire.serialize_element(&TokenArray(ids))?;
+            }
             (ids, _) => wire.serialize_element(ids)?,
         }
         wire.serialize_element(mm_features)?;

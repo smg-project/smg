@@ -197,19 +197,51 @@ def feature_closure(manifest: dict, seeds: list[str]) -> set[str]:
 class ShardTableTests(unittest.TestCase):
     def test_every_package_is_tested_by_exactly_one_shard(self):
         members = workspace()
+        bench_only = {"smg-gateway-benches"}
+        filters = path_filters()
+        for name in sorted(bench_only):
+            self.assertIn(name, members)
+            info = members[name]
+            manifest = info["manifest"]
+            crate = REPO / info["dir"]
+            self.assertTrue(manifest.get("bench"), f"{name} must declare [[bench]] targets")
+            for target in manifest.get("bench", []):
+                self.assertFalse(
+                    target.get("test", False),
+                    f"{name} bench {target.get('name')} must not set test = true",
+                )
+            for forbidden in ("lib", "bin", "test", "example"):
+                self.assertNotIn(forbidden, manifest, f"{name} must stay bench-only")
+            for subdir in ("src", "tests", "examples"):
+                self.assertFalse((crate / subdir).exists(), f"{name} must not have {subdir}/")
+            for rel in ("Cargo.toml", "probe.rs"):
+                path = f"{info['dir']}/{rel}"
+                self.assertTrue(
+                    filter_matches(filters["rust-ci"], path),
+                    f"rust-ci filter misses bench-only crate path {path}",
+                )
+        self.assertNotIn(
+            "bench",
+            members["smg"]["manifest"],
+            "smg bench targets belong in smg-gateway-benches",
+        )
         owners: dict[str, set[str]] = {}
         for row in shard_table():
             for package in script("packages", row["shard"]).split():
                 owners.setdefault(package, set()).add(row["shard"])
         self.assertEqual(
             set(owners),
-            set(members),
-            "a shard names a package outside the workspace, or a member has no shard",
+            set(members) - bench_only,
+            "a shard names a package outside the workspace, or a testable member has no shard",
         )
-        for name in members:
+        split_packages = {
+            "smg": {"gateway-unit", "gateway-integration"},
+            "smg-grand-central": {"grand-central", "grand-central-subsets"},
+        }
+        for name in set(members) - bench_only:
             shards = owners[name]
-            if name == "smg":
-                self.assertEqual(shards, {"gateway-unit", "gateway-integration"})
+            if name in split_packages:
+                self.assertEqual(shards, split_packages[name])
             else:
                 self.assertEqual(len(shards), 1, f"{name} is tested by {sorted(shards)}")
 
@@ -280,14 +312,16 @@ class ShardTableTests(unittest.TestCase):
         self.assertIn("engine-servicer", members["mock-worker"]["dev_deps"])
         self.assertNotIn("engine-servicer", members["mock-worker"]["deps"])
         self.assertNotIn("engine-servicer", gc_closure)
-        for shard in ("kv", "grand-central", "grand-central-example"):
+        for shard in ("kv", "grand-central", "grand-central-subsets", "grand-central-example"):
             self.assertNotIn(shard, shards_for_path("crates/engine_servicer/src/lib.rs"))
         # Splitting kv from grand-central isolates their path filters.
         self.assertNotIn("kv", shards_for_path("crates/grand_central/src/lib.rs"))
         self.assertIn("grand-central", shards_for_path("crates/grand_central/src/lib.rs"))
+        self.assertIn("grand-central-subsets", shards_for_path("crates/grand_central/src/lib.rs"))
         self.assertIn("grand-central-example", shards_for_path("crates/grand_central/src/lib.rs"))
         self.assertIn("kv", shards_for_path("crates/mesh/src/lib.rs"))
         self.assertNotIn("grand-central", shards_for_path("crates/mesh/src/lib.rs"))
+        self.assertNotIn("grand-central-subsets", shards_for_path("crates/mesh/src/lib.rs"))
         self.assertNotIn("grand-central-example", shards_for_path("crates/mesh/src/lib.rs"))
 
     def test_the_grand_central_filter_covers_the_sources_its_binary_test_reads(self):
@@ -303,6 +337,7 @@ class ShardTableTests(unittest.TestCase):
         ):
             self.assertIn(f'"/../../{path}"', test)
             self.assertTrue(filter_matches(filters["rust-grand-central"], path), path)
+            self.assertFalse(filter_matches(filters["rust-grand-central-subsets"], path), path)
             self.assertFalse(filter_matches(filters["rust-kv"], path), path)
         # Only those files: the rest of the gateway or example changes no test of the shard.
         self.assertFalse(filter_matches(filters["rust-grand-central"], "model_gateway/src/lib.rs"))
@@ -336,6 +371,7 @@ class ShardTableTests(unittest.TestCase):
         for gate in gates:
             path = f"{folder}/{gate.name}"
             self.assertTrue(filter_matches(filters["rust-grand-central"], path), path)
+            self.assertFalse(filter_matches(filters["rust-grand-central-subsets"], path), path)
             self.assertFalse(filter_matches(filters["rust-kv"], path), path)
         # Only that folder: a benchmark workflow's change runs no test of the shard.
         workflow = ".github/workflows/benchmark-policy-store.yml"
@@ -397,6 +433,7 @@ class ShardTableTests(unittest.TestCase):
         ):
             self.assertTrue(filter_matches(filters["rust-grand-central"], path), path)
             self.assertFalse(filter_matches(filters["rust-kv"], path), path)
+            self.assertFalse(filter_matches(filters["rust-grand-central-subsets"], path), path)
             self.assertFalse(filter_matches(filters["rust-grand-central-example"], path), path)
         # The other guests are the agentic shard's: they do not run this one.
         self.assertFalse(
@@ -408,10 +445,18 @@ class ShardTableTests(unittest.TestCase):
 
     def test_the_grand_central_shard_turns_on_every_feature_a_policy_test_target_requires(self):
         # cargo skips a test target whose required features are off, in
-        # silence: the shard's first line turns each of them on (plus discovery).
+        # silence: the shard's sole invocation turns each of them on (plus
+        # discovery), while feature-subset builds run in parallel in
+        # grand-central-subsets.
         manifest = tomllib.loads((REPO / "crates/grand_central/Cargo.toml").read_text())
         package = manifest["package"]["name"]
-        line = script("commands", "grand-central").splitlines()[0]
+        commands = script("commands", "grand-central").splitlines()
+        self.assertEqual(
+            len(commands),
+            1,
+            "grand-central should run only its full-feature suite; keep subset builds in grand-central-subsets",
+        )
+        line = commands[0]
         match = re.search(r"--features (\S+)", line)
         self.assertIsNotNone(match, f"the grand-central shard command lacks --features: {line}")
         todo = ["default"] + [
@@ -427,12 +472,13 @@ class ShardTableTests(unittest.TestCase):
                     need, on, f"the grand-central shard would skip tests/{target['name']}.rs"
                 )
 
-    def test_the_grand_central_shard_runs_every_not_discovery_test(self):
-        # Build 1 enables `discovery` so all discovery unit and integration tests
-        # run once without duplicating the library suite. Build 2 compiles the
-        # library without `discovery` and runs every `not(feature = "discovery")`
-        # test explicitly; fail here if another such test or test module is added
-        # or renamed.
+    def test_the_grand_central_subsets_shard_runs_every_not_discovery_test(self):
+        # The grand-central shard enables `discovery` so all discovery unit and
+        # integration tests run once without duplicating the library suite. The
+        # grand-central-subsets shard compiles the library without `discovery`
+        # and runs every `not(feature = "discovery")` test explicitly alongside
+        # the isolated `operator` and `worker-host` feature builds; fail here if
+        # another such test or test module is added or renamed.
         gc_root = REPO / "crates" / "grand_central"
         cfg_pattern = re.compile(r'#\[cfg\([^]]*not\(feature\s*=\s*"discovery"\)[^]]*\)\]')
         test_cfgs = [
@@ -443,7 +489,12 @@ class ShardTableTests(unittest.TestCase):
         self.assertEqual(
             test_cfgs,
             [Path("tests/unit/service/controller/run/tests.rs")],
-            "update grand-central Build 2 filter when adding not(discovery) test items",
+            "update grand-central-subsets filter when adding not(discovery) test items",
+        )
+        run_rs = (gc_root / "src/service/controller/run.rs").read_text()
+        self.assertRegex(
+            run_rs,
+            r'#\[cfg\(test\)\]\s*#\[path = "\.\./\.\./\.\./tests/unit/service/controller/run/tests\.rs"\]\s*mod tests;',
         )
         run_tests = (gc_root / "tests/unit/service/controller/run/tests.rs").read_text()
         self.assertRegex(
@@ -451,14 +502,23 @@ class ShardTableTests(unittest.TestCase):
             r'#\[cfg\(not\(feature = "discovery"\)\)\]\s*#\[test\]\s*'
             r"fn a_build_without_discovery_refuses_its_flags\(",
         )
-        commands = script("commands", "grand-central").splitlines()
-        build2 = commands[1]
-        self.assertIn("--lib", build2)
-        self.assertIn("smg-grand-central/controller", build2)
-        self.assertNotIn("discovery", build2.split(" :: ", 1)[0])
+        commands = script("commands", "grand-central-subsets").splitlines()
+        self.assertEqual(len(commands), 3, commands)
+        no_discovery = commands[0]
+        self.assertIn("--lib", no_discovery)
+        self.assertIn("smg-grand-central/controller", no_discovery)
+        self.assertNotIn("discovery", no_discovery.split(" :: ", 1)[0])
         self.assertIn(
             ":: --exact service::controller::run::tests::a_build_without_discovery_refuses_its_flags",
-            build2,
+            no_discovery,
+        )
+        self.assertEqual(
+            commands[1],
+            "-p smg-grand-central --no-default-features --features operator --test operator_door",
+        )
+        self.assertEqual(
+            commands[2],
+            "-p smg-grand-central --lib --no-default-features --features worker-host",
         )
 
     def _assert_engine_shard_enables_test_target_features(self, manifest_rel: str) -> None:
@@ -519,6 +579,11 @@ class ShardTableTests(unittest.TestCase):
         self.assertFalse(
             filter_matches(
                 filters["rust-grand-central"], "examples/grand-central/own-repository.sh"
+            )
+        )
+        self.assertFalse(
+            filter_matches(
+                filters["rust-grand-central-subsets"], "examples/grand-central/own-repository.sh"
             )
         )
 
@@ -784,12 +849,108 @@ class ShardTableTests(unittest.TestCase):
         out = script("check")
         self.assertIn(": OK", out.strip().splitlines()[-1])
 
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo for the workspace metadata")
+    def test_check_rejects_bench_only_package_with_test_true_bench_target(self):
+        meta = json.loads(
+            subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+            ).stdout
+        )
+        for pkg in meta["packages"]:
+            if pkg["name"] == "smg-gateway-benches":
+                pkg["targets"][0]["test"] = True
+                break
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            meta_file = Path(tmp) / "metadata.json"
+            meta_file.write_text(json.dumps(meta))
+            stub = stubs / "cargo"
+            stub.write_text('#!/usr/bin/env bash\ncat "$FAKE_METADATA"\n')
+            stub.chmod(0o755)
+            done = subprocess.run(
+                ["bash", str(SCRIPT), "check"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={
+                    "PATH": f"{stubs}:{os.environ['PATH']}",
+                    "FAKE_METADATA": str(meta_file),
+                },
+            )
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("smg-gateway-benches has non-bench targets", done.stdout)
+            self.assertIn("(bench,test)", done.stdout)
+
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo for the workspace metadata")
+    def test_check_fails_when_bench_metadata_query_fails(self):
+        meta = json.loads(
+            subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+            ).stdout
+        )
+        for pkg in meta["packages"]:
+            if pkg["name"] == "smg-gateway-benches":
+                pkg["targets"].append(
+                    {
+                        "name": "smg_gateway_benches",
+                        "kind": ["lib"],
+                        "test": True,
+                        "doctest": True,
+                    }
+                )
+                break
+        real_python = shutil.which("python3")
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            meta_file = Path(tmp) / "metadata.json"
+            meta_file.write_text(json.dumps(meta))
+            cargo_stub = stubs / "cargo"
+            cargo_stub.write_text('#!/usr/bin/env bash\ncat "$FAKE_METADATA"\n')
+            cargo_stub.chmod(0o755)
+            py_stub = stubs / "python3"
+            py_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "-c" ] && [[ "${2:-}" == *"json.load(sys.stdin)"* ]] '
+                '&& [[ "${2:-}" == *"smg-gateway-benches"* ]]; then\n'
+                "    exit 77\n"
+                "fi\n"
+                'exec "$REAL_PYTHON" "$@"\n'
+            )
+            py_stub.chmod(0o755)
+            done = subprocess.run(
+                ["bash", str(SCRIPT), "check"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={
+                    "PATH": f"{stubs}:{os.environ['PATH']}",
+                    "FAKE_METADATA": str(meta_file),
+                    "REAL_PYTHON": real_python,
+                },
+            )
+            self.assertEqual(done.returncode, 77, done.stdout + done.stderr)
+
 
 class RunModeTests(unittest.TestCase):
     """`run <shard>` runs every invocation of the shard and fails at the end if any did."""
 
     def run_shard(
-        self, failing_calls: set[int], shard: str = "tokenizer", **env: str
+        self,
+        failing_calls: set[int],
+        shard: str = "tokenizer",
+        *,
+        mode: str = "run",
+        **env: str,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         """Run a shard without metadata reads under a cargo stub on PATH that
         records each call's arguments and exits 101 on the calls numbered in ``failing_calls``."""
@@ -808,7 +969,7 @@ class RunModeTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             done = subprocess.run(
-                ["bash", str(SCRIPT), "run", shard],
+                ["bash", str(SCRIPT), mode, shard],
                 capture_output=True,
                 text=True,
                 cwd=REPO,
@@ -833,37 +994,33 @@ class RunModeTests(unittest.TestCase):
         self.assertEqual(done.returncode, 101, done.stderr)
 
     def test_unselected_shards_keep_cargo_even_when_nextest_is_available(self):
-        for shard in ("protocols", "grand-central-example"):
+        for shard in ("protocols", "grand-central-subsets", "grand-central-example"):
             with self.subTest(shard=shard):
                 done, calls = self.run_shard(set(), shard, SMG_CI_NEXTEST="1")
                 self.assertEqual(done.returncode, 0, done.stderr)
                 args = script("commands", shard).splitlines()
-                self.assertEqual(calls, [f"test --no-fail-fast {line}" for line in args])
+                expected = [
+                    f"test --no-fail-fast {line.replace(' :: ', ' -- ', 1)}" for line in args
+                ]
+                self.assertEqual(calls, expected)
 
-    def test_grand_central_keeps_its_single_binary_runs_on_cargo(self):
-        first, *single = script("commands", "grand-central").splitlines()
+    def test_grand_central_subsets_runs_every_invocation_on_cargo_even_after_failure(self):
+        lines = script("commands", "grand-central-subsets").splitlines()
+        built, build_calls = self.run_shard(set(), "grand-central-subsets", mode="build")
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertEqual(
+            build_calls,
+            [f"test {line.split(' :: ', 1)[0]} --no-run" for line in lines],
+        )
         done, calls = self.run_shard(
-            {1}, "grand-central", SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4"
+            {1}, "grand-central-subsets", SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4"
         )
         self.assertEqual(done.returncode, 101, done.stderr)
-
-        def expected_cargo_call(line: str) -> str:
-            if " :: " in line:
-                cargo_args, test_args = line.split(" :: ", 1)
-                return f"test --no-fail-fast {cargo_args} -- {test_args}"
-            return f"test --no-fail-fast {line}"
-
-        self.assertEqual(
-            calls,
-            [
-                f"nextest run --no-fail-fast --test-threads=4 {first}",
-                f"test --no-fail-fast --doc {first}",
-                *(expected_cargo_call(line) for line in single),
-            ],
-        )
+        expected = [f"test --no-fail-fast {line.replace(' :: ', ' -- ', 1)}" for line in lines]
+        self.assertEqual(calls, expected)
 
     def test_implicit_doctests_run_even_if_nextest_fails(self):
-        for shard in ("tokenizer", "multimodal", "symphony", "engine", "kv"):
+        for shard in ("tokenizer", "multimodal", "symphony", "engine", "kv", "grand-central"):
             with self.subTest(shard=shard):
                 args = script("commands", shard).splitlines()
                 done, calls = self.run_shard(set(), shard)
@@ -929,6 +1086,31 @@ class RunModeTests(unittest.TestCase):
                             expected.append(f"test --no-fail-fast {docs}")
                         self.assertEqual(calls.read_text().splitlines(), expected)
 
+    def test_bindings_shard_disables_dep_optimization_in_build_and_run(self):
+        cfg = LintModeTests.LINT_CFG_FLAGS
+        done_build, build_calls = self.run_shard(set(), "bindings", mode="build")
+        self.assertEqual(done_build.returncode, 0, done_build.stderr)
+        self.assertEqual(build_calls, [f"test {cfg} -p smg-python --no-run"])
+
+        for extra_env in ({}, {"SMG_CI_NEXTEST": "1"}):
+            with self.subTest(extra_env=extra_env):
+                done_run, run_calls = self.run_shard(set(), "bindings", mode="run", **extra_env)
+                self.assertEqual(done_run.returncode, 0, done_run.stderr)
+                self.assertEqual(run_calls, [f"test --no-fail-fast {cfg} -p smg-python"])
+
+        # Other shards retain default workspace dependency optimization in both modes.
+        for shard in ("tokenizer", "protocols"):
+            with self.subTest(shard=shard):
+                done_build, calls_build = self.run_shard(set(), shard, mode="build")
+                self.assertEqual(done_build.returncode, 0, done_build.stderr)
+                self.assertTrue(calls_build)
+                self.assertTrue(all("opt-level=0" not in call for call in calls_build), calls_build)
+
+                done_run, calls_run = self.run_shard(set(), shard, mode="run")
+                self.assertEqual(done_run.returncode, 0, done_run.stderr)
+                self.assertTrue(calls_run)
+                self.assertTrue(all("opt-level=0" not in call for call in calls_run), calls_run)
+
 
 class LintModeTests(unittest.TestCase):
     """`lint` checks every rust-lint matrix row under unoptimized cold-lint settings."""
@@ -987,13 +1169,17 @@ class LintModeTests(unittest.TestCase):
         self.assertEqual(
             subset_calls,
             [
-                "clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features "
-                "--features smg/grpc-client,smg/jemalloc-stats,smg-gateway-tests/grpc-client,"
-                "smg-gateway-tests/jemalloc-stats --all-targets -- -D warnings",
-                "clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features "
-                "--features smg/grpc-client,smg/jemalloc-stats,smg/provider-anthropic,"
+                "clippy -p smg -p smg-gateway-tests -p smg-gateway-benches -p smg-external-router "
+                "--no-default-features --features smg/grpc-client,smg/jemalloc-stats,"
                 "smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,"
-                "smg-gateway-tests/provider-anthropic --all-targets -- -D warnings",
+                "smg-gateway-benches/grpc-client,smg-gateway-benches/jemalloc-stats "
+                "--all-targets -- -D warnings",
+                "clippy -p smg -p smg-gateway-tests -p smg-gateway-benches -p smg-external-router "
+                "--no-default-features --features smg/grpc-client,smg/jemalloc-stats,"
+                "smg/provider-anthropic,smg-gateway-tests/grpc-client,"
+                "smg-gateway-tests/jemalloc-stats,smg-gateway-tests/provider-anthropic,"
+                "smg-gateway-benches/grpc-client,smg-gateway-benches/jemalloc-stats,"
+                "smg-gateway-benches/provider-anthropic --all-targets -- -D warnings",
             ],
         )
 

@@ -1,7 +1,7 @@
 # The full policy spec in one file
 
 **Main reads this target spec but for the keys and names below; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits` and `candidate.in_flight` in a `decode` load limit.**
+**Unread on main: `candidate.in_flight` in a `decode` load limit.**
 
 The page shows every key of the target spec at once, as one annotated file.
 Each key is shown with its default, and a comment says what the key is for.
@@ -81,6 +81,10 @@ index:
     ttl_s: 180                     # under hash: the seconds that a placement lives
     max_size: 67108864             # a tree's size bound, summed over its workers
     sweep_s: 120                   # seconds between sweeps
+    peer_reads:                    # how a request names a peer: the worker its own worker reads a cached prefix from
+      enabled: true                # false = no request names one
+      min_tokens: 2048             # the fewest tokens a peer must hold past the worker's own share of the prompt
+      domain_label:                # example: rack; name only a peer with the worker's own value of this label
 
 # ====================================================================================================
 # 4. signals: named values from worker reports
