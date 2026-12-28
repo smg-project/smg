@@ -291,9 +291,10 @@ impl<H: JobHost> Drop for Claim<'_, H> {
     }
 }
 
-/// The count of a running registration, or of the turn that took it over. A panic leaves the
-/// registration's id reserved, so the count passes to a turn of the kept jobs: a new registration
-/// would adopt the id, and a removal pinned to it would take out the new worker.
+/// The count of a running registration. A panic leaves the registration's id reserved, and a
+/// removal pinned to it would take out the worker of the next one. So the count passes to a turn: a
+/// removal that it kept back, answered before a registration came, runs before that one gets the
+/// URL. If another job holds the URL, the count goes, and the kept jobs run after that job.
 struct HeldCount<H: JobHost> {
     queue: Weak<JobQueue<H>>,
     count: Option<ActiveRegGuard>,
@@ -516,7 +517,7 @@ impl<H: JobHost> JobQueue<H> {
         }
         let removal_asker = job.is_removal().then(|| job.asker().cloned());
         Self::keep(&self.kept, &worker_url, job);
-        let Some(next) = Self::take_next(&self.kept, &worker_url, |next| {
+        let Some(next) = Self::take_next(&self.kept, &worker_url, &mut None, |next| {
             self.claim(&worker_url, None, next.job_type())
         }) else {
             return Ok(false);
@@ -566,10 +567,7 @@ impl<H: JobHost> JobQueue<H> {
                 // Not made before the task runs: a runtime that a panic takes down drops a new
                 // task at once, and with this in it that drop would start the next one.
                 let mut held = HeldCount { queue, count };
-                Self::run_kept(&url, &host, &status_map, &counts, &kept, &marks, &held).await;
-                // A job kept meanwhile can have met the count: look again without it.
-                held.count = None;
-                Self::run_kept(&url, &host, &status_map, &counts, &kept, &marks, &held).await;
+                Self::run_kept(&url, &host, &status_map, &counts, &kept, &marks, &mut held).await;
             }
         });
     }
@@ -580,23 +578,27 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Takes the next kept job and claims the URL under the same lock, so two runners cannot take
     /// jobs out of order.
+    /// With none to take, `count` ends under that lock, so a job kept later meets no count.
     fn take_next(
         kept: &DashMap<String, Kept<H::Job>>,
         url: &str,
+        count: &mut Option<ActiveRegGuard>,
         claim: impl FnOnce(&H::Job) -> bool,
     ) -> Option<H::Job> {
-        let mut entry = kept.get_mut(url)?;
-        let job = entry.take_next()?;
-        if !claim(&job) {
-            entry.place(job, false);
-            return None;
+        let mut entry = kept.entry(url.to_string());
+        let mut next = None;
+        if let Entry::Occupied(slots) = &mut entry {
+            next = slots.get_mut().take_next();
+            if let Some(job) = next.take_if(|job| !claim(job)) {
+                slots.get_mut().place(job, false);
+            }
         }
-        let emptied = entry.is_empty();
+        *count = count.take().filter(|_| next.is_some());
         drop(entry);
-        if emptied {
+        if next.is_some() {
             kept.remove_if(url, |_, slots| slots.is_empty());
         }
-        Some(job)
+        next
     }
 
     async fn run_kept(
@@ -606,10 +608,10 @@ impl<H: JobHost> JobQueue<H> {
         counts: &Arc<DashMap<String, usize>>,
         kept: &DashMap<String, Kept<H::Job>>,
         cancelled_before_start: &DashSet<WorkerId>,
-        turn: &HeldCount<H>,
+        turn: &mut HeldCount<H>,
     ) {
         let own = usize::from(turn.count.is_some());
-        while let Some(job) = Self::take_next(kept, worker_url, |next| {
+        while let Some(job) = Self::take_next(kept, worker_url, &mut turn.count, |next| {
             Self::claim_entry(status_map, counts, own, worker_url, None, next.job_type())
         }) {
             let job_type = job.job_type();
@@ -710,18 +712,14 @@ impl<H: JobHost> JobQueue<H> {
         if let Some(claim) = claim.as_mut() {
             claim.held = true;
         }
-        let reg_guard = (job_type == H::Job::REGISTRATION_TYPE)
-            .then(|| ActiveRegGuard::acquire(&self.active_registrations, &worker_url));
+        let held = HeldCount {
+            queue: self.this.clone(),
+            count: (job_type == H::Job::REGISTRATION_TYPE)
+                .then(|| ActiveRegGuard::acquire(&self.active_registrations, &worker_url)),
+        };
         Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
         host.accepted(&job);
-        permit.send(Queued {
-            job,
-            waiter,
-            held: HeldCount {
-                queue: self.this.clone(),
-                count: reg_guard,
-            },
-        });
+        permit.send(Queued { job, waiter, held });
 
         let (queue_depth, available_permits) = self.get_load_info();
         debug!(
@@ -913,7 +911,7 @@ impl<H: JobHost> JobQueue<H> {
                     &active_registrations,
                     &kept,
                     &cancelled_before_start,
-                    &held,
+                    &mut held,
                 )
                 .await;
             }
