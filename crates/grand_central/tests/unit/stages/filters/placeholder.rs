@@ -4,7 +4,7 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicU32, AtomicUsize, Ordering},
-        Arc, Barrier,
+        Arc, Barrier, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -32,14 +32,14 @@ use crate::{
     engine::{
         decision::{LiftedVeto, ShadowKind, Target},
         explain::shadow::{Shadow, Shadowed},
-        framework::{Filter, ShadowRows},
+        framework::{Filter, Scratch, ShadowRows},
         records::{
             decide as decide_pool, decide_by_canary, decide_or_again, with_shadow, worker_id,
             DecisionClock, Live, PoolRecords,
         },
         view::{
             AffinityHolder, AffinityRows, Candidate, Cap, Constraints, Identity, LoadRow,
-            MediaCounts, Phase, RequestFacts,
+            MediaCounts, OverlapView, Phase, PoolFacts, RequestFacts, Role,
         },
         CacheIndex, CacheIndexes, Decides, DecisionEngine, EncodeItems, EncodeLists, EncodePlaced,
         EncoderFacts, FixedFacts, InProcess, LendsLists, PairAdmission, PairLists, PartnerClasses,
@@ -305,7 +305,7 @@ async fn single_placeholder_has_room_reconciles_weights_visibility_fallback_and_
         Some(1)
     );
 
-    // A worker type that states no record of its own reconciles too.
+    // A list with a worker of another type keeps the former sum: 8,000.
     let reg_custom = Arc::new(WorkerRegistry::new());
     let raw_a: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://hr-custom-a.invalid:50051")
@@ -330,18 +330,16 @@ async fn single_placeholder_has_room_reconciles_weights_visibility_fallback_and_
     custom_mon.apply_pushed_load(&raw_b, 0, &idle_load(), t_ph);
     custom_mon.flush_pushed_for_test();
     let custom_snap = custom_mon.load_snapshot();
-    let custom_spec = has_room_spec(1.0, 1.0, 5_000.0, true);
-    send_to(&custom_spec, &wrapped_a, clock.micros(t_send), 4_000);
-    assert_eq!(
-        pick_pos(
-            &custom_spec,
-            &[Arc::clone(&wrapped_a), raw_b],
-            &custom_snap,
-            &clock,
-            now
-        ),
-        Some(0)
-    );
+    let custom_workers = [Arc::clone(&wrapped_a), Arc::clone(&raw_b)];
+    for (capacity, picked) in [(7_999.0, 1), (8_000.0, 0)] {
+        let custom_spec = has_room_spec(1.0, 1.0, capacity, true);
+        send_to(&custom_spec, &wrapped_a, clock.micros(t_send), 4_000);
+        assert_eq!(
+            pick_pos(&custom_spec, &custom_workers, &custom_snap, &clock, now),
+            Some(picked),
+            "capacity {capacity}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -621,7 +619,13 @@ async fn encoder_class_filtering_keeps_each_encoders_own_placeholder_overlap() {
     let p_list = PublishedList::new(Arc::from([Arc::clone(&p0)]));
     let d_list = PublishedList::new(Arc::from([Arc::clone(&d0)]));
     let e_list = PublishedList::with_facts(
-        Arc::from([Arc::clone(&e0), Arc::clone(&e1), Arc::clone(&e2)]),
+        // One encoder is listed twice, so no id of the list tells a place.
+        Arc::from([
+            Arc::clone(&e0),
+            Arc::clone(&e1),
+            Arc::clone(&e2),
+            Arc::clone(&e0),
+        ]),
         |_| FixedFacts {
             vision: true,
             ..FixedFacts::default()
@@ -640,6 +644,10 @@ async fn encoder_class_filtering_keeps_each_encoders_own_placeholder_overlap() {
         },
         EncoderFacts {
             class: 2,
+            ..EncoderFacts::default()
+        },
+        EncoderFacts {
+            class: 1,
             ..EncoderFacts::default()
         },
     ];
@@ -1850,12 +1858,15 @@ async fn replacement_worker_at_same_url_never_reads_old_incarnations_overlap_slo
         .overlap([&records; 3])
         .expect("old_a placeholder active");
     assert!(row.load.is_none());
-    // The address keeps its slot: only the missing report says that the entry is the old worker's.
-    let told = Candidate {
+    // The address keeps its slot, so only the number of its report says whose entry stands there.
+    let told = |load_publication| Candidate {
         load: Some(LoadRow::default()),
+        load_publication,
         ..row
     };
-    assert!(view.ranks_of(&told).is_some());
+    let old = snap.scored_row_for(old_a.as_ref()).expect("old_a's row");
+    assert!(view.ranks_of(&told(old.publication.get())).is_some());
+    assert!(view.ranks_of(&told(0)).is_none());
     assert!(single_placeholder_cap(&view, &row, 0, |at| at).is_none());
     assert_eq!(pick_pos(&spec, &repl_workers, &snap, &clock, now), Some(1));
 
@@ -2232,7 +2243,7 @@ async fn a_report_that_sums_below_its_placeholder_shares_its_sum_at_most() {
 }
 
 #[tokio::test]
-async fn facts_bound_over_another_list_snapshot_or_clock_are_bound_again() {
+async fn facts_bound_over_another_list_numbering_snapshot_or_clock_are_bound_again() {
     let registry = Arc::new(WorkerRegistry::new());
     let named = |name: &str| {
         let url = format!("grpc://again-hr-{name}.invalid:50051");
@@ -2260,8 +2271,13 @@ async fn facts_bound_over_another_list_snapshot_or_clock_are_bound_again() {
 
     let at = |clock, snap| Live::at(spec.engine(), clock, t_ph, Some(snap), None);
     let live = at(&clock, &snap);
+    let numbered = live.overlap([&records; 3]).map(|view| OverlapView {
+        from: &[1, 0],
+        ..view
+    });
     for (bound, view) in [
         ("list", live.overlap([&elsewhere; 3])),
+        ("numbering", numbered),
         ("snapshot", at(&clock, &older).overlap([&records; 3])),
         ("clock", at(&later, &snap).overlap([&records; 3])),
     ] {
@@ -2276,4 +2292,148 @@ async fn facts_bound_over_another_list_snapshot_or_clock_are_bound_again() {
         let first = pick.targets.first().map(|target| target.position);
         assert_eq!(first, Some(0), "bound over another {bound}");
     }
+}
+
+/// What each list of rows, by its name, was decided to.
+type Picks = Arc<Mutex<Vec<(&'static str, Option<u32>)>>>;
+
+/// Decides each of its lists of rows under the facts of the decision that asks it.
+#[derive(Clone, Debug)]
+struct DecidesWithin {
+    spec: Arc<AppliedSpec>,
+    lists: Arc<[(&'static str, Vec<Candidate>)]>,
+    picks: Picks,
+}
+
+impl Filter for DecidesWithin {
+    fn name(&self) -> &'static str {
+        "decides-within"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        true
+    }
+
+    fn retain(
+        &self,
+        facts: &RequestFacts<'_>,
+        _: &[Candidate],
+        cx: &Constraints<'_>,
+        _: &mut Vec<u32>,
+    ) {
+        assert!(facts.overlap.is_some());
+        let picks = self.lists.iter().map(|(name, rows)| {
+            let (engine, mut scratch) = (self.spec.engine(), Scratch::default());
+            let decided = engine.decide(facts, &PoolFacts::default(), rows, cx, &mut scratch);
+            let first = decided.pick().and_then(|pick| pick.targets.first());
+            (*name, first.map(|target| target.position))
+        });
+        self.picks.lock().expect("the picks").extend(picks);
+    }
+}
+
+#[tokio::test]
+async fn a_nested_decision_reconciles_only_rows_that_hold_the_report_of_the_outer_snapshot() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let named = |name: &str| {
+        let url = format!("grpc://within-hr-{name}.invalid:50051");
+        make_grpc_worker(&registry, &url, WorkerType::Regular)
+    };
+    let (worker, other) = (named("a"), named("b"));
+    other.increment_load();
+    let clock = DecisionClock::new();
+    let t_send = Instant::now() + Duration::from_secs(5);
+    let (before, after) = (Duration::from_millis(5), Duration::from_millis(5));
+    let (t_queue, t_ph) = (t_send - before, t_send + after);
+    let now = t_ph + Duration::from_millis(5);
+    let snapshot = |monitor: &Arc<WorkerMonitor>, reported| {
+        monitor.apply_pushed_load(&other, 0, &idle_load(), reported);
+        monitor.flush_pushed_for_test();
+        monitor.load_snapshot()
+    };
+    let monitor = new_monitor(&registry);
+    monitor.apply_pushed_load(&worker, 0, &ph_load(4_000, 0), t_ph);
+    let outer = snapshot(&monitor, t_ph);
+    // Only the other worker reports again, so this one's report stands.
+    let later = snapshot(&monitor, now);
+    // A real queue of 4,000, reported ahead of the send by one of the engine's two ranks.
+    let queue = EngineLoad {
+        dp_rank_count: Some(2),
+        ..waiting_load(1, 4_000)
+    };
+    let second = new_monitor(&registry);
+    second.apply_pushed_load(&worker, 0, &queue, t_queue);
+    let second = snapshot(&second, t_ph);
+
+    let inner = Arc::new(has_room_spec(1.0, 1.0, 5_000.0, true));
+    send_to(&inner, &worker, clock.micros(t_send), 4_000);
+    let workers = [Arc::clone(&worker), Arc::clone(&other)];
+    let records = PoolRecords::new(&workers, &inner, &clock);
+    let read_from = |snapshot: &Arc<LoadSnapshot>| {
+        let live = Live::at(inner.engine(), &clock, now, Some(snapshot), None);
+        let row = |place| records.read(&workers, &live, place).expect("a row");
+        vec![row(0), row(1)]
+    };
+    let made = |place: u32, waiting_uncached_tokens| Candidate {
+        in_flight: place,
+        load: Some(LoadRow {
+            waiting_uncached_tokens,
+            queued: 1,
+            ..LoadRow::default()
+        }),
+        load_sampled_at_micros: clock.micros(t_queue),
+        ..Candidate::ready(
+            place,
+            worker_id(workers[place as usize].as_ref()),
+            Role::Single,
+        )
+    };
+    let nested = DecidesWithin {
+        spec: Arc::clone(&inner),
+        lists: Arc::from([
+            ("made by hand", vec![made(0, 4_000), made(1, 1)]),
+            ("another monitor's", read_from(&second)),
+            ("a later snapshot's", read_from(&later)),
+            ("the outer snapshot's", read_from(&outer)),
+        ]),
+        picks: Arc::default(),
+    };
+    let picks = Arc::clone(&nested.picks);
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("decides-within", move || Box::new(nested.clone()))
+        .expect("register the filter");
+    let document: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": {
+            "filter": ["healthy", "decides-within"], "score": ["least-requests"], "pick": "best"
+        } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }))
+    .expect("the outer document");
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]).expect("the outer spec");
+    assert_eq!(pick_pos(&spec, &workers, &outer, &clock, now), Some(0));
+    let publication = |snapshot: &LoadSnapshot| {
+        [&workers[0], &workers[1]].map(|one| {
+            snapshot
+                .scored_row_for(one.as_ref())
+                .expect("a row")
+                .publication
+        })
+    };
+    let (outer, later) = (publication(&outer), publication(&later));
+    assert!(outer[0] == later[0] && outer[1] < later[1]);
+
+    // The queue and the send are 8,000 for the first two lists: over the capacity.
+    let picks = picks.lock().expect("the picks");
+    assert_eq!(
+        picks[..],
+        [
+            ("made by hand", Some(1)),
+            ("another monitor's", Some(1)),
+            ("a later snapshot's", Some(0)),
+            ("the outer snapshot's", Some(0)),
+        ]
+    );
 }

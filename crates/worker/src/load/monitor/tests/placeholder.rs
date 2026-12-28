@@ -1646,3 +1646,72 @@ async fn overlap_ranks_stand_newest_first_with_idle_ranks_last() {
     let order: Vec<i32> = ranks.iter().map(|rank| rank.dp_rank).collect();
     assert_eq!(order, [2, 3, 4, 0, 1]);
 }
+
+#[tokio::test]
+async fn overlap_ranks_answer_for_the_report_that_holds_the_slot_and_the_number_alone() {
+    let (registry, monitor) = build_monitor();
+    let workers = ["a", "b"].map(|name| {
+        let url = format!("grpc://ov-at-{name}.invalid:50051");
+        worker_with_mode(&url, "llama-3", ConnectionMode::Grpc)
+    });
+    for worker in &workers {
+        registry.register(Arc::clone(worker)).expect("register");
+    }
+    let [worker, other] = &workers;
+    let placeholder = |tokens| common::EngineLoad {
+        waiting_uncached_tokens: Some(tokens),
+        dp_rank_count: Some(0),
+        ..Default::default()
+    };
+    let at = |snap: &LoadSnapshot, worker: &Arc<dyn Worker>| {
+        let row = snap.scored_row_with_slot_for(worker.as_ref());
+        row.map(|(row, slot)| (slot, row.publication.get()))
+    };
+    let tokens = |snap: &LoadSnapshot, (slot, publication)| {
+        let ranks = snap.overlap_ranks_at(slot, publication);
+        ranks.map(|ranks| ranks[0].waiting_tokens)
+    };
+    let failed = || {
+        let outcome = vec![(Arc::clone(worker), LoadOutcome::Failed)];
+        monitor.load_state.publish(outcome);
+        monitor.load_snapshot()
+    };
+
+    // A busy rank beside the placeholder, so that a failed poll keeps the report.
+    let busy = common::EngineLoad {
+        running_requests: 1,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(worker, 0, &busy, t0);
+    monitor.apply_pushed_load(worker, 1, &placeholder(4_000), t0);
+    monitor.apply_pushed_load(other, 0, &placeholder(700), t0);
+    monitor.flush_pushed();
+    let first = monitor.load_snapshot();
+    let (own, its) = (at(&first, worker).unwrap(), at(&first, other).unwrap());
+    assert_eq!(own.1, its.1, "one batch, one number");
+    let read = [own, its, (own.0, 0)].map(|row| tokens(&first, row));
+    assert_eq!(read, [Some(4_000), Some(700), None]);
+
+    // A newer report of one worker: its older row finds none, the other's row still finds its own.
+    monitor.apply_pushed_load(
+        worker,
+        1,
+        &placeholder(2_500),
+        t0 + Duration::from_millis(5),
+    );
+    monitor.flush_pushed();
+    let second = monitor.load_snapshot();
+    let newer = at(&second, worker).unwrap();
+    let read = [own, newer, its].map(|row| tokens(&second, row));
+    assert_eq!(read, [None, Some(2_500), Some(700)]);
+    assert_eq!(tokens(&first, newer), None);
+
+    // A failed poll keeps the report under its number until its life ends.
+    assert_eq!(tokens(&failed(), newer), Some(2_500));
+    let past_its_life = KEPT_REPORT_LIFE + Duration::from_secs(1);
+    let state = &monitor.load_state;
+    state.backdate_sample_for_test(worker.url(), past_its_life);
+    assert_eq!(tokens(&failed(), newer), None);
+}

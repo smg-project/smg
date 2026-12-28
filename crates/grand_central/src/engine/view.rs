@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicU64;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::load::state::{DecodeSlot, OverlapRank, OverlapTable};
+use smg_worker::load::state::{DecodeSlot, LoadSnapshot, OverlapRank};
 
 use super::demands::DemandFacts;
 #[cfg(feature = "in-process")]
@@ -1284,47 +1284,42 @@ impl DecodeKv<'_> {
     }
 }
 
-/// Worker-owned placeholder overlap table borrowed once per decision.
+/// The placeholder ranks of a decision's snapshot, with what finds a row's among them.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "in-process"), derive(PartialEq, Eq))]
 pub(crate) struct OverlapView<'a> {
+    /// The place in its list of each row that a pass numbered anew; empty where none did.
+    pub from: &'a [u32],
     #[cfg(feature = "in-process")]
-    pub table: OverlapTable<'a>,
-    /// The decision's lists, which tell a row's worker.
+    pub loads: &'a LoadSnapshot,
     #[cfg(feature = "in-process")]
     pub lists: [&'a PoolRecords; 3],
     #[cfg(feature = "in-process")]
-    pub snapshot_ptr: usize,
-    #[cfg(feature = "in-process")]
     pub origin: std::time::Instant,
-    #[cfg(not(feature = "in-process"))]
-    pub _marker: std::marker::PhantomData<&'a ()>,
 }
 
 #[cfg(feature = "in-process")]
 impl PartialEq for OverlapView<'_> {
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        self.snapshot_ptr == other.snapshot_ptr
+        std::ptr::eq(self.loads, other.loads)
             && self.origin == other.origin
+            && self.from == other.from
             && (self.lists.iter().zip(other.lists)).all(|(own, its)| std::ptr::eq(*own, its))
     }
 }
 
 #[cfg(feature = "in-process")]
 impl<'a> OverlapView<'a> {
-    /// The ranks of `row`'s worker, for a row that has a report. A replacement takes over the slot
-    /// of its address, so without a report of its own the ranks there are its predecessor's.
+    /// The ranks of the report that `row` holds, where this snapshot holds that report too.
     pub fn ranks_of(&self, row: &Candidate) -> Option<&'a [OverlapRank]> {
         // A queue told whole holds no placeholder.
         row.load.as_ref().filter(|load| !load.queue_complete)?;
-        let holds = |list: &&&PoolRecords| list.ids().get(row.position as usize) == Some(&row.id);
-        // An encode pass numbers its rows anew, so there the id alone tells the place.
-        let key = match self.lists.iter().find(holds) {
-            Some(list) => list.load_key_at(row.position),
-            None => (self.lists.iter()).find_map(|list| list.load_key_at(list.place_of(row.id)?)),
-        };
-        self.table.get(key?.slot()?)
+        let at = row.position;
+        let place = *self.from.get(at as usize).unwrap_or(&at);
+        let holds = |list: &&&PoolRecords| list.ids().get(place as usize) == Some(&row.id);
+        let slot = self.lists.iter().find(holds)?.load_slot(place)?;
+        self.loads.overlap_ranks_at(slot, row.load_publication)
     }
 }
 

@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::{load_clock_packed, LoadKey, LoadSnapshot, ScoredRow, ScoredRowTable},
+    load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
     runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -402,9 +402,9 @@ impl<'a> Live<'a> {
     {
         let loads = self.loads.filter(|loads| loads.has_placeholder_waiting())?;
         Some(OverlapView {
-            table: loads.overlap_table(),
+            from: &[],
+            loads,
             lists,
-            snapshot_ptr: Arc::as_ptr(loads) as usize,
             origin: self.clock.origin,
         })
     }
@@ -820,8 +820,6 @@ pub struct PoolRecords {
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
-    /// The workers' keys where `states` is empty, held so that no other address takes their slots.
-    load_keys: Box<[LoadKey]>,
 }
 
 impl PoolRecords {
@@ -925,13 +923,6 @@ impl PoolRecords {
             RoundRobin::set_key(&fixed, places)
         });
         Self {
-            load_keys: match &states {
-                Some(_) => Box::default(),
-                None => workers
-                    .iter()
-                    .map(|worker| LoadKey::for_url(worker.url()))
-                    .collect(),
-            },
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
@@ -1062,11 +1053,10 @@ impl PoolRecords {
         self.places.of_id(id)
     }
 
-    pub(crate) fn load_key_at(&self, place: u32) -> Option<&LoadKey> {
-        match self.states.get(place as usize) {
-            Some(state) => Some(state.load_key()),
-            None => self.load_keys.get(place as usize),
-        }
+    /// `None` for each place of a list with a worker of a type that is not the worker crate's.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn load_slot(&self, place: u32) -> Option<std::num::NonZeroU32> {
+        self.states.get(place as usize)?.load_key().slot()
     }
 
     pub(crate) fn places_by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {

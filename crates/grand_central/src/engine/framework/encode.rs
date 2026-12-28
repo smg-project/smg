@@ -981,6 +981,11 @@ impl Engine {
         let every_key = &mut encode_facts;
         every_key.affinity = offered_affinity;
         every_key.signal_cells = offered_cells;
+        let mut overlap = facts.overlap.copied();
+        if let Some(view) = &mut overlap {
+            view.from = &offered.admitted.from;
+        }
+        every_key.overlap = overlap.as_ref();
         let mut of_key = undecided();
         'runs: loop {
             let (of_run, among) = if spread {
