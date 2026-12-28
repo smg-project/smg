@@ -743,6 +743,7 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
   It does not say that the request has ended, or that a worker has room.
 
 - `untold` counts the names that no gateway's list took: the gateway had no list, or a full one.
+  Such a name counts again when its lease ends, mostly as `lost`, so `lost` can pass `sent`.
 
 - A frame names a lease alone, so that series has no `admission` label.
 
