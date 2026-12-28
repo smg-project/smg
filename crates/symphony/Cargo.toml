@@ -44,5 +44,9 @@ harness = false
 name = "forced"
 harness = false
 
+[[bench]]
+name = "quoting"
+harness = false
+
 [lints]
 workspace = true
