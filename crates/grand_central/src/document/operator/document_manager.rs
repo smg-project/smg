@@ -32,7 +32,10 @@ use super::{
 #[cfg(all(test, feature = "controller"))]
 use super::{over_bound, Stored};
 #[cfg(feature = "controller")]
-use crate::{document::spec::Needs, store::Position};
+use crate::{
+    document::spec::Needs,
+    store::{Position, RestoredSpec, StoreCheckpoint, WorkerRow},
+};
 use crate::{
     document::spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     engine::{framework, framework::Engine},
@@ -117,9 +120,11 @@ pub(crate) type Entered = Box<dyn Fn(&MemoryStore) + Send + Sync>;
 
 #[cfg(feature = "controller")]
 type Commit<'a> = &'a mut dyn FnMut() -> Result<bool, StaleGeneration>;
+/// The `bool` is `true` on a leader's apply and `false` on a follower's replay, whose rows
+/// come from the leader's journal: a hook writes rows of its own only when it is `true`.
 #[cfg(feature = "controller")]
 pub(crate) type Preparing =
-    Box<dyn Fn(Needs, Commit<'_>) -> Result<bool, StaleGeneration> + Send + Sync>;
+    Box<dyn Fn(Needs, bool, Commit<'_>) -> Result<bool, StaleGeneration> + Send + Sync>;
 
 /// Under `Claim` and `Next` a missing or zero `generation` requests the next number; other lines
 /// ignore it.
@@ -556,7 +561,7 @@ impl DocumentManager {
             return Ok(ApplyOutcome::Unchanged(standing));
         };
         let generation = next.generation();
-        if !self.enter(next, hold(generation), publish, on_standing)? {
+        if !self.enter(next, hold(generation), publish, on_standing, true)? {
             return Ok(ApplyOutcome::Waits(standing));
         }
         drop(applying);
@@ -571,7 +576,10 @@ impl DocumentManager {
         kept: Held,
         publish: impl FnOnce(&MemoryStore, AppliedSpec) -> Result<bool, StaleGeneration>,
         on_standing: impl FnOnce(u64, Digest),
+        leading: bool,
     ) -> Result<bool, StaleGeneration> {
+        #[cfg(not(feature = "controller"))]
+        let _ = leading;
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
         let bytes = kept.document.len();
         #[cfg(feature = "controller")]
@@ -592,7 +600,7 @@ impl DocumentManager {
         let mut commit = || run.take().map_or(Ok(false), |run| run());
         #[cfg(feature = "controller")]
         let published = match &self.preparing {
-            Some(preparing) if generation > standing => preparing(needs, &mut commit)?,
+            Some(preparing) if generation > standing => preparing(needs, leading, &mut commit)?,
             _ => commit()?,
         };
         #[cfg(not(feature = "controller"))]
@@ -602,6 +610,29 @@ impl DocumentManager {
         }
         #[cfg(feature = "controller")]
         drop(drain);
+        self.after_entry(
+            #[cfg(feature = "controller")]
+            previous,
+            generation,
+            digest,
+            format,
+            bytes,
+        );
+        #[cfg(feature = "controller")]
+        if let Some(entered) = &self.entered {
+            entered(&self.store);
+        }
+        Ok(true)
+    }
+
+    fn after_entry(
+        &self,
+        #[cfg(feature = "controller")] previous: Option<Digest>,
+        generation: u64,
+        digest: Digest,
+        format: Format,
+        bytes: usize,
+    ) {
         #[cfg(feature = "controller")]
         {
             if let Some(previous) = previous {
@@ -617,11 +648,6 @@ impl DocumentManager {
             bytes,
             "policy spec applied"
         );
-        #[cfg(feature = "controller")]
-        if let Some(entered) = &self.entered {
-            entered(&self.store);
-        }
-        Ok(true)
     }
 
     pub(crate) fn pass(
@@ -690,6 +716,7 @@ impl DocumentManager {
         FollowerTurn {
             door: self,
             _applying: self.applying.lock(),
+            restored: None,
         }
     }
 
@@ -862,7 +889,7 @@ impl DocumentManager {
             audit,
         };
         match next {
-            Some(next) => drop(self.enter(next, kept, publish_local, |_, _| {})?),
+            Some(next) => drop(self.enter(next, kept, publish_local, |_, _| {}, true)?),
             None => {
                 let standing = self.generation();
                 if standing != generation {
@@ -1077,7 +1104,7 @@ impl DocumentManager {
             applied,
             audit,
         };
-        if let Err(stale) = self.enter(next, kept, publish_local, |_, _| {}) {
+        if let Err(stale) = self.enter(next, kept, publish_local, |_, _| {}, true) {
             // Try removal before unlocking because a restart may run a leftover file.
             return Err(match dir.forget() {
                 Ok(()) => stale.into(),
@@ -1272,6 +1299,7 @@ impl DocumentManager {
 pub(crate) struct FollowerTurn<'a> {
     door: &'a DocumentManager,
     _applying: MutexGuard<'a, Option<SpecStore>>,
+    restored: Option<(u64, bool)>,
 }
 
 #[cfg(feature = "controller")]
@@ -1297,7 +1325,51 @@ impl FollowerTurn<'_> {
             };
             applied.map(|()| true)
         };
-        self.door.enter(next, kept, publish, on_standing).map(drop)
+        self.door
+            .enter(next, kept, publish, on_standing, false)
+            .map(drop)
+    }
+
+    pub(crate) fn restore_handed(
+        &mut self,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
+        next: AppliedSpec,
+        kept: Held,
+        on_standing: impl FnOnce(u64, Digest),
+    ) -> Result<bool, StaleGeneration> {
+        let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
+        let (bytes, previous) = (kept.document.len(), self.door.standing().1);
+        let needs_ring = next.needs().ring;
+        let mut held = self.door.held.lock();
+        let landed = self.door.store.restore_handed(
+            cut,
+            dropped,
+            RestoredSpec::Apply(Box::new(next)),
+            || {
+                *held = Some(kept);
+                on_standing(generation, digest);
+            },
+        )?;
+        drop(held);
+        if landed {
+            self.door
+                .after_entry(previous, generation, digest, format, bytes);
+            self.restored = Some((generation, needs_ring));
+        }
+        Ok(landed)
+    }
+
+    pub(crate) fn finish_restored(self, before_entered: impl FnOnce(bool)) -> bool {
+        let Some((generation, needs_ring)) = self.restored else {
+            return false;
+        };
+        self.door.store.announce_generation(generation);
+        before_entered(needs_ring);
+        if let Some(entered) = &self.door.entered {
+            entered(&self.door.store);
+        }
+        true
     }
 
     pub(crate) fn place(self, at: Position, number: u64) {

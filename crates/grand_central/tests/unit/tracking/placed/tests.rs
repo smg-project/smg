@@ -240,7 +240,6 @@ mod kept_send {
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -270,7 +269,6 @@ mod kept_send {
                         }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }

@@ -1,5 +1,7 @@
 use super::*;
 
+mod max_sequence;
+
 #[test]
 fn first_batch_sets_the_cursor_wherever_it_is() {
     let mut rank = RankState::default();

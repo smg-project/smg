@@ -11,7 +11,7 @@ use smg_worker::{
 
 use super::{
     super::object::{row_status, status},
-    host_count, place_of, Laid, Objects, RowRevision, Since,
+    place_of, Laid, Objects, RowRevision, Since,
 };
 #[cfg(feature = "controller")]
 use crate::worker_host::Lead;
@@ -406,7 +406,7 @@ impl<G: Generation> Objects<G> {
         #[cfg(feature = "in-process")]
         let stated = self.stated_of(&standing.remainder, object.as_ref());
         let laid = Laid {
-            count: host_count::of(&object),
+            count: self.host_count(id, &object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
             #[cfg(feature = "in-process")]

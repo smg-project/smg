@@ -104,13 +104,10 @@ impl Serialize for TokenSpeedEncodeRequest {
     }
 }
 
-/// TokenSpeed tokenized generate request sent from frontend to engine.
-///
-/// The ordinary text request ends at `stream` (11 elements including the tag).
-/// A multimodal or disaggregated request extends through `multimodal_inputs`
-/// (23 elements). A cache retention identity extends either form through
-/// `cache_session_id` (26 elements). The engine fills omitted trailing fields
-/// from their defaults.
+/// TokenSpeed tokenized generate request sent from frontend to engine. The engine fills omitted
+/// trailing fields from their defaults: a text request ends at `stream` (11 elements including
+/// the tag), a multimodal or disaggregated one at `multimodal_inputs` (23), one with a cache
+/// session at `cache_session_id` (26) and one with a peer holder at `peer_expected_tokens` (30).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizedGenerateReqInput {
     pub rid: String,
@@ -142,6 +139,11 @@ pub struct TokenizedGenerateReqInput {
     pub bootstrap_host: Option<String>,
     pub bootstrap_port: Option<i32>,
     pub bootstrap_room: Option<i64>,
+    /// The replica to ask for this prompt's prefix, by its own endpoint name. The caller first
+    /// checks that the engine declares it (`TokenSpeedProtocol::supports_peer_holder`).
+    pub peer_holder: Option<String>,
+    /// Tokens the read should add past the reader's own prefix; not sent without a holder.
+    pub peer_expected_tokens: Option<u64>,
     /// Not a wire field: the engine index, the DP rank already mapped through `RankIndices`; an
     /// unmapped rank selects the wrong engine where handshake order differs from rank order.
     pub data_parallel_rank: Option<u32>,
@@ -165,6 +167,8 @@ impl Default for TokenizedGenerateReqInput {
             bootstrap_host: None,
             bootstrap_port: None,
             bootstrap_room: None,
+            peer_holder: None,
+            peer_expected_tokens: None,
             data_parallel_rank: None,
         }
     }
@@ -243,19 +247,36 @@ positional_fields!(EXTENDED_FIELDS, write_extended(req: &TokenizedGenerateReqInp
     multimodal_inputs: req.multimodal_inputs,
 });
 
-positional_fields!(SESSION_FIELDS, write_session(id: &str) {
+positional_fields!(SESSION_FIELDS, write_session(id: Option<&str>) {
     validation_error: NIL,
     data_parallel_rank: NIL, // The socket selects the rank.
     cache_session_id: id,
 });
 
+positional_fields!(PEER_FIELDS, write_peer(req: &TokenizedGenerateReqInput) {
+    cache_group_id: NIL,
+    shared_prefix_tokens: [0u32; 0], // A list on the engine: nil fails its decode.
+    peer_holder: req.peer_holder,
+    peer_expected_tokens: req.peer_expected_tokens,
+});
+
 /// Later fields are optional, but the full prefix we send must agree with the worker.
 pub(super) fn supports_cache_session_id(declared: &[String]) -> bool {
+    declares(declared, &[TEXT_FIELDS, EXTENDED_FIELDS, SESSION_FIELDS])
+}
+
+pub(super) fn supports_peer_holder(declared: &[String]) -> bool {
+    declares(
+        declared,
+        &[TEXT_FIELDS, EXTENDED_FIELDS, SESSION_FIELDS, PEER_FIELDS],
+    )
+}
+
+fn declares(declared: &[String], sent: &[&[&str]]) -> bool {
     let mut fields = declared.iter();
-    TEXT_FIELDS
-        .iter()
-        .chain(EXTENDED_FIELDS)
-        .chain(SESSION_FIELDS)
+    sent.iter()
+        .copied()
+        .flatten()
         .all(|name| fields.next().is_some_and(|field| field == name))
 }
 
@@ -281,7 +302,9 @@ impl TokenizedGenerateReqInput {
         serializer: S,
         session_id: Option<&str>,
     ) -> Result<S::Ok, S::Error> {
-        let extended = session_id.is_some()
+        let hinted = self.peer_holder.is_some();
+        let tagged = hinted || session_id.is_some();
+        let extended = tagged
             || self.multimodal_inputs.is_some()
             || self.input_ids_unpadded.is_some()
             || self.bootstrap_host.is_some()
@@ -291,8 +314,11 @@ impl TokenizedGenerateReqInput {
         if extended {
             length += EXTENDED_FIELDS.len();
         }
-        if session_id.is_some() {
+        if tagged {
             length += SESSION_FIELDS.len();
+        }
+        if hinted {
+            length += PEER_FIELDS.len();
         }
         let mut tuple = serializer.serialize_tuple(length)?;
         tuple.serialize_element(TOKENIZED_GENERATE_REQ_INPUT_TAG)?;
@@ -300,8 +326,11 @@ impl TokenizedGenerateReqInput {
         if extended {
             write_extended(&mut tuple, self)?;
         }
-        if let Some(id) = session_id {
-            write_session(&mut tuple, id)?;
+        if tagged {
+            write_session(&mut tuple, session_id)?;
+        }
+        if hinted {
+            write_peer(&mut tuple, self)?;
         }
         tuple.end()
     }
@@ -339,6 +368,8 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
                     bootstrap_host: None,
                     bootstrap_port: None,
                     bootstrap_room: None,
+                    peer_holder: None,
+                    peer_expected_tokens: None,
                     data_parallel_rank: None,
                 };
                 // Indices 11-15 (`input_embeds` .. `created_time`), then the
@@ -610,6 +641,50 @@ mod tests {
         let decoded: TokenizedGenerateReqInput = decode_msgpack(&short).unwrap();
         assert_eq!(decoded.bootstrap_room, None);
         assert_eq!(decoded, vector_request());
+    }
+
+    #[test]
+    fn a_peer_holder_rides_past_the_session_with_the_engines_defaults_between() {
+        let mut request = vector_request();
+        request.peer_holder = Some("10.0.0.2:7100/1".to_string());
+        request.peer_expected_tokens = Some(4096);
+        let sent = |bytes: &[u8]| {
+            let Value::Array(array) = decode_value(bytes).unwrap() else {
+                panic!("expected positional array");
+            };
+            assert_eq!(array.len(), 30);
+            assert_eq!(array[27], Value::Array(vec![])); // shared_prefix_tokens
+            assert_eq!(array[28], Value::from("10.0.0.2:7100/1"));
+            assert_eq!(array[29], Value::from(4096));
+            array
+        };
+
+        let array = sent(&encode_msgpack(&request).unwrap());
+        for nil_index in [23usize, 24, 25, 26] {
+            assert_eq!(array[nil_index], Value::Nil, "index {nil_index}");
+        }
+        let (tagged, _) = request.encode_for_session("session").unwrap();
+        assert_eq!(sent(&tagged)[25], Value::from("session"));
+
+        request.peer_holder = None;
+        let plain = encode_msgpack(&request).unwrap();
+        assert_eq!(plain, encode_msgpack(&vector_request()).unwrap());
+    }
+
+    #[test]
+    fn a_peer_holder_needs_the_whole_prefix_declared_in_order() {
+        let declared: Vec<String> = [TEXT_FIELDS, EXTENDED_FIELDS, SESSION_FIELDS, PEER_FIELDS]
+            .concat()
+            .into_iter()
+            .chain(["return_full_vocab_topk"])
+            .map(str::to_owned)
+            .collect();
+        assert!(supports_peer_holder(&declared));
+        assert!(!supports_peer_holder(&declared[..28]));
+        let mut moved = declared;
+        moved.swap(25, 26);
+        assert!(!supports_peer_holder(&moved));
+        assert!(supports_cache_session_id(&moved));
     }
 
     #[test]

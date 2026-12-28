@@ -188,9 +188,8 @@ Every word here is one the crate's own pages use.
 | `reopen_at_percent` | The percent of a worker's ceiling at which an overloaded worker has capacity again; 90 by default. | |
 | ticket | A held request's place in the queue. | |
 | turn | The moment a held request may go on to its profile. | A step of a `round-robin` rotation, and a suffix that `strip_lineage` takes off a key. |
-| `count-only` | The mode of a scheduler or of a rate limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |
-| `enforce` | The mode in which a scheduler also holds, and a rate limit also refuses. | The apply mode `ENFORCE`. |
-| `would-hold` | A count under `count-only`: a request of a held band that the load limits would hold. | |
+| `count-only` | The mode of a rate limit that judges and counts, and refuses nothing; no log line comes at a request. | |
+| `enforce` | The mode in which a rate limit also refuses. | The apply mode `ENFORCE`. |
 | `share` | The part of each worker's ceiling and of a rate limit's budget that one host may use. | The `share` of `warmup-slice`, its part of the cache misses, and a canary's share of a binding's requests. |
 
 ## Rate limits

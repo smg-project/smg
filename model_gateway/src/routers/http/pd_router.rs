@@ -6638,7 +6638,6 @@ mod tests {
                         "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{
                             "priority": 0,

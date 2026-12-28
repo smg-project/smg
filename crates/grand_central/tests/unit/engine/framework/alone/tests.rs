@@ -758,7 +758,7 @@ fn a_document_says_whether_each_single_place_is_drawn_but_for_its_match() {
         }
     }
     turned.extend(asking_more(&sized(preset("power_of_two"))));
-    let holding = taking();
+    let holding = taking().holding_requests();
     for (what, document) in &turned {
         let taken = document.validate_in(&holding, &[]);
         let engine = taken.unwrap_or_else(|refused| panic!("{what}: {refused:?}"));
@@ -1021,7 +1021,7 @@ fn a_document_says_whether_one_pick_decides_each_single_place_but_for_its_match(
         }
     }
     turned.extend(asking_more(&sized(preset("round_robin"))));
-    let holding = taking();
+    let holding = taking().holding_requests();
     for (what, document) in &turned {
         let taken = document.validate_in(&holding, &[]);
         let engine = taken.unwrap_or_else(|refused| panic!("{what}: {refused:?}"));

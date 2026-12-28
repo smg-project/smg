@@ -2396,7 +2396,7 @@ async fn controller_http_pair_sent_tokens_holds_on_prefill_and_decode() {
                 "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin","sent_report_delay_ms":600000}}}},
                 "admissions":{{"gate":{{"load_limits":{{"{role}":[{{"limit":60,"metrics":[{{"name":"sent.tokens"}}]}}]}},
-                    "scheduler":{{"mode":"enforce","retry_after_s":{{"min":1,"max":5}},
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":5}},
                         "queues":[{{"size":4,"timeout_ms":60000}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}}]}}"#
         );

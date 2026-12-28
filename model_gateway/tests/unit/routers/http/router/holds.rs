@@ -615,7 +615,6 @@ async fn holding_rpm_on(router: &Router, rpm: u32) {
                 "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
                 "rate_limits": [{ "by": "tenant", "requests_per_minute": rpm, "mode": "enforce" }],
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 3, "max": 3 },
                     "queues": [{ "priority": 0, "size": 1, "timeout_ms": 60_000 }],
                 },
@@ -1082,7 +1081,6 @@ async fn cross_model_handback_charges_different_admission_on_target_model() {
                 "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
                 "rate_limits": [{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }],
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 3, "max": 3 },
                     "queues": [{ "priority": 0, "size": 1, "timeout_ms": 60_000 }],
                 },
@@ -1681,7 +1679,6 @@ async fn preempting_igw_app_with_rpm(
             "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 1 },
             "queues": [
                 { "priority": 0, "size": 4, "timeout_ms": 20_000, "preemptible": "before_first_byte" },
@@ -2974,7 +2971,6 @@ async fn sized_on(router: &Router, capacity: u32, holders: bool) {
             }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 3, "max": 3 },
             "queues": [{ "priority": 0, "size": 1, "timeout_ms": 60_000 }],
         },
@@ -3125,18 +3121,15 @@ async fn read_whole_for(router: &Router, model: &str, content: &str) {
     read.expect("the answer to its end");
 }
 
-fn ordered_holding_spec(order: &str, enforce: bool) -> PolicySpec {
+fn ordered_holding_spec(order: &str) -> PolicySpec {
     let mut queue = json!({ "priority": 0, "size": 10, "timeout_ms": 60_000, "order": order });
     if order != "fifo" {
         queue["starvation_threshold_ms"] = json!(50_000);
     }
-    let mut scheduler = json!({
+    let scheduler = json!({
         "retry_after_s": { "min": 1, "max": 2 },
         "queues": [queue]
     });
-    if enforce {
-        scheduler["mode"] = json!("enforce");
-    }
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -3194,21 +3187,17 @@ async fn recording_holding_worker() -> (String, Arc<parking_lot::Mutex<Vec<Strin
 #[tokio::test]
 async fn a_smallest_first_queue_buffers_plain_http_requests_while_unsized_orders_stream() {
     let (url, _seen, _let_go) = recording_holding_worker().await;
-    for (order, enforce, buffers) in [
-        ("smallest-first", true, true),
-        ("smallest-first", false, false),
-        ("fifo", true, false),
-        ("tenant-fair", true, false),
-        ("first-fit", true, false),
-        ("best-fit", true, false),
+    for (order, buffers) in [
+        ("smallest-first", true),
+        ("fifo", false),
+        ("tenant-fair", false),
+        ("first-fit", false),
+        ("best-fit", false),
     ] {
         let workers = vec![plain_worker(&url)];
         let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
         router.retry_config.max_retries = 1;
-        let engine = engine_under(
-            &router.worker_registry,
-            &ordered_holding_spec(order, enforce),
-        );
+        let engine = engine_under(&router.worker_registry, &ordered_holding_spec(order));
         router.policy_registry.set_engine(engine);
         tokio::task::yield_now().await;
 
@@ -3218,13 +3207,13 @@ async fn a_smallest_first_queue_buffers_plain_http_requests_while_unsized_orders
             router.route_streaming_request(streamed(&probe), "/v1/chat/completions", false),
         )
         .await;
-        assert_eq!(result.is_err(), buffers, "order={order} enforce={enforce}");
+        assert_eq!(result.is_err(), buffers, "order={order}");
         let expected = if buffers {
             r#"smg_router_request_body_path_total{path="buffered",reason="policy_needs_text"} 1"#
         } else {
             r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#
         };
-        assert_eq!(rows, [expected], "order={order} enforce={enforce}");
+        assert_eq!(rows, [expected], "order={order}");
     }
 }
 
@@ -3236,7 +3225,7 @@ async fn a_smallest_first_queue_dispatches_a_smaller_plain_http_chat_first() {
     router.retry_config.max_retries = 1;
     let engine = engine_under(
         &router.worker_registry,
-        &ordered_holding_spec("smallest-first", true),
+        &ordered_holding_spec("smallest-first"),
     );
     router.policy_registry.set_engine(engine);
     tokio::task::yield_now().await;
@@ -3427,7 +3416,7 @@ mod under_controller {
 
     #[tokio::test]
     async fn a_smallest_first_queue_under_a_controller_buffers_and_dispatches_smaller_first() {
-        let spec = ordered_holding_spec("smallest-first", true);
+        let spec = ordered_holding_spec("smallest-first");
         let pushed = spec.digest().expect("the spec's digest");
         let text = serde_json::to_string(&spec).expect("the spec's text");
         let case = |served: Served| async move {

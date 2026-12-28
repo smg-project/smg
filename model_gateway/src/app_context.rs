@@ -65,7 +65,10 @@ use crate::{
     },
     server::worker_client_builder,
     wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
-    workflow::{data::RegistrationNotes, JobQueue, TokenizerLoadFailures, WorkflowEngines},
+    workflow::{
+        data::RegistrationNotes, steps::shared::follow_spec, JobQueue, TokenizerLoadFailures,
+        WorkflowEngines,
+    },
 };
 
 fn left_out_line(left: &[LeftOut]) -> String {
@@ -1334,7 +1337,22 @@ impl AppContextBuilder {
             }
             Ok(checked)
         };
-        let put = move |document, spec| policies.put_pushed(engine, &workers, document, spec);
+        let streams = self
+            .kv_event_monitor
+            .clone()
+            .zip(self.worker_monitor.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let put = move |document, spec| {
+            policies.put_pushed(engine, &workers, document, spec)?;
+            if let Some((events, loads)) = streams.clone() {
+                let (policies, workers) = (Arc::clone(&policies), Arc::clone(&workers));
+                // No shutdown waits for it: a stream it has not moved yet ends with the process.
+                runtime.spawn(async move {
+                    follow_spec(&events, &loads, &policies, &workers).await;
+                });
+            }
+            Ok(())
+        };
         let watch = SpecFileWatch::start(path.into(), engine, check, put);
         self.spec_file_watch = Some(Arc::new(watch));
         self
@@ -1436,6 +1454,7 @@ impl AppContextBuilder {
 
         if let Some(ref registry) = self.policy_registry {
             registry.set_kv_event_monitor(Some(Arc::clone(&monitor)));
+            monitor.follow_peers(registry);
         }
 
         self.kv_event_monitor = Some(monitor);

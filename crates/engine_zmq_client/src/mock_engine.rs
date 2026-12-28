@@ -8,7 +8,12 @@
 
 use std::time::Duration;
 
+pub mod capture;
 use bytes::Bytes;
+pub use capture::{
+    CapturedAudioSpan, CapturedControl, CapturedEngineEvent, CapturedSubmission,
+    CapturingMockEngine, ScriptedVllmReplay, SubmissionCapture,
+};
 use tokio::time::{sleep, timeout};
 use zeromq::{
     prelude::{Socket, SocketRecv, SocketSend},
@@ -103,6 +108,8 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         video_token_id: None,
         vision_patch_size: None,
         vision_downsample_ratio: None,
+        peer_prefix_endpoint: None,
+        peer_prefix_identity: None,
     }
 }
 

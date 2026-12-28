@@ -177,6 +177,7 @@ fn live_batch(seq: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -203,6 +204,7 @@ fn snapshot_batch(
         }),
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 

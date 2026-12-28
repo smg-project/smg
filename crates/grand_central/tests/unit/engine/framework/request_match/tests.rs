@@ -332,21 +332,20 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
 #[test]
 fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     let catalog = estimating().naming_profiles().holding_requests();
-    let lacks = |mode: &str, bindings: &str| {
+    let lacks = |bindings: &str| {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1",
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}},
                     "second":{{"filter":["healthy"],"pick":"passthrough"}}}},
                 "admissions":{{"batch":{{
                     "load_limits":{{"single":[{{"limit":2,"metrics":[{{"name":"sent.requests"}}]}}]}},
-                    "scheduler":{{{mode}"retry_after_s":{{"min":1,"max":2}},
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":2}},
                         "queues":[{{"priority":-1,"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{bindings}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
         lacks_in(&document, &catalog)
     };
-    let (enforce, count_only) = (r#""mode":"enforce","#, "");
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
 
     let held = format!(
@@ -354,28 +353,26 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     );
     let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
         "admission":"batch"},{"match":{"model":"m"},"profile":"second"}"#;
-    for mode in [enforce, count_only] {
-        assert_eq!(lacks(mode, &held), None, "{mode}");
-        assert_eq!(lacks(mode, own), None, "{mode}");
-    }
+    assert_eq!(lacks(&held), None);
+    assert_eq!(lacks(own), None);
 
     let naming = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed"}}"#
     );
-    assert_eq!(lacks(count_only, &naming), None);
+    assert_eq!(lacks(&naming), None);
     let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
         "override":"allowed"},{"match":{"model":"m"},"profile":"second"}"#;
-    assert_eq!(lacks(count_only, own), None);
+    assert_eq!(lacks(own), None);
     let apart = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second"}},
            {{"match":{{"model":"other"}},"profile":"second","override":"allowed"}}"#
     );
-    assert_eq!(lacks(count_only, &apart), None);
+    assert_eq!(lacks(&apart), None);
     let both = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed",
            "admission":"batch"}}"#
     );
-    assert_eq!(lacks(enforce, &both), None);
+    assert_eq!(lacks(&both), None);
 }
 
 #[test]
@@ -498,7 +495,7 @@ fn the_engine_says_an_admission_that_is_on_reads_a_band() {
                 "bindings":[{{"match":{{"model":"*"}},"profile":"first"{name}}}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
-        let engine = document.validate_in(&stating(), &[]);
+        let engine = document.validate_in(&stating().holding_requests(), &[]);
         engine.expect("the document validates").asks_of_callers()
     };
     assert_eq!(asks(true), (false, true));

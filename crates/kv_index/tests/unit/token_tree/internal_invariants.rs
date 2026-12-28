@@ -62,24 +62,14 @@ fn non_root_nodes_use_compact_shard_counts() {
         .expect("inserted child");
     assert_eq!(count_children_shards(&child.children), NODE_SHARD_COUNT);
 
-    let mut held_tenant_shards = Vec::new();
-    for idx in 0..16 {
-        let key = intern_tenant(&format!("token-tree-shard-probe-{idx}"));
-        if let Some(entry) = child.tenant_last_access_time.try_entry(key) {
-            held_tenant_shards.push(entry);
-        }
-    }
-    assert_eq!(held_tenant_shards.len(), NODE_SHARD_COUNT);
-    for idx in 0..64 {
-        let probe = format!("token-tree-shard-check-{idx}");
-        assert!(
-            child
-                .tenant_last_access_time
-                .try_get(probe.as_str())
-                .is_locked(),
-            "unexpected unlocked tenant shard on non-root node"
-        );
-    }
+    assert!(!child.tenant_last_access_time.is_write_locked());
+    let held = child.tenant_last_access_time.write_lock();
+    assert!(
+        child.tenant_last_access_time.is_write_locked(),
+        "non-root tenant map should use a single compact lock"
+    );
+    drop(held);
+    assert!(!child.tenant_last_access_time.is_write_locked());
 }
 
 #[expect(

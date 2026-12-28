@@ -17,7 +17,10 @@ use crate::{
         MediaPartOrder, ModelMetadata, ModelProcessorSpec, ModelRegistryError, RegistryResult,
     },
     types::{FieldLayout, Modality, PromptReplacement, TokenId},
-    vision::{DeepseekV41Processor, PreProcessorConfig, VisionPreProcessor},
+    vision::{
+        preprocessor_config::PatchSize, DeepseekV41Processor, PreProcessorConfig,
+        VisionPreProcessor,
+    },
 };
 
 /// The placeholder text inlined at each image's position; the multimodal
@@ -31,6 +34,144 @@ pub(super) struct DeepseekV41VisionSpec;
 impl DeepseekV41VisionSpec {
     fn image_token_id(metadata: &ModelMetadata) -> RegistryResult<TokenId> {
         metadata.config_token_id("image_token_id")
+    }
+
+    /// Look up a vision geometry field matching SGLang's `DeepseekV41Config`
+    /// `setdefault` precedence: any present top-level `vision_*` key (including
+    /// `null`) wins over nested `vision_config`.
+    fn vision_field<'a>(
+        model_config: &'a Value,
+        nested_key: &str,
+        flat_key: &str,
+    ) -> Option<&'a Value> {
+        match model_config.get(flat_key) {
+            Some(value) => (!value.is_null()).then_some(value),
+            None => model_config
+                .get("vision_config")
+                .and_then(|vision| vision.get(nested_key))
+                .filter(|value| !value.is_null()),
+        }
+    }
+
+    /// Apply checkpoint `vision_config` defaults beneath explicit preprocessor overrides
+    /// and refuse invalid non-null geometry fields.
+    fn merge_vision_config(
+        &self,
+        model_config: &Value,
+        preprocessor_config: &PreProcessorConfig,
+    ) -> RegistryResult<PreProcessorConfig> {
+        let invalid = |reason: &str| ModelRegistryError::InvalidPreprocessorConfig {
+            spec: self.name(),
+            modality: Modality::Image,
+            reason: reason.to_string(),
+        };
+        let parse_usize_min = |value: &Value, min: usize, reason: &str| {
+            value
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v >= min)
+                .ok_or_else(|| invalid(reason))
+        };
+        let mut merged = preprocessor_config.clone();
+        if let Some(patch_size) = merged.patch_size.as_ref() {
+            let valid_square = patch_size
+                .height
+                .filter(|&h| h >= 1)
+                .is_some_and(|h| patch_size.width.is_none_or(|w| w == h));
+            if !valid_square {
+                return Err(invalid("patch_size must be a positive square integer"));
+            }
+        } else if let Some(value) =
+            Self::vision_field(model_config, "patch_size", "vision_patch_size")
+        {
+            let patch_size = value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v >= 1)
+                .ok_or_else(|| invalid("vision_config.patch_size must be a positive integer"))?;
+            merged.patch_size = Some(PatchSize {
+                height: Some(patch_size),
+                width: Some(patch_size),
+            });
+        }
+        if merged.min_pixels.is_none() {
+            if let Some(value) = Self::vision_field(model_config, "min_pixels", "vision_min_pixels")
+            {
+                let min_pixels = parse_usize_min(
+                    value,
+                    0,
+                    "vision_config.min_pixels must be a non-negative integer",
+                )?;
+                merged.min_pixels = Some(min_pixels);
+            }
+        }
+        match merged.extra.get("downsample_ratio") {
+            Some(value) if !value.is_null() => {
+                parse_usize_min(value, 1, "downsample_ratio must be a positive integer")?;
+            }
+            _ => {
+                merged.extra.remove("downsample_ratio");
+                if let Some(value) =
+                    Self::vision_field(model_config, "downsample_ratio", "vision_downsample_ratio")
+                {
+                    let ratio = parse_usize_min(
+                        value,
+                        1,
+                        "vision_config.downsample_ratio must be a positive integer",
+                    )?;
+                    merged
+                        .extra
+                        .insert("downsample_ratio".to_string(), Value::from(ratio));
+                }
+            }
+        }
+        match merged.extra.get("max_image_tokens") {
+            Some(value) if !value.is_null() => {
+                parse_usize_min(value, 4, "max_image_tokens must be an integer >= 4")?;
+            }
+            _ => {
+                merged.extra.remove("max_image_tokens");
+                if let Some(value) =
+                    Self::vision_field(model_config, "max_image_tokens", "vision_max_n_token")
+                {
+                    let max_tokens = parse_usize_min(
+                        value,
+                        4,
+                        "vision_config.max_image_tokens must be an integer >= 4",
+                    )?;
+                    merged
+                        .extra
+                        .insert("max_image_tokens".to_string(), Value::from(max_tokens));
+                }
+            }
+        }
+        match merged.extra.get("max_wh_ratio") {
+            Some(value) if !value.is_null() => {
+                if !value
+                    .as_f64()
+                    .is_some_and(|ratio| ratio.is_finite() && ratio > 0.0)
+                {
+                    return Err(invalid("max_wh_ratio must be a finite positive number"));
+                }
+            }
+            _ => {
+                merged.extra.remove("max_wh_ratio");
+                if let Some(value) =
+                    Self::vision_field(model_config, "max_wh_ratio", "vision_max_wh_ratio")
+                {
+                    if !value
+                        .as_f64()
+                        .is_some_and(|ratio| ratio.is_finite() && ratio > 0.0)
+                    {
+                        return Err(invalid("max_wh_ratio must be a finite positive number"));
+                    }
+                    merged
+                        .extra
+                        .insert("max_wh_ratio".to_string(), value.clone());
+                }
+            }
+        }
+        Ok(merged)
     }
 }
 
@@ -106,14 +247,17 @@ impl ModelProcessorSpec for DeepseekV41VisionSpec {
 
     fn vision_processor(
         &self,
-        _model_config: &Value,
+        model_config: &Value,
         preprocessor_config: &PreProcessorConfig,
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image => Ok(Box::new(DeepseekV41Processor::from_preprocessor_config(
-                preprocessor_config,
-            ))),
+            Modality::Image => {
+                let merged = self.merge_vision_config(model_config, preprocessor_config)?;
+                Ok(Box::new(DeepseekV41Processor::from_preprocessor_config(
+                    &merged,
+                )))
+            }
             _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
@@ -368,5 +512,221 @@ mod tests {
             spec.placeholder_token_id(&missing_metadata),
             Err(ModelRegistryError::MissingConfigField { .. })
         ));
+    }
+
+    #[test]
+    fn vision_processor_reads_model_vision_config_and_flattened_defaults() {
+        let spec = DeepseekV41VisionSpec;
+
+        // Real checkpoint schema with nested vision_config and null max_wh_ratio.
+        let checkpoint_cfg = json!({
+            "model_type": "deepseek_v41",
+            "image_token_id": IMAGE_TOKEN_ID,
+            "vision_config": {
+                "patch_size": 16,
+                "downsample_ratio": 2,
+                "max_image_tokens": 320,
+                "min_pixels": 1024,
+                "max_wh_ratio": null
+            }
+        });
+        let proc_from_nested = spec
+            .vision_processor(
+                &checkpoint_cfg,
+                &PreProcessorConfig::default(),
+                Modality::Image,
+            )
+            .unwrap();
+        assert!(proc_from_nested.calculate_num_tokens(4000, 4000).unwrap() <= 320);
+
+        // SGLang flattened top-level vision_* fallback matches nested vision_config.
+        let flattened_cfg = json!({
+            "model_type": "deepseek_v41",
+            "image_token_id": IMAGE_TOKEN_ID,
+            "vision_patch_size": 16,
+            "vision_downsample_ratio": 2,
+            "vision_max_n_token": 320,
+            "vision_min_pixels": 1024,
+            "vision_max_wh_ratio": null
+        });
+        let proc_from_flat = spec
+            .vision_processor(
+                &flattened_cfg,
+                &PreProcessorConfig::default(),
+                Modality::Image,
+            )
+            .unwrap();
+        assert_eq!(
+            proc_from_nested.calculate_num_tokens(640, 480).unwrap(),
+            proc_from_flat.calculate_num_tokens(640, 480).unwrap()
+        );
+        assert_eq!(
+            proc_from_nested.image_input_elements(640, 480),
+            proc_from_flat.image_input_elements(640, 480)
+        );
+
+        // Explicit PreProcessorConfig overrides model_config.vision_config.
+        let override_pre =
+            PreProcessorConfig::from_json(r#"{"patch_size": 14, "downsample_ratio": 3}"#).unwrap();
+        let proc_override = spec
+            .vision_processor(&checkpoint_cfg, &override_pre, Modality::Image)
+            .unwrap();
+        assert_eq!(
+            proc_override.calculate_num_tokens(640, 480).unwrap(),
+            DeepseekV41Processor::new()
+                .calculate_num_tokens(640, 480)
+                .unwrap()
+        );
+
+        // Any present top-level flattened vision_* key (including null) takes precedence
+        // over nested vision_config, matching SGLang's DeepseekV41Config `setdefault`.
+        let both_nested_and_flat = json!({
+            "model_type": "deepseek_v41",
+            "vision_config": {"patch_size": 14, "downsample_ratio": 2},
+            "vision_patch_size": 16,
+            "vision_downsample_ratio": null
+        });
+        let proc_both = spec
+            .vision_processor(
+                &both_nested_and_flat,
+                &PreProcessorConfig::default(),
+                Modality::Image,
+            )
+            .unwrap();
+        assert_eq!(proc_both.patch_downsample_geometry(), Some((16, 3)));
+
+        // Null nested key falls through to flattened top-level vision_* fallback.
+        let null_nested_with_flat = json!({
+            "model_type": "deepseek_v41",
+            "vision_config": {"patch_size": null},
+            "vision_patch_size": 16
+        });
+        let proc_null_nested = spec
+            .vision_processor(
+                &null_nested_with_flat,
+                &PreProcessorConfig::default(),
+                Modality::Image,
+            )
+            .unwrap();
+        assert_ne!(
+            proc_null_nested.calculate_num_tokens(640, 480).unwrap(),
+            DeepseekV41Processor::new()
+                .calculate_num_tokens(640, 480)
+                .unwrap()
+        );
+
+        // Null preprocessor overrides fall through to checkpoint vision_config limits.
+        let capped_cfg = json!({
+            "model_type": "deepseek_v41",
+            "image_token_id": IMAGE_TOKEN_ID,
+            "vision_config": {
+                "patch_size": 14,
+                "downsample_ratio": 2,
+                "max_image_tokens": 120,
+                "min_pixels": 1024,
+                "max_wh_ratio": 2.0
+            }
+        });
+        let null_overrides = PreProcessorConfig::from_json(
+            r#"{"patch_size": null, "downsample_ratio": null, "max_image_tokens": null, "max_wh_ratio": null}"#,
+        )
+        .unwrap();
+        let proc_null_overrides = spec
+            .vision_processor(&capped_cfg, &null_overrides, Modality::Image)
+            .unwrap();
+        let proc_capped_default = spec
+            .vision_processor(&capped_cfg, &PreProcessorConfig::default(), Modality::Image)
+            .unwrap();
+        assert!(
+            proc_null_overrides
+                .calculate_num_tokens(1024, 1024)
+                .unwrap()
+                <= 120
+        );
+        assert_eq!(
+            proc_null_overrides
+                .calculate_num_tokens(1024, 1024)
+                .unwrap(),
+            proc_capped_default
+                .calculate_num_tokens(1024, 1024)
+                .unwrap()
+        );
+        assert_eq!(
+            proc_null_overrides.calculate_num_tokens(1000, 100).unwrap(),
+            proc_capped_default.calculate_num_tokens(1000, 100).unwrap()
+        );
+        assert_eq!(
+            proc_null_overrides.patch_downsample_geometry(),
+            Some((14, 2))
+        );
+
+        // Malformed or out-of-range preprocessor overrides fail loudly instead of bypassing caps.
+        for bad_pre in [
+            r#"{"patch_size": 0}"#,
+            r#"{"patch_size": {}}"#,
+            r#"{"patch_size": {"height": 14, "width": 16}}"#,
+            r#"{"downsample_ratio": 0}"#,
+            r#"{"downsample_ratio": -1}"#,
+            r#"{"downsample_ratio": "2"}"#,
+            r#"{"downsample_ratio": 2.0}"#,
+            r#"{"downsample_ratio": true}"#,
+            r#"{"max_image_tokens": 3}"#,
+            r#"{"max_image_tokens": -5}"#,
+            r#"{"max_image_tokens": "120"}"#,
+            r#"{"max_image_tokens": 120.0}"#,
+            r#"{"max_image_tokens": true}"#,
+            r#"{"max_wh_ratio": 0.0}"#,
+            r#"{"max_wh_ratio": -2.0}"#,
+            r#"{"max_wh_ratio": "wide"}"#,
+        ] {
+            let pre = PreProcessorConfig::from_json(bad_pre).unwrap();
+            assert!(
+                matches!(
+                    spec.vision_processor(&capped_cfg, &pre, Modality::Image),
+                    Err(ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: "deepseek_v41",
+                        modality: Modality::Image,
+                        ..
+                    })
+                ),
+                "expected InvalidPreprocessorConfig for override {bad_pre}"
+            );
+        }
+
+        // Invalid non-null geometry fields fail loudly rather than clamping or falling back.
+        for bad_vision in [
+            json!({"patch_size": 0}),
+            json!({"patch_size": "14"}),
+            json!({"patch_size": -1}),
+            json!({"min_pixels": -1}),
+            json!({"min_pixels": "295936"}),
+            json!({"downsample_ratio": 0}),
+            json!({"downsample_ratio": "3"}),
+            json!({"max_image_tokens": 2}),
+            json!({"max_image_tokens": "1024"}),
+            json!({"max_wh_ratio": 0.0}),
+            json!({"max_wh_ratio": -2.0}),
+            json!({"max_wh_ratio": "wide"}),
+        ] {
+            let bad_model = json!({
+                "model_type": "deepseek_v41",
+                "vision_config": bad_vision
+            });
+            assert!(
+                matches!(
+                    spec.vision_processor(
+                        &bad_model,
+                        &PreProcessorConfig::default(),
+                        Modality::Image
+                    ),
+                    Err(ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: "deepseek_v41",
+                        modality: Modality::Image,
+                        ..
+                    })
+                ),
+                "expected InvalidPreprocessorConfig for {bad_vision}"
+            );
+        }
     }
 }

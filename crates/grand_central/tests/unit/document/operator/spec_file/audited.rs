@@ -65,12 +65,7 @@ fn a_replica_that_started_under_an_audit_keeps_it_at_its_take() {
             proto::ApplyMode::Audit as i32
         );
         assert_eq!(
-            bed.generations
-                .standing_sent()
-                .expect("held")
-                .status
-                .expect("status")
-                .mode,
+            bed.generations.standing_sent().status.expect("status").mode,
             proto::ApplyMode::Audit as i32
         );
         elector.tick(Instant::now()).expect("a take");
@@ -82,12 +77,7 @@ fn a_replica_that_started_under_an_audit_keeps_it_at_its_take() {
             proto::ApplyMode::Audit as i32
         );
         assert_eq!(
-            bed.generations
-                .standing_sent()
-                .expect("held")
-                .status
-                .expect("status")
-                .mode,
+            bed.generations.standing_sent().status.expect("status").mode,
             proto::ApplyMode::Audit as i32
         );
     }
