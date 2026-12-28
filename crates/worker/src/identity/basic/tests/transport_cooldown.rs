@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{mpsc, Arc},
+    time::Duration,
+};
 
 use parking_lot::Mutex;
 use tokio::time::advance;
@@ -210,6 +213,40 @@ async fn a_replacement_keeps_the_cooldown_of_its_own_engine_alone() {
     assert_eq!(reads(&other), [false; 3]);
 }
 
+#[test]
+fn a_failure_that_races_another_engines_replacement_leaves_it_in() {
+    let old = ready("grpc://engine:1");
+    let new = built("grpc://engine:1", RuntimeType::Vllm, 3);
+    let (replaced, done) = mpsc::channel();
+    // Between the check that the failure is of the current engine and its cooldown, the
+    // replacement goes as far as it can.
+    let (before, after) = (Arc::clone(&old), Arc::clone(&new));
+    LIVENESS_GUARD_HOOK.set(Some(Box::new(move || {
+        thread::spawn(move || replaced.send(after.inherit_shared_state_from(before.as_ref())));
+        thread::sleep(Duration::from_millis(200));
+    })));
+    fail(&old);
+    assert!(LIVENESS_GUARD_HOOK.take().is_none(), "the failure raced");
+    assert!(done.recv().expect("the replacement ends"));
+    assert_eq!(reads(&new), [true; 3]);
+}
+
+#[test]
+fn a_fact_not_yet_published_already_ends_a_workers_eligibility() {
+    let facts: [fn(&WorkerRuntime); 3] = [
+        |rt| rt.set_status(WorkerStatus::Draining),
+        |rt| assert!(rt.set_overloaded(true)),
+        |rt| assert!(rt.set_stall(Some(StallReason::Wedged))),
+    ];
+    for (place, store) in facts.into_iter().enumerate() {
+        let worker = ready("grpc://engine:1");
+        let rt = runtime(&worker);
+        store(&rt);
+        assert_eq!(rt.published_state(), AVAILABLE_CODE, "fact {place}");
+        assert!(!worker.is_healthy_and_eligible(), "fact {place}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failure_through_a_replaced_handle_of_the_same_engine_counts() {
     let old = ready("grpc://engine:1");
@@ -223,8 +260,34 @@ async fn a_failure_through_a_replaced_handle_of_the_same_engine_counts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failure_on_a_connection_the_replacement_did_not_take_over_does_not_count() {
+    let old = ready("grpc://engine:1");
+    let builder = BasicWorkerBuilder::new("grpc://engine:1")
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .health_config(no_health_check());
+    let rekeyed: Arc<dyn Worker> = Arc::new(builder.api_key("another key").build());
+    assert!(rekeyed.inherit_shared_state_from(old.as_ref()));
+    old.abort_background_tasks();
+    fail(&old);
+    assert_eq!(reads(&rekeyed), [true; 3]);
+    fail(&rekeyed);
+    assert_eq!(reads(&rekeyed), [false; 3]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_rank_whose_request_failed_leaves() {
-    let ranks = [ready("grpc://engine:1@0"), ready("grpc://engine:1@1")];
+    let ranks = [0, 1].map(|rank| -> Arc<dyn Worker> {
+        let worker = BasicWorkerBuilder::new("grpc://engine:1")
+            .dp_config(rank, 2)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    });
+    assert_eq!(ranks.each_ref().map(|w| w.dp_rank()), [Some(0), Some(1)]);
+    assert_eq!(ranks[0].base_url(), ranks[1].base_url(), "one engine");
     fail(&ranks[0]);
     assert_eq!(reads(&ranks[0]), [false; 3]);
     assert_eq!(reads(&ranks[1]), [true; 3]);

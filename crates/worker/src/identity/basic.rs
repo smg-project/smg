@@ -73,8 +73,7 @@ pub use crate::{
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
 
-/// Starts the reason of a gRPC connect that failed, and of no local refusal to connect.
-pub const GRPC_CONNECT_FAILED: &str = "Failed to connect to gRPC server: ";
+pub(crate) const GRPC_CONNECT_FAILED: &str = "Failed to connect to gRPC server: ";
 
 async fn connect_zmq_backend(
     connector: Arc<dyn EngineConnector>,
@@ -1406,7 +1405,7 @@ impl BasicWorker {
     /// Whether a published transport cooldown still runs. The first read past its end publishes the
     /// state without it, from the facts, so a newer failure's cooldown stands.
     #[inline(never)]
-    pub(crate) fn cooling_down(&self, rt: &Arc<WorkerRuntime>) -> bool {
+    fn cooling_down(&self, rt: &Arc<WorkerRuntime>) -> bool {
         if rt.published_state() & COOLDOWN_BIT == 0 {
             return false;
         }
@@ -2213,11 +2212,10 @@ impl Worker for BasicWorker {
 
     fn is_healthy_and_eligible(&self) -> bool {
         let rt = self.runtime.load();
-        rt.published_state() == AVAILABLE_CODE
-            || (!self.cooling_down(&rt)
-                && rt.status() == WorkerStatus::Ready
-                && !rt.is_overloaded()
-                && rt.stall_reason().is_none())
+        if rt.published_state() & COOLDOWN_BIT != 0 && self.cooling_down(&rt) {
+            return false;
+        }
+        rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && rt.stall_reason().is_none()
     }
 
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {

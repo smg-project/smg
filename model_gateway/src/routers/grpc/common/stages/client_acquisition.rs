@@ -8,7 +8,7 @@ use crate::routers::{
     common::overload,
     error,
     grpc::{
-        backend_client::{connect_failure, get_backend_client, BackendClient},
+        backend_client::{connect_client, BackendClient},
         context::{ClientSelection, WorkerSelection},
         utils::stream_failure::cool_down,
     },
@@ -67,10 +67,10 @@ pub(crate) async fn acquire_clients(
 async fn get_backend_client_from_worker(
     worker: &Arc<dyn Worker>,
 ) -> Result<BackendClient, Response> {
-    let client_arc = get_backend_client(worker.as_ref())
+    let client_arc = connect_client(worker.as_ref())
         .await
-        .map_err(|e| {
-            cool_down(worker, connect_failure(&e));
+        .map_err(|(e, cause)| {
+            cool_down(worker, cause);
             error!(
                 function = "get_backend_client_from_worker",
                 error = %e,
@@ -94,7 +94,3 @@ async fn get_backend_client_from_worker(
 
     Ok((*client_arc).clone())
 }
-
-#[cfg(test)]
-#[path = "../../../../../tests/unit/routers/grpc/common/stages/client_acquisition/tests.rs"]
-mod tests;

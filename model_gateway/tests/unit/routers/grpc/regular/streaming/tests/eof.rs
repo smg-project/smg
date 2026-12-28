@@ -122,11 +122,6 @@ pub(crate) async fn status_stream(status: &tonic::Status) -> (ProtoStream, JoinH
     (response_stream(frames, client), server)
 }
 
-pub(crate) async fn failed_stream(status: tonic::Status) -> (ProtoStream, JoinHandle<()>) {
-    let (client, server) = mock_client().await;
-    (response_stream(stream::iter([Err(status)]), client), server)
-}
-
 pub(crate) async fn gated_stream(
     first: Vec<proto::GenerateResponse>,
     gate: oneshot::Receiver<()>,

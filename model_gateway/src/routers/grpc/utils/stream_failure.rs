@@ -6,12 +6,9 @@ use std::{fmt, sync::Arc};
 use axum::http::StatusCode;
 use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
 use smg_grpc_client::{is_constraint_failure, is_constraint_refusal, is_request_timeout};
-use smg_worker::{
-    health::liveness,
-    identity::{
-        basic::{ConnectionModeExt, Worker, WorkerType, WorkerTypeExt},
-        endpoint::Endpoint,
-    },
+use smg_worker::identity::{
+    basic::{ConnectionModeExt, Worker, WorkerType, WorkerTypeExt},
+    endpoint::Endpoint,
 };
 use tracing::{error, warn};
 
@@ -134,6 +131,8 @@ pub(crate) fn cool_down_if_disconnected(worker: &Arc<dyn Worker>, status: &tonic
 /// Takes a regular worker out of routing for the `cause` its connection failed. Call it before the
 /// call's load guard drops.
 pub(crate) fn cool_down(worker: &Arc<dyn Worker>, cause: Option<&'static str>) {
+    use smg_worker::health::liveness;
+
     if let (WorkerType::Regular, Some(cause)) = (worker.worker_type(), cause) {
         liveness::on_request_transport_failure(worker, cause);
     }
@@ -372,9 +371,6 @@ impl StreamSource {
                 "Stream ended by the engine before completion: {}",
                 status.message()
             ),
-        }
-        if let Some(worker) = worker {
-            cool_down_if_disconnected(worker, status);
         }
         if let (Some(worker), Some(sample)) = (worker, class.breaker_sample) {
             worker.record_outcome(sample);

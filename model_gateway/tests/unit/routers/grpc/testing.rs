@@ -283,15 +283,19 @@ pub(crate) enum PeerEnd {
     RefusesByGoaway,
 }
 
-/// The status of a call whose worker ends it below gRPC.
-pub(crate) async fn call_ended(end: PeerEnd) -> tonic::Status {
-    use smg_grpc_client::{h2, VllmEngineClient};
+/// The address of a worker that ends its first call below gRPC, and takes no other connection.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded test fixture; the task ends with the test"
+)]
+pub(crate) async fn peer_ending(end: PeerEnd) -> String {
+    use smg_grpc_client::h2;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
     let url = format!("grpc://{}", listener.local_addr().expect("its address"));
-    let worker = async {
+    tokio::spawn(async move {
         let (socket, _) = listener.accept().await.expect("a connection");
         let mut peer = h2::server::handshake(socket).await.expect("a handshake");
         if matches!(end, PeerEnd::RefusesByGoaway) {
@@ -300,17 +304,21 @@ pub(crate) async fn call_ended(end: PeerEnd) -> tonic::Status {
             let call = peer.accept().await.expect("a call");
             let (_request, mut answer) = call.expect("a request");
             if matches!(end, PeerEnd::Dies) {
-                return;
+                drop((answer, peer));
+                return std::future::pending().await;
             }
             answer.send_reset(h2::Reason::CANCEL);
         }
         let _ = std::future::poll_fn(|cx| peer.poll_closed(cx)).await;
-    };
-    let call = async {
-        let client = VllmEngineClient::connect(&url).await.expect("a client");
-        client.health_check().await.expect_err("the peer ended it")
-    };
-    tokio::join!(worker, call).1
+    });
+    url
+}
+
+/// The status of a call whose worker ends it below gRPC.
+pub(crate) async fn call_ended(end: PeerEnd) -> tonic::Status {
+    let client = smg_grpc_client::VllmEngineClient::connect(&peer_ending(end).await).await;
+    let answer = client.expect("a client").health_check().await;
+    answer.expect_err("the peer ended it")
 }
 
 pub(crate) async fn call_refused() -> tonic::Status {

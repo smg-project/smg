@@ -863,6 +863,9 @@ pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static st
     let Some(rt) = worker.runtime_state() else {
         return;
     };
+    // Held from the check of the failed engine to the write: a replacement by another engine puts
+    // itself in place, then clears the cooldown under this lock.
+    let _liveness = rt.liveness_lock();
     with_live_worker(&rt, worker, true, |target| {
         let basic = target.as_any().downcast_ref::<BasicWorker>();
         if basic.is_some_and(|basic| basic.start_transport_cooldown(&rt)) {
@@ -878,11 +881,8 @@ pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static st
 pub(crate) fn sweep(worker: &Arc<dyn Worker>) {
     let (stall, wedge, stale) = thresholds();
     sweep_with(worker, stall, wedge, stale);
-    // After the rules above: a dead worker is vetoed before its cooldown reads as over.
-    let basic = worker.as_any().downcast_ref::<BasicWorker>();
-    if let (Some(basic), Some(rt)) = (basic, worker.runtime_state()) {
-        basic.cooling_down(&rt);
-    }
+    // This read ends a cooldown that has passed. A dead worker is vetoed by the rules above first.
+    worker.is_healthy_and_eligible();
 }
 
 pub(crate) fn sweep_with(

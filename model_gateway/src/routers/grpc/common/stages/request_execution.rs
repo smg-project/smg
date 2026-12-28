@@ -1710,7 +1710,7 @@ async fn execute_embed(
     workers: &WorkerSelection,
     ledger: &AttemptLedger,
 ) -> Result<ExecutionResult, Response> {
-    use futures::future::join_all;
+    use futures::{future::join_all, TryFutureExt};
 
     let client = &*clients.single_or_mismatch("execute_embed")?;
 
@@ -1720,18 +1720,19 @@ async fn execute_embed(
         if let Some(worker) = worker {
             WorkerMetrics::record_worker_request(worker.as_ref());
         }
-        client.embed(request, counts.next().unwrap_or_default())
+        client
+            .embed(request, counts.next().unwrap_or_default())
+            .inspect_err(move |status| {
+                if let Some(worker) = worker {
+                    cool_down_if_disconnected(worker, status);
+                }
+            })
     });
     let answers = if calls.len() <= MAX_IN_FLIGHT_EMBED_CALLS {
         join_all(calls).await
     } else {
         Box::pin(embed_in_window(calls)).await
     };
-    if let Some(worker) = worker {
-        for status in answers.iter().filter_map(|answer| answer.as_ref().err()) {
-            cool_down_if_disconnected(worker, status);
-        }
-    }
     let sample = worker.and_then(|worker| batch_breaker_status(&answers, worker.as_ref()));
     if let Some(status) = sample {
         workers.record_outcome(ledger, status);
