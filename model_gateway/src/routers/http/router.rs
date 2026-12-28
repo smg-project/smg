@@ -9523,6 +9523,56 @@ mod tests {
         assert!(router.routing_derivatives(None, &salted).text.is_some());
     }
 
+    #[tokio::test]
+    async fn a_decisions_request_routes_on_a_marker_at_the_place_of_each_image() {
+        let make = |parts: Value| -> DecisionsRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "input": [{"role": "user", "content": parts}],
+                "questions": [{"type": "predicate", "instructions": "Is this positive?"}],
+            }))
+            .unwrap()
+        };
+        let round_robin = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+        let cache_aware = streaming_router(cache_aware_policy(), 1024 * 1024, vec![]);
+        let text = json!({"type": "input_text", "text": "what does it show"});
+        let image = |data: &str| {
+            json!({
+                "type": "input_image",
+                "image_url": format!("data:image/png;base64,{data}"),
+            })
+        };
+        let around = |part: Value| json!([text, part, text]);
+
+        let plain = make(json!([text, text]));
+        assert!(round_robin.routing_derivatives(None, &plain).text.is_none());
+        assert_eq!(
+            cache_aware
+                .routing_derivatives(None, &plain)
+                .text
+                .as_deref(),
+            Some("what does it show what does it show")
+        );
+
+        let with_a = make(around(image("AAAA")));
+        let with_b = make(around(image("BBBB")));
+        let first = cache_aware.routing_derivatives(None, &with_a).text.unwrap();
+        let other = cache_aware.routing_derivatives(None, &with_b).text.unwrap();
+        assert_eq!(
+            first,
+            cache_aware.routing_derivatives(None, &with_a).text.unwrap()
+        );
+        assert_eq!(first[..18], other[..18]);
+        assert_ne!(first[18..34], other[18..34]);
+        assert!(first.starts_with("what does it show ") && first.ends_with(" what does it show"));
+        assert_eq!(first.len(), 18 + 256 + 18);
+        assert_eq!(first[18..274], first[18..34].repeat(16));
+
+        let plain_words = plain.estimated_input_tokens(None);
+        assert_eq!(with_a.estimated_input_tokens(Some(&first)), plain_words);
+        assert_eq!(with_a.estimated_input_tokens(None), plain_words);
+    }
+
     /// A typed request Grand Central placed reaches the engine by its
     /// load guard and by its answer: one dispatch where this route makes
     /// the guard, and one end with the status the attempt recorded, told
