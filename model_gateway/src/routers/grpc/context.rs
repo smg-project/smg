@@ -296,6 +296,7 @@ pub(crate) struct RoutingSnapshot {
     pub language_model_reads_grids: bool,
     pub cache_partition: CachePartitionDemand,
     pub runtime_pin: Option<WireConstraint>,
+    pub compiled_reading: bool,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};

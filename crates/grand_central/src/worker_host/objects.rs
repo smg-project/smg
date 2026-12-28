@@ -1124,6 +1124,8 @@ impl<G: Generation> Objects<G> {
     }
 
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
+        #[cfg(all(test, feature = "follower"))]
+        OBJECT_LOOKUPS.set(OBJECT_LOOKUPS.get() + 1);
         let held = self.held.read();
         held.objects
             .get(&row)
@@ -2157,6 +2159,9 @@ fn notify_before_reconcile_staged() {
 pub(crate) fn take_row_lent_reads() -> usize {
     ROW_LENT_READS.with(|reads| reads.replace(0))
 }
+
+#[cfg(all(test, feature = "follower"))]
+thread_local!(pub(crate) static OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 #[cfg(all(test, feature = "controller"))]
 pub(crate) fn take_remainders_calls() -> usize {
