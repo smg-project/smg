@@ -43,18 +43,21 @@ use crate::engine::view::WorkerId;
 
 /// The worker crate's KV event port over the worker host's KV tables.
 pub struct KvAdapter {
-    rows: Mutex<Rows>,
+    rows: Arc<Mutex<Rows>>,
     /// Lock-free snapshot of `rows.written`, published on every mutation under `rows`.
-    written_view: ArcSwap<FxHashMap<WorkerId, WrittenEntry>>,
-    left: Condvar,
-    sizes: Mutex<HashMap<Arc<str>, u32>>,
+    written_view: Arc<ArcSwap<FxHashMap<WorkerId, WrittenEntry>>>,
+    left: Arc<Condvar>,
+    sizes: Arc<Mutex<HashMap<Arc<str>, u32>>>,
     /// Each row's [`Feed`] record. Taken alone, under `sizes` or under the rows' lock; while it is
     /// held, nothing waits for another lock of the adapter, tables or holder, or writes a series.
-    feeds: Mutex<FxHashMap<WorkerId, Arc<Feed>>>,
-    feeds_view: ArcSwap<FxHashMap<WorkerId, Arc<Feed>>>,
+    feeds: Arc<Mutex<FxHashMap<WorkerId, Arc<Feed>>>>,
+    feeds_view: Arc<ArcSwap<FxHashMap<WorkerId, Arc<Feed>>>>,
     resyncs: Arc<ResyncBook>,
     ranks: Option<Arc<dyn Ranks>>,
     tables: Arc<KvTables>,
+    /// Per-open feed identity `(row, generation)` set by [`KvHost::open`] so stale callbacks from
+    /// a superseded overlapping feed on the same row are ignored.
+    open: Option<(WorkerId, u64)>,
 }
 
 #[derive(Clone)]
@@ -284,6 +287,7 @@ struct Feed {
     runtime: Option<Arc<WorkerRuntime>>,
     /// The row's open feeds, this record's own among them; read and written under `feeds` only.
     open: AtomicU32,
+    generation: u64,
     /// Epoch and size last confirmed with [`KvAdapter::learn`], packed as `learn` stores them; `0`
     /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
     learned_size: AtomicU64,
@@ -296,16 +300,42 @@ impl KvAdapter {
         let resyncs = Arc::new(ResyncBook::default());
         tables.attach_resync(&resyncs);
         Self {
-            rows: Mutex::new(Rows::default()),
-            written_view: ArcSwap::from_pointee(FxHashMap::default()),
-            left: Condvar::new(),
-            sizes: Mutex::new(HashMap::new()),
-            feeds: Mutex::new(FxHashMap::default()),
-            feeds_view: ArcSwap::from_pointee(FxHashMap::default()),
+            rows: Arc::new(Mutex::new(Rows::default())),
+            written_view: Arc::new(ArcSwap::from_pointee(FxHashMap::default())),
+            left: Arc::new(Condvar::new()),
+            sizes: Arc::new(Mutex::new(HashMap::new())),
+            feeds: Arc::new(Mutex::new(FxHashMap::default())),
+            feeds_view: Arc::new(ArcSwap::from_pointee(FxHashMap::default())),
             resyncs,
             ranks,
             tables,
+            open: None,
         }
+    }
+
+    fn for_open(&self, row: WorkerId, generation: u64) -> Arc<Self> {
+        Arc::new(Self {
+            rows: Arc::clone(&self.rows),
+            written_view: Arc::clone(&self.written_view),
+            left: Arc::clone(&self.left),
+            sizes: Arc::clone(&self.sizes),
+            feeds: Arc::clone(&self.feeds),
+            feeds_view: Arc::clone(&self.feeds_view),
+            resyncs: Arc::clone(&self.resyncs),
+            ranks: self.ranks.clone(),
+            tables: Arc::clone(&self.tables),
+            open: Some((row, generation)),
+        })
+    }
+
+    fn open_gen(&self, id: WorkerId) -> Option<u64> {
+        self.open
+            .and_then(|(row, generation)| (row == id).then_some(generation))
+    }
+
+    fn stale_open(&self, id: WorkerId, feed: Option<&Arc<Feed>>) -> bool {
+        self.open_gen(id)
+            .is_some_and(|generation| feed.is_none_or(|feed| feed.generation != generation))
     }
 
     /// Publishes `rows.written` to the lock-free [`Self::written_view`]; the caller holds `rows`.
@@ -411,15 +441,27 @@ impl KvAdapter {
         {
             return None;
         }
+        let feed_gen = {
+            let feeds = self.feeds.lock();
+            let feed = feeds.get(&stream);
+            if self.stale_open(stream, feed) {
+                return None;
+            }
+            if row != stream {
+                if let Some(feed) = feed {
+                    feed.has_other_ranks.store(true, Ordering::Release);
+                }
+            }
+            feed.map(|feed| feed.generation)
+        };
         // Hidden first (see `unpublish_row`), so no arrival reads a released entry mid-clear.
         self.unpublish_row(row);
         let applied = rows.claim(stream, row)?;
-        if row != stream {
-            if let Some(feed) = self.feeds.lock().get(&stream) {
-                feed.has_other_ranks.store(true, Ordering::Release);
-            }
-        }
-        self.tables.removed(row);
+        self.tables.take_lane(row, || {
+            rank > 0
+                && feed_gen
+                    .is_some_and(|generation| self.resyncs.is_degraded(stream, generation, rank))
+        });
         // Published after the clear while still holding `rows`: a lock-free fast-path admission
         // sees the entry only once the lane is cleared, and until then waits in `applied`.
         self.publish_written(&rows);
@@ -472,8 +514,25 @@ impl KvAdapter {
         }
         for &row in &leaving {
             self.tables.removed(row);
+            if row != stream {
+                self.reapply_degraded(row);
+            }
         }
         answer
+    }
+
+    fn reapply_degraded(&self, row: WorkerId) {
+        let Some(rank) = self.tables.rank_of(row).filter(|&rank| rank > 0) else {
+            return;
+        };
+        if self
+            .tables
+            .degraded_streams(rank)
+            .into_iter()
+            .any(|stream| self.routed(stream, rank) == Some(row))
+        {
+            self.tables.mark_degraded(row, rank);
+        }
     }
 
     fn unreached(rows: &mut Rows, row: WorkerId, reached: &[WorkerId]) -> Vec<WorkerId> {
@@ -495,6 +554,7 @@ impl KvAdapter {
         stands: impl Fn() -> bool,
     ) -> Result<(), SkipReason> {
         self.begin_with_runtime(row, (model, url), None, stands)
+            .map(|_| ())
     }
 
     fn begin_with_runtime(
@@ -503,7 +563,7 @@ impl KvAdapter {
         (model, url): (&str, &str),
         runtime: Option<Arc<WorkerRuntime>>,
         stands: impl Fn() -> bool,
-    ) -> Result<(), SkipReason> {
+    ) -> Result<u64, SkipReason> {
         let mut releases = true;
         loop {
             let begun = self.leave(row, Some(row), |rows| {
@@ -535,14 +595,14 @@ impl KvAdapter {
                 if claimed {
                     self.publish_written(rows);
                 }
-                self.opened_with_runtime(
+                let generation = self.opened_with_runtime(
                     row,
                     model,
                     url,
                     runtime.clone(),
                     rows.fed.get(&row).is_some_and(|f| !f.is_empty()),
                 );
-                (Vec::new(), Some(Ok(())))
+                (Vec::new(), Some(Ok(generation)))
             });
             match begun {
                 Some(begun) => return begun,
@@ -571,7 +631,7 @@ impl KvAdapter {
             .fed
             .get(&row)
             .is_some_and(|fed| !fed.is_empty());
-        self.opened_with_runtime(row, model, url, None, has_other_ranks);
+        let _ = self.opened_with_runtime(row, model, url, None, has_other_ranks);
     }
 
     fn opened_with_runtime(
@@ -581,9 +641,9 @@ impl KvAdapter {
         url: &str,
         runtime: Option<Arc<WorkerRuntime>>,
         has_other_ranks: bool,
-    ) {
-        let seen_low = self.resyncs.open(row);
+    ) -> u64 {
         let mut feeds = self.feeds.lock();
+        let (generation, seen_low) = self.resyncs.open(row);
         let open = feeds
             .get(&row)
             .map_or(0, |before| before.open.load(Ordering::Relaxed));
@@ -592,12 +652,14 @@ impl KvAdapter {
             url: Box::from(url),
             runtime,
             open: AtomicU32::new(open + 1),
+            generation,
             learned_size: AtomicU64::new(0),
             has_other_ranks: AtomicBool::new(has_other_ranks),
             seen_low,
         };
         feeds.insert(row, Arc::new(feed));
         self.feeds_view.store(Arc::new(feeds.clone()));
+        generation
     }
 
     fn note_skipped_upper_rank(&self, id: WorkerId, rank: u16, snapshot: bool, feed: &Feed) {
@@ -606,13 +668,15 @@ impl KvAdapter {
         }
         if rank == 0
             || (rank < 64 && (feed.seen_low.load(Ordering::Acquire) & (1u64 << rank)) != 0)
-            || !self.resyncs.record_seen_rank(id, rank)
+            || !self.resyncs.record_seen_rank(id, feed.generation, rank)
         {
             return;
         }
-        let routed = self.routed(id, rank);
-        if routed.is_some_and(|row| self.tables.has_lane(row, rank)) {
-            notify_resyncs(self.tables.plan_rank(&[id], rank));
+        if let Some(row) = self
+            .routed(id, rank)
+            .filter(|&row| self.tables.has_lane(row, rank))
+        {
+            notify_resyncs(self.tables.plan_rank(&[id], row, rank));
         }
     }
 
@@ -730,7 +794,7 @@ impl KvAdapter {
                 .admit_noted_cached(row, rank, cached_lane, facts, &mut |lane| {
                     if *emptied != Some(lane.emptied()) {
                         if rank > 0 {
-                            self.resyncs.record_seen_rank(id, rank);
+                            self.resyncs.record_seen_rank(id, feed.generation, rank);
                         }
                         state.index_emptied_in(&Lane(lane), lane.worker());
                     }
@@ -841,14 +905,15 @@ impl KvEventSink for KvAdapter {
         facts: BatchFacts,
         batch: &KvEventBatch,
     ) -> BatchOutcome {
-        let Some(row) = self.routed(id, rank) else {
-            if let Some(feed) = self.feeds_view.load().get(&id) {
-                self.note_skipped_upper_rank(id, rank, facts.snapshot.is_some(), feed);
-            }
+        let feeds = self.feeds_view.load();
+        let Some(feed) = feeds
+            .get(&id)
+            .filter(|feed| !self.stale_open(id, Some(feed)))
+        else {
             return BatchOutcome::Skipped;
         };
-        let feeds = self.feeds_view.load();
-        let Some(feed) = feeds.get(&id) else {
+        let Some(row) = self.routed(id, rank) else {
+            self.note_skipped_upper_rank(id, rank, facts.snapshot.is_some(), feed);
             return BatchOutcome::Skipped;
         };
         if facts.snapshot.is_some() {
@@ -877,8 +942,17 @@ impl KvEventSink for KvAdapter {
     }
 
     fn reconnected(&self, id: WorkerId) {
+        let feeds = self.feeds_view.load();
+        let Some(feed) = feeds
+            .get(&id)
+            .filter(|feed| !self.stale_open(id, Some(feed)))
+        else {
+            return;
+        };
         // What the connection before served or skipped says nothing of this one.
-        self.resyncs.clear_seen(id, 0);
+        if !self.resyncs.clear_seen(id, feed.generation, 0) {
+            return;
+        }
         for (row, applied) in self.written_by(id) {
             let locked = applied.state.lock();
             if locked.released {
@@ -892,6 +966,9 @@ impl KvEventSink for KvAdapter {
         // The record is read first and its lock let go; the series is written last, with no lock
         // held: a recorder is the host's, and a removal asks for the records' lock under the rows'.
         let feed = self.feeds.lock().get(&id).cloned();
+        if self.stale_open(id, feed.as_ref()) {
+            return;
+        }
         if reason == ResyncReason::Snapshot {
             if let Some(feed) = &feed {
                 feed.seen_low.fetch_or(SNAPSHOT_BIT, Ordering::Release);
@@ -926,7 +1003,14 @@ impl KvEventSink for KvAdapter {
                     }
                     missed += self.tables.resync(row, None, reason);
                 }
-                self.resyncs.clear_seen(id, SNAPSHOT_BIT);
+                if let Some(feed) = &feed {
+                    self.resyncs.clear_seen(id, feed.generation, SNAPSHOT_BIT);
+                }
+            }
+        }
+        if reason != ResyncReason::SnapshotAbandoned {
+            if let Some(feed) = &feed {
+                self.resyncs.clear_degraded(id, feed.generation, rank);
             }
         }
         if let Some(feed) = feed {
@@ -947,9 +1031,13 @@ impl KvEventSink for KvAdapter {
     }
 
     fn take_resync(&self, id: WorkerId) -> Option<ResyncWatch> {
+        let expected = self.open_gen(id);
         let (mut feed, mut missed) = (None, 0);
-        let (watch, fresh) = self.resyncs.take(id, || {
+        let (watch, fresh) = self.resyncs.take(id, expected, || {
             feed = self.feeds.lock().get(&id).cloned();
+            if self.stale_open(id, feed.as_ref()) {
+                return;
+            }
             // Each row's state is held through its reset, as in `resync`.
             for (row, applied) in self.written_by(id) {
                 let locked = applied.state.lock();
@@ -978,7 +1066,28 @@ impl KvEventSink for KvAdapter {
 
     fn cursor(&self, id: WorkerId, rank: u16) -> Option<KvCursor> {
         let row = self.routed(id, rank)?;
-        self.tables.cursor(row, rank)
+        let cursor = self.tables.cursor(row, rank);
+        if rank != 0 || self.ranks.is_none() || cursor.is_some_and(|c| c.publisher_incarnation != 0)
+        {
+            return cursor;
+        }
+        // A resync in place keeps the upper ranks' blocks, so while rank 0 is unheard their
+        // incarnation is named: a restarted relay then refuses the resume, which clears them.
+        let inc = self
+            .written_by(id)
+            .into_iter()
+            .filter(|&(fed, _)| fed != id)
+            .find_map(|(fed, _)| {
+                let inc = self.tables.incarnation(fed);
+                (inc != 0).then_some(inc)
+            });
+        match inc {
+            Some(inc) => Some(KvCursor {
+                publisher_incarnation: inc,
+                ..cursor.unwrap_or_default()
+            }),
+            None => cursor,
+        }
     }
 
     fn removed(&self, id: WorkerId) {
@@ -1094,10 +1203,10 @@ where
                 .begin_with_runtime(row, (model, worker.url()), worker.runtime_state(), || {
                     self.row_of(worker) == Some(row)
                 })
-                .map(|()| row)
+                .map(|generation| (row, generation))
         });
         match ticket {
-            Ok(row) => Some((Arc::clone(&self.sink), row)),
+            Ok((row, generation)) => Some((self.sink.for_open(row, generation), row)),
             Err(SkipReason::NoRow) => {
                 tracing::warn!(
                     worker_url = %worker.redacted_url(),

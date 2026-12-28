@@ -25,6 +25,7 @@ const MODEL: &str = "m";
 const ENGINE: &str = "grpc://127.0.0.1:41010";
 const RANK0_URL: &str = "grpc://127.0.0.1:41010#0";
 const RANK1_URL: &str = "grpc://127.0.0.1:41010#1";
+const RANK2_URL: &str = "grpc://127.0.0.1:41010#2";
 const WAIT_BOUND: Duration = Duration::from_secs(5);
 
 struct LateRankBed {
@@ -360,8 +361,8 @@ async fn simultaneous_upper_rank_registration_triggers_no_spurious_resync() {
     tokio::join!(biased; feed.run(stopped), driver);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_late_upper_rank_on_a_stream_that_served_no_snapshot_changes_nothing() {
+#[tokio::test]
+async fn live_only_late_upper_rank_keeps_healthy_blocks_and_marks_late_rank_degraded() {
     let (feed, mut bed) = LateRankBed::new();
     let rank0 = bed.upsert_rank(RANK0_URL, 0, 2).expect("rank 0 row");
     let (stop, stopped) = watch::channel(false);
@@ -379,13 +380,16 @@ async fn a_late_upper_rank_on_a_stream_that_served_no_snapshot_changes_nothing()
         bed.assert_blocks(rank0, 0, &[3]);
 
         let rank1 = bed.upsert_rank(RANK1_URL, 1, 2).expect("rank 1 row");
-        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             bed.subscribes.try_recv().is_err(),
             "a stream that served no snapshot is not reconnected for a late rank"
         );
         bed.assert_blocks(rank0, 0, &[3]);
-        assert_eq!(bed.tables.lane_metrics().get(&rank1), Some(&(0, false)));
+        assert_eq!(
+            bed.tables.lane_metrics().get(&rank1),
+            Some(&(0, true)),
+            "late upper rank on live-only relay must be marked degraded immediately"
+        );
 
         tx1.send(Ok(ranked_delta(0, 2, 5)))
             .expect("send rank 0 follow-up delta on retained stream");
@@ -410,12 +414,12 @@ async fn a_late_upper_rank_on_a_stream_that_served_no_snapshot_changes_nothing()
             Some(KvCursor {
                 applied: 2,
                 replay_pending: false,
-                degraded: false,
+                degraded: true,
                 publisher_incarnation: 0,
             }),
-            "the late rank's lane is fed from its next delta, as before"
+            "late rank on live-only stream must remain degraded until an authoritative rebuild"
         );
-        assert_eq!(bed.tables.lane_metrics().get(&rank1), Some(&(1, false)));
+        assert_eq!(bed.tables.lane_metrics().get(&rank1), Some(&(1, true)));
         let rank0_worker = bed
             .objects
             .registry()
@@ -432,6 +436,64 @@ async fn a_late_upper_rank_on_a_stream_that_served_no_snapshot_changes_nothing()
 
         stop.send_replace(true);
         drop(tx1);
+    };
+
+    tokio::join!(biased; feed.run(stopped), driver);
+}
+
+#[tokio::test]
+async fn late_rank_resync_with_silent_rank_zero_preserves_incarnation_across_publisher_restart() {
+    let (feed, mut bed) = LateRankBed::new();
+    let rank0 = bed.upsert_rank(RANK0_URL, 0, 3).expect("rank 0 row");
+    let rank1 = bed.upsert_rank(RANK1_URL, 1, 3).expect("rank 1 row");
+    let (stop, stopped) = watch::channel(false);
+
+    let driver = async {
+        let initial = bed.next_subscribe().await.expect("initial subscribe");
+        assert_eq!((initial.start_seq, initial.publisher_incarnation), (0, 0));
+        let tx1 = initial.open_stream();
+
+        let mut chunk1 = ranked_snapshot(1, 10, 0, 2, &[1]);
+        chunk1.publisher_incarnation = 77;
+        let mut chunk2 = ranked_snapshot(2, 10, 1, 2, &[2]);
+        chunk2.publisher_incarnation = 77;
+        tx1.send(Ok(chunk1)).expect("send rank 1 snapshot chunk");
+        tx1.send(Ok(chunk2))
+            .expect("send rank 2 snapshot chunk before registration");
+        bed.wait_cursor(rank1, 1, 10).await;
+        bed.assert_blocks(rank1, 1, &[1]);
+        assert_eq!(bed.tables.cursor(rank0, 0), None, "rank 0 stays silent");
+
+        let rank2 = bed.upsert_rank(RANK2_URL, 2, 3).expect("rank 2 row");
+        let reconnect = bed
+            .next_subscribe()
+            .await
+            .expect("late rank 2 must trigger a reconnect");
+        assert_eq!(
+            (reconnect.start_seq, reconnect.publisher_incarnation),
+            (0, 77),
+            "block-retaining resync must carry observed publisher incarnation when rank 0 is silent"
+        );
+        // Simulate a restarted relay with a new incarnation that has not relayed anything yet.
+        reconnect.refuse(tonic::Status::out_of_range("publisher restarted"));
+
+        let fresh = bed
+            .next_subscribe()
+            .await
+            .expect("OutOfRange must retry from (0, 0)");
+        assert_eq!((fresh.start_seq, fresh.publisher_incarnation), (0, 0));
+        let tx3 = fresh.open_stream();
+
+        let mut live_rank2 = ranked_delta(2, 1, 9);
+        live_rank2.publisher_incarnation = 99;
+        tx3.send(Ok(live_rank2))
+            .expect("send rank 2 live delta on new incarnation");
+        bed.wait_cursor(rank2, 2, 1).await;
+        bed.assert_blocks(rank1, 1, &[]);
+        bed.assert_blocks(rank2, 2, &[9]);
+
+        stop.send_replace(true);
+        drop((tx1, tx3));
     };
 
     tokio::join!(biased; feed.run(stopped), driver);

@@ -229,14 +229,25 @@ impl Held {
         let engine = dial_address(&row.facts);
         let same = self.objects.get(&row.id).is_some_and(|(_, l)| {
             engine_of(l.object.as_ref()) == engine && l.remainder.dp_rank == row.facts.dp_rank
-        });
-        self.unrank(row.id);
-        self.rank(row.id, &row.facts);
+        }) && self
+            .ranks
+            .get(engine)
+            .is_some_and(|rows| rows.contains(&(row.facts.dp_rank, row.id)));
+        let promoted = if same {
+            None
+        } else {
+            let promoted = self.unrank(row.id);
+            self.rank(row.id, &row.facts);
+            promoted
+        };
         let new_lane = self.tables.as_ref().and_then(|t| t.member(row)).is_some();
+        let mut pending = promoted.map_or_else(Vec::new, |(eng, rank, next)| {
+            self.notify_rank(&eng, next, rank, true)
+        });
         if new_lane || !same {
-            return self.notify_rank(engine, row.id, row.facts.dp_rank, !new_lane);
+            pending.extend(self.notify_rank(engine, row.id, row.facts.dp_rank, !new_lane));
         }
-        Vec::new()
+        pending
     }
 
     fn notify_rank(&self, eng: &str, row: WorkerId, rank: u16, check_lane: bool) -> PendingResyncs {
@@ -253,7 +264,7 @@ impl Held {
             .iter()
             .filter_map(|&(r, id)| (r == 0).then_some(id))
             .collect();
-        tables.plan_rank(&rank0s, rank)
+        tables.plan_rank(&rank0s, row, rank)
     }
 
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
@@ -263,32 +274,39 @@ impl Held {
             .push((facts.dp_rank, row));
     }
 
-    fn unrank(&mut self, row: WorkerId) {
-        let standing = self.objects.get(&row);
-        let Some(address) = standing.map(|(_, laid)| engine_of(laid.object.as_ref())) else {
-            return;
-        };
-        let Some(rows) = self.ranks.get_mut(address) else {
-            return;
-        };
+    fn unrank(&mut self, row: WorkerId) -> Option<(String, u16, WorkerId)> {
+        let (_, laid) = self.objects.get(&row)?;
+        let (address, rank) = (engine_of(laid.object.as_ref()), laid.remainder.dp_rank);
+        let rows = self.ranks.get_mut(address)?;
+        let first =
+            |rs: &[(u16, WorkerId)]| rs.iter().find(|&&(r, _)| r == rank).map(|&(_, id)| id);
+        let was_active = rank > 0 && first(rows) == Some(row);
         rows.retain(|&(_, ranked)| ranked != row);
+        let next = was_active
+            .then(|| first(rows))
+            .flatten()
+            .map(|id| (address.to_owned(), rank, id));
         if rows.is_empty() {
             self.ranks.remove(address);
         }
+        next
     }
 
     /// The trees are not notified here: `Self::end` and `Self::tell_a_list_left` do.
-    fn leave(&mut self, id: WorkerId) -> Option<Laid> {
+    fn leave(&mut self, id: WorkerId) -> (Option<Laid>, PendingResyncs) {
         // The rank first: it is found by the row's object.
-        self.unrank(id);
+        let promoted = self.unrank(id);
         let stood = self.replace(id, None);
         if let Some(tables) = &self.tables {
             tables.forget(id);
         }
-        stood
+        let pending = promoted.map_or_else(Vec::new, |(eng, rank, next)| {
+            self.notify_rank(&eng, next, rank, true)
+        });
+        (stood, pending)
     }
 
-    fn end(&mut self, id: WorkerId) -> Option<Laid> {
+    fn end(&mut self, id: WorkerId) -> (Option<Laid>, PendingResyncs) {
         // The trees first: the address is the standing object's.
         #[cfg(feature = "controller")]
         if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
@@ -1304,7 +1322,8 @@ impl<G: Generation> Objects<G> {
                 self.registry.release_reservation(&url);
             }
         }
-        let stood = self.held.write().end(id);
+        let (stood, notify) = self.held.write().end(id);
+        notify_resyncs(notify);
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
         #[cfg(all(test, feature = "controller"))]
         notify_after_end(id);
@@ -1438,12 +1457,13 @@ impl<G: Generation> Objects<G> {
                 id = self.registry.reserve_id_for_url(&row.facts.key);
             } else {
                 handed = true;
-                let stood = {
+                let (stood, leave_notify) = {
                     let mut held = self.held.write();
                     #[cfg(feature = "controller")]
                     held.tell_a_list_left(other.row, &object, &row.facts);
                     held.leave(other.row)
                 };
+                notify_resyncs(leave_notify);
                 self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
             }
         }

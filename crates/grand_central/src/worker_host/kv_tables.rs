@@ -247,6 +247,11 @@ struct Lane {
 }
 
 impl Lane {
+    fn mark_degraded(&mut self) {
+        self.cursor.mark_degraded();
+        self.degraded.store(true, Ordering::Relaxed);
+    }
+
     fn start_over(&mut self) {
         self.cursor.reset();
         self.degraded.store(false, Ordering::Relaxed);
@@ -380,11 +385,19 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
 /// has seen.
 pub(super) const SNAPSHOT_BIT: u64 = 1;
 
+enum SeenPlan {
+    None,
+    Resync,
+    Degrade,
+}
+
 pub(super) struct StreamResync {
     tx: watch::Sender<u64>,
     applied: u64,
+    generation: u64,
     seen_low: Arc<AtomicU64>,
     seen_high: rustc_hash::FxHashSet<u16>,
+    degraded: rustc_hash::FxHashSet<u16>,
 }
 
 impl StreamResync {
@@ -401,16 +414,29 @@ impl StreamResync {
         self.seen_high.clear();
     }
 
-    /// Whether the connection served a snapshot and has seen `rank`, which this forgets.
-    fn takes_seen(&mut self, rank: u16) -> bool {
-        if self.seen_low.load(Ordering::Acquire) & SNAPSHOT_BIT == 0 {
-            return false;
+    /// Plans a late registration of `rank`: reconnects a connection that served a snapshot, or
+    /// records `rank` as partial on one that served none.
+    fn plan_seen(&mut self, rank: u16) -> SeenPlan {
+        let low = self.seen_low.load(Ordering::Acquire);
+        let snap = low & SNAPSHOT_BIT != 0;
+        let seen = match (rank < 64, snap) {
+            (true, true) => {
+                let bit = 1u64 << rank;
+                self.seen_low.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+            }
+            (true, false) => low & (1u64 << rank) != 0,
+            (false, true) => self.seen_high.remove(&rank),
+            (false, false) => self.seen_high.contains(&rank),
+        };
+        if !seen {
+            return SeenPlan::None;
         }
-        if rank < 64 {
-            let bit = 1u64 << rank;
-            self.seen_low.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+        if snap {
+            self.degraded.remove(&rank);
+            SeenPlan::Resync
         } else {
-            self.seen_high.remove(&rank)
+            self.degraded.insert(rank);
+            SeenPlan::Degrade
         }
     }
 }
@@ -426,24 +452,32 @@ pub(super) fn notify_resyncs(pending: PendingResyncs) {
 /// Leaf-locked per-stream resync watches for late upper-rank registrations.
 #[derive(Default)]
 pub(super) struct ResyncBook {
+    next_gen: AtomicU64,
     pub(super) streams: Mutex<FxHashMap<WorkerId, StreamResync>>,
 }
 
 impl ResyncBook {
-    pub(super) fn open(&self, id: WorkerId) -> Arc<AtomicU64> {
+    pub(super) fn open(&self, id: WorkerId) -> (u64, Arc<AtomicU64>) {
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let seen_low = Arc::new(AtomicU64::new(0));
         let mut streams = self.streams.lock();
-        let entry = streams.entry(id).or_insert_with(|| StreamResync {
-            tx: watch::channel(0).0,
-            applied: 0,
-            seen_low: Arc::default(),
-            seen_high: rustc_hash::FxHashSet::default(),
-        });
-        Arc::clone(&entry.seen_low)
+        streams.insert(
+            id,
+            StreamResync {
+                tx: watch::channel(0).0,
+                applied: 0,
+                generation,
+                seen_low: Arc::clone(&seen_low),
+                seen_high: rustc_hash::FxHashSet::default(),
+                degraded: rustc_hash::FxHashSet::default(),
+            },
+        );
+        (generation, seen_low)
     }
 
-    pub(super) fn record_seen_rank(&self, id: WorkerId, rank: u16) -> bool {
+    pub(super) fn record_seen_rank(&self, id: WorkerId, generation: u64, rank: u16) -> bool {
         let mut streams = self.streams.lock();
-        let Some(e) = streams.get_mut(&id) else {
+        let Some(e) = streams.get_mut(&id).filter(|e| e.generation == generation) else {
             return false;
         };
         if rank < 64 {
@@ -455,26 +489,63 @@ impl ResyncBook {
     }
 
     /// Forgets the ranks the stream has seen; a `keep` of 0 forgets its snapshot too.
-    pub(super) fn clear_seen(&self, id: WorkerId, keep: u64) {
-        if let Some(e) = self.streams.lock().get_mut(&id) {
-            e.forget(keep);
+    pub(super) fn clear_seen(&self, id: WorkerId, generation: u64, keep: u64) -> bool {
+        let mut streams = self.streams.lock();
+        let Some(e) = streams.get_mut(&id).filter(|e| e.generation == generation) else {
+            return false;
+        };
+        e.forget(keep);
+        true
+    }
+
+    pub(super) fn is_degraded(&self, id: WorkerId, generation: u64, rank: u16) -> bool {
+        self.streams
+            .lock()
+            .get(&id)
+            .filter(|e| e.generation == generation)
+            .is_some_and(|e| e.degraded.contains(&rank))
+    }
+
+    pub(super) fn clear_degraded(&self, id: WorkerId, generation: u64, rank: Option<u16>) {
+        if let Some(e) = self
+            .streams
+            .lock()
+            .get_mut(&id)
+            .filter(|e| e.generation == generation)
+        {
+            match rank {
+                Some(rank) => {
+                    e.degraded.remove(&rank);
+                }
+                None => e.degraded.clear(),
+            }
         }
     }
 
-    pub(super) fn take(&self, id: WorkerId, clear: impl FnOnce()) -> Option<(ResyncWatch, bool)> {
-        let target = {
+    pub(super) fn take(
+        &self,
+        id: WorkerId,
+        expected_gen: Option<u64>,
+        clear: impl FnOnce(),
+    ) -> Option<(ResyncWatch, bool)> {
+        let (target, generation) = {
             let mut streams = self.streams.lock();
-            let e = streams.get_mut(&id)?;
+            let e = streams
+                .get_mut(&id)
+                .filter(|e| expected_gen.is_none_or(|generation| e.generation == generation))?;
             let req = *e.tx.borrow();
             if req == e.applied {
                 return Some((e.watch(false), false));
             }
             e.forget(SNAPSHOT_BIT);
-            req
+            e.degraded.clear();
+            (req, e.generation)
         };
         clear();
         let mut streams = self.streams.lock();
-        let e = streams.get_mut(&id)?;
+        let e = streams
+            .get_mut(&id)
+            .filter(|e| e.generation == generation)?;
         let fresh = e.applied != target;
         e.applied = target;
         Some((e.watch(true), fresh))
@@ -601,32 +672,84 @@ impl KvTables {
         self.lane(id, Some(rank)).is_some()
     }
 
+    pub(super) fn rank_of(&self, id: WorkerId) -> Option<u16> {
+        self.table.lock().lanes.get(&id).map(|entry| entry.rank)
+    }
+
+    pub(super) fn incarnation(&self, id: WorkerId) -> u64 {
+        self.lane(id, None)
+            .map_or(0, |lane| lane.lock().cursor.view().publisher_incarnation)
+    }
+
+    pub(super) fn mark_degraded(&self, id: WorkerId, rank: u16) {
+        if let Some(lane) = self.lane(id, Some(rank)) {
+            let mut lane = lane.lock();
+            if !lane.heard {
+                lane.mark_degraded();
+            }
+        }
+    }
+
+    /// `degraded` is read under the lane's lock: a mark it misses waits there and lands after.
+    pub(super) fn take_lane(&self, id: WorkerId, degraded: impl FnOnce() -> bool) {
+        if let Some(lane) = self.lane(id, None) {
+            let mut lane = lane.lock();
+            lane.start_over();
+            if degraded() {
+                lane.mark_degraded();
+            }
+        }
+    }
+
     pub(super) fn attach_resync(&self, book: &Arc<ResyncBook>) {
         let mut books = self.resync_books.lock();
         books.retain(|weak| weak.strong_count() > 0);
         books.push(Arc::downgrade(book));
     }
 
-    /// The watches of the streams in `ids` that served a snapshot and have seen `rank`. A stream
-    /// that served none may replay nothing, so it is left as it is.
-    pub(super) fn plan_rank(&self, ids: &[WorkerId], rank: u16) -> PendingResyncs {
-        if ids.is_empty() || rank == 0 {
-            return Vec::new();
-        }
+    fn live_books(&self) -> Vec<Arc<ResyncBook>> {
         let mut live = Vec::new();
         self.resync_books
             .lock()
             .retain(|w| w.upgrade().map(|b| live.push(b)).is_some());
+        live
+    }
+
+    pub(super) fn degraded_streams(&self, rank: u16) -> Vec<WorkerId> {
+        let mut ids = Vec::new();
+        for book in self.live_books() {
+            let streams = book.streams.lock();
+            for (&id, entry) in &*streams {
+                if entry.degraded.contains(&rank) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Plans a late registration of `rank`: reconnects streams whose connection served a snapshot,
+    /// and marks the lane degraded when a stream that served none already saw `rank`.
+    pub(super) fn plan_rank(&self, ids: &[WorkerId], row: WorkerId, rank: u16) -> PendingResyncs {
+        if ids.is_empty() || rank == 0 {
+            return Vec::new();
+        }
         let mut pending = Vec::new();
-        for book in live {
+        let mut degrade = false;
+        for book in self.live_books() {
             let mut streams = book.streams.lock();
             for id in ids {
                 if let Some(e) = streams.get_mut(id) {
-                    if e.takes_seen(rank) {
-                        pending.push(e.tx.clone());
+                    match e.plan_seen(rank) {
+                        SeenPlan::Resync => pending.push(e.tx.clone()),
+                        SeenPlan::Degrade => degrade = true,
+                        SeenPlan::None => {}
                     }
                 }
             }
+        }
+        if degrade {
+            self.mark_degraded(row, rank);
         }
         pending
     }

@@ -68,6 +68,9 @@ impl RankCursor {
             self.applied = Some(seq);
             self.track_incarnation(incarnation);
             self.replay = None;
+            if clears_cache {
+                self.degraded = false;
+            }
             return BatchAdmission::Apply;
         };
         if last.checked_add(1) == Some(seq) {
@@ -116,6 +119,10 @@ impl RankCursor {
         self.replay = None;
         self.degraded = partial;
         self.fresh = false;
+    }
+
+    pub fn mark_degraded(&mut self) {
+        self.degraded = true;
     }
 
     /// Marks a new connection; call it before the connection's first batch.

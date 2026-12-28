@@ -130,7 +130,9 @@ fn a_worker_with_a_row_is_enrolled_under_the_rows_id_and_seeds_the_block_size() 
     assert_eq!(f.tables.block_size(MODEL), Some(BLOCK_SIZE));
     let (sink, row) = host.open(ticket, &worker, MODEL).expect("the row's feed");
     assert_eq!(row, f.row);
-    assert!(Arc::ptr_eq(&sink, &host.sink));
+    assert!(Arc::ptr_eq(&sink.rows, &host.sink.rows));
+    assert!(Arc::ptr_eq(&sink.tables, &host.sink.tables));
+    assert!(sink.open.is_some());
 }
 
 #[test]

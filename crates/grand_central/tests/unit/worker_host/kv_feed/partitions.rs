@@ -73,7 +73,7 @@ enum EngineResponse {
 
 pub(super) struct PendingSubscribe {
     pub(super) start_seq: u64,
-    publisher_incarnation: u64,
+    pub(super) publisher_incarnation: u64,
     reply: oneshot::Sender<EngineResponse>,
 }
 
@@ -86,7 +86,7 @@ impl PendingSubscribe {
         tx
     }
 
-    fn refuse(self, status: Status) {
+    pub(super) fn refuse(self, status: Status) {
         let _ = self.reply.send(EngineResponse::Refuse(status));
     }
 }
