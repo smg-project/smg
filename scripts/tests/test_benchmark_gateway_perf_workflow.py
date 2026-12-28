@@ -10,22 +10,26 @@ from pathlib import Path
 import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/benchmark-gateway-perf.yml"
-SIDES = ("base", "pr")
 
 
 def test_driver_gets_fresh_copies_of_both_gateways(tmp_path: Path) -> None:
     steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["gateway-perf"]["steps"]
     measure = next(step["run"] for step in steps if step.get("id") == "measure")
     bed = tmp_path / "gateway-perf"
-    built = {}
-    for side in SIDES:
-        gateway = bed / side / "smg"
-        gateway.parent.mkdir(parents=True)
-        gateway.write_text(side)
-        gateway.chmod(0o755)
-        built[side] = gateway.open()  # Held open, so that no copy can get its inode number.
+    for side in ("base", "pr"):
+        built = tmp_path / side
+        built.write_text(side)
+        built.chmod(0o755)
+        (bed / side).mkdir(parents=True)
+        (bed / side / "smg").hardlink_to(built)  # One file until the step copies it.
     driver = bed / "gateway-perf"
-    driver.write_text('#!/bin/sh\nls -i "$RUNNER_TEMP"/gateway-perf/*/smg > seen\n')
+    driver.write_text(
+        "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        '  case $1 in --base | --head) [ "$2" -ef "$(cat "$2")" ] || echo "$1 $(cat "$2")" ;; esac\n'
+        "  shift\n"
+        "done > copies\n"
+    )
     driver.chmod(0o755)
 
     subprocess.run(
@@ -40,10 +44,4 @@ def test_driver_gets_fresh_copies_of_both_gateways(tmp_path: Path) -> None:
         check=True,
     )
 
-    seen = dict(reversed(line.split()) for line in (tmp_path / "seen").read_text().splitlines())
-    for side in SIDES:
-        gateway = bed / side / "smg"
-        assert int(seen[str(gateway)]) != os.fstat(built[side].fileno()).st_ino
-        assert gateway.read_text() == side
-        assert os.access(gateway, os.X_OK)
-        built[side].close()
+    assert (tmp_path / "copies").read_text() == "--base base\n--head pr\n"
