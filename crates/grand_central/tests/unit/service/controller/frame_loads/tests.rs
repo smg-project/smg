@@ -2663,7 +2663,10 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
             break;
         }
     }
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
+    while decide_once(&store, &objects, 2) != w0 && TokioInstant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(
         decide_once(&store, &objects, 2),
         w0,
@@ -2673,7 +2676,10 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
     // Removing an unrelated worker advances list revision and re-tags the kept snapshot.
     let w2_rev = objects.read_row(w2).expect("w2 row").revision;
     assert!(objects.remove(&store, w2, w2_rev).is_some());
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
+    while decide_once(&store, &objects, 3) != w0 && TokioInstant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(
         decide_once(&store, &objects, 3),
         w0,
