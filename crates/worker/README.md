@@ -44,6 +44,7 @@ On this page:
 - [A host's first steps](#a-hosts-first-steps)
 - [The wire types and the proto](#the-wire-types-and-the-proto)
 - [The ports a host implements](#the-ports-a-host-implements)
+- [The transport hook of a gRPC channel](#the-transport-hook-of-a-grpc-channel)
 - [Versioning](#versioning)
 - [Where things are](#where-things-are)
 - [How this page stays true](#how-this-page-stays-true)
@@ -372,6 +373,10 @@ So a hook must keep to this:
     if it blocks the worker that polls for I/O, no other wakes up to take over.
 - **Hand the work to a task.** Spawn the call, or send the state to a task
   that makes it, and return. What the call reports then waits its turn.
+- **Never panic.** The panic unwinds out of the poll that saw the change. The
+  call that read the confirming reply or that dialed panics too, and so does
+  `connect_channel_with`. In the connection's own task no call sees it. The
+  state counts as told, and later reports still reach the hook.
 - **Expect a state to be out of date.** A report that waited is judged at its
   turn. A failed dial is always told. The end of a connection is dropped if a
   redial has replaced the connection by then. A confirmation is dropped then
@@ -487,5 +492,8 @@ is always there.
   differ.
 - No test holds the ports table. A change that adds or removes a port edits
   its row by hand.
+- No test compares the transport hook section with the code. A change to when
+  `crates/grpc_client/src/channel.rs` calls the hook, or to the locks it holds
+  then, edits the section by hand.
 
 When either fails, change this page in the same pull request.
