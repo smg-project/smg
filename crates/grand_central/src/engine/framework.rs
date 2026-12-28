@@ -56,7 +56,10 @@ use crate::{
     Draw,
 };
 #[cfg(feature = "in-process")]
-use crate::{policies::cache_aware::DEFAULT_THRESHOLD, stages::lifecycle::forwarding_graph};
+use crate::{
+    policies::cache_aware::DEFAULT_THRESHOLD,
+    stages::{filters::reads_running_window, lifecycle::forwarding_graph},
+};
 
 #[cfg(feature = "in-process")]
 pub(crate) mod admission;
@@ -6373,7 +6376,8 @@ impl Marks {
             0
         };
         let weighing = |stage: &WeightedScorer| stage.scorer.balances_load_against_affinity();
-        let weighs = if profile.scorers.iter().any(weighing) {
+        let own = profile.filters.iter().any(|f| vetoed::is_limits(&**f));
+        let weighs = if !own && profile.scorers.iter().any(weighing) {
             Self::WEIGHS
         } else {
             0
@@ -7392,6 +7396,8 @@ impl Engine {
             needs.is_some_and(|needs| needs.ring)
         });
         let plans = profiles.iter().map(StagePlan::of).collect();
+        #[cfg(feature = "in-process")]
+        let window = (profiles.iter().flat_map(|p| &p.filters)).any(|f| reads_running_window(&**f));
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
@@ -7506,7 +7512,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
             stage_table: None,
             #[cfg(feature = "in-process")]
-            front_rows: RowWords::said(needs.active_sessions, true),
+            front_rows: RowWords::said(needs.active_sessions, true, window),
             hears,
             stages_hear,
         }
@@ -7968,7 +7974,8 @@ impl Engine {
     /// Called behind each write of the needs, so the byte a front loads never lags them.
     #[cfg(feature = "in-process")]
     fn rows_said(&mut self, aged: bool) {
-        self.front_rows = RowWords::said(self.needs.active_sessions, aged);
+        let window = self.front_rows.window();
+        self.front_rows = RowWords::said(self.needs.active_sessions, aged, window);
     }
 
     #[cfg(feature = "in-process")]

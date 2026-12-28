@@ -380,6 +380,7 @@ mod tests {
             missed: None,
             paid_admission: None,
             paid_admission_kept: None,
+            one_decode_room: false,
         };
         let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(
