@@ -1028,6 +1028,8 @@ async fn a_transient_http1_health_failure_is_retried_during_discovery_registrati
 
 #[tokio::test(start_paused = true)]
 async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url() {
+    use std::sync::mpsc;
+
     use axum::{
         extract::Request,
         http::{StatusCode, Version},
@@ -1036,7 +1038,7 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
     };
     use smg_worker::jobs::WorkerJobs as _;
     use tokio::sync::Notify;
-    use wfaas::{StateStore as _, WorkflowStatus};
+    use wfaas::{StateStore as _, StepStatus, WorkflowStatus};
 
     let h1_calls = Arc::new(AtomicUsize::new(0));
     let attempt2_entered = Arc::new(Notify::new());
@@ -1087,6 +1089,10 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
         (Config::DEFAULT_WORKER_OVERLOAD, timing),
     );
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
+    // The runtime moves a paused clock past a request that is on its socket, but not past a blocking
+    // task. This one holds the clock until the second attempt is with the engine.
+    let (let_clock_go, held) = mpsc::channel::<()>();
+    let _holds_clock = tokio::task::spawn_blocking(move || held.recv());
     let mut submit = JoinSet::new();
     submit.spawn({
         let queue = Arc::clone(&queue);
@@ -1101,12 +1107,31 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
         }
     });
 
+    let detect = StepId::new(DETECT_CONNECTION_MODE_STEP);
+    let started = std::time::Instant::now();
+    loop {
+        let states = jobs.registration.state_store().list_all().await;
+        let states = states.expect("workflow states");
+        let step = states.iter().find_map(|run| run.step_states.get(&detect));
+        match step.map(|step| (step.status, step.attempt)) {
+            Some((_, 2)) => break,
+            // Between two attempts no request is out: only then does the clock move.
+            Some((StepStatus::Retrying, 1)) => {
+                tokio::time::advance(Duration::from_millis(100)).await;
+            }
+            _ => tokio::task::yield_now().await,
+        }
+        let early = submit.try_join_next();
+        assert!(early.is_none(), "registration ended early: {early:?}");
+        assert!(started.elapsed() < Duration::from_secs(60), "{step:?}");
+    }
     tokio::select! {
         () = attempt2_entered.notified() => {}
         early = submit.join_next() => {
             panic!("registration ended before attempt 2 entered: {early:?}");
         }
     }
+    drop(let_clock_go);
     let mut cancelled = false;
     for _ in 0..150 {
         let states = jobs
