@@ -309,12 +309,21 @@ async fn a_started_watch_takes_an_edit_and_ends_where_it_is_dropped() {
     };
     let watch = SpecFileWatch::start(host.path.clone(), engine, host.check(), put);
     sleep(POLL * 5 / 2).await;
-    assert_eq!(counted(engine), (0, 1, 0), "the start's document, read");
+    assert_eq!(
+        counted(engine),
+        (0, 1, 0),
+        "nothing put in force, nothing refused"
+    );
 
     tokio::time::resume();
     host.replace(RANDOM.as_bytes());
     let edit = timeout(SLOW_LOOK * 2, in_force.recv()).await;
-    assert_eq!(edit, Ok(Some((1, digest_of(RANDOM)))));
+    assert_eq!(
+        edit,
+        Ok(Some((1, digest_of(RANDOM)))),
+        "generation, applied, rejected: {:?}",
+        counted(engine)
+    );
 
     drop(watch);
     host.replace(LEAST_LOAD.as_bytes());
