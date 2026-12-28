@@ -10,7 +10,7 @@ use smg_worker::kv_events::port::{
 
 use super::{
     admitted, batch, chain, held, ranked, stored, Drive, Event, Kept, SequenceHash, StoredBlock,
-    GAP_CLEAR_THRESHOLD, MODEL,
+    ABANDONED_CURSOR, GAP_CLEAR_THRESHOLD, MODEL,
 };
 use crate::engine::view::WorkerId;
 
@@ -500,11 +500,19 @@ fn resync_and_abandoned_snapshot_recovery_reclaim_runs_and_keep_arena_steady() {
         assert_eq!(chain_stats(&store, MODEL).runs_live, 2);
         assert_eq!(chain_stats(&store, MODEL).blocks_live, 8);
 
-        // SnapshotAbandoned keeps partial blocks until the replacement snapshot clears them.
         store.resync(id, Some(0), ResyncReason::SnapshotAbandoned);
-        assert_eq!(store.cursor(id, 0), Some(KvCursor::default()));
-        assert_eq!(chain_stats(&store, MODEL).runs_live, 2);
-        assert_eq!(chain_stats(&store, MODEL).blocks_live, 8);
+        assert_eq!(store.cursor(id, 0), Some(ABANDONED_CURSOR));
+        assert_eq!(store.indexed_blocks(id, 0), 0);
+        let after_abandon = assert_fully_reclaimed(
+            &store,
+            baseline,
+            &format!("cycle {cycle} abandoned snapshot"),
+        );
+        assert_eq!(
+            (after_abandon.arena_bytes, after_abandon.runs_allocated),
+            expected_steady,
+            "cycle {cycle} abandoned snapshot: steady-state arena grew"
+        );
 
         store.resync(id, Some(0), ResyncReason::Snapshot);
         assert_eq!(store.indexed_blocks(id, 0), 0);

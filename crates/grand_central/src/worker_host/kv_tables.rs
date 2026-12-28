@@ -704,22 +704,21 @@ impl KvTables {
         }
     }
 
-    /// A snapshot its stream did not finish is the one reason that keeps the blocks. A `rank` that
-    /// is not the row's resets nothing; `None` asks no check.
+    /// A `rank` that is not the row's resets nothing; `None` asks no check.
     pub(super) fn resync(&self, id: WorkerId, rank: Option<u16>, reason: ResyncReason) -> u64 {
         let pending = if let Some(lane) = self.lane(id, rank) {
             let mut lane = lane.lock();
             let pending = lane.cursor.pending_gap();
-            if reason == ResyncReason::SnapshotAbandoned {
-                lane.cursor.reset_sequence();
+            let abandoned = reason == ResyncReason::SnapshotAbandoned;
+            if abandoned {
+                lane.cursor.reset_degraded();
+                lane.heard = true;
             } else {
                 lane.cursor.reset();
             }
-            lane.degraded.store(false, Ordering::Relaxed);
-            if reason != ResyncReason::SnapshotAbandoned {
-                if let Some(held) = &mut lane.held {
-                    held.cleared();
-                }
+            lane.degraded.store(abandoned, Ordering::Relaxed);
+            if let Some(held) = &mut lane.held {
+                held.cleared();
             }
             pending
         } else {

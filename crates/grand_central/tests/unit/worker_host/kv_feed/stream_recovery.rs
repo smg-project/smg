@@ -540,12 +540,10 @@ async fn out_of_range_after_relay_restart_distinguishes_primed_and_late_joined_s
 }
 
 #[tokio::test(start_paused = true)]
-async fn abandoned_and_malformed_snapshots_replace_partial_blocks_on_next_full_snapshot() {
+async fn abandoned_and_malformed_snapshots_leave_the_row_degraded_until_the_next_full_snapshot() {
     struct SnapshotCase {
         label: &'static str,
         partial_stream: Script,
-        kept_partial: &'static [u32],
-        absent_at_pause: &'static [u32],
         stale_blocks: &'static [u32],
     }
 
@@ -562,8 +560,6 @@ async fn abandoned_and_malformed_snapshots_replace_partial_blocks_on_next_full_s
                 },
                 vec![stored_event(None, &[1]), stored_event(None, &[2])],
             ))]),
-            kept_partial: &[1, 2],
-            absent_at_pause: &[],
             stale_blocks: &[1, 2],
         },
         SnapshotCase {
@@ -600,8 +596,6 @@ async fn abandoned_and_malformed_snapshots_replace_partial_blocks_on_next_full_s
                     vec![stored_event(None, &[4])],
                 )),
             ]),
-            kept_partial: &[1, 2, 3],
-            absent_at_pause: &[4],
             stale_blocks: &[1, 2, 3, 4],
         },
     ];
@@ -609,8 +603,6 @@ async fn abandoned_and_malformed_snapshots_replace_partial_blocks_on_next_full_s
     for SnapshotCase {
         label,
         partial_stream,
-        kept_partial,
-        absent_at_pause,
         stale_blocks,
     } in cases
     {
@@ -660,12 +652,8 @@ async fn abandoned_and_malformed_snapshots_replace_partial_blocks_on_next_full_s
             1,
             "{label}: first snapshot opened once"
         );
-        bed.assert_root_blocks(kept_partial, absent_at_pause);
-        assert_eq!(
-            bed.tables.cursor(bed.row, 0),
-            Some(KvCursor::default()),
-            "{label}"
-        );
+        bed.assert_root_blocks(&[], stale_blocks);
+        bed.assert_live_status(0, 0, true);
         release
             .send(())
             .expect("collector awaiting replacement snapshot");

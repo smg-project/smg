@@ -68,6 +68,10 @@ impl RankCursor {
             self.applied = Some(seq);
             self.track_incarnation(incarnation);
             self.replay = None;
+            // As in the relay, a stream that starts at sequence 0 has missed nothing.
+            if clears_cache || seq == 0 {
+                self.degraded = false;
+            }
             return BatchAdmission::Apply;
         };
         if last.checked_add(1) == Some(seq) {
@@ -129,9 +133,10 @@ impl RankCursor {
             .map_or(0, |(expected, received)| received - expected)
     }
 
-    pub fn reset_sequence(&mut self) {
+    pub(super) fn reset_degraded(&mut self) {
         *self = Self {
             incarnation: self.incarnation,
+            degraded: true,
             ..Self::default()
         };
     }

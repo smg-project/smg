@@ -229,10 +229,12 @@ impl TrackedWorker {
         reason: ResyncReason,
     ) {
         store.resync(self.id, rank, reason);
-        self.cursor.reset();
-        if reason != ResyncReason::SnapshotAbandoned {
-            reference.apply_cleared(self.ref_id);
+        if reason == ResyncReason::SnapshotAbandoned {
+            self.cursor.reset_degraded();
+        } else {
+            self.cursor.reset();
         }
+        reference.apply_cleared(self.ref_id);
     }
 }
 
@@ -808,8 +810,8 @@ fn overlaps_stay_live_across_abandoned_and_retried_multi_chunk_snapshots() {
                     Some(0),
                     ResyncReason::SnapshotAbandoned,
                 );
-                assert_eq!(store.cursor(affected_id, 0), Some(KvCursor::default()));
-                assert_eq!(store.indexed_blocks(affected_id, 0), 8);
+                assert_eq!(store.cursor(affected_id, 0), Some(ABANDONED_CURSOR));
+                assert_eq!(store.indexed_blocks(affected_id, 0), 0);
                 phases.next()?;
 
                 affected.resync(&store, &mut reference, None, ResyncReason::Snapshot);
@@ -959,8 +961,8 @@ fn overlaps_track_exact_depths_across_multi_chunk_snapshot_and_gap_replay() {
         Some(0),
         ResyncReason::SnapshotAbandoned,
     );
-    assert_eq!(store.cursor(affected_id, 0), Some(KvCursor::default()));
-    assert_eq!(store.kv().overlaps(MODEL, &ABANDONED), [(affected_id, 3)]);
+    assert_eq!(store.cursor(affected_id, 0), Some(ABANDONED_CURSOR));
+    assert_eq!(store.kv().overlaps(MODEL, &ABANDONED), []);
     assert_depths(None, None);
 
     affected.resync(&store, &mut reference, None, ResyncReason::Snapshot);

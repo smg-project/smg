@@ -26,6 +26,13 @@ mod overflow;
 mod reference;
 
 const MODEL: &str = "m";
+/// What a rank reads after an abandoned snapshot of a publisher that named no incarnation.
+const ABANDONED_CURSOR: KvCursor = KvCursor {
+    applied: 0,
+    publisher_incarnation: 0,
+    replay_pending: false,
+    degraded: true,
+};
 
 impl KvTables {
     pub(in crate::worker_host) fn lanes(&self) -> usize {
@@ -1010,45 +1017,6 @@ fn a_second_snapshot_leaves_nothing_of_the_first_and_a_chunk_alone_only_adds() {
     assert_eq!(store.indexed_blocks(a, 0), 5);
     assert_eq!(store.resyncs(ResyncReason::Snapshot), 2);
     assert_eq!(store.cursor(a, 0).expect("heard").applied, 41);
-}
-
-#[test]
-fn an_abandoned_snapshot_keeps_its_blocks_and_starts_its_cursor_over() {
-    let store = Kept::new();
-    let a = admitted(&store, "a");
-    let chunk = |sequence| BatchFacts {
-        sequence,
-        clears: false,
-        snapshot: Some(SnapshotChunk {
-            unknown_before: false,
-        }),
-        publisher_incarnation: 0,
-    };
-    let (first, second) = (chain(&[1, 2, 3]), chain(&[7, 8]));
-    store.resync(a, None, ResyncReason::Snapshot);
-    assert_eq!(
-        store.drive(a, 0, chunk(9), &stored(None, &first)),
-        BatchOutcome::Applied
-    );
-    store.resync(a, Some(1), ResyncReason::DataLoss);
-    assert_eq!(store.cursor(a, 0).expect("heard").applied, 9, "rank 1");
-    assert_eq!(store.indexed_blocks(a, 0), 3);
-
-    store.resync(a, Some(0), ResyncReason::SnapshotAbandoned);
-    assert_eq!(store.cursor(a, 0), Some(Default::default()), "from zero");
-    assert_eq!(held(&store, MODEL, &[1, 2, 3]), BTreeMap::from([(a, 3)]));
-    assert_eq!(store.resyncs(ResyncReason::SnapshotAbandoned), 1);
-    store.resync(a, None, ResyncReason::Snapshot);
-    assert_eq!(store.indexed_blocks(a, 0), 0);
-    assert_eq!(
-        store.drive(a, 0, chunk(4), &stored(None, &second)),
-        BatchOutcome::Applied
-    );
-    assert_eq!(held(&store, MODEL, &[7, 8]), BTreeMap::from([(a, 2)]));
-
-    store.resync(a, Some(0), ResyncReason::DataLoss);
-    assert_eq!(store.cursor(a, 0), Some(Default::default()), "from zero");
-    assert_eq!(store.indexed_blocks(a, 0), 0);
 }
 
 #[test]

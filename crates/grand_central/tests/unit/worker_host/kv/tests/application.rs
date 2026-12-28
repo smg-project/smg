@@ -817,14 +817,60 @@ fn each_reason_reaches_the_store_under_its_own_name() {
         f.sink.resync(f.row, Some(0), reason);
         assert_eq!(f.blocks(), 1);
         f.sink.resync(f.row, Some(RANK), reason);
-        // An abandoned snapshot keeps the block it showed; every other reason empties the rank.
-        let kept = usize::from(reason == ResyncReason::SnapshotAbandoned);
-        assert_eq!(f.blocks(), kept, "{reason:?}");
+        assert_eq!(f.blocks(), 0, "{reason:?}");
+        assert_eq!(
+            f.tables.cursor(f.row, RANK),
+            Some(KvCursor {
+                degraded: reason == ResyncReason::SnapshotAbandoned,
+                ..KvCursor::default()
+            }),
+            "{reason:?}"
+        );
     }
 
     f.applied(7, &store);
     f.sink.resync(f.row, None, ResyncReason::OutOfRange);
     assert_eq!(f.blocks(), 0);
+}
+
+#[test]
+fn an_abandoned_snapshot_degrades_each_rank_its_stream_wrote_and_no_other_engine() {
+    use super::ranks::{Ranked, OTHER};
+
+    let f = Ranked::new();
+    let (upper, peer) = (f.upper(), f.other(OTHER));
+    let admit = |stream, rank, facts, hash| {
+        let stores = batch([Data::Stored(stored(hash))]);
+        assert_eq!(
+            f.sink.admit(stream, rank, facts, &stores),
+            BatchOutcome::Applied
+        );
+    };
+    let chunk = |sequence| BatchFacts {
+        snapshot: Some(SnapshotChunk {
+            unknown_before: false,
+        }),
+        ..facts(sequence)
+    };
+    let reads = |row, rank| {
+        let degraded = f.tables.cursor(row, rank).map(|cursor| cursor.degraded);
+        (f.tables.indexed_blocks(row, rank), degraded)
+    };
+    admit(peer, 0, facts(1), 3);
+    admit(f.lower, 0, chunk(9), 1);
+    admit(f.lower, 1, chunk(9), 2);
+
+    f.sink
+        .resync(f.lower, None, ResyncReason::SnapshotAbandoned);
+    assert_eq!(reads(f.lower, 0), (0, Some(true)));
+    assert_eq!(reads(upper, 1), (0, Some(true)));
+    assert_eq!(reads(peer, 0), (1, Some(false)));
+
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    admit(f.lower, 0, chunk(12), 1);
+    admit(f.lower, 1, chunk(12), 2);
+    assert_eq!(reads(f.lower, 0), (1, Some(false)));
+    assert_eq!(reads(upper, 1), (1, Some(false)));
 }
 
 #[test]

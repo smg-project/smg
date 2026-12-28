@@ -17,7 +17,7 @@ use smg_worker::{
     registry::WorkerRegistry,
 };
 
-use super::{KvTables, ModelIndex, MODEL};
+use super::{KvTables, ModelIndex, ABANDONED_CURSOR, MODEL};
 #[cfg(feature = "controller")]
 use crate::engine::overlap::deepest_within_groups;
 use crate::{
@@ -653,15 +653,10 @@ fn hybrid_group_views_recover_after_abandoned_snapshot_and_two_chunk_replacement
         Cap { depth: 2, by: None }
     );
 
-    // SnapshotAbandoned resets the cursor while keeping partial blocks until the next snapshot.
     rig.sink
         .resync(rig.stream, Some(0), ResyncReason::SnapshotAbandoned);
     assert_eq!(rig.tables.resyncs(ResyncReason::SnapshotAbandoned), 1);
-    assert_eq!(rig.cursor(0), Some(KvCursor::default()));
-    assert_eq!(rig.indexed_blocks(0), 2);
-    assert_eq!(view.retained_blocks(), 2);
-
-    rig.sink.resync(rig.stream, None, ResyncReason::Snapshot);
+    assert_eq!(rig.cursor(0), Some(ABANDONED_CURSOR));
     assert_eq!(
         (
             rig.indexed_blocks(0),
@@ -677,6 +672,7 @@ fn hybrid_group_views_recover_after_abandoned_snapshot_and_two_chunk_replacement
         0
     );
 
+    rig.sink.resync(rig.stream, None, ResyncReason::Snapshot);
     let repl_chunk0 = make_batch(
         70,
         0,
