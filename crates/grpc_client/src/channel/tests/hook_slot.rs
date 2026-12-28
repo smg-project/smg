@@ -38,7 +38,7 @@ struct Recording {
 #[derive(Clone, Default)]
 pub(super) struct Recorder(Arc<Mutex<Recording>>);
 
-/// Holds a hook call open until it is dropped.
+/// Holds a hook call open until it is dropped. A hook call that is held for too long panics.
 pub(super) struct Stall {
     entered: oneshot::Receiver<()>,
     _release: mpsc::Sender<()>,
@@ -61,7 +61,8 @@ impl Recorder {
         };
         if let Some((entered, release)) = stall {
             let _ = entered.send(());
-            let _ = release.recv_timeout(PATIENCE);
+            let released = release.recv_timeout(PATIENCE);
+            assert_eq!(released, Err(mpsc::RecvTimeoutError::Disconnected));
         }
     }
 
@@ -132,11 +133,27 @@ pub(super) fn assert_idle(ch: &Channel) {
     assert!(slot.running.is_none(), "the slot still names a hook thread");
 }
 
+/// Reads a reply to its end, which must be one empty message and OK trailers.
+pub(super) async fn read_ok(mut body: RecvBody) {
+    let (mut message, mut status) = (Vec::new(), None);
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        match frame.expect("frame").into_data() {
+            Ok(data) => message.extend_from_slice(&data),
+            Err(frame) => {
+                let mut trailers = frame.into_trailers().expect("trailers");
+                status = trailers.remove("grpc-status");
+            }
+        }
+    }
+    assert_eq!(message, [0; 5]);
+    assert_eq!(status.expect("a status"), "0");
+}
+
 pub(super) async fn rpc(ch: &Channel) {
     let response = call(&mut ch.clone(), request("/s/m", tonic::body::Body::empty()))
         .await
         .expect("rpc");
-    drain_recv_body(response.into_body()).await;
+    read_ok(response.into_body()).await;
 }
 
 #[test]
@@ -234,6 +251,7 @@ fn an_epoch_confirms_once_and_a_failed_dial_opens_the_next() {
     assert!(end.is_at_epoch(1));
     assert_eq!(end.unconfirmed_epoch(), None);
     assert!(!end.try_confirm(0));
+    assert!(!end.try_confirm(1), "a confirmed epoch confirms nothing");
 
     end.advance_unconfirmed_epoch();
     assert!(!end.is_at_epoch(1));

@@ -8,7 +8,8 @@ use std::{
 use super::{
     super::TransportNotice,
     hook_slot::{
-        assert_idle, confirm, connected, fail_dial, unconnected, until, until_pending, Recorder,
+        assert_idle, confirm, connected, fail_dial, read_ok, unconnected, until, until_pending,
+        Recorder,
     },
     *,
 };
@@ -362,8 +363,7 @@ async fn a_reply_read_after_its_connection_ended_neither_waits_nor_takes_the_fai
         .await;
 
         let runtime = runtime.clone();
-        let reading =
-            thread::spawn(move || runtime.block_on(drain_recv_body(answered.into_body())));
+        let reading = thread::spawn(move || runtime.block_on(read_ok(answered.into_body())));
         let reading_id = reading.thread().id();
         until("the reply is read while the hook runs", || {
             reading.is_finished()

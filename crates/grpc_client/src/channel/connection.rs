@@ -116,9 +116,11 @@ impl End {
 
     /// Confirms the connection if it is still in the even `epoch`.
     pub(super) fn try_confirm(&self, epoch: u64) -> bool {
-        self.confirm_gen
-            .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        epoch & 1 == 0
+            && self
+                .confirm_gen
+                .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
     }
 
     pub(super) fn advance_unconfirmed_epoch(&self) {

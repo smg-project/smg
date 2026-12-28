@@ -1281,6 +1281,11 @@ impl EngineDial {
         self.policy.as_ref()
     }
 
+    /// `hook` hears the channel's changes one call at a time, on the thread that saw the change. It
+    /// must not wait for a call on the same channel: another thread's call may be waiting for the
+    /// hook, and a call of its own can block forever on the dial mutex, which a failed dial holds
+    /// while it reports. A `Connected` that waited for its turn can be older than a failure that the
+    /// worker recorded from another source.
     #[must_use]
     pub fn with_transport_hook(mut self, hook: Option<TransportStateHook>) -> Self {
         self.transport_hook = hook;
