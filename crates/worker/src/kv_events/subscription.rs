@@ -6549,6 +6549,11 @@ mod tests {
             .await
             .expect("subscriber resynced to new incarnation after sparse stream");
 
+        let rt = worker.runtime_state().expect("runtime");
+        assert!(
+            rt.contact_age().is_zero(),
+            "unstamped incarnation-99 batch must refresh contact after reconnect backoff"
+        );
         monitor.flush_pushed_for_test();
         let admitted = sink
             .admitted
@@ -6582,7 +6587,6 @@ mod tests {
             .collect();
         assert_eq!(calls, vec![(0, 0), (15, 77), (0, 0)]);
 
-        let rt = worker.runtime_state().expect("runtime");
         assert_eq!(rt.load_record_seq(), 5);
         assert!(rt.pushes_load_records());
         let snap = monitor.load_snapshot();
