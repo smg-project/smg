@@ -996,6 +996,68 @@ fn an_estimate_reads_the_same_with_or_without_the_routing_text() {
             ]}],
         })));
     }
+    same(&request::<DecisionsRequest>(json!({
+        "model": "m",
+        "input": TEN_WORDS,
+        "questions": [{"type": "predicate", "instructions": "ok"}],
+    })));
+    let plain_decisions = request::<DecisionsRequest>(json!({
+        "model": "m",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": TEN_WORDS}]}],
+        "questions": [{"type": "predicate", "instructions": "ok"}],
+    }));
+    // 10 words -> ceil(10 * 1.3) = 13 tokens.
+    let plain_decisions_tokens = plain_decisions.estimated_input_tokens(None);
+    assert_eq!(plain_decisions_tokens, 13);
+    for image_count in [1usize, 40] {
+        let mut parts = vec![json!({"type": "input_text", "text": TEN_WORDS})];
+        parts.extend((0..image_count).map(|i| {
+            json!({
+                "type": "input_image",
+                "image_url": format!("data:image/png;base64,img{i:03}"),
+            })
+        }));
+        let req = request::<DecisionsRequest>(json!({
+            "model": "m",
+            "input": [{"role": "user", "content": parts}],
+            "questions": [{"type": "predicate", "instructions": "ok"}],
+        }));
+        same(&req);
+        assert_eq!(
+            req.estimated_input_tokens(Some(&req.routing_text())),
+            plain_decisions_tokens
+        );
+    }
+    let image_only_decisions = request::<DecisionsRequest>(json!({
+        "model": "m",
+        "input": [{"role": "user", "content": [{
+            "type": "input_image",
+            "image_url": "data:image/png;base64,img000",
+        }]}],
+        "questions": [{"type": "predicate", "instructions": "ok"}],
+    }));
+    same(&image_only_decisions);
+    assert_eq!(
+        image_only_decisions.estimated_input_tokens(Some(&image_only_decisions.routing_text())),
+        0
+    );
+    let mixed_decisions = request::<DecisionsRequest>(json!({
+        "model": "m",
+        "input": [
+            {"role": "user", "content": "one\u{00a0}two"},
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "three\u{3000}four"},
+                {"type": "input_image", "image_url": "data:image/png;base64,img001"},
+            ]},
+        ],
+        "questions": [{"type": "predicate", "instructions": "ok"}],
+    }));
+    same(&mixed_decisions);
+    // 4 words across string + input_text messages -> ceil(4 * 1.3) = 6 tokens.
+    assert_eq!(
+        mixed_decisions.estimated_input_tokens(Some(&mixed_decisions.routing_text())),
+        6
+    );
 }
 
 /// A call's arguments count the words of the value they parse to: a key

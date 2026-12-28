@@ -247,6 +247,32 @@ async fn live_batches_are_read_as_progress_while_the_start_replay_pages() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_time_budget_bounds_a_page_that_never_goes_quiet() {
+    let page_timeout = Duration::from_millis(525);
+    let budget = page_timeout * REPLAY_BUDGET_TIMEOUTS;
+    let mut replay = Replay::new(REPLAY, 0, None, page_timeout, STEP * 2);
+    let paged = async {
+        let mut pages = Vec::new();
+        while let Some(page) = replay.next_page().await.expect("no error") {
+            pages.push(sequences(&page));
+        }
+        pages
+    };
+    let transport: Arc<dyn ZmqFrameTransport> = Arc::new(ReadTransport::default());
+    let asked = tokio::time::Instant::now();
+    let pages = timeout(budget * 2, TASK_TRANSPORT.scope(transport, paged))
+        .await
+        .expect("the budget ends the replay");
+    assert_eq!(asked.elapsed(), budget);
+    assert_eq!(
+        pages,
+        [(0..10).collect::<Vec<u64>>()],
+        "one page, a batch each step until the budget"
+    );
+    assert!(!replay.complete());
+}
+
+#[tokio::test(start_paused = true)]
 async fn live_batches_are_read_while_a_restarted_publishers_start_is_replayed() {
     let lab = start_read_lab_at_zero().await;
     for sequence in 1..=9 {
