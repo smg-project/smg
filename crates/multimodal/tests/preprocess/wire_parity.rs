@@ -291,36 +291,3 @@ fn compare_the_one_pass_wire_with_the_two_pass_bytes(images: &[(String, DynamicI
     }
     assert!(compared >= 30, "{compared} wires compared");
 }
-
-#[test]
-fn muse_spark_one_pass_bf16_wire_above_16_mib_matches_two_pass() {
-    let processor = MuseSparkVisionProcessor::new();
-    let image = gradient(1920, 1080);
-    let two_pass = processor.preprocess(&[&image]).unwrap();
-    let one_pass = processor
-        .preprocess_wire(&[&image], EncoderDtype::BFloat16)
-        .expect("muse_spark writes bfloat16 wires")
-        .unwrap();
-    assert_eq!(
-        one_pass.encoder_input.shape(),
-        two_pass.encoder_input.shape()
-    );
-    assert_eq!(one_pass.feature_token_counts, two_pass.feature_token_counts);
-    assert_eq!(one_pass.item_sizes, two_pass.item_sizes);
-    assert_eq!(one_pass.model_specific.len(), two_pass.model_specific.len());
-    for (key, want_val) in &two_pass.model_specific {
-        let got_val = one_pass.model_specific.get(key).unwrap();
-        assert_eq!(format!("{got_val:?}"), format!("{want_val:?}"), "{key}");
-    }
-    let expected = two_pass.encoder_input.write_as(EncoderDtype::BFloat16);
-    assert!(
-        expected.len() > (16 << 20),
-        "1080p wire must exceed 16 MiB cap, got {}",
-        expected.len()
-    );
-    let wire = one_pass
-        .encoder_input
-        .into_bytes_as(EncoderDtype::BFloat16)
-        .unwrap();
-    assert!(wire == expected, "1080p bf16 one-pass wire differs");
-}

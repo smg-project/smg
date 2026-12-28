@@ -104,11 +104,10 @@ fn patchify_image_wire(
     debug_assert_eq!(frame.len(), width * plan.height * CHANNELS);
 
     let splitter = RgbSplitter::detect();
-    let tasks = tasks.max(1);
     let scratch = if heap_rgb.is_empty() {
         heap_rgb
     } else {
-        &mut heap_rgb[..CHANNELS * channel_block * tasks]
+        &mut heap_rgb[..CHANNELS * channel_block * tasks.max(1)]
     };
     execution::for_each_row_band(
         out,
@@ -2866,6 +2865,13 @@ mod tests {
             );
             assert_same_bytes(&got, &want_17, &format!("p17_heap tasks={tasks}"));
         }
+        let wire_17 = proc_17
+            .preprocess_wire(&[&img_17], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        assert_same_bytes(&wire_17, &want_17, "p17_heap preprocess_wire");
     }
 
     #[cfg(debug_assertions)]
@@ -2981,5 +2987,24 @@ mod tests {
                 label,
             );
         }
+
+        let default_proc = MuseSparkVisionProcessor::new();
+        let hd = crate::test_support::lcg_rgb_image(1920, 1080, 37);
+        let hd_two = default_proc.preprocess(&[&hd]).unwrap();
+        let hd_wire = default_proc
+            .preprocess_wire(&[&hd], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        let hd_want = hd_two.encoder_input.write_as(EncoderDtype::BFloat16);
+        assert!(hd_want.len() > TWIN_MAX_WIRE_BYTES);
+        assert_eq!(hd_wire.encoder_input.shape(), hd_two.encoder_input.shape());
+        assert_eq!(hd_wire.feature_token_counts, hd_two.feature_token_counts);
+        assert_eq!(hd_wire.item_sizes, hd_two.item_sizes);
+        assert_same_model_specific(&hd_wire.model_specific, &hd_two.model_specific, "hd_1080p");
+        assert_same_bytes(
+            &hd_wire.encoder_input.write_as(EncoderDtype::BFloat16),
+            &hd_want,
+            "hd_1080p",
+        );
     }
 }

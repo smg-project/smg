@@ -274,6 +274,7 @@ pub(crate) fn for_each_row_band(
         "for_each_row_band output length must equal rows * row_bytes"
     );
     let tasks = tasks.max(1);
+    assert_eq!(scratch.len() % tasks, 0, "scratch must divide tasks");
     if tasks <= 1 {
         work(0, out, scratch);
         return;
@@ -566,6 +567,17 @@ mod tests {
     #[test]
     #[should_panic(expected = "for_each_row_band output length must equal rows * row_bytes")]
     fn for_each_row_band_panics_on_mismatched_output_length() {
+        use std::panic::catch_unwind;
+        let scratch_err = catch_unwind(|| {
+            let (mut out, mut scratch) = ([0u8; 4], [0u8; 3]);
+            for_each_row_band(&mut out, &mut scratch, 2, 2, 2, |_, _, _| {});
+        })
+        .expect_err("scratch length not divisible by tasks must panic");
+        let msg = scratch_err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or("");
+        assert!(msg.contains("scratch must divide tasks"), "{msg}");
         let mut out = [0u8; 5];
         for_each_row_band(&mut out, &mut [], 2, 2, 2, |_, _, _| {});
     }
