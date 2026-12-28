@@ -1226,9 +1226,11 @@ impl Tree {
         // tenant so it never enters the tree.
         let epoch = get_epoch();
         if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
+            hook!(on_match_touch);
+            let mut first = Some(epoch);
             match_node
                 .tenant_last_access_time
-                .store_existing(&tenant, epoch);
+                .restamp(&tenant, || first.take().unwrap_or_else(get_epoch));
         }
 
         PrefixMatchResult {
