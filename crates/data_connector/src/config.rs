@@ -222,7 +222,8 @@ pub struct RedisConfig {
     pub op_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<SchemaConfig>,
-    /// Retention in days, at least 1; `None` keeps every record for good.
+    /// Retention in days, at least 1; `None` keeps records for good, except that a closed
+    /// `store: false` response stays for [`UNSTORED_RETENTION`](crate::UNSTORED_RETENTION) at most.
     #[serde(default = "default_redis_retention_days")]
     pub retention_days: Option<u64>,
 }

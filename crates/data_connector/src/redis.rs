@@ -90,14 +90,11 @@ impl RedisStore {
         self.retention_days.map(|days| days * 24 * 60 * 60)
     }
 
-    /// In seconds, for a write of `raw_response` over an open record. The write that closes an
+    /// In seconds, for a write of the object `raw` over an open record. The write that closes an
     /// unstored one sets its window: a caller that loses the answer never calls `expire_response`.
-    fn retention_seconds_of(&self, raw_response: &Value) -> Option<u64> {
+    fn retention_seconds_of(&self, raw: &Value) -> Option<u64> {
         let retention = self.retention_seconds();
-        let closes = raw_response["status"]
-            .as_str()
-            .is_some_and(|status| TERMINAL_RESPONSE_STATUSES.contains(&status));
-        if !closes || raw_response["store"] != false {
+        if !crate::core::object_is_closed(raw) || !crate::core::object_is_unstored(raw) {
             return retention;
         }
         let window = UNSTORED_RETENTION.as_secs();
@@ -1480,20 +1477,32 @@ impl ResponseStorage for RedisResponseStorage {
         }
         let key = self.response_key(&id.0);
         let json_raw_response = serde_json::to_string(&raw_response)?;
+        let fields = [(sr.col("raw_response"), json_raw_response)];
         let mut conn = self.conn().await?;
-        let outcome = self
-            .write_record(
+        let write = async |conn: &mut Connection, retention| {
+            self.write_record(
                 &STORE_IF_OPEN,
-                &mut conn,
+                conn,
                 &key,
                 &id.0,
                 &raw_response,
-                &[(sr.col("raw_response"), json_raw_response)],
+                &fields,
                 None,
                 None,
-                self.store.retention_seconds_of(&raw_response),
+                retention,
             )
-            .await?;
+            .await
+        };
+        let window = self.store.retention_seconds_of(&raw_response);
+        let unlimited = self.store.retention_days.is_none();
+        let outcome = match write(&mut conn, window).await {
+            // With the retention off the server may refuse every expiry; the response still closes.
+            Err(e @ ResponseStorageError::StorageError(_)) if unlimited && window.is_some() => {
+                tracing::warn!(response_id = %id.0, error = %e, "closing the record without an expiry; `expire_response` has to set it");
+                write(&mut conn, None).await?
+            }
+            outcome => outcome?,
+        };
         match outcome.as_str() {
             "stored" => {
                 if let Err(e) = self.refresh_identifier_index(&mut conn, &key).await {
@@ -1799,6 +1808,7 @@ fn store_if_open_script() -> String {
 
 /// KEYS[1] the hash, KEYS[2..] output-item keys then any identifier index; ARGV[1] object field,
 /// [2] tenant field, [3] `=`tenant, [4] id, [5] retention s, [6] entry score, [7..] fields.
+/// Over an open record the object goes last, so a refused expiry leaves the record open.
 fn store_script(check_open: bool) -> String {
     let open = if check_open {
         let closed = TERMINAL_RESPONSE_STATUSES
@@ -1821,19 +1831,22 @@ if {closed} then return 'closed' end"
     } else {
         String::new()
     };
+    let put = "for i = 7, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end";
+    let (first, last) = if check_open { ("", put) } else { (put, "") };
     format!(
         "{open}
 if ARGV[2] ~= '' and redis.call('EXISTS', KEYS[1]) == 1 then
   local held = redis.call('HGET', KEYS[1], ARGV[2])
   if (held and ('=' .. held) or '') ~= ARGV[3] then return 'held' end
 end
-for i = 7, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
+{first}
 local items = #KEYS
 if ARGV[6] ~= '' then items = items - 1 end
 for k = 2, items do
   if ARGV[5] == '' then redis.call('SET', KEYS[k], ARGV[4]) else redis.call('SETEX', KEYS[k], ARGV[5], ARGV[4]) end
 end
 if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[5]) end
+{last}
 if ARGV[6] ~= '' then
   redis.call('ZADD', KEYS[#KEYS], ARGV[6], ARGV[4])
   if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[#KEYS], ARGV[5]) end
