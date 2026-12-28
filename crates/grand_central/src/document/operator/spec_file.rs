@@ -583,16 +583,21 @@ impl SpecFile {
         matches!(self.poll_looking(look), Look::Same | Look::Read(_))
     }
 
-    /// Followers stop incrementing one short of [`RESTLESS_LOOKS`] so only a leader can report it.
+    /// Followers stop incrementing one short of [`RESTLESS_LOOKS`], where they warn, so only a
+    /// leader can reject it. Either way the file counts as unread until it rests.
     fn settling(&mut self, leads: bool) -> Look {
-        if !leads {
-            if self.unsettled < RESTLESS_LOOKS - 1 {
-                self.unsettled += 1;
-            }
+        let most = RESTLESS_LOOKS - u32::from(!leads);
+        if self.unsettled >= most {
             return Look::Settling;
         }
-        self.unsettled = self.unsettled.saturating_add(1);
-        if self.unsettled != RESTLESS_LOOKS {
+        self.unsettled += 1;
+        if self.unsettled < most {
+            return Look::Settling;
+        }
+        self.recorded = Recorded::None;
+        self.door.shown(None, self.format);
+        if !leads {
+            warn!("policy spec file moves at each look of a standby: a takeover will refuse it");
             return Look::Settling;
         }
         self.door.reject(SpecRejected::Unreadable(format!(

@@ -1092,6 +1092,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - `smg_grand_central_spec_file_fault` reads 1 from such a reading until one passes, on a leader too.
   A standby also warns once for each such state of the file.
+  A file that moves at several looks in a row counts as one that cannot be read, until it rests.
   A file that passed and is unchanged keeps 0 when a later read of it fails.
 
 - A leader's snapshot always states its standing generation number to a standby sending `x-smg-snapshot-generation` set to `1`, even at generation 0 or with no document held.

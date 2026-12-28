@@ -898,7 +898,7 @@ impl Metrics {
             self.recorder.describe_gauge(
                 KeyName::from_const_str(SPEC_FILE_FAULT),
                 None,
-                "1 while this replica's spec file cannot be read or does not pass, 0 otherwise".into(),
+                "1 from a failed or refused reading of this replica's spec file until one passes, 0 otherwise: a refusal for its generation line alone reads 0".into(),
             );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
@@ -991,9 +991,10 @@ impl Metrics {
             spec.generation.set(spec.generations.generation() as f64);
             spec.applied.absolute(counts.applied);
             spec.rejected.absolute(counts.rejected);
-            let differs = spec.generations.file_differs(sample.synced);
-            spec.file_differs.set(if differs { 1.0 } else { 0.0 });
+            // A reading between the two may move the file: a fault then hides a difference.
             let fault = spec.generations.file_faulted();
+            let differs = !fault && spec.generations.file_differs(sample.synced);
+            spec.file_differs.set(if differs { 1.0 } else { 0.0 });
             spec.file_fault.set(if fault { 1.0 } else { 0.0 });
         }
         self.observe_decides(decides);

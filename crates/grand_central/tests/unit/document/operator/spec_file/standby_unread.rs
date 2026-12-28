@@ -224,3 +224,35 @@ fn a_file_that_broke_under_a_lead_is_still_told_behind_it() {
     assert_eq!(file.poll(), Look::Same);
     assert!(bed.generations.file_faulted(), "the file is as it was");
 }
+
+#[test]
+fn a_file_that_moves_at_each_look_is_told_until_it_rests() {
+    const MOVES: &str = "policy spec file moves at each look of a standby";
+    for leads in [false, true] {
+        let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+        let (lines, _kept) = debug_lines();
+        if leads {
+            elector.tick(Instant::now()).expect("a take");
+            assert_eq!(file.poll(), Look::Same);
+        }
+        let mut writes = 0;
+        for _ in 0..2 * RESTLESS_LOOKS {
+            let _ = file.poll_looking(|path| {
+                writes += 1;
+                let grown = format!("{RANDOM}#{}\n", "x".repeat(writes));
+                fs::write(path, grown).expect("the file");
+                look(path)
+            });
+        }
+        let warned = usize::from(!leads);
+        assert_eq!(faulted(&bed, &lines, MOVES), (warned, true), "{leads}");
+        assert_eq!(bed.rejected(), u64::from(leads));
+
+        let rested = file.poll();
+        assert!(
+            matches!(rested, Look::Shown | Look::Read(Ok(_))),
+            "{rested:?}"
+        );
+        assert!(!bed.generations.file_faulted(), "{leads}");
+    }
+}
