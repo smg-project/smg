@@ -41,7 +41,10 @@ use serde_json::{
 };
 
 use crate::{
-    encoders::{kimi_k3_xtml::render_tool_declare_json, marks, render_request_tools_schemas},
+    encoders::{
+        kimi_k3_xtml::render_tool_declare_json, marks, render_request_tools_schemas,
+        render_request_v4_tool_lines,
+    },
     native::AddedTokens,
     python_chat::PythonChatRenderer,
     traits::SpecialTokens,
@@ -1101,8 +1104,10 @@ pub(crate) const MAX_NATIVE_TOOLS_TEXT_BYTES: usize = 128 * 1024;
 /// All variants share one [`TojsonBudget`] (`4 * compact_json_len` minus key reserve).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeToolsFormat {
-    /// Newline-joined spaced JSON schemas shared by DeepSeek V3.2, V4, and V4.1.
+    /// Newline-joined spaced JSON schemas of DeepSeek V3.2.
     DeepseekSchemas,
+    /// DeepSeek V4.1's tool lines, in the V4 family's form.
+    DeepseekV4ToolLines,
     /// Compact sorted-key tool-declaration JSON for Kimi K3 XTML.
     KimiK3Declare,
 }
@@ -1122,9 +1127,11 @@ pub struct PreparedTools {
     /// as these were, for a checkpoint whose own tokenizer class reads them
     /// so ([`Self::key_sorted`]); made on the first such render.
     key_sorted: OnceLock<Box<PreparedTools>>,
-    /// Lazily cached DeepSeek tool-schema text, capped at
+    /// Lazily cached DeepSeek V3.2 tool-schema text, capped at
     /// [`MAX_NATIVE_TOOLS_TEXT_BYTES`] and charged to [`TojsonBudget`].
     deepseek_schemas: OnceLock<Option<Box<str>>>,
+    /// The same for DeepSeek V4.1's tool lines.
+    deepseek_v4_tool_lines: OnceLock<Option<Box<str>>>,
     /// Lazily cached compact sorted-key Kimi K3 tool-declaration JSON, capped
     /// at [`MAX_NATIVE_TOOLS_TEXT_BYTES`] and charged to [`TojsonBudget`].
     kimi_k3_declare: OnceLock<Option<Box<str>>>,
@@ -1182,6 +1189,7 @@ impl PreparedTools {
             value,
             key_sorted: OnceLock::new(),
             deepseek_schemas: OnceLock::new(),
+            deepseek_v4_tool_lines: OnceLock::new(),
             kimi_k3_declare: OnceLock::new(),
         }
     }
@@ -1280,6 +1288,9 @@ impl PreparedTools {
         match format {
             NativeToolsFormat::DeepseekSchemas => (&self.deepseek_schemas, |slice| {
                 Ok(render_request_tools_schemas(slice))
+            }),
+            NativeToolsFormat::DeepseekV4ToolLines => (&self.deepseek_v4_tool_lines, |slice| {
+                Ok(render_request_v4_tool_lines(slice))
             }),
             NativeToolsFormat::KimiK3Declare => (&self.kimi_k3_declare, render_tool_declare_json),
         }

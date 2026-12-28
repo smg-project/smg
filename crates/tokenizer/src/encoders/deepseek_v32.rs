@@ -2529,8 +2529,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn prepared_tools_cache_shared_by_v32_and_v41_isolated_from_kimi_k3_and_untouched_by_v4_or_jinja(
-    ) {
+    fn prepared_tools_cache_keeps_v32_v41_and_kimi_k3_apart_and_is_untouched_by_v4_or_jinja() {
         use crate::{
             chat_template::ChatTemplateParams, huggingface::HuggingFaceTokenizer,
             tiktoken::TiktokenTokenizer, traits::Tokenizer,
@@ -2640,7 +2639,8 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(v41_cold, v41_uncached);
-        assert!(fresh_v41.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert!(fresh_v41.has_native_tools_text(NativeToolsFormat::DeepseekV4ToolLines));
+        assert!(!fresh_v41.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
         assert!(!fresh_v41.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
         let v41_from_v32 = v41
             .apply_chat_template(
@@ -2654,7 +2654,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(v41_from_v32, v41_uncached);
-        assert_eq!(warmed_v32.native_builds(), 1);
+        assert_eq!(warmed_v32.native_builds(), 2);
 
         // Warm Kimi K3 on the same PreparedTools, then verify K3 -> V4.1 -> K3 isolation.
         let k3_uncached = kimi_k3
@@ -2680,7 +2680,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(k3_on_shared, k3_uncached);
         assert!(warmed_v32.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
-        assert_eq!(warmed_v32.native_builds(), 2);
+        assert_eq!(warmed_v32.native_builds(), 3);
         let v41_after_k3 = v41
             .apply_chat_template(
                 &msgs,
@@ -2705,7 +2705,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(k3_after_v41, k3_uncached);
-        assert_eq!(warmed_v32.native_builds(), 2);
+        assert_eq!(warmed_v32.native_builds(), 3);
 
         let non_users: [(&str, &dyn Tokenizer); 3] = [
             ("deepseek-v4", &v4),
@@ -2736,9 +2736,10 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             assert_eq!(with_fresh, uncached, "{label} cold prepared mismatch");
-            assert!(
-                !fresh.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
-                "{label} must not consult or fill DeepseekSchemas slot"
+            assert_eq!(
+                fresh.native_builds(),
+                usize::from(label == "kimi-k3"),
+                "{label} must consult or fill no slot but Kimi K3's own"
             );
             assert_eq!(
                 fresh.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
@@ -2900,6 +2901,23 @@ pub(crate) mod tests {
         object_arguments_render_one_parameter_per_key_through(
             |msgs| encode_messages(msgs, ThinkingMode::Chat, &EncodeParams::default()),
             "parameter",
+        );
+    }
+
+    #[test]
+    fn a_tool_is_written_as_its_function_object() {
+        use super::super::deepseek_common::tool_lines_through;
+        assert_eq!(
+            tool_lines_through(|msgs| encode_messages(
+                msgs,
+                ThinkingMode::Chat,
+                &EncodeParams::default()
+            )),
+            [
+                r#"{"parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "strict": true, "description": "Get the weather.", "response": {"type": "object"}, "name": "get_weather"}"#,
+                r#"{"name": "get_time", "strict": false}"#,
+                r#"{"name": "ping", "description": null, "parameters": null}"#,
+            ]
         );
     }
 

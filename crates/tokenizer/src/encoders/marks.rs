@@ -1830,7 +1830,7 @@ mod tests {
         use crate::chat_template::PreparedTools;
 
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(size_of::<PreparedTools>(), 96);
+        assert_eq!(size_of::<PreparedTools>(), 120);
 
         let plain = SpecialTokens::default();
         let marked = SpecialTokens::default();

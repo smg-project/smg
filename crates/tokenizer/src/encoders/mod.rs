@@ -21,7 +21,8 @@ mod deepseek_common;
 #[cfg(test)]
 pub(crate) use deepseek_common::SMALL_OBJECT_MAX;
 pub(crate) use deepseek_common::{
-    field, has_tools, render_request_tools_schemas, InvalidToolMessagesDisplay,
+    field, has_tools, render_request_tools_schemas, render_request_v4_tool_lines,
+    InvalidToolMessagesDisplay,
 };
 pub mod deepseek_v32;
 pub mod deepseek_v4;
@@ -77,6 +78,12 @@ impl From<String> for SegmentText {
         Self(Cow::Owned(s))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/common/deepseek_tool_lines.rs"]
+mod deepseek_tool_lines;
+#[cfg(test)]
+pub(crate) use deepseek_tool_lines::with_the_apis_tool_lines;
 
 /// Sealed static Kimi K3 message-open tags paired with their piecewise seam tables.
 /// Each entry validates its seam offsets against its text at compile time.

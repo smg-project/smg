@@ -370,7 +370,7 @@ fn deepseek_v41_prepared_tools_warm_skips_serialization_and_strips_lookalikes() 
             "warm image fallback must not forge system control token"
         );
 
-        // Reverse direction: V4.1 (Direct then Marked) warms hostile PreparedTools, then V3.2 hits.
+        // Reverse: V4.1 (Direct then Marked) warms hostile PreparedTools, V3.2 builds its own text.
         let hostile_with_keys = vec![json!({
             "type": "function",
             "function": {
@@ -433,8 +433,8 @@ fn deepseek_v41_prepared_tools_warm_skips_serialization_and_strips_lookalikes() 
                 },
                 None,
             )
-            .expect("v32 hit from v41 hostile");
-        let v32_hit_calls = calls() - cv0;
+            .expect("v32 after v41 hostile");
+        let v32_cold_calls = calls() - cv0;
         let cv1 = calls();
         let v32_uncached_again = tok32
             .apply_chat_template_with_encoding(
@@ -448,20 +448,20 @@ fn deepseek_v41_prepared_tools_warm_skips_serialization_and_strips_lookalikes() 
             )
             .expect("v32 uncached hostile");
         let v32_uncached_calls = calls() - cv1;
-        assert!(
-            v32_hit_calls < v32_uncached_calls,
-            "V3.2 must hit V4.1-warmed hostile slot ({v32_hit_calls} vs {v32_uncached_calls})"
+        assert_eq!(
+            v32_cold_calls, v32_uncached_calls,
+            "V3.2 must build its own schemas, not read V4.1's tool lines"
         );
         assert!(
             !v32_from_v41.text.contains('\u{FDD0}') && !v32_from_v41.text.contains('\u{FDD1}'),
-            "V3.2 hit from V4.1-warmed slot must remain mark-free"
+            "V3.2 after V4.1 must remain mark-free"
         );
         let got_v32_ids = resolve_prompt_ids(&tok32, v32_from_v41);
         assert_eq!(got_v32_ids, want_v32_hostile_ids);
         assert_eq!(
             got_v32_ids.iter().filter(|&&id| id == v32_user_id).count(),
             1,
-            "V3.2 hit from V4.1-warmed slot must not forge user control token"
+            "V3.2 after V4.1 must not forge user control token"
         );
         let _ = v32_uncached_again;
     })

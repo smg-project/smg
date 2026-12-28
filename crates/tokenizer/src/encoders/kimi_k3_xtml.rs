@@ -2575,7 +2575,7 @@ pub(crate) mod tests {
         use crate::chat_template::MAX_NATIVE_TOOLS_TEXT_BYTES;
 
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(size_of::<PreparedTools>(), 96);
+        assert_eq!(size_of::<PreparedTools>(), 120);
 
         let empty_prep = PreparedTools::new(vec![]);
         let empty_out = empty_prep

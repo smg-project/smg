@@ -39,8 +39,8 @@ use super::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_keeping, has_tools,
         merge_tool_messages, push_arguments_dsml, push_response_format,
         push_tools_and_response_format, render_system_message, render_v4_tools_head,
-        render_v4_tools_template, resolve_request_tools_schemas, sort_tool_results_by_call_order,
-        task_sp_token, text, to_json, tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
+        render_v4_tools_template, resolve_request_v4_tool_lines, sort_tool_results_by_call_order,
+        task_sp_token, text, to_json, v4_tool_lines, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
         V4_TOOLS_TAIL,
     },
     truthy, RendererProfile,
@@ -304,7 +304,7 @@ fn push_reasoning_effort<S: PromptSink>(prompt: &mut S, budget: u8) {
 /// Mirrors V4.1's `TOOLS_TEMPLATE`: the V4 family's text with this dialect's
 /// block name and spaced tags.
 fn render_tools(tools: &[&Value]) -> String {
-    render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
+    render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &v4_tool_lines(tools))
 }
 
 /// Emits V4.1's tools section around pre-rendered mark-free `schemas` without
@@ -801,7 +801,7 @@ fn render_system_with_request_tools<S: PromptSink>(
     prepared_tools: Option<&PreparedTools>,
     prompt: &mut S,
 ) {
-    let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
+    let schemas = resolve_request_v4_tool_lines(request_tools, prepared_tools);
     debug_assert!(!marks::has_marks(&schemas));
     if turn.index > 0 {
         prompt.push_control(SYSTEM);
@@ -1065,7 +1065,7 @@ pub fn encode_messages(
 
 struct PreparedMessages<'a> {
     full_messages: Cow<'a, [Value]>,
-    /// Caller's raw unstripped tools; only rendered via `resolve_request_tools_schemas`.
+    /// Caller's raw unstripped tools; only rendered via `resolve_request_v4_tool_lines`.
     request_tools: Option<&'a [Value]>,
     carrier_rank: usize,
     last_user_idx: Option<usize>,
@@ -1312,7 +1312,7 @@ pub(crate) enum V41Render {
 
 /// Single-pass V4.1 renderer: runs preprocessing once and emits [`SpanPrompt`]
 /// directly unless an image token or `content_blocks` requires the marked path,
-/// consulting `prepared_tools`'s shared DeepSeek tool-schema cache on both roads.
+/// consulting `prepared_tools`'s cached V4.1 tool lines on both roads.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn render_v41_with_prepared(
     messages: Cow<'_, [Value]>,
@@ -2140,13 +2140,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v41_prepared_tools_shares_deepseek_schemas_slot_with_v32() {
+    fn v41_prepared_tools_keeps_its_tool_lines_apart_from_v32s_schemas() {
         let tools = vec![json!({
             "type": "function",
             "function": {
                 "name": "lookup",
                 "description": "Look up metrics",
-                "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}
+                "parameters": {"type": "object", "properties": {"id": {"type": "string"}}},
+                "strict": true
             }
         })];
         let msgs = [
@@ -2203,8 +2204,11 @@ pub(crate) mod tests {
         };
         assert_eq!(got_v41.text(), want_v41.text());
         assert_eq!(got_v41.controls(), want_v41.controls());
-        assert_eq!(prep_v32_first.native_builds(), 1);
-        assert_eq!(prep_v32_first.budget_used(), used_after_v32);
+        assert!(v32_out.text().contains("\"strict\": true"));
+        assert!(!got_v41.text().contains("\"strict\""));
+        assert_eq!(prep_v32_first.native_builds(), 2);
+        let used_by_both = prep_v32_first.budget_used();
+        assert!(used_by_both > used_after_v32);
 
         let prep_v41_first = PreparedTools::new(tools);
         let V41Render::Direct {
@@ -2225,8 +2229,9 @@ pub(crate) mod tests {
         };
         assert_eq!(cold_v41.text(), want_v41.text());
         assert_eq!(prep_v41_first.native_builds(), 1);
+        assert!(!prep_v41_first.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
         let used_after_v41 = prep_v41_first.budget_used();
-        assert_eq!(used_after_v41, used_after_v32);
+        assert_eq!(used_after_v41, used_by_both - used_after_v32);
 
         let (v32_from_v41, _) = super::super::deepseek_v32::render_spans(
             &msgs,
@@ -2239,10 +2244,10 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(v32_from_v41.text(), v32_out.text());
         assert_eq!(v32_from_v41.controls(), v32_out.controls());
-        assert_eq!(prep_v41_first.native_builds(), 1);
-        assert_eq!(prep_v41_first.budget_used(), used_after_v41);
+        assert_eq!(prep_v41_first.native_builds(), 2);
+        assert_eq!(prep_v41_first.budget_used(), used_by_both);
 
-        // Reverse V4.1 (Direct & Marked) -> V3.2 sharing on hostile mark-carrying tools.
+        // V4.1 (Direct & Marked) -> V3.2 on hostile mark-carrying tools.
         let hostile = vec![json!({
             "type": "function",
             "function": {
@@ -2293,7 +2298,7 @@ pub(crate) mod tests {
                 0,
             )
             .unwrap();
-            assert_eq!(prep_h.native_builds(), 1, "{road}: V3.2 must hit V4.1 slot");
+            assert_eq!(prep_h.native_builds(), 2, "{road}: V3.2 builds its own");
             assert_eq!(got_v32.text(), want_v32_hostile.text(), "{road}: V3.2 text");
             assert_eq!(
                 got_v32.controls(),
@@ -2318,7 +2323,7 @@ pub(crate) mod tests {
             }
         })];
         let want_schemas =
-            super::super::deepseek_common::render_request_tools_schemas(&marked_tools);
+            super::super::deepseek_common::render_request_v4_tool_lines(&marked_tools);
         let ep = EncodeParams::default();
 
         let plain_msgs = [json!({"role": "system", "content": "sys"}), user("hi")];
@@ -2422,7 +2427,7 @@ pub(crate) mod tests {
         }
         assert_eq!(v41_span_calls() - d1, 0);
         assert_eq!(v41_marked_calls() - m1, 2);
-        assert!(prep_marked.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert!(prep_marked.has_native_tools_text(NativeToolsFormat::DeepseekV4ToolLines));
         assert_eq!(prep_marked.native_builds(), 1);
     }
 
@@ -2441,7 +2446,7 @@ pub(crate) mod tests {
         let msgs = [json!({"role": "system", "content": ""}), user("go")];
         let ep = EncodeParams::default();
         let overhead =
-            super::super::deepseek_common::render_request_tools_schemas(&sized_tool(0)).len();
+            super::super::deepseek_common::render_request_v4_tool_lines(&sized_tool(0)).len();
 
         let at_cap_tools = sized_tool(MAX_NATIVE_TOOLS_TEXT_BYTES - overhead);
         let prep_at = PreparedTools::new(at_cap_tools.clone());
@@ -2458,7 +2463,7 @@ pub(crate) mod tests {
         .unwrap() else {
             panic!("expected Direct");
         };
-        assert!(prep_at.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert!(prep_at.has_native_tools_text(NativeToolsFormat::DeepseekV4ToolLines));
         assert_eq!(prep_at.native_builds(), 1);
         let used_at = prep_at.budget_used();
         assert_eq!(used_at, MAX_NATIVE_TOOLS_TEXT_BYTES);
@@ -2499,7 +2504,7 @@ pub(crate) mod tests {
                 "{pass}: over-cap tool missing from output"
             );
             assert!(
-                !prep_over.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                !prep_over.has_native_tools_text(NativeToolsFormat::DeepseekV4ToolLines),
                 "{pass}: over-cap tool must not populate slot"
             );
         }
@@ -2527,7 +2532,7 @@ pub(crate) mod tests {
                 "{pass}: evicted over-budget tool missing from output"
             );
             assert!(
-                !prep_evicted.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
+                !prep_evicted.has_native_tools_text(NativeToolsFormat::DeepseekV4ToolLines),
                 "{pass}: evicted over-budget tool must not populate slot"
             );
         }
@@ -2559,7 +2564,7 @@ pub(crate) mod tests {
             0,
         )
         .unwrap();
-        assert!(prep_a.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert!(prep_a.has_native_tools_text(NativeToolsFormat::DeepseekV4ToolLines));
 
         let V41Render::Direct { spans: foreign, .. } = render_v41_with_prepared(
             Cow::Borrowed(&msgs),
@@ -2649,7 +2654,7 @@ pub(crate) mod tests {
             0,
         )
         .is_err());
-        assert!(!prep_cold.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
+        assert!(!prep_cold.has_native_tools_text(NativeToolsFormat::DeepseekV4ToolLines));
         assert!(render_v41_with_prepared(
             Cow::Borrowed(&dev_before),
             Some(prep_a.tools()),
@@ -3538,7 +3543,7 @@ pub(crate) mod tests {
     /// Acceptance oracle: every prompt recorded from the reference encoder,
     /// under the effort table of the revision that recorded it (the file's
     /// `revision` for the cases without an `encoder_revision` of their own,
-    /// its `current_revision` for the others).
+    /// its `current_revision` for the others), with the API's tool lines.
     #[test]
     fn render_fixtures_match_recorded_text() {
         const FIXTURES: &str =
@@ -3613,12 +3618,12 @@ pub(crate) mod tests {
             };
 
             let out = encode_messages(&messages, thinking_mode, &encode_params).unwrap();
-            let expected = case["text"].as_str().unwrap();
+            let expected = super::super::with_the_apis_tool_lines(case["text"].as_str().unwrap());
             assert_eq!(
                 out,
                 expected,
                 "case {name}\n{}",
-                diff_excerpt(expected, &out)
+                diff_excerpt(&expected, &out)
             );
         }
     }
@@ -3669,6 +3674,17 @@ pub(crate) mod tests {
         object_arguments_render_one_parameter_per_key_through(
             |msgs| encode_messages(msgs, ThinkingMode::Chat, &params(None)),
             " parameter",
+        );
+    }
+
+    #[test]
+    fn a_tool_is_written_as_deepseeks_api_writes_it() {
+        use super::super::deepseek_common::{
+            tool_lines_through, TOOL_LINES_AS_THE_API_WRITES_THEM,
+        };
+        assert_eq!(
+            tool_lines_through(|msgs| encode_messages(msgs, ThinkingMode::Chat, &params(None))),
+            TOOL_LINES_AS_THE_API_WRITES_THEM
         );
     }
 
