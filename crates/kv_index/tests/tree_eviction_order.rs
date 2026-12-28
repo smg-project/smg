@@ -35,6 +35,13 @@ fn token_page(start: u32, page_size: usize) -> Vec<u32> {
     (start..start + page_size as u32).collect()
 }
 
+/// The epoch that the next touch of a string tree draws.
+fn string_clock() -> u64 {
+    let probe = Tree::new();
+    probe.insert_text("probe", "t1");
+    probe.snapshot().nodes[1].tenants[0].1 + 1
+}
+
 fn live_token_paths(tree: &TokenTree, tenant: &str) -> Vec<Vec<u32>> {
     tree.iter_entries()
         .filter(|(path, tenants)| {
@@ -1757,18 +1764,10 @@ fn string_tree_merge_snapshot_with_extreme_root_epoch_preserves_ordinary_lru() {
 }
 
 #[test]
-fn string_tree_merge_snapshot_compares_oversized_epochs_by_timestamp() {
+fn string_tree_merge_snapshot_compares_epochs_ahead_of_the_clock_by_timestamp() {
     let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
     let one_leaf = 1 + STRING_NODE_WEIGHT;
-    let probe = Tree::new();
-    probe.insert_text("probe", "t1");
-    let cur = probe
-        .iter_entries()
-        .find(|(p, _)| p == "probe")
-        .expect("probe")
-        .1[0]
-        .1;
-    let ahead = cur + 100_000;
+    let ahead = string_clock() + 100_000;
 
     let local_snap = TreeSnapshot {
         nodes: vec![
@@ -1806,23 +1805,78 @@ fn string_tree_merge_snapshot_compares_oversized_epochs_by_timestamp() {
     promote_local.evict_tenant_by_size(one_leaf);
     assert_eq!(promote_local.prefix_match_tenant("a", "t1"), "");
     assert_eq!(promote_local.prefix_match_tenant("b", "t1"), "b");
+}
 
-    // Hostile epochs beyond the restore bound clamp on ingest and still lose to a fresh local hit.
-    let clamped = Tree::from_snapshot(&TreeSnapshot {
+#[test]
+fn string_tree_restore_moves_the_clock_past_the_epochs_it_keeps_and_no_further() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let before = string_clock();
+    let (near, far) = (before + 1_000, before + 1_000_000);
+    let restored = Tree::from_snapshot(&TreeSnapshot {
         nodes: vec![
-            snap_node("", &[("t1", 1)], 2),
-            snap_node("a", &[("t1", u64::MAX)], 0),
-            snap_node("b", &[("t1", u64::MAX - 1)], 0),
+            snap_node("", &[("t1", u64::MAX)], 5),
+            snap_node("alpha", &[("t1", 3)], 1),
+            snap_node("-leaf", &[("t1", far)], 0),
+            snap_node("apple", &[("t1", 4)], 0),
+            snap_node("bravo", &[("t1", far), ("t1", 5)], 0),
+            snap_node("corrupt", &[("t1", u64::MAX)], 0),
+            snap_node("delta", &[("t1", near)], 0),
         ],
     });
-    let clamped_snap = clamped.snapshot();
-    assert!(clamped_snap.nodes[1].tenants[0].1 < u64::MAX);
-    assert_eq!(
-        clamped_snap.nodes[1].tenants[0].1,
-        clamped_snap.nodes[2].tenants[0].1
-    );
-    assert_eq!(clamped.prefix_match_tenant("a", "t1"), "a");
-    clamped.evict_tenant_by_size(one_leaf);
-    assert_eq!(clamped.prefix_match_tenant("a", "t1"), "a");
-    assert_eq!(clamped.prefix_match_tenant("b", "t1"), "");
+    let kept = [
+        ("", 0),
+        ("apple", 4),
+        ("bravo", 5),
+        ("corrupt", 0),
+        ("delta", near),
+    ];
+    let kept = kept.map(|(path, epoch)| (path.to_string(), vec![(tenant("t1"), epoch)]));
+    assert_eq!(restored.iter_entries().collect::<Vec<_>>(), kept);
+    assert_eq!(restored.prefix_match_tenant("apple", "t1"), "apple");
+    let hit = &restored.snapshot().nodes[1];
+    assert_eq!((hit.edge.as_str(), hit.tenants[0].1), ("apple", near + 1));
+
+    let restored = Tree::from_snapshot(&TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", 1)], 2),
+            snap_node("alpha", &[("t1", 3)], 0),
+            snap_node("bravo", &[("t1", far)], 0),
+        ],
+    });
+    assert_eq!(restored.prefix_match_tenant("alpha", "t1"), "alpha");
+    let hit = &restored.snapshot().nodes[1];
+    assert_eq!((hit.edge.as_str(), hit.tenants[0].1), ("alpha", far + 1));
+}
+
+#[test]
+fn string_tree_restore_ignores_each_replaced_or_corrupt_epoch_alone() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let far = string_clock() + (1 << 40);
+    // One snapshot a case: any replaced entry makes the restore read the maximum again, which would
+    // hide a fault in the other cases.
+    let cases = [
+        (
+            "a tenant listed twice",
+            vec![snap_node("a", &[("t1", far), ("t1", 0)], 0)],
+        ),
+        (
+            "a replaced subtree",
+            vec![
+                snap_node("ab", &[("t1", far)], 0),
+                snap_node("ac", &[("t1", 0)], 0),
+            ],
+        ),
+        (
+            "a corrupt epoch",
+            vec![snap_node("a", &[("t1", u64::MAX)], 0)],
+        ),
+    ];
+    for (case, leaves) in cases {
+        let before = string_clock();
+        let mut nodes = vec![snap_node("", &[("t1", 0)], leaves.len() as u32)];
+        nodes.extend(leaves);
+        let restored = Tree::from_snapshot(&TreeSnapshot { nodes });
+        assert_eq!(string_clock(), before + 1, "{case} moved the clock");
+        assert_eq!(restored.snapshot().nodes[1].tenants[0].1, 0, "{case}");
+    }
 }
