@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// The events of the forced call, from the output's first byte.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Assembler {
     index: u32,
     id: String,
