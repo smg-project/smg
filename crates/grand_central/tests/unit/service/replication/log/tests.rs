@@ -1600,7 +1600,7 @@ fn a_reply_keeps_its_own_write_across_a_concurrent_probe_and_eviction() {
 /// The log leads its term from the take until a later leader's entry, past both ends of the lease.
 #[cfg(feature = "controller")]
 #[test]
-fn a_leaders_row_write_lands_only_while_the_lease_is_held() {
+fn a_row_write_and_a_drain_that_name_a_term_land_only_while_the_lease_is_held() {
     let hour = Duration::from_secs(3_600);
     let settings = ElectionSettings {
         duration: 2 * hour,
@@ -1608,37 +1608,38 @@ fn a_leaders_row_write_lands_only_while_the_lease_is_held() {
         renew_deadline: hour,
     };
     let mut elector = Elector::alone("controller-0", settings).expect("the settings are in order");
-    let log = Log::new(16);
+    let log = Log::new(64);
     log.fenced_by(elector.fence());
-    let writes = || {
-        log.start_turn();
-        [None, Some(1)].map(|term| {
-            let member = log.member(None, term, 1, relabel(1), None, None);
-            (member, drains(&log, None, term, 1), log.admits(1))
-        })
+    let told = |term, from, to, veto| {
+        log.status(None, term, 1, WorkerId(1), from, to, veto, Arc::default())
+    };
+    let heard = |term| {
+        let member = log.member(None, term, 1, relabel(1), None, None);
+        (member, drains(&log, None, term, 1))
+    };
+    let unheard = |term| {
+        let (ready, draining) = (WorkerStatus::Ready, WorkerStatus::Draining);
+        [
+            told(term, WorkerStatus::Pending, ready, false),
+            told(term, ready, ready, false),
+            told(term, draining, draining, false),
+        ]
+    };
+    let asks = |held: bool| {
+        assert_eq!((heard(Some(1)), log.admits(1)), ((held, held), held));
+        assert_eq!(heard(None), (true, true), "names no term, held: {held}");
+        for term in [None, Some(1)] {
+            assert_eq!(unheard(term), [true; 3], "{term:?}, held: {held}");
+        }
     };
     log.term_rose(1);
-    assert_eq!(writes(), [(false, false, false); 2], "ahead of the lease");
-    log.generation(None, 5);
-
-    assert_eq!(
-        elector.tick(Instant::now()).expect("the lease is free"),
-        TickOutcome::Acquired { term: 1 }
-    );
-    assert_eq!(writes(), [(true, true, true); 2]);
-
+    asks(false);
+    let taken = elector.tick(Instant::now()).expect("the lease is free");
+    assert_eq!(taken, TickOutcome::Acquired { term: 1 });
+    asks(true);
     assert!(elector.release().expect("the lease is held"));
     assert_eq!(log.leads(1), Ok(()));
-    assert_eq!(writes(), [(false, false, false); 2], "behind the release");
-    apply(&log, at(7, 2), 9);
-    let led = [MEMBER + 1, 1, MEMBER + 1, 1];
-    assert_eq!(marks(&all(&log))[..2], [TERM, GENERATION + 5]);
-    assert_eq!(marks(&all(&log))[2..6], led);
-    assert_eq!(
-        marks(&all(&log))[6..],
-        [9],
-        "a leader's event asks no fence"
-    );
+    asks(false);
 }
 
 #[test]

@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     engine::view::WorkerId,
     service::replication::Log,
-    store::{Journal, MembershipChange, WorkerRow, WorkerStatus},
+    store::{Journal, LeadWord, MembershipChange, WorkerRow, WorkerStatus},
 };
 
 const SETTINGS: ElectionSettings = ElectionSettings {
@@ -249,7 +249,11 @@ fn a_membership_call_whose_lease_ends_ahead_of_the_log_writes_nothing_and_says_s
             let (head, epoch) = (leader.shared.log.head(), leader.shared.store.epoch());
             let rows = leader.rows();
             let answer = leader.call_as_the_lease_ends(call, 0, end);
-            assert_eq!(refused(answer), not_leading(), "{call} {end:?}");
+            let why = match end {
+                LeaseEnd::Released => not_leading(),
+                LeaseEnd::RenewedLate => (Code::Aborted, "the row moved under the call".to_owned()),
+            };
+            assert_eq!(refused(answer), why, "{call} {end:?}");
             assert_eq!(leader.rows(), rows, "{call} {end:?}");
             let now = (leader.shared.log.head(), leader.shared.store.epoch());
             assert_eq!(now, (head, epoch), "{call} {end:?}");
@@ -275,25 +279,58 @@ fn a_lone_controllers_membership_call_is_written_past_the_end_of_its_lease() {
 }
 
 #[test]
-fn what_a_call_wrote_ahead_of_the_leases_end_stays() {
+fn the_ranks_a_call_wrote_ahead_of_the_leases_end_stay() {
     let leader = Leader::of(&LeasePlace::File("shared".into()));
     let answer = leader.call_as_the_lease_ends("ranks", 1, LeaseEnd::Released);
     assert_eq!(refused(answer), not_leading());
     assert_eq!(leader.rows().len(), 2, "the first rank beside the row");
+}
 
+/// Nothing sends either status again once the lease is renewed.
+#[test]
+fn a_status_that_follows_a_calls_row_is_not_lost_to_a_late_renewal() {
     let leader = Leader::of(&LeasePlace::File("shared".into()));
-    let mut unchecked = ask(8001, "gold", 1);
-    if let Some(spec) = &mut unchecked.spec {
+    let (by, shared) = (told_by(), &leader.shared);
+    let mut request = ask(8001, "gold", 1);
+    if let Some(spec) = &mut request.spec {
+        spec.runtime = "external".to_owned();
+        spec.overload = Some(proto::OverloadThresholds {
+            queue_limit: Some(5),
+            ..Default::default()
+        });
         spec.health_policy = Some(proto::HealthPolicy {
             disabled: true,
             ..Default::default()
         });
     }
-    *leader.journal.armed.lock() = Some((1, LeaseEnd::Released));
-    let answer = leader.shared.register_worker(&told_by(), &unchecked);
-    assert!(answer.is_ok(), "{answer:?}");
+    let ends_behind_the_row = || {
+        *leader.journal.armed.lock() = Some((1, LeaseEnd::RenewedLate));
+    };
+    ends_behind_the_row();
+    let laid = shared.register_worker(&by, &request).expect("registered");
     assert!(leader.journal.armed.lock().is_none(), "a connect signal");
-    let rows = leader.rows();
-    assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|row| row.2 == WorkerStatus::Pending));
+    let Some(proto::worker_event::Event::Registered(row)) = laid.event else {
+        panic!("no row in {laid:?}");
+    };
+    let id = WorkerId(row.id);
+    let told = |revision| shared.store.told_health(id, revision);
+    assert_eq!(told(row.revision), Some((WorkerStatus::Ready, false)));
+
+    let worker = shared.objects.object_of(id).expect("the row's worker");
+    let judged = shared
+        .objects
+        .judge_overload(&shared.store, LeadWord::FREE, &worker, Some(true));
+    assert!(judged);
+    assert_eq!(told(row.revision), Some((WorkerStatus::Ready, true)));
+    ends_behind_the_row();
+    let patch = proto::PatchWorkerRequest {
+        worker_id: row.id,
+        revision: row.revision,
+        overload: Some(proto::OverloadThresholds::default()),
+        ..Default::default()
+    };
+    let patched = shared.patch_worker(&by, &patch);
+    assert!(patched.is_ok(), "{patched:?}");
+    assert!(leader.journal.armed.lock().is_none(), "a veto's end");
+    assert_eq!(told(row.revision + 1), Some((WorkerStatus::Ready, false)));
 }

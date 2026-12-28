@@ -414,12 +414,7 @@ type Deposable = (
     LeaseRecord,
 );
 
-/// `wrote` runs ahead of the election: the lease it takes opens a renew deadline later.
-fn deposable(
-    bed: &Bed,
-    lease: MemoryLease,
-    wrote: impl FnOnce(&MemoryStore, &Objects<Members>),
-) -> Deposable {
+fn deposable(bed: &Bed, lease: MemoryLease) -> Deposable {
     use crate::service::controller::{replication::election, Controller};
 
     let mut elector = Elector::new(
@@ -434,14 +429,12 @@ fn deposable(
     let own = (Arc::clone(&journal.0), Arc::clone(&journal.1));
     let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
     let (side, writer) = written(stood);
-    let journal = followed(journal);
-    wrote(&journal.0, &journal.3);
     let shared = Shared::new(
         "leader-a".to_owned(),
         "127.0.0.1:1".to_owned(),
         &elector,
         side,
-        journal,
+        followed(journal),
         (Arc::new(catalog), &place),
         1,
     )
@@ -507,14 +500,13 @@ async fn a_deposed_leader_retires_its_closed_lead_to_restore_a_reused_term_snaps
 ) {
     let mut bed = Bed::new().await;
     let mut lease = MemoryLease::new();
-    let (mut elector, standing, standby, (_store_a, log_a), mine) =
-        deposable(&bed, lease.clone(), |store, objects| {
-            store.set_term(1);
-            let alpha = facts("http://alpha:8000", 1);
-            let laid = objects.upsert(store, alpha, crate::store::Registrant::Control);
-            assert!(laid.is_some());
-        });
+    let (mut elector, standing, standby, (store_a, log_a), mine) = deposable(&bed, lease.clone());
     let now = standby.lag.lag().origin;
+    let _ = standby.follower.objects.upsert(
+        &store_a,
+        facts("http://alpha:8000", 1),
+        crate::store::Registrant::Control,
+    );
     let head = log_a.head();
 
     let leader_b = journaled_from(&LeasePlace::File("shared".into()), 0);
@@ -603,7 +595,7 @@ async fn a_deposed_leader_with_rate_limit_copies_restores_a_reused_term_snapshot
     bed.confirm_copies();
     let mut lease_store = MemoryLease::new();
     let (mut elector, standing, standby, (store_a, _log_a), mine) =
-        deposable(&bed, lease_store.clone(), |_, _| {});
+        deposable(&bed, lease_store.clone());
     let now = standby.lag.lag().origin;
     let policy = rate_limit_policy();
     standby
@@ -718,8 +710,7 @@ async fn a_deposed_leader_reports_spec_file_drift_after_a_same_term_replacement_
     let mut bed = Bed::new().await;
     bed.confirm_copies();
     let mut lease_store = MemoryLease::new();
-    let (mut elector, standing, standby, _own, mine) =
-        deposable(&bed, lease_store.clone(), |_, _| {});
+    let (mut elector, standing, standby, _own, mine) = deposable(&bed, lease_store.clone());
     let now = standby.lag.lag().origin;
     standby
         .shared

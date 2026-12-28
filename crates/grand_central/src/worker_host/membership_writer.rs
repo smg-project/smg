@@ -175,16 +175,16 @@ pub(crate) trait Turn {
         Vec::new()
     }
 
-    /// `None` where another writer moved the row, or where the term or its lease ended ahead of the
-    /// row's event; the routine then asks [`Self::check_term`].
+    /// `None` where another writer moved the row, or where the turn's lead ended ahead of the row's
+    /// event; the routine then asks [`Self::check_term`].
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange>;
 
     fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange>;
 
     fn connect(&self, id: WorkerId, revision: u64);
 
-    /// Returns `false` where another writer moved the row, or the turn's term or its lease ended
-    /// ahead of the status's event.
+    /// Returns `false` where another writer moved the row, or the turn's lead ended ahead of
+    /// the status's event.
     fn drain(&self, id: WorkerId, revision: u64) -> bool;
 
     fn check_term(&self) -> Result<(), MembershipWriteRefused> {
