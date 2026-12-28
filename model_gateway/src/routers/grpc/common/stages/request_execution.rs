@@ -8333,6 +8333,7 @@ pub(crate) mod tests {
             language_model_reads_grids: false,
             cache_partition: CachePartitionDemand::default(),
             runtime_pin: None,
+            compiled_reading: false,
         };
         let wire = WireConstraint {
             runtime: RuntimeType::Vllm,

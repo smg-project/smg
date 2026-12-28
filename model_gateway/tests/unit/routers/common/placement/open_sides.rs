@@ -9,7 +9,7 @@ use openai_protocol::{
     worker::{HealthCheckConfig, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 use smg_grand_central::document::{DecodePick, PolicySpec};
-use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType, MORIIO_CONNECTOR};
 
 use super::{
     tests::{engine_on, pairs_of, pd_registry, supplied_with, MODEL},
@@ -68,6 +68,10 @@ impl<A: PairAdmission> PairAdmission for CountingAdmission<'_, A> {
     fn open_sides(&self) -> (bool, bool) {
         self.inner.open_sides()
     }
+
+    fn waits_for_room(&self, prefill: usize, decode: usize) -> bool {
+        self.inner.waits_for_room(prefill, decode)
+    }
 }
 
 fn pair_engine(decode_pick: DecodePick) -> PolicyRegistry {
@@ -81,6 +85,19 @@ fn pair_engine(decode_pick: DecodePick) -> PolicyRegistry {
 }
 
 fn decode_with_window(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
+    decode_with_runtime(url, RuntimeType::Vllm, window)
+}
+
+fn decode_with_runtime(url: &str, runtime: RuntimeType, window: Option<u16>) -> Arc<dyn Worker> {
+    decode_with_connector(url, runtime, "NixlConnector", window)
+}
+
+fn decode_with_connector(
+    url: &str,
+    runtime: RuntimeType,
+    connector: &str,
+    window: Option<u16>,
+) -> Arc<dyn Worker> {
     let mut labels = HashMap::new();
     if let Some(window) = window {
         labels.insert("max_running_requests".to_owned(), window.to_string());
@@ -90,8 +107,8 @@ fn decode_with_window(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
             .model(ModelCard::new(MODEL))
             .worker_type(WorkerType::Decode)
             .connection_mode(ConnectionMode::Grpc)
-            .runtime_type(RuntimeType::Vllm)
-            .kv_connector("NixlConnector")
+            .runtime_type(runtime)
+            .kv_connector(connector)
             .labels(labels)
             .health_config(HealthCheckConfig {
                 disable_health_check: true,
@@ -146,6 +163,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
+            one_decode_room: false,
         };
         let claimed = ClaimedGates {
             gates: &gates,
@@ -163,6 +181,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
+            one_decode_room: false,
         };
         let claimed = ClaimedGates {
             gates: &gates,
@@ -183,6 +202,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
                     prefills: prefill.workers,
                     decodes: decode.workers,
                     capacity: Some(capacity),
+                    one_decode_room: false,
                 };
                 assert_eq!(gates.open_sides(), (false, true));
                 assert_eq!(scan_with(engine, &pairs, &gates), (4, 0));
@@ -193,6 +213,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
                     prefills: prefill.workers,
                     decodes: decode.workers,
                     capacity: Some(capacity),
+                    one_decode_room: false,
                 };
                 assert_eq!(gates.open_sides(), (false, false));
                 assert_eq!(scan_with(engine, &pairs, &gates), (4, 4));
@@ -363,6 +384,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
+            one_decode_room: false,
         };
         assert_eq!(gates.open_sides(), (true, true));
         assert!(
@@ -419,6 +441,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
+            one_decode_room: false,
         };
         assert_eq!(gates.open_sides(), (true, true));
         assert!(
@@ -485,6 +508,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: None,
+        one_decode_room: false,
     };
     assert_eq!(gates.open_sides(), (true, false));
 
@@ -514,4 +538,147 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         assert_eq!(pair.decode.url(), "grpc://d:2");
     }
     dyn_d1.release_pd(1);
+}
+
+#[test]
+fn pair_and_claimed_gates_follow_admission_wait() {
+    let registry = pd_registry(&[("grpc://p:1", WorkerType::Prefill, Some("NixlConnector"))]);
+    registry
+        .register(decode_with_runtime(
+            "grpc://d:1",
+            RuntimeType::Vllm,
+            Some(1),
+        ))
+        .expect("d1 registers");
+    registry
+        .register(decode_with_runtime("grpc://d:2", RuntimeType::Vllm, None))
+        .expect("d2 registers");
+    registry
+        .register(decode_with_runtime(
+            "grpc://d:3",
+            RuntimeType::Sglang,
+            Some(1),
+        ))
+        .expect("d3 registers");
+    registry
+        .register(decode_with_runtime(
+            "grpc://d:4",
+            RuntimeType::Trtllm,
+            Some(1),
+        ))
+        .expect("d4 registers");
+    let policies = pair_engine(DecodePick::WithPrefill);
+    let pairs = pairs_of(&registry, &policies);
+    let ([prefill, decode], _) = pairs.lent();
+    let idx = |url: &str| {
+        decode
+            .workers
+            .iter()
+            .position(|worker| worker.url() == url)
+            .expect("worker index")
+    };
+    let vllm_bounded = idx("grpc://d:1");
+    let windowless = idx("grpc://d:2");
+    let sglang_bounded = idx("grpc://d:3");
+    let trtllm_bounded = idx("grpc://d:4");
+    let claimed_guard = WorkerLoadGuard::with_key(Arc::clone(&decode.workers[vllm_bounded]), None);
+    let gates = PairGates {
+        prefills: prefill.workers,
+        decodes: decode.workers,
+        capacity: None,
+        one_decode_room: true,
+    };
+    let claimed = ClaimedGates {
+        gates: &gates,
+        claimed: &claimed_guard,
+    };
+    let counted = CountingAdmission::new(&claimed);
+
+    let _on = pd_admission::disable_for_thread(false);
+    let _outer = pd_admission::wait_for_thread(Duration::from_secs(30));
+    assert!(gates.waits_for_room(0, vllm_bounded));
+    assert!(claimed.waits_for_room(0, vllm_bounded));
+    assert!(counted.waits_for_room(0, vllm_bounded));
+    assert!(gates.waits_for_room(0, sglang_bounded));
+    assert!(!gates.waits_for_room(0, windowless));
+    assert!(!claimed.waits_for_room(0, windowless));
+    assert!(!gates.waits_for_room(0, trtllm_bounded));
+    assert!(!claimed.waits_for_room(0, trtllm_bounded));
+    assert!(!gates.waits_for_room(0, decode.workers.len()));
+    {
+        let _inner = pd_admission::wait_for_thread(Duration::ZERO);
+        assert!(!gates.waits_for_room(0, vllm_bounded));
+        assert!(!claimed.waits_for_room(0, vllm_bounded));
+        assert!(!counted.waits_for_room(0, vllm_bounded));
+    }
+    assert_eq!(pd_admission::admission_wait(), Duration::from_secs(30));
+    assert!(gates.waits_for_room(0, vllm_bounded));
+    assert!(claimed.waits_for_room(0, vllm_bounded));
+    assert!(counted.waits_for_room(0, vllm_bounded));
+
+    let multi_room = PairGates {
+        prefills: prefill.workers,
+        decodes: decode.workers,
+        capacity: None,
+        one_decode_room: false,
+    };
+    let claimed_multi = ClaimedGates {
+        gates: &multi_room,
+        claimed: &claimed_guard,
+    };
+    assert!(!multi_room.waits_for_room(0, vllm_bounded));
+    assert!(!claimed_multi.waits_for_room(0, vllm_bounded));
+    assert!(!multi_room.waits_for_room(0, sglang_bounded));
+}
+
+#[test]
+fn a_pair_with_a_moriio_side_never_waits_for_room() {
+    let registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://p:2", WorkerType::Prefill, Some(MORIIO_CONNECTOR)),
+    ]);
+    for (url, connector) in [
+        ("grpc://d:1", "NixlConnector"),
+        ("grpc://d:2", MORIIO_CONNECTOR),
+    ] {
+        registry
+            .register(decode_with_connector(
+                url,
+                RuntimeType::Vllm,
+                connector,
+                Some(1),
+            ))
+            .expect("decode registers");
+    }
+    let policies = pair_engine(DecodePick::WithPrefill);
+    let pairs = pairs_of(&registry, &policies);
+    let ([prefill, decode], _) = pairs.lent();
+    let at = |workers: &[Arc<dyn Worker>], url: &str| {
+        workers
+            .iter()
+            .position(|worker| worker.url() == url)
+            .expect("worker index")
+    };
+    let [nixl_prefill, moriio_prefill] =
+        ["grpc://p:1", "grpc://p:2"].map(|url| at(prefill.workers, url));
+    let [nixl_decode, moriio_decode] =
+        ["grpc://d:1", "grpc://d:2"].map(|url| at(decode.workers, url));
+    let gates = PairGates {
+        prefills: prefill.workers,
+        decodes: decode.workers,
+        capacity: None,
+        one_decode_room: true,
+    };
+
+    let _on = pd_admission::disable_for_thread(false);
+    let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+    assert!(gates.waits_for_room(nixl_prefill, nixl_decode));
+    assert!(
+        !gates.waits_for_room(nixl_prefill, moriio_decode),
+        "a MoRIIO decode"
+    );
+    assert!(
+        !gates.waits_for_room(moriio_prefill, nixl_decode),
+        "a MoRIIO prefill"
+    );
 }
