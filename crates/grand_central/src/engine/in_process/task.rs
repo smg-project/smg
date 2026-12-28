@@ -257,17 +257,17 @@ impl InProcess {
         tick
     }
 
-    /// While a request waits, the admission's sweep and the wake behind it run ahead of the
-    /// upkeep, which keeps the rate limits' counters and the host count.
+    /// While a request waits, the admission's sweep and the tickets' sweep behind it run ahead of
+    /// the upkeep, which keeps the rate limits' counters and the host count.
     pub(crate) fn recheck(&self) {
         if self.tickets.any_waits() {
             let now = time::Instant::now().into_std();
             let _checked = self.held(|| {
                 let document = self.in_force();
                 let admitted = document.spec.engine().admitted();
-                let swept = admitted.map(|admitted| admitted.swept(&self.clock, now));
+                let swept = admitted.map(|admitted| admitted.swept_as(true, &self.clock, now));
                 self.note_upkeep(swept.as_ref().map_or(0, |(_, faults)| *faults));
-                self.tickets.reported(&*document, now);
+                self.tickets.sweep(&*document, now);
             });
         }
     }

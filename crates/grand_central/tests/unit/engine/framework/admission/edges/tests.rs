@@ -282,6 +282,19 @@ fn a_pool_with_no_listed_worker_skips_stale_without_clearing_prior_warning() {
 }
 
 #[test]
+fn an_early_sweep_tells_a_lost_list_of_the_encoders_alone() {
+    for (pool, early) in [(0, false), (LoadLimits::ENCODERS, true)] {
+        let (admitted, load_limits) = admitted_over(pool);
+        load_limits.members[pool].store(2, Relaxed);
+        for (by, told) in [(true, early), (false, true)] {
+            drop(admitted.swept_as(by, &DecisionClock::new(), Instant::now()));
+            let members = load_limits.members[pool].load(Relaxed);
+            assert_eq!(members & UNLISTED != 0, told, "pool {pool}, early: {by}");
+        }
+    }
+}
+
+#[test]
 fn a_pool_that_counted_a_worker_warns_when_replaced_by_an_empty_list() {
     let (_, load_limits) = admitted();
     let mut said = [Said::default()];

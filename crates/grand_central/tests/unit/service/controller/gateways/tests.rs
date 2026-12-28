@@ -1910,3 +1910,43 @@ async fn a_held_request_gets_its_turn_within_100_ms_of_a_workers_recovery() {
         .expect("one task")
         .expect("clean stop");
 }
+
+/// The table's own tick is due each second here, with the tenth early check.
+#[tokio::test(start_paused = true)]
+async fn an_early_check_and_a_sweep_due_together_behind_a_reload_give_one_turn() {
+    let (_elector, store, gateways, _) = leading(GRACE);
+    let objects = slot_tests::holder(&store);
+    let worker = slot_tests::ready(&store, &objects, "w0", "m", Role::Single, WireModes::HTTP);
+    let holding = |generation| {
+        let spec = slot_tests::holding_requests(generation);
+        store.apply(spec).expect("apply holding spec");
+    };
+    holding(1);
+    assert!(taken(&store, TERM, true));
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let sweeper = Arc::clone(&gateways);
+    task.spawn(async move { sweeper.run(stopped).await });
+    tokio::time::sleep(MS).await;
+
+    stand(&objects, &store, worker, WorkerStatus::NotReady);
+    tokio::time::sleep(950 * MS).await;
+    let now = tokio::time::Instant::now().into_std();
+    for id in [1, 2] {
+        let held = decide_held(&store, &objects, A, TERM, id, None, now);
+        assert!(matches!(held, Decision::Queue(_)), "no worker is ready");
+    }
+    let turns = store.with_snapshot(|world| world.front().turned_of(A));
+    holding(2);
+    tokio::time::sleep(60 * MS).await;
+    assert_eq!(turns.take().len(), 1, "no request has asked the list");
+    tokio::time::sleep(900 * MS).await;
+    assert_eq!(turns.take().len(), 0, "the early checks give none");
+
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), task.join_next())
+        .await
+        .expect("task ends")
+        .expect("one task")
+        .expect("clean stop");
+}

@@ -2925,7 +2925,8 @@ enum Update<'a> {
     Publication,
     /// A named value aged out: restate those workers alone.
     Refresh,
-    Sweep,
+    /// `true` for the early check.
+    Sweep(bool),
 }
 
 type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
@@ -3791,6 +3792,16 @@ impl Admitted {
     /// Once a second, and every 100 ms while a request waits, refresh health and list
     /// membership. Sweep ended eviction entries after restating, even for lists nobody visits.
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
+        self.swept_as(false, clock, now)
+    }
+
+    /// `early` leaves to the upkeep the turn that asks a pool's next list, with nothing booked.
+    pub(crate) fn swept_as(
+        &self,
+        early: bool,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> (DeferredDrops, u64) {
         let mut deferred = DeferredDrops::default();
         {
             let DeferredDrops {
@@ -3803,7 +3814,7 @@ impl Admitted {
             let mut kept = self.kept.lock();
             let _ = self.restated(
                 &mut kept,
-                Update::Sweep,
+                Update::Sweep(early),
                 Some((workers, reopened, rooms)),
                 defer.sink(),
                 clock,
@@ -3953,12 +3964,13 @@ impl Admitted {
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
         let whole = deferred.is_some();
-        debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep));
+        debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep(_)));
+        let early = matches!(update, Update::Sweep(true));
         let (given, published, is_sweep, mut first_panic) = match update {
             Update::Join(loads, panic) => (loads, latest, false, Some(panic)),
             Update::Publication => (None, latest, false, None),
             Update::Refresh => (None, None, false, None),
-            Update::Sweep => (None, None, true, None),
+            Update::Sweep(_) => (None, None, true, None),
         };
         if let Some((deferred_workers, deferred_reopened, _)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
@@ -3989,7 +4001,9 @@ impl Admitted {
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
-                    known.load_limits.staff(pool, stand, unasked);
+                    if !early || stand.is_some() || pool == LoadLimits::ENCODERS {
+                        known.load_limits.staff(pool, stand, unasked);
+                    }
                 }
                 if !is_sweep && known.load_limits.has_waiters() && known.load_limits.unstaffed() {
                     **deferred_reopened = true;

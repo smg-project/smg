@@ -702,6 +702,8 @@ After that instant the engine checks the affected workers before judging the req
 The periodic check also runs once a second, and every 100 ms while a request waits.
 So a held request gets its turn at most about 100 ms after a worker recovers, whatever the cause.
 A worker that is lost while a request waits is counted out within 100 ms too.
+The early check reads the workers of the lists that stand.
+Behind a pushed spec or a dropped list it knows no worker, and gives no turn until a request has asked the next list.
 `InProcess::run` and `Gateways::run` make this early check.
 A host that calls `DecisionEngine::sweep` on its own timer gets none: its timer's period is its bound.
 
@@ -764,7 +766,7 @@ This section is a host's own process.
   Between two reports, an end on an overloaded worker rejudges it and wakes waiting tickets in the same call.
 
 - **An end on an overloaded worker wakes waiting tickets at once.**
-  Under a controller, the wake runs when the gateway's completion reaches the controller; the upkeep's pass remains the fallback.
+  Under a controller, the wake runs when the gateway's completion reaches the controller; the next periodic check remains the fallback.
 
 - **A dispatch that shrinks a booking or moves it to another worker** can wake a waiting ticket in the same call.
   So can a prefill's end when it releases a booking for an unsent decode.
@@ -800,7 +802,7 @@ This section is a host's own process.
   A host may drop a pool's list before a request asks the next.
   The pool then counts no worker.
   One ticket's turn comes with no worker counted, each time the engine finds no list there.
-  Each periodic check looks, so that is up to ten turns a second while no request asks a list.
+  The check once a second looks for that, and the early check does not.
   Such a turn books no capacity, so its request can go over the load limit.
   Its request has the next list asked, and the others wait.
 
@@ -815,7 +817,7 @@ This section is a host's own process.
   A ticket that keeps its place stands on the later spec's load limits.
   Those count no worker until a request asks a list of the model.
   One ticket's turn at a time comes so: its request has the list asked, and the others wait.
-  The first comes within 100 ms of the push, even where no worker is ready.
+  The check once a second gives it, even where no worker is ready.
   That request is not held again, so it is refused if no worker is ready when it asks.
 
 - **Shutdown.**
@@ -1047,7 +1049,7 @@ Decision 57 gave the block these three parts.
   A listed request not yet sent is passed over too, though its booking would end.
 
 - A pair that was put out has both its workers restated at each end of a side.
-  A room that the other side still holds is offered again at the pair's next word, and is owed to the upkeep's pass behind that.
+  A room that the other side still holds is offered again at the pair's next word, and is owed to the next periodic check behind that.
 
 - A room that no ticket takes in that call is owed to the order: its first ticket's part did not fit.
   Each periodic check offers it again, every 100 ms while a ticket waits, and a room that no ticket waits for is forgiven.

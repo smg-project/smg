@@ -1,8 +1,11 @@
 //! While a request waits, the engine checks the workers every 100 ms and not once a second.
 
 use std::{
+    future::Future,
     panic::panic_any,
+    pin::Pin,
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+    task::{Context, Waker},
     time::Duration,
 };
 
@@ -18,7 +21,7 @@ use tokio::time::{sleep, timeout};
 use super::*;
 use crate::{
     engine::{framework::admission::on_rebind, in_process::task::tests::spawned},
-    tracking::Placement,
+    tracking::{lease::DISPATCH_TTL, Placement},
 };
 
 const MS: Duration = Duration::from_millis(1);
@@ -71,6 +74,24 @@ fn waits(engine: &'static InProcess, list: &PublishedList) -> Ticket {
         Err(Unplaced::Held(ticket)) => ticket,
         other => panic!("no worker has room: {other:?}"),
     }
+}
+
+type Waiting = Pin<Box<dyn Future<Output = Turn>>>;
+
+fn waiting(engine: &'static InProcess, list: &PublishedList) -> Waiting {
+    Box::pin(engine.turn(waits(engine, list)))
+}
+
+/// How many turns came, each told once.
+fn came(waiting: &mut Vec<Waiting>) -> usize {
+    let before = waiting.len();
+    let mut cx = Context::from_waker(Waker::noop());
+    waiting.retain_mut(|turn| turn.as_mut().poll(&mut cx).is_pending());
+    before - waiting.len()
+}
+
+fn upkeep(engine: &InProcess) {
+    engine.upkeep(tokio::time::Instant::now().into_std());
 }
 
 /// Workers that the load limit counts as open or full, not the ones that are lost.
@@ -148,34 +169,91 @@ async fn a_held_request_gets_its_turn_within_100_ms_of_a_workers_recovery() {
     assert!(late.is_empty(), "no turn within 100 ms: {late:?}");
 }
 
-/// The later policy knows no worker until a request asks it a list, which one turn at a time does.
+/// The tenth early check and the upkeep fall due at the same instant, in either order.
 #[tokio::test(start_paused = true)]
-async fn after_a_reload_each_early_check_gives_one_turn_until_a_request_asks_a_list() {
-    for asked in [true, false] {
+async fn an_early_check_and_an_upkeep_due_together_behind_a_reload_give_one_turn() {
+    let list = PublishedList::new(pool(1));
+    let engine = hosted(&one_request(1));
+    let task = spawned(engine.run()).await;
+    let _taken = asks(engine, &list, None).expect("an idle worker");
+    sleep(950 * MS).await;
+    let mut turns = vec![waiting(engine, &list), waiting(engine, &list)];
+    let next = validated(&one_request(2));
+    engine.apply(next).expect("the reload applies");
+    sleep(60 * MS).await;
+    assert_eq!(came(&mut turns), 1, "no request has asked the list");
+    sleep(9 * EARLY).await;
+    assert_eq!(came(&mut turns), 0, "the early checks give none");
+    sleep(EARLY).await;
+    assert_eq!(came(&mut turns), 1, "the next upkeep's");
+    task.abort();
+}
+
+/// Such a turn books nothing, so it can go over the load limit.
+#[tokio::test(start_paused = true)]
+async fn where_no_list_stands_only_the_upkeep_gives_the_turn_that_asks_one() {
+    for reload in [true, false] {
         let worker = worker();
         let list = listed(&worker);
         let engine = hosted(&one_request(1));
-        let task = spawned(engine.run()).await;
         drop(asks(engine, &list, None).expect("an idle worker"));
         NOT_READY(&worker, true);
-        sleep(Duration::from_secs(1)).await;
-        let [first, second] = [(); 2].map(|()| waits(engine, &list));
-        let next = validated(&one_request(2));
-        engine.apply(next).expect("the reload applies");
-        sleep(40 * MS).await;
-        let mut waiting = std::pin::pin!(engine.turn(second));
-        let turn = timeout(EARLY, engine.turn(first)).await;
-        assert_eq!(turn, Ok(Turn::Now), "with no worker ready");
-        assert!(timeout(MS, &mut waiting).await.is_err(), "one at a check");
-        if asked {
-            let refused = asks(engine, &list, Some(first)).map(|_| ());
-            assert!(matches!(refused, Err(Unplaced::Shed { .. })), "{refused:?}");
-            assert!(timeout(5 * EARLY, &mut waiting).await.is_err());
-            NOT_READY(&worker, false);
+        upkeep(engine);
+        let mut turns = vec![waiting(engine, &list), waiting(engine, &list)];
+        if reload {
+            let next = validated(&one_request(2));
+            engine.apply(next).expect("the reload applies");
         }
-        assert_eq!(timeout(EARLY, &mut waiting).await, Ok(Turn::Now));
-        task.abort();
+        // Behind a reload no request has asked the list; without one its host drops it.
+        drop(list);
+        for _ in 0..2 {
+            engine.recheck();
+            engine.recheck();
+            assert_eq!(came(&mut turns), 0, "reload: {reload}");
+            upkeep(engine);
+            assert_eq!(came(&mut turns), 1, "reload: {reload}");
+        }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_early_check_gives_every_turn_where_only_an_empty_list_stands() {
+    let worker = worker();
+    let (list, empty) = (listed(&worker), PublishedList::new(pool(0)));
+    let engine = hosted(&one_request(1));
+    drop(asks(engine, &list, None).expect("an idle worker"));
+    NOT_READY(&worker, true);
+    upkeep(engine);
+    let mut turns = vec![waiting(engine, &list), waiting(engine, &list)];
+    assert!(asks(engine, &empty, None).is_err(), "it names no worker");
+    engine.recheck();
+    assert_eq!(came(&mut turns), 0, "the other list stands");
+    drop(list);
+    engine.recheck();
+    assert_eq!(came(&mut turns), 2);
+}
+
+/// A gateway that is gone leaves its ticket at the head, past the time that a turn is kept.
+#[tokio::test(start_paused = true)]
+async fn an_early_check_takes_a_stale_head_off_and_turns_the_request_behind_it() {
+    let queues = json!([
+        { "priority": -100, "size": 8, "timeout_ms": 60_000 },
+        { "priority": -10, "size": 8, "timeout_ms": 1_000 },
+    ]);
+    let worker = worker();
+    let list = listed(&worker);
+    let engine = hosted(&queued(one_request(1), queues));
+    drop(asks(engine, &list, None).expect("an idle worker"));
+    NOT_READY(&worker, true);
+    upkeep(engine);
+    let head = request(-10, 0, None, WorkerLists::Single(list.lent()));
+    assert!(matches!(engine.place(&head), Err(Unplaced::Held(_))));
+    let mut behind = vec![waiting(engine, &list)];
+    // `place` reads the real clock: ten seconds for a slow machine.
+    sleep(Duration::from_secs(1 + 10) + DISPATCH_TTL).await;
+    NOT_READY(&worker, false);
+    engine.recheck();
+    assert_eq!(came(&mut behind), 1, "the stale head took no turn");
 }
 
 #[tokio::test(start_paused = true)]
