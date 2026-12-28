@@ -3805,28 +3805,61 @@ fn merged_fast_accepts_deepseek_and_two_frame_shapes_with_automaton_slots() {
     assert!(enc_ds.merged_fast.is_some());
     assert!(matches!(enc_ds.raw_added, AddedSlot::Automaton(_)));
     assert!(matches!(enc_ds.normalized_added, AddedSlot::Automaton(_)));
-    for sample in [
-        "plain prose with no tokens",
-        "<｜begin｜>hi<think>mid｜DSML｜<dsml:<｜User｜><｜box｜>",
-        "<x<｜box｜><dsml:｜DSML｜>",
-    ] {
-        let want = hf_ds.encode(sample, false).unwrap().get_ids().to_vec();
+    let ds_cases: &[(&str, &[u32])] = &[
+        ("plain", &[112, 108, 97, 105, 110]),
+        (
+            "<｜begin｜>hi<think>mid｜DSML｜<dsml:<｜User｜><｜box｜>",
+            &[256, 104, 105, 260, 109, 105, 100, 258, 259, 261, 257],
+        ),
+        ("<x<｜box｜><dsml:｜DSML｜>", &[60, 120, 257, 259, 258, 62]),
+    ];
+    for &(sample, want_ids) in ds_cases {
         let got = enc_ds
             .encode(Some(hf_ds.get_model()), sample, false)
             .unwrap();
-        assert_eq!(got, want, "deepseek-shape mismatch on {sample:?}");
+        assert_eq!(
+            got, want_ids,
+            "deepseek-shape literal mismatch on {sample:?}"
+        );
+        assert_eq!(
+            got,
+            hf_ds.encode(sample, false).unwrap().get_ids(),
+            "deepseek-shape hf mismatch on {sample:?}"
+        );
     }
 
-    let (hf_two, enc_two) =
+    let (hf_two, mut enc_two) =
         byte_level_two_set_tokenizer("null", &["<r0>", "<r1>"], &["[n0]", "[n1]"]);
     assert!(enc_two.merged_fast.is_some());
     let sample = "a<r0>b[n1]c[n0]<r1>d";
-    assert_eq!(
-        enc_two
-            .encode(Some(hf_two.get_model()), sample, false)
-            .unwrap(),
-        hf_two.encode(sample, false).unwrap().get_ids(),
-    );
+    let got_two = enc_two
+        .encode(Some(hf_two.get_model()), sample, false)
+        .unwrap();
+    assert_eq!(got_two, vec![97, 256, 98, 259, 99, 258, 257, 100]);
+    assert_eq!(got_two, hf_two.encode(sample, false).unwrap().get_ids());
+
+    // Exact lead-byte budget combinations: open_len + residuals <= MAX_FAST_FIRST_BYTES (3).
+    let (_, enc_1o_2r) =
+        byte_level_two_set_tokenizer("null", &["<r0>", "<r1>", "qq"], &["<n0>", "dd"]);
+    assert!(enc_1o_2r.merged_fast.is_some());
+    let (_, enc_2o_1r) =
+        byte_level_two_set_tokenizer("null", &["<r0>", "<r1>", "qq"], &["[n0]", "[n1]"]);
+    assert!(enc_2o_1r.merged_fast.is_some());
+
+    // Poison merged IDs to prove `units` dispatches accepted vocabularies through `push_merged`.
+    for id in &mut enc_two.merged_fast.as_mut().unwrap().ids {
+        *id = 999;
+    }
+    let poisoned: Vec<u32> = enc_two
+        .units("a<r0>b[n1]", false, true)
+        .as_slice()
+        .iter()
+        .filter_map(|seg| match *seg {
+            Segment::Added(id) => Some(id),
+            Segment::Text(_) => None,
+        })
+        .collect();
+    assert_eq!(poisoned, vec![999, 999]);
 }
 
 #[test]
@@ -3917,12 +3950,34 @@ fn merged_fast_refuses_every_overlap_and_box_boundary() {
             "abc",
         ),
         (
-            "too-many-residuals",
+            "two-byte-boundary-raw-left",
             "null",
-            &["<r0>", "<r1>", "qq", "ww", "zz"],
-            &["<n0>", "<n1>", "dd", "ee"],
+            &["<r0>", "<r1>", "zab"],
+            &["<n0>", "<n1>", "abw"],
+            "zabw",
+        ),
+        (
+            "two-byte-boundary-norm-left",
+            "null",
+            &["<r0>", "<r1>", "abw"],
+            &["<n0>", "<n1>", "zab"],
+            "zabw",
+        ),
+        (
+            "one-opener-three-residuals",
+            "null",
+            &["<r0>", "<r1>", "qq", "ww"],
+            &["<n0>", "<n1>", "dd"],
             "<r0>qqdd<n0>",
         ),
+        (
+            "two-openers-two-residuals",
+            "null",
+            &["<r0>", "<r1>", "qq"],
+            &["[n0]", "[n1]", "dd"],
+            "<r0>qqdd[n0]",
+        ),
+        ("no-opener-group", "null", &["<r0>"], &["[n0]"], "<r0>[n0]"),
         (
             "three-framed-groups",
             "null",
@@ -3979,38 +4034,91 @@ fn merged_fast_refuses_every_overlap_and_box_boundary() {
             Added::plain("<r0>".into(), 1),
             Added::plain("qq".into(), 2),
             Added::plain("ww".into(), 3),
-            Added::plain("zz".into(), 4),
+        ],
+        &[Added::plain("<n0>".into(), 4), Added::plain("dd".into(), 5)],
+    ));
+    assert!(!are_disjoint_framed_sets(
+        &[
+            Added::plain("<r0>".into(), 1),
+            Added::plain("<r1>".into(), 2),
+            Added::plain("qq".into(), 3),
         ],
         &[
-            Added::plain("<n0>".into(), 5),
+            Added::plain("[n0]".into(), 4),
+            Added::plain("[n1]".into(), 5),
             Added::plain("dd".into(), 6),
-            Added::plain("ee".into(), 7),
         ],
     ));
 
-    // Box bounds: token count > MAX_MERGE_TOKENS, length > MAX_MERGE_TOKEN_BYTES, stripped token.
-    let long_tok = format!("<{}>", "a".repeat(MAX_MERGE_TOKEN_BYTES));
+    // Exact thresholds: empty sets, min/max token bytes (1, 2, 96, 97), max tokens (2048, 2049),
+    // both strip flags, and raw_framed > norm_framed orientation.
     assert!(!are_disjoint_framed_sets(
-        &[Added::plain(long_tok, 1), Added::plain("<r1>".into(), 2)],
+        &[],
+        &[
+            Added::plain("<n0>".into(), 1),
+            Added::plain("<n1>".into(), 2),
+        ],
+    ));
+    assert!(!are_disjoint_framed_sets(
+        &[
+            Added::plain("<r0>".into(), 1),
+            Added::plain("<r1>".into(), 2),
+        ],
+        &[],
+    ));
+    assert!(!are_disjoint_framed_sets(
+        &[Added::plain("<r0>".into(), 1), Added::plain("x".into(), 2)],
         &[Added::plain("<n0>".into(), 3)],
     ));
-    let many_raw: Vec<Added> = (0..MAX_MERGE_TOKENS)
+    assert!(are_disjoint_framed_sets(
+        &[Added::plain("<>".into(), 1), Added::plain("<r1>".into(), 2)],
+        &[Added::plain("<n0>".into(), 3)],
+    ));
+    let max_ok = format!("<{}>", "a".repeat(94));
+    assert_eq!(max_ok.len(), 96);
+    assert!(are_disjoint_framed_sets(
+        &[Added::plain(max_ok, 1), Added::plain("<r1>".into(), 2)],
+        &[Added::plain("<n0>".into(), 3)],
+    ));
+    let max_over = format!("<{}>", "a".repeat(95));
+    assert_eq!(max_over.len(), 97);
+    assert!(!are_disjoint_framed_sets(
+        &[Added::plain(max_over, 1), Added::plain("<r1>".into(), 2)],
+        &[Added::plain("<n0>".into(), 3)],
+    ));
+    let at_cap: Vec<Added> = (0..2_047)
+        .map(|i| Added::plain(format!("<r{i}>"), i as u32))
+        .collect();
+    assert!(are_disjoint_framed_sets(
+        &at_cap,
+        &[Added::plain("<n0>".into(), 9999)],
+    ));
+    assert!(!are_disjoint_framed_sets(
+        &at_cap[..4],
+        &[
+            Added::plain("<n0>".into(), 9998),
+            Added::plain("<r0>".into(), 9999),
+        ],
+    ));
+    let over_cap: Vec<Added> = (0..2_048)
         .map(|i| Added::plain(format!("<r{i}>"), i as u32))
         .collect();
     assert!(!are_disjoint_framed_sets(
-        &many_raw,
+        &over_cap,
         &[Added::plain("<n0>".into(), 9999)],
     ));
-    let stripped = Added {
-        content: "<r0>".into(),
-        id: 1,
-        lstrip: true,
-        rstrip: false,
-    };
-    assert!(!are_disjoint_framed_sets(
-        &[stripped, Added::plain("<r1>".into(), 2)],
-        &[Added::plain("<n0>".into(), 3)],
-    ));
+    for (lstrip, rstrip) in [(true, false), (false, true)] {
+        let stripped = Added {
+            content: "<r0>".into(),
+            id: 1,
+            lstrip,
+            rstrip,
+        };
+        assert!(!are_disjoint_framed_sets(
+            &[stripped, Added::plain("<r1>".into(), 2)],
+            &[Added::plain("<n0>".into(), 3)],
+        ));
+    }
 }
 
 #[test]
@@ -4028,15 +4136,39 @@ fn merged_fast_handover_uses_two_automata_and_bounds_work_without_match_refill()
     assert!(matches!(enc.raw_added, AddedSlot::Automaton(_)));
     assert!(matches!(enc.normalized_added, AddedSlot::Automaton(_)));
 
-    // 1. Matches before, at, and after miss handover: raw and normalized mixed.
     let miss_run = "<x".repeat(usize::from(fast_added::HANDOVER_MISS_LIMIT) + 2);
     let sample = format!("<｜begin｜><dsml:before{miss_run}<dsml:｜DSML｜<｜begin｜><think>after");
+    let mut want_sample = vec![
+        256,
+        259,
+        b'b' as u32,
+        b'e' as u32,
+        b'f' as u32,
+        b'o' as u32,
+        b'r' as u32,
+        b'e' as u32,
+    ];
+    for _ in 0..usize::from(fast_added::HANDOVER_MISS_LIMIT) + 2 {
+        want_sample.extend_from_slice(&[b'<' as u32, b'x' as u32]);
+    }
+    want_sample.extend_from_slice(&[
+        259,
+        258,
+        256,
+        260,
+        b'a' as u32,
+        b'f' as u32,
+        b't' as u32,
+        b'e' as u32,
+        b'r' as u32,
+    ]);
+    let got_sample = enc.encode(Some(hf.get_model()), &sample, false).unwrap();
+    assert_eq!(got_sample, want_sample);
     assert_eq!(
-        enc.encode(Some(hf.get_model()), &sample, false).unwrap(),
-        hf.encode(sample.as_str(), false).unwrap().get_ids(),
+        got_sample,
+        hf.encode(sample.as_str(), false).unwrap().get_ids()
     );
 
-    // 2. Work budget must not refill on intermediate matches (`<dsml:` hits every 24 bytes).
     let interleaved = "<｜<｜<｜<｜<｜<｜<dsml:".repeat(128);
     let mut state = FastState::default();
     let merged = enc.merged_fast.as_ref().unwrap();
@@ -4055,28 +4187,60 @@ fn merged_fast_handover_uses_two_automata_and_bounds_work_without_match_refill()
         hf.encode(interleaved.as_str(), false).unwrap().get_ids(),
     );
 
-    // 3. Prove post-handover tokens come from `raw_added` + `normalized_added`, never `merged_fast`.
+    // Work-budget handover with fewer than HANDOVER_MISS_LIMIT (16) misses total.
+    let miss_33 = format!("<d{}>", "a".repeat(30));
+    let budget_text = format!("{miss_33}{miss_33}{miss_33}<dsml:");
+    let mut budget_state = FastState::default();
+    assert!(merged
+        .fast
+        .next_match(&budget_text, &mut budget_state)
+        .is_none());
+    assert!(budget_state.handed_over);
+    assert!(
+        budget_state.failed_work_bytes > 0
+            && budget_state.failed_work_bytes <= budget_text.len() / 2
+    );
+    let got_budget = enc
+        .encode(Some(hf.get_model()), &budget_text, false)
+        .unwrap();
+    let mut want_budget: Vec<u32> = format!("{miss_33}{miss_33}{miss_33}")
+        .bytes()
+        .map(u32::from)
+        .collect();
+    want_budget.push(259);
+    assert_eq!(got_budget, want_budget);
+    assert_eq!(
+        got_budget,
+        hf.encode(budget_text.as_str(), false).unwrap().get_ids()
+    );
+
     let merged_mut = enc.merged_fast.as_mut().unwrap();
     for id in &mut merged_mut.ids {
         *id = 999;
     }
-    let handover_at_start = format!("{miss_run}<｜begin｜>｜DSML｜<dsml:");
-    let units = enc.units(&handover_at_start, false, true);
-    let emitted: Vec<u32> = units
-        .as_slice()
-        .iter()
-        .filter_map(|seg| match *seg {
-            Segment::Added(id) => Some(id),
-            Segment::Text(_) => None,
-        })
-        .collect();
+    let split_ids = |text: &str| -> Vec<u32> {
+        enc.units(text, false, true)
+            .as_slice()
+            .iter()
+            .filter_map(|seg| match *seg {
+                Segment::Added(id) => Some(id),
+                Segment::Text(_) => None,
+            })
+            .collect()
+    };
+    let straddling = format!("<｜begin｜>{miss_run}<dsml:");
     assert_eq!(
-        emitted,
+        split_ids(&straddling),
+        vec![999, 259],
+        "units must serve pre-handover match via merged_fast and post-handover via automata"
+    );
+    let handover_at_start = format!("{miss_run}<｜begin｜>｜DSML｜<dsml:");
+    assert_eq!(
+        split_ids(&handover_at_start),
         vec![256, 258, 259],
         "post-handover matches must be served by raw_added and normalized_added automata"
     );
 
-    // 4. Merged fast scan inherits the 32-byte floor: a collided 14-byte tag stays on fast scan.
     let tag = "<|end_of_msg|>";
     let tag_home = FxBuildHasher.hash_one(tag.as_bytes()) as usize & 3;
     let collider = (0u64..10_000)
