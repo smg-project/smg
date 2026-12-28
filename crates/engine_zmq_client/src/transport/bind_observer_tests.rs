@@ -357,27 +357,13 @@ async fn concurrent_observers_are_task_isolated_including_handshake_race() {
         ];
 
         let race_barrier = Arc::new(Barrier::new(2));
-        let (winner_tx, winner_rx) = oneshot::channel::<()>();
-        let winner_tx = Arc::new(Mutex::new(Some(winner_tx)));
         let mut racers = JoinSet::new();
 
         for (input, output) in pairs {
             let shared_handshake = shared_handshake.clone();
             let race_barrier = Arc::clone(&race_barrier);
-            let winner_tx = Arc::clone(&winner_tx);
             racers.spawn(async move {
-                let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
-                let sink = Arc::clone(&recorded);
-                let target_hs = shared_handshake.clone();
-                let observer: BindObserver = Arc::new(move |endpoint: &str| {
-                    sink.lock().push(endpoint.to_string());
-                    if endpoint == target_hs {
-                        if let Some(tx) = winner_tx.lock().take() {
-                            let _ = tx.send(());
-                        }
-                    }
-                });
-
+                let (recorded, observer) = recording_observer();
                 race_barrier.wait().await;
                 let res = with_bind_observer(
                     observer,
@@ -388,59 +374,45 @@ async fn concurrent_observers_are_task_isolated_including_handshake_race() {
                 (res, observed, input, output)
             });
         }
-        drop(winner_tx);
 
-        let engine_handshake = shared_handshake.clone();
-        let engine_fut = async move {
-            tokio::time::timeout(TIMEOUT, winner_rx)
-                .await
-                .expect("timed out waiting for racing winner bind")
-                .expect("racing winner bound handshake");
+        // The winner holds the shared handshake socket until the engine dials, so the first racer
+        // to end is the loser.
+        let loser = tokio::time::timeout(TIMEOUT, racers.join_next())
+            .await
+            .expect("timed out waiting for the racing loser's bind failure")
+            .expect("two racers")
+            .expect("racer task completed");
+        let (winner, engine) = tokio::join!(
+            racers.join_next(),
             connect_to_frontend(
-                &engine_handshake,
+                &shared_handshake,
                 EngineId::from_engine_index(0),
                 default_ready_response(),
-            )
-            .await
-        };
-
-        let (outcomes, engine) = tokio::join!(
-            async {
-                let mut out = Vec::new();
-                while let Some(res) = racers.join_next().await {
-                    out.push(res.expect("racer task completed"));
-                }
-                out
-            },
-            engine_fut,
+            ),
         );
         engine.expect("mock engine connected to racing winner");
+        let winner = winner.expect("two racers").expect("racer task completed");
 
-        assert_eq!(outcomes.len(), 2, "round {round}");
-        let winners: Vec<_> = outcomes.iter().filter(|(res, ..)| res.is_ok()).collect();
-        let losers: Vec<_> = outcomes.iter().filter(|(res, ..)| res.is_err()).collect();
-        assert_eq!(winners.len(), 1, "round {round}: exactly one winner");
-        assert_eq!(losers.len(), 1, "round {round}: exactly one loser");
-
-        let (_, winner_obs, winner_in, winner_out) = winners[0];
-        let (loser_res, loser_obs, loser_in, loser_out) = losers[0];
+        let (winner_res, winner_obs, winner_in, winner_out) = winner;
+        let (loser_res, loser_obs, loser_in, loser_out) = loser;
+        assert!(
+            winner_res.is_ok(),
+            "round {round}: racing winner must connect, got {:?}",
+            winner_res.err()
+        );
         assert!(
             matches!(loser_res, Err(Error::Transport(_))),
             "round {round}: racing loser must fail with Transport error, got {:?}",
-            loser_res.as_ref().err()
+            loser_res.err()
         );
         assert_eq!(
             winner_obs,
-            &vec![
-                winner_in.clone(),
-                winner_out.clone(),
-                shared_handshake.clone(),
-            ],
+            vec![winner_in, winner_out, shared_handshake],
             "round {round}: winner observes only its own sockets plus shared handshake"
         );
         assert_eq!(
             loser_obs,
-            &vec![loser_in.clone(), loser_out.clone()],
+            vec![loser_in, loser_out],
             "round {round}: racing loser observes zero notification for winner's handshake"
         );
     }

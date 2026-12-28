@@ -153,7 +153,7 @@ tokio::task_local! {
     static BIND_OBSERVER: BindObserver;
 }
 
-/// Run `fut` with `observer` notified right after each local ZMQ socket bind on this task.
+/// Run `fut`, calling `observer` after each ZMQ bind made while polling it, not in tasks it spawns.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn with_bind_observer<F: std::future::Future>(
     observer: BindObserver,
@@ -266,8 +266,7 @@ pub async fn connect_handshake(
     let handshake_bound = handshake_socket.bind(handshake_address).await?;
     #[cfg(any(test, feature = "test-util"))]
     notify_bound(&handshake_bound.to_string());
-    #[cfg(not(any(test, feature = "test-util")))]
-    let _ = handshake_bound;
+    drop(handshake_bound);
 
     let mut engines: BTreeMap<EngineId, EngineStartupState> = BTreeMap::new();
     let mut ready_owed = 0_usize;
