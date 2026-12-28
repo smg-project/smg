@@ -1,16 +1,16 @@
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use kv_index::{
-    request_prefix_hashes, ApplyError, ChainBlockMap, ChainIndexStats, ContentHash, GroupCap,
-    GroupViews, OverlapScores, SequenceHash, ShardedChainIndex, StoredBlock, WorkerGroups,
-    WorkerIdExhausted,
+    chain_prefix_hash, request_prefix_hashes, ApplyError, ChainBlockMap, ChainIndexStats,
+    ContentHash, GroupCap, GroupViews, OverlapScores, SequenceHash, ShardedChainIndex, StoredBlock,
+    WorkerGroups, WorkerIdExhausted,
 };
 use smg_grand_central::engine::{overlap, CacheIndex};
 use smg_worker::kv_events::apply::{BlockIndex, HeldBlocks};
 
 /// The index's own per-shard ceiling; ids are handed back when a worker is removed, so this bounds
 /// workers streaming at once, not lifetime churn.
-const CHAIN_INDEX_MAX_WORKERS: usize = 1024;
+pub(crate) const CHAIN_INDEX_MAX_WORKERS: usize = 1024;
 
 /// With one shard the sharded type is the plain chain index, with the same ids.
 const CHAIN_INDEX_SHARDS: usize = 1;
@@ -271,6 +271,71 @@ impl KvIndex {
             cap.depth > 0
         });
         caps
+    }
+
+    /// Cap `(worker, depth)` scores against active group views, reusing caller buffers.
+    pub(crate) fn cap_scores_by_groups(
+        &self,
+        content_hashes: &[ContentHash],
+        block_size: usize,
+        scores: &mut Vec<(u32, u32)>,
+        prefixes: &mut Vec<SequenceHash>,
+        caps: &mut Vec<GroupCap>,
+    ) {
+        caps.clear();
+        let views = self.groups();
+        if views.is_empty() {
+            return;
+        }
+        prefixes.clear();
+        let table = views.read();
+        scores.retain_mut(|&mut (worker, ref mut depth)| {
+            let Some(view) = table.view(worker) else {
+                return true;
+            };
+            let needed = (*depth as usize).min(content_hashes.len());
+            for &content in &content_hashes[prefixes.len().min(needed)..needed] {
+                let prev = prefixes.last().copied();
+                let prefix =
+                    prev.map_or(SequenceHash(content.0), |p| chain_prefix_hash(p, content));
+                prefixes.push(prefix);
+            }
+            let cap = view.cap(prefixes, *depth, block_size);
+            if cap.depth < *depth {
+                caps.push(GroupCap {
+                    worker,
+                    uncapped: *depth,
+                    capped: cap.depth,
+                    group: cap.by.unwrap_or(0),
+                });
+                *depth = cap.depth;
+            }
+            cap.depth > 0
+        });
+    }
+
+    /// Score every worker into `report` without allocating an intermediate score map.
+    #[inline]
+    pub(crate) fn score_into(
+        &self,
+        content_hashes: &[ContentHash],
+        early_exit: bool,
+        report: impl FnMut(u32, u32),
+    ) {
+        match self {
+            Self::Chain(chain) => {
+                chain
+                    .index
+                    .score_into(content_hashes, |content| content.0, early_exit, report);
+            }
+            #[cfg(test)]
+            Self::Reference(reference) => {
+                let mut report = report;
+                for (worker, score) in reference.find_matches(content_hashes, early_exit).scores {
+                    report(worker, score);
+                }
+            }
+        }
     }
 
     /// Score every worker by how many leading blocks of the request it holds.

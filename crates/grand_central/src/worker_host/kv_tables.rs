@@ -7,6 +7,7 @@ use std::{
     array,
     collections::HashMap,
     hash::BuildHasher,
+    mem,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
@@ -19,7 +20,6 @@ use kv_index::{ChainIndex, GroupViews};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_worker::{
-    identity::endpoint::Endpoint,
     kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason},
     metrics::writers::Metrics,
 };
@@ -136,6 +136,12 @@ impl Drop for Lent<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct AdmitFacts {
+    pub(super) batch: BatchFacts,
+    pub(super) clears_cache: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AdmitNote {
     pub(super) resync: Option<ResyncReason>,
@@ -144,10 +150,20 @@ pub(super) struct AdmitNote {
     pub(super) overflowed: bool,
 }
 
+#[cfg(test)]
 fn admitted<B: Blocks>(
     cursor: &mut RankCursor,
     blocks: &mut B,
     facts: BatchFacts,
+) -> Result<AdmitNote, BatchOutcome> {
+    admitted_with(cursor, blocks, facts, facts.clears)
+}
+
+fn admitted_with<B: Blocks>(
+    cursor: &mut RankCursor,
+    blocks: &mut B,
+    facts: BatchFacts,
+    clears_cache: bool,
 ) -> Result<AdmitNote, BatchOutcome> {
     if let Some(chunk) = facts.snapshot {
         cursor.resync_to(
@@ -158,7 +174,12 @@ fn admitted<B: Blocks>(
         return Ok(AdmitNote::default());
     }
     let pending = cursor.pending_gap();
-    match cursor.admit(facts.sequence, facts.clears, facts.publisher_incarnation) {
+    match cursor.admit_clear(
+        facts.sequence,
+        facts.clears,
+        clears_cache,
+        facts.publisher_incarnation,
+    ) {
         BatchAdmission::Stale => Err(BatchOutcome::Skipped),
         BatchAdmission::Replay { expected } => Err(BatchOutcome::Gap {
             expected,
@@ -329,9 +350,38 @@ fn block_size_shard(model: &str) -> usize {
     usize::from(bytes[0] ^ bytes[4])
 }
 
+/// Kept until the row leaves, so its count never falls; `stands` while the row is refused.
+#[derive(Default)]
 struct Overflowed {
     rank: u16,
     model: Box<str>,
+    stands: bool,
+    #[cfg(feature = "controller")]
+    count: u64,
+}
+
+/// A row its model's index had no place for; `first` unless the row already stood refused at the
+/// same rank and model.
+pub(super) struct Refusal {
+    first: bool,
+}
+
+impl Refusal {
+    /// Called once the holder's lock is let go: a subscriber or a recorder may read the tables
+    /// through it.
+    pub(super) fn report(self, row: &WorkerRow, worker_url: &str) {
+        if self.first {
+            tracing::warn!(
+                worker_url,
+                row_id = row.id.0,
+                dp_rank = row.facts.dp_rank,
+                model = indexed_under(row).map(String::as_str),
+                max_workers = INDEX_WORKERS,
+                "KV index at per-model worker limit; dropping KV events for this worker until a slot frees and the row is restated"
+            );
+        }
+        Metrics::record_kv_event_subscription_failure(worker_url, "intern_failed");
+    }
 }
 
 enum LaneLookup {
@@ -387,27 +437,23 @@ pub struct KvTables {
 }
 
 impl KvTables {
-    /// Called under the holder's lock; returns the row's index id when this call interned it, which
-    /// a replica must repeat to hold the same ids.
-    pub(super) fn member(&self, row: &WorkerRow) -> Option<u32> {
+    /// Called under the holder's lock; the caller reports the refusal once it has let that go.
+    pub(super) fn member(&self, row: &WorkerRow) -> Option<Refusal> {
         let facts = &row.facts;
         let model = indexed_under(row);
-        let stands = {
-            let mut table = self.table.lock();
-            if model.is_none() {
-                table.overflowed.remove(&row.id);
-            }
-            table.lanes.get(&row.id).map(|entry| {
-                entry.rank == facts.dp_rank && model.is_some_and(|model| **model == *entry.model)
-            })
-        };
+        let stands = self.table.lock().lanes.get(&row.id).map(|entry| {
+            entry.rank == facts.dp_rank && model.is_some_and(|model| **model == *entry.model)
+        });
         match stands {
             Some(true) => return None,
-            Some(false) => self.forget(row.id),
+            Some(false) => self.free_lane(row.id),
             None => {}
         }
-        let model = model?;
         let mut table = self.table.lock();
+        let table = &mut *table;
+        let refused = table.overflowed.get_mut(&row.id);
+        let stood = refused.is_some_and(|refused| mem::take(&mut refused.stands));
+        let model = model?;
         let held = table
             .indexes
             .entry(model.as_str().into())
@@ -418,33 +464,20 @@ impl KvTables {
         // An index at its ceiling: the row holds no lane until one of its
         // own later statements finds a place.
         let Ok(worker) = held.index.chain.intern_worker(&name_of(row.id)) else {
-            let refused = Overflowed {
-                rank: facts.dp_rank,
-                model: model.as_str().into(),
-            };
-            let already = table
-                .overflowed
-                .insert(row.id, refused)
-                .is_some_and(|entry| entry.rank == facts.dp_rank && *entry.model == *model);
-            drop(table);
-            let worker_url = Endpoint::redacted_url(&facts.key);
-            if !already {
-                tracing::warn!(
-                    worker_url = %worker_url,
-                    row_id = row.id.0,
-                    dp_rank = facts.dp_rank,
-                    model = %model,
-                    max_workers = INDEX_WORKERS,
-                    "KV index at per-model worker limit; dropping KV events for this worker until a slot frees and the row is restated"
-                );
+            let refused = table.overflowed.entry(row.id).or_default();
+            let first = !stood || refused.rank != facts.dp_rank || *refused.model != **model;
+            refused.rank = facts.dp_rank;
+            refused.model = model.as_str().into();
+            refused.stands = true;
+            #[cfg(feature = "controller")]
+            {
+                refused.count += 1;
             }
-            Metrics::record_kv_event_subscription_failure(&worker_url, "intern_failed");
-            return None;
+            return Some(Refusal { first });
         };
         held.index.take(worker);
         held.lanes += 1;
         let index = Arc::clone(&held.index);
-        table.overflowed.remove(&row.id);
         #[cfg(feature = "controller")]
         let lent = Arc::clone(&index);
         let degraded = Arc::new(AtomicBool::new(false));
@@ -475,15 +508,20 @@ impl KvTables {
                 lane: Arc::new(LaneSlot::new(lane)),
             },
         );
-        Some(worker)
+        None
+    }
+
+    /// Called under the holder's lock, as the row leaves: its refusals go with its lane.
+    pub(super) fn forget(&self, id: WorkerId) {
+        self.free_lane(id);
+        self.table.lock().overflowed.remove(&id);
     }
 
     /// Called under the holder's lock, which keeps every other statement of a row out between the
     /// steps; the blocks go out under the lane's lock, not the table's.
-    pub(super) fn forget(&self, id: WorkerId) {
+    fn free_lane(&self, id: WorkerId) {
         let Some(entry) = ({
             let mut table = self.table.lock();
-            table.overflowed.remove(&id);
             let entry = table.lanes.remove(&id);
             if let Some(ref entry) = entry {
                 entry.lane.retire();
@@ -529,7 +567,7 @@ impl KvTables {
         if table
             .overflowed
             .get(&id)
-            .is_some_and(|entry| entry.rank == rank)
+            .is_some_and(|entry| entry.stands && entry.rank == rank)
         {
             LaneLookup::Overflowed
         } else {
@@ -555,6 +593,10 @@ impl KvTables {
         facts: BatchFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> BatchOutcome {
+        let facts = AdmitFacts {
+            batch: facts,
+            clears_cache: facts.clears,
+        };
         self.admit_noted_cached(id, rank, &mut None, facts, body).0
     }
 
@@ -567,6 +609,10 @@ impl KvTables {
         facts: BatchFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> BatchOutcome {
+        let facts = AdmitFacts {
+            batch: facts,
+            clears_cache: facts.clears,
+        };
         self.admit_noted_cached(id, rank, cached, facts, body).0
     }
 
@@ -576,7 +622,7 @@ impl KvTables {
         id: WorkerId,
         rank: u16,
         cached: &mut Option<CachedLane>,
-        facts: BatchFacts,
+        facts: AdmitFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> (BatchOutcome, AdmitNote) {
         if let Some(entry) = cached.as_ref().filter(|entry| entry.rank == rank) {
@@ -619,7 +665,7 @@ impl KvTables {
     fn admit_locked(
         &self,
         lane: &mut Lane,
-        facts: BatchFacts,
+        facts: AdmitFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> (BatchOutcome, AdmitNote) {
         let Lane {
@@ -632,7 +678,7 @@ impl KvTables {
             return (BatchOutcome::Skipped, AdmitNote::default());
         };
         *heard = true;
-        let note = match admitted(cursor, held, facts) {
+        let note = match admitted_with(cursor, held, facts.batch, facts.clears_cache) {
             Ok(note) => note,
             Err(outcome) => return (outcome, AdmitNote::default()),
         };
@@ -808,7 +854,16 @@ impl KvTables {
                 let degraded = entry.degraded.load(Ordering::Relaxed);
                 (id, (blocks, degraded))
             })
-            .chain(table.overflowed.keys().map(|&id| (id, (0, true))))
+            .collect()
+    }
+
+    /// Whether each row an index ever refused stands refused now, and how often it was refused.
+    #[cfg(feature = "controller")]
+    pub(crate) fn refused_rows(&self) -> FxHashMap<WorkerId, (bool, u64)> {
+        let table = self.table.lock();
+        let refused = table.overflowed.iter();
+        refused
+            .map(|(&id, entry)| (id, (entry.stands, entry.count)))
             .collect()
     }
 

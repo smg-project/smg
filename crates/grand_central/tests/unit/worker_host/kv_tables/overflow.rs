@@ -1,17 +1,75 @@
-use std::{io, sync::Arc};
-
-use parking_lot::Mutex;
 use smg_worker::kv_events::port::BatchOutcome;
 
 use super::{
+    super::{AdmitFacts, AdmitNote},
     admitted, batch, chain, publisher, stored, Drive, Kept, Signals, WorkerFacts, WorkerId,
     INDEX_WORKERS, MODEL,
 };
+
+const URL: &str = "grpc://overflow:9000";
+
+fn publishing(priority: i32, events: bool) -> WorkerFacts {
+    WorkerFacts {
+        priority,
+        signals: Signals {
+            events,
+            ..Signals::default()
+        },
+        ..publisher(URL, &[MODEL])
+    }
+}
+
+/// States `facts` past [`Kept::upsert`], which drops the answer: `first` of a refusal, `None`
+/// where the row was not refused.
+fn stated(store: &Kept, facts: WorkerFacts) -> (WorkerId, Option<bool>) {
+    let id = store.store.upsert(facts).id();
+    let row = store.row(id).expect("the row");
+    let refusal = store.kv().member(&row);
+    (id, refusal.map(|refusal| refusal.first))
+}
+
+fn asked(store: &Kept, id: WorkerId, rank: u16) -> (BatchOutcome, AdmitNote) {
+    let facts = AdmitFacts {
+        batch: batch(1),
+        clears_cache: false,
+    };
+    store
+        .kv()
+        .admit_noted_cached(id, rank, &mut None, facts, &mut |_| {})
+}
+
+fn refused(store: &Kept, id: WorkerId, rank: u16) -> bool {
+    let (outcome, note) = asked(store, id, rank);
+    assert!(!note.overflowed || outcome == BatchOutcome::Skipped);
+    note.overflowed
+}
+
+fn full(store: &Kept, model: &str) -> Vec<WorkerId> {
+    (0..INDEX_WORKERS)
+        .map(|n| store.upsert(publisher(&format!("{model}-{n}"), &[model])))
+        .map(|change| change.id())
+        .collect()
+}
+
+fn leave(store: &Kept, id: WorkerId) {
+    let revision = store.row(id).expect("the row").revision;
+    store.remove(id, revision).expect("removed");
+}
+
+/// The row's `(stands, count)`, which no lane of the row stands beside while it stands.
+#[cfg(feature = "controller")]
+fn refusals(store: &Kept, id: WorkerId) -> Option<(bool, u64)> {
+    let row = store.kv().refused_rows().get(&id).copied();
+    let laned = store.kv().lane_metrics().contains_key(&id);
+    assert!(!(laned && row.is_some_and(|(stands, _)| stands)));
+    row
+}
 
 #[test]
 fn churned_workers_beyond_the_ceiling_reuse_freed_slots() {
     let store = Kept::new();
     let blocks = chain(&[1]);
+    let kept = admitted(&store, "kept");
     for n in 0..(INDEX_WORKERS + 16) {
         let id = admitted(&store, &format!("churn-{n}"));
         assert_eq!(store.unindexed_rows(), 0);
@@ -19,186 +77,96 @@ fn churned_workers_beyond_the_ceiling_reuse_freed_slots() {
             store.drive(id, 0, batch(1), &stored(None, &blocks)),
             BatchOutcome::Applied
         );
-        let revision = store.row(id).expect("the row").revision;
-        store.remove(id, revision).expect("removed");
+        leave(&store, id);
+        assert_eq!((store.kv().indexes(), store.kv().lanes()), (1, 1));
     }
-    assert_eq!(store.kv().lanes(), 0);
+    leave(&store, kept);
+    assert_eq!((store.kv().indexes(), store.kv().lanes()), (0, 0));
 }
 
 #[test]
-fn an_overflowed_row_warns_once_marks_degraded_and_clears_on_recovery_or_removal() {
-    #[derive(Clone, Default)]
-    struct LogBuf(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for LogBuf {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
+fn a_refusal_is_first_until_the_row_is_restated_unchanged() {
     let store = Kept::new();
-    let ids: Vec<WorkerId> = (0..INDEX_WORKERS)
-        .map(|n| admitted(&store, &format!("w{n}")))
-        .collect();
-
-    let logs = LogBuf::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
-
-    let over_url = "grpc://user:secret@overflow:9000";
-    let over = admitted(&store, over_url);
-    #[cfg(feature = "controller")]
-    {
-        assert_eq!(store.kv().lane_metrics().get(&over), Some(&(0, true)));
-        assert_eq!(store.kv().lane_metrics().get(&ids[0]), Some(&(0, false)));
-        let summary = store.kv().summary(&[]);
-        assert_eq!(
-            (summary.lanes, summary.resyncing),
-            (u32::try_from(INDEX_WORKERS).expect("fits u32"), 0)
-        );
-    }
-    let (outcome, note) = store
-        .kv()
-        .admit_noted_cached(over, 0, &mut None, batch(1), &mut |_| {});
-    assert_eq!(outcome, BatchOutcome::Skipped);
-    assert!(note.overflowed);
-    let (wrong_rank_outcome, wrong_rank_note) =
-        store
-            .kv()
-            .admit_noted_cached(over, 1, &mut None, batch(1), &mut |_| {});
-    assert_eq!(wrong_rank_outcome, BatchOutcome::Skipped);
-    assert!(!wrong_rank_note.overflowed);
-
-    store.upsert(WorkerFacts {
-        priority: 1,
-        ..publisher(over_url, &[MODEL])
-    });
-    #[cfg(feature = "controller")]
-    assert_eq!(store.kv().lane_metrics().get(&over), Some(&(0, true)));
-    let warn_count = || {
-        let text = String::from_utf8(logs.0.lock().clone()).expect("utf8 logs");
-        let lines: Vec<String> = text
-            .lines()
-            .filter(|line| line.contains("WARN"))
-            .map(ToString::to_string)
-            .collect();
-        (text, lines)
+    let ids = full(&store, MODEL);
+    let ranked = |model: &str, priority: i32| WorkerFacts {
+        priority,
+        dp_rank: 1,
+        dp_size: 2,
+        ..publisher(URL, &[model])
     };
-    let (text, warn_lines) = warn_count();
-    assert_eq!(warn_lines.len(), 1, "expected one warning, got:\n{text}");
-    assert!(warn_lines[0].contains("overflow:9000"), "{text}");
-    assert!(
-        !warn_lines[0].contains("secret"),
-        "must redact credentials:\n{text}"
-    );
-    assert!(warn_lines[0].contains(&INDEX_WORKERS.to_string()), "{text}");
 
-    store.upsert(WorkerFacts {
-        dp_rank: 1,
-        dp_size: 2,
-        ..publisher(over_url, &[MODEL])
-    });
-    let (text, warn_lines) = warn_count();
-    assert_eq!(
-        warn_lines.len(),
-        2,
-        "changing dp_rank while full must warn again:\n{text}"
-    );
-    assert!(
-        store
-            .kv()
-            .admit_noted_cached(over, 1, &mut None, batch(1), &mut |_| {})
-            .1
-            .overflowed
-    );
-    assert!(
-        !store
-            .kv()
-            .admit_noted_cached(over, 0, &mut None, batch(1), &mut |_| {})
-            .1
-            .overflowed
-    );
+    let (over, first) = stated(&store, publishing(0, true));
+    assert_eq!(first, Some(true));
+    assert_eq!(stated(&store, publishing(1, true)), (over, Some(false)));
+    assert!(refused(&store, over, 0));
+    assert!(!refused(&store, over, 1));
 
-    let full_other = "m2";
-    for n in 0..INDEX_WORKERS {
-        store.upsert(publisher(&format!("other-{n}"), &[full_other]));
-    }
-    store.upsert(WorkerFacts {
-        dp_rank: 1,
-        dp_size: 2,
-        ..publisher(over_url, &[full_other])
-    });
-    let (text, warn_lines) = warn_count();
-    assert_eq!(
-        warn_lines.len(),
-        3,
-        "changing model to another full index must warn again:\n{text}"
-    );
+    assert_eq!(stated(&store, publishing(1, false)), (over, None));
+    assert!(!refused(&store, over, 0));
+    assert_eq!(stated(&store, publishing(1, true)), (over, Some(true)));
 
-    let rev0 = store.row(ids[0]).expect("row").revision;
-    store.remove(ids[0], rev0).expect("removed");
-    store.upsert(WorkerFacts {
-        priority: 2,
-        ..publisher(over_url, &[MODEL])
-    });
-    #[cfg(feature = "controller")]
+    assert_eq!(stated(&store, ranked(MODEL, 1)), (over, Some(true)));
+    assert_eq!(stated(&store, ranked(MODEL, 2)), (over, Some(false)));
+    assert!(refused(&store, over, 1));
+    assert!(!refused(&store, over, 0));
+
+    full(&store, "m2");
+    assert_eq!(stated(&store, ranked("m2", 2)), (over, Some(true)));
+    assert_eq!(stated(&store, ranked("m2", 3)), (over, Some(false)));
+
+    leave(&store, ids[0]);
+    assert_eq!(stated(&store, ranked(MODEL, 3)), (over, None));
+    assert!(!refused(&store, over, 0));
+    assert_eq!(asked(&store, over, 1).0, BatchOutcome::Applied);
+
+    // Its lane goes back with the change of model, and a refusal it stood under before is new.
+    assert_eq!(stated(&store, ranked("m2", 3)), (over, Some(true)));
+    assert_eq!(store.kv().lanes(), 2 * INDEX_WORKERS - 1);
+    assert!(refused(&store, over, 1));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_refused_rows_count_never_falls_until_the_row_leaves() {
+    let store = Kept::new();
+    let ids = full(&store, MODEL);
+
+    let (over, _) = stated(&store, publishing(0, true));
+    assert_eq!(refusals(&store, over), Some((true, 1)));
+    assert_eq!(refusals(&store, ids[0]), None);
+    assert_eq!(store.kv().lane_metrics().get(&ids[0]), Some(&(0, false)));
+    let summary = store.kv().summary(&[]);
+    let lanes = u32::try_from(INDEX_WORKERS).expect("fits u32");
+    assert_eq!((summary.lanes, summary.resyncing), (lanes, 0));
+
+    stated(&store, publishing(1, true));
+    assert_eq!(refusals(&store, over), Some((true, 2)));
+
+    assert_eq!(stated(&store, publishing(1, false)), (over, None));
+    assert_eq!(refusals(&store, over), Some((false, 2)));
+    assert!(!refused(&store, over, 0));
+    assert_eq!(stated(&store, publishing(1, true)), (over, Some(true)));
+    assert_eq!(refusals(&store, over), Some((true, 3)));
+
+    leave(&store, ids[0]);
+    assert_eq!(stated(&store, publishing(2, true)), (over, None));
+    assert_eq!(refusals(&store, over), Some((false, 3)));
     assert_eq!(store.kv().lane_metrics().get(&over), Some(&(0, false)));
-    assert_eq!(
-        store
-            .kv()
-            .admit_noted_cached(over, 0, &mut None, batch(1), &mut |_| {})
-            .0,
-        BatchOutcome::Applied
-    );
 
-    let over2 = admitted(&store, "grpc://overflow2:9000");
-    #[cfg(feature = "controller")]
-    assert_eq!(store.kv().lane_metrics().get(&over2), Some(&(0, true)));
-    assert!(
-        store
-            .kv()
-            .admit_noted_cached(over2, 0, &mut None, batch(1), &mut |_| {})
-            .1
-            .overflowed
-    );
-    let rev2 = store.row(over2).expect("row").revision;
-    store.remove(over2, rev2).expect("removed");
-    #[cfg(feature = "controller")]
-    assert_eq!(store.kv().lane_metrics().get(&over2), None);
-    assert!(
-        !store
-            .kv()
-            .admit_noted_cached(over2, 0, &mut None, batch(1), &mut |_| {})
-            .1
-            .overflowed
-    );
+    let taken = admitted(&store, "grpc://second:9000");
+    assert_eq!(refusals(&store, taken), Some((true, 1)));
+    leave(&store, taken);
+    assert_eq!(refusals(&store, taken), None);
+    assert!(!refused(&store, taken, 0));
 
-    let over3 = admitted(&store, "grpc://overflow3:9000");
-    #[cfg(feature = "controller")]
-    assert_eq!(store.kv().lane_metrics().get(&over3), Some(&(0, true)));
-    store.upsert(WorkerFacts {
-        signals: Signals {
-            events: false,
-            ..Signals::default()
-        },
-        ..publisher("grpc://overflow3:9000", &[MODEL])
-    });
-    #[cfg(feature = "controller")]
-    assert_eq!(store.kv().lane_metrics().get(&over3), None);
-    assert!(
-        !store
-            .kv()
-            .admit_noted_cached(over3, 0, &mut None, batch(1), &mut |_| {})
-            .1
-            .overflowed
-    );
+    // The row leaves its lane for a full model, and its count goes on.
+    full(&store, "m2");
+    let moved = WorkerFacts {
+        priority: 2,
+        ..publisher(URL, &["m2"])
+    };
+    assert_eq!(stated(&store, moved), (over, Some(true)));
+    assert_eq!(refusals(&store, over), Some((true, 4)));
+    leave(&store, over);
+    assert_eq!(refusals(&store, over), None);
 }

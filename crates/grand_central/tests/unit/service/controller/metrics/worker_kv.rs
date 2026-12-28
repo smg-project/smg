@@ -13,7 +13,8 @@ use smg_worker::{
 use super::super::{
     Metrics, KV_EVENTS_UNAVAILABLE, KV_EVENT_BATCHES_TOTAL, KV_EVENT_DEGRADED_RANKS,
     KV_EVENT_GAPS_TOTAL, KV_EVENT_MISSED_BATCHES_TOTAL, KV_EVENT_RESYNCS_TOTAL,
-    KV_EVENT_STREAM_ERRORS_TOTAL, KV_INDEX_BLOCKS, KV_INDEX_ENTRIES,
+    KV_EVENT_STREAM_ERRORS_TOTAL, KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL, KV_INDEX_BLOCKS,
+    KV_INDEX_ENTRIES,
 };
 use crate::{
     engine::{Role, WireModes},
@@ -351,13 +352,81 @@ fn an_overflowed_worker_exports_degraded_and_not_indexed_on_controller_scrape() 
         "{page}"
     );
 
-    let revision = objects.read_row(over_row).expect("row").revision;
-    objects.remove(&store, over_row, revision).expect("removed");
-    let after = scrape(&metrics);
+    assert_eq!(refusals(&page), [counted(over_url, 1)]);
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&recorder, || {
+        describe_series();
+        WorkerSeries::record_kv_event_subscription_failure(over_url, "intern_failed");
+    });
+    let of = |text: &str| -> Vec<String> {
+        let named = text
+            .lines()
+            .filter(|line| line.contains(KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL));
+        named.map(str::to_owned).collect()
+    };
+    let gateways = of(&recorder.handle().render());
+    assert_eq!(gateways.len(), 3, "help, type and one sample: {gateways:?}");
+    assert_eq!(of(&page), gateways);
+
+    let state = |url: &str, priority: i32, events: bool| {
+        let mut facts = events_facts(url, "m", events);
+        facts.priority = priority;
+        objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("upsert")
+            .id()
+    };
+    let leave = |row| {
+        let revision = objects.read_row(row).expect("row").revision;
+        objects.remove(&store, row, revision).expect("removed");
+    };
+
+    // No stream ever ran for this one, and it publishes nothing by the time of the scrape.
+    let quiet_url = "grpc://quiet:1";
+    state(quiet_url, 0, true);
+    let quiet_row = state(quiet_url, 0, false);
+    assert_eq!(state(over_url, 1, true), over_row);
+    let page = scrape(&metrics);
+    assert_eq!(
+        refusals(&page),
+        [counted(over_url, 2), counted(quiet_url, 1)]
+    );
+    assert!(!kv_samples(&page)
+        .iter()
+        .any(|line| line.contains(quiet_url)));
+    leave(quiet_row);
+
+    leave(state("grpc://w0:1", 1, true));
+    assert_eq!(state(over_url, 2, true), over_row);
+    let page = scrape(&metrics);
+    assert_eq!(refusals(&page), [counted(over_url, 2)]);
     assert!(
-        !kv_samples(&after)
-            .iter()
-            .any(|line| line.contains("grpc://over:1")),
+        kv_samples(&page).contains(&r#"smg_kv_event_degraded_ranks{worker="grpc://over:1"} 0"#),
+        "{page}"
+    );
+
+    leave(over_row);
+    let after = scrape(&metrics);
+    assert!(!after.contains(over_url), "{after}");
+    assert!(
+        !after.contains(KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL),
         "{after}"
     );
+}
+
+fn counted(url: &str, times: u32) -> String {
+    format!(
+        "{KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL}{{worker=\"{url}\",reason=\"intern_failed\"}} {times}"
+    )
+}
+
+fn refusals(page: &str) -> Vec<&str> {
+    let open = format!("{KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL}{{");
+    let mut lines: Vec<_> = page
+        .lines()
+        .filter(|line| line.starts_with(&open))
+        .collect();
+    lines.sort_unstable();
+    lines
 }

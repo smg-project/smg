@@ -1,6 +1,14 @@
+use std::io;
+
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
+use parking_lot::Mutex;
 
 use super::*;
+use crate::worker_host::kv_tables::INDEX_WORKERS;
+
+const FAILURES: &str = "smg_kv_event_subscription_failures_total";
+const REFUSED: &[&str] = &["reason=\"intern_failed\""];
+const AT_THE_LIMIT: &str = "KV index at per-model worker limit";
 
 struct Series {
     recorder: PrometheusRecorder,
@@ -915,98 +923,242 @@ fn admit_records_unrecovered_gaps_restarts_and_stale_batches_on_runtime() {
     });
 }
 
+fn row_facts(key: &str, engine: &str, dp_rank: u16, dp_size: u16) -> WorkerFacts {
+    WorkerFacts {
+        key: key.into(),
+        engine: engine.into(),
+        incarnation: 1,
+        models: vec![MODEL.into()],
+        dp_rank,
+        dp_size,
+        signals: Signals {
+            events: true,
+            ..Signals::default()
+        },
+        ..WorkerFacts::default()
+    }
+}
+
+/// A holder whose one model has `rows` rows with a lane.
+struct Filled {
+    store: MemoryStore,
+    tables: Arc<KvTables>,
+    registry: Arc<WorkerRegistry<Members>>,
+    objects: Arc<Objects<Members>>,
+}
+
+impl Filled {
+    fn new(rows: usize) -> Self {
+        let tables = Arc::new(KvTables::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let objects = Objects::new(Arc::clone(&registry)).with_kv_tables(Arc::clone(&tables));
+        let filled = Self {
+            store: MemoryStore::new(),
+            tables,
+            registry,
+            objects: Arc::new(objects),
+        };
+        for n in 0..rows {
+            let url = format!("grpc://w{n}:9000");
+            filled.upsert(row_facts(&url, &url, 0, 1));
+        }
+        filled
+    }
+
+    fn upsert(&self, facts: WorkerFacts) -> WorkerId {
+        let change = self
+            .objects
+            .upsert(&self.store, facts, Registrant::Control)
+            .expect("upsert");
+        change.id()
+    }
+}
+
+/// A host's log writer and recorder that read the holder on another thread, so that a lock held
+/// over the call is an answer that does not come rather than a hang.
+#[derive(Clone)]
+struct Host {
+    objects: Arc<Objects<Members>>,
+    recorder: Arc<PrometheusRecorder>,
+    answered: Arc<Mutex<Vec<bool>>>,
+    log: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Host {
+    fn read(&self) {
+        let (tell, told) = mpsc::channel();
+        let objects = Arc::clone(&self.objects);
+        std::thread::spawn(move || tell.send(objects.kv_tables().is_some()));
+        let answer = told.recv_timeout(std::time::Duration::from_secs(5));
+        self.answered.lock().push(answer == Ok(true));
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let log = String::from_utf8(self.log.lock().clone()).expect("utf8 log");
+        let lines = log.lines().filter(|line| line.contains(AT_THE_LIMIT));
+        lines.map(str::to_owned).collect()
+    }
+}
+
+impl io::Write for Host {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if String::from_utf8_lossy(bytes).contains(AT_THE_LIMIT) {
+            self.read();
+        }
+        self.log.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl metrics::Recorder for Host {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(
+        &self,
+        key: &metrics::Key,
+        metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Counter {
+        if key.name() == FAILURES {
+            self.read();
+        }
+        self.recorder.register_counter(key, metadata)
+    }
+
+    fn register_gauge(
+        &self,
+        key: &metrics::Key,
+        metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Gauge {
+        self.recorder.register_gauge(key, metadata)
+    }
+
+    fn register_histogram(
+        &self,
+        key: &metrics::Key,
+        metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        self.recorder.register_histogram(key, metadata)
+    }
+}
+
+#[test]
+fn a_refusal_is_reported_with_the_holder_readable_and_the_userinfo_masked() {
+    // An unranked address whose host is all digits, which a rank suffix looks like.
+    let url = "grpc://pebble@2130706433";
+    let masked = "grpc://***@2130706433";
+
+    let filled = Filled::new(INDEX_WORKERS);
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let rendered = recorder.handle();
+    let host = Host {
+        objects: Arc::clone(&filled.objects),
+        recorder: Arc::new(recorder),
+        answered: Arc::default(),
+        log: Arc::default(),
+    };
+    let writer = host.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _kept = tracing::subscriber::set_default(subscriber);
+    let failures = || -> Vec<String> {
+        let page = rendered.render();
+        let lines = page.lines().filter(|line| line.starts_with(FAILURES));
+        lines.map(str::to_owned).collect()
+    };
+    let counted = |times: u32| {
+        [format!(
+            "{FAILURES}{{worker=\"{masked}\",reason=\"intern_failed\"}} {times}"
+        )]
+    };
+
+    metrics::with_local_recorder(&host, || {
+        let over = filled.upsert(row_facts(url, url, 0, 1));
+        assert_eq!(*host.answered.lock(), [true; 2], "the first statement");
+        assert_eq!(failures(), counted(1));
+
+        let mut again = row_facts(url, url, 0, 1);
+        again.priority = 1;
+        filled.upsert(again);
+        assert_eq!(*host.answered.lock(), [true; 3], "the same rank and model");
+        assert_eq!(host.warnings().len(), 1);
+        assert_eq!(failures(), counted(2));
+
+        let mut row = filled.objects.read_row(over).expect("the row");
+        row.facts.dp_rank = 1;
+        row.facts.dp_size = 2;
+        filled.objects.restate(&row);
+        assert_eq!(*host.answered.lock(), [true; 5], "a restatement in place");
+        assert_eq!(failures(), counted(3));
+    });
+
+    let warnings = host.warnings();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for (rank, line) in warnings.iter().enumerate() {
+        assert!(line.contains(" WARN ") && line.contains(masked), "{line}");
+        assert!(
+            line.contains(&format!("dp_rank={rank} model=\"{MODEL}\"")),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("max_workers={INDEX_WORKERS}")),
+            "{line}"
+        );
+        assert!(!line.contains("pebble"), "{line}");
+    }
+}
+
 #[test]
 fn an_overflowed_worker_and_dp_rank_count_intern_failure_and_not_indexed_batches() {
-    use crate::worker_host::kv_tables::INDEX_WORKERS;
-
     let series = Series::new();
     metrics::with_local_recorder(&series.recorder, || {
-        let store = Arc::new(MemoryStore::new());
-        let tables = Arc::new(KvTables::default());
-        let registry = Arc::new(WorkerRegistry::<Members>::new());
-        let objects =
-            Arc::new(Objects::new(Arc::clone(&registry)).with_kv_tables(Arc::clone(&tables)));
-        let make_facts = |key: &str, engine: &str, dp_rank: u16, dp_size: u16| WorkerFacts {
-            key: key.into(),
-            engine: engine.into(),
-            incarnation: 1,
-            models: vec![MODEL.into()],
-            dp_rank,
-            dp_size,
-            signals: Signals {
-                events: true,
-                ..Signals::default()
-            },
-            ..WorkerFacts::default()
-        };
-
-        for n in 0..(INDEX_WORKERS - 1) {
-            let url = format!("grpc://w{n}:9000");
-            objects
-                .upsert(&store, make_facts(&url, &url, 0, 1), Registrant::Control)
-                .expect("upsert");
-        }
+        let filled = Filled::new(INDEX_WORKERS - 1);
         let dp_engine = "grpc://dp:9000";
         let dp0_url = "grpc://dp:9000@0";
         let dp1_url = "grpc://dp:9000@1";
-        let dp0_row = objects
-            .upsert(
-                &store,
-                make_facts(dp0_url, dp_engine, 0, 2),
-                Registrant::Control,
-            )
-            .expect("upsert dp0")
-            .id();
-        let dp1_row = objects
-            .upsert(
-                &store,
-                make_facts(dp1_url, dp_engine, 1, 2),
-                Registrant::Control,
-            )
-            .expect("upsert dp1")
-            .id();
+        let dp0_row = filled.upsert(row_facts(dp0_url, dp_engine, 0, 2));
+        let dp1_row = filled.upsert(row_facts(dp1_url, dp_engine, 1, 2));
         let over_url = "grpc://over:9000";
-        let over_row = objects
-            .upsert(
-                &store,
-                make_facts(over_url, over_url, 0, 1),
-                Registrant::Control,
-            )
-            .expect("upsert over")
-            .id();
+        let over_row = filled.upsert(row_facts(over_url, over_url, 0, 1));
 
-        assert_eq!(
-            series.read_for(
-                dp1_url,
-                "smg_kv_event_subscription_failures_total",
-                &["reason=\"intern_failed\""]
-            ),
-            Some(1.0)
-        );
-        assert_eq!(
-            series.read_for(
-                over_url,
-                "smg_kv_event_subscription_failures_total",
-                &["reason=\"intern_failed\""]
-            ),
-            Some(1.0)
-        );
-        let mut restated = make_facts(over_url, over_url, 0, 1);
+        assert_eq!(series.read_for(dp0_url, FAILURES, REFUSED), None);
+        assert_eq!(series.read_for(dp1_url, FAILURES, REFUSED), Some(1.0));
+        assert_eq!(series.read_for(over_url, FAILURES, REFUSED), Some(1.0));
+        let mut restated = row_facts(over_url, over_url, 0, 1);
         restated.priority = 1;
-        objects
-            .upsert(&store, restated, Registrant::Control)
-            .expect("restate over");
-        assert_eq!(
-            series.read_for(
-                over_url,
-                "smg_kv_event_subscription_failures_total",
-                &["reason=\"intern_failed\""]
-            ),
-            Some(2.0)
-        );
+        filled.upsert(restated);
+        assert_eq!(series.read_for(over_url, FAILURES, REFUSED), Some(2.0));
 
-        let host = KvHost::new(Arc::clone(&objects));
-        let over_worker = registry.get_by_url(over_url).expect("over worker");
+        let host = KvHost::new(Arc::clone(&filled.objects));
+        let over_worker = filled.registry.get_by_url(over_url).expect("over worker");
         let over_rt = over_worker.runtime_state().expect("over rt");
         over_rt.init_kv_event_stats(true);
         let (sink, row) = host
@@ -1024,22 +1176,16 @@ fn an_overflowed_worker_and_dp_rank_count_intern_failure_and_not_indexed_batches
                 BatchOutcome::Skipped
             );
         }
-        assert_eq!(
-            series.read_for(
-                over_url,
-                "smg_kv_event_batches_total",
-                &["disposition=\"not_indexed\""]
-            ),
-            Some(2.0)
-        );
+        let batches = "smg_kv_event_batches_total";
+        let not_indexed = &["disposition=\"not_indexed\""];
+        assert_eq!(series.read_for(over_url, batches, not_indexed), Some(2.0));
         assert_eq!(
             over_rt.kv_event_totals().expect("totals").batches
                 [KvBatchDisposition::NotIndexed as usize],
             2
         );
-        assert_eq!(tables.lane_metrics().get(&over_row), Some(&(0, true)));
 
-        let dp0_worker = registry.get_by_url(dp0_url).expect("dp0 worker");
+        let dp0_worker = filled.registry.get_by_url(dp0_url).expect("dp0 worker");
         let dp0_rt = dp0_worker.runtime_state().expect("dp0 rt");
         dp0_rt.init_kv_event_stats(true);
         let (dp_sink, _) = host
@@ -1053,20 +1199,19 @@ fn an_overflowed_worker_and_dp_rank_count_intern_failure_and_not_indexed_batches
             dp_sink.admit(dp0_row, 1, facts(1), &wide(11, 32)),
             BatchOutcome::Skipped
         );
-        assert_eq!(
-            series.read_for(
-                dp0_url,
-                "smg_kv_event_batches_total",
-                &["disposition=\"not_indexed\""]
-            ),
-            Some(1.0)
-        );
+        assert_eq!(series.read_for(dp0_url, batches, not_indexed), Some(1.0));
         assert_eq!(
             dp0_rt.kv_event_totals().expect("dp0 totals").batches
                 [KvBatchDisposition::NotIndexed as usize],
             1
         );
-        assert_eq!(tables.lane_metrics().get(&dp0_row), Some(&(1, false)));
-        assert_eq!(tables.lane_metrics().get(&dp1_row), Some(&(0, true)));
+
+        let lanes = filled.tables.lane_metrics();
+        assert_eq!(lanes.get(&dp0_row), Some(&(1, false)));
+        assert!(!lanes.contains_key(&dp1_row) && !lanes.contains_key(&over_row));
+        let refused = filled.tables.refused_rows();
+        assert_eq!(refused.len(), 2);
+        assert_eq!(refused.get(&dp1_row), Some(&(true, 1)));
+        assert_eq!(refused.get(&over_row), Some(&(true, 2)));
     });
 }
