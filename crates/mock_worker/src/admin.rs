@@ -18,7 +18,7 @@ use tokio::{net::TcpListener, time::Instant};
 use crate::{
     admin_ops::AdminOps,
     config::Config,
-    engine::{self, Engine, FaultScope, RequestFault},
+    engine::{self, check_status, Engine, FaultScope, RequestFault},
     overrides::for_port,
     script, stated_load,
     zmq::rank_output_counts,
@@ -286,38 +286,22 @@ fn optional<T: std::str::FromStr>(
     }
 }
 
-fn check_status(status: u16) -> Result<(), String> {
-    if status == 0 || (400..=599).contains(&status) {
-        return Ok(());
-    }
-    Err(format!(
-        "status must be 0 or an error status (400-599), got {status}"
-    ))
-}
-
 fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, String> {
     let status: u16 = optional(q, "status")?.unwrap_or(0);
     let count: Option<u32> = optional(q, "count")?;
     let secs: Option<f64> = optional(q, "secs")?;
-    let mut after_tokens: Option<u32> = optional(q, "after_tokens")?;
+    let after_tokens: Option<u32> = optional(q, "after_tokens")?;
     let stall_ms: u64 = optional(q, "stall_ms")?.unwrap_or(0);
     let finish_error = match q.get("finish").map(String::as_str) {
         None => false,
         Some("error") => true,
         Some(other) => return Err(format!("finish must be \"error\", got {other}")),
     };
-    check_status(status)?;
-    if finish_error {
-        after_tokens = Some(after_tokens.unwrap_or(0));
-    } else if status == 0 && after_tokens.is_some() {
-        return Err("after_tokens needs a status to cut the stream with".to_string());
-    }
-    if status == 0 && stall_ms == 0 && !finish_error {
+    if status == 0 && stall_ms == 0 && !finish_error && after_tokens.is_none() {
         return Ok(None);
     }
     let scope = match (count, secs) {
         (Some(_), Some(_)) => return Err("count and secs exclude each other".to_string()),
-        (Some(0), None) => return Err("count must be at least 1".to_string()),
         (Some(n), None) => FaultScope::Requests(n),
         (None, Some(t)) if t.is_finite() && t > 0.0 => Duration::try_from_secs_f64(t)
             .ok()
@@ -327,13 +311,14 @@ fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, Strin
         (None, Some(t)) => return Err(format!("secs must be positive, got {t}")),
         (None, None) => FaultScope::Open,
     };
-    Ok(Some(RequestFault {
+    let fault = RequestFault {
         status,
         stall: Duration::from_millis(stall_ms),
         after_tokens,
         finish_error,
         scope,
-    }))
+    };
+    fault.checked().map(Some).map_err(|e| e.to_string())
 }
 
 async fn fleet(State(state): State<Arc<AdminState>>) -> Json<Value> {
@@ -685,7 +670,8 @@ async fn fault_fail(
         Ok(fault) => fault,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
-    apply(&worker, |e| e.fault_fail(fault))
+    // `fail_query` has checked the fault, so arming it cannot fail.
+    apply(&worker, |e| drop(e.fault_fail(fault)))
 }
 
 async fn fault_load_fail(
@@ -1123,6 +1109,10 @@ mod tests {
             .unwrap()
             .expect("armed");
         assert!(matches!(timed.scope, FaultScope::Until(at) if at > Instant::now()));
+        let finish = fail_query(&query(&[("finish", "error")]))
+            .unwrap()
+            .expect("armed");
+        assert_eq!((finish.status, finish.after_tokens), (0, Some(0)));
     }
 
     #[test]
@@ -1146,7 +1136,7 @@ mod tests {
         let fault = fail_query(&query(&[("status", "503"), ("secs", "10")]))
             .unwrap()
             .expect("armed");
-        engine.fault_fail(Some(fault));
+        engine.fault_fail(Some(fault)).expect("armed");
 
         tokio::time::advance(Duration::from_secs(4)).await;
         let mid = status_json(&engine);
@@ -1193,7 +1183,7 @@ mod tests {
         let fault = fail_query(&query(&[("status", "503"), ("secs", "5")]))
             .unwrap()
             .expect("armed");
-        engine.fault_fail(Some(fault));
+        engine.fault_fail(Some(fault)).expect("armed");
         let status = status_json(&engine);
         assert_eq!(status["fail_status"], 503);
         let left = status["fail_secs_left"]

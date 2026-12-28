@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{io::ErrorKind, time::Duration};
 
 use anyhow::{anyhow, Context as _};
 use engine_servicer::kv_events::{KvEventRelay, RankSource, RelayConfig};
@@ -19,6 +19,7 @@ use zeromq::{
 };
 
 const END_SEQ: [u8; 8] = [0xff; 8];
+const BUFFER_STEPS: usize = 64;
 
 fn fast_params() -> EngineParams {
     EngineParams {
@@ -90,7 +91,7 @@ impl RelayHarness {
         let engine = Engine::spawn(fast_params());
         let cfg = KvZmqConfig {
             topic: "kv".to_string(),
-            buffer_steps: 64,
+            buffer_steps: BUFFER_STEPS,
             ..KvZmqConfig::default()
         };
         let bound = bind_ephemeral(true)
@@ -137,24 +138,27 @@ impl RelayHarness {
 
         timeout(Duration::from_secs(5), async {
             let mut submitted = 0u64;
-            for i in 0..200u32 {
+            for i in 0..BUFFER_STEPS as u32 {
                 run_request(&engine, &format!("warm-{i}"), i * 64).await?;
                 submitted += 1;
+                let caught_up = async {
+                    while relay.counts().relayed < submitted {
+                        tokio::task::yield_now().await;
+                    }
+                };
+                if timeout(Duration::from_millis(50), caught_up).await.is_err() {
+                    continue;
+                }
+                // A start replay counts its batches as primed only once it has ended.
+                while dealer_replay(&mut dealer, 0).await?.last() < Some(&(submitted - 1)) {
+                    tokio::task::yield_now().await;
+                }
                 let counts = relay.counts();
                 if counts.relayed > counts.primed_batches {
-                    break;
+                    return Ok(());
                 }
-                tokio::task::yield_now().await;
             }
-            let counts = relay.counts();
-            assert!(counts.relayed > counts.primed_batches);
-            while dealer_replay(&mut dealer, 0).await?.len() < submitted as usize {
-                tokio::task::yield_now().await;
-            }
-            while relay.counts().relayed < submitted {
-                tokio::task::yield_now().await;
-            }
-            Ok::<(), anyhow::Error>(())
+            Err(anyhow!("the relay read no live batch"))
         })
         .await
         .context("relay caught up")??;
@@ -209,7 +213,7 @@ async fn public_fault_controls_and_fleet_lookup_are_callable_externally() {
         finish_error: false,
         scope: FaultScope::Requests(2),
     };
-    engine.fault_fail(Some(fault));
+    engine.fault_fail(Some(fault)).expect("armed");
 
     let status: FaultStatus = engine.fault_status();
     assert_eq!(status.drop_pending, 1);
@@ -243,14 +247,20 @@ async fn public_fault_controls_and_fleet_lookup_are_callable_externally() {
     engine.fault_load_mute(false);
     engine.fault_replay_page_cap(None);
     engine.fault_replay_drop(0);
-    engine.fault_fail(None);
+    engine.fault_fail(None).expect("armed");
     engine.resume();
 
     let truth: CacheTruth = engine.cached_tokens_for(&(0..32).collect::<Vec<_>>());
     assert_eq!(truth.block_size, 16);
     let _ = engine.load_truth();
     engine.restart_publisher().await;
-    engine.restart_publisher_at(25).await;
+    engine.restart_publisher_at(25).await.expect("applied");
+    assert_eq!(engine.fault_status().generation, 2);
+    let reserved = engine.restart_publisher_at(u64::MAX).await;
+    assert_eq!(
+        reserved.expect_err("the end marker").kind(),
+        ErrorKind::InvalidInput
+    );
     assert_eq!(engine.fault_status().generation, 2);
 }
 
@@ -286,7 +296,12 @@ async fn fault_6_restart_publisher_at_past_cursor_on_servicer_relay() -> anyhow:
         RelayHarness::start(Duration::from_millis(250), Duration::from_millis(80)).await?;
     let before = harness.relay.counts();
 
-    harness.engine.restart_publisher_at(50).await;
+    let cursor = *dealer_replay(&mut harness.dealer, 0)
+        .await?
+        .last()
+        .context("warm-up batches buffered")?;
+    let jump = cursor + 50;
+    harness.engine.restart_publisher_at(jump).await?;
     assert_eq!(
         dealer_replay(&mut harness.dealer, 0).await?,
         Vec::<u64>::new()
@@ -300,12 +315,12 @@ async fn fault_6_restart_publisher_at_past_cursor_on_servicer_relay() -> anyhow:
         }
     })
     .await
-    .context("relay observes batch at seq 50")?;
+    .context("relay observes the batch past its cursor")?;
 
     let after = harness.relay.counts();
     assert!(after.publisher_gaps > before.publisher_gaps);
     assert!(after.gap_batches_lost > before.gap_batches_lost);
-    assert_eq!(dealer_replay(&mut harness.dealer, 0).await?, vec![50]);
+    assert_eq!(dealer_replay(&mut harness.dealer, 0).await?, vec![jump]);
 
     harness.shutdown().await
 }

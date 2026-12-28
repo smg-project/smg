@@ -124,6 +124,12 @@ fn published_item(
     }
 }
 
+fn numbered(engine_seq: u64, place: Place) -> Published {
+    let mut item = published_item(1.0, place, false, false, 0);
+    Arc::make_mut(&mut item.batch).sequence_number = engine_seq;
+    item
+}
+
 async fn dealer_replay(dealer: &mut DealerSocket, start: u64) -> Vec<u64> {
     let mut req = ZmqMessage::from(Vec::new());
     req.push_back(start.to_be_bytes().to_vec().into());
@@ -155,7 +161,7 @@ async fn wait_sub_ready(engine: &Engine, sub: &mut SubSocket, dealer: &mut Deale
             let mut last_seen = seq_of(&msg, 1);
             let target = submitted - 1;
             timeout(Duration::from_secs(5), async {
-                while dealer_replay(dealer, 0).await.len() < submitted as usize {
+                while dealer_replay(dealer, 0).await.last() < Some(&target) {
                     tokio::task::yield_now().await;
                 }
             })
@@ -178,7 +184,7 @@ async fn wait_sub_ready(engine: &Engine, sub: &mut SubSocket, dealer: &mut Deale
 fn replay_answers_from_the_start_sequence_and_ends_with_the_marker() {
     let mut publisher = Publisher::new(b"kv".to_vec(), 3, None, Wire::Vllm);
     for _ in 0..5 {
-        let message = publisher.publish(&sample_batch(), &[]);
+        let message = publisher.publish(&sample_batch()).expect("a sequence");
         assert_eq!(message.len(), 3);
         assert_eq!(message.get(0).map(|t| t.as_ref()), Some(&b"kv"[..]));
     }
@@ -232,7 +238,7 @@ fn replay_answers_the_kept_batches_in_order_from_any_start() {
         |frame: &Bytes| u64::from_be_bytes(frame.as_ref().try_into().expect("8 bytes"));
     let sent: Vec<(u64, Vec<u8>)> = (0..7u8)
         .map(|i| {
-            let message = publisher.keep(vec![i; 3], false);
+            let message = publisher.keep(vec![i; 3], false).expect("a sequence");
             let seq = seq_of_bytes(message.get(1).expect("seq"));
             (seq, message.get(2).expect("payload").to_vec())
         })
@@ -309,6 +315,54 @@ fn a_copy_repeats_its_sequence_and_a_swapped_pair_keeps_its_turns() {
 }
 
 #[test]
+fn a_copy_whose_original_never_came_is_numbered_as_the_original() {
+    let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, Wire::Vllm);
+    publisher.released(&numbered(1, Place::InTurn));
+    publisher.restart_at(50);
+    let orphan = publisher.released(&numbered(1, Place::Again));
+    assert_eq!(sent(&orphan), [50]);
+    assert_eq!(replayed(&publisher, 0, None), (vec![50], true));
+
+    assert_eq!(sent(&publisher.released(&numbered(2, Place::InTurn))), [51]);
+    assert_eq!(sent(&publisher.released(&numbered(2, Place::Again))), [51]);
+    let same_generation = publisher.released(&numbered(4, Place::Again));
+    assert_eq!(sent(&same_generation), [52]);
+
+    assert!(publisher.released(&numbered(6, Place::Ahead)).is_empty());
+    let behind_a_stray = publisher.released(&numbered(7, Place::Again));
+    assert_eq!(sent(&behind_a_stray), [53, 54]);
+    assert_eq!(
+        replayed(&publisher, 0, None),
+        (vec![50, 51, 52, 53, 54], true)
+    );
+}
+
+#[test]
+fn a_spent_sequence_never_reaches_the_end_marker() {
+    let last = u64::MAX - 1;
+    let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, Wire::Vllm);
+    publisher.restart_at(last);
+    assert_eq!(
+        sent(&publisher.released(&numbered(1, Place::InTurn))),
+        [last]
+    );
+    assert_eq!(
+        sent(&publisher.released(&numbered(1, Place::Again))),
+        [last]
+    );
+    for place in [Place::InTurn, Place::Again, Place::Ahead, Place::Behind] {
+        let spent = publisher.released(&numbered(2, place));
+        assert!(spent.is_empty(), "{place:?}");
+    }
+    assert!(publisher.publish(&sample_batch()).is_none());
+    assert_eq!(publisher.next_seq(), u64::MAX);
+    assert_eq!(replayed(&publisher, 0, None), (vec![last], true));
+
+    publisher.restart_at(3);
+    assert_eq!(sent(&publisher.released(&numbered(1, Place::InTurn))), [3]);
+}
+
+#[test]
 fn unreplayable_drop_advances_seq_without_buffering_and_handles_swap_ahead() {
     let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, Wire::Vllm);
     let m0 = publisher.released(&published_item(1.0, Place::InTurn, false, false, 0));
@@ -349,7 +403,7 @@ fn replay_page_cap_omits_end_marker_only_when_more_batches_remain() {
     for wire in [Wire::Vllm, Wire::Sglang] {
         let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, wire);
         for _ in 0..5 {
-            publisher.publish(&sample_batch(), &[]);
+            publisher.publish(&sample_batch());
         }
         assert_eq!(replayed(&publisher, 0, None), (vec![0, 1, 2, 3, 4], true));
         assert_eq!(replayed(&publisher, 0, Some(2)), (vec![0, 1], false));
@@ -371,7 +425,7 @@ fn replay_page_cap_omits_end_marker_only_when_more_batches_remain() {
 #[test]
 fn restart_at_sets_counter_clears_ahead_and_buffer_and_sync_generation() {
     let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, Wire::Vllm);
-    publisher.publish(&sample_batch(), &[]);
+    publisher.publish(&sample_batch());
     assert!(publisher
         .released(&published_item(2.0, Place::Ahead, false, false, 0))
         .is_empty());
@@ -481,7 +535,7 @@ async fn engine_restart_publisher_at_and_idle_zmq_replay_sees_empty_buffer() {
     let pre = dealer_replay(&mut dealer, 0).await;
     assert!(!pre.is_empty());
 
-    engine.restart_publisher_at(50).await;
+    engine.restart_publisher_at(50).await.expect("applied");
     let status = engine.fault_status();
     assert_eq!((status.generation, status.restarts), (1, 1));
     assert_eq!(dealer_replay(&mut dealer, 0).await, Vec::<u64>::new());
@@ -509,7 +563,7 @@ async fn engine_restart_publisher_at_and_idle_zmq_replay_sees_empty_buffer() {
     assert_eq!(seq_of(&msg, 1), 50);
     assert_eq!(dealer_replay(&mut dealer, 0).await, vec![50]);
 
-    engine.restart_publisher_at(100).await;
+    engine.restart_publisher_at(100).await.expect("applied");
     assert_eq!(engine.fault_status().generation, 2);
     run_request(&engine, "post-100", 100_000).await;
     let msg2 = timeout(Duration::from_secs(5), sub.recv())
@@ -522,6 +576,27 @@ async fn engine_restart_publisher_at_and_idle_zmq_replay_sees_empty_buffer() {
     engine.restart_publisher().await;
     assert_eq!(engine.fault_status().generation, 3);
     assert_eq!(dealer_replay(&mut dealer, 0).await, Vec::<u64>::new());
+
+    let last = u64::MAX - 1;
+    engine.restart_publisher_at(last).await.expect("applied");
+    for i in 0..3u32 {
+        run_request(&engine, &format!("last-{i}"), 110_000 + i * 64).await;
+    }
+    let msg3 = timeout(Duration::from_secs(5), sub.recv())
+        .await
+        .expect("zmq post last")
+        .expect("ok");
+    assert_eq!(seq_of(&msg3, 1), last);
+    assert_eq!(dealer_replay(&mut dealer, 0).await, vec![last]);
+
+    engine.restart_publisher_at(7).await.expect("applied");
+    run_request(&engine, "post-7", 120_000).await;
+    let msg4 = timeout(Duration::from_secs(5), sub.recv())
+        .await
+        .expect("zmq post 7")
+        .expect("ok");
+    assert_eq!(seq_of(&msg4, 1), 7);
+    assert_eq!(dealer_replay(&mut dealer, 0).await, vec![7]);
 
     let _ = stop_tx.send(());
     task.await.expect("join").expect("clean exit");
@@ -563,7 +638,7 @@ async fn kv_publisher_guard_clears_replay_on_idle_restart() {
 #[tokio::test]
 async fn restart_publisher_at_before_kv_zmq_start_sets_initial_seq() {
     let engine = fast_engine();
-    engine.restart_publisher_at(50).await;
+    engine.restart_publisher_at(50).await.expect("applied");
 
     let cfg = KvZmqConfig {
         topic: "kv".to_string(),
@@ -624,7 +699,7 @@ async fn delayed_pre_restart_batch_is_discarded_by_zmq_publisher() {
 
     engine.fault_delay_ms(120);
     run_request(&engine, "stale-gen0", 50_000).await;
-    engine.restart_publisher_at(50).await;
+    engine.restart_publisher_at(50).await.expect("applied");
     engine.fault_delay_ms(0);
     run_request(&engine, "fresh-gen1", 60_000).await;
 

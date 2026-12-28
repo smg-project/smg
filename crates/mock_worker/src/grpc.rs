@@ -3971,13 +3971,16 @@ mod tests {
     #[tokio::test]
     async fn the_first_cut_ends_a_fanned_out_request_before_the_next_choice_is_read() {
         let (service, _stop) = scheduler_with_ranks(1, 65_113);
-        service.ranks[0].engine.fault_fail(Some(RequestFault {
-            status: 503,
-            stall: Duration::ZERO,
-            after_tokens: Some(1),
-            finish_error: true,
-            scope: FaultScope::Requests(1),
-        }));
+        service.ranks[0]
+            .engine
+            .fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: Some(1),
+                finish_error: true,
+                scope: FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let mut request = generate_request("two-choices-cut", None, 4);
         request.stream = false;
         request.sampling_params = Some(ts::SamplingParams {
@@ -4012,6 +4015,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_armed_finish_error_with_no_cutoff_cuts_before_the_first_token() {
+        let (service, _stop) = scheduler_with_ranks(1, 65_115);
+        let engine = &service.ranks[0].engine;
+        let fault = RequestFault {
+            status: 0,
+            stall: Duration::ZERO,
+            after_tokens: None,
+            finish_error: true,
+            scope: FaultScope::Requests(1),
+        };
+        engine.fault_fail(Some(fault)).expect("armed");
+        let request = generate_request("no-cutoff", None, 4);
+        let mut stream = service
+            .generate(Request::new(request))
+            .await
+            .expect("accepted")
+            .into_inner();
+        let frame = stream.next().await.expect("a frame").expect("a frame");
+        match frame.response {
+            Some(ts::generate_response::Response::Complete(complete)) => {
+                assert_eq!(complete.finish_reason, "error");
+            }
+            other => panic!("the cut comes before any token, got {other:?}"),
+        }
+        assert_eq!(engine.fault_status().cut_total, 1);
+    }
+
+    #[tokio::test]
     async fn an_armed_finish_error_ends_an_aborted_prefill_prompt_with_error() {
         let (service, _stop) = MockScheduler::for_tests(
             Config {
@@ -4028,13 +4059,15 @@ mod tests {
         );
         let engine = &service.ranks[0].engine;
         engine.pause();
-        engine.fault_fail(Some(RequestFault {
-            status: 503,
-            stall: Duration::ZERO,
-            after_tokens: Some(1),
-            finish_error: true,
-            scope: FaultScope::Requests(1),
-        }));
+        engine
+            .fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: Some(1),
+                finish_error: true,
+                scope: FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let mut request = generate_request("aborted-prompt-side", None, 4);
         request.kv_bootstrap_info = Some(ts::KvBootstrapInfo {
             bootstrap_host: "127.0.0.1".to_string(),
@@ -5398,13 +5431,16 @@ mod tests {
     #[tokio::test]
     async fn an_n_above_the_gateways_bound_is_refused_before_the_fault_hook() {
         let (service, _stop) = scheduler_with_ranks(1, 65_114);
-        service.ranks[0].engine.fault_fail(Some(RequestFault {
-            status: 503,
-            stall: Duration::ZERO,
-            after_tokens: None,
-            finish_error: false,
-            scope: FaultScope::Requests(1),
-        }));
+        service.ranks[0]
+            .engine
+            .fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                scope: FaultScope::Requests(1),
+            }))
+            .expect("armed");
         let mut request = generate_request("too-many-choices", None, 2);
         request.sampling_params = Some(ts::SamplingParams {
             max_new_tokens: Some(2),

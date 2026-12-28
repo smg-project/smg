@@ -245,9 +245,9 @@ async fn run(
     state.restart_at(start_seq);
     if cfg.wire == Wire::Sglang {
         // SGLang's scheduler clears its cache at startup and says so.
-        let message = state.publish(&startup_cleared(), &[]);
-        if let Err(e) = publisher.send(message).await {
-            tracing::warn!("kv-events publish failed: {e}");
+        if let Some(message) = state.publish(&startup_cleared()) {
+            let res = publisher.send(message).await;
+            let _ = res.inspect_err(|e| tracing::warn!("kv-events publish failed: {e}"));
         }
     }
     'outer: loop {
@@ -323,6 +323,9 @@ async fn recv_replay(replay: &mut Option<RouterSocket>) -> Result<ZmqMessage, Zm
 struct Publisher {
     topic: Vec<u8>,
     seq: u64,
+    /// What the engine's batch `last_batch` was numbered here since the restart, if it was.
+    last_seq: Option<u64>,
+    last_batch: u64,
     /// The second of a swapped pair takes no sequence and no buffer place until the first follows,
     /// so no replay holds the second without the first.
     ahead: Option<(Vec<u8>, bool, bool)>,
@@ -337,6 +340,8 @@ impl Publisher {
         Self {
             topic,
             seq: 0,
+            last_seq: None,
+            last_batch: 0,
             ahead: None,
             buffer: VecDeque::new(),
             buffer_steps: buffer_steps.max(1),
@@ -352,23 +357,25 @@ impl Publisher {
 
     /// Encode `batch`, assign it the next sequence, keep it for replay and
     /// return the PUB message.
-    fn publish(&mut self, batch: &common::KvEventBatch, spans: &[(usize, Vec<u32>)]) -> ZmqMessage {
-        let payload = encode_batch(batch, self.dp_rank, self.wire, spans);
+    fn publish(&mut self, batch: &common::KvEventBatch) -> Option<ZmqMessage> {
+        let payload = encode_batch(batch, self.dp_rank, self.wire, &[]);
         self.keep(payload, false)
     }
 
-    /// Give `payload` the next sequence and keep it for replay unless `unreplayable`.
-    fn keep(&mut self, payload: Vec<u8>, unreplayable: bool) -> ZmqMessage {
+    /// Give `payload` the next sequence and keep it for replay unless `unreplayable`; `None` once
+    /// only [`END_SEQ`] is left.
+    fn keep(&mut self, payload: Vec<u8>, unreplayable: bool) -> Option<ZmqMessage> {
         let seq = self.seq;
-        self.seq += 1;
+        self.seq = seq.checked_add(1)?;
+        self.last_seq = Some(seq);
         if unreplayable {
-            return frame(&self.topic, seq, payload);
+            return Some(frame(&self.topic, seq, payload));
         }
         self.buffer.push_back((seq, payload.clone()));
         while self.buffer.len() > self.buffer_steps {
             self.buffer.pop_front();
         }
-        frame(&self.topic, seq, payload)
+        Some(frame(&self.topic, seq, payload))
     }
 
     /// [`Self::keep`], the message going to `live` unless a drop hook lost
@@ -382,7 +389,7 @@ impl Publisher {
     ) {
         let message = self.keep(payload, unreplayable);
         if !lost {
-            live.push(message);
+            live.extend(message);
         }
     }
 
@@ -390,7 +397,7 @@ impl Publisher {
     /// the order they go out. This publisher numbers what it is handed, so a
     /// batch a sequence hook released out of its turn takes the sequence of
     /// its turn in the engine's order, and the wire shows the fault the hook
-    /// names. A copy repeats the last sequence, and the buffer keeps one.
+    /// names. A copy repeats its original's sequence, kept once, or takes one if none came.
     /// The second of a swapped pair, handed over first, waits here: when the
     /// first follows, both are numbered and kept in the engine's order, and
     /// then the second goes out first. A batch a drop hook lost is numbered
@@ -398,25 +405,27 @@ impl Publisher {
     fn released(&mut self, item: &Published) -> Vec<ZmqMessage> {
         let payload = encode_batch(&item.batch, self.dp_rank, self.wire, &item.spans);
         let mut live = Vec::with_capacity(2);
+        // Read before a stray second of a pair takes a sequence of its own.
+        let batch = item.batch.sequence_number;
+        let original = self.last_seq.filter(|_| self.last_batch == batch);
+        (self.last_batch, self.last_seq) = (batch, original);
         match (item.place, self.ahead.take()) {
             (Place::Behind, Some((second, second_lost, second_unreplayable))) => {
                 let first = self.keep(payload, item.unreplayable);
                 self.keep_into(second, second_lost, second_unreplayable, &mut live);
                 if !item.dropped {
-                    live.push(first);
+                    live.extend(first);
                 }
             }
             (place, stray) => {
                 if let Some((second, second_lost, second_unreplayable)) = stray {
                     self.keep_into(second, second_lost, second_unreplayable, &mut live);
                 }
-                match place {
-                    Place::Ahead => {
+                match (place, original) {
+                    (Place::Ahead, _) => {
                         self.ahead = Some((payload, item.dropped, item.unreplayable));
                     }
-                    Place::Again if self.seq > 0 => {
-                        live.push(frame(&self.topic, self.seq - 1, payload));
-                    }
+                    (Place::Again, Some(seq)) => live.push(frame(&self.topic, seq, payload)),
                     _ => self.keep_into(payload, item.dropped, item.unreplayable, &mut live),
                 }
             }
@@ -426,6 +435,7 @@ impl Publisher {
 
     fn restart_at(&mut self, start_seq: u64) {
         self.seq = start_seq;
+        self.last_seq = None;
         self.ahead = None;
         self.buffer.clear();
     }
@@ -445,10 +455,7 @@ impl Publisher {
         ]);
         let first = self.buffer.partition_point(|(seq, _)| *seq < start);
         let available = self.buffer.len() - first;
-        let (take, truncated) = match page_cap {
-            Some(cap) if available > cap => (cap, true),
-            _ => (available, false),
-        };
+        let take = page_cap.map_or(available, |cap| cap.min(available));
         let mut replies = Vec::new();
         for (seq, payload) in self.buffer.range(first..).take(take) {
             let mut message = routed(routing);
@@ -459,7 +466,7 @@ impl Publisher {
             message.push_back(payload.clone().into());
             replies.push(message);
         }
-        if truncated {
+        if take < available {
             return replies;
         }
         let mut end = routed(routing);
@@ -2589,7 +2596,8 @@ mod tests {
             let mut publisher =
                 Publisher::new(kv.topic.into_bytes(), kv.buffer_steps, kv.dp_rank, kv.wire);
             let payload = publisher
-                .publish(&sample_batch(), &[])
+                .publish(&sample_batch())
+                .expect("a sequence")
                 .into_vec()
                 .pop()
                 .expect("the payload frame");
@@ -2732,8 +2740,8 @@ mod tests {
     #[test]
     fn sglang_replay_frames_carry_no_topic() {
         let mut publisher = Publisher::new(b"kv".to_vec(), 10, None, Wire::Sglang);
-        publisher.publish(&startup_cleared(), &[]);
-        publisher.publish(&sample_batch(), &[]);
+        publisher.publish(&startup_cleared());
+        publisher.publish(&sample_batch());
         let mut request = ZmqMessage::from(b"peer".to_vec());
         request.push_back(Vec::new().into());
         request.push_back(0u64.to_be_bytes().to_vec().into());

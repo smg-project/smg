@@ -1,6 +1,7 @@
 use std::{
     collections::{hash_map::Entry, BTreeSet, HashMap, HashSet, VecDeque},
     hash::{BuildHasherDefault, Hasher},
+    io,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -757,8 +758,8 @@ impl PublishedLoad {
 
 #[derive(Default)]
 pub(crate) struct PublisherControls {
-    generation: AtomicU64,
-    start_seq: AtomicU64,
+    /// The generation and the sequence it starts at, read and written as one.
+    generation: Mutex<(u64, u64)>,
     replay_page_cap: AtomicUsize,
     replay_drop: AtomicU32,
     replay_dropped_total: AtomicU64,
@@ -766,19 +767,16 @@ pub(crate) struct PublisherControls {
 
 impl PublisherControls {
     pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.generation_state().0
     }
 
     pub(crate) fn generation_state(&self) -> (u64, u64) {
-        (
-            self.generation.load(Ordering::Acquire),
-            self.start_seq.load(Ordering::Acquire),
-        )
+        *self.generation.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn advance_generation(&self, start_seq: u64) {
-        self.start_seq.store(start_seq, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut state = self.generation.lock().unwrap_or_else(|p| p.into_inner());
+        *state = (state.0 + 1, start_seq);
     }
 
     pub(crate) fn replay_page_cap(&self) -> Option<usize> {
@@ -839,6 +837,29 @@ pub struct RequestFault {
     pub after_tokens: Option<u32>,
     pub finish_error: bool,
     pub scope: FaultScope,
+}
+
+impl RequestFault {
+    /// The fault as an engine arms it: the admin API and [`Engine::fault_fail`] both check here.
+    pub(crate) fn checked(mut self) -> io::Result<Self> {
+        let invalid = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why);
+        check_status(self.status).map_err(|why| invalid(&why))?;
+        if self.scope == FaultScope::Requests(0) {
+            return Err(invalid("count must be at least 1"));
+        }
+        if self.finish_error {
+            self.after_tokens.get_or_insert(0);
+        } else if self.status == 0 && self.after_tokens.is_some() {
+            let why = "after_tokens needs a status to cut the stream with";
+            return Err(invalid(why));
+        }
+        Ok(self)
+    }
+}
+
+pub(crate) fn check_status(status: u16) -> Result<(), String> {
+    let why = format!("status must be 0 or an error status (400-599), got {status}");
+    matches!(status, 0 | 400..=599).then_some(()).ok_or(why)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1233,10 +1254,8 @@ impl Engine {
 
     /// Omit the next `batches` KV batches from both live streams and replay buffers.
     pub fn fault_drop_unreplayable(&self, batches: u32) {
-        self.shared
-            .faults
-            .drop_unreplayable
-            .store(batches, Ordering::Relaxed);
+        let f = &self.shared.faults;
+        f.drop_unreplayable.store(batches, Ordering::Relaxed);
     }
 
     pub fn fault_duplicate(&self, batches: u32) {
@@ -1371,19 +1390,26 @@ impl Engine {
     }
 
     pub async fn restart_publisher(&self) {
-        self.restart_publisher_at(0).await;
+        if let Err(e) = self.restart_publisher_at(0).await {
+            tracing::warn!("KV publisher restart not confirmed: {e}");
+        }
     }
 
-    /// Restart the KV publisher at `start_seq`, clearing buffered replay batches.
-    pub async fn restart_publisher_at(&self, start_seq: u64) {
-        let (ack, applied) = oneshot::channel();
-        if self
-            .tx
-            .send(EngineMsg::RestartPublisher(start_seq, ack))
-            .is_ok()
-        {
-            let _ = tokio::time::timeout(Duration::from_secs(2), applied).await;
+    /// Restart the KV publisher at `start_seq`, clearing buffered replay batches: ZMQ numbers the
+    /// next batch `start_seq`, gRPC `start_seq.max(1)` (its 0 is the restart notice). `u64::MAX` is
+    /// ZMQ's `END_SEQ`: it is refused here, and a batch that would reach it is not published.
+    /// `Ok` means the engine applied the restart; one that timed out may still apply later.
+    pub async fn restart_publisher_at(&self, start_seq: u64) -> io::Result<()> {
+        if start_seq == u64::MAX {
+            let why = "start_seq u64::MAX is the end-of-replay marker";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
+        let stopped = |_| io::Error::new(io::ErrorKind::BrokenPipe, "the engine has stopped");
+        let (ack, applied) = oneshot::channel();
+        // A send that fails drops `ack`, which ends the wait below.
+        let _ = self.tx.send(EngineMsg::RestartPublisher(start_seq, ack));
+        let answer = tokio::time::timeout(Duration::from_secs(2), applied).await?;
+        answer.map_err(stopped)
     }
 
     /// Cap ZMQ replay responses to `max_batches` per page (`None` or `Some(0)` disables).
@@ -1452,13 +1478,15 @@ impl Engine {
         Some(self.shared.output_clock.elapsed().saturating_sub(since))
     }
 
-    pub fn fault_fail(&self, fault: Option<RequestFault>) {
+    pub fn fault_fail(&self, fault: Option<RequestFault>) -> io::Result<()> {
+        let fault = fault.map(RequestFault::checked).transpose()?;
         *self
             .shared
             .faults
             .fail
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = fault;
+        Ok(())
     }
 
     pub(crate) fn inject(&self) -> Option<Injected> {
@@ -3071,7 +3099,8 @@ impl SchedulerState {
         let prefill_sample = (prefill_tokens > 0 && prefill_ms > 0.0)
             .then(|| f64::from(prefill_tokens) / (prefill_ms / 1000.0));
 
-        let batch = if kv.is_empty() {
+        let next_seq = self.kv_seq.checked_add(1).filter(|seq| *seq < u64::MAX);
+        let batch = if kv.is_empty() || next_seq.is_none() {
             None
         } else {
             self.kv_seq += 1;
@@ -10838,13 +10867,15 @@ mod tests {
     async fn fail_hook_answers_the_next_n_requests_then_clears() {
         let engine = live();
         assert_eq!(engine.inject(), None, "nothing armed");
-        engine.fault_fail(Some(RequestFault {
-            status: 503,
-            stall: Duration::ZERO,
-            after_tokens: None,
-            finish_error: false,
-            scope: FaultScope::Requests(2),
-        }));
+        engine
+            .fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                scope: FaultScope::Requests(2),
+            }))
+            .expect("armed");
         let injected = Injected {
             status: 503,
             stall: Duration::ZERO,
@@ -10872,15 +10903,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fail_hook_refuses_and_normalizes_as_the_admin_api_does() {
+        let engine = live();
+        let fault = RequestFault {
+            status: 503,
+            stall: Duration::ZERO,
+            after_tokens: None,
+            finish_error: false,
+            scope: FaultScope::Requests(1),
+        };
+        engine.fault_fail(Some(fault)).expect("armed");
+        for bad in [
+            RequestFault {
+                scope: FaultScope::Requests(0),
+                ..fault
+            },
+            RequestFault {
+                status: 200,
+                ..fault
+            },
+            RequestFault {
+                status: 0,
+                after_tokens: Some(2),
+                ..fault
+            },
+        ] {
+            let refused = engine.fault_fail(Some(bad)).expect_err("refused");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert_eq!(engine.fault_status().fail, Some(fault), "still armed");
+        }
+
+        for (status, after_tokens, cut_after) in [(0, None, 0), (500, None, 0), (0, Some(3), 3)] {
+            let finish = RequestFault {
+                status,
+                after_tokens,
+                finish_error: true,
+                ..fault
+            };
+            engine.fault_fail(Some(finish)).expect("armed");
+            let injected = engine.inject().expect("armed");
+            assert_eq!(injected.after_tokens, Some(cut_after));
+            assert!(injected.finish_error);
+        }
+    }
+
+    #[tokio::test]
     async fn fail_hook_timed_scope_elapses_and_cuts_count_apart() {
         let engine = live();
-        engine.fault_fail(Some(RequestFault {
-            status: 500,
-            stall: Duration::from_millis(5),
-            after_tokens: Some(3),
-            finish_error: false,
-            scope: FaultScope::Until(Instant::now() + Duration::from_millis(100)),
-        }));
+        engine
+            .fault_fail(Some(RequestFault {
+                status: 500,
+                stall: Duration::from_millis(5),
+                after_tokens: Some(3),
+                finish_error: false,
+                scope: FaultScope::Until(Instant::now() + Duration::from_millis(100)),
+            }))
+            .expect("armed");
         let injected = engine.inject().expect("armed");
         assert_eq!(
             (injected.status, injected.stall, injected.after_tokens),
@@ -10903,16 +10981,18 @@ mod tests {
         );
         engine.cut_counter().fetch_add(1, Ordering::Relaxed);
         assert_eq!(engine.fault_status().cut_total, 1);
-        engine.fault_fail(Some(RequestFault {
-            status: 429,
-            stall: Duration::ZERO,
-            after_tokens: None,
-            finish_error: false,
-            scope: FaultScope::Open,
-        }));
+        engine
+            .fault_fail(Some(RequestFault {
+                status: 429,
+                stall: Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                scope: FaultScope::Open,
+            }))
+            .expect("armed");
         assert!(engine.inject().is_some());
         assert!(engine.inject().is_some());
-        engine.fault_fail(None);
+        engine.fault_fail(None).expect("armed");
         assert_eq!(engine.inject(), None, "cleared");
         assert_eq!(
             engine.fault_status().failed_total,
@@ -11930,6 +12010,103 @@ mod tests {
             replayed.sequence_number, 1,
             "only the new generation is replayable"
         );
+    }
+
+    #[test]
+    fn a_generation_is_read_with_its_own_start_sequence() {
+        let controls = PublisherControls::default();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for generation in 1..=50_000u64 {
+                    controls.advance_generation(generation * 10);
+                    assert_eq!(controls.generation_state(), (generation, generation * 10));
+                }
+            });
+            while !writer.is_finished() {
+                let (generation, start_seq) = controls.generation_state();
+                assert_eq!(start_seq, generation * 10, "generation {generation}");
+            }
+        });
+        assert_eq!(controls.generation_state(), (50_000, 500_000));
+        assert_eq!(controls.generation(), 50_000);
+    }
+
+    #[tokio::test]
+    async fn restart_publisher_at_refuses_the_end_marker_and_reports_a_stopped_engine() {
+        let engine = live();
+        let refused = engine.restart_publisher_at(u64::MAX).await;
+        assert_eq!(
+            refused.expect_err("reserved").kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let stopped = Engine {
+            tx,
+            shared: Arc::clone(&engine.shared),
+        };
+        let (unanswered, ()) = tokio::join!(stopped.restart_publisher_at(5), async {
+            drop(rx.recv().await);
+        });
+        assert_eq!(
+            unanswered.expect_err("answer dropped").kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        drop(rx);
+        let closed = stopped.restart_publisher_at(5).await;
+        assert_eq!(
+            closed.expect_err("channel closed").kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(engine.fault_status().generation, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_publisher_at_reports_a_restart_the_engine_has_not_applied() {
+        let engine = live();
+        engine.fault_cold_shape_ms(4_000);
+        let _rx = submit(&engine, "cold", vec![4; 64]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let held = engine.restart_publisher_at(50).await;
+        assert_eq!(
+            held.expect_err("engine held").kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(engine.fault_status().generation, 0);
+
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            engine.fault_status().generation,
+            1,
+            "applied after the hold"
+        );
+        engine.restart_publisher_at(60).await.expect("applied");
+        assert_eq!(engine.fault_status().generation, 2);
+    }
+
+    #[tokio::test]
+    async fn a_spent_sequence_publishes_nothing_until_the_next_restart() {
+        let engine = live();
+        let mut batches = engine.subscribe_kv(0);
+        let last = u64::MAX - 1;
+        engine.restart_publisher_at(last).await.expect("applied");
+        let _rx1 = submit(&engine, "last", vec![4; 64]);
+        let batch = next_batch(&mut batches, Duration::from_secs(5)).await;
+        assert_eq!(batch.expect("the last sequence").sequence_number, last);
+        for (id, token) in [("spent-1", 5), ("spent-2", 6)] {
+            let mut rx = submit(&engine, id, vec![token; 64]);
+            while let Some(event) = rx.recv().await {
+                if matches!(event, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(engine.load_truth().num_kv_batches, i64::MAX);
+
+        engine.restart_publisher_at(7).await.expect("applied");
+        let _rx2 = submit(&engine, "again", vec![7; 64]);
+        let batch = next_batch(&mut batches, Duration::from_secs(5)).await;
+        assert_eq!(batch.expect("a batch after the restart").sequence_number, 7);
     }
 
     #[tokio::test]
@@ -14376,13 +14553,15 @@ mod tests {
             ..Default::default()
         });
 
-        engine.fault_fail(Some(RequestFault {
-            status: 503,
-            stall: Duration::ZERO,
-            after_tokens: None,
-            finish_error: false,
-            scope: FaultScope::Until(Instant::now() + Duration::from_secs(30)),
-        }));
+        engine
+            .fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                scope: FaultScope::Until(Instant::now() + Duration::from_secs(30)),
+            }))
+            .expect("armed");
         assert!(engine.inject().is_some());
         tokio::time::advance(Duration::from_secs(29)).await;
         assert!(engine.fault_status().fail.is_some());
