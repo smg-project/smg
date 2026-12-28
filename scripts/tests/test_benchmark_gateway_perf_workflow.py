@@ -26,7 +26,7 @@ def test_driver_gets_fresh_copies_of_both_gateways(tmp_path: Path) -> None:
     driver.write_text(
         "#!/bin/sh\n"
         "while [ $# -gt 0 ]; do\n"
-        '  case $1 in --base | --head) [ "$2" -ef "$(cat "$2")" ] || echo "$1 $(cat "$2")" ;; esac\n'
+        '  case $1 in --base | --head) [ -x "$2" ] && ! [ "$2" -ef "$(cat "$2")" ] && echo "$1 $(cat "$2")" ;; esac\n'
         "  shift\n"
         "done > copies\n"
     )
