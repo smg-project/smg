@@ -11,6 +11,11 @@ use std::{
 use axum::http::StatusCode;
 use futures::Stream;
 use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
+use mock_worker::{
+    config::{Config as MockConfig, SchedulerWire},
+    grpc::serve_with_listener,
+    overrides::fresh_for_port,
+};
 use openai_protocol::{
     completion::CompletionRequest,
     model_card::ModelCard,
@@ -30,7 +35,7 @@ use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType, NIXL_CONNECTOR},
     pd::pairing::{PdPairingMode, PAIRING_PROTOCOL_LABEL},
 };
-use tokio::sync::Notify;
+use tokio::{net::TcpListener, sync::Notify};
 use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
 
 use crate::{
@@ -40,6 +45,7 @@ use crate::{
     policies::PolicyRegistry,
     routers::{
         common::{
+            pd_admission::{try_admit_decode, Tried},
             placement::{
                 hold::limited_spec,
                 tests::{engine_on, hearing_pairs_on},
@@ -831,4 +837,169 @@ async fn grpc_sequential_pd_retry_preserves_stated_body_tokens() {
         (prefill.load(), d1.load(), d2.load(), d3.load()),
         (0, 0, 0, 0)
     );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test helper: the mock engine serves for the test's runtime"
+)]
+async fn serve_sglang() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the mock engine");
+    let port = listener.local_addr().expect("its address").port();
+    let config = Arc::new(MockConfig {
+        http_count: 0,
+        grpc_base_port: port,
+        grpc_count: 1,
+        grpc_wire: SchedulerWire::Sglang,
+        model_id: MODEL.to_owned(),
+        tokenizer_path: MODEL.to_owned(),
+        gen_delay: Duration::ZERO,
+        output_tokens: 1,
+        realistic: false,
+        ..MockConfig::default()
+    });
+    fresh_for_port(port);
+    tokio::spawn(serve_with_listener(config, listener));
+    port
+}
+
+/// A worker whose decode side runs one request at once.
+fn one_room_worker(port: u16, worker_type: WorkerType, runtime: RuntimeType) -> Arc<dyn Worker> {
+    let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+        .worker_type(worker_type)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(runtime)
+        .kv_connector(NIXL_CONNECTOR)
+        .label("max_running_requests", "1")
+        .model(ModelCard::new(MODEL))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+async fn queued_on(decode: &Arc<dyn Worker>) {
+    while decode.pd_waiting_rooms() == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+fn lenient_policies() -> Arc<PolicyRegistry> {
+    Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin))
+}
+
+#[tokio::test]
+async fn a_parallel_pd_request_is_sent_after_its_wait_only_to_workers_still_registered() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Leaves {
+        Neither,
+        Prefill,
+        Decode,
+        ReplacedDecode,
+    }
+    let decode_left = "decode_worker_failed_to_start";
+    for (leaves, refused) in [
+        (Leaves::Neither, None),
+        (Leaves::Prefill, Some("prefill_worker_failed_to_start")),
+        (Leaves::Decode, Some(decode_left)),
+        (Leaves::ReplacedDecode, Some(decode_left)),
+    ] {
+        let (prefill_port, decode_port) = (serve_sglang().await, serve_sglang().await);
+        let worker = |port, side| one_room_worker(port, side, RuntimeType::Sglang);
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = worker(prefill_port, WorkerType::Prefill);
+        let decode = worker(decode_port, WorkerType::Decode);
+        registry.register(Arc::clone(&prefill));
+        registry.register(Arc::clone(&decode));
+        let pipeline = build_pipeline_with(Arc::clone(&registry), lenient_policies());
+        let components = build_components(Arc::clone(&registry)).await;
+        let retry = retry_config(1);
+        let Tried::Claimed(room) = try_admit_decode(&decode, 1) else {
+            panic!("the decode has one room");
+        };
+
+        let served = send_completion(&pipeline, &components, &retry);
+        let meanwhile = async {
+            queued_on(&decode).await;
+            match leaves {
+                Leaves::Neither => {}
+                Leaves::Prefill => assert!(registry.remove_by_url(prefill.url()).is_some()),
+                Leaves::Decode => assert!(registry.remove_by_url(decode.url()).is_some()),
+                Leaves::ReplacedDecode => {
+                    assert!(registry.remove_by_url(decode.url()).is_some());
+                    registry.register(worker(decode_port, WorkerType::Decode));
+                }
+            }
+            drop(room);
+        };
+        let (response, ()) = served_beside(served, meanwhile).await;
+        match refused {
+            None => assert_eq!(response.status(), StatusCode::OK, "{leaves:?}"),
+            Some(code) => {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{leaves:?}"
+                );
+                assert_eq!(
+                    extract_error_code_from_response(&response),
+                    code,
+                    "{leaves:?}"
+                );
+                assert_eq!(
+                    error_reason_for_response(&response),
+                    metrics_labels::REASON_NO_AVAILABLE_WORKERS
+                );
+            }
+        }
+        drop(response);
+        assert_eq!(
+            decode.pd_admitted(),
+            0,
+            "{leaves:?}: the claim is given back"
+        );
+        assert_eq!((prefill.load(), decode.load()), (0, 0), "{leaves:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_whose_decode_left_during_its_wait_is_placed_again_before_any_send() {
+    let prefill_stub = HeldVllmStub::held(Some(r#"{"remote_engine_id":"eng0"}"#));
+    prefill_stub.hold.store(false, Ordering::SeqCst);
+    let (left_stub, next_stub) = (HeldVllmStub::immediate(), HeldVllmStub::immediate());
+    let vllm = |port, side| one_room_worker(port, side, RuntimeType::Vllm);
+    let prefill = vllm(serve_vllm(prefill_stub.clone()).await, WorkerType::Prefill);
+    let left = vllm(serve_vllm(left_stub.clone()).await, WorkerType::Decode);
+    let next = vllm(serve_vllm(next_stub.clone()).await, WorkerType::Decode);
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&prefill));
+    registry.register(Arc::clone(&left));
+    let pipeline = build_pipeline_with(Arc::clone(&registry), lenient_policies());
+    let components = build_components(Arc::clone(&registry)).await;
+    let retry = retry_config(2);
+    let Tried::Claimed(room) = try_admit_decode(&left, 1) else {
+        panic!("the decode has one room");
+    };
+
+    let served = send_completion(&pipeline, &components, &retry);
+    let meanwhile = async {
+        queued_on(&left).await;
+        assert!(registry.remove_by_url(left.url()).is_some());
+        registry.register(Arc::clone(&next));
+        drop(room);
+    };
+    let (response, ()) = served_beside(served, meanwhile).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let hits = [&prefill_stub, &left_stub, &next_stub].map(|stub| stub.hits.load(Ordering::SeqCst));
+    assert_eq!(
+        hits,
+        [1, 0, 1],
+        "the prefill, the decode that left, the next"
+    );
+    assert_eq!(left.pd_admitted(), 0);
 }

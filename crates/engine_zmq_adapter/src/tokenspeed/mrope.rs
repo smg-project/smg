@@ -37,7 +37,7 @@ pub struct PositionFacts {
 }
 
 /// The model families whose M-RoPE position table the adapter computes: Qwen3-Omni by architecture,
-/// Qwen3.5 by architecture and model type, GLM-5.4 by model type.
+/// Qwen3.5 by architecture and model type, GLM-5.4 by model type or architecture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleFamily {
     Qwen35,
@@ -52,6 +52,7 @@ const QWEN35_ARCHITECTURES: [&str; 3] = [
 ];
 const QWEN35_MODEL_TYPES: [&str; 3] = ["qwen3_5", "qwen3_5_moe", "qwen4_exp"];
 const QWEN3_OMNI_ARCHITECTURES: [&str; 1] = ["Qwen3OmniMoeForConditionalGeneration"];
+const GLM_LOOP_ARCHITECTURES: [&str; 1] = ["GlmLoopForConditionalGeneration"];
 
 impl RuleFamily {
     /// The family of a checkpoint's architectures and model type; `None` when no family matches.
@@ -67,7 +68,7 @@ impl RuleFamily {
         if named(&QWEN35_ARCHITECTURES) && QWEN35_MODEL_TYPES.contains(&model_type) {
             return Some(Self::Qwen35);
         }
-        if model_type == "glm_loop" {
+        if model_type == "glm_loop" || named(&GLM_LOOP_ARCHITECTURES) {
             return Some(Self::GlmLoop);
         }
         None
@@ -1086,6 +1087,15 @@ pub(crate) mod tests {
             "qwen3_vl"
         ));
         assert!(!qwen35_lineage(&[], "qwen3_5"));
+        assert_eq!(RuleFamily::of(&[], "glm_loop"), Some(RuleFamily::GlmLoop));
+        assert_eq!(
+            RuleFamily::of(&arch("GlmLoopForConditionalGeneration"), ""),
+            Some(RuleFamily::GlmLoop)
+        );
+        assert!(!qwen35_lineage(
+            &arch("GlmLoopForConditionalGeneration"),
+            ""
+        ));
     }
 
     #[test]
