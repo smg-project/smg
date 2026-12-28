@@ -321,35 +321,43 @@ impl EncodeScratch {
         prefill_classes: &[u32],
         (cx, decode_cx, vision): (&Constraints<'_>, &Constraints<'_>, bool),
     ) -> bool {
-        #[cfg(test)]
-        tests::USABLE_PAIR_READS.set(tests::USABLE_PAIR_READS.get() + 1);
-        let open = self.encoders.open();
-        let served = |row: &&Candidate| {
-            let class = prefill_classes.get(row.position as usize);
-            class.is_some_and(|&class| open.holds(class)) && Healthy.keep(facts, row, cx)
+        let healthy = |row: &Candidate, cx: &Constraints<'_>| {
+            #[cfg(test)]
+            tests::USABLE_PAIR_READS.set(tests::USABLE_PAIR_READS.get() + 1);
+            Healthy.keep(facts, row, cx)
         };
-        let mut prefills = super::places::rows(pools.prefills, cx).filter(served);
+        let open = self.encoders.open();
+        let mut prefills = super::places::rows(pools.prefills, cx).filter(|row| {
+            let class = prefill_classes.get(row.position as usize);
+            class.is_some_and(|&class| open.holds(class)) && healthy(row, cx)
+        });
         let Some(first) = prefills.next() else {
             return false;
         };
-        let usable =
-            |row: &&Candidate| (row.vision || !vision) && Healthy.keep(facts, row, decode_cx);
-        let decodes = || super::places::rows(pools.decodes, decode_cx).filter(usable);
-        // The first prefill mostly has a partner near the head of the decodes. Only where it has
-        // none are the decodes' classes laid out for the others.
+        let mut decodes = super::places::rows(pools.decodes, decode_cx)
+            .filter(|row| (row.vision || !vision) && healthy(row, decode_cx))
+            .peekable();
+        // Mostly the first two are partners. Where they are not, one walk lays out the classes of
+        // the decodes for every prefill.
         let listed = pools.table.of(&first.pair_class);
-        if decodes().any(|row| classed(listed, row.pair_class)) {
+        if decodes
+            .peek()
+            .is_some_and(|row| classed(listed, row.pair_class))
+        {
             return true;
         }
         let fleet = pools.decodes.len();
-        let classes = self.decode_classes.fill(decodes(), fleet, &pools.table);
-        let mut listed = prefills.flat_map(|row| pools.table.of(&row.pair_class));
+        let classes = self.decode_classes.fill(decodes, fleet, &pools.table);
+        let mut listed = std::iter::once(first)
+            .chain(prefills)
+            .flat_map(|row| pools.table.of(&row.pair_class));
         listed.any(|&class| classes.holds(class))
     }
 
     /// Where no open encoder serves a usable pair, opens the encoders that overload alone keeps
-    /// out, in each class with none open. `None` where the pass stays as it was. The fleet's pairs
-    /// are read only where such an encoder stands to be opened.
+    /// out, in each class with none open. Returns the constraints of an item they serve, `None`
+    /// where the pass stays as it was. The fleet's pairs are read only where such an encoder
+    /// stands to be opened, and of the encoders only those are asked again.
     #[cold]
     #[inline(never)]
     fn widen<'a>(
@@ -359,41 +367,23 @@ impl EncodeScratch {
         pools: &PairPools<'_>,
         sides: (&Constraints<'_>, &Constraints<'_>, bool),
         (encode, encode_cx): (&EncodePool<'_>, &Constraints<'a>),
-    ) -> Option<Widened<'a>> {
-        let row = |at: u32| &encode.encoders[at as usize];
-        let reached = |at: u32| {
-            let places = encode_cx.places;
-            places.is_none_or(|places| places.binary_search(&at).is_ok())
-                && Healthy.keep(facts, row(at), encode_cx)
-        };
-        if !self.encoders.keep_shut(encode.facts, reached)
+    ) -> Option<Constraints<'a>> {
+        if !self.encoders.keep_shut(encode_cx.places)
             || self.serves_usable_pair(facts, pools, encode.prefill_classes, sides)
         {
             return None;
         }
-        let cx = Constraints {
+        let lifted = Constraints {
             overload_lifted: true,
             places: None,
             ..*encode_cx
         };
-        let hard = |at: u32| profile.hard_filters().all(|f| f.keep(facts, row(at), &cx));
-        let from = self.encoders.open_shut(encode.facts, hard);
-        let every_open = self.encoders.every_open(encode.prefill_classes);
-        (self.encoders.opened().len() > from).then_some(Widened {
-            cx,
-            from,
-            every_open,
-        })
+        let hard = |at: u32| {
+            let row = &encode.encoders[at as usize];
+            profile.hard_filters().all(|f| f.keep(facts, row, &lifted))
+        };
+        self.encoders.open_shut(hard).then_some(lifted)
     }
-}
-
-/// What opening the closed classes left for the rest of the pass.
-struct Widened<'a> {
-    /// The constraints of an item of a class opened here.
-    cx: Constraints<'a>,
-    /// Where the encoders opened here start among the opened.
-    from: usize,
-    every_open: bool,
 }
 
 #[cfg(feature = "in-process")]
@@ -850,6 +840,7 @@ impl Engine {
             let hard = profile.hard_filters();
             hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };
+        let steers = vetoed == AllVetoed::Steer && !encode_cx.overload_lifted;
         if needs {
             let any_member = side.encoders.read(
                 encode.encoders,
@@ -857,6 +848,7 @@ impl Engine {
                 encode_cx.places,
                 |at, row, of| wanted.takes(at, row, of),
                 |row| open(encode_cx, row),
+                |row| steers && Healthy.keep(&encode_facts, row, encode_cx),
             );
             if let Some(places) = encode_cx.places {
                 let mut at_places = reached(&encode, Some(places)).peekable();
@@ -960,10 +952,10 @@ impl Engine {
         let vision = items.decode_images || (items.references && pixels && any_vision);
         let mut every_prefill = !needs || ahead.unwrap_or_else(&every_open);
         let mut widened = None;
-        if !every_prefill && vetoed == AllVetoed::Steer && !key_cx.overload_lifted {
+        if !every_prefill {
             let (sides, encoders) = ((cx, decode_cx, vision), (&encode, encode_cx));
             widened = side.widen(profile, &encode_facts, &pools, sides, encoders);
-            every_prefill = widened.as_ref().is_some_and(|read| read.every_open);
+            every_prefill = widened.is_some() && side.encoders.every_open(encode.prefill_classes);
         }
         let encoders = &side.encoders;
         let (mut cx, mut decode_cx) = (cx, decode_cx);
@@ -1017,9 +1009,9 @@ impl Engine {
         }
         let chosen = pick.targets.first().map(|target| target.position as usize);
         let class = chosen.map_or(0, class_of);
-        if let Some(read) = &widened {
-            if encoders.opened_from(read.from, encode.facts, class) {
-                key_cx = &read.cx;
+        if let Some(lifted) = &widened {
+            if encoders.opened_shut(class) {
+                key_cx = lifted;
             }
         }
         let encoders_lifted = key_cx.overload_lifted && !encode_cx.overload_lifted;

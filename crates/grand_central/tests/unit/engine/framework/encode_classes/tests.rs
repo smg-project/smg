@@ -454,11 +454,11 @@ fn a_class_with_none_open_opens_and_an_open_one_keeps_its_encoders() {
         let taken = |at: usize, _: &Candidate, _: EncoderFacts| at != 4;
         let mut classes = EncoderClasses::default();
         let mut widened = |places: Option<&[u32]>| {
-            classes.read(&rows, &facts, places, taken, |row| !row.health.overloaded);
-            let reached = |at| places.is_none_or(|places| places.contains(&at));
-            let shut = classes.keep_shut(&facts, reached);
-            let from = classes.open_shut(&facts, |_| true);
-            let of = [first, second].map(|class| classes.opened_from(from, &facts, class));
+            let open = |row: &Candidate| !row.health.overloaded;
+            classes.read(&rows, &facts, places, taken, open, |_| true);
+            let shut = classes.keep_shut(places);
+            assert_eq!(classes.open_shut(|_| true), shut);
+            let of = [first, second].map(|class| classes.opened_shut(class));
             let open = classes.every_open(&[first, second]);
             (shut, of, open, classes.opened().to_vec())
         };

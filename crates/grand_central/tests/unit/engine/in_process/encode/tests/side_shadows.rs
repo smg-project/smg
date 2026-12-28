@@ -485,3 +485,39 @@ fn over_a_list_with_no_worker_a_demanding_or_hinted_encode_request_counts_no_sid
     assert_eq!(side_kinds(&host), [[0, 0, 0, 3]; 2]);
     assert_eq!(asks_of(&asked_of), [0, 0], "a shed pair asks no shadow");
 }
+
+/// The live pass widens past the open encoder and falls back to a stalled pair. A prefill shadow
+/// that refuses overload would never widen, so it refuses the request that one that steers takes.
+#[test]
+fn a_prefill_shadow_goes_past_a_healthy_prefill_only_where_its_own_rule_steers() {
+    use smg_worker::identity::basic::StallReason;
+
+    for (refuses, kinds) in [(false, [1, 0, 0, 0]), (true, [0, 0, 1, 0])] {
+        let mut document = stock();
+        let mut twin = document.profiles["prefill"].clone();
+        let filters = serde_json::json!([
+            "healthy",
+            { "has-capacity": { "refuse_when_all_overloaded": refuses } }
+        ]);
+        twin.filter = serde_json::from_value(filters).expect("the filters");
+        document.profiles.insert("prefill-next".into(), twin);
+        let sides = BTreeMap::from([("prefill".to_owned(), "prefill-next".to_owned())]);
+        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
+        let spec = AppliedSpec::validate(&document).expect("a valid document");
+        let mut host = Host::under(spec, 2, 2, 2);
+        host.partners = PartnerClasses::number(2, [&[0][..], &[1][..]]);
+        host.places[0] = Some(vec![0]);
+        host.worker(1, 0).set_stall(Some(StallReason::Wedged));
+        host.worker(2, 1).set_overloaded(true);
+        let said = (&[of(1), of(2)][..], &[1, 2][..]);
+        let keys = [Identity::plain("item")];
+        let items = EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        };
+        let (decided, encoders) = asked(&host, said, items);
+        assert_eq!(pair_of(&decided.decision), Some((0, 0)), "{refuses}");
+        assert_eq!(encoders, [0], "{refuses}");
+        assert_eq!(side_kinds(&host), [kinds, [0; 4]], "{refuses}");
+    }
+}

@@ -316,7 +316,7 @@ fn every_item_goes_to_the_class_the_pair_took() {
 }
 
 #[test]
-fn the_fleets_pairs_are_read_only_where_an_encoder_can_open() {
+fn the_fleets_pairs_are_read_once_and_only_where_an_encoder_can_open() {
     type Spoil = (&'static str, fn(&mut Bed));
     let reads = |bed: &Bed, encode_cx: &Constraints<'_>| {
         let (facts, open) = (bed.asked().0, Constraints::default());
@@ -335,7 +335,13 @@ fn the_fleets_pairs_are_read_only_where_an_encoder_can_open() {
         places: Some(&[0]),
         ..Constraints::default()
     };
-    assert_eq!(reads(&two_classes(), &open), 1);
+    assert_eq!(reads(&two_classes(), &open), 2, "a prefill and its decode");
+    let mut bed = two_classes();
+    bed.decodes[0] = stalled(bed.decodes[0]);
+    assert_eq!(reads(&bed, &open), 3, "each decode once");
+    bed.prefills.push(row(2, Role::Prefill, 2, 0));
+    bed.prefill_classes.push(1);
+    assert_eq!(reads(&bed, &open), 4, "each decode once for two prefills");
     assert_eq!(reads(&two_classes(), &held), 0, "held to the open encoder");
 
     let spoils: [Spoil; 5] = [
@@ -432,6 +438,19 @@ fn an_encoder_is_asked_again_only_where_no_open_one_serves_a_usable_pair() {
     bed.encoders[1].health.healthy = true;
     let refusing = counting(Some(bed.encoders[1].id));
     assert_eq!(rows(&bed, &refusing), 3, "closed by another filter");
+
+    // A caller that lifted the veto itself has had the overloaded encoder asked past it.
+    let mut bed = two_classes();
+    bed.prefills[0] = stalled(bed.prefills[0]);
+    let (facts, open) = (bed.asked().0, Constraints::default());
+    let lifted = Constraints {
+        overload_lifted: true,
+        ..Constraints::default()
+    };
+    asked.store(0, Ordering::Relaxed);
+    let sides = [&open, &open, &lifted];
+    decide_under(&bed, &refusing, &facts, bed.pools(), sides);
+    assert_eq!(asked.load(Ordering::Relaxed), 3, "lifted by the caller");
 
     // The veto is lifted already where it left no encoder open.
     let mut bed = two_classes();
