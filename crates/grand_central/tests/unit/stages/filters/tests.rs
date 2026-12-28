@@ -759,7 +759,7 @@ bindings:
         failed.scored_for(w1.as_ref()).is_none(),
         "failed idle poll leaves w1 unscored"
     );
-    let (scored, window) = failed.scored_and_window(w1.as_ref());
+    let (scored, window) = failed.scored_row_and_window(w1.as_ref());
     assert!(scored.is_none());
     assert_eq!(window, Some(4));
 

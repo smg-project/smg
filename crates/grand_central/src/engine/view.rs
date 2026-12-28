@@ -947,8 +947,6 @@ pub struct Candidate {
     pub(crate) decode_slot: Option<std::num::NonZeroU32>,
     /// Publication number of `load` in the worker snapshot; zero for none.
     pub(crate) load_publication: u64,
-    /// Retained report window or registration fallback (`max_num_seqs`); zero for none.
-    pub(crate) running_window: u32,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,
@@ -1020,6 +1018,8 @@ pub struct Candidate {
     /// only: no wire form carries it. After the contract's first cut (the
     /// wire numbers its fields in the record's order).
     pub engine: u32,
+    /// Retained report window or registration fallback (`max_num_seqs`); zero for none.
+    pub(crate) running_window: u32,
 }
 
 impl Candidate {

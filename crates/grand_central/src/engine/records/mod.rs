@@ -180,10 +180,11 @@ pub(crate) struct RowWords(u8);
 impl RowWords {
     const SESSIONS: u8 = 1;
     const UNAGED: u8 = 1 << 1;
+    const WINDOW: u8 = 1 << 2;
 
     #[inline(always)]
-    pub(crate) const fn said(sessions: bool, aged: bool) -> Self {
-        Self((sessions as u8) | ((!aged as u8) << 1))
+    pub(crate) const fn said(sessions: bool, aged: bool, window: bool) -> Self {
+        Self((sessions as u8) | ((!aged as u8) << 1) | ((window as u8) << 2))
     }
 
     #[inline(always)]
@@ -195,11 +196,17 @@ impl RowWords {
     pub(crate) const fn aged(self) -> bool {
         self.0 & Self::UNAGED == 0
     }
+
+    #[inline(always)]
+    pub(crate) const fn window(self) -> bool {
+        self.0 & Self::WINDOW != 0
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
+    static REPORTS_SUMMED: Cell<u32> = const { Cell::new(0) };
 }
 
 impl<'a> Live<'a> {
@@ -250,7 +257,8 @@ impl<'a> Live<'a> {
         loads: Option<&'a Arc<LoadSnapshot>>,
         session_key: Option<&'a str>,
     ) -> Self {
-        let row = RowWords::said(engine.needs().active_sessions, true);
+        let window = engine.front_rows().window();
+        let row = RowWords::said(engine.needs().active_sessions, true, window);
         Self::made(engine, clock, now, loads, session_key, row)
     }
 
@@ -358,21 +366,10 @@ impl<'a> Live<'a> {
         self.now_micros
     }
 
-    #[cfg(test)]
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
-        self.write_for::<REST>(worker, row, false)
-    }
-
-    #[inline(never)]
-    fn write_for<const REST: bool>(
-        &self,
-        worker: &Arc<dyn Worker>,
-        row: &mut Candidate,
-        reads_window: bool,
-    ) -> bool {
         self.object_as::<REST>(None, worker.as_ref(), row);
-        self.report_and_age(worker, row, reads_window)
+        self.report_and_age(worker, row)
     }
 
     #[inline(never)]
@@ -381,22 +378,17 @@ impl<'a> Live<'a> {
         state: &WorkerRuntime,
         worker: &Arc<dyn Worker>,
         row: &mut Candidate,
-        reads_window: bool,
     ) -> bool {
         self.object_as::<false>(Some(state), worker.as_ref(), row);
-        self.report_and_age(worker, row, reads_window)
+        self.report_and_age(worker, row)
     }
 
     #[inline(always)]
-    fn report_and_age(
-        &self,
-        worker: &Arc<dyn Worker>,
-        row: &mut Candidate,
-        reads_window: bool,
-    ) -> bool {
+    fn report_and_age(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
+        let window = self.row.window();
         let reported = self
             .loads
-            .is_some_and(|loads| report_into(worker, loads, self.clock, row, reads_window));
+            .is_some_and(|loads| report_into(worker, loads, self.clock, row, window));
         self.stamp(row);
         reported
     }
@@ -571,21 +563,23 @@ fn apply_scored_row_regular<const STAMPS: bool>(
     row.load_publication = scored.publication.get();
 }
 
-/// Writes `worker`'s snapshot running window into `row` when one is stated, keeping the
-/// registration window already in `row` otherwise.
+/// `worker`'s scored row. The running window its snapshot keeps, scored or not, goes into `row`.
+/// One lookup by URL at most, and none where `state`'s slot finds a row that states its window.
 #[inline(never)]
-fn apply_window(
-    scored: Option<&ScoredRow>,
-    worker: &dyn Worker,
-    loads: &LoadSnapshot,
+fn windowed_row<'l>(
+    state: Option<&Arc<WorkerRuntime>>,
+    worker: &Arc<dyn Worker>,
+    loads: &'l LoadSnapshot,
     row: &mut Candidate,
-) {
-    if let Some(window) = scored
-        .and_then(|s| (s.summary.max_running > 0).then_some(s.summary.max_running))
-        .or_else(|| loads.scored_and_window(worker).1)
-    {
-        row.running_window = window;
+) -> Option<&'l ScoredRow> {
+    let keyed = state.and_then(|state| loads.scored_rows().get_arc(state.load_key(), worker));
+    if let Some(scored) = keyed.filter(|scored| scored.summary.max_running > 0) {
+        row.running_window = scored.summary.max_running;
+        return Some(scored);
     }
+    let (scored, window) = loads.scored_row_and_window(worker.as_ref());
+    row.running_window = window.unwrap_or(row.running_window);
+    scored
 }
 
 #[cold]
@@ -596,15 +590,14 @@ fn report_into_slow(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let (scored, window) = loads.scored_and_window(worker.as_ref());
-    row.running_window = window.unwrap_or(row.running_window);
-    let Some(scored) = scored else {
+    let Some((sample, slot)) = loads.scored_for(worker.as_ref()) else {
         return false;
     };
-    let (sample, slot) = (scored.sample, scored.decode_slot);
     if row.role == Role::Decode {
         row.decode_slot = slot;
     }
+    #[cfg(test)]
+    REPORTS_SUMMED.with(|summed| summed.set(summed.get() + 1));
     let (load, sampled_at_micros) = stated_report(sample.load, sample.sampled_at, row.role, clock);
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
@@ -623,12 +616,14 @@ fn report_into(
     loads: &LoadSnapshot,
     clock: &DecisionClock,
     row: &mut Candidate,
-    reads_window: bool,
+    window: bool,
 ) -> bool {
-    if reads_window {
-        return report_into_slow(worker, loads, clock, row);
-    }
-    let Some(scored) = loads.scored_row_for(worker.as_ref()) else {
+    let scored = if window {
+        windowed_row(None, worker, loads, row)
+    } else {
+        loads.scored_row_for(worker.as_ref())
+    };
+    let Some(scored) = scored else {
         return false;
     };
     let Some(sampled_at_micros) = clock.micros_from_anchor(scored.oldest_packed) else {
@@ -782,7 +777,6 @@ type Held = Guard<Option<Arc<Reported>>>;
 pub struct PoolRecords {
     fixed: Box<[Candidate]>,
     regular: bool,
-    has_capacity_limits: bool,
     ids: Box<[WorkerId]>,
     demand_facts: Option<Box<[DemandFacts]>>,
     least: LeastStated,
@@ -882,9 +876,7 @@ impl PoolRecords {
                 }
             })
             .collect();
-        let has_capacity_limits = spec.engine().has_capacity_limits();
-        // Only a `has-capacity` with limits reads the window: a spec with none pays nothing here.
-        if has_capacity_limits {
+        if spec.engine().front_rows().window() {
             for (row, worker) in fixed.iter_mut().zip(workers) {
                 row.running_window = worker.metadata().running_window.map_or(0, u32::from);
             }
@@ -924,7 +916,6 @@ impl PoolRecords {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
-            has_capacity_limits,
             fixed,
             ids,
             demand_facts,
@@ -1421,9 +1412,9 @@ impl PoolRecords {
                 let mut all = true;
                 for (at, (r, w)) in rows.iter_mut().zip(workers).enumerate() {
                     all &= match s.and_then(|s| s.get(at)) {
-                        Some(st) => live.write_counted(st.as_ref(), w, r, self.has_capacity_limits),
-                        None if live.rest => live.write_for::<true>(w, r, self.has_capacity_limits),
-                        None => live.write_for::<false>(w, r, self.has_capacity_limits),
+                        Some(st) => live.write_counted(st.as_ref(), w, r),
+                        None if live.rest => live.write::<true>(w, r),
+                        None => live.write::<false>(w, r),
                     };
                 }
                 return (rows.as_mut_slice(), all);
@@ -1530,17 +1521,8 @@ impl PoolRecords {
                                 .and_then(|states| states.get(fixed.position as usize))
                                 .map(|state| state.as_ref());
                             all &= match state {
-                                Some(state) => live.write_counted(
-                                    state,
-                                    worker,
-                                    &mut row,
-                                    self.has_capacity_limits,
-                                ),
-                                None => live.write_for::<REST>(
-                                    worker,
-                                    &mut row,
-                                    self.has_capacity_limits,
-                                ),
+                                Some(state) => live.write_counted(state, worker, &mut row),
+                                None => live.write::<REST>(worker, &mut row),
                             };
                             row
                         }));
@@ -1752,6 +1734,7 @@ impl PoolRecords {
             .map(|(at, (fixed, worker))| {
                 let mut row = *fixed;
                 let scored = match self.states.get(at) {
+                    state if live.row.window() => windowed_row(state, worker, loads, &mut row),
                     Some(state) if state.load_key().slot().is_some() => {
                         scored_table.get_arc(state.load_key(), worker)
                     }
@@ -1762,16 +1745,10 @@ impl PoolRecords {
                         live.clock.micros_from_anchor(scored.oldest_packed)
                     {
                         apply_scored_row(scored, sampled_at_micros, &mut row);
-                        if self.has_capacity_limits {
-                            apply_window(Some(scored), worker.as_ref(), loads, &mut row);
-                        }
                     } else {
                         all &= report_into_slow(worker, loads, live.clock, &mut row);
                     }
                 } else {
-                    if self.has_capacity_limits {
-                        apply_window(None, worker.as_ref(), loads, &mut row);
-                    }
                     all = false;
                 }
                 row
@@ -1873,6 +1850,7 @@ impl PoolRecords {
             live.age(&mut row);
         } else {
             let scored = match self.states.get(at) {
+                state if live.row.window() => windowed_row(state, worker, loads, &mut row),
                 Some(handle) if handle.load_key().slot().is_some() => {
                     loads.scored_rows().get_arc(handle.load_key(), worker)
                 }
@@ -1882,15 +1860,10 @@ impl PoolRecords {
                 if let Some(sampled_at_micros) = live.clock.micros_from_anchor(scored.oldest_packed)
                 {
                     apply_scored_row(scored, sampled_at_micros, &mut row);
-                    if self.has_capacity_limits {
-                        apply_window(Some(scored), worker.as_ref(), loads, &mut row);
-                    }
                     live.stamp(&mut row);
                 } else if report_into_slow(worker, loads, live.clock, &mut row) {
                     live.stamp(&mut row);
                 }
-            } else if self.has_capacity_limits {
-                apply_window(None, worker.as_ref(), loads, &mut row);
             }
         }
         Some(row)
@@ -2144,7 +2117,7 @@ impl<'a> Singly<'a> {
             && self.use_runtime
             && !self.live.counts_sessions()
             && self.records.regular
-            && !self.records.has_capacity_limits
+            && !self.live.row.window()
             && self.handles.len() == self.workers.len()
             && origin != i64::MIN
         {
@@ -2159,7 +2132,7 @@ impl<'a> Singly<'a> {
         let origin = self.live.clock.origin_packed;
         if (REST || (self.use_runtime && self.simple))
             && !self.live.stamps()
-            && !self.records.has_capacity_limits
+            && !self.live.row.window()
             && self.handles.len() == self.workers.len()
             && origin != i64::MIN
         {
@@ -2403,11 +2376,11 @@ impl<'a> Singly<'a> {
             *row = *fixed;
             return;
         };
-        let Some(loads) = self.live.loads else {
+        if self.live.loads.is_none() {
             *row = *fixed;
             self.write_live::<REST>(at, worker, row);
             return;
-        };
+        }
         if self.has_reported.get() {
             self.write_reported::<REST>(at, fixed, worker, row);
             return;
@@ -2415,25 +2388,27 @@ impl<'a> Singly<'a> {
         *row = *fixed;
         self.write_live::<REST>(at, worker, row);
         let scored = match (self.scored_table, self.handles.get(at)) {
+            (_, state) if self.live.row.window() => self
+                .live
+                .loads
+                .and_then(|loads| windowed_row(state, worker, loads, row)),
             (Some(table), Some(h)) if h.load_key().slot().is_some() => {
                 table.get_arc(h.load_key(), worker)
             }
-            _ => loads.scored_row_for(worker.as_ref()),
+            _ => self
+                .live
+                .loads
+                .and_then(|loads| loads.scored_row_for(worker.as_ref())),
         };
         if let Some(scored) = scored {
             if let Some(sampled_at_micros) =
                 self.live.clock.micros_from_anchor(scored.oldest_packed)
             {
                 apply_scored_row(scored, sampled_at_micros, row);
-                if self.records.has_capacity_limits {
-                    apply_window(Some(scored), worker.as_ref(), loads, row);
-                }
                 self.live.age(row);
             } else {
                 self.apply_slow_report(worker, row);
             }
-        } else if self.records.has_capacity_limits {
-            apply_window(None, worker.as_ref(), loads, row);
         }
     }
 }

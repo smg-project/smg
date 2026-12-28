@@ -127,11 +127,6 @@ fn plan_at(plans: &[StagePlan], at: usize) -> &StagePlan {
 }
 
 impl Engine {
-    /// Whether a profile's `has-capacity` states limits of its own.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn has_capacity_limits(&self) -> bool {
-        self.plans.iter().any(|plan| plan.4)
-    }
     pub(super) fn planned(&self, i: u16) -> Option<Planned<'_>> {
         let at = usize::from(i);
         Some(Planned::new(self.profiles.get(at)?, self.plans.get(at)?))

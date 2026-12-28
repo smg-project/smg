@@ -7396,6 +7396,11 @@ impl Engine {
             needs.is_some_and(|needs| needs.ring)
         });
         let plans = profiles.iter().map(StagePlan::of).collect();
+        #[cfg(feature = "in-process")]
+        let window = profiles.iter().flat_map(|p| &p.filters).any(|f| {
+            let limits = (&**f as &dyn Any).downcast_ref::<HasCapacityLimits>();
+            limits.is_some_and(HasCapacityLimits::reads_running_window)
+        });
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
@@ -7510,7 +7515,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
             stage_table: None,
             #[cfg(feature = "in-process")]
-            front_rows: RowWords::said(needs.active_sessions, true),
+            front_rows: RowWords::said(needs.active_sessions, true, window),
             hears,
             stages_hear,
         }
@@ -7972,7 +7977,8 @@ impl Engine {
     /// Called behind each write of the needs, so the byte a front loads never lags them.
     #[cfg(feature = "in-process")]
     fn rows_said(&mut self, aged: bool) {
-        self.front_rows = RowWords::said(self.needs.active_sessions, aged);
+        let window = self.front_rows.window();
+        self.front_rows = RowWords::said(self.needs.active_sessions, aged, window);
     }
 
     #[cfg(feature = "in-process")]
