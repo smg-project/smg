@@ -1944,4 +1944,103 @@ mod tests {
             ),
         );
     }
+    #[test]
+    fn frame_guard_recycles_only_pooled_and_clears_flag_on_take() {
+        static GUARD_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let len = buffer_pool::SMALLEST;
+        let cap = buffer_pool::allocation_capacity(len);
+
+        buffer_pool::with_pool(&GUARD_POOL, || {
+            let _ = GUARD_POOL.trim_if_quiet();
+            let _ = GUARD_POOL.trim_if_quiet();
+            assert_eq!(GUARD_POOL.held(), 0);
+
+            drop(Frame::pooled(buffer_pool::take(len)));
+            assert_eq!(
+                GUARD_POOL.held(),
+                cap,
+                "pooled Frame drop must recycle once"
+            );
+
+            let _ = GUARD_POOL.trim_if_quiet();
+            let _ = GUARD_POOL.trim_if_quiet();
+            assert_eq!(GUARD_POOL.held(), 0);
+
+            drop(Frame {
+                data: std::borrow::Cow::Owned(vec![0u8; len]),
+                pooled: false,
+            });
+            assert_eq!(GUARD_POOL.held(), 0, "non-pooled Frame must not recycle");
+
+            let mut frame = Frame::pooled(buffer_pool::take(len));
+            let owned = frame.take_owned();
+            assert_eq!(owned.len(), len);
+            assert!(!frame.pooled, "take_owned must clear pooled flag");
+            frame.data = std::borrow::Cow::Owned(vec![0u8; len]);
+            drop(frame);
+            assert_eq!(
+                GUARD_POOL.held(),
+                0,
+                "drained Frame must not recycle on drop"
+            );
+            drop(owned);
+
+            let frame = Frame::pooled(buffer_pool::take(len));
+            let cow = frame.into_cow();
+            assert_eq!(cow.len(), len);
+            assert_eq!(
+                GUARD_POOL.held(),
+                0,
+                "into_cow must not recycle owned buffer"
+            );
+            drop(cow);
+
+            let _ = GUARD_POOL.trim_if_quiet();
+            let _ = GUARD_POOL.trim_if_quiet();
+            assert_eq!(GUARD_POOL.trim_if_quiet(), 0);
+            assert_eq!(GUARD_POOL.held(), 0);
+        });
+    }
+
+    #[test]
+    fn preprocess_mid_batch_error_recycles_pooled_output_once() {
+        static ERR_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2}"#,
+        )
+        .unwrap();
+        let proc = MuseSparkVisionProcessor::from_preprocessor_config(&cfg);
+        let aligned = DynamicImage::ImageRgb8(RgbImage::from_fn(308, 308, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let unaligned = DynamicImage::ImageRgb8(RgbImage::from_fn(315, 300, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let (plans, total_rows) = proc.plan_images(&[&aligned, &unaligned]).unwrap();
+        let out_bytes = total_rows * proc.image.patch_features();
+        let expected_cap = buffer_pool::allocation_capacity(out_bytes);
+        assert_eq!(plans.len(), 2);
+
+        buffer_pool::with_pool(&ERR_POOL, || {
+            let _ = ERR_POOL.trim_if_quiet();
+            let _ = ERR_POOL.trim_if_quiet();
+            assert_eq!(ERR_POOL.held(), 0);
+
+            let err = proc.preprocess(&[&aligned, &unaligned]).unwrap_err();
+            assert!(
+                matches!(err, TransformError::ShapeError(_)),
+                "second unaligned image with do_resize=false must fail after output take, got {err:?}"
+            );
+            assert_eq!(
+                ERR_POOL.held(),
+                expected_cap,
+                "mid-batch error must recycle pooled U8 output exactly once"
+            );
+
+            let _ = ERR_POOL.trim_if_quiet();
+            let _ = ERR_POOL.trim_if_quiet();
+            assert_eq!(ERR_POOL.trim_if_quiet(), 0);
+            assert_eq!(ERR_POOL.held(), 0);
+        });
+    }
 }
