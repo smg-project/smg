@@ -306,7 +306,7 @@ mod tests {
     fn closing_a_listener_waits_out_a_copy_of_it() {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener");
         let addr = listener.local_addr().expect("the listener's address");
-        // Keeps the port from every other process: only the copy can answer there.
+        // Keeps a bind to port zero or without `SO_REUSEADDR` from taking the port.
         let _held = (
             std::net::TcpStream::connect(addr).expect("the listener answers"),
             listener.accept().expect("the listener accepts"),
