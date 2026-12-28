@@ -3558,62 +3558,9 @@ fn fast_added_matches_automaton_and_naive_oracle_across_adversarial_texts() {
 
 #[test]
 fn fast_added_two_set_preserves_raw_before_normalized_order_and_independent_handover() {
-    // Deterministic 256-token ByteLevel BPE where every raw byte maps to its exact byte value
-    // (0..=255), so added tokens start at 256 and the expected token IDs are fixed literals.
-    let mut base_bytes: Vec<u32> = (33..=126).chain(161..=172).chain(174..=255).collect();
-    let mut base_chars = base_bytes.clone();
-    let mut next_cp = 0u32;
-    for byte in 0..256u32 {
-        if !base_bytes.contains(&byte) {
-            base_bytes.push(byte);
-            base_chars.push(256 + next_cp);
-            next_cp += 1;
-        }
-    }
-    let mut pairs: Vec<(u32, u32)> = base_bytes.into_iter().zip(base_chars).collect();
-    pairs.sort_by_key(|p| p.0);
-    let vocab_entries: String = pairs
-        .into_iter()
-        .enumerate()
-        .map(|(id, (_, cp))| {
-            let key = serde_json::to_string(&char::from_u32(cp).unwrap().to_string()).unwrap();
-            format!("{key}:{id}")
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let build_two_set = |normalizer_json: &str,
-                         raw_tokens: &[&str],
-                         norm_tokens: &[&str]|
-     -> (HfTokenizer, NativeEncoder) {
-        let mut added = Vec::new();
-        let mut id = 256u32;
-        for &content in raw_tokens {
-            let esc = serde_json::to_string(content).unwrap();
-            added.push(format!(
-                r#"{{"id":{id},"content":{esc},"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#
-            ));
-            id += 1;
-        }
-        for &content in norm_tokens {
-            let esc = serde_json::to_string(content).unwrap();
-            added.push(format!(
-                r#"{{"id":{id},"content":{esc},"single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}}"#
-            ));
-            id += 1;
-        }
-        let json = format!(
-            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{}],"normalizer":{normalizer_json},"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true}},"post_processor":null,"decoder":{{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true}},"model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{{{vocab_entries}}},"merges":[]}}}}"#,
-            added.join(",")
-        );
-        let hf = HfTokenizer::from_bytes(json.as_bytes()).expect("hf tokenizer");
-        let native = NativeEncoder::from_tokenizer(&hf).expect("native encoder");
-        (hf, native)
-    };
-
     // 1. Both Fast, Normalizer::None: raw `<a]` (256) is a prefix of normalized `<a]x:` (258).
     // Consulting raw first yields [256, b'x', b':', 259, 257]; reversed order would emit 258.
-    let (hf_ff, enc_ff) = build_two_set("null", &["<a]", "<r]"], &["<a]x:", "<n>"]);
+    let (hf_ff, enc_ff) = byte_level_two_set_tokenizer("null", &["<a]", "<r]"], &["<a]x:", "<n>"]);
     assert!(matches!(enc_ff.raw_added, AddedSlot::Fast(_)));
     assert!(matches!(enc_ff.normalized_added, AddedSlot::Fast(_)));
     assert_eq!(
@@ -3626,7 +3573,7 @@ fn fast_added_two_set_preserves_raw_before_normalized_order_and_independent_hand
     // 2. Both Fast, Normalizer::Nfc: raw `<\u{00E9}>` (256) and NFC-normalized `<e\u{0301}>` (258)
     // share `<\u{00E9}>`; raw `<p]` (257) prefixes `<p]q:` (259). Composed input hits raw
     // (256, 257); decomposed input misses raw and matches normalized (258) after NFC.
-    let (hf_nfc, enc_nfc) = build_two_set(
+    let (hf_nfc, enc_nfc) = byte_level_two_set_tokenizer(
         r#"{"type":"NFC"}"#,
         &["<\u{00E9}>", "<p]"],
         &["<e\u{0301}>", "<p]q:"],
@@ -3647,7 +3594,7 @@ fn fast_added_two_set_preserves_raw_before_normalized_order_and_independent_hand
     );
 
     // 3. (Fast, Automaton): raw qualifies; normalized has internal closer `]` so uses Automaton.
-    let (hf_fa, enc_fa) = build_two_set("null", &["<a]"], &["<a]x]", "<b]"]);
+    let (hf_fa, enc_fa) = byte_level_two_set_tokenizer("null", &["<a]"], &["<a]x]", "<b]"]);
     assert!(matches!(enc_fa.raw_added, AddedSlot::Fast(_)));
     assert!(matches!(enc_fa.normalized_added, AddedSlot::Automaton(_)));
     assert_eq!(
@@ -3658,7 +3605,8 @@ fn fast_added_two_set_preserves_raw_before_normalized_order_and_independent_hand
     );
 
     // 4. (Automaton, Fast): raw has 4 distinct lead bytes so uses Automaton; normalized is Fast.
-    let (hf_af, enc_af) = build_two_set("null", &["<a]", "[b]", "/c", "{d}"], &["<a]x:", "<n>"]);
+    let (hf_af, enc_af) =
+        byte_level_two_set_tokenizer("null", &["<a]", "[b]", "/c", "{d}"], &["<a]x:", "<n>"]);
     assert!(matches!(enc_af.raw_added, AddedSlot::Automaton(_)));
     assert!(matches!(enc_af.normalized_added, AddedSlot::Fast(_)));
     assert_eq!(
@@ -3669,7 +3617,8 @@ fn fast_added_two_set_preserves_raw_before_normalized_order_and_independent_hand
     );
 
     // 5. (Automaton, Automaton): both sets use Automaton; raw still wins at position 0.
-    let (hf_aa, enc_aa) = build_two_set("null", &["<a]", "[b]", "/c", "{d}"], &["<a]x]", "<b]"]);
+    let (hf_aa, enc_aa) =
+        byte_level_two_set_tokenizer("null", &["<a]", "[b]", "/c", "{d}"], &["<a]x]", "<b]"]);
     assert!(matches!(enc_aa.raw_added, AddedSlot::Automaton(_)));
     assert!(matches!(enc_aa.normalized_added, AddedSlot::Automaton(_)));
     assert_eq!(
@@ -3696,7 +3645,7 @@ fn fast_added_two_set_preserves_raw_before_normalized_order_and_independent_hand
         expected_handover,
     );
 
-    let (hf_ind, enc_ind) = build_two_set("null", &["<a]"], &["[n>"]);
+    let (hf_ind, enc_ind) = byte_level_two_set_tokenizer("null", &["<a]"], &["[n>"]);
     let raw_15 = "<x".repeat(15);
     let norm_15 = "[x".repeat(15);
     let ind_text = format!("{raw_15}<a]{norm_15}[n>");
@@ -4256,6 +4205,84 @@ fn merged_fast_handover_uses_two_automata_and_bounds_work_without_match_refill()
     );
     assert!(!floor_state.handed_over);
     assert_eq!(floor_state.failed_work_bytes, 1);
+}
+
+#[test]
+fn merged_fast_handover_resumes_both_automata_at_relative_offset() {
+    let (_, mut enc) = byte_level_two_set_tokenizer("null", &["<r0>", "<r1>"], &["<n0>", "<n1>"]);
+    enc.merged_fast = MergedFast::try_build(
+        Normalizer::None,
+        &[
+            Added::plain("<z0>".into(), 900),
+            Added::plain("<z1>".into(), 901),
+        ],
+        &[Added::plain("<y0>".into(), 902)],
+    );
+    let added_ids = |text: &str| -> Vec<u32> {
+        let units = enc.units(text, false, true);
+        units
+            .as_slice()
+            .iter()
+            .filter_map(|seg| match *seg {
+                Segment::Added(id) => Some(id),
+                Segment::Text(_) => None,
+            })
+            .collect()
+    };
+    let miss15 = "<x".repeat(usize::from(fast_added::HANDOVER_MISS_LIMIT) - 1);
+
+    // Miss #16 at byte 30 sets state.at = 31; raw/norm automata must skip byte 30 and resume at 31.
+    assert_eq!(added_ids(&format!("{miss15}<r0><r1><n1>")), vec![257, 259]);
+    assert_eq!(added_ids(&format!("{miss15}<n0><n1><r1>")), vec![259, 257]);
+    assert_eq!(added_ids(&format!("{miss15}<<r1>")), vec![257]);
+    assert_eq!(added_ids(&format!("{miss15}<<n1>")), vec![259]);
+    assert_eq!(
+        added_ids(&format!("<z0>{miss15}<<r1><n1>")),
+        vec![900, 257, 259]
+    );
+
+    // Late handover after a long plain prefix preserves the full text gap and exact literal IDs.
+    let (hf_late, enc_late) = byte_level_two_set_tokenizer(
+        "null",
+        &["<r>", "<r_long_padding_token_1234567890>"],
+        &["<n>"],
+    );
+    assert!(enc_late.merged_fast.is_some());
+    let late = format!("{}{}<r><n>", "a".repeat(200), "<x".repeat(16));
+    let mut want_late = vec![b'a' as u32; 200];
+    for _ in 0..16 {
+        want_late.extend_from_slice(&[b'<' as u32, b'x' as u32]);
+    }
+    want_late.extend_from_slice(&[256, 258]);
+    let got_late = enc_late
+        .encode(Some(hf_late.get_model()), &late, false)
+        .unwrap();
+    assert_eq!(got_late, want_late);
+    assert_eq!(
+        got_late,
+        hf_late.encode(late.as_str(), false).unwrap().get_ids()
+    );
+
+    // Exhaustive short-text handovers across lengths 4..=96 covering miss and budget triggers.
+    let miss_long = format!("<r{}>", "q".repeat(28));
+    for len in 4..=96usize {
+        for pat in [
+            format!("{}{}<r><n>", "p".repeat(len), "<x".repeat(16)),
+            format!("<r>{}{}<n>", "p".repeat(len), "<x".repeat(16)),
+            format!("<n>{}{}<r>", "p".repeat(len), "<x".repeat(16)),
+            format!("{}{miss_long}{miss_long}<n><r>", "p".repeat(len % 32)),
+        ] {
+            let text = &pat[..pat.len().min(len + 64)];
+            let got = enc_late
+                .encode(Some(hf_late.get_model()), text, false)
+                .unwrap();
+            let want = hf_late.encode(text, false).unwrap().get_ids().to_vec();
+            assert_eq!(
+                got, want,
+                "short handover mismatch at len={len} on {text:?}"
+            );
+        }
+    }
 }
 
 #[test]
