@@ -2884,7 +2884,7 @@ impl WorkerRuntime {
 
     #[cold]
     #[inline(never)]
-    fn release_panic_payload(payload: Box<dyn Any + Send>) {
+    pub(crate) fn release_panic_payload(payload: Box<dyn Any + Send>) {
         let mut next = Some(payload);
         for _ in 0..4 {
             let Some(payload) = next.take() else { return };

@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    panic::AssertUnwindSafe,
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -10,6 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use dashmap::{mapref::entry::Entry, DashMap, DashSet};
+use futures::FutureExt;
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot, Semaphore},
@@ -18,7 +20,7 @@ use tracing::{debug, error, field, warn};
 
 use self::slots::{Kept, Outcomes, Waiter, WaiterSlot};
 use super::WorkerJobAsker;
-use crate::{registry::WorkerId, worker::JobStatus};
+use crate::{registry::WorkerId, runtime::WorkerRuntime, worker::JobStatus};
 
 #[cfg(feature = "test-util")]
 pub mod testing;
@@ -107,8 +109,7 @@ pub struct JobQueue<H: JobHost> {
     mark_holders: DashMap<WorkerId, usize>,
 }
 
-/// Counts one registration in flight for its URL until dropped with the unused claim or the job's
-/// status update.
+/// Counts one registration in flight for its URL until dropped with the job's last status update.
 struct ActiveRegGuard {
     active_registrations: Arc<DashMap<String, usize>>,
     key: String,
@@ -263,32 +264,30 @@ mod slots {
     }
 }
 
-/// Holds a URL claim from [`JobQueue::claim_guard_if_idle`] until handed to
-/// [`JobQueue::submit_guarded`]; dropped unused or before a slot is held, it releases the claim
-/// and starts any jobs kept behind it unless submission was refused.
-pub struct ClaimGuard<'a, H: JobHost> {
+/// Dropped before its slot is held, the claim takes its status entry back out and starts the turn
+/// of jobs kept behind it, unless the submission was refused.
+struct Claim<'a, H: JobHost> {
     queue: &'a JobQueue<H>,
-    url: String,
+    url: &'a str,
     job_type: &'static str,
-    reg_guard: Option<ActiveRegGuard>,
     held: bool,
     refused: bool,
 }
 
-impl<H: JobHost> Drop for ClaimGuard<'_, H> {
+impl<H: JobHost> Drop for Claim<'_, H> {
     fn drop(&mut self) {
         if self.held {
             return;
         }
         JobQueue::<H>::record_own_status(
             &self.queue.status_map,
-            &self.url,
+            self.url,
             self.job_type,
             None,
-            self.reg_guard.take(),
+            None,
         );
         if !self.refused {
-            self.queue.start_kept_turn(self.job_type, &self.url);
+            self.queue.start_kept_turn(self.job_type, self.url);
         }
     }
 }
@@ -405,84 +404,28 @@ impl<H: JobHost> JobQueue<H> {
         (queue_depth, available_permits)
     }
 
-    fn claim_guard(
-        &self,
-        url: &str,
-        guard_type: Option<&'static str>,
-        job_type: &'static str,
-    ) -> Option<ClaimGuard<'_, H>> {
-        let reg_guard = Self::claim_entry(
-            &self.status_map,
-            &self.active_registrations,
-            url,
-            guard_type,
-            job_type,
-        )?;
-        Some(ClaimGuard {
-            queue: self,
-            url: url.to_string(),
-            job_type,
-            reg_guard,
-            held: false,
-            refused: false,
-        })
-    }
-
     /// Only the caller that holds the claim can prepare the job and pass it to
-    /// [`Self::submit_claimed`]. A registration claimed here counts as in flight once it is
-    /// queued; [`Self::claim_guard_if_idle`] counts it from the claim.
+    /// [`Self::submit_claimed`].
     pub fn claim_if_idle(&self, job: &H::Job) -> bool {
-        let Some(mut claim) = self.claim_guard_if_idle(job) else {
-            return false;
-        };
-        claim.held = true;
-        true
-    }
-
-    /// Claims the job's URL when idle for its type and returns an RAII [`ClaimGuard`] to pass to
-    /// [`Self::submit_guarded`].
-    pub fn claim_guard_if_idle(&self, job: &H::Job) -> Option<ClaimGuard<'_, H>> {
-        self.claim_guard(job.key(), Some(job.job_type()), job.job_type())
+        self.claim(job.key(), Some(job.job_type()), job.job_type())
     }
 
     /// Submit a job whose URL the caller claimed with [`Self::claim_if_idle`].
     /// A submission refused or dropped before it holds a slot owns no job, so
     /// its claim goes with it (`submit_inner`'s hold on the entry).
     pub async fn submit_claimed(&self, job: H::Job) -> Result<(), String> {
-        let claim = ClaimGuard {
-            queue: self,
-            url: job.key().to_string(),
-            job_type: job.job_type(),
-            reg_guard: None,
-            held: false,
-            refused: false,
-        };
-        self.submit_inner(job, Some(claim), None).await
+        self.submit_inner(job, true, None).await
     }
 
-    /// Submits a job claimed with [`Self::claim_guard_if_idle`]. The returned future owns the
-    /// guard from the call on, so dropping it, polled or not, releases the claim.
-    pub async fn submit_guarded(
-        &self,
-        job: H::Job,
-        claim: ClaimGuard<'_, H>,
-    ) -> Result<(), String> {
-        if !std::ptr::eq(claim.queue, self)
-            || claim.url != job.key()
-            || claim.job_type != job.job_type()
-        {
-            return Err(
-                "a claim must be submitted to its own queue with the job it was taken for"
-                    .to_string(),
-            );
-        }
-        self.submit_inner(job, Some(claim), None).await
-    }
-
-    /// Whether a counted registration is in flight for `key`, from its guarded claim (else its
-    /// queue slot) to its end; a [`Self::claim_if_idle`] claim shows only in the status entry.
+    /// Whether a registration is in flight for `key`, from its queue slot to its end; one that is
+    /// claimed and still waits for its slot shows only in the status entry.
     pub fn has_registration_in_flight(&self, key: &str) -> bool {
         self.active_registrations.contains_key(key)
+    }
+
+    fn claim(&self, url: &str, guard_type: Option<&'static str>, job_type: &'static str) -> bool {
+        let counts = &self.active_registrations;
+        Self::claim_entry(&self.status_map, counts, url, guard_type, job_type)
     }
 
     /// Claims the URL's entry for a job of `job_type` unless a job of `guard_type` (of any type
@@ -490,70 +433,58 @@ impl<H: JobHost> JobQueue<H> {
     /// to a counted registration, read under the status entry's lock.
     fn claim_entry(
         status_map: &DashMap<String, JobStatus>,
-        active_registrations: &Arc<DashMap<String, usize>>,
+        active_registrations: &DashMap<String, usize>,
         url: &str,
         guard_type: Option<&'static str>,
         job_type: &'static str,
-    ) -> Option<Option<ActiveRegGuard>> {
+    ) -> bool {
         let entry = match status_map.entry(url.to_string()) {
             Entry::Occupied(e)
                 if matches!(e.get().status.as_str(), "pending" | "processing")
                     && guard_type.is_none_or(|guarded| e.get().job_type == guarded) =>
             {
-                return None;
+                return false;
             }
             entry => entry,
         };
         if guard_type.is_none_or(|guarded| guarded == H::Job::REGISTRATION_TYPE)
             && active_registrations.contains_key(url)
         {
-            return None;
+            return false;
         }
-        let reg_guard = (job_type == H::Job::REGISTRATION_TYPE)
-            .then(|| ActiveRegGuard::acquire(active_registrations, url));
         entry.insert(JobStatus::pending(job_type, url));
-        Some(reg_guard)
+        true
     }
 
     /// `Ok(false)` when a job of any type is in flight; the caller's next occasion submits again.
     pub async fn submit_unless_in_flight(&self, job: H::Job) -> Result<bool, String> {
-        let Some(claim) = self.claim_guard(job.key(), None, job.job_type()) else {
+        if !self.claim(job.key(), None, job.job_type()) {
             return Ok(false);
-        };
-        self.submit_inner(job, Some(claim), None)
-            .await
-            .map(|()| true)
+        }
+        self.submit_inner(job, true, None).await.map(|()| true)
     }
 
     /// `Ok(false)` when a registration holds the URL; any other entry (another type's, or an ended
     /// job's) is taken.
     pub async fn submit_unless_registering(&self, job: H::Job) -> Result<bool, String> {
-        let Some(claim) =
-            self.claim_guard(job.key(), Some(H::Job::REGISTRATION_TYPE), job.job_type())
-        else {
+        let guard_type = Some(H::Job::REGISTRATION_TYPE);
+        if !self.claim(job.key(), guard_type, job.job_type()) {
             return Ok(false);
-        };
-        self.submit_inner(job, Some(claim), None)
-            .await
-            .map(|()| true)
+        }
+        self.submit_inner(job, true, None).await.map(|()| true)
     }
 
     /// Returns `Ok(true)` when it submits from the same group it kept; non-removals share a group
     /// and removals are grouped by asker.
     pub async fn submit_or_defer(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
-        if let Some(claim) = self.claim_guard(&worker_url, None, job.job_type()) {
-            return self
-                .submit_inner(job, Some(claim), None)
-                .await
-                .map(|()| true);
+        if self.claim(&worker_url, None, job.job_type()) {
+            return self.submit_inner(job, true, None).await.map(|()| true);
         }
         let removal_asker = job.is_removal().then(|| job.asker().cloned());
         Self::keep(&self.kept, &worker_url, job);
-        let mut taken_claim = None;
         let Some(next) = Self::take_next(&self.kept, &worker_url, |next| {
-            taken_claim = self.claim_guard(&worker_url, None, next.job_type());
-            taken_claim.is_some()
+            self.claim(&worker_url, None, next.job_type())
         }) else {
             return Ok(false);
         };
@@ -566,7 +497,7 @@ impl<H: JobHost> JobQueue<H> {
         };
         // Declared before the guard, so dropped after it: the job is put back first, then the
         // submission's claim goes and starts the kept jobs' turn.
-        let submission = pin!(self.submit_inner(next.clone(), taken_claim, None));
+        let submission = pin!(self.submit_inner(next.clone(), true, None));
         let mut taken = Taken {
             queue: self,
             url: &worker_url,
@@ -598,15 +529,8 @@ impl<H: JobHost> JobQueue<H> {
         // Like a job's task, this one is not waited for at shutdown.
         runtime.spawn(async move {
             if let Some(host) = host.upgrade() {
-                Self::run_kept(
-                    &url,
-                    &host,
-                    &status_map,
-                    &active_registrations,
-                    &kept,
-                    &marks,
-                )
-                .await;
+                let counts = &active_registrations;
+                Self::run_kept(&url, &host, &status_map, counts, &kept, &marks).await;
             }
         });
     }
@@ -644,20 +568,13 @@ impl<H: JobHost> JobQueue<H> {
         kept: &DashMap<String, Kept<H::Job>>,
         cancelled_before_start: &DashSet<WorkerId>,
     ) {
-        let mut reg_guard = None;
+        let counts = active_registrations;
         while let Some(job) = Self::take_next(kept, worker_url, |next| {
-            let claimed = Self::claim_entry(
-                status_map,
-                active_registrations,
-                worker_url,
-                None,
-                next.job_type(),
-            );
-            let admitted = claimed.is_some();
-            reg_guard = claimed.flatten();
-            admitted
+            Self::claim_entry(status_map, counts, worker_url, None, next.job_type())
         }) {
             let job_type = job.job_type();
+            let reg_guard = (job_type == H::Job::REGISTRATION_TYPE)
+                .then(|| ActiveRegGuard::acquire(counts, worker_url));
             debug!(
                 asker = job.asker().map(field::debug),
                 "Running the {} job kept for worker={} while another job held the URL",
@@ -679,7 +596,7 @@ impl<H: JobHost> JobQueue<H> {
                 own_id: own_id.as_ref(),
                 ended_by_delete: &ended_by_delete,
             };
-            let result = host.execute(&job, &run).await;
+            let result = Self::execute_job(host, &job, &run).await;
             if let (Some(id), Err(error)) = (&own_id, &result) {
                 Self::keep_own_failure(
                     status_map,
@@ -700,7 +617,7 @@ impl<H: JobHost> JobQueue<H> {
                 start.elapsed(),
                 &result,
                 status_map,
-                reg_guard.take(),
+                reg_guard,
             );
             if let Some(id) = own_id {
                 Self::end_mark(status_map, cancelled_before_start, &id);
@@ -708,20 +625,51 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
+    /// A panic of the host comes back as an ordinary failure, so the one failure path releases what
+    /// the job held and starts the jobs kept behind it.
+    async fn execute_job(host: &Arc<H>, job: &H::Job, run: &JobRun<'_>) -> Result<String, String> {
+        let caught = AssertUnwindSafe(async { host.execute(job, run).await })
+            .catch_unwind()
+            .await;
+        caught.unwrap_or_else(|payload| {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("(non-string panic)");
+            error!(
+                panic.message = %message,
+                "Job panicked: type={}, worker={}",
+                job.job_type(),
+                H::Job::shown_key(job.job_type(), job.key())
+            );
+            WorkerRuntime::release_panic_payload(payload);
+            Err("the job panicked; the log holds its message".to_string())
+        })
+    }
+
     /// Submits a job without first claiming its key.
     pub async fn submit(&self, job: H::Job) -> Result<(), String> {
-        self.submit_inner(job, None, None).await
+        self.submit_inner(job, false, None).await
     }
 
     async fn submit_inner(
         &self,
         job: H::Job,
-        mut claim: Option<ClaimGuard<'_, H>>,
+        claimed: bool,
         waiter: Option<u64>,
     ) -> Result<(), String> {
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
-        let claimed = claim.is_some();
+        // A plain submission builds no guard: built eagerly, it would drop at once and take another
+        // job's same-type entry with it.
+        let mut claim = claimed.then(|| Claim {
+            queue: self,
+            url: &worker_url,
+            job_type,
+            held: false,
+            refused: false,
+        });
         let Some(host) = self.host() else {
             if let Some(claim) = claim.as_mut() {
                 claim.refused = true;
@@ -739,18 +687,11 @@ impl<H: JobHost> JobQueue<H> {
             return Err("Job queue closed: its dispatcher stopped".to_string());
         };
 
-        let mut reg_guard = None;
         if let Some(claim) = claim.as_mut() {
             claim.held = true;
-            reg_guard = claim.reg_guard.take();
         }
-        // A registration that came without a counted claim counts from its slot on.
-        if reg_guard.is_none() && job_type == H::Job::REGISTRATION_TYPE {
-            reg_guard = Some(ActiveRegGuard::acquire(
-                &self.active_registrations,
-                &worker_url,
-            ));
-        }
+        let reg_guard = (job_type == H::Job::REGISTRATION_TYPE)
+            .then(|| ActiveRegGuard::acquire(&self.active_registrations, &worker_url));
         Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
         host.accepted(&job);
         permit.send(Queued {
@@ -795,7 +736,7 @@ impl<H: JobHost> JobQueue<H> {
             key,
             id,
         };
-        if let Err(reason) = self.submit_inner(job, None, Some(id)).await {
+        if let Err(reason) = self.submit_inner(job, false, Some(id)).await {
             return Err(JobOutcomeError::NotQueued(reason));
         }
         match tokio::time::timeout(timeout, rx).await {
@@ -914,7 +855,7 @@ impl<H: JobHost> JobQueue<H> {
                     own_id: own_id.as_ref(),
                     ended_by_delete: &ended_by_delete,
                 };
-                let result = host.execute(&job, &run).await;
+                let result = Self::execute_job(&host, &job, &run).await;
                 let duration = start.elapsed();
                 if let (Some(id), Err(error)) = (&own_id, &result) {
                     Self::keep_own_failure(

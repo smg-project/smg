@@ -67,8 +67,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        let counts = Arc::default();
-        JobQueue::<H>::claim_entry(status_map, &counts, url, Some(job_type), job_type).is_some()
+        JobQueue::<H>::claim_entry(status_map, &DashMap::new(), url, Some(job_type), job_type)
     }
 
     pub fn claim_unless_in_flight(
@@ -76,8 +75,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        let counts = Arc::default();
-        JobQueue::<H>::claim_entry(status_map, &counts, url, None, job_type).is_some()
+        JobQueue::<H>::claim_entry(status_map, &DashMap::new(), url, None, job_type)
     }
 
     pub fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -103,8 +101,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept: &DashMap<String, Kept<H::Job>>,
         marks: &DashSet<WorkerId>,
     ) {
-        let active_registrations = Arc::default();
-        JobQueue::<H>::run_kept(url, host, status_map, &active_registrations, kept, marks).await;
+        JobQueue::<H>::run_kept(url, host, status_map, &Arc::default(), kept, marks).await;
     }
 
     pub fn deliver_outcome(

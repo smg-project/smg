@@ -1565,9 +1565,21 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
     );
 }
 
+fn register_ranks(registry: &WorkerRegistry, url: &str, ranks: usize) {
+    for rank in 0..ranks {
+        let worker = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("served"))
+            .dp_config(rank, ranks)
+            .build();
+        registry
+            .register(Arc::new(worker))
+            .expect("a rank registers");
+    }
+}
+
 #[tokio::test]
-async fn late_patch_during_parked_create_worker_still_blocks_duplicate_post_and_get_shows_pending()
-{
+async fn a_late_patch_over_a_queued_post_still_blocks_a_duplicate_and_get_shows_pending() {
     use std::{
         future::{poll_fn, Future},
         task::Poll,
@@ -1645,19 +1657,29 @@ async fn late_patch_during_parked_create_worker_still_blocks_duplicate_post_and_
 
     drop(slot1);
     patch.await.expect("late PATCH admits once slot 1 opens");
+    drop(slot2);
+    let created = first_post
+        .await
+        .expect("first POST succeeds once slot 2 opens");
+    assert_eq!(created.worker_id, first_id);
 
-    let mut second_post = Box::pin(service.create_worker(worker_spec(url)));
-    let second_polled = poll_fn(|cx| Poll::Ready(second_post.as_mut().poll(cx))).await;
-    assert!(
-        matches!(
-            &second_polled,
-            Poll::Ready(Err(WorkerServiceError::CreateInProgress {
-                worker_id: Some(ref id),
-                ..
-            })) if *id == first_id
-        ),
-        "second POST must be refused as CreateInProgress even after late PATCH, got {second_polled:?}"
-    );
+    // The second round finds two ranks of the registration in the registry already.
+    for ranks in [0, 2] {
+        register_ranks(&registry, url, ranks);
+        // Polled once: the queue is full, so a POST that is let in would wait here for good.
+        let mut second_post = Box::pin(service.create_worker(worker_spec(url)));
+        let answer = poll_fn(|cx| Poll::Ready(second_post.as_mut().poll(cx))).await;
+        assert!(
+            matches!(
+                &answer,
+                Poll::Ready(Err(WorkerServiceError::CreateInProgress {
+                    worker_id: Some(id),
+                    ..
+                })) if *id == first_id
+            ),
+            "with {ranks} ranks, a second POST meets the queued one: {answer:?}"
+        );
+    }
 
     // GET shows the registration that the 409 points to, whatever stands at the URL.
     let patch_entry = queue.get_status(url).expect("the PATCH's entry");
@@ -1686,16 +1708,6 @@ async fn late_patch_during_parked_create_worker_still_blocks_duplicate_post_and_
             "GET under {entry}"
         );
     }
-
-    drop(slot2);
-    let created = first_post
-        .await
-        .expect("first POST succeeds once slot 2 opens");
-    assert_eq!(created.worker_id, first_id);
-    assert!(
-        queue.has_registration_in_flight(url),
-        "queued POST must retain active_registrations"
-    );
 }
 
 #[tokio::test]
@@ -1709,27 +1721,23 @@ async fn a_delete_after_a_late_patch_sets_no_mark_and_keeps_its_removal_behind_t
         .workflow_engines
         .set(WorkflowEngines::new(&router_config))
         .is_ok());
-    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+    // A queue that accepts jobs and never runs one: no slot to run one in.
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            max_concurrent_jobs: 0,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&context),
+    );
     let held = Arc::new(std::sync::OnceLock::new());
     assert!(held.set(Arc::clone(&queue)).is_ok());
     let service = WorkerService::new(Arc::clone(&registry), held, router_config);
 
     // A registration that has no worker yet, and a data-parallel one whose ranks stand already.
     for (url, ranks) in [("http://10.0.0.8:8000", 0), ("http://10.0.0.9:8000", 2)] {
-        let claim = queue
-            .claim_guard_if_idle(&registration(url))
-            .expect("an idle URL is claimed");
         let id = registry.reserve_id_for_url(url);
-        for rank in 0..ranks {
-            let worker = BasicWorkerBuilder::new(url)
-                .worker_type(WorkerType::Regular)
-                .model(ModelCard::new("served"))
-                .dp_config(rank, ranks)
-                .build();
-            registry
-                .register(Arc::new(worker))
-                .expect("a rank registers");
-        }
+        queue.submit(registration(url)).await.expect("it is queued");
+        register_ranks(&registry, url, ranks);
         // A late PATCH took the URL's entry and has ended.
         let state = QueueTest::state(&queue);
         state.status_map.remove(url);
@@ -1755,7 +1763,5 @@ async fn a_delete_after_a_late_patch_sets_no_mark_and_keeps_its_removal_behind_t
             ranks + 1,
             "{url}: the id and its ranks: {pins:?}"
         );
-        drop(kept);
-        drop(claim);
     }
 }

@@ -670,7 +670,9 @@ impl WorkerService {
         {
             Some(id) => match self.worker_registry.get(&id) {
                 Some(worker) => Some((id, worker)),
-                None if add_worker_in_flight(queue, &worker_url) => {
+                None if add_worker_in_flight(queue, &worker_url)
+                    || queue.has_registration_in_flight(&worker_url) =>
+                {
                     return Err(WorkerServiceError::CreateInProgress {
                         url: worker_url,
                         worker_id: Some(id),
@@ -710,7 +712,7 @@ impl WorkerService {
 
         // The queue's claim comes before the reservation, so a POST refused here reserves nothing
         // and no id without a job behind it is left for a DELETE to mark.
-        let Some(claim) = queue.claim_guard_if_idle(&job) else {
+        if !queue.claim_if_idle(&job) {
             let worker_id = self
                 .worker_registry
                 .get_id_by_url_or_reservation(&worker_url);
@@ -718,7 +720,7 @@ impl WorkerService {
                 url: WorkerSpec::new(worker_url).redacted_url(),
                 worker_id,
             });
-        };
+        }
 
         // The stable id for the 202, reserved behind the claim. A mapping
         // found here has no job behind it: a reservation left over (a
@@ -726,7 +728,7 @@ impl WorkerService {
         // registered under their own URLs), adopted as it always was.
         let worker_id = self.worker_registry.reserve_id_for_url(&worker_url);
 
-        queue.submit_guarded(job, claim).await.map_err(|e| {
+        queue.submit_claimed(job).await.map_err(|e| {
             // No 202 goes out, so nothing may keep this URL reserved (#1533).
             self.worker_registry
                 .release_reservation_if_id(&worker_url, &worker_id);
