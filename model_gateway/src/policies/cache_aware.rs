@@ -2683,7 +2683,7 @@ impl CacheAwarePolicy {
     }
 
     /// When no deepest holder is in this pool and routable (a PD role's pool sharing the model's
-    /// index, a holder down), the full gather decides.
+    /// index, a holder down), the shallower holders decide.
     fn top_group(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
@@ -2696,11 +2696,11 @@ impl CacheAwarePolicy {
         if deepest == 0 {
             return;
         }
-        Self::holders_at(workers, table, overlap, deepest, cap, info, all, rand::rng);
+        let tied = Self::holders_at(workers, table, overlap, deepest, cap, info, all, rand::rng);
         if !all.is_empty() {
             return;
         }
-        Self::all_holders(workers, table, overlap, None, info, all);
+        Self::all_holders(workers, table, &overlap[tied..], None, info, all);
         let best = all
             .iter()
             .map(|candidate| candidate.raw_score)
@@ -2722,7 +2722,8 @@ impl CacheAwarePolicy {
         info: &SelectWorkerInfo,
         group: &mut Vec<OverlapCandidate>,
         make_rng: impl FnOnce() -> R,
-    ) {
+    ) -> usize {
+        debug_assert!(group.is_empty(), "the draw counts `group` against `take`");
         let mut tied = 0;
         for index in 0..overlap.len() {
             if overlap[index].1 == depth {
@@ -2732,10 +2733,11 @@ impl CacheAwarePolicy {
         }
         let take = cap.map_or(tied, |limit| limit.min(tied));
         group.reserve(take);
-        if take < tied {
-            if take == 0 {
-                return;
+        if take == tied {
+            for &(id, _) in &overlap[..tied] {
+                Self::push_holder(workers, table, id, depth, info, group);
             }
+        } else if take > 0 {
             let mut rng = make_rng();
             let mut index = 0;
             while group.len() < take && index < tied {
@@ -2744,11 +2746,8 @@ impl CacheAwarePolicy {
                 Self::push_holder(workers, table, overlap[index].0, depth, info, group);
                 index += 1;
             }
-            return;
         }
-        for &(id, _) in &overlap[..take] {
-            Self::push_holder(workers, table, id, depth, info, group);
-        }
+        tied
     }
 
     #[inline(always)]
@@ -2756,7 +2755,7 @@ impl CacheAwarePolicy {
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
         id: u32,
-        depth: u32,
+        score: u32,
         info: &SelectWorkerInfo,
         group: &mut Vec<OverlapCandidate>,
     ) {
@@ -2768,8 +2767,8 @@ impl CacheAwarePolicy {
         }
         group.push(OverlapCandidate {
             idx,
-            raw_score: f64::from(depth),
-            effective_score: f64::from(depth),
+            raw_score: f64::from(score),
+            effective_score: f64::from(score),
             group_cap: None,
         });
     }
@@ -2802,18 +2801,7 @@ impl CacheAwarePolicy {
             if score == 0 {
                 continue;
             }
-            let Some(idx) = table.candidate(id, workers) else {
-                continue;
-            };
-            if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
-                continue;
-            }
-            candidates.push(OverlapCandidate {
-                idx,
-                raw_score: f64::from(score),
-                effective_score: f64::from(score),
-                group_cap: None,
-            });
+            Self::push_holder(workers, table, id, score, info, candidates);
         }
         if let Some(cap) = cap {
             if candidates.len() > cap {

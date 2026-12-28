@@ -5774,9 +5774,10 @@ fn positions_that_do_not_match_their_workers_lose_the_holder_and_are_counted() {
         "the queued worker at candidate 0 is not the holder"
     );
     assert_eq!(policy.named_tables.load().len(), 1);
-    assert!(
-        policy.misplaced.load(Ordering::Relaxed) >= 1,
-        "the lost holder is counted"
+    assert_eq!(
+        policy.misplaced.load(Ordering::Relaxed),
+        1,
+        "the lost holder is read and counted once"
     );
     policy.named_table(&list, &indexer, liveness::now_ms() + POOL_TABLE_REFRESH_MS);
     assert_eq!(policy.misplaced.load(Ordering::Relaxed), 0);
@@ -8370,6 +8371,28 @@ fn holders_at_draws_full_cap_from_eligible_ties_in_partial_pool() {
 }
 
 #[test]
+fn top_group_draw_leaves_out_shallower_holders_when_too_few_ties_are_in_the_pool() {
+    let info = SelectWorkerInfo::default();
+    // 32 of 128 holders tie at depth 8 (i % 4 == 0); the pool has 5 of them and 15 at depth 4.
+    let fix = setup_lookup_fixture(128, 128, false);
+    let pool: Vec<Arc<dyn Worker>> = fix.workers[..20].to_vec();
+    let table = PoolTable::Workers(Arc::new(WorkersTable::build(&pool, &fix.indexer, 1_000)));
+    for _ in 0..50 {
+        let out = CacheAwarePolicy::overlap_holders(
+            &pool,
+            &fix.hashes,
+            &table,
+            &fix.indexer,
+            4,
+            Gather::TopGroup { cap: Some(8) },
+            &info,
+        );
+        let got: Vec<(usize, f64)> = out.iter().map(|c| (c.idx, c.raw_score)).collect();
+        assert_eq!(got, [(0, 8.0), (4, 8.0), (8, 8.0), (12, 8.0), (16, 8.0)]);
+    }
+}
+
+#[test]
 fn holders_at_draw_is_uniform_deterministic_and_zero_alloc_on_partial_pool() {
     use rand::{rngs::StdRng, SeedableRng};
     use smg_external_router::metrics::handles::force_on_this_thread;
@@ -8429,8 +8452,10 @@ fn holders_at_draw_is_uniform_deterministic_and_zero_alloc_on_partial_pool() {
             counts[c.idx] += 1;
         }
     }
-    let expected = (draws * 8) as f64 / 20.0; // 8,000.0
+    let expected = (draws * 8) as f64 / 20.0;
     let p = 8.0 / 20.0;
+    // Every draw picks 8, so the 20 counts have a fixed sum. The 19/20 factor corrects for it and
+    // leaves a chi-square with 19 degrees of freedom.
     let chi2: f64 = (19.0 / 20.0)
         * counts
             .iter()
@@ -8444,7 +8469,9 @@ fn holders_at_draw_is_uniform_deterministic_and_zero_alloc_on_partial_pool() {
         "non-uniform partial-pool draw: chi2={chi2:.2}, counts={counts:?}"
     );
     assert!(
-        counts.iter().all(|&c| (7_600..=8_400).contains(&c)),
+        counts
+            .iter()
+            .all(|&c| (c as f64 - expected).abs() <= 0.05 * expected),
         "count out of +/-5% band: {counts:?}"
     );
 

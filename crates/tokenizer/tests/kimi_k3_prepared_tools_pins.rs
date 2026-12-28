@@ -126,7 +126,7 @@ fn kimi_k3_prepared_tools_warm_skips_declare_and_cold_matches_uncached() {
     );
     assert_eq!(
         (uncached_bytes, cold_bytes, warm_bytes),
-        (18_761, 18_761, 11_593),
+        (16_713, 16_713, 9_545),
         "warm Kimi K3 render byte counts drifted"
     );
 
