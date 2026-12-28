@@ -52,7 +52,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    config::{validation::validate_http2_connection_window, ConfigError, RouterConfig},
+    config::{ConfigError, RouterConfig},
     gateway_api::{
         config::DEFAULT_LEASE_NAME_PREFIX,
         dispatcher::{
@@ -640,7 +640,7 @@ impl GatewayApiRuntime {
         shutdown: CancellationToken,
         #[cfg(test)] on_targets_published: Option<TargetPublishObserver>,
     ) -> Result<Self, GatewayApiRuntimeError> {
-        validate_http2_connection_window(options.listener_config.http2_connection_window_bytes)?;
+        options.listener_config.validate()?;
         let initial_state = snapshot.load_full();
         let (_, initial_scoped) = plan_listeners(
             &initial_state,

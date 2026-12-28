@@ -510,10 +510,8 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(None);
-    http_builder
-        .http2()
-        .timer(TokioTimer::new())
-        .initial_connection_window_size(http2_connection_window_bytes);
+    http_builder.http2().timer(TokioTimer::new());
+    super::configure_http2_window(&mut http_builder, http2_connection_window_bytes);
 
     let mut connections: JoinSet<()> = JoinSet::new();
     let exit_signal = loop {
@@ -961,4 +959,4 @@ pub(crate) fn warn_if_private_key_is_shared(path: &Path, flag: &str) {
 
 #[cfg(test)]
 #[path = "../../tests/unit/server/tls/tests.rs"]
-mod tests;
+pub(crate) mod tests;

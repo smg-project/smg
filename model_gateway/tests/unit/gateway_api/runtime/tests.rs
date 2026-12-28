@@ -1656,23 +1656,12 @@ async fn in_process_runtime_binds_ephemeral_listener_serves_service_and_pool_and
 
 /// Standalone callers can supply listener settings without going through RouterConfig.
 #[tokio::test]
-async fn invalid_http2_connection_window_fails_before_binding() {
+async fn invalid_http2_connection_window_prevents_runtime_startup() {
     for bytes in [65_534, 2_147_483_648] {
         let listener_config = ListenerSetConfig {
             http2_connection_window_bytes: Some(bytes),
             ..ListenerSetConfig::default()
         };
-        let manager = ListenerManager::new(Router::new(), listener_config.clone());
-        let binding = ListenerBinding {
-            port: 0,
-            protocol: ListenerProtocol::Http,
-        };
-        assert!(matches!(
-            manager.reconcile(vec![binding]).await,
-            Err(ListenerError::Config(_))
-        ));
-        assert!(manager.active_addr(0).await.is_none());
-
         let result = GatewayApiRuntime::start_with_snapshot(
             snapshot_channel().1,
             Arc::new(EndpointSliceStore::new()),
@@ -1684,9 +1673,11 @@ async fn invalid_http2_connection_window_fails_before_binding() {
             },
             CancellationToken::new(),
         );
-        assert!(
-            matches!(result, Err(GatewayApiRuntimeError::Config(ConfigError::InvalidValue { field, .. })) if field == "http2_connection_window_bytes")
-        );
+        let Err(GatewayApiRuntimeError::Config(ConfigError::InvalidValue { field, .. })) = result
+        else {
+            panic!("expected a configuration error for {bytes}");
+        };
+        assert_eq!(field, "http2_connection_window_bytes");
     }
 }
 

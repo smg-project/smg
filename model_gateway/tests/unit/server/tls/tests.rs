@@ -1045,120 +1045,101 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
     server_handle.shutdown();
 }
 
-/// A connection starts with 65,535 bytes. Only a stream-zero WINDOW_UPDATE adds to it.
-fn http2_connection_window(mut io: impl Read + Write) -> u32 {
+/// The peer advertises stream credit in SETTINGS and connection credit in a stream-zero WINDOW_UPDATE.
+fn read_http2_windows(mut io: impl Read + Write) -> (u32, u32) {
     io.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
         .unwrap();
+    let mut stream = 65_535;
     loop {
         let mut header = [0; 9];
         io.read_exact(&mut header).unwrap();
+        assert_eq!(&header[5..], &[0; 4]);
         let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
         let mut payload = vec![0; len as usize];
         io.read_exact(&mut payload).unwrap();
         if header[3] == 0x08 {
-            assert_eq!(&header[5..], &[0; 4]);
-            return 65_535 + u32::from_be_bytes(payload.try_into().unwrap());
+            return (
+                65_535 + u32::from_be_bytes(payload.try_into().unwrap()),
+                stream,
+            );
         }
         assert_eq!(header[3], 0x04, "expected SETTINGS before WINDOW_UPDATE");
+        let (settings, remainder) = payload.as_chunks::<6>();
+        assert!(remainder.is_empty());
+        for setting in settings {
+            if setting[..2] == [0, 4] {
+                stream = u32::from_be_bytes(setting[2..].try_into().unwrap());
+            }
+        }
     }
 }
 
-/// Exercise both production builders with prior knowledge and TLS ALPN.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http2_connection_window_on_http_and_https() {
+/// Probe a live listener over cleartext or TLS with ALPN without blocking its Tokio worker.
+pub(crate) async fn assert_http2_windows(addr: SocketAddr, ca: Option<X509>, bytes: Option<u32>) {
+    let windows = task::spawn_blocking(move || {
+        let timeout = Duration::from_secs(3);
+        let tcp = TcpStream::connect_timeout(&addr, timeout).unwrap();
+        tcp.set_read_timeout(Some(timeout)).unwrap();
+        tcp.set_write_timeout(Some(timeout)).unwrap();
+        let Some(ca) = ca else {
+            return read_http2_windows(tcp);
+        };
+        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+        connector.cert_store_mut().add_cert(ca).unwrap();
+        connector.set_alpn_protos(b"\x02h2").unwrap();
+        let stream = connector.build().connect("localhost", tcp).unwrap();
+        assert_eq!(
+            stream.ssl().selected_alpn_protocol(),
+            Some(b"h2".as_slice())
+        );
+        read_http2_windows(stream)
+    })
+    .await
+    .unwrap();
+    const MIB: u32 = 1024 * 1024;
+    assert_eq!(windows, (bytes.unwrap_or(MIB), MIB), "listener {addr}");
+}
+
+/// A separate admin listener always uses Hyper's defaults.
+#[tokio::test]
+async fn http2_connection_window_only_affects_the_data_listener() {
     use crate::server::{bind_listeners, serve_listeners, GatewayApps, ListenerServeMode};
 
     let ca = TestPki::new("test-ca");
     let cert = ca.issue_server("localhost");
-    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
-    connector.cert_store_mut().add_cert(ca.ca_cert).unwrap();
-    connector.set_alpn_protos(b"\x02h2").unwrap();
-    let connector = connector.build();
-    for override_bytes in [None, Some(8 * 1024 * 1024)] {
+    let addr = "127.0.0.1:0".parse().unwrap();
+    for bytes in [None, Some(8 * 1024 * 1024)] {
         for tls in [false, true] {
             let config = RouterConfig {
-                http2_connection_window_bytes: override_bytes,
+                http2_connection_window_bytes: bytes,
                 server_cert: tls.then(|| cert.cert_pem.clone()),
                 server_key: tls.then(|| cert.key_pem.clone()),
                 ..RouterConfig::default()
             };
-            let listeners = bind_listeners("127.0.0.1:0".parse().unwrap(), None).unwrap();
-            let addr = listeners.data.local_addr().unwrap();
+            let listeners = bind_listeners(addr, Some(addr)).unwrap();
+            let data_addr = listeners.data.local_addr().unwrap();
+            let admin_addr = listeners.admin.as_ref().unwrap().local_addr().unwrap();
+            let state = build_rustls_config_from_router(&config).unwrap();
             let handle = HttpsListenerHandle::new();
-            let mode = match build_rustls_config_from_router(&config).unwrap() {
+            let mode = || match &state {
                 Some(state) => ListenerServeMode::Https {
-                    tls_state: state.listener,
+                    tls_state: state.listener.clone(),
                     handle: handle.clone(),
                 },
                 None => ListenerServeMode::Http(Default::default()),
             };
             let apps = GatewayApps {
                 data: Router::new(),
-                admin: None,
+                admin: Some(Router::new()),
             };
-            let (server, _) = serve_listeners(
-                listeners,
-                apps,
-                mode,
-                ListenerServeMode::Http(Default::default()),
-                &config,
-            )
-            .unwrap();
+            let (data, admin) = serve_listeners(listeners, apps, mode(), mode(), &config).unwrap();
             let mut tasks = JoinSet::new();
-            tasks.spawn(server);
-            let check_window = |addr: SocketAddr| {
-                let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
-                tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                let window = if tls {
-                    let stream = connector.connect("localhost", tcp).unwrap();
-                    assert_eq!(
-                        stream.ssl().selected_alpn_protocol(),
-                        Some(b"h2".as_slice())
-                    );
-                    http2_connection_window(stream)
-                } else {
-                    http2_connection_window(tcp)
-                };
-                assert_eq!(
-                    window,
-                    override_bytes.unwrap_or(1024 * 1024),
-                    "TLS enabled: {tls}"
-                );
-            };
-            check_window(addr);
+            tasks.spawn(data);
+            tasks.spawn(admin);
+            let root = tls.then(|| ca.ca_cert.clone());
+            assert_http2_windows(data_addr, root.clone(), bytes).await;
+            assert_http2_windows(admin_addr, root, None).await;
             tasks.shutdown().await;
-
-            #[cfg(feature = "gateway-api")]
-            {
-                use crate::gateway_api::listeners::{
-                    ListenerBinding, ListenerManager, ListenerProtocol, ListenerSetConfig,
-                    PemKeyPair, SniTableConfig,
-                };
-
-                let settings = ListenerSetConfig {
-                    http2_connection_window_bytes: override_bytes,
-                    bind_ip: addr.ip(),
-                    ..ListenerSetConfig::default()
-                };
-                let manager = ListenerManager::new(Router::new(), settings);
-                let protocol = if tls {
-                    ListenerProtocol::Https(SniTableConfig {
-                        default: Some(PemKeyPair {
-                            cert_pem: cert.cert_pem.clone(),
-                            key_pem: cert.key_pem.clone(),
-                        }),
-                        ..SniTableConfig::default()
-                    })
-                } else {
-                    ListenerProtocol::Http
-                };
-                manager
-                    .reconcile(vec![ListenerBinding { port: 0, protocol }])
-                    .await
-                    .unwrap();
-                check_window(manager.active_addr(0).await.unwrap());
-                manager.shutdown_all().await;
-            }
         }
     }
 }

@@ -27,7 +27,7 @@ use axum::{
 use axum_server::{
     accept::{Accept, NoDelayAcceptor},
     tls::TlsInfo,
-    tls_rustls::RustlsConfig,
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
     Handle,
 };
 use bytes::Bytes;
@@ -57,11 +57,12 @@ use tracing::{info, warn};
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
 use crate::{
-    config::validation::validate_http2_connection_window,
+    config::{validation::validate_http2_connection_window, ConfigError, ConfigResult},
     server::{
+        configure_http2_window,
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
-        install_crypto_provider,
+        http_acceptor, install_crypto_provider, Serving,
     },
 };
 
@@ -69,7 +70,7 @@ use crate::{
 #[derive(Debug, Error)]
 pub enum ListenerError {
     #[error(transparent)]
-    Config(crate::config::ConfigError),
+    Config(ConfigError),
     #[error("certificate PEM contains no certificates")]
     EmptyCertificateChain,
     #[error("invalid certificate PEM: {0}")]
@@ -823,11 +824,19 @@ pub struct ListenerSetConfig {
     pub bind_ip: IpAddr,
     pub graceful_shutdown_timeout: Duration,
     pub connection_timeouts: ConnectionTimeouts,
-    /// Initial receive credit shared by all HTTP/2 streams on each connection.
+    /// Receive window shared by all HTTP/2 streams on a connection (65535..=2147483647 bytes).
+    /// `None` keeps Hyper's default.
     pub http2_connection_window_bytes: Option<u32>,
     /// Per-listener concurrent connection bound (`0` = unbounded).
     pub max_connections: usize,
     pub alpn_protocols: Vec<Vec<u8>>,
+}
+
+impl ListenerSetConfig {
+    /// Standalone listeners can start without a router configuration.
+    pub(super) fn validate(&self) -> ConfigResult<()> {
+        validate_http2_connection_window(self.http2_connection_window_bytes)
+    }
 }
 
 impl Default for ListenerSetConfig {
@@ -1032,11 +1041,10 @@ impl ListenerManager {
         }
     }
 
-    /// Binds, rebinds and drains listeners until the running set matches `desired`; an error when a
-    /// binding is invalid or its port cannot be bound.
+    /// Binds, rebinds and drains listeners to match `desired`. Returns an error for invalid
+    /// listener settings, invalid bindings or ports that cannot be bound.
     pub async fn reconcile(&self, desired: Vec<ListenerBinding>) -> Result<(), ListenerError> {
-        validate_http2_connection_window(self.config.http2_connection_window_bytes)
-            .map_err(ListenerError::Config)?;
+        self.config.validate().map_err(ListenerError::Config)?;
         let ReconcilePlan {
             prepared,
             seen_ports,
@@ -1376,40 +1384,27 @@ impl ListenerManager {
         let timeouts = self.config.connection_timeouts;
         let max_connections = self.config.max_connections;
 
-        let (https, join_handle) = match proto {
+        let mut server = axum_server::from_tcp(std_listener)
+            .map_err(|source| ListenerError::ServerSetup {
+                addr: local_addr,
+                source,
+            })?
+            .handle(handle.clone());
+        configure_http2_window(
+            server.http_builder(),
+            self.config.http2_connection_window_bytes,
+        );
+        let (https, serve): (_, Serving) = match proto {
             PreparedProtocol::Http => {
-                let mut server = axum_server::from_tcp(std_listener).map_err(|source| {
-                    ListenerError::ServerSetup {
-                        addr: local_addr,
-                        source,
-                    }
-                })?;
                 let acceptor = ConnectionLimitAcceptor::new(
-                    ConnectionTimeoutAcceptor::new(NoDelayAcceptor::new(), timeouts),
+                    http_acceptor(timeouts),
                     BoundedListener::GatewayApi,
                     max_connections,
                 );
-                server
-                    .http_builder()
-                    .http2()
-                    .initial_connection_window_size(self.config.http2_connection_window_bytes);
-                let serve_handle = handle.clone();
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "ListenerManager owns the JoinHandle and drains and awaits every listener on removal or shutdown"
-                )]
-                let task = tokio::spawn(async move {
-                    let _done = SignalOnDrop(done_tx);
-                    if let Err(err) = server
-                        .acceptor(acceptor)
-                        .handle(serve_handle)
-                        .serve(make_service)
-                        .await
-                    {
-                        warn!(%local_addr, error = %err, "dynamic HTTP listener exited with error");
-                    }
-                });
-                (None, task)
+                (
+                    None,
+                    Box::pin(server.acceptor(acceptor).serve(make_service)),
+                )
             }
             PreparedProtocol::Https {
                 table,
@@ -1425,54 +1420,36 @@ impl ListenerManager {
                     verifier,
                 )?;
                 let rustls_cfg = RustlsConfig::from_config(server_cfg);
-                let mut server = axum_server::from_tcp_rustls(std_listener, rustls_cfg.clone())
-                    .map_err(|source| ListenerError::ServerSetup {
-                        addr: local_addr,
-                        source,
-                    })?;
-                server
-                    .http_builder()
-                    .http2()
-                    .initial_connection_window_size(self.config.http2_connection_window_bytes);
-                let serve_handle = handle.clone();
-                let acceptor_validation = Arc::clone(&active_client_validation);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "ListenerManager owns the JoinHandle and drains and awaits every listener on removal or shutdown"
-                )]
-                let task = tokio::spawn(async move {
-                    let _done = SignalOnDrop(done_tx);
-                    if let Err(err) = server
-                        .map(|acceptor| {
-                            ConnectionLimitAcceptor::new(
-                                ConnectionTimeoutAcceptor::new(
-                                    acceptor.acceptor(ClientCertAcceptor::new(
-                                        NoDelayAcceptor::new(),
-                                        acceptor_validation,
-                                    )),
-                                    timeouts,
-                                ),
-                                BoundedListener::GatewayApi,
-                                max_connections,
-                            )
-                        })
-                        .handle(serve_handle)
-                        .serve(make_service)
-                        .await
-                    {
-                        warn!(%local_addr, error = %err, "dynamic HTTPS listener exited with error");
-                    }
-                });
+                let tls =
+                    RustlsAcceptor::new(rustls_cfg.clone()).acceptor(ClientCertAcceptor::new(
+                        NoDelayAcceptor::new(),
+                        Arc::clone(&active_client_validation),
+                    ));
+                let acceptor = ConnectionLimitAcceptor::new(
+                    ConnectionTimeoutAcceptor::new(tls, timeouts),
+                    BoundedListener::GatewayApi,
+                    max_connections,
+                );
                 (
                     Some(ActiveHttpsState {
                         resolver,
                         rustls_cfg,
                         active_client_validation,
                     }),
-                    task,
+                    Box::pin(server.acceptor(acceptor).serve(make_service)),
                 )
             }
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "ListenerManager drains and awaits every listener on removal or shutdown"
+        )]
+        let join_handle = tokio::spawn(async move {
+            let _done = SignalOnDrop(done_tx);
+            if let Err(err) = serve.await {
+                warn!(%local_addr, tls = is_tls, error = %err, "dynamic Gateway API listener exited with error");
+            }
+        });
 
         let bind_generation = self.next_bind_generation.fetch_add(1, Ordering::Relaxed);
         info!(
