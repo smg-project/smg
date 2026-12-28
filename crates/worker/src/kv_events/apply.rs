@@ -137,16 +137,7 @@ pub fn apply_events<I: BlockIndex>(
         main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
     }
     if hybrid && worker_blocks.groups.is_none() {
-        let indexed = worker_blocks.blocks.len();
-        if indexed > 0 {
-            worker_blocks.counters.group_view_late += 1;
-            warn!(
-                worker_id,
-                indexed,
-                "KV cache group view created after the worker's main blocks were indexed; its rule stays off until the worker's next clear or a restart leaves the view complete"
-            );
-        }
-        worker_blocks.view(indexer, worker_id).created_over(indexed);
+        worker_blocks.view(indexer, worker_id);
     }
     let mut deferred = Vec::new();
     for event in events {
@@ -192,7 +183,9 @@ pub fn apply_batch_measured<I: BlockIndex>(
             _ => {}
         }
     }
+    worker_blocks.note_publisher(batch.publisher_incarnation);
     apply_events(&batch.events, worker_id, indexer, worker_blocks);
+    worker_blocks.note_taken(batch.publisher_incarnation, &counters_before);
     let took = started.elapsed();
     record_not_indexed(worker_url, &worker_blocks.counters, &counters_before);
     let lag = if batch.snapshot.is_some() || batch.replayed {
@@ -443,8 +436,8 @@ fn apply_group_removed<H: HeldBlocks>(
         worker_blocks.counters.untracked_tier += 1;
         return;
     }
-    worker_blocks.counters.group_removals += 1;
     if let Some(view) = &worker_blocks.groups {
+        worker_blocks.counters.group_removals += 1;
         let hashes: Vec<SequenceHash> = removed
             .block_hashes
             .iter()
@@ -755,6 +748,8 @@ pub struct GroupsShown {
     non_main_groups: u64,
     /// Kept across clears, like the groups, so a snapshot replay reads as the stream did.
     main_shown: bool,
+    /// An emptied index ended a signal, and no main group was shown since.
+    ended_signal: bool,
     main_signal_groups: u64,
     main_signal_first: u32,
     overflow: Option<Box<OverflowGroups>>,
@@ -781,6 +776,7 @@ impl GroupsShown {
         match (kind, group_idx) {
             (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) => {
                 self.main_shown = true;
+                self.ended_signal = false;
                 if let Some(group) = group {
                     self.unshow_group(group);
                 }
@@ -795,11 +791,17 @@ impl GroupsShown {
                 Admission::Group(group)
             }
             (Some(_), None) => Admission::GroupNameless,
-            (None, Some(group)) => match (self.is_main_signal(group), self.knows_group(group)) {
-                (true, true) => Admission::MainAndGroup(group),
-                (false, true) => Admission::Group(group),
-                _ => Admission::Main,
-            },
+            (None, Some(group)) => {
+                let known = self.knows_group(group);
+                if known && tokenful && self.ended_signal {
+                    self.main_signal(group);
+                }
+                match (self.is_main_signal(group), known) {
+                    (true, true) => Admission::MainAndGroup(group),
+                    (false, true) => Admission::Group(group),
+                    _ => Admission::Main,
+                }
+            }
             (None, None) => Admission::Main,
         }
     }
@@ -813,6 +815,11 @@ impl GroupsShown {
                 .as_deref()
                 .is_some_and(|ov| ov.non_main.contains(&group))
         }
+    }
+
+    fn knows_any_group(&self) -> bool {
+        let overflow = self.overflow.as_deref();
+        self.non_main_groups != 0 || overflow.is_some_and(|ov| !ov.non_main.is_empty())
     }
 
     fn show_group(&mut self, group: u32) {
@@ -881,7 +888,11 @@ impl GroupsShown {
             (Some(kind), Some(_)) => {
                 !MAIN_ATTENTION_KINDS.contains(&kind) && (self.main_shown || !tokenful(stored))
             }
-            (None, Some(group)) => self.knows_group(group) && !self.is_main_signal(group),
+            (None, Some(group)) => {
+                self.knows_group(group)
+                    && !self.is_main_signal(group)
+                    && (self.main_shown || !tokenful(stored))
+            }
             _ => false,
         }
     }
@@ -892,6 +903,14 @@ impl GroupsShown {
             return None;
         }
         self.main_shown = true;
+        let signal = self.end_main_signal();
+        self.ended_signal = false;
+        signal
+    }
+
+    /// The signal's groups stay known as window groups: a removal in one no longer reaches the
+    /// index, and until a main group is shown a store with tokens makes it the signal again.
+    fn end_main_signal(&mut self) -> Option<(u32, usize)> {
         let overflow_count = self
             .overflow
             .as_deref()
@@ -900,6 +919,7 @@ impl GroupsShown {
         if count == 0 {
             return None;
         }
+        self.ended_signal = true;
         self.non_main_groups |= std::mem::take(&mut self.main_signal_groups);
         if let Some(ov) = self.overflow.as_deref_mut() {
             ov.non_main.extend(ov.main_signal.drain());
@@ -926,10 +946,8 @@ impl GroupsShown {
                     (None, Some(_)) => false,
                 };
                 if main && !self.main_shown {
-                    if let Some(signal) = self.main_group_shown() {
-                        restarted = Some(signal);
-                        hybrid = true;
-                    }
+                    restarted = self.main_group_shown();
+                    hybrid = self.knows_any_group();
                 }
             }
         }
@@ -946,15 +964,37 @@ impl GroupsShown {
                     }
                     if self.main_shown || !tokenful(stored) {
                         self.show_group(group);
-                        hybrid = true;
                     } else {
                         self.main_signal(group);
                     }
+                }
+                if self.is_group_store(stored) {
+                    hybrid = true;
                 }
             }
         }
         (restarted, hybrid)
     }
+}
+
+/// Whose batches a state took, by their nonzero publisher incarnations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Publishers {
+    #[default]
+    Unknown,
+    One(u64),
+    /// Ranks with publishers of their own: one's restart leaves the others' groups true.
+    Several,
+}
+
+/// The most that a batch taken since the index was last emptied says of its publisher.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum TakenSince {
+    #[default]
+    Nothing,
+    /// Only where it left a block or a window group's copy, which rest on the groups.
+    Unstamped,
+    Stamped,
 }
 
 /// The engines do not deduplicate physical blocks, so copies are counted per tier and a removal
@@ -966,6 +1006,8 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     copies: HashMap<SequenceHash, Copies>,
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
+    publishers: Publishers,
+    taken: TakenSince,
     /// 0 until a store names a width.
     block_of_record: i32,
     /// A narrower width after a clear is logged, since the model-level size that chunks requests
@@ -987,8 +1029,44 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             view.clear();
         }
         self.copies.clear();
+        self.shown.end_main_signal();
+        self.taken = TakenSince::Nothing;
         self.record_before_clear = self.block_of_record;
         self.block_of_record = 0;
+    }
+
+    /// A new publisher may give a group index another kind, so its first batch on an emptied index
+    /// forgets the groups; over blocks already taken they stay, since those blocks rest on them.
+    fn note_publisher(&mut self, incarnation: u64) {
+        if incarnation == 0 || self.publishers == Publishers::One(incarnation) {
+            return;
+        }
+        let before = std::mem::replace(&mut self.publishers, Publishers::One(incarnation));
+        match (before, self.taken) {
+            (Publishers::One(_), TakenSince::Nothing) => {
+                self.shown = GroupsShown::default();
+                if let Some(view) = &self.groups {
+                    for group in view.groups() {
+                        view.learn(group.index, Some(GroupKind::Main), 0);
+                    }
+                }
+            }
+            (Publishers::One(_), TakenSince::Stamped) | (Publishers::Several, _) => {
+                self.publishers = Publishers::Several;
+            }
+            _ => {}
+        }
+    }
+
+    fn note_taken(&mut self, incarnation: u64, before: &WorkerIndexCounters) {
+        let taken = if incarnation != 0 {
+            TakenSince::Stamped
+        } else if self.blocks.len() > 0 || self.counters.group_stores > before.group_stores {
+            TakenSince::Unstamped
+        } else {
+            TakenSince::Nothing
+        };
+        self.taken = self.taken.max(taken);
     }
 
     /// Runs [`Self::index_emptied`] and takes the worker's group view anew from `indexer`, which
@@ -1064,7 +1142,22 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
     }
 
     fn view<I: BlockIndex<Held = H>>(&mut self, indexer: &I, worker_id: u32) -> Arc<WorkerGroups> {
-        Arc::clone(self.groups.get_or_insert_with(|| indexer.groups(worker_id)))
+        if let Some(view) = &self.groups {
+            return Arc::clone(view);
+        }
+        let view = indexer.groups(worker_id);
+        let indexed = self.blocks.len();
+        if indexed > 0 {
+            self.counters.group_view_late += 1;
+            warn!(
+                worker_id,
+                indexed,
+                "KV cache group view created after the worker's main blocks were indexed; its rule stays off until the worker's next clear or a restart leaves the view complete"
+            );
+            view.created_over(indexed);
+        }
+        self.groups = Some(Arc::clone(&view));
+        view
     }
 
     fn sub_block(&mut self, worker_id: u32, blocks: &[KvBlock]) -> bool {
@@ -1173,5 +1266,8 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
     }
 }
 
+#[cfg(test)]
+#[path = "apply/tests/groups_shown_resync.rs"]
+mod groups_shown_resync;
 #[cfg(test)]
 mod tests;
