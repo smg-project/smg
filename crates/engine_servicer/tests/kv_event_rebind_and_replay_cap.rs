@@ -132,8 +132,9 @@ impl Publisher {
         for sequence in replies {
             let payload = self.payloads.get(sequence as usize).map_or(&[][..], |p| p);
             let reply = message([identity, b"", &sequence.to_be_bytes(), payload]);
-            // The relay hangs up once it has what it asked for, so a later send may fail.
-            let _ = self.replay.send(reply).await;
+            // One thread, so the relay cannot hang up before its whole answer is queued.
+            let sent = self.replay.send(reply).await;
+            sent.expect("the relay is there for every reply");
         }
     }
 }
@@ -268,7 +269,7 @@ async fn a_replay_ends_at_its_64th_page_and_live_batches_go_on() {
         let asked: Vec<u64> = (0..=MAX_REPLAY_PAGES).collect();
         assert_eq!(
             publisher.asked_from, asked,
-            "the start replay, then each page"
+            "the start replay, then each page, {lost} lost"
         );
 
         let replayed = (1..=MAX_REPLAY_PAGES).map(|sequence| (sequence, true));
