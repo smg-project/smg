@@ -2492,7 +2492,7 @@ def test_mooncake_staging_pool_aclose_retains_slab_until_deregister_or_exit(monk
     del enc_d, pool_d
 
 
-def test_mooncake_staging_pool_close_retains_slab_until_deregister_or_exit(monkeypatch):
+def test_mooncake_staging_pool_close_retains_slab_until_deregister_or_exit(monkeypatch, caplog):
     """Non-blocking close() pins unreleased slabs across GC and unpins once leases finish."""
     # 1. Never-ready orphan + close() retains slab across encoder+pool GC.
     never_ready = {"done": False}
@@ -2548,7 +2548,9 @@ def test_mooncake_staging_pool_close_retains_slab_until_deregister_or_exit(monke
     assert slab_ref2() is None
     del mm2, enc2, pool2
 
-    # 3. Raising event.query lookup during close() still retains the registered slab across GC.
+    # 3. Persistently raising event.query descriptor in a live pool routes through bounded
+    #    retries and quarantine without blocking free-slot allocations; unexpected drain errors
+    #    during close() still propagate while retaining the registered slab across GC.
     class _BrokenQueryEvent:
         def record(self, _stream=None):
             return None
@@ -2575,7 +2577,7 @@ def test_mooncake_staging_pool_close_retains_slab_until_deregister_or_exit(monke
         get_device_module=lambda kind: cuda_mod3 if kind == "cuda" else SimpleNamespace(),
     )
     monkeypatch.setitem(sys.modules, "torch", fake_torch3)
-    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 256)
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 512)
     engine3 = _FakeMooncakeEngine()
     enc3 = _make_fake_encoder(engine3, device="cuda:0")
     enc3._stage_embedding_batch = lambda batch: batch
@@ -2588,26 +2590,74 @@ def test_mooncake_staging_pool_close_retains_slab_until_deregister_or_exit(monke
     base3 = pool3.base
     slab_ref3 = weakref.ref(pool3._buffer)
     pool_ref3 = weakref.ref(pool3)
-    # Queue deferred release without running _drain_deferred_nonblocking under GC.
     with pool3._lock:
         del mm3
         gc.collect()
     try:
-        with pytest.raises(RuntimeError, match="injected event.query descriptor failure"):
-            pool3.close()
+        # Four consecutive live allocations on the free slot succeed despite the broken descriptor.
+        for _ in range(4):
+            alloc = pool3.try_alloc(256)
+            assert alloc is not None, "broken event.query descriptor must not block free slots"
+            pool3.release(alloc[2])
+        del alloc
+        pool3.close()
         assert base3 in engine3.registered
         assert any(s is slab_ref3() for s in epd_encoder._PINNED_FAILED_SLABS)
+        caplog.clear()
         del enc3, pool3
         gc.collect()
         assert pool_ref3() is None
         assert slab_ref3() is not None, (
-            "registered slab must survive GC when close() raises during initial drain"
+            "registered slab must survive GC after close() with failing event.query descriptor"
         )
     finally:
         with epd_encoder._PINNED_FAILED_SLABS_LOCK:
             epd_encoder._PINNED_FAILED_SLABS.clear()
     gc.collect()
     assert slab_ref3() is None
+
+    # Unexpected exception during close()'s initial drain propagates while retaining the slab
+    # and preserving the popped _deferred_releases entry for later retry.
+    engine3b, enc3b, pool3b, dev3b = _install_fake_cuda_staging_pool(
+        monkeypatch, ready_flag={"done": True}
+    )
+    src3b = _FakeByteTensor(bytearray(b"E" * 256), 0, 256, dev3b, dtype="f32")
+    mm3b = SimpleNamespace(req_id="close-drain-error", embedding=src3b, _mr_ptr=None)
+    enc3b._register_shared_mr(mm3b, src3b)
+    base3b = pool3b.base
+    slab_ref3b = weakref.ref(pool3b._buffer)
+    pool_ref3b = weakref.ref(pool3b)
+    with pool3b._lock:
+        del mm3b
+        gc.collect()
+    orig_query = epd_staging_pool._query_device_event
+    fail_once = {"left": 2}
+
+    def _boom_query(event):
+        if fail_once["left"] > 0:
+            fail_once["left"] -= 1
+            raise RuntimeError("injected drain failure")
+        return orig_query(event)
+
+    monkeypatch.setattr(epd_staging_pool, "_query_device_event", _boom_query)
+    try:
+        with pytest.raises(RuntimeError, match="injected drain failure"):
+            pool3b.close()
+        assert len(pool3b._deferred_releases) == 1, "popped release must be restored on failure"
+        assert base3b in engine3b.registered
+        assert any(s is slab_ref3b() for s in epd_encoder._PINNED_FAILED_SLABS)
+        # Subsequent close() after recovery drains the preserved entry and deregisters cleanly.
+        pool3b.close()
+        assert engine3b.deregister_calls == [base3b]
+        assert not any(s is slab_ref3b() for s in epd_encoder._PINNED_FAILED_SLABS)
+        del enc3b, pool3b
+        gc.collect()
+        assert pool_ref3b() is None
+        assert slab_ref3b() is None
+    finally:
+        monkeypatch.setattr(epd_staging_pool, "_query_device_event", orig_query)
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            epd_encoder._PINNED_FAILED_SLABS.clear()
 
 
 def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monkeypatch):
@@ -2926,10 +2976,9 @@ def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monke
     assert slab_ref_p() is None
     del enc_p, pool_p
 
-    # 7. Cancelling aclose() on an already-quarantined pool with a cyclic lease and no queued
-    #    releases must not trigger synchronous deregistration on the event loop.
-    cyc_slabs = []
-    monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", cyc_slabs)
+    # 7. Cancelling aclose() when cyclic GC finalizes a lease inside _quarantine_slab() dispatches
+    #    slow engine.deregister() off-loop without stalling cancellation or a concurrent timer;
+    #    an already-quarantined pool with empty queues cancels immediately without dispatch.
     cyc_dereg_done = threading.Event()
 
     class _SlowCycEngine(_FakeMooncakeEngine):
@@ -2940,6 +2989,19 @@ def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monke
             finally:
                 cyc_dereg_done.set()
 
+    class _GCOnIterCancel(list):
+        def __init__(self):
+            super().__init__()
+            self.ran = False
+
+        def __iter__(self):
+            if not self.ran:
+                self.ran = True
+                gc.collect(0)
+            return super().__iter__()
+
+    cyc_slabs = _GCOnIterCancel()
+    monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", cyc_slabs)
     engine_cy, enc_cy, pool_cy, dev_cy = _install_fake_cuda_staging_pool(
         monkeypatch, ready_flag={"done": True}, engine=_SlowCycEngine()
     )
@@ -2948,10 +3010,8 @@ def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monke
     enc_cy._register_shared_mr(mm_cy, src_cy)
     base_cy = pool_cy.base
     slab_ref_cy = weakref.ref(pool_cy._buffer)
-    pool_cy.close()  # pre-quarantines slab while mm_cy is live
-    assert any(s is slab_ref_cy() for s in cyc_slabs)
 
-    async def _cancel_already_quarantined(pool):
+    async def _cancel_with_reentrant_gc(pool):
         nonlocal mm_cy
         task = asyncio.create_task(pool.aclose(timeout=5.0))
         await asyncio.sleep(0.01)
@@ -2960,14 +3020,6 @@ def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monke
         cyc_ref = [mm_cy]
         cyc_ref.append(cyc_ref)
         del mm_cy, cyc_ref
-        # Force a GC collection during quarantine check inside finally to simulate cyclic GC.
-        orig_q = pool._quarantine_if_unreleased
-
-        def _gc_in_finally():
-            gc.collect(0)
-            return orig_q()
-
-        pool._quarantine_if_unreleased = _gc_in_finally
         try:
             t0 = asyncio.get_running_loop().time()
             timer = asyncio.create_task(asyncio.sleep(0.01))
@@ -2982,7 +3034,8 @@ def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monke
             if was_gc_cy:
                 gc.enable()
 
-    c_elapsed, t_elapsed = asyncio.run(_cancel_already_quarantined(pool_cy))
+    c_elapsed, t_elapsed = asyncio.run(_cancel_with_reentrant_gc(pool_cy))
+    assert cyc_slabs.ran
     assert c_elapsed < 0.08, f"cancellation blocked on cyclic GC deregister ({c_elapsed:.3f}s)"
     assert t_elapsed < 0.08, f"event loop timer blocked on cyclic GC deregister ({t_elapsed:.3f}s)"
     assert cyc_dereg_done.wait(timeout=2.0)
@@ -2996,77 +3049,56 @@ def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monke
     assert slab_ref_cy() is None
     del enc_cy, pool_cy
 
-    # 8. Allocation failure during aclose() thread-local setup still retains the registered slab
-    #    via the allocation-free fallback chain across GC.
-    engine_tl, enc_tl, pool_tl, dev_tl = _install_fake_cuda_staging_pool(
-        monkeypatch, ready_flag={"done": False}
-    )
-    src_tl = _FakeByteTensor(bytearray(b"T" * 256), 0, 256, dev_tl, dtype="f32")
-    mm_tl = SimpleNamespace(req_id="tls-oom", embedding=src_tl, _mr_ptr=None)
-    enc_tl._register_shared_mr(mm_tl, src_tl)
-    base_tl = pool_tl.base
-    slab_ref_tl = weakref.ref(pool_tl._buffer)
-    pool_ref_tl = weakref.ref(pool_tl)
-    del mm_tl
-    gc.collect()
-    orig_ensure = epd_staging_pool._ensure_thread_defer_state
-    monkeypatch.setattr(
-        epd_staging_pool,
-        "_ensure_thread_defer_state",
-        lambda: (_ for _ in ()).throw(MemoryError("injected thread-local OOM")),
-    )
-    try:
-        with pytest.raises(MemoryError, match="injected thread-local OOM"):
-            asyncio.run(pool_tl.aclose(timeout=0.02))
-        assert base_tl in engine_tl.registered
-        del enc_tl, pool_tl
-        gc.collect()
-        assert pool_ref_tl() is None
-        assert slab_ref_tl() is not None, (
-            "registered slab must stay alive across GC when aclose() thread-local setup fails"
-        )
-    finally:
-        monkeypatch.setattr(epd_staging_pool, "_ensure_thread_defer_state", orig_ensure)
-        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
-            epd_staging_pool._PINNED_FAILED_SLABS_FALLBACK_HEAD = None
-    gc.collect()
-    assert slab_ref_tl() is None
+    # 8. Two-pool re-entrant GC during _quarantine_slab() records both pools in the intrusive
+    #    deferred-teardown list without losing either claim, and deregisters both after unlock.
+    class _TwoPoolGCList(list):
+        def __init__(self):
+            super().__init__()
+            self.ran = False
 
-    # 9. Failed deferred-teardown handoff (record OOM or Thread.start RuntimeError) releases
-    #    _deregister_started so a subsequent close() deregisters cleanly.
-    handoff_slabs = []
-    monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", handoff_slabs)
-    engine_h1, enc_h1, pool_h1, dev_h1 = _install_fake_cuda_staging_pool(
+        def __iter__(self):
+            if not self.ran:
+                self.ran = True
+                gc.collect(0)
+            return super().__iter__()
+
+    two_slabs = _TwoPoolGCList()
+    monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", two_slabs)
+    eng_a, enc_a, pool_a, dev_a = _install_fake_cuda_staging_pool(
         monkeypatch, ready_flag={"done": True}
     )
-    src_h1 = _FakeByteTensor(bytearray(b"H" * 256), 0, 256, dev_h1, dtype="f32")
-    mm_h1 = SimpleNamespace(req_id="handoff-record-fail", embedding=src_h1, _mr_ptr=None)
-    enc_h1._register_shared_mr(mm_h1, src_h1)
-    base_h1 = pool_h1.base
-    pool_h1.close()
-    assert base_h1 in engine_h1.registered
-    orig_record = epd_staging_pool._record_deferred_teardown
-    monkeypatch.setattr(
-        epd_staging_pool,
-        "_record_deferred_teardown",
-        lambda _p, _b: (_ for _ in ()).throw(MemoryError("injected deferred append OOM")),
+    eng_b, enc_b, pool_b, dev_b = _install_fake_cuda_staging_pool(
+        monkeypatch, ready_flag={"done": True}
     )
-    prev_d = epd_staging_pool._enter_defer_teardown()
+    src_a = _FakeByteTensor(bytearray(b"A" * 256), 0, 256, dev_a, dtype="f32")
+    src_b = _FakeByteTensor(bytearray(b"B" * 256), 0, 256, dev_b, dtype="f32")
+    mm_a = SimpleNamespace(req_id="two-a", embedding=src_a, _mr_ptr=None)
+    mm_b = SimpleNamespace(req_id="two-b", embedding=src_b, _mr_ptr=None)
+    enc_a._register_shared_mr(mm_a, src_a)
+    enc_b._register_shared_mr(mm_b, src_b)
+    base_a, base_b = pool_a.base, pool_b.base
+    with pool_b._lock:
+        pool_b._closing = True
+    was_gc_2 = gc.isenabled()
+    gc.disable()
+    cyc_2 = [mm_a, mm_b]
+    cyc_2.append(cyc_2)
+    del mm_a, mm_b, cyc_2
     try:
-        with pool_h1._lock:
-            del mm_h1
-            gc.collect()
-        with pytest.raises(MemoryError, match="injected deferred append OOM"):
-            pool_h1._drain_deferred_nonblocking()
+        pool_a.close()
     finally:
-        epd_staging_pool._exit_defer_teardown(prev_d)
-        monkeypatch.setattr(epd_staging_pool, "_record_deferred_teardown", orig_record)
-    assert not pool_h1._deregister_started, "failed record must release teardown claim"
-    pool_h1.close()
-    assert engine_h1.deregister_calls == [base_h1]
-    assert len(handoff_slabs) == 0
-    del enc_h1, pool_h1
+        if was_gc_2:
+            gc.enable()
+    assert two_slabs.ran
+    assert eng_a.deregister_calls == [base_a]
+    assert eng_b.deregister_calls == [base_b]
+    assert len(two_slabs) == 0
+    del enc_a, pool_a, enc_b, pool_b
 
+    # 9. Rejected Thread.start() releases teardown claims for retry, whereas an interrupted
+    #    Thread.start() whose worker already started never triggers a duplicate deregistration.
+    handoff_slabs = []
+    monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", handoff_slabs)
     engine_h2, enc_h2, pool_h2, dev_h2 = _install_fake_cuda_staging_pool(
         monkeypatch, ready_flag={"done": True}
     )
@@ -3078,7 +3110,8 @@ def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monke
         pool_h2._closing = True
         pool_h2._inflight.clear()
         claimed_base = pool_h2._check_teardown_locked()
-    assert claimed_base == base_h2 and pool_h2._deregister_started
+    node_h2 = pool_h2._teardown_node
+    node_h2[0], node_h2[1], node_h2[2] = pool_h2, claimed_base, None
 
     class _FailingThread:
         def __init__(self, *a, **k):
@@ -3090,7 +3123,7 @@ def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monke
     orig_thread = epd_staging_pool.threading.Thread
     monkeypatch.setattr(epd_staging_pool.threading, "Thread", _FailingThread)
     try:
-        pool_h2._dispatch_deferred_cleanup_async(((pool_h2, claimed_base),), drain_self=False)
+        pool_h2._dispatch_deferred_cleanup_async(node_h2, drain_self=False)
     finally:
         monkeypatch.setattr(epd_staging_pool.threading, "Thread", orig_thread)
     assert not pool_h2._deregister_started, "failed Thread.start() must release teardown claim"
@@ -3098,68 +3131,45 @@ def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monke
     assert engine_h2.deregister_calls == [base_h2]
     del mm_h2, enc_h2, pool_h2
 
-    # 10. Two transient event.query lookup failures during close() preserve the popped deferred
-    #     release so a subsequent close() after recovery still deregisters cleanly.
-    flaky_state = {"fail_left": 2}
+    # Interrupted Thread.start() after the worker already entered engine.deregister() must NOT
+    # release the claim or allow a second deregistration on subsequent close().
+    worker_in_dereg = threading.Event()
+    allow_worker_dereg = threading.Event()
 
-    class _FlakyQueryLookupEvent:
-        def record(self, _stream=None):
-            return None
+    class _InterruptedDeregEngine(_FakeMooncakeEngine):
+        def deregister(self, ptr):
+            worker_in_dereg.set()
+            assert allow_worker_dereg.wait(timeout=2.0)
+            return super().deregister(ptr)
 
-        def synchronize(self):
-            return None
-
-        @property
-        def query(self):
-            if flaky_state["fail_left"] > 0:
-                flaky_state["fail_left"] -= 1
-                raise RuntimeError("transient event.query descriptor failure")
-            return lambda: True
-
-    cuda_mod_f = SimpleNamespace(
-        Event=_FlakyQueryLookupEvent,
-        current_stream=lambda dev: ("stream", dev),
+    engine_h3, enc_h3, pool_h3, _dev_h3 = _install_fake_cuda_staging_pool(
+        monkeypatch, ready_flag={"done": True}, engine=_InterruptedDeregEngine()
     )
-    fake_torch_f = SimpleNamespace(
-        uint8="uint8",
-        float32="float32",
-        device=_FakeDevice,
-        no_grad=nullcontext,
-        empty=lambda size, dtype="uint8", device="cpu": _FakeByteTensor(
-            bytearray(size), 0, size, _FakeDevice(device), dtype=dtype
-        ),
-        get_device_module=lambda kind: cuda_mod_f if kind == "cuda" else SimpleNamespace(),
-    )
-    monkeypatch.setitem(sys.modules, "torch", fake_torch_f)
-    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 512)
-    engine_f = _FakeMooncakeEngine()
-    enc_f = _make_fake_encoder(engine_f, device="cuda:0")
-    enc_f._stage_embedding_batch = lambda batch: batch
-    pool_f = epd_encoder._install_mooncake_staging_pool(enc_f)
-    assert pool_f is not None
-    dev_f = _FakeDevice("cuda", 0)
-    src_f0 = _FakeByteTensor(bytearray(b"0" * 256), 0, 256, dev_f, dtype="f32")
-    src_f1 = _FakeByteTensor(bytearray(b"1" * 256), 0, 256, dev_f, dtype="f32")
-    mm_f0 = SimpleNamespace(req_id="flaky-0", embedding=src_f0, _mr_ptr=None)
-    mm_f1 = SimpleNamespace(req_id="flaky-1", embedding=src_f1, _mr_ptr=None)
-    enc_f._register_shared_mr(mm_f0, src_f0)
-    enc_f._register_shared_mr(mm_f1, src_f1)
-    base_f = pool_f.base
-    with pool_f._lock:
-        del mm_f0, mm_f1
-        gc.collect()
-    with pytest.raises(RuntimeError, match="transient event.query descriptor failure"):
-        pool_f.close()
-    assert len(pool_f._deferred_releases) == 2, "popped deferred release must not be dropped"
-    pool_f.close()
-    assert engine_f.deregister_calls == [base_f]
-    del enc_f, pool_f
+    base_h3 = pool_h3.base
+    with pool_h3._lock:
+        pool_h3._closing = True
+        claimed_h3 = pool_h3._check_teardown_locked()
+    node_h3 = pool_h3._teardown_node
+    node_h3[0], node_h3[1], node_h3[2] = pool_h3, claimed_h3, None
+    spawned_threads = []
 
-    # 11. _pop_deferred_teardowns() detaches the thread-local list without dropping claims added
-    #     concurrently during pop processing.
-    epd_staging_pool._ensure_thread_defer_state()
-    epd_staging_pool._record_deferred_teardown("pool-a", 1)
-    popped = epd_staging_pool._pop_deferred_teardowns()
-    epd_staging_pool._record_deferred_teardown("pool-b", 2)
-    assert popped == [("pool-a", 1)]
-    assert epd_staging_pool._pop_deferred_teardowns() == [("pool-b", 2)]
+    class _InterruptingThread(orig_thread):
+        def start(self):
+            spawned_threads.append(self)
+            super().start()
+            assert worker_in_dereg.wait(timeout=2.0)
+            raise KeyboardInterrupt("simulated interrupt after worker started")
+
+    monkeypatch.setattr(epd_staging_pool.threading, "Thread", _InterruptingThread)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="simulated interrupt after worker started"):
+            pool_h3._dispatch_deferred_cleanup_async(node_h3, drain_self=False)
+        assert pool_h3._deregister_started, "started worker must retain teardown ownership"
+        pool_h3.close()
+    finally:
+        monkeypatch.setattr(epd_staging_pool.threading, "Thread", orig_thread)
+        allow_worker_dereg.set()
+        for t in spawned_threads:
+            t.join(timeout=2.0)
+    assert engine_h3.deregister_calls == [base_h3], "slab must be deregistered exactly once"
+    del enc_h3, pool_h3
