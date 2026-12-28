@@ -1041,7 +1041,7 @@ fn decode_holds<G: Generation>(
     target: &Target,
 ) -> Option<Arc<dyn Worker>> {
     let row = target.pair?.decode_id;
-    let (decode, at) = current_object_in(objects, lists.decode, row)?;
+    let (decode, at) = current_object_in(objects, lists.decode, row, None)?;
     let list = lists.prefill;
     let prefill = list.cell.place_of(list.workers, prefill)?;
     let found = |link| Found {

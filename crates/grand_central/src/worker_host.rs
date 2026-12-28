@@ -73,13 +73,13 @@ pub use membership_writer::{
 pub use object::object;
 #[cfg(feature = "controller")]
 pub(crate) use object::{dial_address, is_https_url, runtime, wire_number};
-#[cfg(all(test, feature = "follower"))]
-pub(crate) use objects::take_object_lookups;
 #[cfg(feature = "follower")]
 pub(crate) use objects::HeldRows;
 pub use objects::Objects;
 #[cfg(feature = "controller")]
 pub(crate) use objects::RowLent;
+#[cfg(all(test, feature = "follower"))]
+pub(crate) use objects::OBJECT_LOOKUPS;
 #[cfg(all(test, feature = "controller"))]
 pub(crate) use objects::{take_remainders_calls, take_row_lent_reads};
 #[cfg(feature = "controller")]

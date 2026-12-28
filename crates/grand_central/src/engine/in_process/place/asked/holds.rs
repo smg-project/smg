@@ -141,6 +141,15 @@ fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
     object.circuit_breaker.load().open_window_left()
 }
 
+/// Where `list` holds `object`: only at a `known` place, which is compared and not searched for.
+#[inline]
+fn place_in(list: LentList<'_>, object: &Arc<dyn Worker>, known: Option<usize>) -> Option<usize> {
+    match known {
+        Some(at) => Arc::ptr_eq(list.workers.get(at)?, object).then_some(at),
+        None => list.cell.place_of(list.workers, object),
+    }
+}
+
 /// The holder writes the new entry first, so the registry can still list the old row's object under
 /// that id; skip the registry fallback while a row is leaving, while still matching the same row's
 /// previous in-place object.
@@ -148,8 +157,9 @@ fn object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
     row: WorkerId,
+    known: Option<usize>,
 ) -> Option<(Arc<dyn Worker>, usize)> {
-    let place = |object: &Arc<dyn Worker>| list.cell.place_of(list.workers, object);
+    let place = |object: &Arc<dyn Worker>| place_in(list, object, known);
     let own = objects.object_of(row)?;
     if let Some(at) = place(&own) {
         return Some((own, at));
@@ -173,8 +183,9 @@ pub(super) fn current_object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
     row: WorkerId,
+    known: Option<usize>,
 ) -> Option<(Arc<dyn Worker>, usize)> {
-    let place = |object: &Arc<dyn Worker>| list.cell.place_of(list.workers, object);
+    let place = |object: &Arc<dyn Worker>| place_in(list, object, known);
     let own = objects.object_of(row)?;
     let current_own = own
         .as_any()
@@ -212,7 +223,7 @@ pub(super) fn holds<G: Generation>(
         if target.pair.is_some() {
             return None;
         }
-        let (object, place) = object_in(objects, list, target.id)?;
+        let (object, place) = object_in(objects, list, target.id, None)?;
         let sent = sends(found, request, target.id, object.as_ref())
             && on_held_runtime(request, Role::Single, place);
         sent.then_some((index, object, None))
@@ -264,16 +275,14 @@ pub(super) fn pair_holds<G: Generation>(
     let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
     let mut full = [None; MAX_TARGETS];
     let open = pick.targets.iter().enumerate().find_map(|(index, target)| {
-        let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
+        let (prefill, at) = object_in(objects, lists.prefill, target.id, None)?;
         let decode_row = target.pair?.decode_id;
-        let (decode, decode_at) = current_object_in(objects, lists.decode, decode_row)?;
+        let (decode, decode_at) = current_object_in(objects, lists.decode, decode_row, None)?;
         if !opens_without_room(lists, at, decode_at, false) {
             return None;
         }
         if !lists.admission.has_room(decode_at) {
-            if let Some(slot) = full.get_mut(index) {
-                *slot = Some((at, decode_at));
-            }
+            *full.get_mut(index)? = Some((at, decode_at));
             return None;
         }
         let both = sends(prefills, request, target.id, prefill.as_ref())
@@ -311,8 +320,9 @@ fn pair_holds_full<G: Generation>(
         if !waits {
             return None;
         }
-        let (prefill, _) = object_in(objects, lists.prefill, target.id)?;
-        let (decode, _) = current_object_in(objects, lists.decode, target.pair?.decode_id)?;
+        let (prefill, _) = object_in(objects, lists.prefill, target.id, Some(at))?;
+        let decode_row = target.pair?.decode_id;
+        let (decode, _) = current_object_in(objects, lists.decode, decode_row, Some(decode_at))?;
         Some(((index, prefill, Some(decode)), at))
     })
 }
@@ -378,7 +388,7 @@ pub(super) fn encoders_hold<G: Generation>(
     let mut workers = Vec::with_capacity(placed.encoders().len());
     for encoder in placed.encoders() {
         let list = lists.encoders;
-        let (object, place) = object_in(objects, list, encoder.id)?;
+        let (object, place) = object_in(objects, list, encoder.id, None)?;
         let found = Found {
             objects,
             link,

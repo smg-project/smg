@@ -1,7 +1,7 @@
 use smg_worker::runtime::StallReason;
 
 use super::*;
-use crate::worker_host::take_object_lookups;
+use crate::{engine::in_process::lists::PLACE_SEARCHES, worker_host::OBJECT_LOOKUPS};
 
 #[tokio::test(start_paused = true)]
 async fn a_controllers_pair_is_placed_on_the_hosts_two_objects() {
@@ -616,13 +616,18 @@ async fn an_overloaded_full_target_is_kept_as_one_with_room_is() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_full_target_is_looked_up_again_only_when_it_is_kept() {
+async fn a_full_target_is_looked_up_again_only_when_it_is_kept_and_never_searched_for() {
     #[derive(Debug, Default)]
-    struct NeverWaits {
-        lookups: RefCell<Vec<usize>>,
+    struct Counting {
+        waits: bool,
+        asked: RefCell<Vec<(usize, usize)>>,
     }
 
-    impl PairAdmission for NeverWaits {
+    fn lookups_and_searches() -> (usize, usize) {
+        (OBJECT_LOOKUPS.take(), PLACE_SEARCHES.take())
+    }
+
+    impl PairAdmission for Counting {
         fn has_capacity(&self, _: usize) -> bool {
             true
         }
@@ -632,32 +637,51 @@ async fn a_full_target_is_looked_up_again_only_when_it_is_kept() {
         }
 
         fn waits_for_room(&self, _: usize, _: usize) -> bool {
-            self.lookups.borrow_mut().push(take_object_lookups());
-            false
+            self.asked.borrow_mut().push(lookups_and_searches());
+            self.waits
         }
     }
 
-    let mut peer = Peer::new(3);
+    let mut peer = Peer::new(4);
     peer.read_hello().await;
     let pair = PairHost::of(paired(), 3, 0, &peer).paired_with_all();
     let host = &pair.host;
 
-    let never = NeverWaits::default();
+    let never = Counting::default();
     let stated = PairHost::request("\u{1}", pair.lists(&never));
     let told = pairs_of(&[pair.rows(0), pair.rows(1)]);
     let (_, asked) = host.asked(&mut peer, &stated, told).await;
-    let _ = take_object_lookups();
+    let _ = lookups_and_searches();
     let (_, gave_up) = asked.place_saying(&stated);
     assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
     assert_eq!(
-        *never.lookups.borrow(),
-        [4, 0],
+        *never.asked.borrow(),
+        [(4, 4), (0, 0)],
         "the first pass looks up two pairs, the second none"
     );
     assert_eq!(
         report(&mut peer).await,
         released_whole(Reason::CommitFailed)
     );
+
+    let waits = Counting {
+        waits: true,
+        ..Counting::default()
+    };
+    let stated = PairHost::request("\u{4}", pair.lists(&waits));
+    let told = pairs_of(&[pair.rows(0)]);
+    let (_, asked) = host.asked(&mut peer, &stated, told).await;
+    let _ = lookups_and_searches();
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, None);
+    assert_eq!(*waits.asked.borrow(), [(2, 2)]);
+    assert_eq!(
+        lookups_and_searches(),
+        (2, 0),
+        "the kept pair is compared at its places, not searched for"
+    );
+    drop(placed);
+    assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
 
     let full = AllDecodesFull { waits: true };
     for (id, at, row, left) in [
