@@ -750,8 +750,8 @@ pub struct IndexSpec {
     /// sweep the map is held to no size.
     #[schemars(range(min = 1))]
     pub sweep_s: u32,
-    /// Has a request name the worker that its own worker reads the rest of a
-    /// cached prefix from. It changes no pick. Absent, no request names one.
+    /// How a request names the worker that its own worker reads the rest of a
+    /// cached prefix from. A host that names none refuses the block.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_reads: Option<PeerReadSpec>,
 }
@@ -768,32 +768,35 @@ impl Default for IndexSpec {
     }
 }
 
-/// When a placed request names a peer to read a cached prefix from: the
-/// worker that holds the most of the prompt, by the cache events of every
-/// worker of the model, among those that the request's own can read from. A
-/// worker takes part where its engine states a peer endpoint.
+/// A request names the worker that holds the most of its prompt, of those its
+/// own worker can read from. A worker takes part where it states an endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct PeerReadSpec {
-    /// The fewest tokens a peer must hold past the worker's own share of the
-    /// prompt. A shorter read can take longer than computing the tokens.
+    /// `false` names no peer, so no worker streams cache events for one.
+    pub enabled: bool,
+    /// The fewest tokens a peer must hold past the worker's own share.
     #[schemars(range(min = 1))]
     pub min_tokens: u32,
-    /// A worker label that says which workers reach each other: a request
-    /// names only a peer of its worker's own value, and none where its worker
-    /// lacks the label. Absent, all workers of one cache identity do.
+    /// A worker label: only workers of one value of it read from each other.
+    /// Absent, all workers of one cache identity do.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub domain_label: Option<String>,
 }
 
+impl PeerReadSpec {
+    pub(crate) const DEFAULT: Self = Self {
+        enabled: true,
+        min_tokens: 2048,
+        domain_label: None,
+    };
+}
+
 impl Default for PeerReadSpec {
     fn default() -> Self {
-        Self {
-            min_tokens: 2048,
-            domain_label: None,
-        }
+        Self::DEFAULT
     }
 }
 

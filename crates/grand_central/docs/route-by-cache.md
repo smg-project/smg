@@ -1,6 +1,6 @@
 # Route by cache
 
-<!-- documents: 5 -->
+<!-- documents: 4 -->
 
 This page is for an operator whose workers keep a prefix cache: each worker keeps, in its KV cache, what it computed for the prompts it served.
 A later prompt that starts the same way skips that part on the same worker, so it pays to send the request there.
@@ -296,69 +296,6 @@ A `hash` entry needs at least one `view.boundaries` value.
 The gateway trims each of its own trees toward `max_size` at each sweep, and a tree can grow past it between two sweeps.
 Grand Central bounds its own record of sent prefixes at `max_size` divided by the block size: at the defaults, 4,194,304 entries for a model, about 230 MB.
 [Index](policy-spec.md#index) has the full rules.
-
-## Read a prefix from another worker
-
-A request that spills off its holder goes to a worker that computes the prefix again.
-A TokenSpeed engine can read that prefix from the holder's memory instead, when the request names the holder.
-With `peer_reads` in the `index` block, Grand Central names it:
-
-```yaml
-apiVersion: smg.policy/v1
-index:
-  "*":
-    peer_reads: { min_tokens: 2048 }
-profiles:
-  default:
-    filter: [healthy, not-overloaded, not-tried]
-    score: [prefix-affinity, least-load]
-    pick: best
-```
-
-It changes no placement.
-Once a request has its worker, Grand Central looks for the worker that holds the longest prefix of the prompt among those its worker can read from.
-The request names that worker if it holds at least `min_tokens` more than the request's own worker does.
-A busy holder counts too, and equally deep holders share the reads at random.
-
-A draining worker takes no request and can still be read from.
-So the sessions of a worker that is removed take their cached prefixes with them while it drains.
-A worker drains for 5 seconds by default, which is shorter than many sessions wait between two requests.
-Set an SMG gateway's `--drain-settle-secs` higher to give them time.
-
-Two workers can read from each other where:
-
-- Their engines state the same cache identity.
-  TokenSpeed engines do when they run the same model, weights and KV layout with `--peer-prefix-port`.
-
-- They carry the same value of `domain_label`, where the spec names one.
-  Use it when not every worker reaches every other over RDMA.
-  A worker without the label takes no part.
-
-A pair's prefill can read from a decode worker, which is the only worker that caches the replies it wrote.
-So every worker of the model sends its cache events under `peer_reads`, whatever its own profile reads.
-
-The name is advice.
-If the holder has lost the prefix since, the engine computes it, and the answer is the same.
-The load that Grand Central counts for the request does not change either.
-
-Peer reads complement `prefix-affinity`; they do not replace it.
-Keep the default `prefix-affinity` spill settings and add `peer_reads` beside them.
-Do not switch to `least-load`, tighten spill ratios near saturation, or cap `has-room` below a cold prompt.
-Each read copies a prefix onto another worker and evicts cached blocks, multiplying RDMA traffic and lowering hit rate.
-Under a `write_back` host tier, those evictions can also trigger synchronous device-to-host copies.
-
-The default `min_tokens` of `2048` suits dense and mixed models.
-Raise it toward `16384` for small-KV models where short prompts cost less to compute than to fetch.
-On sliding-window models, a reader can resume only at the landed end or later local turn ends.
-An earlier shared checkpoint returns a fast `lookup_miss` and falls back to local compute.
-Dense full-attention models keep intermediate shared checkpoints reusable.
-
-It does not work yet for these requests:
-
-- A request placed by a standalone service.
-  A gateway there hears no cache events, and the service's answer names no peer.
-
-- A prompt without token ids, such as one sent to HTTP workers as text.
 
 ## From the gateway's cache flags
 

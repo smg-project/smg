@@ -219,7 +219,7 @@ A pattern is an exact id, `prefix*`, `*suffix` or `*`.
 | `ttl_s` | How many seconds a placement lives in a placement map a host lends under `hash`. No placement of the crate's own record expires. | 180 |
 | `max_size` | The size bound of a `tree`. The crate's engine bounds its record by it under either kind. | 67108864 |
 | `sweep_s` | How many seconds pass between sweeps. | 120 |
-| `peer_reads` | Has a placed request name a worker to read a cached prefix from: [Read a prefix from another worker](route-by-cache.md#read-a-prefix-from-another-worker). | Unset: no request names one |
+| `peer_reads` | How a request names a peer: the worker that its own worker reads a cached prefix from. | On, from 2048 tokens |
 
 Each number is above zero.
 `max_size` counts a tree in one of two ways, summed over the workers, so a prefix that several workers hold counts once for each of them:
@@ -3180,6 +3180,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Ids listed in `tenants`, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
+| `index.PATTERN.peer_reads` | Any value, under a host that names no peer. | See [Index](#index). |
 | `admissions.NAME.scheduler` | A written scheduler, under a host that does not hold requests. | Omit `scheduler` to keep unscheduled `load_limits`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |

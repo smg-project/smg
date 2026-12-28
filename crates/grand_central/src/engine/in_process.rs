@@ -89,7 +89,6 @@ use self::{
     lists::{HandedLists, LentList},
     made::Made,
     overlap::{Affinity, PoolAffinity},
-    peer_source::PoolPeers,
     short_eq::eq as str_eq,
     with_shadow::Beside,
 };
@@ -313,7 +312,6 @@ pub(crate) struct PoolMembers {
     drawn_charged: OnceLock<(Box<str>, Option<AloneProfile>)>,
     shadow: OnceLock<(Box<str>, Option<ShadowWord>)>,
     affinity: PoolAffinity,
-    peers: PoolPeers,
     load_limits:
         [OnceLock<(Box<str>, admitted::LoadLimitsWord)>; super::framework::admission::POOLS],
     encoders_load_limit: AtomicU8,
@@ -1414,7 +1412,6 @@ impl InProcess {
             drawn_charged: OnceLock::new(),
             shadow: OnceLock::new(),
             affinity: PoolAffinity::default(),
-            peers: PoolPeers::default(),
             load_limits: Default::default(),
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),

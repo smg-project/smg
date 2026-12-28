@@ -22,7 +22,7 @@ use crate::{
         in_process::{InFlightDrop, InProcess, Loaded},
         records::{stated_rank, worker_id},
         view::{Session, WorkerId},
-        Overlap, PeerSource, PlaceRequest, Unplaced,
+        Overlap, PlaceRequest, Unplaced,
     },
     store::GatewayId,
 };
@@ -648,9 +648,6 @@ pub struct Placement<'a> {
     pub profile: &'static str,
     pub decode_profile: Option<&'static str>,
     pub overlap: Overlap,
-    /// The peer that `worker` reads the rest of a cached prefix from, where the spec has the
-    /// model's requests name one.
-    pub peer: Option<Box<PeerSource>>,
     /// A pair keeps the number even for its binding's own profile, since a spec put in force
     /// between its two decisions may write another profile on that binding.
     pub(crate) named: Option<NonZeroU16>,
@@ -668,7 +665,6 @@ impl Placement<'_> {
             profile,
             decode_profile: None,
             overlap: Overlap::NONE,
-            peer: None,
             named: None,
             held: Held(None),
         }
@@ -749,7 +745,6 @@ impl Placement<'_> {
             profile,
             decode_profile: None,
             overlap,
-            peer: None,
             named: None,
             held,
         })
@@ -775,7 +770,6 @@ impl Placement<'_> {
             routing_key: None,
             profile: CONTROLLER,
             overlap: Overlap::NONE,
-            peer: None,
             named: None,
             held,
         })
@@ -850,7 +844,6 @@ impl Placement<'_> {
             profile: self.profile,
             decode_profile: self.decode_profile,
             overlap: self.overlap,
-            peer: self.peer,
             named: self.named,
             held: self.held,
         }

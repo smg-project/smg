@@ -30,7 +30,7 @@ use crate::{
     engine::{
         in_process::{GuardHold, InFlightDrop, InProcess},
         view::WorkerId,
-        IssuedSession, PeerSource,
+        IssuedSession,
     },
 };
 
@@ -116,8 +116,7 @@ impl PlacedPair {
 
     /// The pair the engine placed, each worker with its own side of the placement where it has one;
     /// `None` where the placement holds no decode worker or decode side.
-    pub fn by_engine(mut placement: Placement<'_>, stated: Stated) -> Option<Self> {
-        let peer = placement.peer.take();
+    pub fn by_engine(placement: Placement<'_>, stated: Stated) -> Option<Self> {
         // The prefill carries the count for whichever leg goes out first.
         #[cfg(feature = "follower")]
         let owed = placement.without_controller();
@@ -145,7 +144,7 @@ impl PlacedPair {
             let prefill = prefill.counting(owed);
             return Some(Self {
                 prefill,
-                decode: Placed::stating(decode?, routing_key, stated).reading(peer),
+                decode: Placed::stating(decode?, routing_key, stated),
                 runtime,
             });
         }
@@ -168,7 +167,7 @@ impl PlacedPair {
         let prefill = prefill.counting(owed);
         Some(Self {
             prefill,
-            decode: Placed::by_side(decode, decode_side, routing_key, stated).reading(peer),
+            decode: Placed::by_side(decode, decode_side, routing_key, stated),
             runtime,
         })
     }
@@ -180,8 +179,6 @@ impl PlacedPair {
 pub struct Placed {
     worker: Arc<dyn Worker>,
     engine: KeptSlot,
-    /// A pair's stands on its decode, the answer its host keeps to the send.
-    peer: Option<Box<PeerSource>>,
 }
 
 #[derive(Debug, Default)]
@@ -757,7 +754,6 @@ impl From<Arc<dyn Worker>> for Placed {
         Self {
             worker,
             engine: KeptSlot(None),
-            peer: None,
         }
     }
 }
@@ -770,7 +766,6 @@ impl<'a> TryFrom<Placement<'a>> for Placed {
         if placement.decode.is_some() {
             return Err(placement);
         }
-        let peer = placement.peer.take();
         if !placement.owes_events() {
             #[cfg(feature = "follower")]
             let owed = placement.without_controller();
@@ -782,7 +777,7 @@ impl<'a> TryFrom<Placement<'a>> for Placed {
             let placed = Self::by_engine(worker, None, routing_key);
             #[cfg(feature = "follower")]
             let placed = placed.counting(owed);
-            return Ok(placed.reading(peer));
+            return Ok(placed);
         }
         if placement.held.guard().is_none() && placement.routing_key.is_none() {
             if let Some(send) = placement.encoders.take_unsent_send() {
@@ -790,11 +785,10 @@ impl<'a> TryFrom<Placement<'a>> for Placed {
                 return Ok(Self {
                     worker: placement.worker,
                     engine: KeptSlot::send(OwedSend::of(send, unobservable)),
-                    peer,
                 });
             }
         }
-        Ok(Self::from_owed_placement(placement).reading(peer))
+        Ok(Self::from_owed_placement(placement))
     }
 }
 
@@ -816,22 +810,6 @@ impl Deref for Placed {
 }
 
 impl Placed {
-    /// The same answer with the peer that [`Self::peer_source`] states.
-    #[inline]
-    #[must_use]
-    pub fn reading(mut self, peer: Option<Box<PeerSource>>) -> Self {
-        self.peer = peer;
-        self
-    }
-
-    /// The peer that the request's worker, a pair's prefill, reads the rest of a cached prefix
-    /// from ([`Placement::peer`]). A pair names it on its decode.
-    #[inline]
-    #[must_use]
-    pub fn peer_source(&self) -> Option<&PeerSource> {
-        self.peer.as_deref()
-    }
-
     #[inline(never)]
     fn from_owed_placement(placement: Placement<'_>) -> Self {
         #[cfg(feature = "follower")]
@@ -867,7 +845,6 @@ impl Placed {
     ) -> Self {
         Self {
             worker,
-            peer: None,
             engine: KeptSlot::new(Kept::Engine(ByEngine {
                 side: Mutex::new(SideSlot::of(side)),
                 end: Mutex::default(),
@@ -884,7 +861,6 @@ impl Placed {
         }
         Self {
             worker,
-            peer: None,
             engine: KeptSlot::new(Kept::Engine(ByEngine {
                 side: Mutex::new(SideSlot::of(None)),
                 end: Mutex::default(),
@@ -903,7 +879,6 @@ impl Placed {
     ) -> Self {
         Self {
             worker,
-            peer: None,
             engine: KeptSlot::new(Kept::Engine(ByEngine {
                 side: Mutex::new(SideSlot::of(Some(side))),
                 end: Mutex::default(),

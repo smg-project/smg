@@ -350,7 +350,7 @@
           "default": 120
         },
         "peer_reads": {
-          "description": "Has a request name the worker that its own worker reads the rest of a\ncached prefix from. It changes no pick. Absent, no request names one.",
+          "description": "How a request names the worker that its own worker reads the rest of a\ncached prefix from. A host that names none refuses the block.",
           "anyOf": [
             {
               "$ref": "#/$defs/PeerReadSpec"
@@ -379,18 +379,23 @@
       ]
     },
     "PeerReadSpec": {
-      "description": "When a placed request names a peer to read a cached prefix from: the\nworker that holds the most of the prompt, by the cache events of every\nworker of the model, among those that the request's own can read from. A\nworker takes part where its engine states a peer endpoint.",
+      "description": "A request names the worker that holds the most of its prompt, of those its\nown worker can read from. A worker takes part where it states an endpoint.",
       "type": "object",
       "properties": {
+        "enabled": {
+          "description": "`false` names no peer, so no worker streams cache events for one.",
+          "type": "boolean",
+          "default": true
+        },
         "min_tokens": {
-          "description": "The fewest tokens a peer must hold past the worker's own share of the\nprompt. A shorter read can take longer than computing the tokens.",
+          "description": "The fewest tokens a peer must hold past the worker's own share.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1,
           "default": 2048
         },
         "domain_label": {
-          "description": "A worker label that says which workers reach each other: a request\nnames only a peer of its worker's own value, and none where its worker\nlacks the label. Absent, all workers of one cache identity do.",
+          "description": "A worker label: only workers of one value of it read from each other.\nAbsent, all workers of one cache identity do.",
           "type": [
             "string",
             "null"

@@ -1,29 +1,17 @@
-//! The peer a placed worker reads a cached prefix from, looked up after placement.
+//! The peer a worker reads a cached prefix from, looked up as a request is sent to that worker.
 
-use std::{
-    fmt,
-    sync::{Arc, Weak},
-    time::{Duration, Instant},
-};
+use std::{cmp::Reverse, sync::Arc};
 
-use arc_swap::ArcSwapOption;
 use kv_index::salt::request_content_hashes_with_seed;
-use rustc_hash::FxHashMap;
-use smg_worker::{identity::basic::Worker, labels::peer_prefix, worker::WorkerStatus};
+use smg_worker::{identity::basic::Worker, worker::WorkerStatus};
 
-use super::{
-    lists::LentList,
-    overlap::{listed_under, CacheIndex},
-    request::PlaceRequest,
-    Loaded, WorkerLists,
-};
-use crate::{fresh_seed, Draw};
+use super::InProcess;
+use crate::{engine::HashSeeds, fresh_seed, Draw};
 
-/// Where a placed worker may read the part of a cached prefix it does not hold.
+/// Where a worker may read the part of a cached prefix it does not hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PeerSource {
-    /// The holder's peer endpoint, as the holder states it.
     pub endpoint: Arc<str>,
     /// How many tokens of the prompt the holder has past the worker's own share.
     pub tokens: u32,
@@ -36,243 +24,124 @@ impl PeerSource {
     }
 }
 
-const KEPT: usize = 4;
+/// The holders one lookup answers with. One that cannot be read is left out of the next lookup, so
+/// a request looks at `KEPT * LOOKUPS` holders at the most, whatever the size of the pool.
+const KEPT: usize = 8;
+const LOOKUPS: usize = 4;
 
-const STANDS: Duration = Duration::from_secs(1);
+/// A set of index numbers: the chain index hands out 1,024 at the most.
+struct Numbers([u64; 16]);
 
-type Workers = [Arc<dyn Worker>];
-
-#[derive(Default)]
-pub(super) struct PoolPeers(ArcSwapOption<Table>);
-
-impl fmt::Debug for PoolPeers {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("PoolPeers")
-            .field(&self.0.load().is_some())
-            .finish()
-    }
-}
-
-struct Table {
-    model: Box<str>,
-    read_at: Instant,
-    decodes: Option<Weak<Workers>>,
-    peers: Option<Peers>,
-}
-
-struct Peers {
-    index: Arc<dyn CacheIndex>,
-    reused: u64,
-    block_size: u32,
-    min_tokens: u32,
-    depth: usize,
-    rows: Vec<Peer>,
-    by_address: FxHashMap<Box<str>, usize>,
-    by_number: FxHashMap<u32, usize>,
-    domains: Vec<Vec<u64>>,
-}
-
-struct Peer {
-    endpoint: Arc<str>,
-    domain: usize,
-    number: Option<u32>,
-    decodes: bool,
-    row: usize,
-}
-
-impl Loaded<'_, '_> {
-    #[inline(never)]
-    pub(super) fn peer_source(
-        self,
-        request: &PlaceRequest<'_>,
-        worker: &dyn Worker,
-    ) -> Option<PeerSource> {
-        let tokens = request.prompt.tokens?;
-        let (readers, decodes) = match &request.lists {
-            WorkerLists::Single(list) => (*list, None),
-            WorkerLists::Pair(pair) => (pair.prefill, Some(pair.decode)),
-            WorkerLists::Encode(lists) => (lists.pair.prefill, Some(lists.pair.decode)),
-            WorkerLists::None => return None,
-        };
-        let kept = &self.members_of(readers).peers.0;
-        let table = match kept
-            .load_full()
-            .filter(|t| t.stands(request.model, decodes))
-        {
-            Some(table) => table,
-            None => {
-                let table = Arc::new(self.read_peers(request.model, readers, decodes));
-                kept.store(Some(Arc::clone(&table)));
-                table
-            }
-        };
-        let sides = [
-            readers.workers,
-            decodes.map_or(readers.workers, |d| d.workers),
-        ];
-        table
-            .peers
-            .as_ref()?
-            .source(worker, tokens, request.prompt.seeds.event, sides)
+impl Numbers {
+    fn only(number: u32) -> Self {
+        let mut numbers = Self([0; 16]);
+        if let Some(word) = numbers.0.get_mut(number as usize / 64) {
+            *word |= 1 << (number % 64);
+        }
+        numbers
     }
 
-    fn read_peers(
-        self,
-        model: &str,
-        readers: LentList<'_>,
-        decodes: Option<LentList<'_>>,
-    ) -> Table {
-        Table {
-            model: model.into(),
-            read_at: Instant::now(),
-            decodes: decodes.map(|list| Arc::downgrade(list.workers)),
-            peers: self.peers_of(model, readers.workers, decodes.map(|list| &**list.workers)),
+    fn leave_out(&mut self, number: u32) {
+        if let Some(word) = self.0.get_mut(number as usize / 64) {
+            *word &= !(1 << (number % 64));
         }
     }
+}
 
-    fn peers_of(self, model: &str, readers: &Workers, decodes: Option<&Workers>) -> Option<Peers> {
-        let spec = &self.document.spec;
-        let first = readers.first()?;
-        let named = listed_under(first.as_ref(), model);
-        let reads = spec.peer_reads_for(named.as_deref().unwrap_or_else(|| first.model_id()))?;
-        let index = self.affinity.index(first.model_id())?;
+impl InProcess {
+    /// The peer for `reader`, the worker that computes the prompt `tokens`: the worker that holds
+    /// the most of it past `reader`'s own share. `worker_at` reads the registry by address.
+    pub fn peer_source(
+        &self,
+        reader: &dyn Worker,
+        tokens: &[u32],
+        seeds: HashSeeds,
+        worker_at: impl Fn(&str) -> Option<Arc<dyn Worker>>,
+    ) -> Option<PeerSource> {
+        let own = reader.metadata().peer_prefix.as_ref()?;
+        let document = self.in_force();
+        let (spec, model) = (&document.spec, reader.model_id());
+        let reads = spec.peer_reads_for(model);
+        let least = reads.min_tokens;
+        if !reads.enabled || tokens.len() < least as usize {
+            return None;
+        }
+        let domain = match &reads.domain_label {
+            Some(key) => Some((key, reader.metadata().spec.labels.get(key)?)),
+            None => None,
+        };
+        let index = self.affinity.index(model)?;
+        if !index.holds_a_block() {
+            return None;
+        }
+
         // Read ahead of the numbers, so one that is taken back meanwhile is found stale.
         let reused = index.numbers_reused();
-        let block_size = self.affinity.block_size_under(spec, first.model_id());
-        let mut peers = Peers {
-            reused,
-            block_size: block_size.unwrap_or_else(|| spec.block_size()).max(1),
-            min_tokens: reads.min_tokens,
-            depth: spec.max_block_hashes(),
-            rows: Vec::new(),
-            by_address: FxHashMap::default(),
-            by_number: FxHashMap::default(),
-            domains: Vec::new(),
-            index,
-        };
-        let mut domains = FxHashMap::default();
-        let decodes = decodes.unwrap_or_default().iter().enumerate();
-        let listed = readers.iter().enumerate().map(|worker| (false, worker));
-        for (decodes, (row, worker)) in listed.chain(decodes.map(|worker| (true, worker))) {
-            let Some(peer) = peer_prefix(worker.as_ref()) else {
-                continue;
-            };
-            let labels = &worker.metadata().spec.labels;
-            let label = match &reads.domain_label {
-                Some(key) => match labels.get(key) {
-                    Some(value) => value.as_str(),
-                    None => continue,
-                },
-                None => "",
-            };
-            let next = domains.len();
-            let domain = *domains.entry((peer.identity, label)).or_insert(next);
-            peers.domains.resize_with(domains.len(), Vec::new);
-            let number = peers.index.worker_number(worker.url());
-            let at = peers.rows.len();
-            if let Some(number) = number {
-                mark(&mut peers.domains[domain], number);
-                peers.by_number.insert(number, at);
-            }
-            peers.by_address.insert(worker.url().into(), at);
-            peers.rows.push(Peer {
-                endpoint: peer.endpoint.into(),
-                domain,
-                number,
-                decodes,
-                row,
-            });
-        }
-        (peers.rows.len() > 1).then_some(peers)
-    }
-}
-
-impl Table {
-    fn stands(&self, model: &str, decodes: Option<LentList<'_>>) -> bool {
-        let same_decodes = match (&self.decodes, decodes) {
-            (None, None) => true,
-            (Some(kept), Some(list)) => std::ptr::addr_eq(kept.as_ptr(), Arc::as_ptr(list.workers)),
-            _ => false,
-        };
-        *self.model == *model
-            && same_decodes
-            && self.read_at.elapsed() < STANDS
-            && self.peers.as_ref().is_none_or(Peers::numbers_stand)
-    }
-}
-
-impl Peers {
-    fn numbers_stand(&self) -> bool {
-        self.index.numbers_reused() == self.reused
-    }
-
-    fn source(
-        &self,
-        worker: &dyn Worker,
-        tokens: &[u32],
-        seed: u64,
-        sides: [&Arc<Workers>; 2],
-    ) -> Option<PeerSource> {
-        let reader = self.rows.get(*self.by_address.get(worker.url())?)?;
-        let within = self.domains.get(reader.domain)?;
-        let size = self.block_size as usize;
-        let hashes_of = |blocks: usize| -> Vec<u64> {
-            let end = tokens.len().min(blocks.saturating_mul(size));
-            let hashes = request_content_hashes_with_seed(&tokens[..end], size, seed);
-            hashes.into_iter().map(|hash| hash.0).collect()
-        };
+        let size = self.affinity.block_size_under(spec, model);
+        let size = size.unwrap_or_else(|| spec.block_size()).max(1);
+        let end = spec.max_block_hashes().saturating_mul(size as usize);
+        let hashes = &tokens[..tokens.len().min(end)];
+        let hashes = request_content_hashes_with_seed(hashes, size as usize, seeds.event);
+        let hashes: Vec<u64> = hashes.into_iter().map(|hash| hash.0).collect();
         let mut draw = Draw::new(fresh_seed());
-        let mut deepest = |hashes: &[u64], within: &[u64]| {
-            let mut kept = Vec::with_capacity(KEPT);
+        let mut deepest = |within: &Numbers, cap: usize| {
+            let mut kept = Vec::with_capacity(cap);
             let mut below = |under: u32| draw.below(under as usize) as u32;
-            self.index
-                .deepest_into(hashes, self.block_size, within, KEPT, &mut below, &mut kept);
+            index.deepest_into(&hashes, size, &within.0, cap, &mut below, &mut kept);
+            // They come in no order, and equally deep holders share the reads.
+            for last in (1..kept.len()).rev() {
+                kept.swap(last, draw.below(last + 1));
+            }
+            kept.sort_by_key(|&(_, depth)| Reverse(depth));
             kept
         };
-        // A prompt no peer holds costs one block's hash.
-        if deepest(&hashes_of(1), within).is_empty() {
+
+        let mut others = Numbers([u64::MAX; 16]);
+        let mut held = 0;
+        if let Some(number) = index.worker_number(reader.url()) {
+            others.leave_out(number);
+            let share = deepest(&Numbers::only(number), 1);
+            held = share.first().map_or(0, |&(_, depth)| depth);
+        }
+        let past = |depth: u32| depth.saturating_sub(held).saturating_mul(size);
+        if past(hashes.len() as u32) < least {
             return None;
         }
-        let hashes = hashes_of(self.depth);
-        let mut holders = deepest(&hashes, within);
-        holders.retain(|(number, _)| {
-            let peer = self.by_number.get(number).and_then(|&at| self.rows.get(at));
-            let worker = peer.and_then(|peer| sides[usize::from(peer.decodes)].get(peer.row));
-            worker.is_some_and(|worker| can_be_read(worker.as_ref()))
-        });
-        let most = holders.iter().map(|&(_, depth)| depth).max()?;
-        holders.retain(|&(_, depth)| depth == most);
-        let own = reader.number.map_or(0, |number| {
-            let mut alone = Vec::new();
-            mark(&mut alone, number);
-            deepest(&hashes, &alone)
-                .first()
-                .map_or(0, |&(_, depth)| depth)
-        });
-        let tokens = most.saturating_sub(own).saturating_mul(self.block_size);
-        drop(deepest);
-        if tokens < self.min_tokens || !self.numbers_stand() {
-            return None;
+
+        let readable = |number: u32| {
+            let address = index.worker_address(number)?;
+            if *address == *reader.url() {
+                return None;
+            }
+            let holder = worker_at(&address)?;
+            let holds = matches!(
+                holder.status(),
+                WorkerStatus::Ready | WorkerStatus::Draining
+            );
+            let labels = &holder.metadata().spec.labels;
+            let reached = domain.is_none_or(|(key, value)| labels.get(key) == Some(value));
+            let peer = holder.metadata().peer_prefix.as_ref()?;
+            (holds && reached && peer.identity == own.identity).then(|| Arc::clone(&peer.endpoint))
+        };
+        for _ in 0..LOOKUPS {
+            let kept = deepest(&others, KEPT);
+            for &(number, depth) in &kept {
+                let tokens = past(depth);
+                if tokens < least {
+                    return None;
+                }
+                if let Some(endpoint) = readable(number) {
+                    let stands = index.numbers_reused() == reused;
+                    return stands.then(|| PeerSource::new(endpoint, tokens));
+                }
+                others.leave_out(number);
+            }
+            if kept.len() < KEPT {
+                break;
+            }
         }
-        let (number, _) = holders.get(draw.below(holders.len()))?;
-        let holder = self.rows.get(*self.by_number.get(number)?)?;
-        Some(PeerSource::new(Arc::clone(&holder.endpoint), tokens))
+        None
     }
-}
-
-fn can_be_read(worker: &dyn Worker) -> bool {
-    matches!(
-        worker.status(),
-        WorkerStatus::Ready | WorkerStatus::Draining
-    )
-}
-
-fn mark(mask: &mut Vec<u64>, number: u32) {
-    let word = number as usize / 64;
-    if mask.len() <= word {
-        mask.resize(word + 1, 0);
-    }
-    mask[word] |= 1 << (number % 64);
 }
 
 #[cfg(test)]

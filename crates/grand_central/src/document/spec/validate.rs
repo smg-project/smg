@@ -1753,6 +1753,10 @@ impl PolicySpec {
         let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
         let signal_columns = resolve_signals(&self.signals);
         let mut deferred = Deferred::default();
+        let reads = self.index.iter().find(|(_, at)| at.peer_reads.is_some());
+        if let Some((model, _)) = reads.filter(|_| !catalog.names_peers()) {
+            deferred.note(format!("index.{model}.peer_reads"), "naming a peer");
+        }
         let mut depth = HashDepths::default();
         let mut needs = Needs::default();
         let mut build = Engine::builder(catalog.own);

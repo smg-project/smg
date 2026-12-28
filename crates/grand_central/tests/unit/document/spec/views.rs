@@ -443,10 +443,6 @@ fn the_index_map_is_per_model_glob_and_a_hash_index_needs_boundaries() {
         let index = format!(r#"{{"*":{{"peer_reads":{reads}}}}}"#);
         assert_eq!(bad_field(&with_index(&index, "{}")), path);
     }
-    let reads = with_index(r#"{"*":{"peer_reads":{}},"chat-*":{}}"#, "{}");
-    assert!(reads.validate().is_ok());
-    let least = |model: &str| Some(reads.index[model].peer_reads.as_ref()?.min_tokens);
-    assert_eq!((least("*"), least("chat-*")), (Some(2048), None));
     assert_eq!(
         with_index(r#"{"*":{"kind":"hash"}}"#, "{}")
             .validate()
@@ -459,6 +455,31 @@ fn the_index_map_is_per_model_glob_and_a_hash_index_needs_boundaries() {
     );
     assert!(hashed.validate().is_ok());
     assert_eq!(hashed.index["chat-*"].sweep_s, 120);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn peer_reads_stand_by_default_and_are_written_only_for_a_host_that_names_peers() {
+    let spec = doc(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},
+            "index":{"chat-*":{"peer_reads":{"enabled":false}},"*":{"ttl_s":60},
+                     "code":{"peer_reads":{"min_tokens":16384}}}}"#,
+    );
+    let path = "index.chat-*.peer_reads".to_owned();
+    assert_eq!(not_in_build(&spec), (path, "naming a peer"));
+    let host = StageRegistry::builtin().naming_peers();
+    let applied = AppliedSpec::validate_in(&spec, &host, &[]).expect("a host that names peers");
+    let reads = |model: &str| {
+        let reads = applied.peer_reads_for(model);
+        (reads.enabled, reads.min_tokens)
+    };
+    assert_eq!(reads("chat-small"), (false, 2048));
+    assert_eq!(reads("code"), (true, 16384));
+    assert_eq!(reads("other"), (true, 2048));
+
+    let unwritten = PolicySpec::preset("cache_aware").expect("a preset");
+    let applied = AppliedSpec::validate(&unwritten).expect("a stock host");
+    assert_eq!(applied.peer_reads_for("other"), &PeerReadSpec::default());
 }
 
 #[test]

@@ -12,9 +12,7 @@
 //!
 //! [`InForce::named`]: crate::engine::in_process::document::InForce::named
 
-use super::{
-    declined, encode, naming_peer, pair, placed_under, single, Call, Made, PlaceRequest, Unplaced,
-};
+use super::{declined, encode, pair, placed_under, single, Call, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
         decision::{ShedReason, PROFILE_OVERRIDE},
@@ -78,7 +76,6 @@ impl InProcess {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
         };
-        let placed = naming_peer(own, request, placed);
         if let Err(Unplaced::Shed { reason, .. }) = placed {
             if reason == ShedReason::Saturated {
                 super::super::refusal::told_overload(request.refusal_block_kept);

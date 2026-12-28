@@ -62,8 +62,6 @@ pub struct AppliedSpec {
     block_size: u32,
     #[cfg(feature = "in-process")]
     index: BTreeMap<String, IndexSpec>,
-    #[cfg(feature = "in-process")]
-    names_peers: bool,
     pairing: Pairing,
     decode_pick: DecodePick,
     lists: ViewLists,
@@ -177,11 +175,6 @@ impl AppliedSpec {
             block_size: Gates::of(None, None, document.view.block_size).block_size,
             #[cfg(feature = "in-process")]
             index: document.index.clone(),
-            #[cfg(feature = "in-process")]
-            names_peers: document
-                .index
-                .values()
-                .any(|index| index.peer_reads.is_some()),
             pairing: document.plans.pd_pair.pairing,
             decode_pick: document.plans.pd_pair.decode,
             lists: ViewLists::of(&document.view),
@@ -277,8 +270,6 @@ impl AppliedSpec {
             block_size: Gates::default().block_size,
             #[cfg(feature = "in-process")]
             index: BTreeMap::new(),
-            #[cfg(feature = "in-process")]
-            names_peers: false,
             pairing: Pairing::default(),
             decode_pick: DecodePick::default(),
             lists: ViewLists::default(),
@@ -425,26 +416,14 @@ impl AppliedSpec {
         self.built_from.view.block_size
     }
 
-    /// Whether the requests of some model name peers ([`Self::peer_reads_for`]).
-    #[cfg(feature = "in-process")]
-    pub(crate) const fn names_peers(&self) -> bool {
-        self.names_peers
-    }
-
-    /// The peer reads of `model`'s index settings; `None` where its requests name no peer.
+    /// The peer reads of `model`'s index settings, or the default where they write none.
     #[cfg(feature = "in-process")]
     #[must_use]
-    pub fn peer_reads_for(&self, model: &str) -> Option<&PeerReadSpec> {
-        index_matching(&self.index, model)?.1.peer_reads.as_ref()
-    }
-
-    /// Whether the workers of `phase` send their cache events for `model`: a decision of the phase
-    /// reads them, or the model's requests name peers by them.
-    #[cfg(feature = "in-process")]
-    #[must_use]
-    pub fn reads_events_of(&self, model: &str, phase: Phase) -> bool {
-        self.engine.needs_for(model, phase).events
-            || (phase != Phase::Encode && self.peer_reads_for(model).is_some())
+    pub fn peer_reads_for(&self, model: &str) -> &PeerReadSpec {
+        static DEFAULT: PeerReadSpec = PeerReadSpec::DEFAULT;
+        index_matching(&self.index, model)
+            .and_then(|(_, spec)| spec.peer_reads.as_ref())
+            .unwrap_or(&DEFAULT)
     }
 
     /// The most specific matching index settings, or the default.

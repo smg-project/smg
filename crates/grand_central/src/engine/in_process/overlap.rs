@@ -85,6 +85,12 @@ pub trait CacheIndex: Send + Sync {
     /// number says nothing of what was heard.
     fn worker_number(&self, address: &str) -> Option<u32>;
 
+    /// The address of the worker behind `number`. A host that keeps the default names no peer.
+    fn worker_address(&self, number: u32) -> Option<Arc<str>> {
+        let _ = number;
+        None
+    }
+
     /// A lookup it changed under names nobody, so a number never names its former worker.
     fn numbers_reused(&self) -> u64 {
         0
@@ -115,6 +121,10 @@ pub trait CacheIndex: Send + Sync {
 impl CacheIndex for ChainIndex {
     fn worker_number(&self, address: &str) -> Option<u32> {
         self.worker_id(address)
+    }
+
+    fn worker_address(&self, number: u32) -> Option<Arc<str>> {
+        self.worker_name(number)
     }
 
     fn numbers_reused(&self) -> u64 {
@@ -1244,19 +1254,6 @@ fn rows_by_id(ids: &[WorkerId]) -> FxHashMap<WorkerId, u32> {
     ascending.iter().filter_map(found).collect()
 }
 
-/// The id that `worker` lists `model` under, where a request may name it by another.
-pub(super) fn listed_under(worker: &dyn Worker, model: &str) -> Option<String> {
-    let mut named = None;
-    worker.any_model(&mut |card| {
-        let id = card.id == model;
-        if id || (named.is_none() && card.matches(model)) {
-            named = Some(card.id.clone());
-        }
-        id
-    });
-    named
-}
-
 fn set(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
         *word |= 1 << (at % 64);
@@ -1336,7 +1333,14 @@ impl Table {
         // The index is its workers' model's, by the id they registered
         // under: a request may name the model by another.
         let registered = first.model_id();
-        let named = listed_under(first.as_ref(), model);
+        let mut named = None;
+        first.any_model(&mut |card| {
+            let id = card.id == model;
+            if id || (named.is_none() && card.matches(model)) {
+                named = Some(card.id.clone());
+            }
+            id
+        });
         let named = named.as_deref().unwrap_or(registered);
         table.canonical = (named != model).then(|| named.into());
         let settings = spec.index_for(named);

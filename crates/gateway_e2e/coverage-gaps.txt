@@ -5,6 +5,7 @@ admissions.{}.rate_limits[].tenants.{}.uncached_tokens_per_minute
 admissions.{}.scheduler.queues[].preemptible = always
 index.{}.peer_reads
 index.{}.peer_reads.domain_label
+index.{}.peer_reads.enabled
 index.{}.peer_reads.min_tokens
 plans.pd-pair.decode = after-prefill
 plugins

@@ -856,8 +856,7 @@ impl InProcess {
             return Err(declined(ENCODE_ITEMS));
         }
         let document = self.in_force();
-        let own = self.under(&document).for_request(request);
-        naming_peer(own, request, placed_under(own, request))
+        placed_under(self.under(&document).for_request(request), request)
     }
 
     /// Dropped before it ends (even before its first poll), the wait gives the ticket up.
@@ -950,20 +949,6 @@ fn placed_under<'a>(
         }
         WorkerLists::Encode(ref lists) => encode::three(own, request, lists),
     }
-}
-
-/// `placed`, with the peer its worker reads from named in it where the spec has requests name one.
-#[inline(always)]
-fn naming_peer<'a>(
-    own: Loaded<'static, '_>,
-    request: &PlaceRequest<'a>,
-    mut placed: Result<Placement<'a>, Unplaced>,
-) -> Result<Placement<'a>, Unplaced> {
-    if let (true, Ok(placement)) = (own.document.spec.names_peers(), &mut placed) {
-        let peer = own.peer_source(request, placement.worker.as_ref());
-        placement.peer = peer.map(Box::new);
-    }
-    placed
 }
 
 #[inline(never)]
