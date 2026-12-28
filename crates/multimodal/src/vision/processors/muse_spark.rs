@@ -2067,17 +2067,22 @@ mod tests {
         let plan_large = proc.image.plan(480, 640).unwrap();
         let plan_small = compact.image.plan(480, 640).unwrap();
         assert_ne!(plan_large, plan_small);
+        let plan_transposed = proc.image.plan(640, 480).unwrap();
+        assert_eq!(
+            (plan_transposed.width, plan_transposed.height),
+            (plan_large.height, plan_large.width)
+        );
         let features = proc.image.patch_features();
-        let total_bytes = (plan_large.grid_h * plan_large.grid_w
-            + plan_small.grid_h * plan_small.grid_w)
-            * features;
-        let cap = buffer_pool::allocation_capacity(total_bytes);
-        assert!(cap >= buffer_pool::SMALLEST);
 
         for (imgs, plans) in [
             ([&img_a, &img_b], [plan_small, plan_large]),
             ([&img_a, &img_b], [plan_large, plan_small]),
+            ([&img_a, &img_b], [plan_large, plan_transposed]),
         ] {
+            let first_bytes = plans[0].grid_h * plans[0].grid_w * features;
+            let total_bytes = first_bytes + plans[1].grid_h * plans[1].grid_w * features;
+            let cap = buffer_pool::allocation_capacity(total_bytes);
+            assert!(cap >= buffer_pool::SMALLEST);
             let single_0 = proc
                 .preprocess_with_plans(&[imgs[0]], &[plans[0]])
                 .unwrap()
@@ -2108,9 +2113,9 @@ mod tests {
                 assert_eq!(DIFF_PLAN_POOL.held(), 0);
                 assert_eq!(out.as_ptr() as usize, poisoned_ptr);
                 assert!(out.iter().all(|&b| b != 0xA5));
-                assert_eq!(out.len(), single_0.len() + single_1.len());
-                assert_eq!(&out[..single_0.len()], single_0.as_slice());
-                assert_eq!(&out[single_0.len()..], single_1.as_slice());
+                assert_eq!(out.len(), total_bytes);
+                assert_eq!(&out[..first_bytes], single_0.as_slice());
+                assert_eq!(&out[first_bytes..], single_1.as_slice());
                 drop(out);
                 let _ = DIFF_PLAN_POOL.trim_if_quiet() + DIFF_PLAN_POOL.trim_if_quiet();
                 assert_eq!(DIFF_PLAN_POOL.held(), 0);
