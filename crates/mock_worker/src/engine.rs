@@ -981,13 +981,14 @@ fn publish_to_global_l3_in(
     l3.write_pass(&keys, restored_tokens, p.global_l3_blocks);
 }
 
-fn publish_pass_l3(state: &mut SchedulerState, step: &mut Step, params: &EngineParams) {
+fn publish_pass_l3(state: &SchedulerState, step: &mut Step, params: &EngineParams) {
     if !(params.prefix_cache && params.global_l3_blocks > 0) {
         return;
     }
     publish_to_global_l3_in(params, &step.inserted, step.restored_tokens, state.l3);
-    if !step.inserted.is_empty() && state.refresh_requeued_uncached(params) {
-        step.snapshot.num_waiting_uncached_tokens = state.waiting_uncached_tokens();
+    // Fast path only: resumed entries sit at the front of `waiting`, so replacing the head check with `true` is unobservable.
+    if state.waiting.front().is_some_and(|w| w.resume.is_some()) {
+        step.snapshot.num_waiting_uncached_tokens = state.waiting_uncached_tokens(params);
     }
 }
 
@@ -1793,7 +1794,7 @@ async fn run(
         // Publish every state of the pass (shared tier, cache mirror, records,
         // replay held across load publish) before releasing its KV batch and
         // delivering its events, so no woken or replaying reader sees older state.
-        publish_pass_l3(&mut state, &mut step, &params);
+        publish_pass_l3(&state, &mut step, &params);
         if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
             let mut mirror = shared
                 .cache_mirror
@@ -2176,7 +2177,7 @@ struct WaitingReq {
     keys: Vec<u64>,
     rolling_hash: u64,
     prompt_tokens: u32,
-    uncached_tokens: u32,
+    uncached_tokens: Option<u32>,
     oracle_tokens: u32,
     enqueued_at: Instant,
     arrival_seq: u64,
@@ -2659,26 +2660,20 @@ impl SchedulerState {
         len - ((cached_blocks + restored_blocks) as u32 * p.block_size).min(len)
     }
 
-    fn waiting_uncached_tokens(&self) -> i32 {
+    fn waiting_uncached_tokens(&self, p: &EngineParams) -> i32 {
+        // Every load snapshot counts each requeued request against the current pool and tier;
+        // a never-admitted request keeps the count taken at arrival.
         let waiting_uncached: i64 = self
             .waiting
             .iter()
-            .map(|w| i64::from(w.uncached_tokens))
+            .map(|w| {
+                let n = w.uncached_tokens.unwrap_or_else(|| {
+                    self.uncached_tokens(&w.keys, w.req.prompt_token_ids.len() as u32, p)
+                });
+                i64::from(n)
+            })
             .sum();
         waiting_uncached.min(i64::from(i32::MAX)) as i32
-    }
-
-    fn refresh_requeued_uncached(&mut self, p: &EngineParams) -> bool {
-        let mut refreshed = false;
-        for i in 0..self.waiting.len() {
-            if self.waiting[i].resume.is_some() {
-                let len = self.waiting[i].req.prompt_token_ids.len() as u32;
-                let uncached = self.uncached_tokens(&self.waiting[i].keys, len, p);
-                self.waiting[i].uncached_tokens = uncached;
-                refreshed = true;
-            }
-        }
-        refreshed
     }
 
     fn enqueue_with_oracle(
@@ -2692,7 +2687,7 @@ impl SchedulerState {
     ) {
         let prompt_tokens = req.prompt_token_ids.len() as u32;
         let (keys, rolling_hash) = blocks;
-        let uncached_tokens = self.uncached_tokens(&keys, prompt_tokens, p);
+        let uncached_tokens = Some(self.uncached_tokens(&keys, prompt_tokens, p));
         *self
             .held_ids
             .entry(fnv_hash_str(&req.request_id))
@@ -2737,7 +2732,7 @@ impl SchedulerState {
         LoadSnapshot {
             num_running_reqs: self.running.len() as i32,
             num_waiting_reqs: self.waiting.len() as i32,
-            num_waiting_uncached_tokens: self.waiting_uncached_tokens(),
+            num_waiting_uncached_tokens: self.waiting_uncached_tokens(p),
             num_used_tokens: used.min(i32::MAX as u64) as i32,
             max_total_num_tokens: p.kv_capacity_tokens.min(i32::MAX as u64) as i32,
             max_running_requests: p.max_running.min(i32::MAX as usize) as i32,
@@ -3121,13 +3116,9 @@ impl SchedulerState {
         // Reconcile against the post-pass pool so a key inserted and evicted in
         // one pass never appears in both mirror deltas.
         let inserted = self.reconcile_inserted(inserted, p);
-        let had_eviction = !evicted.is_empty();
         #[cfg(test)]
         let raw_evicted = evicted.clone();
         evicted.retain(|key| !self.pool.refs.contains_key(key));
-        if cleared || had_eviction {
-            self.refresh_requeued_uncached(p);
-        }
         Step {
             duration,
             sends,
@@ -3265,8 +3256,6 @@ impl SchedulerState {
             p.block_size.max(1) as usize,
             seed,
         );
-        let len = seq.len() as u32;
-        let uncached_tokens = self.uncached_tokens(&keys, len, p);
         self.waiting.push_front(WaitingReq {
             req: NewRequest {
                 request_id: r.request_id,
@@ -3280,7 +3269,7 @@ impl SchedulerState {
             keys,
             rolling_hash,
             prompt_tokens: r.prompt_tokens,
-            uncached_tokens,
+            uncached_tokens: None,
             oracle_tokens: 0,
             enqueued_at: at,
             arrival_seq: 0,
@@ -5773,7 +5762,8 @@ mod tests {
         assert_eq!(st.waiting[0].cache_salt.as_deref(), Some("pre-s"));
         assert_eq!(st.waiting[0].keys, want_keys);
         assert_eq!(
-            st.waiting[0].uncached_tokens, 4,
+            st.snapshot(&p).num_waiting_uncached_tokens,
+            4,
             "reuses its own 4 salted blocks, recomputing only the last block"
         );
 
@@ -5879,7 +5869,7 @@ mod tests {
         st.preempt_last(&p);
         assert_eq!(st.pool.cached(), 1);
         assert!(!st.pool.refs.contains_key(&want_keys[1]));
-        assert_eq!(st.waiting[0].uncached_tokens, 4);
+        assert_eq!(st.snapshot(&p).num_waiting_uncached_tokens, 4);
         verify_pool(&st, &p, "after-preempt");
 
         let p3 = st.step(&p);
@@ -9514,8 +9504,7 @@ mod tests {
             "preemption caches r1's latest decode block b2 in mamba"
         );
         assert_eq!(
-            st.waiting.front().expect("requeued r1").uncached_tokens,
-            2,
+            p7.snapshot.num_waiting_uncached_tokens, 2,
             "requeued r1 matches b0..b2 (12 of 14 tokens)"
         );
         let p8 = st.step(&p);
@@ -9624,7 +9613,7 @@ mod tests {
             p9.snapshot.num_waiting_uncached_tokens, 8,
             "waiting_uncached_tokens refreshed after same-pass eviction of c2"
         );
-        assert_eq!(st.waiting[0].uncached_tokens, 8);
+        assert_eq!(st.waiting_uncached_tokens(&p), 8);
         let b9 = p9.batch.as_ref().expect("pass 9 batch");
         let b9_mamba_stored: Vec<i64> = stored_events(b9)
             .into_iter()
@@ -9698,7 +9687,7 @@ mod tests {
             p9_fa.snapshot.num_waiting_uncached_tokens, 8,
             "full_attention requeued uncached_tokens refreshed from 4 to 8 after eviction"
         );
-        assert_eq!(st_fa.waiting[0].uncached_tokens, 8);
+        assert_eq!(st_fa.waiting_uncached_tokens(&p_fa), 8);
         let _ = st_fa.step(&p_fa);
         assert!(st_fa.is_idle());
         verify_pool(&st_fa, &p_fa, "full-attention-preempt-evict");
@@ -9726,7 +9715,8 @@ mod tests {
                 "{label}: second request stays queued on reset"
             );
             assert_eq!(
-                st_r.waiting[0].uncached_tokens, 13,
+                st_r.waiting_uncached_tokens(&p_rst),
+                13,
                 "{label}: reset refreshes requeued uncached_tokens against empty pool"
             );
             assert_eq!(
@@ -9755,7 +9745,7 @@ mod tests {
         st_w.enqueue(r_wait, &p_wait);
         assert_eq!(st_w.waiting.len(), 1);
         assert!(st_w.waiting[0].resume.is_none());
-        assert_eq!(st_w.waiting[0].uncached_tokens, 5);
+        assert_eq!(st_w.waiting[0].uncached_tokens, Some(5));
         assert!(st_w.pool.refs.contains_key(&warm_keys[1]));
         let p5 = st_w.step(&p_wait);
         assert!(
@@ -9763,10 +9753,14 @@ mod tests {
             "precondition: pass 5 evicts waiter's cached block b1"
         );
         assert_eq!(
-            st_w.waiting[0].uncached_tokens, 5,
+            st_w.waiting[0].uncached_tokens,
+            Some(5),
             "never-admitted waiter keeps queued uncached_tokens (5, not 9) after eviction"
         );
-        assert_eq!(p5.snapshot.num_waiting_uncached_tokens, 5);
+        assert_eq!(
+            p5.snapshot.num_waiting_uncached_tokens, 5,
+            "never-admitted waiter snapshot keeps arrival count (5, not 9) after eviction"
+        );
     }
 
     #[test]
@@ -9802,8 +9796,9 @@ mod tests {
             "precondition: reinserted block holds main-attention bit only"
         );
         assert_eq!(
-            st.waiting[0].uncached_tokens, 3,
-            "requeued r3 refreshed from 1 to 3 after raw eviction stripped mamba bit"
+            st.waiting_uncached_tokens(&p),
+            3,
+            "requeued r3 counted as 3 after raw eviction stripped mamba bit"
         );
         assert_eq!(p3.snapshot.num_waiting_uncached_tokens, 3);
         verify_pool(&st, &p, "shared-prefix-reinsert");
@@ -9828,7 +9823,7 @@ mod tests {
         st.enqueue(r2, &p);
         for _ in 0..2 {
             let mut step = st.step(&p);
-            publish_pass_l3(&mut st, &mut step, &p);
+            publish_pass_l3(&st, &mut step, &p);
         }
         let peer_key = Engine::block_keys(&[2, 2], 2)[0];
         tier.lock()
@@ -9841,14 +9836,181 @@ mod tests {
             reset_step.snapshot.num_waiting_uncached_tokens, 2,
             "precondition: before L3 write peer block [2,2] still looks restorable"
         );
-        publish_pass_l3(&mut st, &mut reset_step, &p);
+        publish_pass_l3(&st, &mut reset_step, &p);
         assert_eq!(
-            st.waiting[0].uncached_tokens, 4,
-            "post-L3-write refresh updates requeued waiter from 2 to 4"
+            st.waiting_uncached_tokens(&p),
+            4,
+            "post-L3-write recount sees requeued waiter as 4"
         );
         assert_eq!(
             reset_step.snapshot.num_waiting_uncached_tokens, 4,
             "published snapshot reflects L3 eviction of [2,2]"
+        );
+    }
+
+    #[test]
+    fn l3_trim_without_inserts_refreshes_requeued_uncached_tokens_before_snapshot() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 8,
+            global_l3_blocks: 1,
+            max_batched_tokens: 4,
+            reserve_full_isl: false,
+            ..Default::default()
+        };
+        let tier: &'static Mutex<GlobalL3> = Box::leak(Box::new(Mutex::new(GlobalL3::default())));
+        let mut st = SchedulerState::new();
+        st.l3 = tier;
+        let (r1, _rx1) = req("l3t-r1", vec![1; 3], 6);
+        let (r2, _rx2) = req("l3t-r2", vec![2; 8], 0);
+        st.enqueue(r1, &p);
+        st.enqueue(r2, &p);
+        for _ in 0..2 {
+            let mut step = st.step(&p);
+            publish_pass_l3(&st, &mut step, &p);
+        }
+        st.reset();
+        let mut s3 = st.step(&p);
+        publish_pass_l3(&st, &mut s3, &p);
+        assert_eq!(st.waiting.len(), 1);
+        assert!(st.waiting[0].resume.is_some());
+
+        let peer_old = Engine::block_keys(&[2; 4], 4)[0];
+        let peer_new = Engine::block_keys(&[7; 4], 4)[0];
+        {
+            let mut l3 = tier.lock().unwrap_or_else(|e| e.into_inner());
+            l3.insert(&[peer_old], 2);
+            l3.insert(&[peer_new], 2);
+            assert_eq!(l3.stats().0, 2);
+        }
+
+        let mut s4 = st.step(&p);
+        assert_eq!(st.waiting.len(), 1);
+        assert!(st.waiting[0].resume.is_some());
+        assert!(
+            s4.inserted.is_empty(),
+            "precondition: pass 4 inserts no blocks"
+        );
+        assert_eq!(
+            s4.snapshot.num_waiting_uncached_tokens, 4,
+            "precondition: before trim over-capacity L3 still holds [2;4]"
+        );
+        publish_pass_l3(&st, &mut s4, &p);
+        assert_eq!(
+            s4.snapshot.num_waiting_uncached_tokens, 8,
+            "publish_pass_l3 trims tier and updates snapshot from 4 to 8 even with no inserts"
+        );
+    }
+
+    #[test]
+    fn finish_mamba_store_without_eviction_lowers_requeued_snapshot_not_fresh_waiter() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 28,
+            max_batched_tokens: 19,
+            kv_cache_groups: vec![KvCacheGroup::full_attention(), test_group("mamba", 0)],
+            output_prefix: vec![9; 10],
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r3, _rx3) = req("r3", (101..=107).collect(), 20);
+        let (r1, _rx1) = req("r1", (1..=8).chain([9]).collect(), 5);
+        let wait_prompt: Vec<u32> = (1..=8).chain([9, 9, 9, 9, 77]).collect();
+        let (r2, _rx2) = req("r2", wait_prompt.clone(), 0);
+        st.enqueue(r3, &p);
+        st.enqueue(r1, &p);
+        st.enqueue(r2, &p);
+
+        for _ in 0..4 {
+            st.step(&p);
+        }
+        assert_eq!(st.preemptions, 1);
+        assert_eq!(st.waiting.len(), 1);
+        assert!(st.waiting[0].resume.is_some());
+        assert_eq!(st.snapshot(&p).num_waiting_uncached_tokens, 5);
+
+        let (r_fresh, _rx_fresh) = req("fresh", wait_prompt, 0);
+        st.enqueue(r_fresh, &p);
+        assert_eq!(st.waiting.len(), 2);
+        assert!(st.waiting[1].resume.is_none());
+        assert_eq!(st.snapshot(&p).num_waiting_uncached_tokens, 10);
+
+        let p5 = st.step(&p);
+        assert!(
+            p5.raw_evicted.is_empty() && !p5.cleared,
+            "precondition: pass 5 has no eviction and no clear"
+        );
+        let b5_stores = stored_events(p5.batch.as_ref().expect("pass 5 mamba store"));
+        assert_eq!(b5_stores.len(), 1);
+        assert_eq!(b5_stores[0].group_idx, Some(1));
+        assert_eq!(
+            p5.snapshot.num_waiting_uncached_tokens, 6,
+            "requeued r2 drops from 5 to 1 after finish mamba store while fresh waiter keeps 5"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abort_mamba_store_lowers_requeued_snapshot_not_fresh_waiter() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 28,
+            max_batched_tokens: 19,
+            kv_cache_groups: vec![KvCacheGroup::full_attention(), test_group("mamba", 0)],
+            output_prefix: vec![9; 10],
+            timing: TimingModel::Linear {
+                prefill_tps: 100_000.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        };
+        let engine = Engine::spawn(p);
+        engine.pause();
+        let (r3, _rx3) = req("ab-r3", (101..=107).collect(), 200);
+        let (r1, mut rx1) = req("ab-r1", (1..=8).chain([9]).collect(), 200);
+        let wait_prompt: Vec<u32> = (1..=8).chain([9, 9, 9, 9, 77]).collect();
+        let (r2, _rx2) = req("ab-r2", wait_prompt.clone(), 0);
+        engine.submit(r3);
+        engine.submit(r1);
+        engine.submit(r2);
+        engine.restart_publisher().await;
+        engine.resume();
+
+        let mut toks = 0u32;
+        while toks < 4 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx1.recv())
+                .await
+                .expect("r1 token")
+                .expect("r1 open");
+            if matches!(ev, GenEvent::Token { .. }) {
+                toks += 1;
+            }
+        }
+        engine.pause();
+        engine.restart_publisher().await;
+        let before = engine.load();
+        assert_eq!(before.num_preemptions, 1);
+        assert_eq!(before.num_waiting_reqs, 1);
+        assert_eq!(before.num_waiting_uncached_tokens, 5);
+
+        let (r_fresh, _rx_fresh) = req("ab-fresh", wait_prompt, 0);
+        engine.submit(r_fresh);
+        engine.abort("ab-r1".to_string());
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx1.recv())
+                .await
+                .expect("abort done")
+                .expect("r1 open");
+            if let GenEvent::Done { finish_reason, .. } = ev {
+                assert_eq!(finish_reason, "abort");
+                break;
+            }
+        }
+        let after = engine.load();
+        assert_eq!(after.num_waiting_reqs, 2);
+        assert_eq!(
+            after.num_waiting_uncached_tokens, 6,
+            "abort snapshot counts requeued r2 as 1 after mamba store while fresh waiter keeps 5"
         );
     }
 
@@ -15736,6 +15898,25 @@ mod tests {
                 assert!(mirror.is_empty(), "{ctx}: mirror non-empty with cache off");
             }
             cov |= u16::from(verify_pool(&st, p, &ctx)) * COV_OVER_CAP;
+            let mut saw_fresh = false;
+            for w in &st.waiting {
+                if w.resume.is_some() {
+                    assert!(
+                        !saw_fresh,
+                        "{ctx}: resumed entry followed never-admitted entry in waiting"
+                    );
+                    assert!(
+                        w.uncached_tokens.is_none(),
+                        "{ctx}: resumed entry stored arrival uncached_tokens"
+                    );
+                } else {
+                    assert!(
+                        w.uncached_tokens.is_some(),
+                        "{ctx}: fresh entry missing arrival uncached_tokens"
+                    );
+                    saw_fresh = true;
+                }
+            }
             let s = &step.snapshot;
             assert_eq!(
                 s.num_running_reqs,
