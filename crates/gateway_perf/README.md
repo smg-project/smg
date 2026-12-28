@@ -203,7 +203,8 @@ or hub id>`.
   the moment of reading, a few percent, and it is the part the gate judges. The file part
   (`RssFile`) is the file pages the kernel has mapped: mostly the gateway's own binary, and
   its shared libraries (3.8 MB of 40 at idle on the bed). A fault maps the cached
-  neighbours inside the 64 KB window around it, so the part follows two things that are
+  neighbours inside the 64 KB window around it, and on the hosted runner more of a file
+  read back from disk, so the part follows two things that are
   not the gateway's work. One is how much of the measured FILE is cached, and how it got
   there: two copies of one binary read apart, and on the hosted runner the copy whose pages
   the cache has dropped reads lower, and higher once it is read back from disk. The other is
