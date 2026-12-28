@@ -409,13 +409,13 @@ fn a_shadow_is_held_to_the_places_of_its_live_decision() {
         engine.decide_keeping(&facts(seed), &of(&rows), &rows, &free, &mut scratch);
         let drawn = engine
             .shadow(&facts(seed), &of(&rows), &rows, &free, &mut scratch)
-            .expect("the binding's shadow");
+            .expect("the binding's compare profile");
         assert_eq!(by_the_pass(&drawn), None, "seed {seed}: a draw decides");
         let (cx, mut scratch) = (stating(&places), Scratch::new());
         let live = engine.decide_keeping(&facts(seed), &of(&rows), &rows, &cx, &mut scratch);
         let beside = engine
             .shadow(&facts(seed), &of(&rows), &rows, &cx, &mut scratch)
-            .expect("the binding's shadow");
+            .expect("the binding's compare profile");
         for decision in [&live, &beside] {
             let named = named(decision);
             assert!(!named.is_empty(), "seed {seed}");

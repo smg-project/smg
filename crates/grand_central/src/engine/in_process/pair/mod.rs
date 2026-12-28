@@ -2153,6 +2153,7 @@ fn decided_sizing<'p, 'h>(
     });
     let booking = match step {
         Step::Answer(decision) => {
+            hold::ticket_keeps(own, &decision, word.unwrap_or_default());
             answer.decision = decision;
             issued(own, request, answer, None, now, false);
             return;
@@ -2207,6 +2208,7 @@ fn decided_settling<'p, 'h>(
     let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
         Step::Go => None,
         Step::Answer(decision) => {
+            hold::ticket_keeps(own, &decision, word);
             answer.decision = decision;
             issued(own, request, answer, None, now, false);
             return;

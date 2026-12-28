@@ -47,7 +47,7 @@ impl Charged {
     }
 
     fn made(&self) -> Again {
-        let again = [Again::Sized, Again::Taking, Again::Unsized];
+        let again = [Again::Sized, Again::Taking, Again::Unsized, Again::Carried];
         let made = again.into_iter().find(|again| self.is(*again));
         made.unwrap_or(Again::No)
     }
@@ -448,6 +448,94 @@ fn a_counter_settles_by_the_gateway_limiters_rule() {
 }
 
 #[test]
+fn a_carried_over_limit_tracks_continuity_and_settles_per_limit() {
+    let gen1 = [Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true)];
+    gen1[0].held_under(1);
+    let first = charged(&gen1, NOBODY, 100, MINUTE);
+
+    let gen2 = [
+        Limit::new(RateLimitBy::Admission, None, Some(2_000), 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true),
+    ];
+    for limit in &gen2 {
+        limit.held_under(2);
+    }
+    gen2[0].succeed(&gen1[0]);
+    let _other = charged(&gen2, NOBODY, 100, MINUTE);
+    assert_eq!(gen2[0].carried_since()[0], 1);
+    assert_eq!(gen2[1].carried_since()[0], 2);
+
+    let word = Charged::turned(&gen2, 0, (1, first), (NOBODY, 100));
+    assert_eq!(word.made(), Again::Carried);
+    true_up(&gen2, word, 30, 10, || MINUTE);
+    assert_eq!(gen2[0].spent(NOBODY), Some(140.0));
+    assert_eq!(gen2[1].spent(NOBODY), Some(100.0));
+    true_up(&gen2, word, 120, 30, || MINUTE);
+    assert_eq!(gen2[0].spent(NOBODY), Some(190.0));
+    assert_eq!(gen2[1].spent(NOBODY), Some(150.0));
+    let resized = Charged::turned(&gen2, 0, (1, first), (NOBODY, 99));
+    assert_eq!(resized.made(), Again::Taking, "it was not charged 99");
+
+    let dropped = Limit::new(RateLimitBy::Admission, Some(60), None, 1.0).enforcing(true);
+    dropped.held_under(3);
+    dropped.succeed(&gen2[0]);
+    assert_eq!(dropped.carried_since()[0], u64::MAX);
+    let added_back = Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true);
+    added_back.held_under(4);
+    added_back.succeed(&dropped);
+    assert_eq!(added_back.carried_since()[0], 4);
+    assert_eq!(
+        Charged::turned(&[added_back], 0, (1, first), (NOBODY, 100)).made(),
+        Again::Taking
+    );
+}
+
+#[test]
+fn adding_a_token_budget_tracks_continuity_per_amount_and_requires_shared_state() {
+    let of_kinds = |input: Option<u32>| {
+        let limit = Limit::new(RateLimitBy::Admission, None, None, 1.0);
+        [limit
+            .with_kinds([None, Some(1_000), None, input], 1.0)
+            .enforcing(true)]
+    };
+    let gen1 = of_kinds(None);
+    gen1[0].held_under(1);
+    let first = charged(&gen1, NOBODY, 100, MINUTE);
+    let gen2 = of_kinds(Some(1_000));
+    gen2[0].held_under(2);
+    // The engine settles the standing limits ahead of a push.
+    gen1[0].settle(MINUTE + 1);
+    gen2[0].succeed(&gen1[0]);
+    let _other = charged(&gen2, NOBODY, 500, MINUTE + 1);
+
+    let word = Charged::turned(&gen2, 0, (1, first), (NOBODY, 100));
+    true_up(&gen2, word, 30, 0, || MINUTE + 1);
+    // One microsecond of refill is far under a token.
+    let spent = |amount| gen2[0].spent_of(NOBODY, amount).map(f64::round);
+    assert_eq!(spent(LimitAmount::UncachedTokens), Some(530.0));
+    assert_eq!(
+        spent(LimitAmount::InputTokens),
+        Some(500.0),
+        "the input budget that the push added did not charge the ticket"
+    );
+
+    let plain1 = a_minute(1_000);
+    plain1[0].held_under(1);
+    let plain_first = charged(&plain1, NOBODY, 100, MINUTE);
+    let unshared = a_minute(1_000);
+    unshared[0].held_under(2);
+    let _own = charged(&unshared, NOBODY, 100, MINUTE);
+    unshared[0].succeed(&plain1[0]);
+    let turn = Charged::turned(&unshared, 0, (1, plain_first), (NOBODY, 100));
+    true_up(&unshared, turn, 20, 0, || MINUTE);
+    assert_eq!(
+        unshared[0].spent(NOBODY),
+        Some(100.0),
+        "unshared state must not inherit carried_since or refund"
+    );
+}
+
+#[test]
 fn a_reconstructed_overflow_charge_debits_positive_deltas_to_the_overflow_bucket_without_refunding()
 {
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
@@ -587,4 +675,87 @@ fn a_refused_overflow_request_does_not_disable_refunds_or_set_refund_mask_for_it
         let (_, _, refund_mask, _) = limit_spending::sample(&alone[0], MINUTE).expect("sampled");
         assert_eq!(refund_mask, 1 << shard);
     }
+}
+
+#[test]
+fn overflow_first_and_turned_words_keep_overflow_and_fallback_refund_rules_distinct() {
+    let tenants = u64::try_from(TENANTS).expect("a count that fits");
+    let overflow = tenant(tenants);
+    let gen1 = [
+        Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Admission, None, Some(1_000_000), 1.0).enforcing(true),
+    ];
+    for limit in &gen1 {
+        limit.held_under(1);
+    }
+    for number in 0..tenants {
+        assert_eq!(
+            judge_marking(&gen1, tenant(number), 1, MINUTE, |_| ()),
+            Ok(0b11)
+        );
+    }
+    let passed = judge_marking(&gen1, overflow, 100, MINUTE, |_| ()).expect("fits fallback");
+    assert_eq!(passed, 0b0001_0011);
+    let first = Charged::first(&gen1, 0, passed, overflow, 100);
+    assert_eq!(first.made(), Again::No);
+
+    let gen2 = [
+        Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Admission, None, Some(1_000_000), 1.0).enforcing(true),
+    ];
+    for (next, prev) in gen2.iter().zip(&gen1) {
+        next.held_under(2);
+        next.succeed(prev);
+    }
+    let turned = Charged::turned(&gen2, 0, (1, first), (overflow, 100));
+    assert_eq!(turned.made(), Again::Carried);
+    true_up(&gen2, turned, 30, 10, || MINUTE);
+    let Slot::Plain(Counters::Tenants(table)) = &gen2[0].state().counters else {
+        panic!("a tenant table");
+    };
+    assert_eq!(table.past_bound_spent()[1], 100.0);
+    assert_eq!(gen2[1].spent(NOBODY), Some(tenants as f64 + 40.0));
+    true_up(&gen2, turned, 120, 30, || MINUTE);
+    assert_eq!(table.past_bound_spent()[1], 150.0);
+
+    true_up(&gen1, first, 30, 10, || MINUTE);
+    assert_eq!(table.past_bound_spent()[1], 90.0);
+
+    let no_tenant_1 = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
+    no_tenant_1[0].held_under(1);
+    let first_nt = charged(&no_tenant_1, NOBODY, 100, MINUTE);
+    let no_tenant_2 = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
+    no_tenant_2[0].held_under(2);
+    no_tenant_2[0].succeed(&no_tenant_1[0]);
+    let turned_nt = Charged::turned(&no_tenant_2, 0, (1, first_nt), (NOBODY, 100));
+    true_up(&no_tenant_2, turned_nt, 30, 10, || MINUTE);
+    assert_eq!(no_tenant_2[0].spent(NOBODY), Some(40.0));
+}
+
+#[test]
+fn a_ticket_charged_past_the_bound_gives_nothing_back_to_its_tenants_later_counter() {
+    let by_tenant = || [Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0).enforcing(true)];
+    let gen1 = by_tenant();
+    gen1[0].held_under(1);
+    for number in 0..TENANTS as u64 {
+        charged(&gen1, tenant(number), 1, MINUTE);
+    }
+    let past_bound = tenant(TENANTS as u64);
+    let first = charged(&gen1, past_bound, 60, MINUTE);
+    let later = MINUTE + 2 * SECOND;
+    gen1[0].sweep(later);
+    assert_eq!(gen1[0].held(), 0);
+    let gen2 = by_tenant();
+    gen2[0].held_under(2);
+    gen2[0].succeed(&gen1[0]);
+    charged(&gen2, past_bound, 50, later);
+    assert_eq!(
+        gen2[0].spent(past_bound),
+        Some(50.0),
+        "a counter of its own"
+    );
+
+    let word = Charged::turned(&gen2, 0, (1, first), (past_bound, 60));
+    true_up(&gen2, word, 10, 0, || later);
+    assert_eq!(gen2[0].spent(past_bound), Some(50.0));
 }

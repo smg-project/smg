@@ -46,7 +46,7 @@ fn a_reset_forgets_one_group_and_leaves_the_others_and_every_membership() {
         view.groups(),
         [
             group(3, GroupKind::State, 16, 2, 1),
-            group(1, GroupKind::Main, 0, 0, 0),
+            group(1, GroupKind::Unknown, 0, 0, 0),
             group(2, GroupKind::State, 32, 1, 1),
         ]
     );
@@ -54,8 +54,9 @@ fn a_reset_forgets_one_group_and_leaves_the_others_and_every_membership() {
     assert_eq!(view.cap(&path, 3, 16).by, Some(2));
     assert_eq!(view.cap(&path, 4, 16), Cap { depth: 4, by: None });
 
-    view.removed(0b1100, &[engine(3)]);
+    view.removed(0b1100, &[engine(3), engine(9)]);
     assert_eq!(view.retained_blocks(), 2, "group 1 still holds block 3");
+    assert_eq!(view.pending_blocks(), 1, "group 1 still awaits block 9");
     assert_eq!(
         view.cap(&path, 4, 16),
         Cap {
@@ -63,8 +64,8 @@ fn a_reset_forgets_one_group_and_leaves_the_others_and_every_membership() {
             by: Some(2)
         }
     );
-    view.group_removed(1, &[engine(3)]);
-    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(3), engine(9)]);
+    assert_eq!((view.retained_blocks(), view.pending_blocks()), (1, 0));
 }
 
 /// What a publisher says of group 1, and the blocks it stores there.
@@ -100,6 +101,17 @@ fn a_reused_index_caps_as_in_a_fresh_view() {
         (Some(GroupKind::State), 0, &[11, 40]),
     ];
     for old in olds {
+        for kind in [None, Some(GroupKind::Unknown)] {
+            let view = WorkerGroups::new();
+            publish(&view, old);
+            reset(&view, 1);
+            view.learn(1, kind, 0);
+            assert_eq!(
+                view.groups(),
+                [group(1, GroupKind::Unknown, 0, 0, 0)],
+                "{old:?} then {kind:?}"
+            );
+        }
         for &new in news.iter().step_by(if cfg!(miri) { 7 } else { 1 }) {
             let reused = WorkerGroups::new();
             publish(&reused, old);
@@ -108,6 +120,7 @@ fn a_reused_index_caps_as_in_a_fresh_view() {
             publish(&reused, new);
             let fresh = WorkerGroups::new();
             publish(&fresh, new);
+            assert_eq!(reused.groups(), fresh.groups(), "{old:?} then {new:?}");
             for depth in 0..=12 {
                 assert_eq!(
                     reused.cap(&path, depth, 16),
@@ -178,7 +191,7 @@ fn a_concurrent_reader_sees_each_step_of_a_reuse_whole() {
         let old = held[held.len() - 1].0;
         held.extend([
             (old, cap(0, Some(1))),
-            (group(1, GroupKind::Main, 0, 0, 0), cap(4, None)),
+            (group(1, GroupKind::Unknown, 0, 0, 0), cap(4, None)),
             (group(1, state, width, 0, 0), cap(4, None)),
             (group(1, state, width, 1, 0), cap(depth, Some(1))),
         ]);

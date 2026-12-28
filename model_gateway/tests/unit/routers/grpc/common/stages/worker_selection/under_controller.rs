@@ -3110,7 +3110,7 @@ fn shadowed() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"live":{"filter":["healthy"],"pick":"round-robin"},
                     "next":{"filter":["healthy"],"pick":"round-robin"}},
-        "bindings":[{"match":{"model":"*"},"profile":"live","shadow":"next"}]}"#;
+        "bindings":[{"match":{"model":"*"},"profile":"live","compare":"next"}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 
@@ -3213,7 +3213,7 @@ fn canaried(by: Draw) -> PolicySpec {
         "bindings": [{
             "match": { "model": "*" },
             "profile": "live",
-            "shadow": "twin",
+            "compare": "twin",
             "canary": canary,
         }],
     });

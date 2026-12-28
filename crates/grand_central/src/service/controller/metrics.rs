@@ -95,7 +95,7 @@ pub(crate) const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_fau
 pub(crate) const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
 /// A scrape adds what each count grew by; one read under another policy document is added whole, as
 /// a document starts its counts at zero.
-pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisions_total";
+pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_compare_decisions_total";
 pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_total";
 pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
 pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";

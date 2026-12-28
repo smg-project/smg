@@ -117,7 +117,7 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `limits` | list of limits | At most 6 limits; each has `limit`, `metrics`, optional `headroom_percent` (0 to 99); no `reopen_at_percent` or `sent.*` | `[]` | Stateless per-worker limits for this filter alone. Empty falls back to admission limits or built-in defaults. |
-| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or shadow decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 (or `refusal.status`) when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
+| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or compare profile decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 (or `refusal.status`) when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
 | `refusal` | map | See [below](#refusal); multiple explicit blocks in one profile must agree | Status 503 and no header | How a request refused on overload is answered. |
 
 ### `has-room` with a rule
@@ -420,7 +420,7 @@ A request may always ask for less.
 | `labels` | list of strings | Unique, listed in `view.labels` | `[]`: no restriction | The binding's workers must carry every label. |
 | `overload` | map | See below | Unset | The binding's settings for the overload check. |
 | `sessions` | string | The name of a rule under `sessions` | Unset | The sticky rule the binding follows. |
-| `shadow` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
+| `compare` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
 | `canary` | map | See below | Unset | A second profile that decides a share of the requests. |
 | `override` | string | `allowed` or `locked` | `locked` | Whether a request may name the profile that decides it. |
 | `admission` | string | A name in `admissions` | Unset | The admission the binding's requests are under. |

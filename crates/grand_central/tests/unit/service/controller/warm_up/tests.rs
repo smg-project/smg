@@ -74,7 +74,7 @@ bindings:
   - match: { model: "*" }
     profile: cache
     admission: gate
-    shadow: shadowed
+    compare: shadowed
     sessions: sticky
 "#;
 

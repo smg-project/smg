@@ -344,12 +344,12 @@ fn an_epd_bindings_canary_stands_beside_a_match_on_the_request() {
 
 #[test]
 fn an_epd_request_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
-    const HELD: &str = "a side of the epd plan whose shadow reads who holds a prompt in a document that matches by a fact of the request";
-    const RINGED: &str = "a side of the epd plan whose shadow reads a hash ring in a document that matches by a fact of the request";
+    const HELD: &str = "a side of the epd plan whose compare profile reads who holds a prompt in a document that matches by a fact of the request";
+    const RINGED: &str = "a side of the epd plan whose compare profile reads a hash ring in a document that matches by a fact of the request";
     const KEY: &str = r#"{"sources":[{"rid":true}]}"#;
     const NUMBERED: &str =
         r#"{"sources":[{"rid":true},{"header":"x-smg-target-worker","target":true}]}"#;
-    const SHADOW: &str = r#","shadow":{"prefill":"third"}"#;
+    const SHADOW: &str = r#","compare":{"prefill":"third"}"#;
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
     // Reserve `third` for the shadow so it never decides a live request here.
@@ -379,10 +379,10 @@ fn an_epd_request_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
     let reads = [("cache_aware", HELD), ("consistent_hashing", RINGED)];
     for side in ["prefill", "decode"] {
         for (preset, what) in reads {
-            let shadow = format!(r#","shadow":{{"{side}":"reads"}}"#);
+            let shadow = format!(r#","compare":{{"{side}":"reads"}}"#);
             for (at, bindings) in on_each(&shadow).iter().enumerate() {
                 let document = with_presets(bindings, &[("reads", preset)]);
-                let path = format!("bindings[{at}].shadow.{side}");
+                let path = format!("bindings[{at}].compare.{side}");
                 for catalog in [&stock, &by_binding] {
                     let lacks = lacks_in(&document, catalog);
                     assert_eq!(lacks, Some((path.clone(), what)), "{bindings}");
@@ -404,7 +404,7 @@ fn an_epd_request_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
 #[cfg(feature = "in-process")]
 #[test]
 fn an_encode_requests_shadow_word_is_its_requests_bindings() {
-    const SHADOW: &str = r#","shadow":{"prefill":"third","decode":"third"}"#;
+    const SHADOW: &str = r#","compare":{"prefill":"third","decode":"third"}"#;
     const SHORT: &str = r#""match":{"model":"m","prompt_tokens":{"max":99}}"#;
     let profiles = r#"{"encode":"first","prefill":"second","decode":"second"}"#;
     let epd =

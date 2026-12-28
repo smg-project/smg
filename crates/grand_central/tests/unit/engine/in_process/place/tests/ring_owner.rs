@@ -56,7 +56,7 @@ fn a_keyed_requests_first_ask_is_named_its_rings_first_worker_alone() {
     document
         .profiles
         .insert("twin".into(), twin.expect("the preset's profile"));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     document.generation = 1;
     let shadowed = hosted(engine_of(&document));
     let (list, ring) = ringed();
