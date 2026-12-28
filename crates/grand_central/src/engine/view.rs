@@ -403,7 +403,8 @@ pub struct LoadRow {
     /// unknown.
     pub max_running: u32,
     /// How long after the row's sample an estimate of its only rank's queue was observed, in
-    /// milliseconds; `0` for any other report (host-only).
+    /// milliseconds, if it holds waiting tokens and no count of requests; `0` for any other report
+    /// (host-only).
     pub(crate) lone_estimate_lead_ms: u8,
 }
 

@@ -158,7 +158,7 @@ pub struct ScoredSummary {
     pub resident_counted: bool,
     pub source: LoadReportSource,
     /// How long after the sample instant a placeholder of a worker's only rank was observed, in
-    /// milliseconds; 0 for any other report.
+    /// milliseconds, if it holds waiting tokens and no count of requests; 0 for any other report.
     pub lone_estimate_lead_ms: u8,
 }
 
