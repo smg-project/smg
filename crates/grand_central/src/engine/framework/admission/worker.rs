@@ -131,25 +131,12 @@ impl Held {
         now: u64,
         columns: &[SignalColumn],
         (changed, url_faulted): (bool, bool),
-        pending: &super::PendingReadiness,
         payloads: &mut DeferredPayloads,
     ) -> Option<(u64, bool)> {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return Some((self.valid_through, false));
         }
-        self.restate_until(key, now, columns, (true, url_faulted), pending, payloads)
-    }
-
-    pub(super) fn restate_until(
-        &mut self,
-        key: Key,
-        now: u64,
-        columns: &[SignalColumn],
-        (wake_sized, url_faulted): (bool, bool),
-        pending: &super::PendingReadiness,
-        payloads: &mut DeferredPayloads,
-    ) -> Option<(u64, bool)> {
-        let reopened = self.restate(key, now, (wake_sized, url_faulted), pending, payloads)?;
+        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -1132,20 +1119,15 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers `(cleared, gained, raced)`: whether this restate cleared an
-    /// overload mark, whether it freed queue room past the turns out (`LoadLimits::moved`),
-    /// and whether a readiness transition raced setting `NOT_READY`.
-    pub(super) fn restated(&self, read: u64, is: u64, ready_gen: u64) -> (bool, bool, bool) {
+    /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
+    /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
+    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
         let mut was = read;
         loop {
             let moved = was ^ read;
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
-            #[cfg(test)]
-            super::tests::run_the_restate_cas_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
-                    let raced = !was & next & NOT_READY != 0
-                        && self.readiness_gen.load(SeqCst) != ready_gen;
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     let mut gained = false;
@@ -1160,7 +1142,7 @@ impl Since {
                         // The judgment read the tally before a pick or a clear that ran since.
                         cleared |= self.rejudged();
                     }
-                    return (cleared, gained, raced);
+                    return (cleared, gained);
                 }
                 Err(now) => was = now,
             }

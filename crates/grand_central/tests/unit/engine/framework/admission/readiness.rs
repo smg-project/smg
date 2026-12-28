@@ -1,9 +1,16 @@
+//! A worker that is ready again reopens by the sweep's own pass, run early
+//! ([`Admitted::recovered`]); a loss of readiness waits for [`Admitted::swept`].
+
 use std::{
-    panic::panic_any,
+    cell::Cell,
+    future::Future,
+    panic::{catch_unwind, panic_any, AssertUnwindSafe},
+    pin::pin,
     sync::{
-        atomic::{AtomicU8, Ordering::SeqCst},
+        atomic::{AtomicU8, AtomicUsize, Ordering::SeqCst},
         Arc,
     },
+    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
 
@@ -16,107 +23,227 @@ use smg_worker::{
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
     model_card::ModelCard,
     runtime::StallReason,
-    test_support::{
-        no_health_check, panicking_reads, ready_worker, PANIC_ROUTING_STATE, PANIC_STATUS,
-    },
+    test_support::{no_health_check, panicking_reads, ready_worker, PANIC_URL},
     worker::{NamedValue, WorkerStatus},
 };
 use tokio::sync::Notify;
 
 use super::{
-    super::{NOT_READY, RETIRED},
-    at_the_restate_cas, expiring_queued_rule, load_limit, on_join_runtime_state, room_holding,
-    Admitted, BandEntries, CostTerm, DispatchCredit, Hold, LoadLimitRule, Room, SentSettings,
+    super::{has_room, BandTerms, Recovery},
+    expiring_queued_rule, load_limit,
+    look::at_the_look,
+    on_join_runtime_state, Admitted, BandEntries, CostTerm, Hold, LoadLimitRule, LoadLimits,
     COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
 };
 use crate::{
-    document::spec::QueueOrder,
-    engine::{
-        framework::admission::BandTerms,
-        records::{worker_id, DecisionClock},
-    },
+    document::spec::QueuePreemptible,
+    engine::records::{worker_id, DecisionClock},
 };
 
-fn enforced_hold() -> Hold {
-    Hold {
-        enforce: true,
-        queue_size: 8,
-        queue_timeout_ms: 60_000,
-        ..COUNT_ONLY
+const SECOND: Duration = Duration::from_secs(1);
+
+type List = Arc<[Arc<dyn Worker>]>;
+/// Loses the worker on `true` and brings it back on `false`.
+type Turn = Box<dyn Fn(bool)>;
+
+struct Bed {
+    admitted: Arc<Admitted>,
+    limits: Arc<LoadLimits>,
+    recovery: Arc<Recovery>,
+    wake: Arc<Notify>,
+    clock: DecisionClock,
+    start: Instant,
+}
+
+fn bed(rule: impl FnOnce(&mut Admitted) -> LoadLimitRule) -> Bed {
+    bed_holding(COUNT_ONLY, rule)
+}
+
+fn bed_holding(hold: Hold, rule: impl FnOnce(&mut Admitted) -> LoadLimitRule) -> Bed {
+    let mut admitted = Admitted::new(1);
+    let rule = rule(&mut admitted);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);
+    let wake = Arc::new(Notify::new());
+    let recovery = Arc::new(Recovery::new(Arc::clone(&wake)));
+    admitted.share_recovery(&recovery);
+    let limits = admitted.load_limits(0, MODEL).expect("the admission is on");
+    Bed {
+        admitted: Arc::new(admitted),
+        limits,
+        recovery,
+        wake,
+        clock: DecisionClock::new(),
+        start: Instant::now(),
     }
 }
 
-fn first_fit_hold() -> Hold {
-    let entries = BandEntries::of([BandTerms {
-        bands: (i32::MIN, -1),
-        queue_timeout_ms: 60_000,
-        queue_size: 8,
-        queue_order: QueueOrder::FirstFit,
-        ..BandTerms::NOTHING
-    }]);
-    Hold {
-        enforce: true,
-        queue_size: 8,
-        queue_timeout_ms: 60_000,
-        entries,
-        ..COUNT_ONLY
+fn sent(_: &mut Admitted) -> LoadLimitRule {
+    load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, None)
+}
+
+fn queued(_: &mut Admitted) -> LoadLimitRule {
+    load_limit(&[(QUEUED, 1.0)], 4.0, None)
+}
+
+impl Bed {
+    fn at(&self, seconds: u32) -> Instant {
+        self.start + SECOND * seconds
+    }
+
+    fn staffed_as(&self, model: &str, list: &List, loads: Option<&LoadSnapshot>, at: Instant) {
+        let limits = self.admitted.load_limits(0, model).expect("the model's");
+        let ids: Vec<_> = list.iter().map(|worker| worker_id(&**worker)).collect();
+        let list = (list, &*ids, None);
+        self.admitted
+            .staffed(&limits, 0, list, loads, &self.clock, at);
+    }
+
+    fn staffed(&self, list: &List) {
+        self.staffed_as(MODEL, list, None, self.start);
+    }
+
+    fn swept(&self, seconds: u32) -> u64 {
+        self.admitted.swept(&self.clock, self.at(seconds)).1
+    }
+
+    fn recovered(&self, seconds: u32) -> u64 {
+        self.admitted.recovered(&self.clock, self.at(seconds)).1
+    }
+
+    fn open(&self, worker: &Arc<dyn Worker>) -> bool {
+        let member = self
+            .admitted
+            .member_of(&self.limits, 0, (worker_id(&**worker), 0));
+        member.is_some_and(|member| has_room(member.load.over.load(SeqCst), 0))
+    }
+
+    /// Workers whose room the load limit counts, also one that no list names yet.
+    fn counted(&self) -> u32 {
+        let mut counted = 0;
+        self.admitted.uses(|told| counted += told.workers);
+        counted
+    }
+
+    /// Whether the ticket task was woken and found a recovery, both taken as it takes them.
+    fn told(&self) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        let woken = pin!(self.wake.notified()).poll(&mut cx).is_ready();
+        assert_eq!(
+            self.recovery.take(),
+            woken,
+            "the flag and the wake go together"
+        );
+        woken
     }
 }
 
-fn enforced_room(limit: f64, workers: usize) -> (Room, Arc<DispatchCredit>, Instant) {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = LoadLimitRule {
-        reopen: 100,
-        ..load_limit(
-            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
-            limit,
-            Some(&tally),
-        )
-    };
-    let room = room_holding(enforced_hold(), |_| vec![rule], workers);
-    let start = Instant::now();
-    let reports: Vec<_> = (0..workers).map(|at| (at, 0)).collect();
-    room.staffed(&room.loads(&reports, start), start);
-    (room, tally, start)
+fn workers<const N: usize>() -> [Arc<dyn Worker>; N] {
+    std::array::from_fn(|at| ready_worker(&format!("http://recovery-{at}:8000"), MODEL))
 }
 
-fn basic_breaker_worker(url: &str) -> Arc<BasicWorker> {
-    let cb = CircuitBreakerConfig {
+fn breaker(timeout: Duration) -> CircuitBreakerConfig {
+    CircuitBreakerConfig {
         failure_threshold: 1,
         success_threshold: 1,
-        timeout_duration: Duration::from_secs(60),
+        timeout_duration: timeout,
         window_duration: Duration::from_secs(60),
-    };
-    let worker = <BasicWorkerBuilder>::new(url)
+    }
+}
+
+fn breaker_worker() -> Arc<BasicWorker> {
+    let worker = <BasicWorkerBuilder>::new("http://recovery-breaker:8000")
         .model(ModelCard::new(MODEL))
         .health_config(no_health_check())
-        .circuit_breaker_config(cb)
+        .circuit_breaker_config(breaker(Duration::from_secs(60)))
         .build();
     worker.set_status(WorkerStatus::Ready);
     Arc::new(worker)
 }
 
-fn arm_expired_open_breaker(worker: &BasicWorker) {
-    let expired = CircuitBreaker::with_config_and_label(
-        CircuitBreakerConfig {
-            failure_threshold: 1,
-            success_threshold: 1,
-            timeout_duration: Duration::ZERO,
-            window_duration: Duration::from_secs(60),
-        },
-        String::new(),
-    );
-    expired.record_outcome(false);
-    worker.circuit_breaker.store(Arc::new(expired));
+#[test]
+fn every_kind_of_recovery_tells_the_ticket_task_and_no_loss_does() {
+    let worker = breaker_worker();
+    let list: List = Arc::from([Arc::clone(&worker) as Arc<dyn Worker>]);
+    let bed = bed(sent);
+    bed.staffed(&list);
+
+    let status = |status| {
+        let worker = Arc::clone(&worker);
+        Box::new(move |lost| worker.set_status(if lost { status } else { WorkerStatus::Ready }))
+            as Turn
+    };
+    let (opened, stalled) = (Arc::clone(&worker), Arc::clone(&worker));
+    let kinds: [(&str, Turn); 5] = [
+        ("not ready", status(WorkerStatus::NotReady)),
+        ("draining", status(WorkerStatus::Draining)),
+        ("failed", status(WorkerStatus::Failed)),
+        (
+            "breaker",
+            Box::new(move |lost| {
+                if lost {
+                    opened.record_circuit_breaker_outcome(false);
+                } else {
+                    opened.reset_circuit_breaker();
+                }
+            }),
+        ),
+        (
+            "stall",
+            Box::new(move |lost| {
+                assert!(stalled.set_stall(lost.then_some(StallReason::Unreachable)));
+            }),
+        ),
+    ];
+    let mut at = 0;
+    for overloaded in [false, true] {
+        worker.set_overloaded(overloaded);
+        for (kind, turn) in &kinds {
+            let case = format!("{kind}, overloaded={overloaded}");
+            at += 1;
+            turn(true);
+            assert!(!bed.told(), "{case}: a loss starts no pass");
+            assert!(bed.open(&list[0]), "{case}: and closes nothing itself");
+            bed.swept(at);
+            assert!(!bed.open(&list[0]), "{case}: the sweep closes it");
+            assert!(!bed.told(), "{case}: nor does the sweep that closes it");
+            turn(false);
+            assert!(bed.told(), "{case}: the recovery is told");
+            assert_eq!(bed.recovered(at), 0);
+            assert!(bed.open(&list[0]), "{case}: the early pass opens it");
+        }
+    }
 }
 
-fn held_loads(
-    workers: &[Arc<dyn Worker>],
-    entries: &[(usize, i32)],
-    at: Instant,
-) -> Arc<LoadSnapshot> {
-    let reports = entries.iter().map(|&(place, queued)| {
-        let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+#[test]
+fn an_early_pass_opens_the_recovered_worker_and_leaves_a_lost_one_to_the_sweep() {
+    let [back, lost] = workers();
+    let list: List = Arc::from([Arc::clone(&back), Arc::clone(&lost)]);
+    let bed = bed(sent);
+    bed.staffed(&list);
+    back.set_status(WorkerStatus::NotReady);
+    bed.swept(1);
+
+    lost.set_status(WorkerStatus::NotReady);
+    back.set_status(WorkerStatus::Ready);
+    assert!(bed.told());
+    bed.recovered(1);
+    assert!(bed.open(&back));
+    assert!(
+        bed.open(&lost),
+        "one worker's recovery closes no other early"
+    );
+    bed.swept(2);
+    assert!(!bed.open(&lost));
+}
+
+#[test]
+fn an_early_pass_keeps_an_open_workers_next_expiry() {
+    let [back, open] = workers();
+    let list: List = Arc::from([Arc::clone(&back), Arc::clone(&open)]);
+    let bed = bed(|admitted| expiring_queued_rule(admitted, 4.0));
+    // The open worker's value ages out first.
+    let reports = [(&back, bed.at(2)), (&open, bed.start)].map(|(worker, at)| {
+        let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
         report.sampled_at = Some(at);
         report.loads[0].values = vec![NamedValue {
             name: "held".into(),
@@ -124,636 +251,270 @@ fn held_loads(
             value: 0.0,
             age_ms: None,
         }];
-        (workers[place].url().to_owned(), report)
+        (worker.url().to_owned(), report)
     });
-    LoadSnapshot::from_loads_for_test(reports.collect())
-}
-
-#[test]
-fn off_path_recovery_reopens_not_ready_drain_breaker_and_stall_without_sweep() {
-    let rule = LoadLimitRule {
-        reopen: 100,
-        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
-    };
-    let mut admitted = Admitted::new(1);
-    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
-    let wake = Arc::new(Notify::new());
-    admitted.share_readiness_wake(Arc::clone(&wake));
-    let limits = admitted.load_limits(0, MODEL).expect("admission active");
-    let w0 = basic_breaker_worker("http://recover-0:8000");
-    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0) as Arc<dyn Worker>]);
-    let id = worker_id(&*w0);
-    let clock = DecisionClock::new();
-    let mut now = Instant::now();
-    admitted.staffed(&limits, 0, (&workers, &[id], None), None, &clock, now);
-    assert!(limits.open());
-
-    let uses_workers = |a: &Admitted| {
-        let mut out = Vec::new();
-        a.uses(|u| out.push(u.workers));
-        out
-    };
-
-    for status in [
-        WorkerStatus::NotReady,
-        WorkerStatus::Draining,
-        WorkerStatus::Failed,
-    ] {
-        w0.set_status(status);
-        now += Duration::from_secs(1);
-        admitted.swept(&clock, now);
-        assert!(!limits.open(), "sweep closes worker for {status:?}");
-        assert!(
-            !admitted.has_pending_readiness(),
-            "non-raced close sweep for {status:?} must not queue pending readiness"
-        );
-        assert_eq!(uses_workers(&admitted), [0]);
-
-        limits.waits(true);
-        w0.set_status(WorkerStatus::Ready);
-        assert!(
-            admitted.has_pending_readiness(),
-            "recovery from {status:?} must queue pending readiness"
-        );
-        let (woke, faults) = admitted.restated_readiness(&clock, now + Duration::from_millis(5));
-        assert_eq!((woke, faults), (true, 0));
-        limits.waits(false);
-        assert!(limits.open(), "restated_readiness must publish open latch");
-        assert!(!admitted.has_pending_readiness());
-        assert_eq!(uses_workers(&admitted), [1]);
-    }
-
-    w0.record_circuit_breaker_outcome(false);
-    now += Duration::from_secs(1);
-    admitted.swept(&clock, now);
-    assert!(!limits.open());
-    limits.waits(true);
-    w0.reset_circuit_breaker();
-    assert!(admitted.has_pending_readiness());
+    let loads = LoadSnapshot::from_loads_for_test(reports.into_iter().collect());
+    bed.staffed_as(MODEL, &list, Some(&loads), bed.at(2));
+    back.set_status(WorkerStatus::NotReady);
+    bed.swept(3);
+    back.set_status(WorkerStatus::Ready);
+    bed.recovered(3);
+    assert!(bed.open(&back));
     assert_eq!(
-        admitted.restated_readiness(&clock, now + Duration::from_millis(5)),
-        (true, 0)
+        bed.admitted.valid_through.load(SeqCst),
+        bed.clock.micros(bed.start + MAX_AGE),
+        "the next request still checks the open worker's value in time"
     );
-    limits.waits(false);
-    assert!(limits.open());
-
-    assert!(w0.set_stall(Some(StallReason::Unreachable)));
-    now += Duration::from_secs(1);
-    admitted.swept(&clock, now);
-    assert!(!limits.open());
-    limits.waits(true);
-    assert!(w0.set_stall(None));
-    assert!(admitted.has_pending_readiness());
-    assert_eq!(
-        admitted.restated_readiness(&clock, now + Duration::from_millis(5)),
-        (true, 0)
-    );
-    limits.waits(false);
-    assert!(limits.open());
 }
 
 #[test]
-fn readiness_loss_on_open_member_does_not_queue_pending_or_close() {
-    let rule = LoadLimitRule {
-        reopen: 100,
-        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+fn an_early_pass_leaves_the_once_a_second_work_to_the_sweep() {
+    let terms = |bands| BandTerms {
+        bands,
+        ..BandTerms::default()
     };
-    let mut admitted = Admitted::new(1);
-    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
-    let limits = admitted.load_limits(0, MODEL).expect("admission active");
-    let w0 = basic_breaker_worker("http://open-loss-0:8000");
-    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0) as Arc<dyn Worker>]);
-    let id = worker_id(&*w0);
-    let clock = DecisionClock::new();
-    let now = Instant::now();
-    admitted.staffed(&limits, 0, (&workers, &[id], None), None, &clock, now);
-    assert!(limits.open());
-
-    w0.record_circuit_breaker_outcome(false);
-    assert!(
-        !admitted.has_pending_readiness(),
-        "breaker open on an open member is left to the restate and the sweep"
-    );
-    assert!(
-        limits.open(),
-        "a loss of readiness on an open member is left to the restate and the sweep"
-    );
-
-    w0.reset_circuit_breaker();
-    w0.set_status(WorkerStatus::Draining);
-    assert!(
-        !admitted.has_pending_readiness(),
-        "drain on an open member is left to the restate and the sweep"
-    );
-    assert!(limits.open());
-}
-
-#[test]
-fn retired_member_readiness_callback_does_not_queue_pending() {
-    let (room, _, start) = enforced_room(1.0, 1);
-    let member = room
-        .admitted
-        .member_of(&room.load_limits, 0, (room.ids[0], 0))
-        .expect("member");
-    room.workers[0].set_status(WorkerStatus::NotReady);
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(1));
-    assert_ne!(member.load.over.load(SeqCst) & NOT_READY, 0);
-
-    // Retire `Since` while `Member`'s observer guard is still registered.
-    member.gone();
-    assert_ne!(member.load.over.load(SeqCst) & RETIRED, 0);
-
-    room.workers[0].set_status(WorkerStatus::Ready);
-    assert!(
-        !room.admitted.has_pending_readiness(),
-        "retired Since must ignore readiness callbacks even though UNCOUNTED includes NOT_READY"
-    );
-}
-
-#[test]
-fn pending_readiness_clears_after_take_and_skips_departed_keys() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = LoadLimitRule {
-        reopen: 100,
-        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    let entries = BandEntries::of([terms((100, i32::MAX)), terms((-100, -1))]).putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        entries,
+        ..COUNT_ONLY
     };
-    let mut admitted = Admitted::new(1);
-    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
-    let limits = admitted.load_limits(0, MODEL).expect("admission active");
-    let w0 = ready_worker("http://depart-0:8000", MODEL);
-    let id = worker_id(&*w0);
-    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
-    let clock = DecisionClock::new();
-    let t0 = Instant::now();
-    admitted.staffed(&limits, 0, (&list, &[id], None), None, &clock, t0);
+    let [worker] = workers();
+    let list: List = Arc::from([worker]);
+    let bed = bed_holding(hold, sent);
+    bed.staffed(&list);
+    let outs = || bed.limits.put_out_list().expect("entries that put out");
 
-    assert_eq!(admitted.restated_readiness(&clock, t0), (false, 0));
+    outs().owe();
+    bed.limits.mark_unobservable_stale();
+    bed.admitted.kept.lock().share_changed = true;
+    bed.recovered(1);
+    assert!(
+        outs().take_owed(),
+        "a room owed to an arrival is not forgiven early"
+    );
+    assert_ne!(bed.limits.unobservable_stale_gen(), 0);
+    assert!(bed.admitted.kept.lock().share_changed);
 
-    w0.set_status(WorkerStatus::NotReady);
-    admitted.swept(&clock, t0 + Duration::from_secs(1));
-    w0.set_status(WorkerStatus::Ready);
-    assert!(admitted.has_pending_readiness());
+    outs().owe();
+    bed.swept(2);
+    assert!(!outs().take_owed());
+    assert_eq!(bed.limits.unobservable_stale_gen(), 0);
+    assert!(!bed.admitted.kept.lock().share_changed);
+}
 
-    // Depart before restated_readiness runs; queue still drains cleanly with zero wakes.
+#[test]
+fn an_early_pass_retires_a_recovered_worker_that_no_live_list_names() {
+    let [worker] = workers();
+    let list: List = Arc::from([Arc::clone(&worker)]);
+    let bed = bed(sent);
+    bed.staffed(&list);
+    worker.set_status(WorkerStatus::NotReady);
+    bed.swept(1);
+    worker.set_status(WorkerStatus::Ready);
     drop(list);
-    admitted.swept(&clock, t0 + Duration::from_secs(2));
-    assert!(!admitted.has_pending_readiness());
-    admitted.pending_readiness().push((id, 0));
-    assert!(admitted.has_pending_readiness());
-    assert_eq!(
-        admitted.restated_readiness(&clock, t0 + Duration::from_secs(3)),
-        (false, 0)
-    );
-    assert!(
-        !admitted.has_pending_readiness(),
-        "restated_readiness must clear pending flag after draining keys"
-    );
+    assert!(bed.told());
+    bed.recovered(1);
+    assert!(!bed.open(&worker));
+    assert!(bed.admitted.kept.lock().workers.is_empty());
 }
 
 #[test]
-fn sweep_clears_prior_pending_and_keeps_mid_sweep_recovery() {
-    let (room, _, start) = enforced_room(1.0, 2);
-    // Keep worker 0 overloaded via queued load report so it does not time out across sweeps.
-    room.admitted.reported(
-        &room.loads(&[(0, 1), (1, 0)], start + Duration::from_millis(50)),
-        &room.clock,
-        start + Duration::from_millis(50),
-    );
-    room.workers[1].set_status(WorkerStatus::NotReady);
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(1));
-    assert!(!room.load_limits.open());
-
-    room.workers[1].set_status(WorkerStatus::Ready);
-    assert!(room.admitted.has_pending_readiness());
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(2));
-    assert!(
-        !room.admitted.has_pending_readiness(),
-        "sweep must clear pending readiness queued before the sweep"
-    );
-    assert!(room.load_limits.open());
-
-    // Mark worker 1 NotReady via sweep, then trigger its recovery mid-sweep during CAS.
-    room.workers[1].set_status(WorkerStatus::NotReady);
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(3));
-    assert!(!room.load_limits.open());
-
-    let recover = Arc::clone(&room.workers[1]);
-    at_the_restate_cas(move || {
-        recover.set_status(WorkerStatus::Ready);
-    });
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(4));
-    assert!(
-        room.admitted.has_pending_readiness(),
-        "sweep must clear pending_readiness before iterating workers so mid-sweep recovery stays queued"
-    );
-}
-
-#[test]
-fn race2_ready_recovery_before_restated_cas_requeues_off_path() {
-    let (room, _, start) = enforced_room(1.0, 1);
-    let member = room
-        .admitted
-        .member_of(&room.load_limits, 0, (room.ids[0], 0))
-        .expect("member");
-    assert_eq!(member.load.over.load(SeqCst) & NOT_READY, 0);
-
-    // Worker is NotReady when read_ready runs, then recovers to Ready right before restated's CAS
-    // while NOT_READY is still 0 (so the observer sees NOT_READY == 0 and does not push).
-    room.workers[0].set_status(WorkerStatus::NotReady);
-    let w0 = Arc::clone(&room.workers[0]);
-    at_the_restate_cas(move || {
-        w0.set_status(WorkerStatus::Ready);
-    });
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(1));
-    assert_ne!(
-        member.load.over.load(SeqCst) & NOT_READY,
-        0,
-        "stale restate CAS wrote NOT_READY"
-    );
-    assert!(
-        room.admitted.has_pending_readiness(),
-        "post-CAS Dekker check must requeue key when readiness_gen moved before setting NOT_READY"
-    );
-
-    room.load_limits.waits(true);
-    let (woke, faults) = room
-        .admitted
-        .restated_readiness(&room.clock, start + Duration::from_millis(1010));
-    assert_eq!((woke, faults), (true, 0));
-    room.load_limits.waits(false);
-    assert_eq!(member.load.over.load(SeqCst) & NOT_READY, 0);
-    assert!(room.load_limits.open());
-}
-
-#[test]
-fn mark_not_ready_racing_ready_recovery_requeues_off_path() {
-    let (room, _, start) = enforced_room(1.0, 1);
-    let key = (room.ids[0], 0);
-    let member = room
-        .admitted
-        .member_of(&room.load_limits, 0, key)
-        .expect("member");
-
-    room.workers[0].set_status(WorkerStatus::NotReady);
-    {
-        let mut kept = room.admitted.kept.lock();
-        let held = kept.workers.get_mut(&key).expect("held");
-        for m in &mut held.of {
-            m.ready_gen = m.since.readiness_gen.load(SeqCst);
-        }
-        room.workers[0].set_status(WorkerStatus::Ready);
-        assert!(
-            !room.admitted.has_pending_readiness(),
-            "observer saw NOT_READY == 0 before mark_not_ready"
-        );
-        held.mark_not_ready(Some((key, room.admitted.pending_readiness())));
-    }
-    assert_ne!(member.load.over.load(SeqCst) & NOT_READY, 0);
-    assert!(
-        room.admitted.has_pending_readiness(),
-        "mark_not_ready Dekker post-check must requeue key when readiness_gen moved"
-    );
-    room.load_limits.waits(true);
-    let (woke, faults) = room
-        .admitted
-        .restated_readiness(&room.clock, start + Duration::from_millis(50));
-    assert_eq!((woke, faults), (true, 0));
-    room.load_limits.waits(false);
-    assert!(room.load_limits.open());
-}
-
-#[test]
-fn timed_out_breaker_republished_during_restate_reopens_in_same_pass() {
-    let rule = LoadLimitRule {
-        reopen: 100,
-        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
-    };
-    let mut admitted = Admitted::new(1);
-    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
-    let limits = admitted.load_limits(0, MODEL).expect("admission active");
-    let w0 = basic_breaker_worker("http://retry-cb-0:8000");
-    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0) as Arc<dyn Worker>]);
-    let id = worker_id(&*w0);
-    let clock = DecisionClock::new();
-    let start = Instant::now();
-    admitted.staffed(&limits, 0, (&workers, &[id], None), None, &clock, start);
-    assert!(limits.open());
-
-    w0.record_circuit_breaker_outcome(false);
-    admitted.swept(&clock, start + Duration::from_secs(1));
-    assert!(!limits.open());
-
-    arm_expired_open_breaker(&w0);
-    let member = admitted.member_of(&limits, 0, (id, 0)).expect("member");
-    let gen_before = member.readiness_gen.load(SeqCst);
-
-    admitted.swept(&clock, start + Duration::from_secs(2));
-    assert!(member.readiness_gen.load(SeqCst) > gen_before);
-    assert!(
-        limits.open(),
-        "timed-out breaker republished inside worker_ready must reopen in the same sweep pass"
-    );
-}
-
-#[test]
-fn draining_worker_with_panicking_status_still_closes_on_restate() {
-    let mask = Arc::new(AtomicU8::new(0));
-    let w0 = panicking_reads(
-        ready_worker("http://status-panic:8000", MODEL),
-        Arc::clone(&mask),
-    );
-    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
-    let id = worker_id(&*w0);
-
-    let rule = LoadLimitRule {
-        reopen: 100,
-        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
-    };
-    let mut admitted = Admitted::new(1);
-    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
-    let limits = admitted.load_limits(0, MODEL).expect("admission active");
-    let clock = DecisionClock::new();
-    let start = Instant::now();
-    admitted.staffed(&limits, 0, (&workers, &[id], None), None, &clock, start);
-    assert!(limits.open());
-
-    w0.set_status(WorkerStatus::Draining);
-    mask.store(PANIC_STATUS, SeqCst);
-    let (_, faults) = admitted.swept(&clock, start + Duration::from_secs(1));
-    assert_eq!(faults, 0, "worker_ready must not call Worker::status()");
-    assert!(!limits.open());
-}
-
-#[test]
-fn replacement_runtime_state_panic_preserves_standing_sent_only_membership() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = LoadLimitRule {
-        reopen: 100,
-        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
-    };
-    let mut admitted = Admitted::new(1);
-    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
-    let limits = admitted.load_limits(0, MODEL).expect("admission active");
-    let clock = DecisionClock::new();
-    let start = Instant::now();
-
-    let w1 = ready_worker("http://rebind-panic:8000", MODEL);
-    let id = worker_id(&*w1);
-    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
-    admitted.staffed(&limits, 0, (&list1, &[id], None), None, &clock, start);
-    assert!(limits.open());
-
-    let w2 = ready_worker("http://rebind-panic:8000", MODEL);
-    let list2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w2)]);
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _hook = on_join_runtime_state(|_| {
-            panic_any("simulated replacement runtime_state panic");
+fn an_early_pass_opens_nothing_for_a_join_that_panicked_before_its_list_was_recorded() {
+    let [joined, fails] = workers();
+    let list: List = Arc::from([Arc::clone(&joined), fails]);
+    let bed = bed(|_| load_limit(&[(CostTerm::InFlight, 1.0)], 4.0, None));
+    let unwound = {
+        // Two reads for each worker: the observer's, then the load limit's own.
+        let reads = Cell::new(0);
+        let _hook = on_join_runtime_state(move |_| {
+            reads.set(reads.get() + 1);
+            if reads.get() == 4 {
+                panic_any("the second worker's load limit reads its runtime");
+            }
         });
-        admitted.staffed(
-            &limits,
-            0,
-            (&list2, &[id], None),
-            None,
-            &clock,
-            start + Duration::from_millis(10),
-        );
-    }));
+        catch_unwind(AssertUnwindSafe(|| bed.staffed(&list)))
+    };
     assert!(unwound.is_err());
-
-    {
-        let kept = admitted.kept.lock();
-        let held = kept.workers.get(&(id, 0)).expect("original binding kept");
-        assert!(held.holds(&w1), "must keep original worker on unwind");
-        assert!(!held.of.is_empty());
-    }
-    drop(list2);
-    admitted.swept(&clock, start + Duration::from_secs(1));
-    assert!(limits.open());
-    let mut uses = Vec::new();
-    admitted.uses(|u| uses.push((u.used, u.ceiling, u.workers)));
-    assert_eq!(uses, [(0.0, 1.0, 1)]);
+    joined.set_status(WorkerStatus::NotReady);
+    joined.set_status(WorkerStatus::Ready);
+    assert!(bed.told(), "the first worker's observer outlives the join");
+    bed.recovered(1);
+    assert_eq!(bed.counted(), 0);
+    assert!(bed.admitted.kept.lock().workers.is_empty());
 }
 
 #[test]
-fn sweep_replacement_runtime_state_panic_counts_fault_closes_key_and_retries() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = LoadLimitRule {
-        reopen: 100,
-        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
-    };
-    let mut admitted = Admitted::new(1);
-    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
-    let limits = admitted.load_limits(0, MODEL).expect("admission active");
-    let clock = DecisionClock::new();
-    let t0 = Instant::now();
-
-    let w1 = ready_worker("http://sweep-rebind:8000", MODEL);
-    let w2 = ready_worker("http://sweep-rebind:8000", MODEL);
-    let id = worker_id(&*w1);
-    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
-    let list2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w2)]);
-    admitted.staffed(&limits, 0, (&list1, &[id], None), None, &clock, t0);
-    admitted.staffed(
-        &limits,
-        0,
-        (&list2, &[id], None),
-        None,
-        &clock,
-        t0 + Duration::from_millis(10),
-    );
-    assert!(limits.open());
-
-    // Drop newer list2 while w2 stays Ready and surviving w1's runtime_state() panics.
-    drop(list2);
-    {
-        let _hook = on_join_runtime_state(|_| {
-            panic_any("simulated sweep replacement runtime_state panic");
-        });
-        let (_, faults) = admitted.swept(&clock, t0 + Duration::from_secs(1));
-        assert_eq!(
-            faults, 1,
-            "sweep must contain runtime_state panic and count 1 fault"
-        );
-    }
-    let member = admitted.member_of(&limits, 0, (id, 0)).expect("member");
-    assert_ne!(
-        member.load.over.load(SeqCst) & NOT_READY,
-        0,
-        "failed sweep rebind must close the expired registration and skip restating it"
-    );
-    assert!(!limits.open());
-
-    // Expired registration's observer was detached so toggling w2 cannot re-queue it.
-    w2.set_status(WorkerStatus::NotReady);
-    w2.set_status(WorkerStatus::Ready);
-    assert!(!admitted.has_pending_readiness());
-
-    // Once w1's runtime_state() succeeds, the next sweep rebinds w1 and reopens the room.
-    let (_, faults) = admitted.swept(&clock, t0 + Duration::from_secs(2));
-    assert_eq!(faults, 0);
-    assert!(admitted
-        .kept
-        .lock()
-        .workers
-        .get(&(id, 0))
-        .expect("rebound")
-        .holds(&w1));
-    assert!(limits.open());
-    drop(list1);
-}
-
-#[test]
-fn off_path_recovery_updates_valid_through_parks_on_panic_and_wakes_sized_pool() {
+fn an_early_pass_reads_a_pending_report_before_it_opens_the_worker() {
     let mask = Arc::new(AtomicU8::new(0));
-    let w0 = panicking_reads(
-        ready_worker("http://expiry-0:8000", MODEL),
-        Arc::clone(&mask),
-    );
-    let w1 = ready_worker("http://expiry-1:8000", MODEL);
-    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
-    let ids = [worker_id(&*w0), worker_id(&*w1)];
-
-    let mut admitted = Admitted::new(1);
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let expiring = expiring_queued_rule(&mut admitted, 4.0);
-    let rule = LoadLimitRule {
-        reopen: 100,
-        signals: expiring.signals,
-        ..load_limit(
-            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
-            4.0,
-            Some(&tally),
-        )
+    let [inner] = workers();
+    let worker = panicking_reads(inner, Arc::clone(&mask));
+    let url = worker.url().to_owned();
+    let list: List = Arc::from([Arc::clone(&worker)]);
+    let bed = bed(queued);
+    let loads = |queued: i32, at: Instant| {
+        let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        LoadSnapshot::from_loads_for_test(std::iter::once((url.clone(), report)).collect())
     };
-    admitted.admit("batch", (i32::MIN, -1), vec![rule], first_fit_hold(), [0]);
-    let limits = admitted.load_limits(0, MODEL).expect("batch");
-    let clock = DecisionClock::new();
-    let t0 = Instant::now();
-    let loads = held_loads(&list, &[(0, 0), (1, 0)], t0);
-    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&loads), &clock, t0);
-    assert!(limits.open());
+    bed.staffed_as(MODEL, &list, Some(&loads(0, bed.start)), bed.start);
+    assert!(bed.open(&worker));
+    worker.set_status(WorkerStatus::NotReady);
+    bed.swept(1);
 
-    // Close w0 via sweep while w1 stays open, then arm routing_state panic before recovery.
-    w0.set_status(WorkerStatus::NotReady);
-    admitted.swept(&clock, t0 + Duration::from_secs(1));
-    assert!(limits.open(), "w1 keeps pool open");
-    mask.store(PANIC_ROUTING_STATE, SeqCst);
-    w0.set_status(WorkerStatus::Ready);
-    assert!(admitted.has_pending_readiness());
-
-    // Panic in restated_readiness after MAX_AGE parks valid_through and records key in retry.
-    let t_exp = t0 + MAX_AGE + Duration::from_secs(1);
-    let (woke, faults) = admitted.restated_readiness(&clock, t_exp);
-    assert_eq!((woke, faults), (false, 1));
-    assert!(
-        admitted.kept.lock().retry.contains_key(&(ids[0], 0)),
-        "failed restated_readiness must record key in retry"
-    );
-    assert_eq!(
-        admitted
-            .kept
-            .lock()
-            .workers
-            .get(&(ids[0], 0))
-            .expect("w0")
-            .valid_through,
-        u64::MAX,
-        "failed restated_readiness must park due valid_through"
-    );
-
-    // Clear panic, publish fresh report on w0 (still NotReady), clear expiries, then recover.
+    mask.store(PANIC_URL, SeqCst);
+    let full = loads(9, bed.at(1));
+    assert_eq!(bed.admitted.reported(&full, &bed.clock, bed.at(1)), 1);
     mask.store(0, SeqCst);
-    let t1 = t_exp + Duration::from_secs(1);
-    w0.set_status(WorkerStatus::NotReady);
-    let loads1 = held_loads(&list, &[(0, 0), (1, 0)], t1);
-    admitted.reported(&loads1, &clock, t1);
-    admitted.swept(&clock, t1 + Duration::from_secs(1));
-    let expected_until = clock.micros(t1 + MAX_AGE);
-    assert_eq!(admitted.valid_through.load(SeqCst), expected_until);
-
-    {
-        let mut kept = admitted.kept.lock();
-        kept.workers
-            .get_mut(&(ids[0], 0))
-            .expect("w0")
-            .valid_through = u64::MAX;
-        kept.expiries.clear();
-    }
-    admitted.valid_through.store(u64::MAX, SeqCst);
-
-    limits.waits(true);
-    w0.set_status(WorkerStatus::Ready);
-    let (woke, faults) = admitted.restated_readiness(&clock, t1 + Duration::from_secs(2));
-    assert_eq!(
-        (woke, faults),
-        (true, 0),
-        "FirstFit recovery with free peer must wake waiters"
-    );
-    assert_eq!(
-        admitted.valid_through.load(SeqCst),
-        expected_until,
-        "restated_readiness must update expiries and Admitted::valid_through"
-    );
-}
-
-fn take_wake(wake: &Notify) -> bool {
-    use std::{
-        future::Future,
-        pin::pin,
-        task::{Context, Waker},
-    };
-    let mut cx = Context::from_waker(Waker::noop());
-    pin!(wake.notified()).poll(&mut cx).is_ready()
-}
-
-#[test]
-fn building_an_admission_allocates_no_readiness_queue() {
-    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None);
-    let mut admitted = Admitted::new(1);
-    admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+    worker.set_status(WorkerStatus::Ready);
+    bed.recovered(1);
     assert!(
-        admitted.pending_readiness.get().is_none(),
-        "a spec that is only validated must not allocate the queue"
+        !bed.open(&worker),
+        "the idle report that the full one replaced opens nothing"
     );
 }
 
 #[test]
-fn a_recovery_wakes_through_the_wake_shared_before_or_after_the_first_join() {
-    for share_first in [true, false] {
-        let rule = LoadLimitRule {
-            reopen: 100,
-            ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
-        };
-        let mut admitted = Admitted::new(1);
-        admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
-        let limits = admitted.load_limits(0, MODEL).expect("admission active");
-        let worker = ready_worker("http://shared-wake-0:8000", MODEL);
-        let id = worker_id(&*worker);
-        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
-        let clock = DecisionClock::new();
-        let start = Instant::now();
-        let wake = Arc::new(Notify::new());
-        if share_first {
-            admitted.share_readiness_wake(Arc::clone(&wake));
-        }
-        admitted.staffed(&limits, 0, (&list, &[id], None), None, &clock, start);
-        if !share_first {
-            admitted.share_readiness_wake(Arc::clone(&wake));
-        }
-
-        worker.set_status(WorkerStatus::NotReady);
-        admitted.swept(&clock, start + Duration::from_secs(1));
-        assert!(!take_wake(&wake), "a loss of readiness wakes nothing");
-        worker.set_status(WorkerStatus::Ready);
-        assert!(
-            take_wake(&wake),
-            "share_first={share_first}: the recovery must reach the shared wake"
-        );
+fn a_runtime_read_that_panics_leaves_the_worker_to_the_sweep_until_the_next_list() {
+    let [worker] = workers();
+    let list: List = Arc::from([Arc::clone(&worker)]);
+    let bed = bed(sent);
+    {
+        let _hook = on_join_runtime_state(|_| panic_any("a runtime read"));
+        bed.staffed(&list);
     }
+    assert!(bed.open(&worker), "the join is as without the read");
+    worker.set_status(WorkerStatus::NotReady);
+    bed.swept(1);
+    worker.set_status(WorkerStatus::Ready);
+    assert!(!bed.told());
+    assert!(!bed.open(&worker));
+    bed.swept(2);
+    assert!(bed.open(&worker));
+
+    let again: List = Arc::from([Arc::clone(&worker)]);
+    bed.staffed_as(MODEL, &again, None, bed.at(2));
+    worker.set_status(WorkerStatus::NotReady);
+    bed.swept(3);
+    worker.set_status(WorkerStatus::Ready);
+    assert!(bed.told(), "the next list attached the observer");
+}
+
+#[test]
+fn a_replacement_whose_runtime_read_panics_fails_neither_the_sweep_nor_another_models_first_list() {
+    for by_sweep in [true, false] {
+        let [old] = workers();
+        let [newer] = workers();
+        let kept: List = Arc::from([Arc::clone(&old)]);
+        let gone: List = Arc::from([Arc::clone(&newer)]);
+        let bed = bed(sent);
+        bed.staffed(&kept);
+        bed.staffed(&gone);
+        drop(gone);
+        let other: List = Arc::from([ready_worker("http://recovery-other:8000", "other")]);
+        {
+            let _hook = on_join_runtime_state(|_| panic_any("a runtime read"));
+            if by_sweep {
+                assert_eq!(bed.swept(1), 0);
+            } else {
+                bed.staffed_as("other", &other, None, bed.at(1));
+            }
+        }
+        let key = (worker_id(&*old), 0);
+        let bound = bed.admitted.kept.lock();
+        let held = bound.workers.get(&key).expect("the address stands");
+        assert!(
+            held.holds(&old),
+            "by_sweep={by_sweep}: bound to the survivor"
+        );
+        drop(bound);
+        assert!(bed.open(&old), "by_sweep={by_sweep}");
+    }
+}
+
+#[test]
+fn a_rebound_worker_is_watched_in_place_of_the_one_it_replaces() {
+    let [old] = workers();
+    let [newer] = workers();
+    let kept: List = Arc::from([Arc::clone(&old)]);
+    let gone: List = Arc::from([Arc::clone(&newer)]);
+    let bed = bed(sent);
+    bed.staffed(&kept);
+    bed.staffed(&gone);
+    drop(gone);
+    bed.swept(1);
+    newer.set_status(WorkerStatus::NotReady);
+    newer.set_status(WorkerStatus::Ready);
+    assert!(!bed.told(), "the replaced registration is watched no more");
+    old.set_status(WorkerStatus::NotReady);
+    old.set_status(WorkerStatus::Ready);
+    assert!(bed.told());
+}
+
+#[test]
+fn a_recovery_behind_a_restates_readiness_read_leads_to_another_pass() {
+    let [worker] = workers();
+    let list: List = Arc::from([Arc::clone(&worker)]);
+    let bed = bed(sent);
+    bed.staffed(&list);
+    worker.set_status(WorkerStatus::NotReady);
+    let back = Arc::clone(&worker);
+    // Between the sweep's read of the worker and its write of the mark.
+    at_the_look(move || back.set_status(WorkerStatus::Ready));
+    bed.swept(1);
+    assert!(!bed.open(&worker), "the sweep wrote what it had read");
+    assert!(bed.told());
+    bed.recovered(1);
+    assert!(bed.open(&worker));
+}
+
+struct SeesTheLock {
+    admitted: Arc<Admitted>,
+    woken: AtomicUsize,
+    locked: AtomicUsize,
+}
+
+impl Wake for SeesTheLock {
+    fn wake(self: Arc<Self>) {
+        self.woken.fetch_add(1, SeqCst);
+        self.locked
+            .fetch_add(usize::from(self.admitted.is_locked()), SeqCst);
+    }
+}
+
+#[test]
+fn a_wake_that_starts_in_a_pass_waits_until_its_locks_are_free() {
+    let worker = breaker_worker();
+    let list: List = Arc::from([Arc::clone(&worker) as Arc<dyn Worker>]);
+    let bed = bed(sent);
+    bed.staffed(&list);
+    worker.record_circuit_breaker_outcome(false);
+    bed.swept(1);
+    assert!(!bed.open(&list[0]));
+
+    // The breaker's timeout is over, and the sweep's own read of the worker publishes that.
+    let expired = CircuitBreaker::with_config_and_label(breaker(Duration::ZERO), String::new());
+    expired.record_outcome(false);
+    worker.circuit_breaker.store(Arc::new(expired));
+    let sees = Arc::new(SeesTheLock {
+        admitted: Arc::clone(&bed.admitted),
+        woken: AtomicUsize::new(0),
+        locked: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(Arc::clone(&sees));
+    let mut told = pin!(bed.wake.notified());
+    assert_eq!(
+        told.as_mut().poll(&mut Context::from_waker(&waker)),
+        Poll::Pending
+    );
+    bed.swept(2);
+    assert_eq!(sees.woken.load(SeqCst), 1);
+    assert_eq!(
+        sees.locked.load(SeqCst),
+        0,
+        "a synchronous waker may restate"
+    );
+    assert!(bed.open(&list[0]), "the same pass opens it");
 }

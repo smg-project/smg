@@ -99,7 +99,7 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        admission::{booked, AheadState, FirstPass},
+        admission::{booked, AheadState, FirstPass, Recovery},
         limits::Charged,
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
@@ -228,6 +228,7 @@ pub struct InProcess {
     tickets: Arc<tickets::Tickets>,
     /// Weak references to `document` and `tickets` avoid a cycle.
     in_flight_wake: InFlightWakeFn,
+    recovery: Arc<Recovery>,
     listings: put_out::Listings,
     #[cfg(feature = "follower")]
     placed_by_host: series::PlacedByHost,
@@ -673,12 +674,13 @@ impl InProcess {
                 tickets.reported(&**in_force, now);
             }
         }));
+        let recovery = Arc::new(Recovery::new(tickets.orders_wake()));
         let wake_id = Arc::as_ptr(&tickets).addr();
         let bookings = OnceLock::new();
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
             admitted.share_active(Arc::clone(bookings.get_or_init(Arc::default)));
-            admitted.share_readiness_wake(tickets.orders_wake());
+            admitted.share_recovery(&recovery);
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
@@ -693,6 +695,7 @@ impl InProcess {
             words: AtomicU8::new(words),
             tickets,
             in_flight_wake,
+            recovery,
             listings: put_out::Listings::default(),
             document,
             telling: Mutex::new(()),
@@ -2846,6 +2849,7 @@ impl DecisionEngine for InProcess {
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
+        self.recovery.take();
         let _deferred = self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
         self.listings.swept();

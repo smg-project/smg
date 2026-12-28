@@ -694,7 +694,7 @@ The engine writes a worker's word in one step, then updates its pool's counts.
 Each decision checks the next expiry against its clock.
 After that instant the engine checks the affected workers before judging the request.
 The periodic check also runs once a second.
-When a worker marked not ready becomes ready again, the engine restates it off the request path without waiting for the periodic check.
+It runs at once for the closed workers when one of them is ready again.
 
 A request's end adds the request's part to its worker's ended sends in the tally, behind one lookup of the worker's row.
 If any worker stands overloaded, the end rejudges its own worker at once, reading the tally less the ended sends.
