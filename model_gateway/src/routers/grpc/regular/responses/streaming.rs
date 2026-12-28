@@ -819,11 +819,25 @@ async fn stream_mcp_call(
             .clone()
             .unwrap_or_else(|| output_str.clone())
     });
+    if let Some(err_text) = &failure {
+        let tool = &tool_output.tool_name;
+        warn!(
+            response_id = %emitter.response_id,
+            item_id,
+            tool = &tool[..tool.floor_char_boundary(128)],
+            error_bytes = err_text.len(),
+            "Tool execution returned error"
+        );
+        debug!(
+            response_id = %emitter.response_id,
+            item_id,
+            error = &err_text[..err_text.floor_char_boundary(8 * 1024)],
+            "Tool error text"
+        );
+    }
     record_mcp_call(state, site.request, tool_output, output_str, output_item);
 
     if let Some(err_text) = failure {
-        warn!("Tool execution returned error: {}", err_text);
-
         // Only passthrough MCP calls emit `response.mcp_call.failed`. Hosted builtins use
         // `*.completed` even on failure to match OpenAI, with any failure details in the item.
         if matches!(response_format, ResponseFormat::Passthrough) {
