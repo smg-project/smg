@@ -756,9 +756,54 @@ impl PublishedLoad {
 }
 
 #[derive(Default)]
+pub(crate) struct PublisherControls {
+    generation: AtomicU64,
+    start_seq: AtomicU64,
+    replay_page_cap: AtomicUsize,
+    replay_drop: AtomicU32,
+    replay_dropped_total: AtomicU64,
+}
+
+impl PublisherControls {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn generation_state(&self) -> (u64, u64) {
+        (
+            self.generation.load(Ordering::Acquire),
+            self.start_seq.load(Ordering::Acquire),
+        )
+    }
+
+    fn advance_generation(&self, start_seq: u64) {
+        self.start_seq.store(start_seq, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn replay_page_cap(&self) -> Option<usize> {
+        let cap = self.replay_page_cap.load(Ordering::Relaxed);
+        (cap > 0).then_some(cap)
+    }
+
+    pub(crate) fn take_replay_drop(&self) -> bool {
+        let dropped = self
+            .replay_drop
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok();
+        if dropped {
+            self.replay_dropped_total.fetch_add(1, Ordering::Relaxed);
+        }
+        dropped
+    }
+}
+
+#[derive(Default)]
 struct Faults {
     drop_batches: AtomicU32,
+    drop_unreplayable: AtomicU32,
     dropped_total: AtomicU64,
+    dropped_unreplayable_total: AtomicU64,
     duplicate_batches: AtomicU32,
     duplicated_total: AtomicU64,
     swap_pairs: AtomicU32,
@@ -772,7 +817,7 @@ struct Faults {
     paused: AtomicBool,
     load_fail_status: AtomicU16,
     load_muted: AtomicBool,
-    generation: AtomicU64,
+    controls: Arc<PublisherControls>,
     restarts: AtomicU64,
     restart_notice: AtomicBool,
     fail: Mutex<Option<RequestFault>>,
@@ -787,7 +832,7 @@ struct Faults {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RequestFault {
+pub struct RequestFault {
     /// 0 serves the request after the stall.
     pub status: u16,
     pub stall: Duration,
@@ -797,10 +842,10 @@ pub(crate) struct RequestFault {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FaultScope {
+pub enum FaultScope {
     Open,
     Requests(u32),
-    Until(Instant),
+    Until(tokio::time::Instant),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -812,9 +857,11 @@ pub(crate) struct Injected {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FaultStatus {
+pub struct FaultStatus {
     pub drop_pending: u32,
+    pub drop_unreplayable_pending: u32,
     pub dropped_total: u64,
+    pub dropped_unreplayable_total: u64,
     pub duplicate_pending: u32,
     pub duplicated_total: u64,
     pub swap_pending: u32,
@@ -829,6 +876,9 @@ pub(crate) struct FaultStatus {
     pub load_muted: bool,
     pub generation: u64,
     pub restarts: u64,
+    pub replay_page_cap: Option<usize>,
+    pub replay_drop_pending: u32,
+    pub replay_dropped_total: u64,
     pub fail: Option<RequestFault>,
     pub failed_total: u64,
     pub cut_total: u64,
@@ -839,7 +889,7 @@ pub(crate) struct FaultStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CacheTruth {
+pub struct CacheTruth {
     pub cached_tokens: u32,
     pub cached_blocks: u32,
     pub restored_tokens: u32,
@@ -851,6 +901,7 @@ pub(crate) struct Published {
     pub batch: Arc<common::KvEventBatch>,
     pub spans: Vec<(usize, Vec<u32>)>,
     pub dropped: bool,
+    pub unreplayable: bool,
     pub generation: u64,
     pub place: Place,
 }
@@ -867,7 +918,7 @@ enum EngineMsg {
     Request(NewRequest, Option<Vec<u32>>, Option<String>),
     Abort(String),
     Reset,
-    RestartPublisher(oneshot::Sender<()>),
+    RestartPublisher(u64, oneshot::Sender<()>),
 }
 
 #[derive(Clone, Debug)]
@@ -1026,7 +1077,7 @@ fn l3_match_prefix(keys: &[u64], local: usize, on: bool) -> usize {
         .match_prefix(&keys[local..])
 }
 
-pub(crate) fn fleet_engines() -> Vec<Engine> {
+pub fn fleet_engines() -> Vec<Engine> {
     let list = fleet_shared();
     #[cfg(test)]
     FLEET_HANDLES_CLONED.set(FLEET_HANDLES_CLONED.get() + list.len());
@@ -1173,21 +1224,29 @@ impl Engine {
         let _ = self.tx.send(EngineMsg::Reset);
     }
 
-    pub(crate) fn fault_drop(&self, batches: u32) {
+    pub fn fault_drop(&self, batches: u32) {
         self.shared
             .faults
             .drop_batches
             .store(batches, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_duplicate(&self, batches: u32) {
+    /// Omit the next `batches` KV batches from both live streams and replay buffers.
+    pub fn fault_drop_unreplayable(&self, batches: u32) {
+        self.shared
+            .faults
+            .drop_unreplayable
+            .store(batches, Ordering::Relaxed);
+    }
+
+    pub fn fault_duplicate(&self, batches: u32) {
         self.shared
             .faults
             .duplicate_batches
             .store(batches, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_swap(&self, pairs: u32) {
+    pub fn fault_swap(&self, pairs: u32) {
         let faults = &self.shared.faults;
         faults.swap_pairs.store(pairs, Ordering::Relaxed);
         if pairs == 0 {
@@ -1199,7 +1258,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn fault_cut_streams(&self) {
+    pub fn fault_cut_streams(&self) {
         let open = self.shared.cut_streams.receiver_count();
         self.shared
             .faults
@@ -1208,25 +1267,25 @@ impl Engine {
         self.shared.cut_streams.send_modify(|cuts| *cuts += 1);
     }
 
-    pub(crate) fn fault_delay_ms(&self, ms: u64) {
+    pub fn fault_delay_ms(&self, ms: u64) {
         self.shared.faults.delay_ms.store(ms, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_admit_delay_ms(&self, ms: u64) {
+    pub fn fault_admit_delay_ms(&self, ms: u64) {
         self.shared
             .faults
             .admit_delay_ms
             .store(ms, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_cold_shape_ms(&self, ms: u64) {
+    pub fn fault_cold_shape_ms(&self, ms: u64) {
         self.shared
             .faults
             .cold_shape_ms
             .store(ms, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_load_lag_ms(&self, ms: u64) {
+    pub fn fault_load_lag_ms(&self, ms: u64) {
         let faults = &self.shared.faults;
         let ms = ms.min(MAX_LOAD_LAG_MS);
         let mut history = faults
@@ -1248,7 +1307,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn fault_load_freeze(&self, on: bool) {
+    pub fn fault_load_freeze(&self, on: bool) {
         let faults = &self.shared.faults;
         let mut standing = faults
             .load_standing
@@ -1262,7 +1321,7 @@ impl Engine {
         faults.load_frozen.store(on, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_admit_per_sec(&self, per_sec: u64) {
+    pub fn fault_admit_per_sec(&self, per_sec: u64) {
         self.shared
             .faults
             .admit_per_sec
@@ -1311,18 +1370,44 @@ impl Engine {
         Ok(finish_error)
     }
 
-    pub(crate) async fn restart_publisher(&self) {
+    pub async fn restart_publisher(&self) {
+        self.restart_publisher_at(0).await;
+    }
+
+    /// Restart the KV publisher at `start_seq`, clearing buffered replay batches.
+    pub async fn restart_publisher_at(&self, start_seq: u64) {
         let (ack, applied) = oneshot::channel();
-        if self.tx.send(EngineMsg::RestartPublisher(ack)).is_ok() {
+        if self
+            .tx
+            .send(EngineMsg::RestartPublisher(start_seq, ack))
+            .is_ok()
+        {
             let _ = tokio::time::timeout(Duration::from_secs(2), applied).await;
         }
     }
 
-    pub(crate) fn pause(&self) {
+    /// Cap ZMQ replay responses to `max_batches` per page (`None` or `Some(0)` disables).
+    pub fn fault_replay_page_cap(&self, max_batches: Option<usize>) {
+        let c = &self.shared.faults.controls;
+        c.replay_page_cap
+            .store(max_batches.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Silently drop the next `count` ZMQ replay requests without replying.
+    pub fn fault_replay_drop(&self, count: u32) {
+        let c = &self.shared.faults.controls;
+        c.replay_drop.store(count, Ordering::Relaxed);
+    }
+
+    pub(crate) fn publisher_controls(&self) -> Arc<PublisherControls> {
+        Arc::clone(&self.shared.faults.controls)
+    }
+
+    pub fn pause(&self) {
         self.shared.faults.paused.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn resume(&self) {
+    pub fn resume(&self) {
         self.shared.faults.paused.store(false, Ordering::Relaxed);
         self.shared.resume.notify_one();
         self.shared.resumed.notify_waiters();
@@ -1339,7 +1424,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn fault_load_fail(&self, status: u16) {
+    pub fn fault_load_fail(&self, status: u16) {
         self.shared
             .faults
             .load_fail_status
@@ -1351,7 +1436,7 @@ impl Engine {
         (status != 0).then_some(status)
     }
 
-    pub(crate) fn fault_load_mute(&self, on: bool) {
+    pub fn fault_load_mute(&self, on: bool) {
         self.shared.faults.load_muted.store(on, Ordering::Relaxed);
     }
 
@@ -1367,7 +1452,7 @@ impl Engine {
         Some(self.shared.output_clock.elapsed().saturating_sub(since))
     }
 
-    pub(crate) fn fault_fail(&self, fault: Option<RequestFault>) {
+    pub fn fault_fail(&self, fault: Option<RequestFault>) {
         *self
             .shared
             .faults
@@ -1415,7 +1500,7 @@ impl Engine {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn fault_status(&self) -> FaultStatus {
+    pub fn fault_status(&self) -> FaultStatus {
         let f = &self.shared.faults;
         let fail = {
             let mut armed = f.fail.lock().unwrap_or_else(|p| p.into_inner());
@@ -1432,7 +1517,9 @@ impl Engine {
         };
         FaultStatus {
             drop_pending: f.drop_batches.load(Ordering::Relaxed),
+            drop_unreplayable_pending: f.drop_unreplayable.load(Ordering::Relaxed),
             dropped_total: f.dropped_total.load(Ordering::Relaxed),
+            dropped_unreplayable_total: f.dropped_unreplayable_total.load(Ordering::Relaxed),
             duplicate_pending: f.duplicate_batches.load(Ordering::Relaxed),
             duplicated_total: f.duplicated_total.load(Ordering::Relaxed),
             swap_pending: f.swap_pairs.load(Ordering::Relaxed),
@@ -1449,8 +1536,11 @@ impl Engine {
             paused: f.paused.load(Ordering::Relaxed),
             load_fail_status: f.load_fail_status.load(Ordering::Relaxed),
             load_muted: f.load_muted.load(Ordering::Relaxed),
-            generation: f.generation.load(Ordering::Relaxed),
+            generation: f.controls.generation(),
             restarts: f.restarts.load(Ordering::Relaxed),
+            replay_page_cap: f.controls.replay_page_cap(),
+            replay_drop_pending: f.controls.replay_drop.load(Ordering::Relaxed),
+            replay_dropped_total: f.controls.replay_dropped_total.load(Ordering::Relaxed),
             fail,
             failed_total: f.failed_total.load(Ordering::Relaxed),
             cut_total: f.cut_total.load(Ordering::Relaxed),
@@ -1461,7 +1551,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn cached_tokens_for(&self, token_ids: &[u32]) -> CacheTruth {
+    pub fn cached_tokens_for(&self, token_ids: &[u32]) -> CacheTruth {
         let bs = self.shared.block_size.max(1);
         let keys = prompt_blocks(token_ids, bs as usize).0;
         let prompt_len = token_ids.len() as u32;
@@ -1500,7 +1590,7 @@ impl Engine {
         }))
     }
 
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.shared.name
     }
 
@@ -1540,7 +1630,7 @@ impl Engine {
         standing.unwrap_or_else(|| self.load_at(Instant::now()))
     }
 
-    pub(crate) fn load_truth(&self) -> LoadSnapshot {
+    pub fn load_truth(&self) -> LoadSnapshot {
         self.load_behind(Instant::now(), Duration::ZERO)
     }
 
@@ -1624,7 +1714,7 @@ impl Engine {
             }
             let f = &self.shared.faults;
             let unreplayed = items.is_empty() && f.restarts.load(Ordering::Relaxed) > 0;
-            let generation = f.generation.load(Ordering::Relaxed);
+            let generation = f.controls.generation();
             (items, stored, generation, inc, unreplayed)
         };
         // A restart notice behind the stored batches is stamped at this call: it is no replay.
@@ -1804,10 +1894,17 @@ async fn run(
         if let Some(mut batch) = step.batch {
             batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
             let batch = Arc::new(batch);
+            let faults = &shared.faults;
+            let unreplayable = faults
+                .drop_unreplayable
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok();
             let evicted = {
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
                 shared.faults.restart_notice.store(false, Ordering::Relaxed);
-                buf.push_back(Arc::clone(&batch));
+                if !unreplayable {
+                    buf.push_back(Arc::clone(&batch));
+                }
                 let mut evicted = None;
                 while buf.len() > params.kv_replay_capacity {
                     evicted = buf.pop_front();
@@ -1815,11 +1912,16 @@ async fn run(
                 evicted
             };
             drop(evicted);
-            let faults = &shared.faults;
-            let dropped = faults
-                .drop_batches
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok();
+            let dropped = unreplayable
+                || faults
+                    .drop_batches
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok();
+            if unreplayable {
+                faults
+                    .dropped_unreplayable_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             if dropped {
                 faults.dropped_total.fetch_add(1, Ordering::Relaxed);
             }
@@ -1829,7 +1931,8 @@ async fn run(
                 batch,
                 spans: step.spans,
                 dropped,
-                generation: faults.generation.load(Ordering::Relaxed),
+                unreplayable,
+                generation: faults.controls.generation(),
                 place: Place::InTurn,
             };
             release(&shared, item, release_at);
@@ -2024,8 +2127,8 @@ fn handle_msg(
             }
         }
         EngineMsg::Reset => state.reset(),
-        EngineMsg::RestartPublisher(ack) => {
-            state.restart_publisher();
+        EngineMsg::RestartPublisher(start_seq, ack) => {
+            state.restart_publisher_at(start_seq);
             let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
             buf.clear();
             // A batch that waits for its pair belongs to the old sequence.
@@ -2034,7 +2137,7 @@ fn handle_msg(
                 .swap_held
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
-            shared.faults.generation.fetch_add(1, Ordering::Relaxed);
+            shared.faults.controls.advance_generation(start_seq);
             shared.faults.restarts.fetch_add(1, Ordering::Relaxed);
             shared.faults.restart_notice.store(true, Ordering::Relaxed);
             let next = next_incarnation(shared.kv_incarnation.load(Ordering::Relaxed));
@@ -2411,8 +2514,8 @@ impl SchedulerState {
         self.reset_pending = true;
     }
 
-    fn restart_publisher(&mut self) {
-        self.kv_seq = 0;
+    fn restart_publisher_at(&mut self, start_seq: u64) {
+        self.kv_seq = start_seq.saturating_sub(1);
     }
 
     fn is_idle(&self) -> bool {
@@ -11930,7 +12033,7 @@ mod tests {
         let (ack, applied) = oneshot::channel();
         engine
             .tx
-            .send(EngineMsg::RestartPublisher(ack))
+            .send(EngineMsg::RestartPublisher(0, ack))
             .expect("engine actor alive");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(

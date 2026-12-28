@@ -1,0 +1,740 @@
+use std::{sync::Arc, time::Duration};
+
+use bytes::Bytes;
+use futures::StreamExt;
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+use zeromq::{
+    prelude::{Socket, SocketRecv, SocketSend},
+    DealerSocket, SubSocket, ZmqMessage,
+};
+
+use super::*;
+use crate::engine::{Engine, EngineParams, GenEvent, NewRequest, TimingModel};
+
+fn sample_batch() -> common::KvEventBatch {
+    common::KvEventBatch {
+        sequence_number: 1,
+        timestamp: 1.0,
+        dp_rank: Some(0),
+        events: vec![common::KvCacheEvent {
+            event_id: 1,
+            data: Some(common::kv_cache_event::Data::Stored(
+                common::KvBlocksStored {
+                    blocks: vec![common::KvBlock {
+                        block_hash: 42,
+                        token_ids: vec![1, 2, 3, 4],
+                        block_size: 4,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )),
+        }],
+        ..Default::default()
+    }
+}
+
+fn fast_engine() -> Engine {
+    Engine::spawn(EngineParams {
+        block_size: 16,
+        kv_capacity_tokens: 16 * 1024,
+        prefix_cache: true,
+        timing: TimingModel::Linear {
+            prefill_tps: 1e9,
+            decode_base_ms: 0.0,
+            decode_per_req_ms: 0.0,
+        },
+        ..EngineParams::default()
+    })
+}
+
+async fn run_request(engine: &Engine, id: &str, base_tok: u32) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    engine.submit(NewRequest {
+        request_id: id.to_string(),
+        prompt_token_ids: (base_tok..base_tok + 64).collect(),
+        max_new: 1,
+        choice: 0,
+        events: tx,
+    });
+    while let Some(ev) = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("request progresses")
+    {
+        if matches!(ev, GenEvent::Done { .. }) {
+            break;
+        }
+    }
+}
+
+fn seq_of(message: &ZmqMessage, frame: usize) -> u64 {
+    let seq = message.get(frame).expect("seq");
+    u64::from_be_bytes(seq.as_ref().try_into().expect("8 bytes"))
+}
+
+fn sent(messages: &[ZmqMessage]) -> Vec<u64> {
+    messages.iter().map(|m| seq_of(m, 1)).collect()
+}
+
+fn replay_request(start: u64) -> ZmqMessage {
+    let mut request = ZmqMessage::from(b"peer".to_vec());
+    request.push_back(Vec::new().into());
+    request.push_back(start.to_be_bytes().to_vec().into());
+    request
+}
+
+fn replayed(publisher: &Publisher, start: u64, page_cap: Option<usize>) -> (Vec<u64>, bool) {
+    let replies = publisher.replay(&replay_request(start), page_cap);
+    let seq_frame = if publisher.wire == Wire::Vllm { 3 } else { 2 };
+    let mut seqs = Vec::new();
+    let mut has_end = false;
+    for reply in replies {
+        let raw = reply.get(seq_frame).expect("seq");
+        if raw.as_ref() == END_SEQ {
+            has_end = true;
+        } else {
+            seqs.push(u64::from_be_bytes(
+                raw.as_ref().try_into().expect("8 bytes"),
+            ));
+        }
+    }
+    (seqs, has_end)
+}
+
+fn published_item(
+    at: f64,
+    place: Place,
+    dropped: bool,
+    unreplayable: bool,
+    generation: u64,
+) -> Published {
+    Published {
+        batch: Arc::new(common::KvEventBatch {
+            timestamp: at,
+            ..sample_batch()
+        }),
+        spans: Vec::new(),
+        dropped,
+        unreplayable,
+        generation,
+        place,
+    }
+}
+
+async fn dealer_replay(dealer: &mut DealerSocket, start: u64) -> Vec<u64> {
+    let mut req = ZmqMessage::from(Vec::new());
+    req.push_back(start.to_be_bytes().to_vec().into());
+    dealer.send(req).await.expect("send replay req");
+    let mut seqs = Vec::new();
+    loop {
+        let reply = timeout(Duration::from_secs(5), dealer.recv())
+            .await
+            .expect("replay reply")
+            .expect("reply ok");
+        assert_eq!(reply.len(), 4);
+        let raw = reply.get(2).expect("seq");
+        if raw.as_ref() == END_SEQ {
+            break;
+        }
+        seqs.push(u64::from_be_bytes(
+            raw.as_ref().try_into().expect("8 bytes"),
+        ));
+    }
+    seqs
+}
+
+async fn wait_sub_ready(engine: &Engine, sub: &mut SubSocket, dealer: &mut DealerSocket) -> u64 {
+    let mut submitted = 0u64;
+    for i in 0..200u32 {
+        run_request(engine, &format!("warm-{i}"), i * 64).await;
+        submitted += 1;
+        if let Ok(Ok(msg)) = timeout(Duration::from_millis(50), sub.recv()).await {
+            let mut last_seen = seq_of(&msg, 1);
+            let target = submitted - 1;
+            timeout(Duration::from_secs(5), async {
+                while dealer_replay(dealer, 0).await.len() < submitted as usize {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("warmup buffered");
+            while last_seen < target {
+                let extra = timeout(Duration::from_secs(2), sub.recv())
+                    .await
+                    .expect("drain sub")
+                    .expect("sub ok");
+                last_seen = seq_of(&extra, 1);
+            }
+            return last_seen;
+        }
+    }
+    panic!("SUB socket did not receive warmup frame");
+}
+
+#[test]
+fn replay_answers_from_the_start_sequence_and_ends_with_the_marker() {
+    let mut publisher = Publisher::new(b"kv".to_vec(), 3, None, Wire::Vllm);
+    for _ in 0..5 {
+        let message = publisher.publish(&sample_batch(), &[]);
+        assert_eq!(message.len(), 3);
+        assert_eq!(message.get(0).map(|t| t.as_ref()), Some(&b"kv"[..]));
+    }
+    assert_eq!(publisher.next_seq(), 5);
+
+    let request = replay_request(1);
+    let replies = publisher.replay(&request, None);
+    // The buffer keeps the last three (2, 3, 4); 1 is gone.
+    let seqs: Vec<u64> = replies[..replies.len() - 1]
+        .iter()
+        .map(|m| {
+            assert_eq!(m.len(), 5, "[peer, empty, topic, seq, payload]");
+            assert_eq!(m.get(2).map(|t| t.as_ref()), Some(&b"kv"[..]));
+            seq_of(m, 3)
+        })
+        .collect();
+    assert_eq!(seqs, [2, 3, 4]);
+    let end = replies.last().expect("end marker");
+    assert_eq!(end.len(), 5, "[peer, empty, empty, END, empty]");
+    assert_eq!(end.get(0).map(|t| t.as_ref()), Some(&b"peer"[..]));
+    assert!(end.get(2).is_some_and(|f| f.is_empty()));
+    assert_eq!(end.get(3).map(|t| t.as_ref()), Some(&END_SEQ[..]));
+    assert!(end.get(4).is_some_and(|f| f.is_empty()));
+
+    assert_eq!(
+        publisher.replay(&replay_request(99), None).len(),
+        1,
+        "only the end marker"
+    );
+
+    let mut bad = ZmqMessage::from(b"peer".to_vec());
+    bad.push_back(vec![1, 2, 3, 4].into());
+    assert!(
+        publisher.replay(&bad, None).is_empty(),
+        "a malformed request is ignored"
+    );
+
+    publisher.restart_at(0);
+    assert_eq!(publisher.next_seq(), 0);
+    assert_eq!(
+        publisher.replay(&request, None).len(),
+        1,
+        "the buffer is gone after a restart"
+    );
+}
+
+#[test]
+fn replay_answers_the_kept_batches_in_order_from_any_start() {
+    let mut publisher = Publisher::new(b"kv".to_vec(), 4, None, Wire::Vllm);
+    let seq_of_bytes =
+        |frame: &Bytes| u64::from_be_bytes(frame.as_ref().try_into().expect("8 bytes"));
+    let sent: Vec<(u64, Vec<u8>)> = (0..7u8)
+        .map(|i| {
+            let message = publisher.keep(vec![i; 3], false);
+            let seq = seq_of_bytes(message.get(1).expect("seq"));
+            (seq, message.get(2).expect("payload").to_vec())
+        })
+        .collect();
+    let replayed = |start: u64| -> Vec<(u64, Vec<u8>)> {
+        let replies = publisher.replay(&replay_request(start), None);
+        replies[..replies.len() - 1]
+            .iter()
+            .map(|m| {
+                let seq = seq_of_bytes(m.get(3).expect("seq"));
+                (seq, m.get(4).expect("payload").to_vec())
+            })
+            .collect()
+    };
+    assert_eq!(replayed(0), sent[3..]);
+    assert_eq!(replayed(5), sent[5..]);
+    assert!(
+        replayed(7).is_empty(),
+        "a caught-up peer reads the end marker alone"
+    );
+}
+
+#[test]
+fn a_copy_repeats_its_sequence_and_a_swapped_pair_keeps_its_turns() {
+    fn replayed_payloads(publisher: &Publisher) -> Vec<(u64, Vec<u8>)> {
+        let replies = publisher.replay(&replay_request(0), None);
+        replies[..replies.len() - 1]
+            .iter()
+            .map(|m| (seq_of(m, 3), m.get(4).expect("payload").to_vec()))
+            .collect()
+    }
+    fn kept(times: &[f64]) -> Vec<(u64, Vec<u8>)> {
+        times
+            .iter()
+            .zip(0..)
+            .map(|(at, seq)| {
+                let batch = common::KvEventBatch {
+                    timestamp: *at,
+                    ..sample_batch()
+                };
+                (seq, encode_batch(&batch, None, Wire::Vllm, &[]))
+            })
+            .collect()
+    }
+
+    let mut publisher = Publisher::new(b"kv".to_vec(), 8, None, Wire::Vllm);
+    let once = publisher.released(&published_item(1.0, Place::InTurn, false, false, 0));
+    let again = publisher.released(&published_item(1.0, Place::Again, false, false, 0));
+    assert_eq!((sent(&once), sent(&again)), (vec![0], vec![0]));
+    assert_eq!(replayed_payloads(&publisher), kept(&[1.0]));
+
+    let ahead = publisher.released(&published_item(3.0, Place::Ahead, false, false, 0));
+    assert!(ahead.is_empty());
+    assert_eq!(replayed_payloads(&publisher), kept(&[1.0]));
+    let pair = publisher.released(&published_item(2.0, Place::Behind, false, false, 0));
+    assert_eq!(sent(&pair), [2, 1]);
+    assert_eq!(replayed_payloads(&publisher), kept(&[1.0, 2.0, 3.0]));
+
+    assert!(publisher
+        .released(&published_item(5.0, Place::Ahead, true, false, 0))
+        .is_empty());
+    let first_alone = publisher.released(&published_item(4.0, Place::Behind, false, false, 0));
+    assert_eq!(sent(&first_alone), [3]);
+    assert!(publisher
+        .released(&published_item(6.0, Place::Ahead, false, false, 0))
+        .is_empty());
+    let in_turn = publisher.released(&published_item(7.0, Place::InTurn, false, false, 0));
+    assert_eq!(sent(&in_turn), [5, 6]);
+    assert_eq!(publisher.next_seq(), 7);
+    assert_eq!(
+        replayed_payloads(&publisher),
+        kept(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    );
+}
+
+#[test]
+fn unreplayable_drop_advances_seq_without_buffering_and_handles_swap_ahead() {
+    let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, Wire::Vllm);
+    let m0 = publisher.released(&published_item(1.0, Place::InTurn, false, false, 0));
+    assert_eq!(sent(&m0), [0]);
+
+    let m1 = publisher.released(&published_item(2.0, Place::InTurn, true, true, 0));
+    assert!(m1.is_empty());
+    assert_eq!(publisher.next_seq(), 2);
+
+    let m2 = publisher.released(&published_item(3.0, Place::InTurn, true, false, 0));
+    assert!(m2.is_empty());
+    assert_eq!(publisher.next_seq(), 3);
+
+    assert!(publisher
+        .released(&published_item(5.0, Place::Ahead, true, true, 0))
+        .is_empty());
+    let pair = publisher.released(&published_item(4.0, Place::Behind, false, false, 0));
+    assert_eq!(sent(&pair), [3]);
+
+    assert!(publisher
+        .released(&published_item(7.0, Place::Ahead, false, false, 0))
+        .is_empty());
+    let behind_unrep = publisher.released(&published_item(6.0, Place::Behind, true, true, 0));
+    assert_eq!(sent(&behind_unrep), [6]);
+
+    assert!(publisher
+        .released(&published_item(8.0, Place::Ahead, true, true, 0))
+        .is_empty());
+    let after_stray = publisher.released(&published_item(9.0, Place::InTurn, false, false, 0));
+    assert_eq!(sent(&after_stray), [8]);
+
+    assert_eq!(publisher.next_seq(), 9);
+    assert_eq!(replayed(&publisher, 0, None), (vec![0, 2, 3, 6, 8], true));
+}
+
+#[test]
+fn replay_page_cap_omits_end_marker_only_when_more_batches_remain() {
+    for wire in [Wire::Vllm, Wire::Sglang] {
+        let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, wire);
+        for _ in 0..5 {
+            publisher.publish(&sample_batch(), &[]);
+        }
+        assert_eq!(replayed(&publisher, 0, None), (vec![0, 1, 2, 3, 4], true));
+        assert_eq!(replayed(&publisher, 0, Some(2)), (vec![0, 1], false));
+        assert_eq!(replayed(&publisher, 2, Some(2)), (vec![2, 3], false));
+        assert_eq!(replayed(&publisher, 3, Some(2)), (vec![3, 4], true));
+        assert_eq!(replayed(&publisher, 4, Some(2)), (vec![4], true));
+        assert_eq!(replayed(&publisher, 5, Some(2)), (vec![], true));
+        assert_eq!(
+            replayed(&publisher, 0, Some(5)),
+            (vec![0, 1, 2, 3, 4], true)
+        );
+        assert_eq!(
+            replayed(&publisher, 0, Some(8)),
+            (vec![0, 1, 2, 3, 4], true)
+        );
+    }
+}
+
+#[test]
+fn restart_at_sets_counter_clears_ahead_and_buffer_and_sync_generation() {
+    let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, Wire::Vllm);
+    publisher.publish(&sample_batch(), &[]);
+    assert!(publisher
+        .released(&published_item(2.0, Place::Ahead, false, false, 0))
+        .is_empty());
+    publisher.restart_at(50);
+    assert_eq!(publisher.next_seq(), 50);
+    assert_eq!(replayed(&publisher, 0, None), (vec![], true));
+    let next = publisher.released(&published_item(3.0, Place::InTurn, false, false, 1));
+    assert_eq!(sent(&next), [50]);
+
+    let controls = PublisherControls::default();
+    assert_eq!(controls.generation(), 0);
+    assert_eq!(controls.generation_state(), (0, 0));
+    let mut gen = 0;
+    sync_generation(&controls, &mut publisher, &mut gen);
+    assert_eq!(gen, 0);
+    assert_eq!(publisher.next_seq(), 51);
+    assert_eq!(replayed(&publisher, 0, None), (vec![50], true));
+}
+
+#[tokio::test]
+async fn engine_unreplayable_drop_and_precedence_over_replayable_drop() {
+    let engine = fast_engine();
+    let mut stream = engine.subscribe_kv(0);
+
+    run_request(&engine, "r0", 1_000).await;
+    let b1 = timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("b1")
+        .expect("stream open")
+        .expect("ok");
+    assert_eq!(b1.sequence_number, 1);
+
+    engine.fault_drop_unreplayable(2);
+    engine.fault_drop(1);
+    let armed = engine.fault_status();
+    assert_eq!(armed.drop_unreplayable_pending, 2);
+    assert_eq!(armed.drop_pending, 1);
+    assert_eq!(armed.dropped_unreplayable_total, 0);
+
+    run_request(&engine, "r1", 2_000).await;
+    run_request(&engine, "r2", 3_000).await;
+    run_request(&engine, "r3", 4_000).await;
+    run_request(&engine, "r4", 5_000).await;
+
+    let b5 = timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("b5")
+        .expect("stream open")
+        .expect("ok");
+    assert_eq!(b5.sequence_number, 5);
+
+    let after = engine.fault_status();
+    assert_eq!(after.drop_unreplayable_pending, 0);
+    assert_eq!(after.drop_pending, 0);
+    assert_eq!(after.dropped_unreplayable_total, 2);
+    assert_eq!(after.dropped_total, 3);
+
+    let mut replay = engine.subscribe_kv(0);
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let batch = timeout(Duration::from_secs(2), replay.next())
+            .await
+            .expect("replayed batch")
+            .expect("open")
+            .expect("ok");
+        seen.push(batch.sequence_number);
+    }
+    assert_eq!(seen, vec![1, 4, 5]);
+
+    engine.restart_publisher().await;
+    engine.fault_drop_unreplayable(1);
+    run_request(&engine, "r5", 6_000).await;
+    run_request(&engine, "r6", 7_000).await;
+    let mut resumed = engine.subscribe_kv(0);
+    let post = timeout(Duration::from_secs(2), resumed.next())
+        .await
+        .expect("post restart batch")
+        .expect("open")
+        .expect("ok");
+    assert_eq!(post.sequence_number, 2);
+}
+
+#[tokio::test]
+async fn engine_restart_publisher_at_and_idle_zmq_replay_sees_empty_buffer() {
+    let engine = fast_engine();
+    let cfg = KvZmqConfig {
+        topic: "kv".to_string(),
+        buffer_steps: 32,
+        ..KvZmqConfig::default()
+    };
+    let bound = bind_ephemeral(true).await.expect("bind");
+    let pub_ep = bound.endpoint().to_string();
+    let rep_ep = bound.replay_endpoint().expect("replay ep").to_string();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test stops and joins task")]
+    let task = tokio::spawn(run_until(engine.clone(), cfg, bound, async move {
+        let _ = stop_rx.await;
+    }));
+
+    let mut sub = SubSocket::new();
+    sub.subscribe("kv").await.expect("subscribe");
+    sub.connect(&pub_ep).await.expect("connect sub");
+    let mut dealer = DealerSocket::new();
+    dealer.connect(&rep_ep).await.expect("connect dealer");
+    let _warm = wait_sub_ready(&engine, &mut sub, &mut dealer).await;
+
+    let pre = dealer_replay(&mut dealer, 0).await;
+    assert!(!pre.is_empty());
+
+    engine.restart_publisher_at(50).await;
+    let status = engine.fault_status();
+    assert_eq!((status.generation, status.restarts), (1, 1));
+    assert_eq!(dealer_replay(&mut dealer, 0).await, Vec::<u64>::new());
+
+    let mut grpc_stream = engine.subscribe_kv(0);
+    let notice = timeout(Duration::from_secs(2), grpc_stream.next())
+        .await
+        .expect("notice")
+        .expect("open")
+        .expect("ok");
+    assert_eq!(notice.sequence_number, 0);
+
+    run_request(&engine, "post-50", 90_000).await;
+    let grpc_post = timeout(Duration::from_secs(5), grpc_stream.next())
+        .await
+        .expect("grpc post")
+        .expect("open")
+        .expect("ok");
+    assert_eq!(grpc_post.sequence_number, 50);
+
+    let msg = timeout(Duration::from_secs(5), sub.recv())
+        .await
+        .expect("zmq post")
+        .expect("ok");
+    assert_eq!(seq_of(&msg, 1), 50);
+    assert_eq!(dealer_replay(&mut dealer, 0).await, vec![50]);
+
+    engine.restart_publisher_at(100).await;
+    assert_eq!(engine.fault_status().generation, 2);
+    run_request(&engine, "post-100", 100_000).await;
+    let msg2 = timeout(Duration::from_secs(5), sub.recv())
+        .await
+        .expect("zmq post 100")
+        .expect("ok");
+    assert_eq!(seq_of(&msg2, 1), 100);
+    assert_eq!(dealer_replay(&mut dealer, 0).await, vec![100]);
+
+    engine.restart_publisher().await;
+    assert_eq!(engine.fault_status().generation, 3);
+    assert_eq!(dealer_replay(&mut dealer, 0).await, Vec::<u64>::new());
+
+    let _ = stop_tx.send(());
+    task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test]
+async fn kv_publisher_guard_clears_replay_on_idle_restart() {
+    let engine = fast_engine();
+    let cfg = KvZmqConfig {
+        topic: "kv".to_string(),
+        buffer_steps: 16,
+        ..KvZmqConfig::default()
+    };
+    let bound = bind_ephemeral(true).await.expect("bind");
+    let rep_ep = bound.replay_endpoint().expect("replay ep").to_string();
+    let guard = KvPublisherGuard::spawn(vec![(engine.clone(), (cfg, bound))]);
+
+    run_request(&engine, "before-restart", 12_000).await;
+    let mut dealer = DealerSocket::new();
+    dealer.connect(&rep_ep).await.expect("connect");
+    let pre = timeout(Duration::from_secs(5), async {
+        loop {
+            let s = dealer_replay(&mut dealer, 0).await;
+            if !s.is_empty() {
+                break s;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("batch buffered");
+    assert_eq!(pre, vec![0]);
+
+    engine.restart_publisher().await;
+    assert_eq!(dealer_replay(&mut dealer, 0).await, Vec::<u64>::new());
+    guard.stop().await;
+}
+
+#[tokio::test]
+async fn restart_publisher_at_before_kv_zmq_start_sets_initial_seq() {
+    let engine = fast_engine();
+    engine.restart_publisher_at(50).await;
+
+    let cfg = KvZmqConfig {
+        topic: "kv".to_string(),
+        buffer_steps: 16,
+        ..KvZmqConfig::default()
+    };
+    let bound = bind_ephemeral(true).await.expect("bind");
+    let rep_ep = bound.replay_endpoint().expect("replay ep").to_string();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test stops and joins task")]
+    let task = tokio::spawn(run_until(engine.clone(), cfg, bound, async move {
+        let _ = stop_rx.await;
+    }));
+
+    run_request(&engine, "first", 10_000).await;
+    let mut dealer = DealerSocket::new();
+    dealer.connect(&rep_ep).await.expect("connect");
+    let seqs = timeout(Duration::from_secs(5), async {
+        loop {
+            let s = dealer_replay(&mut dealer, 0).await;
+            if !s.is_empty() {
+                break s;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("batch buffered");
+    assert_eq!(seqs, vec![50]);
+
+    let _ = stop_tx.send(());
+    task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test]
+async fn delayed_pre_restart_batch_is_discarded_by_zmq_publisher() {
+    let engine = fast_engine();
+    let cfg = KvZmqConfig {
+        topic: "kv".to_string(),
+        buffer_steps: 16,
+        ..KvZmqConfig::default()
+    };
+    let bound = bind_ephemeral(true).await.expect("bind");
+    let pub_ep = bound.endpoint().to_string();
+    let rep_ep = bound.replay_endpoint().expect("replay ep").to_string();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test stops and joins task")]
+    let task = tokio::spawn(run_until(engine.clone(), cfg, bound, async move {
+        let _ = stop_rx.await;
+    }));
+
+    let mut sub = SubSocket::new();
+    sub.subscribe("kv").await.expect("subscribe");
+    sub.connect(&pub_ep).await.expect("connect");
+    let mut dealer = DealerSocket::new();
+    dealer.connect(&rep_ep).await.expect("connect");
+    let _warm = wait_sub_ready(&engine, &mut sub, &mut dealer).await;
+
+    engine.fault_delay_ms(120);
+    run_request(&engine, "stale-gen0", 50_000).await;
+    engine.restart_publisher_at(50).await;
+    engine.fault_delay_ms(0);
+    run_request(&engine, "fresh-gen1", 60_000).await;
+
+    let first_after = timeout(Duration::from_secs(5), sub.recv())
+        .await
+        .expect("fresh frame")
+        .expect("ok");
+    assert_eq!(seq_of(&first_after, 1), 50);
+
+    assert_eq!(dealer_replay(&mut dealer, 0).await, vec![50]);
+
+    let _ = stop_tx.send(());
+    task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test]
+async fn live_zmq_replay_page_cap_and_replay_drop_controls() {
+    let engine = fast_engine();
+    assert_eq!(engine.fault_status().replay_page_cap, None);
+    assert_eq!(engine.fault_status().replay_drop_pending, 0);
+    assert_eq!(engine.fault_status().replay_dropped_total, 0);
+
+    let cfg = KvZmqConfig {
+        topic: "kv".to_string(),
+        buffer_steps: 32,
+        ..KvZmqConfig::default()
+    };
+    let bound = bind_ephemeral(true).await.expect("bind");
+    let rep_ep = bound.replay_endpoint().expect("replay ep").to_string();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test stops and joins task")]
+    let task = tokio::spawn(run_until(engine.clone(), cfg, bound, async move {
+        let _ = stop_rx.await;
+    }));
+
+    for i in 0..5u32 {
+        run_request(&engine, &format!("b{i}"), 70_000 + i * 64).await;
+    }
+
+    let mut dealer = DealerSocket::new();
+    dealer.connect(&rep_ep).await.expect("connect");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if dealer_replay(&mut dealer, 0).await.len() == 5 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("5 batches buffered");
+
+    engine.fault_replay_drop(2);
+    assert_eq!(engine.fault_status().replay_drop_pending, 2);
+    for _ in 0..2 {
+        let mut req = ZmqMessage::from(Vec::new());
+        req.push_back(0u64.to_be_bytes().to_vec().into());
+        dealer.send(req).await.expect("send dropped req");
+        assert!(timeout(Duration::from_millis(80), dealer.recv())
+            .await
+            .is_err());
+    }
+    let after_drop = engine.fault_status();
+    assert_eq!(after_drop.replay_drop_pending, 0);
+    assert_eq!(after_drop.replay_dropped_total, 2);
+
+    engine.fault_replay_page_cap(Some(2));
+    assert_eq!(engine.fault_status().replay_page_cap, Some(2));
+    let mut req = ZmqMessage::from(Vec::new());
+    req.push_back(0u64.to_be_bytes().to_vec().into());
+    dealer.send(req).await.expect("send page 1");
+    let p1_a = timeout(Duration::from_secs(2), dealer.recv())
+        .await
+        .expect("p1_a")
+        .expect("ok");
+    let p1_b = timeout(Duration::from_secs(2), dealer.recv())
+        .await
+        .expect("p1_b")
+        .expect("ok");
+    assert_eq!((seq_of(&p1_a, 2), seq_of(&p1_b, 2)), (0, 1));
+    assert!(timeout(Duration::from_millis(80), dealer.recv())
+        .await
+        .is_err());
+
+    assert_eq!(dealer_replay(&mut dealer, 3).await, vec![3, 4]);
+
+    engine.fault_replay_page_cap(None);
+    assert_eq!(engine.fault_status().replay_page_cap, None);
+    assert_eq!(dealer_replay(&mut dealer, 0).await, vec![0, 1, 2, 3, 4]);
+
+    let _ = stop_tx.send(());
+    task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test]
+async fn drop_unregistered_engine_still_exits_kv_zmq_run_until() {
+    let engine = fast_engine();
+    let cfg = KvZmqConfig::default();
+    let bound = bind_ephemeral(true).await.expect("bind");
+    #[expect(clippy::disallowed_methods, reason = "test joins task on drop")]
+    let task = tokio::spawn(run_until(
+        engine.clone(),
+        cfg,
+        bound,
+        std::future::pending(),
+    ));
+    drop(engine);
+    timeout(Duration::from_secs(5), task)
+        .await
+        .expect("kv_zmq exits when engine drops")
+        .expect("join ok")
+        .expect("clean ok");
+}

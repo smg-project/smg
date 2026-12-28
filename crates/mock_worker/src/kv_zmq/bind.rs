@@ -139,7 +139,7 @@ impl KvPublisherGuard {
         let stop = Arc::new(Semaphore::new(0));
         let mut tasks = JoinSet::new();
         for (engine, kv) in pairs {
-            let (sub, stop) = (super::subscribe(&engine), Arc::clone(&stop));
+            let (sub, stop) = (engine.subscribe_published(), Arc::clone(&stop));
             tasks.spawn(super::run_logged(engine, sub, kv, async move {
                 let _ = stop.acquire().await;
             }));
