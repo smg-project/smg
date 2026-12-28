@@ -453,3 +453,56 @@ async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_
     let counted = [held, other].map(|decode| decode.routing_key_inflight(KEY));
     assert_eq!(counted, [2, 0], "the key's count stands");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_pair_rejects_stale_session_dispatch_without_consuming_either_side() {
+    use crate::tracking::SessionGone;
+
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let session = peer.link.session().expect("open session");
+    let pair = PairHost::new(3, &peer);
+    let request = PairHost::request(ID, pair.lists(&Open));
+    let told = pairs_of(&[pair.rows(1), pair.rows(0)]);
+    let (_, asked) = pair.host.asked(&mut peer, &request, told).await;
+    let placement = asked.place(&request).expect("a placement");
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    let pre_ahead = answers.prefill.ahead(None);
+    let dec_ahead = answers.decode.ahead(None);
+    let stale = session.wrapping_add(1);
+
+    let pre_ahead = match answers.prefill.try_sent_on_session(pre_ahead, stale) {
+        Err((guard, gone)) => {
+            assert_eq!(gone, SessionGone::Changed);
+            guard
+        }
+        Ok(_) => panic!("stale prefill session must be rejected"),
+    };
+    let dec_ahead = match answers.decode.try_sent_on_session(dec_ahead, stale) {
+        Err((guard, gone)) => {
+            assert_eq!(gone, SessionGone::Changed);
+            guard
+        }
+        Ok(_) => panic!("stale decode session must be rejected"),
+    };
+    assert!(answers.prefill.keeps_side() && answers.decode.keeps_side());
+    assert!(silent(&mut peer), "no dispatch queued on stale session");
+
+    let Ok(_pre_guard) = answers.prefill.try_sent_on_session(pre_ahead, session) else {
+        panic!("matching prefill session must succeed");
+    };
+    let Ok(_dec_guard) = answers.decode.try_sent_on_session(dec_ahead, session) else {
+        panic!("matching decode session must succeed");
+    };
+    let sides = [report(&mut peer).await, report(&mut peer).await].map(|frame| match frame {
+        Frame::Dispatched(sent) => sent.side,
+        other => panic!("expected Dispatched frame, got {other:?}"),
+    });
+    assert_eq!(
+        sides,
+        [
+            i32::from(proto::Side::Prefill),
+            i32::from(proto::Side::Decode),
+        ]
+    );
+}

@@ -117,6 +117,7 @@ pub(crate) fn request(
         // Handle calls never file tickets.
         holds_requests: false,
         canary_ring_positions: Vec::new(),
+        tried_engines: Vec::new(),
     };
     (asked, facts.block_hashes.len() - held)
 }
@@ -138,6 +139,7 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         references_unless_stripped,
         media_hints,
         media_detail,
+        native_realtime,
     } = demands;
     let wire = |references| match references {
         References::None => proto::demands::References::None,
@@ -159,6 +161,7 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         references_unless_stripped: wire(references_unless_stripped).into(),
         media_hints,
         media_detail,
+        native_realtime,
     })
 }
 

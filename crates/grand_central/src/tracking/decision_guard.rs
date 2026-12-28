@@ -43,7 +43,7 @@ use crate::{
         GivenUp,
     },
     service::{
-        client::{reads_demands, wire, DecisionUnavailable, Error, Kept, Link},
+        client::{reads_demands, wire, DecisionUnavailable, Error, Kept, Link, SessionGone},
         proto,
     },
 };
@@ -81,6 +81,7 @@ struct Linked<D> {
     would_refuse: i32,
     refusal: Option<RefusalBlock>,
     session: u64,
+    decode_session: Option<u64>,
     host: Option<D>,
     out: bool,
 }
@@ -626,6 +627,91 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         None
     }
 
+    #[cfg(feature = "follower")]
+    fn try_dispatch(
+        &self,
+        owed: Owed,
+        worker: WorkerId,
+        expected: u64,
+        decode: bool,
+        now: Instant,
+    ) -> Result<Owed, SessionGone> {
+        let Owed::Dispatch {
+            lease,
+            side,
+            decided,
+        } = owed
+        else {
+            return Ok(owed);
+        };
+        let Arm::Link(linked) = &self.arm else {
+            return Ok(self.dispatch(owed, worker, now));
+        };
+        let session = if decode {
+            linked.decode_session.unwrap_or(linked.session)
+        } else {
+            linked.session
+        };
+        if session != expected {
+            return Err(SessionGone::Changed);
+        }
+        let dispatch = Dispatch {
+            target_index: self.index,
+            side,
+            since_decision_micros: micros(now.saturating_duration_since(decided)),
+        };
+        linked.link.queue_dispatched_on_session(
+            expected,
+            wire::frame(lease, side, Said::Dispatched(dispatch, now)),
+        )?;
+        Ok(Owed::Completion {
+            lease,
+            side,
+            sent: now,
+            worker,
+        })
+    }
+
+    /// Like [`Self::dispatched`], rejecting remote dispatches unless `expected` still stands.
+    #[cfg(feature = "follower")]
+    pub(super) fn try_dispatched_on_session(
+        &mut self,
+        expected: u64,
+        now: Instant,
+    ) -> Result<(), SessionGone> {
+        if matches!(self.owed, Owed::Dispatch { .. }) {
+            self.owed = self.try_dispatch(self.owed, self.target.id, expected, false, now)?;
+            if let Some(leased) = &mut self.decided.lease {
+                leased.lease.target_index = self.index;
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::dispatched_decode`], rejecting remote dispatches unless `expected` still stands.
+    #[cfg(feature = "follower")]
+    pub(super) fn try_dispatched_decode_on_session(
+        &mut self,
+        expected: u64,
+        now: Instant,
+    ) -> Result<(), SessionGone> {
+        if self.out() {
+            self.set_out(false);
+            self.decode = Owed::Nothing;
+            return Ok(());
+        }
+        if let Some(pair) = self.target.pair {
+            self.decode = self.try_dispatch(
+                self.decode.sent_later(),
+                pair.decode_id,
+                expected,
+                true,
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
     /// A dispatch said after the deadline ended the lease books it again only while the
     /// controller's file remembers that end (`REMEMBERED_FOR`, among its last `REMEMBERED` ends).
     pub fn dispatched(&mut self, now: Instant) {
@@ -1010,6 +1096,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     would_refuse: told.would_refuse,
                     refusal,
                     session,
+                    decode_session: None,
                     host: None,
                     out: false,
                 })),
@@ -1115,7 +1202,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         };
         let turn = self.decode_turn();
         let (Ok(()), Owed::Later { lease, decided, .. }) = (turn, self.decode) else {
-            if let DecodeAnswer::Picked(issued) = &answer {
+            if let DecodeAnswer::Picked(issued, _) = &answer {
                 if let Some(leased) = issued.lease {
                     give_back(self, leased.lease.id, ReleaseReason::CommitFailed);
                 }
@@ -1125,11 +1212,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let issued = match answer {
             DecodeAnswer::NotSent | DecodeAnswer::Kept(_) => return Ok(false),
             DecodeAnswer::Lost => None,
-            DecodeAnswer::Picked(issued) => issued.lease.map(|leased| (issued, leased)),
+            DecodeAnswer::Picked(issued, session) => {
+                issued.lease.map(|leased| (issued, leased, session))
+            }
         };
         // Given up unless a decode is taken: so it stands behind a panic.
         self.set_out(true);
-        let Some((issued, leased)) = issued else {
+        let Some((issued, leased, session)) = issued else {
             return Ok(false);
         };
         // A pick held past its side's dispatch deadline is not taken: its controller ends such a
@@ -1158,6 +1247,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         };
         self.decided.decision = issued.decision;
         self.decided.decode_session = issued.decode_session;
+        if let Arm::Link(linked) = &mut self.arm {
+            linked.decode_session = Some(session);
+        }
         self.stated = Stated::of(&leased.lease);
         self.set_out(false);
         (self.index, self.target) = (index, target);
@@ -1178,7 +1270,7 @@ pub(crate) enum DecodeAnswer {
     NotSent,
     Kept(Option<(Decision, Option<RefusalBlock>)>),
     Lost,
-    Picked(DecideOutcome),
+    Picked(DecideOutcome, u64),
 }
 
 #[cfg(feature = "follower")]
@@ -1191,8 +1283,8 @@ impl DecodeAnswer {
         wait: Duration,
         queued: &mut bool,
     ) -> Self {
-        let told = match link.ask_cut(asked, left_out, wait, queued).await {
-            Ok((told, _, _)) => told,
+        let (told, _, session) = match link.ask_cut(asked, left_out, wait, queued).await {
+            Ok(ok) => ok,
             Err(DecisionUnavailable::Busy(_)) => return Self::Kept(None),
             Err(
                 DecisionUnavailable::InFlight
@@ -1202,7 +1294,7 @@ impl DecodeAnswer {
             Err(DecisionUnavailable::Late | DecisionUnavailable::Ended) => return Self::Lost,
         };
         match wire::decided_asking(&told, now, wire::Asks::DecodeOf(lease.0)) {
-            Ok((decided, _, _)) if decided.lease.is_some() => Self::Picked(decided),
+            Ok((decided, _, _)) if decided.lease.is_some() => Self::Picked(decided, session),
             Ok((decided, _, refusal)) => Self::Kept(Some((decided.decision, refusal))),
             Err(_) => {
                 let released = Said::Released(Some(Side::Decode), ReleaseReason::LateDecision);

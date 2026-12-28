@@ -180,7 +180,7 @@ impl CircuitState {
 }
 
 #[inline]
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(Instant::now);
     start.elapsed().as_millis() as u64
@@ -268,6 +268,17 @@ impl CircuitBreaker {
             return self.put_on_trial_at_timeout();
         }
         (state, false)
+    }
+
+    /// Monotonic [`now_ms`] deadline when an open breaker becomes eligible for half-open trial.
+    #[inline]
+    pub(crate) fn open_until_ms(&self) -> Option<u64> {
+        let (state, entered_ms) = from_routing_word(self.routing.load(Ordering::Acquire));
+        if state != CircuitState::Open {
+            return None;
+        }
+        let timeout = u64::try_from(self.config.timeout_duration.as_millis()).unwrap_or(u64::MAX);
+        Some(entered_ms.saturating_add(timeout))
     }
 
     /// `None` if the circuit is not open or its timeout has passed; moves nothing.

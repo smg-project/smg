@@ -25,6 +25,7 @@ use crate::engine::{
 #[cfg(feature = "follower")]
 use crate::{
     engine::{DecodeAsked, GivenUp},
+    service::client::SessionGone,
     worker_host::Objects,
 };
 
@@ -199,6 +200,21 @@ impl Of {
         match self {
             Self::Whole(placement) => placement.dispatch_deadline(),
             Self::Shared(_) => None,
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    fn try_sent_on_session(&mut self, side: Side, expected: u64) -> Result<(), SessionGone> {
+        match self {
+            Self::Whole(placement) => placement.try_sent_on_session(side, expected),
+            Self::Shared(pair) => {
+                let mut pair = pair.lock();
+                pair.placement.try_sent_on_session(side, expected)?;
+                if side == Side::Decode {
+                    pair.end_held_prefill();
+                }
+                Ok(())
+            }
         }
     }
 
@@ -407,6 +423,14 @@ impl PlacementSide {
         match &self.kept {
             Kept::Own(of) => of.dispatch_deadline(),
             Kept::Told(told) => told.lock().of.dispatch_deadline(),
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn try_sent_on_session(&mut self, expected: u64) -> Result<(), SessionGone> {
+        match &mut self.kept {
+            Kept::Own(of) => of.try_sent_on_session(self.side, expected),
+            Kept::Told(told) => told.lock().of.try_sent_on_session(self.side, expected),
         }
     }
 

@@ -1152,7 +1152,9 @@ pub(crate) mod scripted {
 
     struct Service {
         decide_window: u32,
+        supports_tried_engines: bool,
         spec_push: Option<proto::SpecPush>,
+        workers: Vec<proto::WorkerRow>,
         closed: Arc<AtomicBool>,
         term: Arc<AtomicU64>,
         session_rx: SessionRx,
@@ -1200,6 +1202,7 @@ pub(crate) mod scripted {
             body.dispatch_ttl_ms = 5_000;
             body.grace_period_ms = 10_000;
             body.leader_poll_ms = 1_000;
+            body.supports_tried_engines = self.supports_tried_engines;
             let term = self.term.load(Ordering::SeqCst);
             let mut welcome = proto::ControllerFrame::default();
             welcome.seq = 1;
@@ -1250,7 +1253,20 @@ pub(crate) mod scripted {
             &self,
             _request: Request<proto::WatchWorkersRequest>,
         ) -> Result<Response<Self::WatchWorkersStream>, Status> {
-            Ok(Response::new(Box::pin(futures::stream::pending())))
+            if self.workers.is_empty() {
+                return Ok(Response::new(Box::pin(futures::stream::pending())));
+            }
+            let mut snapshot = proto::WorkerSnapshot::default();
+            snapshot.workers = self.workers.clone();
+            snapshot.last = true;
+            let mut event = proto::WorkerEvent::default();
+            event.seq = 1;
+            event.term = 1;
+            event.membership_epoch = 1;
+            event.event = Some(proto::worker_event::Event::Snapshot(snapshot));
+            let stream =
+                futures::stream::once(async move { Ok(event) }).chain(futures::stream::pending());
+            Ok(Response::new(Box::pin(stream)))
         }
 
         async fn register_worker(
@@ -1368,6 +1384,23 @@ pub(crate) mod scripted {
 
     impl ScriptedController {
         pub(crate) async fn start(decide_window: u32, spec_json: Option<&str>) -> Self {
+            Self::start_with_workers(decide_window, spec_json, Vec::new()).await
+        }
+
+        pub(crate) async fn start_with_workers(
+            decide_window: u32,
+            spec_json: Option<&str>,
+            workers: Vec<proto::WorkerRow>,
+        ) -> Self {
+            Self::start_with_workers_and_compact(decide_window, true, spec_json, workers).await
+        }
+
+        pub(crate) async fn start_with_workers_and_compact(
+            decide_window: u32,
+            supports_tried_engines: bool,
+            spec_json: Option<&str>,
+            workers: Vec<proto::WorkerRow>,
+        ) -> Self {
             let spec_push = spec_json.map(|doc| {
                 let spec: PolicySpec = serde_json::from_str(doc).expect("valid policy spec");
                 let digest = spec.digest().expect("spec digest");
@@ -1387,7 +1420,9 @@ pub(crate) mod scripted {
             let decide_ans_rx = Arc::new(Mutex::new(Some(decide_ans_rx)));
             let svc = Service {
                 decide_window,
+                supports_tried_engines,
                 spec_push,
+                workers,
                 closed: Arc::clone(&closed),
                 term: Arc::clone(&term),
                 session_rx: Arc::clone(&session_rx),
@@ -1417,9 +1452,32 @@ pub(crate) mod scripted {
         }
 
         pub(crate) fn send_shed(&self, req: &proto::DecideRequest, term: u64) {
+            self.send_shed_with(req, term, proto::ShedReason::NoEndpoints, "healthy");
+        }
+
+        pub(crate) fn send_saturated(&self, req: &proto::DecideRequest, term: u64) {
+            self.send_shed_with(req, term, proto::ShedReason::Saturated, "not-overloaded");
+        }
+
+        pub(crate) fn send_policy_declined(
+            &self,
+            req: &proto::DecideRequest,
+            term: u64,
+            emptied_by: &str,
+        ) {
+            self.send_shed_with(req, term, proto::ShedReason::PolicyDeclined, emptied_by);
+        }
+
+        fn send_shed_with(
+            &self,
+            req: &proto::DecideRequest,
+            term: u64,
+            reason: proto::ShedReason,
+            emptied_by: &str,
+        ) {
             let mut shed = proto::Shed::default();
-            shed.reason = proto::ShedReason::NoEndpoints.into();
-            shed.emptied_by = "healthy".to_owned();
+            shed.reason = reason.into();
+            shed.emptied_by = emptied_by.to_owned();
             let mut decision = proto::Decision::default();
             decision.outcome = Some(proto::decision::Outcome::Shed(shed));
             let mut answer = proto::DecideAnswer::default();
@@ -1434,15 +1492,76 @@ pub(crate) mod scripted {
         }
 
         pub(crate) fn send_busy(&self, req: &proto::DecideRequest, term: u64) {
+            self.send_busy_after(req, term, 0);
+        }
+
+        pub(crate) fn send_busy_after(
+            &self,
+            req: &proto::DecideRequest,
+            term: u64,
+            retry_after_micros: u32,
+        ) {
+            let mut busy = proto::Busy::default();
+            busy.retry_after_micros = retry_after_micros;
             let mut answer = proto::DecideAnswer::default();
             answer.request_id = req.request_id.clone();
             answer.term = term;
-            answer.answer = Some(proto::decide_answer::Answer::Busy(proto::Busy::default()));
+            answer.answer = Some(proto::decide_answer::Answer::Busy(busy));
             self.decide_ans_tx
                 .as_ref()
                 .expect("decide stream open")
                 .send(Ok(answer))
                 .expect("send busy");
+        }
+
+        pub(crate) fn send_pick(
+            &self,
+            req: &proto::DecideRequest,
+            term: u64,
+            worker_id: u64,
+            dp_rank: u32,
+            lease_id: u64,
+        ) {
+            self.send_pick_targets(req, term, &[(worker_id, dp_rank)], lease_id);
+        }
+
+        pub(crate) fn send_pick_targets(
+            &self,
+            req: &proto::DecideRequest,
+            term: u64,
+            targets: &[(u64, u32)],
+            lease_id: u64,
+        ) {
+            let mut pick = proto::Pick::default();
+            pick.targets = targets
+                .iter()
+                .map(|&(id, dp_rank)| {
+                    let mut target = proto::Target::default();
+                    target.id = id;
+                    target.dp_rank = dp_rank;
+                    target
+                })
+                .collect();
+            let mut lease = proto::Lease::default();
+            lease.id = lease_id;
+            lease.kind = proto::LeaseKind::Reservation.into();
+            lease.side = proto::Side::Single.into();
+            lease.target_index = 0;
+            lease.generation = 1;
+            lease.term = term;
+            lease.dispatch_ttl_ms = 5_000;
+            let mut decision = proto::Decision::default();
+            decision.leases = vec![lease];
+            decision.outcome = Some(proto::decision::Outcome::Pick(pick));
+            let mut answer = proto::DecideAnswer::default();
+            answer.request_id = req.request_id.clone();
+            answer.term = term;
+            answer.answer = Some(proto::decide_answer::Answer::Decision(decision));
+            self.decide_ans_tx
+                .as_ref()
+                .expect("decide stream open")
+                .send(Ok(answer))
+                .expect("send pick");
         }
 
         pub(crate) fn send_queue(&self, req: &proto::DecideRequest, ticket: u64, term: u64) {

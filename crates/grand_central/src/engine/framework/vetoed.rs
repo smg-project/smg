@@ -556,9 +556,9 @@ fn mask_doubts(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
     cx.stalled.iter().any(|&at| {
         !held.contains(at)
             && places.as_mut().is_none_or(|cursor| cursor.contains(at))
-            && candidates
-                .get(at as usize)
-                .is_some_and(|row| row.health.routable_ignoring_overload())
+            && candidates.get(at as usize).is_some_and(|row| {
+                cx.admits_place(at, row.engine) && row.health.routable_ignoring_overload()
+            })
     })
 }
 
@@ -737,7 +737,7 @@ impl<'a> Half<'a> {
     #[inline(never)]
     pub(super) fn emptied_limit_aside(&self, buf: &mut Buffers) -> Option<&'static str> {
         buf.keep_none();
-        buf.open(self.rows.len(), self.cx);
+        buf.open(self.rows, self.cx);
         if buf.is_empty() {
             return None;
         }

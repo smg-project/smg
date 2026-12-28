@@ -975,3 +975,98 @@ fn a_pair_sizing_step_credits_a_shallower_eligible_cached_prefill() {
         );
     }
 }
+
+#[test]
+fn a_native_hard_exclusion_excludes_cached_holder_from_sized_admission() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: BOOKED.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("valid native capabilities");
+
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store
+        .apply(sizing(16_384))
+        .expect("above the unbound start");
+    let make_worker = |key: &str| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            wire_modes: WireModes::GRPC,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            encoded.clone(),
+        );
+        written_ready(&store, &objects, facts)
+    };
+    let cached = make_worker("grpc://events-cached:50051");
+    let cold = make_worker("grpc://events-cold:50051");
+    let head: Vec<u64> = (1..=HEAD).collect();
+    assert_eq!(
+        stored_chain(&tables, cached, 1, &head),
+        BatchOutcome::Applied
+    );
+    MemoryStore::set_term(&store, 1);
+    let _hand = open(&store, GATEWAY);
+
+    let mut frame = prompt_of(1, true, None);
+    frame.demands = Some(proto::Demands {
+        native_realtime: true,
+        ..proto::Demands::default()
+    });
+    frame.tried_engines = vec![cached.0];
+    frame.facts.as_mut().expect("facts").attempt = 0;
+
+    let bed = (Arc::clone(&store), objects);
+    let lease = leased(&bed, frame);
+    assert_eq!(
+        lease.booked, cold,
+        "must route to the cold unexcluded worker"
+    );
+    assert_eq!(
+        booked_on(&store),
+        (vec![WHOLE], 1),
+        "cold worker must be booked for all 8,192 uncached tokens, not credited for excluded holder"
+    );
+}

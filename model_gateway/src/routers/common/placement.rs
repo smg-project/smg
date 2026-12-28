@@ -25,21 +25,26 @@ pub(crate) use smg_external_router::error::{
 };
 #[cfg(test)]
 use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
-pub(crate) use smg_grand_central::{
-    engine::Preemptible,
-    tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
-};
 use smg_grand_central::{
     engine::{
-        Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
+        Asked, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
         IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
         PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
         RefusalBlock, RequestHold as EngineHold, SelectionClass, ShedReason, Ticket, Turn,
-        Unplaced, WorkerLists,
+        Unplaced, WorkerId, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
     tracking::{KeyRead, Placement, PlacementSide},
+};
+pub(crate) use smg_grand_central::{
+    engine::{ByHost, GivenUp, Preemptible},
+    service::client::{
+        DecisionUnavailable, Error as ClientError, MAX_DECIDE_FRAME_BYTES, MAX_TRIED_ENGINES,
+    },
+    tracking::{
+        CountAtSend, Placed, PlacedPair, RequestEnd, SessionGone, SharedEnd, Stated, Unsent,
+    },
 };
 use smg_worker::{
     health::overload::{
@@ -82,7 +87,10 @@ use crate::{
             overload,
             pair_index::PdPairIndex,
             pd_admission,
-            place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
+            place_request::{
+                extend_tried_urls, named_profile, place_request, tried_ids, TriedIds,
+                PROFILE_HEADER,
+            },
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
             snapshot::{
@@ -155,6 +163,12 @@ pub(crate) struct PlacementInputs<'a> {
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.
     pub tried: &'a [String],
+    /// Exact worker URLs (including `@rank`) excluded on a single-worker ask.
+    pub tried_urls: &'a [String],
+    /// Pre-resolved worker IDs appended ahead of `tried` and `tried_urls` (zero-copy when alone).
+    pub tried_ids: &'a [WorkerId],
+    /// Pre-resolved representative worker IDs of whole engines excluded on remote asks (protocol 3+).
+    pub tried_engines: &'a [WorkerId],
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
@@ -586,6 +600,9 @@ impl SingleMiss {
     }
 }
 
+/// A placement miss paired with `true` when it came from genuine `ShedReason::NoEndpoints`.
+pub(crate) type HeldMiss = (SingleMiss, bool);
+
 const BY_ENGINE: &str = "engine";
 
 fn engine_row(
@@ -649,6 +666,13 @@ fn count_key_source(read: KeyRead) {
     Metrics::record_routing_key_source(source);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RealtimeAsk {
+    None,
+    HttpRelay,
+    NativeGrpc,
+}
+
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -666,6 +690,50 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     stated: Stated,
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
+    placed_by_engine_saying::<COUNTED>(
+        engine,
+        policies,
+        model_id,
+        snapshot,
+        pool,
+        ring,
+        wire,
+        inputs,
+        stated,
+        RealtimeAsk::None,
+        answer,
+    )
+    .0
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the placement's own arguments, the engine it asks and what the request states for it"
+)]
+fn placed_by_engine_saying<'k, const COUNTED: bool>(
+    engine: &'static InProcess,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    ring: Option<&dyn LentRing>,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+    realtime: RealtimeAsk,
+    answer: impl Into<Option<AskedSingle<'k>>>,
+) -> (Result<Placed, SingleMiss>, Option<GivenUp>) {
+    let native_list = realtime == RealtimeAsk::NativeGrpc;
+    let observed = if native_list {
+        snapshot
+            .lent_native_realtime(model_id)
+            .map_or_else(|| &snapshot.pool(pool)[..], |lent| lent.workers)
+    } else {
+        &snapshot.pool(pool)[..]
+    };
+    let given_up = std::cell::Cell::new(None);
+    let given_up_ref = &given_up;
     let places = {
         #[inline(always)]
         |request: &mut PlaceRequest<'_>| {
@@ -681,10 +749,14 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             let wait = ask_wait(held.as_ref());
             let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
-            let seen = cache_trace::observe(snapshot.pool(pool));
+            let seen = cache_trace::observe(observed);
             let place = move || {
                 consenting(engine, move || match held {
-                    Some(_) => engine.place_by(request, held).0,
+                    Some(_) => {
+                        let (answer, gone) = engine.place_by(request, held);
+                        given_up_ref.set(gone);
+                        answer
+                    }
                     None => place_named(engine, request, inputs.headers),
                 })
             };
@@ -724,9 +796,21 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     let says = |placed: Result<Placed, SingleMiss>, issued: &IssuedSession<'_>| {
         placed.map(|placed| placed.issuing(issued))
     };
-    with_single_request::<false, _>(
-        engine, model_id, snapshot, pool, ring, wire, inputs, stated, places, says,
-    )
+    let placed = with_single_request_over(
+        engine,
+        model_id,
+        snapshot,
+        pool,
+        native_list,
+        ring,
+        wire,
+        inputs,
+        stated,
+        realtime,
+        places,
+        says,
+    );
+    (placed, given_up.get())
 }
 
 #[inline(always)]
@@ -746,7 +830,7 @@ fn place_named<'a>(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, and the engine whose word says who is lent a value"
 )]
-fn with_single_request<const REALTIME: bool, R>(
+fn with_single_request<R>(
     engine: &InProcess,
     model_id: &str,
     snapshot: &ModelWorkerSnapshot,
@@ -755,21 +839,72 @@ fn with_single_request<const REALTIME: bool, R>(
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
     stated: Stated,
+    realtime: RealtimeAsk,
+    with: impl FnOnce(&mut PlaceRequest<'_>) -> R,
+    says: impl FnOnce(R, &IssuedSession<'_>) -> R,
+) -> R {
+    with_single_request_over(
+        engine, model_id, snapshot, pool, false, ring, wire, inputs, stated, realtime, with, says,
+    )
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the placement's own arguments, native-list flag, and the engine whose word says who is lent a value"
+)]
+fn with_single_request_over<R>(
+    engine: &InProcess,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    native_list: bool,
+    ring: Option<&dyn LentRing>,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+    realtime: RealtimeAsk,
     with: impl FnOnce(&mut PlaceRequest<'_>) -> R,
     says: impl FnOnce(R, &IssuedSession<'_>) -> R,
 ) -> R {
     use std::cell::Cell;
 
     let own;
-    let mut lent = snapshot.lent(pool);
+    let mut lent = if native_list {
+        snapshot
+            .lent_native_realtime(model_id)
+            .unwrap_or_else(|| snapshot.lent(pool))
+    } else {
+        snapshot.lent(pool)
+    };
     if lent.workers.is_empty() {
         own = smg_grand_central::engine::ListCell::default();
         lent.cell = &own;
     }
-    let mut tried = TriedIds::new();
-    if !inputs.tried.is_empty() {
-        tried_ids(snapshot.routing(), pool, inputs.tried, &mut tried);
-    }
+    let mut tried_buf = TriedIds::new();
+    let tried: &[WorkerId] = if !inputs.tried_ids.is_empty()
+        && inputs.tried.is_empty()
+        && inputs.tried_urls.is_empty()
+    {
+        inputs.tried_ids
+    } else {
+        if !inputs.tried_ids.is_empty() {
+            tried_buf.extend_from_slice(inputs.tried_ids);
+        }
+        if !inputs.tried.is_empty() {
+            if tried_buf.is_empty() {
+                tried_ids(snapshot.routing(), pool, inputs.tried, &mut tried_buf);
+            } else {
+                let mut extra = TriedIds::new();
+                tried_ids(snapshot.routing(), pool, inputs.tried, &mut extra);
+                tried_buf.extend(extra);
+            }
+        }
+        if !inputs.tried_urls.is_empty() {
+            extend_tried_urls(snapshot.routing(), pool, inputs.tried_urls, &mut tried_buf);
+        }
+        &tried_buf
+    };
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
@@ -778,12 +913,15 @@ fn with_single_request<const REALTIME: bool, R>(
         model_id,
         WorkerLists::Single(lent),
         inputs,
-        &tried,
+        tried,
         wire,
         stated,
     );
-    if REALTIME {
-        request.demands.realtime = true;
+    request.tried_engines = inputs.tried_engines;
+    match realtime {
+        RealtimeAsk::None => {}
+        RealtimeAsk::HttpRelay => request.demands.realtime = true,
+        RealtimeAsk::NativeGrpc => request.demands.native_realtime = true,
     }
     request.ring = ring;
     request.refusal_amount_kept = Some(&lacking);
@@ -793,7 +931,7 @@ fn with_single_request<const REALTIME: bool, R>(
         request.paid_admission = Some(&paid);
     }
     request.ticket = inputs.hold.and_then(RequestHold::stated);
-    let answer = if !REALTIME && engine.issues_session_ids() {
+    let answer = if realtime == RealtimeAsk::None && engine.issues_session_ids() {
         let own_id = request.explain_id_header.unwrap_or_default();
         let issued = IssuedSession::over(request.headers, own_id);
         request.issued_session = Some(&issued);
@@ -1012,6 +1150,48 @@ impl OwnPlacer {
             .map_err(ClassicMiss::into_single_miss)
     }
 
+    /// Select a single worker over a caller-pinned snapshot with optional native realtime demand.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the placement's own arguments, behind the placer"
+    )]
+    pub(crate) fn select_native_realtime_uncounted_of(
+        self,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+        native_demand: bool,
+    ) -> Option<Result<Placed, SingleMiss>> {
+        let engine = self.0?;
+        let stated = stated();
+        let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
+        let realtime = if native_demand {
+            RealtimeAsk::NativeGrpc
+        } else {
+            RealtimeAsk::None
+        };
+        Some(
+            placed_by_engine_saying::<false>(
+                engine,
+                policies,
+                model_id,
+                snapshot,
+                pool,
+                ring.lent(),
+                None,
+                &inputs,
+                stated,
+                realtime,
+                Unasked,
+            )
+            .0,
+        )
+    }
+
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -1037,6 +1217,150 @@ impl OwnPlacer {
         Some(single_of_by_engine::<false>(
             engine, policies, model_id, &snapshot, pool, None, inputs, stated, asked,
         ))
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the placement's own arguments, behind the placer"
+    )]
+    /// Apply a controller answer without running any local fallback when given up.
+    ///
+    /// On a miss, the paired boolean is `true` only for genuine `ShedReason::NoEndpoints`
+    /// exhaustion (not `PolicyDeclined`, `Deadline`, `FlowLimit`, or a lost pool).
+    pub(crate) fn select_single_uncounted_saying(
+        self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+        answer: AskedSingle<'_>,
+    ) -> Option<Result<Result<Placed, HeldMiss>, GivenUp>> {
+        let engine = self.0?;
+        let snapshot = registry.get_routing_snapshot(model_id);
+        let stated = stated();
+        let asked_had = answer.1;
+        let held = *answer.0;
+        let wait = ask_wait(Some(&held));
+        let evidence = Some(AskEvidence::of(&held, asked_had));
+        let outcome = with_single_request(
+            engine,
+            model_id,
+            &snapshot,
+            pool,
+            None,
+            None,
+            &inputs,
+            stated,
+            RealtimeAsk::None,
+            |request| {
+                request.issued_session = None;
+                let request = &*request;
+                let seen = cache_trace::observe(snapshot.pool(pool));
+                let given_up = std::cell::Cell::new(None);
+                let endpoint_exhaustion = std::cell::Cell::new(false);
+                let result = consenting(engine, || {
+                    let (answer, gone) = held.place_saying_without_fallback(request);
+                    given_up.set(gone);
+                    answer
+                });
+                if let Some(gone) = given_up.get() {
+                    return Err(gone);
+                }
+                Ok(
+                    placed_of::<false>(policies, model_id, seen, result, |miss| {
+                        let empty = drawn_list(&snapshot, pool, None).is_empty();
+                        let details = keep_miss(
+                            request,
+                            inputs.hold,
+                            engine,
+                            miss,
+                            (wait, asked_had || !empty),
+                        );
+                        let is_no_endpoints = matches!(
+                            miss,
+                            Unplaced::Shed {
+                                reason: ShedReason::NoEndpoints,
+                                ..
+                            }
+                        );
+                        let lost = empty
+                            && is_no_endpoints
+                            && lost_pool_after_wait(
+                                inputs.hold,
+                                evidence,
+                                controller_session(policies),
+                            );
+                        endpoint_exhaustion
+                            .set(miss.declined().is_none() && is_no_endpoints && !lost);
+                        SingleMiss::from_held_call(miss, details, lost)
+                    })
+                    .inspect(|_| count_fallback(request.lifted_veto()))
+                    .map_err(|miss| (miss, endpoint_exhaustion.get())),
+                )
+            },
+            |outcome, issued| outcome.map(|res| res.map(|placed| placed.issuing(issued))),
+        );
+        Some(outcome)
+    }
+
+    /// File an unanswered remote ask into `inputs.hold` without executing any local fallback.
+    ///
+    /// Returns `Some(Ok(true))` when held, `Some(Ok(false))` when no hold applied, and
+    /// `Some(Err((miss, is_endpoint_exhaustion)))` when the hold band itself shed the request.
+    pub(crate) fn hold_asked(
+        self,
+        registry: &WorkerRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        inputs: &PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+        asked: AskedSingle<'_>,
+    ) -> Option<Result<bool, HeldMiss>> {
+        let engine = self.0?;
+        let snapshot = registry.get_routing_snapshot(model_id);
+        let stated = stated();
+        let asked_had = asked.1;
+        let held = *asked.0;
+        let wait = ask_wait(Some(&held));
+        let outcome = with_single_request(
+            engine,
+            model_id,
+            &snapshot,
+            pool,
+            None,
+            None,
+            inputs,
+            stated,
+            RealtimeAsk::None,
+            |request| {
+                let Some(miss) = held.hold_without_fallback(request) else {
+                    return Ok(false);
+                };
+                if let Unplaced::Held(ticket) = miss {
+                    let block = request.refusal_block();
+                    RequestHold::keep(inputs.hold, engine, ticket, block, (wait, asked_had));
+                    return Ok(true);
+                }
+                let no_endpoints = miss.declined().is_none()
+                    && matches!(
+                        miss,
+                        Unplaced::Shed {
+                            reason: ShedReason::NoEndpoints,
+                            ..
+                        }
+                    );
+                let details = keep_miss(request, inputs.hold, engine, &miss, (wait, asked_had));
+                Err((
+                    SingleMiss::from_held_call(&miss, details, false),
+                    no_endpoints,
+                ))
+            },
+            no_id,
+        );
+        Some(outcome)
     }
 
     #[inline(always)]
@@ -1137,6 +1461,7 @@ pub(crate) struct Asking {
 fn apply_demands(request: &mut PlaceRequest<'_>, mut demands: Demands) {
     demands.runtime = request.demands.runtime;
     demands.realtime = request.demands.realtime;
+    demands.native_realtime |= request.demands.native_realtime;
     if request.demands.references != References::None {
         demands.references = request.demands.references;
     }
@@ -1146,6 +1471,12 @@ fn apply_demands(request: &mut PlaceRequest<'_>, mut demands: Demands) {
 impl Asking {
     pub(crate) fn require(&mut self, demands: Demands) {
         self.demands = demands;
+    }
+
+    #[must_use]
+    pub(crate) fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
     }
 
     pub(crate) fn ask(
@@ -1170,7 +1501,36 @@ impl Asking {
         stated: Stated,
     ) -> Ask<'_> {
         let snapshot = registry.get_routing_snapshot(model_id);
-        single_ask::<true>(self, model_id, &snapshot, pool, None, inputs, stated)
+        single_ask(
+            self,
+            model_id,
+            &snapshot,
+            pool,
+            None,
+            inputs,
+            stated,
+            RealtimeAsk::HttpRelay,
+        )
+    }
+
+    pub(crate) fn ask_native_realtime_of(
+        &self,
+        model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+        inputs: &PlacementInputs<'_>,
+        stated: Stated,
+    ) -> Ask<'_> {
+        single_ask(
+            self,
+            model_id,
+            snapshot,
+            pool,
+            None,
+            inputs,
+            stated,
+            RealtimeAsk::NativeGrpc,
+        )
     }
 
     pub(crate) fn ask_of(
@@ -1182,7 +1542,16 @@ impl Asking {
         inputs: &PlacementInputs<'_>,
         stated: Stated,
     ) -> Ask<'_> {
-        single_ask::<false>(self, model_id, snapshot, pool, wire, inputs, stated)
+        single_ask(
+            self,
+            model_id,
+            snapshot,
+            pool,
+            wire,
+            inputs,
+            stated,
+            RealtimeAsk::None,
+        )
     }
 
     #[inline(always)]
@@ -1203,7 +1572,29 @@ impl From<Unasked> for Option<AskedSingle<'_>> {
 
 pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>, bool);
 
-fn single_ask<'k, const REALTIME: bool>(
+impl AskedSingle<'_> {
+    pub(crate) fn by_host(&self) -> Option<ByHost> {
+        self.0.by_host()
+    }
+
+    pub(crate) fn unavailable(&self) -> Option<&DecisionUnavailable> {
+        self.0.unavailable()
+    }
+
+    pub(crate) fn session(&self) -> Option<u64> {
+        self.0.session()
+    }
+
+    pub(crate) fn has_kept(&self) -> bool {
+        self.0.has_kept()
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single ask combines placer, snapshot, pool, wire, inputs, stated, and realtime mode"
+)]
+fn single_ask<'k>(
     asking: &'k Asking,
     model_id: &str,
     snapshot: &ModelWorkerSnapshot,
@@ -1211,6 +1602,7 @@ fn single_ask<'k, const REALTIME: bool>(
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
     stated: Stated,
+    realtime: RealtimeAsk,
 ) -> Ask<'k> {
     let (engine, under) = (asking.engine, &*asking.under);
     let had_candidates = !drawn_list(snapshot, pool, wire).is_empty();
@@ -1241,7 +1633,7 @@ fn single_ask<'k, const REALTIME: bool>(
         paid_admission_kept: None,
         ..*inputs
     };
-    let ask = with_single_request::<REALTIME, _>(
+    let ask = with_single_request(
         engine,
         model_id,
         snapshot,
@@ -1250,6 +1642,7 @@ fn single_ask<'k, const REALTIME: bool>(
         wire,
         &ask_inputs,
         stated,
+        realtime,
         asks,
         no_id,
     );

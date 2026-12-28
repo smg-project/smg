@@ -303,6 +303,10 @@ pub struct PlaceRequest<'a> {
     pub encode: Option<EncodeItems<'a>>,
     pub attempt: u8,
     pub tried: &'a [WorkerId],
+    /// Representative worker IDs of whole engines excluded for `demands.native_realtime` requests
+    /// (ignored unless `demands.native_realtime` is set, and only sent when the controller
+    /// advertises support).
+    pub tried_engines: &'a [WorkerId],
     /// Decision budget in microseconds per call. Zero is unbounded and skips the budget clock.
     pub budget_micros: u32,
     pub asked_again: bool,
@@ -355,6 +359,7 @@ impl<'a> PlaceRequest<'a> {
             encode: None,
             attempt: 0,
             tried: &[],
+            tried_engines: &[],
             budget_micros: 0,
             asked_again: false,
             #[cfg(feature = "follower")]
@@ -440,7 +445,9 @@ impl<'a> PlaceRequest<'a> {
     }
 
     pub(super) const fn is_retry(&self) -> bool {
-        self.attempt != 0 || !self.tried.is_empty()
+        self.attempt != 0
+            || !self.tried.is_empty()
+            || (self.demands.native_realtime && !self.tried_engines.is_empty())
     }
 
     pub(super) const fn asks_decode_again(&self) -> bool {
@@ -458,7 +465,11 @@ impl<'a> PlaceRequest<'a> {
 
     #[inline]
     pub(super) fn retry_facts(&self) -> Option<(Plain, Retried<'a>)> {
-        if self.encode.is_some() || self.asks_decode_again() {
+        if self.encode.is_some()
+            || self.asks_decode_again()
+            || (self.demands.native_realtime
+                && (!self.tried.is_empty() || !self.tried_engines.is_empty()))
+        {
             return None;
         }
         Some((
