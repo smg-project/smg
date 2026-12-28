@@ -268,6 +268,11 @@ pub(crate) fn for_each_row_band(
     tasks: usize,
     work: impl Fn(usize, &mut [u8], &mut [u8]) + Sync,
 ) {
+    assert_eq!(
+        out.len(),
+        rows.saturating_mul(row_bytes),
+        "for_each_row_band output length must equal rows * row_bytes"
+    );
     let tasks = tasks.max(1);
     if tasks <= 1 {
         work(0, out, scratch);
@@ -278,7 +283,7 @@ pub(crate) fn for_each_row_band(
     scope(|spawner| {
         let work = &work;
         let (mut out_rest, mut scratch_rest, mut first_row) = (out, scratch, 0usize);
-        while !out_rest.is_empty() {
+        while first_row < rows {
             let n = band_rows.min(rows - first_row);
             let (band, tail) = out_rest.split_at_mut(n * row_bytes);
             out_rest = tail;
@@ -556,5 +561,12 @@ mod tests {
             }
         });
         assert_eq!(count.load(Ordering::SeqCst), 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "for_each_row_band output length must equal rows * row_bytes")]
+    fn for_each_row_band_panics_on_mismatched_output_length() {
+        let mut out = [0u8; 5];
+        for_each_row_band(&mut out, &mut [], 2, 2, 2, |_, _, _| {});
     }
 }
