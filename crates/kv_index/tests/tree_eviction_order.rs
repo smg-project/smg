@@ -1665,3 +1665,136 @@ fn string_tree_radix_tree_reset_clears_all_entries_and_tenant_sizes() {
         5 + STRING_NODE_WEIGHT
     );
 }
+
+#[test]
+fn string_tree_match_prefix_with_counts_samples_every_eighth_epoch() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let tree = Tree::new();
+    tree.insert_text("stamp-rate-probe", "rate-tenant");
+    let ts_of = || {
+        tree.iter_entries()
+            .find(|(path, _)| path == "stamp-rate-probe")
+            .and_then(|(_, tenants)| {
+                tenants
+                    .into_iter()
+                    .find(|(t, _)| t.as_ref() == "rate-tenant")
+            })
+            .expect("rate-tenant entry")
+            .1
+    };
+    let mut prev = ts_of();
+    let mut refreshed = 0usize;
+    for _ in 0..(8 * STRING_MATCH_SAMPLE_PERIOD) {
+        let _ = tree.match_prefix_with_counts("stamp-rate-probe");
+        let now = ts_of();
+        if now != prev {
+            refreshed += 1;
+            prev = now;
+        }
+    }
+    assert_eq!(refreshed, 8);
+}
+
+#[test]
+fn string_tree_from_snapshot_lookups_update_lru_order_past_imported_and_max_epochs() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let probe = Tree::new();
+    probe.insert_text("probe", "t1");
+    let cur = probe
+        .iter_entries()
+        .find(|(p, _)| p == "probe")
+        .expect("probe")
+        .1[0]
+        .1;
+
+    for (a_epoch, b_epoch) in [(cur + 100, cur + 99), (u64::MAX, u64::MAX - 1)] {
+        let snapshot = TreeSnapshot {
+            nodes: vec![
+                snap_node("", &[("t1", 1)], 2),
+                snap_node("alpha", &[("t1", a_epoch)], 0),
+                snap_node("bravo", &[("t1", b_epoch)], 0),
+            ],
+        };
+        let tree = Tree::from_snapshot(&snapshot);
+        assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "alpha");
+        assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+
+        let one_leaf = 5 + STRING_NODE_WEIGHT;
+        assert_eq!(tree.total_char_size(), 2 * one_leaf);
+        tree.evict_tenant_by_size(one_leaf);
+
+        assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "");
+        assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+    }
+}
+
+#[test]
+fn string_tree_merge_snapshot_with_extreme_root_epoch_preserves_ordinary_lru() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let local_snap = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", 1)], 2),
+            snap_node("alpha", &[("t1", 10)], 0),
+            snap_node("bravo", &[("t1", 11)], 0),
+        ],
+    };
+    let tree = Tree::from_snapshot(&local_snap);
+
+    let remote_snap = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", u64::MAX)], 1),
+            snap_node("alpha", &[("t1", 1)], 0),
+        ],
+    };
+    tree.merge_snapshot(&remote_snap);
+
+    let one_leaf = 5 + STRING_NODE_WEIGHT;
+    assert_eq!(tree.total_char_size(), 2 * one_leaf);
+    tree.evict_tenant_by_size(one_leaf);
+
+    assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+}
+
+#[test]
+fn string_tree_merge_snapshot_compares_oversized_epochs_by_timestamp() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let one_leaf = 1 + STRING_NODE_WEIGHT;
+
+    let local_snap = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", 1)], 2),
+            snap_node("a", &[("t1", u64::MAX)], 0),
+            snap_node("b", &[("t1", u64::MAX - 1)], 0),
+        ],
+    };
+    let tree = Tree::from_snapshot(&local_snap);
+    let older_remote = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", 1)], 1),
+            snap_node("b", &[("t1", u64::MAX - 2)], 0),
+        ],
+    };
+    tree.merge_snapshot(&older_remote);
+    assert_eq!(tree.snapshot(), local_snap);
+    tree.evict_tenant_by_size(one_leaf);
+    assert_eq!(tree.prefix_match_tenant("a", "t1"), "a");
+    assert_eq!(tree.prefix_match_tenant("b", "t1"), "");
+
+    let promote_local = Tree::from_snapshot(&TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", 1)], 2),
+            snap_node("a", &[("t1", u64::MAX - 1)], 0),
+            snap_node("b", &[("t1", u64::MAX - 2)], 0),
+        ],
+    });
+    promote_local.merge_snapshot(&TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("t1", 1)], 1),
+            snap_node("b", &[("t1", u64::MAX)], 0),
+        ],
+    });
+    promote_local.evict_tenant_by_size(one_leaf);
+    assert_eq!(promote_local.prefix_match_tenant("a", "t1"), "");
+    assert_eq!(promote_local.prefix_match_tenant("b", "t1"), "b");
+}
