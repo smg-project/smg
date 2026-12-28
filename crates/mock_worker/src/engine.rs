@@ -649,6 +649,8 @@ struct EngineShared {
     output_clock: Instant,
     last_output_ms: AtomicU64,
     in_flight: AtomicUsize,
+    #[cfg(test)]
+    abort_mirror_wait: AtomicBool,
 }
 
 impl EngineShared {
@@ -681,6 +683,8 @@ impl EngineShared {
             output_clock: Instant::now(),
             last_output_ms: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
+            #[cfg(test)]
+            abort_mirror_wait: AtomicBool::new(false),
         }
     }
 
@@ -2039,11 +2043,15 @@ fn handle_msg(
         EngineMsg::Abort(request_id) => {
             let aborted = state.abort_request(&request_id, params);
             if !aborted.inserted.is_empty() {
+                #[cfg(test)]
+                shared.abort_mirror_wait.store(true, Ordering::Release);
                 let mut mirror = shared
                     .cache_mirror
                     .write()
                     .unwrap_or_else(|p| p.into_inner());
                 apply_mirror(&mut mirror, false, &[], &aborted.inserted);
+                #[cfg(test)]
+                shared.abort_mirror_wait.store(false, Ordering::Release);
             }
             let (replay_batch, evicted, replay_guard) =
                 stage_kv_batch(shared, aborted.batch, params.kv_replay_capacity);
@@ -2396,6 +2404,7 @@ struct AbortOutcome {
 
 struct KvOut<'a> {
     kv: &'a mut Vec<common::KvCacheEvent>,
+    spans: &'a [(usize, Vec<u32>)],
     inserted: &'a mut Vec<u64>,
 }
 
@@ -2781,6 +2790,7 @@ impl SchedulerState {
                 let add = chunk + u32::from(sample);
                 let mut out = KvOut {
                     kv: &mut kv,
+                    spans: &spans,
                     inserted: &mut inserted,
                 };
                 if self.ensure(i, add, p, &mut out, &mut evicted, at).is_err() {
@@ -2800,6 +2810,7 @@ impl SchedulerState {
             } else if !p.prefill_first {
                 let mut out = KvOut {
                     kv: &mut kv,
+                    spans: &spans,
                     inserted: &mut inserted,
                 };
                 if self.ensure(i, 1, p, &mut out, &mut evicted, at).is_err() {
@@ -2871,7 +2882,7 @@ impl SchedulerState {
             let mut freed = Vec::new();
             self.pool.force_reserve(need, capacity, &mut freed);
             evicted.extend(freed.iter().copied());
-            self.push_removed(&mut kv, freed, p);
+            self.push_removed_with_spans(&mut kv, &spans, freed, p);
             let running_at_admit = self.running.len() as u32;
             let waiting_at_admit = self.waiting.len() as u32;
             let Some(w) = self.waiting.pop_front() else {
@@ -2983,6 +2994,7 @@ impl SchedulerState {
                 }
                 let mut out = KvOut {
                     kv: &mut kv,
+                    spans: &spans,
                     inserted: &mut inserted,
                 };
                 if self.ensure(i, 1, p, &mut out, &mut evicted, at).is_err() {
@@ -3066,6 +3078,17 @@ impl SchedulerState {
         #[cfg(test)]
         let raw_evicted = evicted.clone();
         evicted.retain(|key| !self.pool.refs.contains_key(key));
+        if cleared || !evicted.is_empty() {
+            for i in 0..self.waiting.len() {
+                if self.waiting[i].resume.is_some() {
+                    let len = self.waiting[i].req.prompt_token_ids.len() as u32;
+                    let (cached_blocks, restored_blocks) =
+                        self.match_reusable(&self.waiting[i].keys, len, p);
+                    let cached = ((cached_blocks + restored_blocks) as u32 * bs).min(len);
+                    self.waiting[i].uncached_tokens = len - cached;
+                }
+            }
+        }
         Step {
             duration,
             sends,
@@ -3157,7 +3180,7 @@ impl SchedulerState {
             }
         };
         evicted.extend(freed.iter().copied());
-        self.push_removed(out.kv, freed, p);
+        self.push_removed_with_spans(out.kv, out.spans, freed, p);
         outcome
     }
 
@@ -3166,6 +3189,7 @@ impl SchedulerState {
         let (mut kv, mut inserted) = (Vec::new(), Vec::new());
         let mut out = KvOut {
             kv: &mut kv,
+            spans: &[],
             inserted: &mut inserted,
         };
         self.preempt_last_at(p, Instant::now(), Some(&mut out));
@@ -3418,9 +3442,20 @@ impl SchedulerState {
         ));
     }
 
+    #[cfg(test)]
     fn push_removed(
         &mut self,
         kv: &mut Vec<common::KvCacheEvent>,
+        freed: Vec<u64>,
+        p: &EngineParams,
+    ) {
+        self.push_removed_with_spans(kv, &[], freed, p);
+    }
+
+    fn push_removed_with_spans(
+        &mut self,
+        kv: &mut Vec<common::KvCacheEvent>,
+        spans: &[(usize, Vec<u32>)],
         freed: Vec<u64>,
         p: &EngineParams,
     ) {
@@ -3434,6 +3469,13 @@ impl SchedulerState {
             let mask = self.pool.take_groups_of(key, unrecorded);
             for (group, hashes) in per_group.iter_mut().enumerate() {
                 if mask & (1u8 << group) != 0 {
+                    if p.kv_cache_groups
+                        .get(group)
+                        .is_some_and(|g| g.kind == "mamba")
+                        && cancel_pass_mamba_store(kv, spans, group, key)
+                    {
+                        continue;
+                    }
                     hashes.push(key as i64);
                 }
             }
@@ -3742,6 +3784,34 @@ fn unrecorded_mask(groups: &[KvCacheGroup]) -> u8 {
         .iter()
         .position(|group| KvCacheGroup::MAIN_KINDS.contains(&group.kind.as_str()))
         .map_or(0, |index| 1u8 << index)
+}
+
+fn cancel_pass_mamba_store(
+    kv: &mut Vec<common::KvCacheEvent>,
+    spans: &[(usize, Vec<u32>)],
+    group: usize,
+    key: u64,
+) -> bool {
+    let target_group = Some(group as u32);
+    let target_hash = key as i64;
+    let Some(pos) = kv.iter().rposition(|ev| {
+        matches!(
+            &ev.data,
+            Some(common::kv_cache_event::Data::Stored(s))
+                if s.group_idx == target_group
+                    && s.kv_cache_spec_kind.as_deref() == Some("mamba")
+                    && s.blocks.len() == 1
+                    && s.blocks[0].block_hash == target_hash
+        )
+    }) else {
+        return false;
+    };
+    // A span at or behind the store cannot exist today: no prefill follows a free-time store in a pass.
+    if spans.iter().any(|(at, _)| *at >= pos) {
+        return false;
+    }
+    kv.remove(pos);
+    true
 }
 
 fn has_sparse_group(groups: &[KvCacheGroup]) -> bool {
@@ -9439,6 +9509,228 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn mamba_same_pass_preemption_eviction_coalesces_store_and_refreshes_waiting_uncached() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 48,
+            kv_cache_groups: vec![KvCacheGroup::full_attention(), test_group("mamba", 0)],
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (ra, _rxa) = req("a", (101..=108).collect(), 9);
+        let (rb, _rxb) = req("b", (201..=208).collect(), 9);
+        let (rc, _rxc) = req("c", (301..=308).collect(), 9);
+        st.enqueue(ra, &p);
+        st.enqueue(rb, &p);
+        st.enqueue(rc, &p);
+
+        let mut by_engine: KeyMap<u8> = KeyMap::default();
+        let mut pending: KeyMap<u8> = KeyMap::default();
+        let apply_deferred =
+            |batch: &common::KvEventBatch, by_engine: &mut KeyMap<u8>, pending: &mut KeyMap<u8>| {
+                let mut deferred = Vec::new();
+                for ev in &batch.events {
+                    match &ev.data {
+                        Some(common::kv_cache_event::Data::Stored(s)) if s.group_idx == Some(1) => {
+                            deferred.push(s);
+                        }
+                        Some(common::kv_cache_event::Data::Stored(s)) if s.group_idx == Some(0) => {
+                            for blk in &s.blocks {
+                                let h = blk.block_hash as u64;
+                                let pend = pending.remove(&h).unwrap_or(0);
+                                *by_engine.entry(h).or_insert(0) |= 1u8 | pend;
+                            }
+                        }
+                        Some(common::kv_cache_event::Data::Removed(r)) => {
+                            let bit = 1u8 << r.group_idx.expect("group_idx");
+                            for &h in &r.block_hashes {
+                                let h = h as u64;
+                                if bit == 1 {
+                                    by_engine.remove(&h);
+                                } else if let Some(m) = by_engine.get_mut(&h) {
+                                    *m &= !bit;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for s in deferred {
+                    for blk in &s.blocks {
+                        let h = blk.block_hash as u64;
+                        if let Some(m) = by_engine.get_mut(&h) {
+                            *m |= 1u8 << 1;
+                        } else {
+                            *pending.entry(h).or_insert(0) |= 1u8 << 1;
+                        }
+                    }
+                }
+            };
+
+        for _ in 0..8 {
+            let step = st.step(&p);
+            if let Some(batch) = &step.batch {
+                apply_deferred(batch, &mut by_engine, &mut pending);
+            }
+        }
+        let c2 = st.running[2].held[2];
+        let unrec = unrecorded_mask(&p.kv_cache_groups);
+        assert_eq!(st.pool.groups_of(c2, unrec), 0b01);
+
+        let p9 = st.step(&p);
+        assert_eq!(st.preemptions, 1);
+        assert_eq!(st.waiting.len(), 1);
+        assert!(p9.evicted.contains(&c2), "decoder b evicts c2 in pass 9");
+        assert_eq!(
+            p9.snapshot.num_waiting_uncached_tokens, 8,
+            "waiting_uncached_tokens refreshed after same-pass eviction of c2"
+        );
+        assert_eq!(st.waiting[0].uncached_tokens, 8);
+        let b9 = p9.batch.as_ref().expect("pass 9 batch");
+        let b9_mamba_stored: Vec<i64> = stored_events(b9)
+            .into_iter()
+            .filter(|s| s.group_idx == Some(1))
+            .flat_map(|s| s.blocks.iter().map(|b| b.block_hash))
+            .collect();
+        assert!(
+            !b9_mamba_stored.contains(&(c2 as i64)),
+            "transient same-pass mamba Stored for evicted c2 must be coalesced"
+        );
+        assert_eq!(
+            b9_mamba_stored.len(),
+            2,
+            "surviving free-time mamba stores for a3 and b3 stay in the batch"
+        );
+        assert!(
+            !b9.events.iter().any(|ev| matches!(
+                &ev.data,
+                Some(common::kv_cache_event::Data::Removed(r))
+                    if r.group_idx == Some(1) && r.block_hashes.contains(&(c2 as i64))
+            )),
+            "transient same-pass mamba Removed for evicted c2 must be coalesced"
+        );
+        assert!(b9.events.iter().any(|ev| matches!(
+            &ev.data,
+            Some(common::kv_cache_event::Data::Removed(r))
+                if r.group_idx == Some(0) && r.block_hashes.contains(&(c2 as i64))
+        )));
+        apply_deferred(b9, &mut by_engine, &mut pending);
+        assert!(pending.is_empty(), "deferred replay leaves no pending c2");
+
+        let p10 = st.step(&p);
+        assert!(st.is_idle(), "c resumes, recomputes 8 tokens, finishes");
+        let b10 = p10.batch.as_ref().expect("pass 10 batch");
+        apply_deferred(b10, &mut by_engine, &mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(
+            by_engine.get(&c2).copied(),
+            Some(0b01),
+            "recomputed c2 has no stale mamba bit after deferred replay"
+        );
+        assert_eq!(st.pool.groups_of(c2, unrec), 0b01);
+        for &k in st.pool.refs.keys() {
+            assert_eq!(
+                by_engine.get(&k).copied(),
+                Some(st.pool.groups_of(k, unrec)),
+                "gateway view matches pool for {k:#x}"
+            );
+        }
+        verify_pool(&st, &p, "same-pass-preempt-evict");
+
+        let p_fa = EngineParams {
+            kv_cache_groups: vec![KvCacheGroup::full_attention()],
+            ..p.clone()
+        };
+        let mut st_fa = SchedulerState::new();
+        let mut _fa_rxs = Vec::new();
+        for (id, base) in [("fa-a", 101u32), ("fa-b", 201), ("fa-c", 301)] {
+            let (r, rx) = req(id, (base..base + 8).collect(), 9);
+            st_fa.enqueue(r, &p_fa);
+            _fa_rxs.push(rx);
+        }
+        for _ in 0..8 {
+            st_fa.step(&p_fa);
+        }
+        let c2_fa = st_fa.running[2].held[2];
+        let p9_fa = st_fa.step(&p_fa);
+        assert_eq!(st_fa.preemptions, 1);
+        assert!(p9_fa.evicted.contains(&c2_fa));
+        assert_eq!(
+            p9_fa.snapshot.num_waiting_uncached_tokens, 8,
+            "full_attention requeued uncached_tokens refreshed from 4 to 8 after eviction"
+        );
+        assert_eq!(st_fa.waiting[0].uncached_tokens, 8);
+        let _ = st_fa.step(&p_fa);
+        assert!(st_fa.is_idle());
+        verify_pool(&st_fa, &p_fa, "full-attention-preempt-evict");
+
+        for (label, cfg) in [("full_attention", &p_fa), ("hybrid_mamba", &p)] {
+            let p_rst = EngineParams {
+                max_batched_tokens: 13,
+                ..cfg.clone()
+            };
+            let mut st_r = SchedulerState::new();
+            let (ra, _rxa) = req("rst-a", (1..=8).collect(), 9);
+            let (rb, _rxb) = req("rst-b", (101..=108).collect(), 9);
+            st_r.enqueue(ra, &p_rst);
+            st_r.enqueue(rb, &p_rst);
+            for _ in 0..6 {
+                st_r.step(&p_rst);
+            }
+            assert_eq!(st_r.running.len(), 2);
+            assert_eq!(st_r.running[1].seq_len(), 13);
+            st_r.reset();
+            let cleared = st_r.step(&p_rst);
+            assert_eq!(
+                st_r.waiting.len(),
+                1,
+                "{label}: second request stays queued on reset"
+            );
+            assert_eq!(
+                st_r.waiting[0].uncached_tokens, 13,
+                "{label}: reset refreshes requeued uncached_tokens against empty pool"
+            );
+            assert_eq!(
+                cleared.snapshot.num_waiting_uncached_tokens, 13,
+                "{label}: reset snapshot reflects refreshed uncached_tokens"
+            );
+        }
+
+        let p_wait = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 20,
+            max_running: 1,
+            ..Default::default()
+        };
+        let mut st_w = SchedulerState::new();
+        let warm_prompt: Vec<u32> = (1..=8).collect();
+        let warm_keys = Engine::block_keys(&warm_prompt, 4);
+        let _ = drain_req(&mut st_w, &p_wait, "warm", warm_prompt, 0);
+        let (r_run, _rx_run) = req("run", (101..=108).collect(), 6);
+        st_w.enqueue(r_run, &p_wait);
+        for _ in 0..4 {
+            st_w.step(&p_wait);
+        }
+        let wait_prompt: Vec<u32> = (1..=8).chain(501..=505).collect();
+        let (r_wait, _rx_wait) = req("wait", wait_prompt, 1);
+        st_w.enqueue(r_wait, &p_wait);
+        assert_eq!(st_w.waiting.len(), 1);
+        assert!(st_w.waiting[0].resume.is_none());
+        assert_eq!(st_w.waiting[0].uncached_tokens, 5);
+        assert!(st_w.pool.refs.contains_key(&warm_keys[1]));
+        let p5 = st_w.step(&p_wait);
+        assert!(
+            p5.evicted.contains(&warm_keys[1]) && !st_w.pool.refs.contains_key(&warm_keys[1]),
+            "precondition: pass 5 evicts waiter's cached block b1"
+        );
+        assert_eq!(
+            st_w.waiting[0].uncached_tokens, 5,
+            "never-admitted waiter keeps queued uncached_tokens (5, not 9) after eviction"
+        );
+        assert_eq!(p5.snapshot.num_waiting_uncached_tokens, 5);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn sparse_group_gains_shorter_prefix_blocks_and_updates_mirror() {
         let p = EngineParams {
@@ -13135,7 +13427,7 @@ mod tests {
                             leaked[3] = true;
                         }
                         match case {
-                            LockCase::Mirror => true,
+                            LockCase::Mirror => shared.abort_mirror_wait.load(Ordering::Acquire),
                             LockCase::KvReplay => {
                                 holder_engine.cached_tokens_for(&ext_holder).cached_tokens
                                     == want_cached
@@ -15188,6 +15480,7 @@ mod tests {
                 );
                 assert_eq!(b.sequence_number, seq + 1, "{ctx}: sequence_number jump");
                 seq = b.sequence_number;
+                let mut pass_group_stored: BTreeSet<(usize, u64)> = BTreeSet::new();
                 for (ev_idx, ev) in b.events.iter().enumerate() {
                     assert!(
                         ev.event_id > eid,
@@ -15199,11 +15492,18 @@ mod tests {
                         Some(common::kv_cache_event::Data::Cleared(_)) => {
                             cov |= COV_CLEARED;
                             sets.iter_mut().for_each(BTreeSet::clear);
+                            pass_group_stored.clear();
                         }
                         Some(common::kv_cache_event::Data::Removed(r)) => {
                             cov |= COV_REMOVED;
                             let g = r.group_idx.expect("group_idx") as usize;
                             for &h in &r.block_hashes {
+                                if main_idx != Some(g) {
+                                    assert!(
+                                        !pass_group_stored.contains(&(g, h as u64)),
+                                        "{ctx}: transient same-pass Stored+Removed for ({h:#x}, g={g})"
+                                    );
+                                }
                                 assert!(
                                     sets[g].remove(&(h as u64)),
                                     "{ctx}: Removed absent hash {h:#x} in g={g}"
@@ -15228,6 +15528,9 @@ mod tests {
                             }
                             for blk in &s.blocks {
                                 let key = blk.block_hash as u64;
+                                if main_idx != Some(g) {
+                                    pass_group_stored.insert((g, key));
+                                }
                                 stored_in_pass.insert(key);
                                 all_stored.insert(key);
                                 if !step.cleared
@@ -15247,7 +15550,25 @@ mod tests {
                         None => panic!("{ctx}: empty KvCacheEvent"),
                     }
                 }
+                for &(at, _) in &step.spans {
+                    let ev = b.events.get(at).unwrap_or_else(|| {
+                        panic!("{ctx}: span index {at} out of bounds ({})", b.events.len())
+                    });
+                    match &ev.data {
+                        Some(common::kv_cache_event::Data::Stored(s)) => {
+                            let g = s.group_idx.expect("group_idx") as usize;
+                            assert_ne!(
+                                main_idx,
+                                Some(g),
+                                "{ctx}: span index {at} names main group {g}"
+                            );
+                        }
+                        other => panic!("{ctx}: span index {at} names non-Stored {other:?}"),
+                    }
+                }
                 batches.push((pass, b.sequence_number, b.events.clone()));
+            } else {
+                assert!(step.spans.is_empty(), "{ctx}: spans emitted without batch");
             }
             for (key, continues) in same_pass_blocks {
                 if !storable_before_pass.contains(&key) {
