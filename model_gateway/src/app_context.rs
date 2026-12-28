@@ -1129,7 +1129,7 @@ impl AppContextBuilder {
         config: &RouterConfig,
         stages: Option<StageRegistry>,
     ) -> Result<SpecChecked, String> {
-        let stages = stages.map(|own| config.stage_table(Some(own)));
+        let stages = stages.map(|own| config.stage_table(Some(own.naming_no_peers())));
         let caps = config
             .grand_central
             .then(|| config.scheduler_caps())

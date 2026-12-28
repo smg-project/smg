@@ -28,6 +28,10 @@ impl PeerSource {
     }
 }
 
+/// How many holders a request looks at. The groups are told of a change behind it, so the first of
+/// them may have gone down or moved since.
+const TRIES: usize = 4;
+
 impl InProcess {
     /// The peer for `reader`, the worker that computes the prompt `tokens` of a request for `model`:
     /// of `reader`'s group, the worker that holds the most of it past `reader`'s own share.
@@ -94,19 +98,26 @@ impl InProcess {
             return None;
         }
 
-        let (number, depth) = deepest(&peers)?;
-        let tokens = past(depth);
-        if tokens < least {
-            return None;
+        let readable = |number: u32| {
+            let address = rows.address(number).filter(|&at| at != reader.url())?;
+            let holder = worker_at(address)?;
+            let stays = is_up(&*holder) && group_of(reads, &*holder).as_ref() == Some(&group);
+            let peer = holder.metadata().peer_prefix.as_ref()?;
+            stays.then(|| Arc::clone(&peer.endpoint))
+        };
+        for _ in 0..TRIES {
+            let (number, depth) = deepest(&peers)?;
+            let tokens = past(depth);
+            if tokens < least {
+                return None;
+            }
+            if let Some(endpoint) = readable(number) {
+                let stands = index.numbers_reused() == reused;
+                return stands.then(|| PeerSource::new(endpoint, tokens));
+            }
+            unset(&mut peers, number as usize);
         }
-        let address = rows.address(number).filter(|&at| at != reader.url())?;
-        let holder = worker_at(address)?;
-        // The groups are told of a change behind it, so the holder answers for itself once more.
-        let stands = is_up(&*holder)
-            && group_of(reads, &*holder).as_ref() == Some(&group)
-            && index.numbers_reused() == reused;
-        let peer = holder.metadata().peer_prefix.as_ref()?;
-        stands.then(|| PeerSource::new(Arc::clone(&peer.endpoint), tokens))
+        None
     }
 }
 

@@ -786,10 +786,17 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().supports_model(model_id)
     }
 
-    /// The id of the model card that `model_id` names, by its id or by an alias.
+    /// The id of the model card that `model_id` names, by its id or else by an alias.
     fn canonical_model_id(&self, model_id: &str) -> Option<String> {
-        let card = self.metadata().find_model(model_id);
-        card.map(|card| card.id.clone())
+        let mut named = None;
+        self.any_model(&mut |card| {
+            let id = card.id == model_id;
+            if id || (named.is_none() && card.matches(model_id)) {
+                named = Some(card.id.clone());
+            }
+            id
+        });
+        named
     }
 
     /// Get all models this worker can serve.

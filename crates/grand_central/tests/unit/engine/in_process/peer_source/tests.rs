@@ -33,8 +33,8 @@ struct Index {
     groups: GroupViews,
     peers: PeerGroups,
     first_number: u32,
-    /// The address whose worker has no number yet when the lookup asks for it.
-    unnumbered: Option<&'static str>,
+    /// What it answers for the number of one address, in place of the number it has.
+    answers: Option<(&'static str, Option<u32>)>,
     /// Numbers are taken back while a lookup runs.
     renumbers: bool,
     reused: AtomicU64,
@@ -42,9 +42,10 @@ struct Index {
 
 impl CacheIndex for Index {
     fn worker_number(&self, address: &str) -> Option<u32> {
-        let numbered = self.unnumbered != Some(address);
-        let number = numbered.then(|| self.chain.worker_id(address))??;
-        Some(self.first_number + number)
+        if let Some((_, number)) = self.answers.filter(|&(at, _)| at == address) {
+            return number;
+        }
+        Some(self.first_number + self.chain.worker_id(address)?)
     }
 
     fn peers(&self) -> Option<&PeerGroups> {
@@ -443,6 +444,7 @@ fn a_holder_that_changed_since_it_joined_is_not_named() {
     let holds = [
         Holds("reader", 0, &[("rack", "one")]),
         Holds("holder", 40, &[("rack", "one")]),
+        Holds("next", 34, &[("rack", "one")]),
     ];
     let mut bed = Bed::new(Some(reads), &holds);
     assert_eq!(bed.peer(), named("holder:7100", 40));
@@ -453,12 +455,22 @@ fn a_holder_that_changed_since_it_joined_is_not_named() {
     ] {
         let again = Bed::built("holder", &changed);
         bed.workers.insert(address("holder"), again);
-        assert_eq!(bed.peer(), None, "{changed:?}");
+        assert_eq!(bed.peer(), named("next:7100", 34), "{changed:?}");
     }
-    let again = Bed::built("holder", &[("rack", "one")]);
-    again.set_status(WorkerStatus::NotReady);
-    bed.workers.insert(address("holder"), again);
-    assert_eq!(bed.peer(), None, "it is down");
+}
+
+#[test]
+fn a_request_passes_over_three_holders_that_went_down_since_they_joined() {
+    for (down, blocks) in [(3, 40), (4, 0)] {
+        let down: Vec<String> = (0..down).map(|at| format!("down-{at}")).collect();
+        let mut holds = vec![Holds("reader", 0, &[]), Holds("up", 40, &[])];
+        holds.extend(down.iter().map(|name| Holds(name, 60, &[])));
+        let bed = Bed::new(None, &holds);
+        for name in &down {
+            bed.workers[&address(name)].set_status(WorkerStatus::NotReady);
+        }
+        assert_eq!(bed.peer(), named("up:7100", blocks), "past {down:?}");
+    }
 }
 
 #[test]
@@ -487,11 +499,14 @@ fn a_prefill_reads_from_a_decode_worker() {
 #[test]
 fn a_worker_that_the_index_numbers_meanwhile_is_no_peer_of_itself() {
     let index = Index {
-        unnumbered: Some("grpc://reader:9000"),
+        answers: Some(("grpc://reader:9000", None)),
         ..Index::default()
     };
     let holds = [Holds("reader", 60, &[]), Holds("peer", 40, &[])];
-    assert_eq!(Bed::over(index, None, &holds).peer(), None);
+    assert_eq!(
+        Bed::over(index, None, &holds).peer(),
+        named("peer:7100", 40)
+    );
 }
 
 #[test]
@@ -503,7 +518,7 @@ fn an_index_may_number_its_workers_past_the_first_thousand() {
     let holds = [Holds("reader", 30, &[]), Holds("peer", 60, &[])];
     let bed = Bed::over(index, None, &holds);
     assert_eq!(bed.peer(), None, "30 blocks are too few");
-    // A number past the bound of the affinity table reads as no number at all.
+    // Past the bound of the affinity table a worker joins no group, and is named no peer.
     for (first_number, blocks) in [(64_000, 50), (1 << 16, 0), (u32::MAX - 8, 0)] {
         let index = Index {
             first_number,
@@ -513,6 +528,12 @@ fn an_index_may_number_its_workers_past_the_first_thousand() {
         let bed = Bed::over(index, None, &holds);
         assert_eq!(bed.peer(), named("peer:7100", blocks), "{first_number}");
     }
+    let index = Index {
+        answers: Some(("grpc://reader:9000", Some(1 << 16))),
+        ..Index::default()
+    };
+    let holds = [Holds("reader", 0, &[]), Holds("peer", 60, &[])];
+    assert_eq!(Bed::over(index, None, &holds).peer(), None);
 }
 
 #[test]
