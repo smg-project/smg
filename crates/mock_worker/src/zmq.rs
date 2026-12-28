@@ -4047,7 +4047,7 @@ mod tests {
         let mut cfg = prefill_engine_cfg(false, 400.0);
         cfg.engine.max_batched_tokens = 16;
         let (stop, tasks) = spawn_ranks(Arc::new(cfg), &hs, &[index]);
-        let mut transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+        let transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
             .await
             .expect("handshake");
         let engine = find_rank_engine(&format!("zmq:{index}")).await;
@@ -4121,7 +4121,7 @@ mod tests {
             }
             let (payload, aux) = encode_add(id, prompt);
             send_message(
-                &mut transport.input_send,
+                &transport.input_socket,
                 &engine_id,
                 EngineCoreRequestType::Add.to_frame(),
                 payload.into(),
@@ -4141,7 +4141,7 @@ mod tests {
                 wait_in_flight(&engine, 1).await;
             }
             send_message(
-                &mut transport.input_send,
+                &transport.input_socket,
                 &engine_id,
                 EngineCoreRequestType::Abort.to_frame(),
                 VllmProtocol::encode_abort(id).expect("abort").into(),
@@ -4156,7 +4156,7 @@ mod tests {
             let sentinel = format!("{id}-sentinel");
             let (payload, aux) = encode_add(&sentinel, (1..=16).collect());
             send_message(
-                &mut transport.input_send,
+                &transport.input_socket,
                 &engine_id,
                 EngineCoreRequestType::Add.to_frame(),
                 payload.into(),
@@ -4181,7 +4181,7 @@ mod tests {
         engine.pause();
         let (payload, aux) = encode_add("pe-engine-abort", (1..=40).collect());
         send_message(
-            &mut transport.input_send,
+            &transport.input_socket,
             &engine_id,
             EngineCoreRequestType::Add.to_frame(),
             payload.into(),
@@ -4216,7 +4216,7 @@ mod tests {
 
     struct RawRank {
         _dir: tempfile::TempDir,
-        input: zeromq::RouterSendHalf,
+        input: omq_tokio::Socket,
         engine_id: EngineId,
         layout: VllmLayout,
         batches: mpsc::Receiver<engine_zmq_client::Result<RawBatch>>,
@@ -4253,7 +4253,7 @@ mod tests {
             ));
             Self {
                 _dir: dir,
-                input: transport.input_send,
+                input: transport.input_socket,
                 engine_id,
                 layout,
                 batches,
@@ -4273,15 +4273,14 @@ mod tests {
                 codec::{decode_msgpack, encode_msgpack},
                 protocol::handshake::ReadyMessage,
             };
-            use zeromq::{
-                prelude::{Socket, SocketRecv, SocketSend},
-                PullSocket, RouterSocket, ZmqMessage,
-            };
+            use omq_tokio::{Message, Options, Socket, SocketType};
 
             let dir = tempfile::tempdir().expect("tempdir");
             let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
-            let (mut in_sock, mut out_sock, mut hs_sock) =
-                (RouterSocket::new(), PullSocket::new(), RouterSocket::new());
+            let [in_sock, out_sock, hs_sock] =
+                [SocketType::Router, SocketType::Pull, SocketType::Router]
+                    .map(|kind| Socket::new(kind, Options::default()));
+            let frames = |message: Message| message.iter().collect::<Vec<_>>();
             let in_addr = within(in_sock.bind(&ep("in.sock")), "in")
                 .await
                 .expect("in")
@@ -4303,10 +4302,7 @@ mod tests {
 
             let engine_id = EngineId::from_engine_index(index);
             let status = |f: &[u8]| decode_msgpack::<ReadyMessage>(f).expect("status").status;
-            let hello = within(hs_sock.recv(), "HELLO")
-                .await
-                .expect("HELLO")
-                .into_vec();
+            let hello = frames(within(hs_sock.recv(), "HELLO").await.expect("HELLO"));
             assert_eq!(hello[0], engine_id.to_frame());
             assert_eq!(status(&hello[1]).as_deref(), Some("HELLO"));
 
@@ -4317,25 +4313,21 @@ mod tests {
                 coordinator_output,
                 external_lb,
             );
-            let mut init_msg = ZmqMessage::from(engine_id.to_frame());
-            init_msg.push_back(encode_msgpack(&init).expect("INIT").into());
+            let init = encode_msgpack(&init).expect("INIT").into();
+            let init_msg = Message::multipart([engine_id.to_frame(), init]);
             within(hs_sock.send(init_msg), "INIT").await.expect("INIT");
 
-            let ready = within(hs_sock.recv(), "READY")
-                .await
-                .expect("READY")
-                .into_vec();
+            let ready = frames(within(hs_sock.recv(), "READY").await.expect("READY"));
             assert_eq!(status(&ready[1]).as_deref(), Some("READY"));
-            let reg = within(in_sock.recv(), "reg").await.expect("reg").into_vec();
+            let reg = frames(within(in_sock.recv(), "reg").await.expect("reg"));
             let ready_response: EngineCoreReadyResponse = decode_msgpack(&reg[1]).expect("ready");
-            let (input, _) = in_sock.split();
             let layout = VllmProtocol::read_layout(&ready_response);
             let (tx, batches) = mpsc::channel(256);
             #[expect(clippy::disallowed_methods, reason = "aborted on Drop")]
             let output_task = tokio::spawn(run_output_loop::<VllmProtocol>(out_sock, tx, layout));
             let rank = Self {
                 _dir: dir,
-                input,
+                input: in_sock,
                 engine_id,
                 layout,
                 batches,
@@ -4377,7 +4369,7 @@ mod tests {
             };
             let (payload, aux) = VllmProtocol::encode_add(&req, &self.layout).expect("encode add");
             send_message(
-                &mut self.input,
+                &self.input,
                 &self.engine_id,
                 EngineCoreRequestType::Add.to_frame(),
                 payload.into(),
@@ -4390,7 +4382,7 @@ mod tests {
         async fn abort(&mut self, ids: &[&str]) {
             let payload = rmp_serde::to_vec(ids).expect("encode abort");
             send_message(
-                &mut self.input,
+                &self.input,
                 &self.engine_id,
                 EngineCoreRequestType::Abort.to_frame(),
                 payload.into(),
@@ -6000,7 +5992,7 @@ mod tests {
                 reason = "serve loops until the test drops its handles"
             )]
             let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
-            let mut transport =
+            let transport =
                 connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
                     .await
                     .expect("frontend handshake");
@@ -6018,7 +6010,7 @@ mod tests {
             };
             let (payload, aux) = VllmProtocol::encode_add(&request, &layout).expect("an add");
             send_message(
-                &mut transport.input_send,
+                &transport.input_socket,
                 &engine_id,
                 EngineCoreRequestType::Add.to_frame(),
                 payload.into(),
@@ -7814,7 +7806,7 @@ mod tests {
                     std::net::TcpListener::bind(("127.0.0.1", replay_port)).is_ok(),
                 )
             });
-            let mut transport = connect_handshake(
+            let transport = connect_handshake(
                 &format!(
                     "ipc://{}",
                     dir.path().join(format!("hs-{idx}.sock")).display()
@@ -7845,7 +7837,7 @@ mod tests {
                 let _ = stop_tx.send(());
             } else {
                 send_message(
-                    &mut transport.input_send,
+                    &transport.input_socket,
                     &transport.engines[0].engine_id,
                     bytes::Bytes::from_static(b"BOGUS"),
                     bytes::Bytes::new(),

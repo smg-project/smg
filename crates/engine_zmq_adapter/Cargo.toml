@@ -35,7 +35,7 @@ tracing.workspace = true
 engine-zmq-client = { workspace = true, features = ["mock-engine", "test-util"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
-zeromq.workspace = true
+omq-tokio.workspace = true
 
 [lints]
 workspace = true
