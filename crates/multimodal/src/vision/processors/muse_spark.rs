@@ -2440,7 +2440,7 @@ mod tests {
 
     #[test]
     fn one_pass_bf16_wire_threshold_gates_and_non_bf16_declines() {
-        use crate::test_support::assert_same_bytes;
+        use crate::{pixel_convert::twin14_probe, test_support::assert_same_bytes};
 
         let proc = MuseSparkVisionProcessor::new();
         let img_256 = synth_pattern(256, 256, 1);
@@ -2577,6 +2577,11 @@ mod tests {
                 synth_pattern(324, 324, 16),
             ),
             (
+                "t2_p14_custom_norm_twin",
+                r#"{"temporal_patch_size":2,"patch_size":14,"merge_size":2,"image_mean":[0.25,0.5,0.75],"image_std":[0.25,0.5,1.0]}"#,
+                synth_pattern(308, 308, 17),
+            ),
+            (
                 "t3_custom_norm",
                 r#"{"temporal_patch_size":3,"patch_size":14,"merge_size":2,"image_mean":[0.1,0.2,0.3],"image_std":[0.2,0.4,0.8]}"#,
                 synth_pattern(308, 308, 8),
@@ -2601,15 +2606,27 @@ mod tests {
             let cfg = PreProcessorConfig::from_json(json).unwrap();
             let vp = MuseSparkVisionProcessor::from_preprocessor_config(&cfg);
             let before = one_pass_wire_probe::count();
-            let wire = vp
-                .preprocess_wire(&[&img], EncoderDtype::BFloat16)
-                .unwrap()
-                .unwrap();
+            let (twin_calls, wire) = execution::on_caller(|| {
+                let twin_before = twin14_probe::count();
+                let out = vp
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                (twin14_probe::count() - twin_before, out)
+            });
             assert_eq!(
                 one_pass_wire_probe::count() - before,
                 1,
                 "{label}: expected one-pass"
             );
+            if label == "t2_p14_custom_norm_twin" {
+                let writer = WireWriter::new(&vp.norm, EncoderDtype::BFloat16).unwrap();
+                assert_eq!(
+                    twin_calls,
+                    usize::from(writer.has_bf16_affine_twin()) * 484 * 3,
+                    "{label}: expected twin14 road"
+                );
+            }
             let two_pass = vp.preprocess(&[&img]).unwrap();
             assert_same_model_specific(&wire.model_specific, &two_pass.model_specific, label);
             assert_same_bytes(
