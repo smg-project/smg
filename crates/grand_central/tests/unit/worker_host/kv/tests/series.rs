@@ -6,8 +6,6 @@ use parking_lot::Mutex;
 use super::*;
 use crate::worker_host::kv_tables::INDEX_WORKERS;
 
-const FAILURES: &str = "smg_kv_event_subscription_failures_total";
-const REFUSED: &[&str] = &["reason=\"intern_failed\""];
 const AT_THE_LIMIT: &str = "KV index at per-model worker limit";
 
 struct Series {
@@ -974,12 +972,11 @@ impl Filled {
     }
 }
 
-/// A host's log writer and recorder that read the holder on another thread, so that a lock held
-/// over the call is an answer that does not come rather than a hang.
+/// A host's log writer that reads the holder on another thread, so that a lock held over the call
+/// is an answer that does not come rather than a hang.
 #[derive(Clone)]
 struct Host {
     objects: Arc<Objects<Members>>,
-    recorder: Arc<PrometheusRecorder>,
     answered: Arc<Mutex<Vec<bool>>>,
     log: Arc<Mutex<Vec<u8>>>,
 }
@@ -1014,59 +1011,6 @@ impl io::Write for Host {
     }
 }
 
-impl metrics::Recorder for Host {
-    fn describe_counter(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-
-    fn describe_gauge(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-
-    fn describe_histogram(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-
-    fn register_counter(
-        &self,
-        key: &metrics::Key,
-        metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Counter {
-        if key.name() == FAILURES {
-            self.read();
-        }
-        self.recorder.register_counter(key, metadata)
-    }
-
-    fn register_gauge(
-        &self,
-        key: &metrics::Key,
-        metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Gauge {
-        self.recorder.register_gauge(key, metadata)
-    }
-
-    fn register_histogram(
-        &self,
-        key: &metrics::Key,
-        metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Histogram {
-        self.recorder.register_histogram(key, metadata)
-    }
-}
-
 #[test]
 fn a_refusal_is_reported_with_the_holder_readable_and_the_userinfo_masked() {
     // An unranked address whose host is all digits, which a rank suffix looks like.
@@ -1074,11 +1018,8 @@ fn a_refusal_is_reported_with_the_holder_readable_and_the_userinfo_masked() {
     let masked = "grpc://***@2130706433";
 
     let filled = Filled::new(INDEX_WORKERS);
-    let recorder = PrometheusBuilder::new().build_recorder();
-    let rendered = recorder.handle();
     let host = Host {
         objects: Arc::clone(&filled.objects),
-        recorder: Arc::new(recorder),
         answered: Arc::default(),
         log: Arc::default(),
     };
@@ -1089,47 +1030,40 @@ fn a_refusal_is_reported_with_the_holder_readable_and_the_userinfo_masked() {
         .finish();
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _kept = tracing::subscriber::set_default(subscriber);
-    let failures = || -> Vec<String> {
-        let page = rendered.render();
-        let lines = page.lines().filter(|line| line.starts_with(FAILURES));
-        lines.map(str::to_owned).collect()
-    };
-    let counted = |times: u32| {
-        [format!(
-            "{FAILURES}{{worker=\"{masked}\",reason=\"intern_failed\"}} {times}"
-        )]
-    };
+    let refused = |row: WorkerId| filled.tables.refused_rows().get(&row).copied();
 
-    metrics::with_local_recorder(&host, || {
-        let over = filled.upsert(row_facts(url, url, 0, 1));
-        assert_eq!(*host.answered.lock(), [true; 2], "the first statement");
-        assert_eq!(failures(), counted(1));
+    let over = filled.upsert(row_facts(url, url, 0, 1));
+    assert_eq!(*host.answered.lock(), [true], "the first statement");
+    assert_eq!(refused(over), Some((true, 1)));
 
-        let mut again = row_facts(url, url, 0, 1);
-        again.priority = 1;
-        filled.upsert(again);
-        assert_eq!(*host.answered.lock(), [true; 3], "the same rank and model");
-        assert_eq!(host.warnings().len(), 1);
-        assert_eq!(failures(), counted(2));
+    let mut again = row_facts(url, url, 0, 1);
+    again.priority = 1;
+    filled.upsert(again);
+    assert_eq!(*host.answered.lock(), [true], "the same rank and model");
+    assert_eq!(refused(over), Some((true, 2)));
 
-        let mut row = filled.objects.read_row(over).expect("the row");
-        row.facts.dp_rank = 1;
-        row.facts.dp_size = 2;
-        filled.objects.restate(&row);
-        assert_eq!(*host.answered.lock(), [true; 5], "a restatement in place");
-        assert_eq!(failures(), counted(3));
-    });
+    let mut next = row_facts(url, url, 0, 1);
+    next.incarnation = 2;
+    let next = filled.upsert(next);
+    assert_eq!(*host.answered.lock(), [true; 2], "a replacement");
+    assert_eq!((refused(over), refused(next)), (None, Some((true, 3))));
+
+    let mut row = filled.objects.read_row(next).expect("the row");
+    row.facts.dp_rank = 1;
+    row.facts.dp_size = 2;
+    filled.objects.restate(&row);
+    assert_eq!(*host.answered.lock(), [true; 3], "a restatement in place");
+    assert_eq!(refused(next), Some((true, 4)));
 
     let warnings = host.warnings();
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
-    for (rank, line) in warnings.iter().enumerate() {
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    for ((row, rank), line) in [(over, 0), (next, 0), (next, 1)].iter().zip(&warnings) {
         assert!(line.contains(" WARN ") && line.contains(masked), "{line}");
         assert!(
-            line.contains(&format!("dp_rank={rank} model=\"{MODEL}\"")),
-            "{line}"
-        );
-        assert!(
-            line.contains(&format!("max_workers={INDEX_WORKERS}")),
+            line.contains(&format!(
+                "row_id={} dp_rank={rank} model=\"{MODEL}\" max_workers={INDEX_WORKERS}",
+                row.0
+            )),
             "{line}"
         );
         assert!(!line.contains("pebble"), "{line}");
@@ -1137,7 +1071,7 @@ fn a_refusal_is_reported_with_the_holder_readable_and_the_userinfo_masked() {
 }
 
 #[test]
-fn an_overflowed_worker_and_dp_rank_count_intern_failure_and_not_indexed_batches() {
+fn an_overflowed_worker_and_dp_rank_count_refusals_and_not_indexed_batches() {
     let series = Series::new();
     metrics::with_local_recorder(&series.recorder, || {
         let filled = Filled::new(INDEX_WORKERS - 1);
@@ -1149,13 +1083,9 @@ fn an_overflowed_worker_and_dp_rank_count_intern_failure_and_not_indexed_batches
         let over_url = "grpc://over:9000";
         let over_row = filled.upsert(row_facts(over_url, over_url, 0, 1));
 
-        assert_eq!(series.read_for(dp0_url, FAILURES, REFUSED), None);
-        assert_eq!(series.read_for(dp1_url, FAILURES, REFUSED), Some(1.0));
-        assert_eq!(series.read_for(over_url, FAILURES, REFUSED), Some(1.0));
         let mut restated = row_facts(over_url, over_url, 0, 1);
         restated.priority = 1;
         filled.upsert(restated);
-        assert_eq!(series.read_for(over_url, FAILURES, REFUSED), Some(2.0));
 
         let host = KvHost::new(Arc::clone(&filled.objects));
         let over_worker = filled.registry.get_by_url(over_url).expect("over worker");
@@ -1213,5 +1143,8 @@ fn an_overflowed_worker_and_dp_rank_count_intern_failure_and_not_indexed_batches
         assert_eq!(refused.len(), 2);
         assert_eq!(refused.get(&dp1_row), Some(&(true, 1)));
         assert_eq!(refused.get(&over_row), Some(&(true, 2)));
+        // The controller's page reads the counts there, so the process recorder holds no second one.
+        let failures = "smg_kv_event_subscription_failures_total";
+        assert!(!series.handle.render().contains(failures));
     });
 }

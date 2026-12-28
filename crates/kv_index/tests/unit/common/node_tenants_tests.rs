@@ -8,10 +8,7 @@ use std::{
     time::Duration,
 };
 
-use super::super::{
-    ensure_root_rows, intern_tenant, NodeTenants, SizeKey, SizeMap, TenantBitset,
-    TenantHashBuilder, TenantId, BITSET_INLINE_SLOTS, TENANT_ROW_WRITES,
-};
+use super::super::{intern_tenant, NodeTenants, TenantHashBuilder, TenantId, TENANT_ROW_WRITES};
 
 #[test]
 fn node_tenants_finds_a_key_by_handle_and_by_name() {
@@ -102,53 +99,8 @@ fn colliding_keys_stay_distinct_in_node_tenants() {
 }
 
 #[test]
-fn ensure_root_node_rows_populates_once_and_allows_shared_lock_updates() {
+fn node_tenants_updates_stamps_under_a_held_read_guard() {
     let written = || TENANT_ROW_WRITES.with(std::cell::Cell::get);
-    let bitset = TenantBitset::new();
-    let root_map = NodeTenants::new();
-    let counts: SizeMap = SizeMap::with_hasher(TenantHashBuilder::default());
-
-    let key = (0..80_usize)
-        .map(|i| intern_tenant(&format!("http://ensure-root-nt-{i}:8000")))
-        .find(|k| k.slot() >= BITSET_INLINE_SLOTS)
-        .expect("overflow slot");
-
-    let before = written();
-    ensure_root_rows(&bitset, &root_map, &counts, &key);
-    assert_eq!(written() - before, 2);
-    assert!(bitset.contains(key.slot()));
-    assert_eq!(root_map.get(&key), Some(0));
-    assert_eq!(counts.get(&key).map(|v| *v), Some(0));
-
-    ensure_root_rows(&bitset, &root_map, &counts, &key);
-    assert_eq!(written() - before, 2);
-
-    let preset_counts = intern_tenant("http://ensure-root-nt-preset-counts:8000");
-    counts.insert(SizeKey::from(preset_counts.clone()), 42);
-    let before_preset = written();
-    ensure_root_rows(&bitset, &root_map, &counts, &preset_counts);
-    assert_eq!(written() - before_preset, 1);
-    assert_eq!(counts.get(&preset_counts).map(|v| *v), Some(42));
-    assert_eq!(root_map.get(&preset_counts), Some(0));
-    assert!(bitset.contains(preset_counts.slot()));
-
-    let preset_root = intern_tenant("http://ensure-root-nt-preset-root:8000");
-    root_map.insert(preset_root.clone(), 99);
-    let before_root = written();
-    ensure_root_rows(&bitset, &root_map, &counts, &preset_root);
-    assert_eq!(written() - before_root, 1);
-    assert_eq!(root_map.get(&preset_root), Some(99));
-    assert_eq!(counts.get(&preset_root).map(|v| *v), Some(0));
-    assert!(bitset.contains(preset_root.slot()));
-
-    let gated = intern_tenant("http://ensure-root-nt-gated:8000");
-    bitset.insert(gated.slot());
-    let before_gated = written();
-    ensure_root_rows(&bitset, &root_map, &counts, &gated);
-    assert_eq!(written() - before_gated, 0);
-    assert!(!root_map.contains_key(&gated));
-    assert!(!counts.contains_key(&gated));
-
     let inline_map = NodeTenants::new();
     let t1 = intern_tenant("http://node-tenants-race-1:8000");
     let t2 = intern_tenant("http://node-tenants-race-2:8000");
@@ -440,7 +392,7 @@ fn restamp_race_with_promote_demote_and_removal() {
         let (map_ref, t0_ref) = (&map, &t0);
         let remover = scope.spawn(move || {
             rx.recv_timeout(Duration::from_secs(2)).expect("notified");
-            assert_eq!(map_ref.remove(t0_ref).map(|(_, v)| v), Some(u64::MAX));
+            map_ref.remove(t0_ref).map(|(_, v)| v)
         });
         let worker = scope.spawn(|| {
             let mut draws = 0usize;
@@ -459,9 +411,12 @@ fn restamp_race_with_promote_demote_and_removal() {
             });
             draws
         });
-        remover.join().expect("remover panicked");
+        let removed = remover.join().expect("remover panicked");
         let draws = worker.join().expect("worker panicked");
-        assert!(draws == 2 || draws == 3, "unexpected draws {draws}");
+        assert!(
+            matches!((draws, removed), (2, Some(u64::MAX)) | (3, Some(12))),
+            "unexpected removal-race outcome: draws={draws} removed={removed:?}"
+        );
     });
     assert!(!map.contains_key(&t0), "restamp re-inserted removed t0");
     assert_eq!(map.get(&t1), Some(77), "t1 lost during demote+restamp race");

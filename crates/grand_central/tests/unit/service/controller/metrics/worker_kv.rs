@@ -19,7 +19,7 @@ use super::super::{
 use crate::{
     engine::{Role, WireModes},
     service::controller::{decision_slots::DecideStats, metrics::LoadTotals, readiness::State},
-    store::{MemoryStore, Registrant, Signals, StoreStats, WorkerFacts},
+    store::{MembershipChange, MemoryStore, Registrant, Signals, StoreStats, WorkerFacts},
     worker_host::{KvTables, Members, Objects},
 };
 
@@ -274,21 +274,7 @@ fn an_overflowed_worker_exports_degraded_and_not_indexed_on_controller_scrape() 
 
     use crate::worker_host::KvHost;
 
-    const INDEX_WORKERS: usize = 1_024;
-
-    let store = MemoryStore::new();
-    let tables = Arc::new(KvTables::default());
-    let registry = Arc::new(WorkerRegistry::<Members>::new());
-    let objects = Arc::new(Objects::new(Arc::clone(&registry)).with_kv_tables(Arc::clone(&tables)));
-    for n in 0..INDEX_WORKERS {
-        objects
-            .upsert(
-                &store,
-                events_facts(&format!("grpc://w{n}:1"), "m", true),
-                Registrant::Control,
-            )
-            .expect("upsert");
-    }
+    let (store, registry, objects) = at_the_limit();
     let over_url = "grpc://over:1";
     let over_row = objects
         .upsert(
@@ -413,6 +399,108 @@ fn an_overflowed_worker_exports_degraded_and_not_indexed_on_controller_scrape() 
         !after.contains(KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL),
         "{after}"
     );
+}
+
+#[test]
+fn a_replacement_at_the_same_url_counts_its_refusals_on_until_the_worker_is_removed() {
+    let (store, registry, objects) = at_the_limit();
+    let metrics = Metrics::new();
+    metrics.worker_kv(Arc::clone(&objects));
+    let state = |url: &str, incarnation: u64, events: bool| {
+        let mut facts = events_facts(url, "m", events);
+        facts.incarnation = incarnation;
+        objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("upsert")
+    };
+    let replaced = |url: &str, incarnation: u64, events: bool| {
+        let change = state(url, incarnation, events);
+        assert!(
+            matches!(change, MembershipChange::Replaced { .. }),
+            "{change:?}"
+        );
+        change.id()
+    };
+    let leave = |row| {
+        let revision = objects.read_row(row).expect("row").revision;
+        objects.remove(&store, row, revision).expect("removed");
+    };
+    let labelled = |url: &str| {
+        let id = registry.get_id_by_url(url).expect("registered");
+        format!("grpc://***@2130706433 [{}]", id.as_str())
+    };
+    let degraded = |page: &str, worker: &str| -> Option<String> {
+        let open = format!("{KV_EVENT_DEGRADED_RANKS}{{worker=\"{worker}\"}} ");
+        let mut lines = page.lines();
+        lines.find_map(|line| line.strip_prefix(&open).map(str::to_owned))
+    };
+
+    // Two registrations that only their registry IDs tell apart once the addresses are masked.
+    let (url, other_url) = ("grpc://pebble@2130706433", "grpc://flint@2130706433");
+    state(url, 1, true);
+    let other_row = state(other_url, 1, true).id();
+    let (worker, other) = (labelled(url), labelled(other_url));
+    assert_ne!(worker, other);
+    let exports = |times: u32, stands: Option<&str>| {
+        let page = scrape(&metrics);
+        let mut expected = [counted(&worker, times), counted(&other, 1)];
+        expected.sort_unstable();
+        assert_eq!(refusals(&page), expected);
+        assert_eq!(degraded(&page, &worker).as_deref(), stands);
+        assert_eq!(labelled(url), worker);
+        assert!(!page.contains("pebble") && !page.contains("flint"));
+    };
+    exports(1, Some("1"));
+
+    replaced(url, 2, true);
+    exports(2, Some("1"));
+    replaced(url, 3, false);
+    exports(2, None);
+    replaced(url, 4, true);
+    exports(3, Some("1"));
+
+    leave(state("grpc://w0:1", 1, true).id());
+    replaced(url, 5, true);
+    exports(3, Some("0"));
+    // It holds the lane its replacement takes.
+    let row = replaced(url, 6, true);
+    exports(3, Some("0"));
+
+    leave(row);
+    let page = scrape(&metrics);
+    assert_eq!(refusals(&page), [counted(&other, 1)]);
+    assert!(!page.contains(&worker), "{page}");
+    leave(other_row);
+    let tables = objects.kv_tables().expect("tables");
+    assert!(tables.refused_rows().is_empty());
+
+    // The same address registered again is another worker.
+    state("grpc://w0:1", 2, true);
+    state(url, 7, true);
+    let again = labelled(url);
+    assert_ne!(again, worker);
+    assert_eq!(refusals(&scrape(&metrics)), [counted(&again, 1)]);
+}
+
+/// A holder whose KV index for model `m` has no place for one more row.
+fn at_the_limit() -> (
+    MemoryStore,
+    Arc<WorkerRegistry<Members>>,
+    Arc<Objects<Members>>,
+) {
+    const INDEX_WORKERS: usize = 1_024;
+
+    let store = MemoryStore::new();
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let tables = Arc::new(KvTables::default());
+    let objects = Arc::new(Objects::new(Arc::clone(&registry)).with_kv_tables(tables));
+    for n in 0..INDEX_WORKERS {
+        let facts = events_facts(&format!("grpc://w{n}:1"), "m", true);
+        objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("upsert");
+    }
+    (store, registry, objects)
 }
 
 fn counted(url: &str, times: u32) -> String {

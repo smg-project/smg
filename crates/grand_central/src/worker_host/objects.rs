@@ -1414,6 +1414,7 @@ impl<G: Generation> Objects<G> {
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         let others = |other: &RowRevision| other.row != row.id;
         let mut handed = false;
+        let mut refused = None;
         if let Some(other) = self.standing(&id).filter(others) {
             if old == OldLife::Ends {
                 self.end(other.row);
@@ -1424,6 +1425,8 @@ impl<G: Generation> Objects<G> {
                     let mut held = self.held.write();
                     #[cfg(feature = "controller")]
                     held.tell_a_list_left(other.row, &object, &row.facts);
+                    let tables = held.tables.as_ref();
+                    refused = tables.and_then(|tables| tables.take_refused(other.row));
                     held.leave(other.row)
                 };
                 self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
@@ -1457,6 +1460,10 @@ impl<G: Generation> Objects<G> {
         };
         let (standing, laid, refusal) = {
             let mut entries = self.held.write();
+            // The URL keeps its registry entry, so the count exported under it goes on.
+            if let (Some(tables), Some(refused)) = (&entries.tables, refused) {
+                tables.keep_refused(row.id, refused);
+            }
             // The ranks first: a row laid again leaves the rank its standing object dials.
             let refusal = entries.state(row);
             // The object the registry's write replaces is the one that

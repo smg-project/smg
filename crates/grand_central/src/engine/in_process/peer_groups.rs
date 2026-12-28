@@ -37,22 +37,32 @@ pub(super) struct PeerRows {
 }
 
 impl PeerGroups {
-    /// Puts `worker`, whose number is `number`, into the groups that `of` answers and into no other,
-    /// or into none while it is down. `of` runs behind every join before it, so the groups of the
-    /// last spec in force stand.
-    pub fn join(&self, number: u32, worker: &dyn Worker, of: impl FnOnce() -> Vec<PeerGroup>) {
+    /// Puts `worker` into the groups that `of` answers and into no other, or into none while it is
+    /// down. `number` and `of` are asked behind every join and leave before it: a number that was
+    /// taken back is not written, and the groups of the last spec in force stand.
+    pub fn join(
+        &self,
+        worker: &dyn Worker,
+        number: impl FnOnce() -> Option<u32>,
+        of: impl FnOnce() -> Vec<PeerGroup>,
+    ) {
         let alone = self.writes.lock();
+        let Some(number) = number() else {
+            return;
+        };
         let joins = is_up(worker) && (number as usize) < NUMBERS;
         let groups = if joins { of() } else { Vec::new() };
-        self.write(alone, number, worker.url(), groups);
+        self.write(&alone, number, worker.url(), groups);
     }
 
-    /// Takes out the worker behind `number`, ahead of the index taking the number back.
-    pub fn leave(&self, number: u32) {
-        self.write(self.writes.lock(), number, "", Vec::new());
+    /// Takes out the worker behind `number`, and lets `take_back` free the number ahead of any join.
+    pub fn leave(&self, number: u32, take_back: impl FnOnce()) {
+        let alone = self.writes.lock();
+        self.write(&alone, number, "", Vec::new());
+        take_back();
     }
 
-    fn write(&self, _: MutexGuard<()>, number: u32, address: &str, groups: Vec<PeerGroup>) {
+    fn write(&self, _: &MutexGuard<()>, number: u32, address: &str, groups: Vec<PeerGroup>) {
         let rows = self.rows.load();
         if groups.is_empty() && !rows.addresses.contains_key(&number) {
             return;
@@ -134,3 +144,7 @@ pub(super) fn group_of(reads: &PeerReadSpec, worker: &dyn Worker) -> Option<Peer
         domain,
     })
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/peer_groups/tests.rs"]
+mod tests;

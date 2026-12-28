@@ -19,10 +19,7 @@ pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, 
 use kv_index::{ChainIndex, GroupViews};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use smg_worker::{
-    kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason},
-    metrics::writers::Metrics,
-};
+use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
 
 use super::kv_cursor::{BatchAdmission, RankCursor};
 use crate::{engine::view::WorkerId, store::workers::WorkerRow};
@@ -350,9 +347,10 @@ fn block_size_shard(model: &str) -> usize {
     usize::from(bytes[0] ^ bytes[4])
 }
 
-/// Kept until the row leaves, so its count never falls; `stands` while the row is refused.
+/// Kept until the row leaves, then by the row that replaces it at its URL, so the count never
+/// falls; `stands` while the row is refused.
 #[derive(Default)]
-struct Overflowed {
+pub(super) struct Overflowed {
     rank: u16,
     model: Box<str>,
     stands: bool,
@@ -367,8 +365,7 @@ pub(super) struct Refusal {
 }
 
 impl Refusal {
-    /// Called once the holder's lock is let go: a subscriber or a recorder may read the tables
-    /// through it.
+    /// Called once the holder's lock is let go: a subscriber may read the tables through it.
     pub(super) fn report(self, row: &WorkerRow, worker_url: &str) {
         if self.first {
             tracing::warn!(
@@ -380,7 +377,6 @@ impl Refusal {
                 "KV index at per-model worker limit; dropping KV events for this worker until a slot frees and the row is restated"
             );
         }
-        Metrics::record_kv_event_subscription_failure(worker_url, "intern_failed");
     }
 }
 
@@ -515,6 +511,18 @@ impl KvTables {
     pub(super) fn forget(&self, id: WorkerId) {
         self.free_lane(id);
         self.table.lock().overflowed.remove(&id);
+    }
+
+    /// Takes the refusals of a row about to leave; its replacement does not stand refused by them.
+    pub(super) fn take_refused(&self, id: WorkerId) -> Option<Overflowed> {
+        let mut refused = self.table.lock().overflowed.remove(&id)?;
+        refused.stands = false;
+        Some(refused)
+    }
+
+    /// Called ahead of [`Self::member`], which counts on from them.
+    pub(super) fn keep_refused(&self, id: WorkerId, refused: Overflowed) {
+        self.table.lock().overflowed.insert(id, refused);
     }
 
     /// Called under the holder's lock, which keeps every other statement of a row out between the

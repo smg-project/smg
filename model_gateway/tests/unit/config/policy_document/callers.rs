@@ -540,3 +540,17 @@ fn local_flags_and_preset_keep_no_priority_table_while_controller_load_limits_do
         "controller-backed load-limited spec builds the priority table"
     );
 }
+
+#[test]
+fn a_gateway_under_a_controller_takes_peer_reads_from_no_catalog() {
+    let text = r#"{"apiVersion":"smg.policy/v1","index":{"*":{"peer_reads":{}}},
+                   "profiles":{"p":{"pick":"random"}}}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let mut config = gateway(false, false);
+    for (address, takes) in [(None, true), (Some("http://127.0.0.1:50051"), false)] {
+        config.grand_central_address = address.map(str::to_owned);
+        let own = StageRegistry::builtin().naming_peers();
+        let hosted = config.hosted_policy(&document, &config.stage_table(Some(own)));
+        assert_eq!(hosted.is_ok(), takes, "{address:?}");
+    }
+}
