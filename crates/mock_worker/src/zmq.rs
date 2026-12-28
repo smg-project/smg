@@ -135,15 +135,28 @@ fn register_live_rank(name: &str, trigger: watch::Sender<bool>) {
 
 /// Sends one raw `ENGINE_CORE_DEAD` frame on the named live ZMQ rank and ends it.
 pub fn send_engine_dead(name: &str) -> bool {
-    let Some(trigger) = LIVE_RANKS.get().and_then(|ranks| {
-        ranks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(name)
-    }) else {
+    let Some(ranks) = LIVE_RANKS.get() else {
         return false;
     };
+    let mut ranks = ranks.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(trigger) = ranks.remove(name) else {
+        return false;
+    };
+    // Hold the lock across send so retire_live_rank on another thread cannot drop die_rx in between.
     trigger.send(true).is_ok()
+}
+
+fn retire_live_rank(name: &str, die_rx: watch::Receiver<bool>) -> bool {
+    let Some(ranks) = LIVE_RANKS.get() else {
+        return *die_rx.borrow();
+    };
+    let mut ranks = ranks.lock().unwrap_or_else(PoisonError::into_inner);
+    let fired = *die_rx.borrow();
+    drop(die_rx);
+    if ranks.get(name).is_some_and(watch::Sender::is_closed) {
+        ranks.remove(name);
+    }
+    fired
 }
 
 async fn wait_dead(rx: &mut watch::Receiver<bool>) {
@@ -948,6 +961,14 @@ pub async fn serve_until_with_kv(
         ready.bootstrap_port = Some(port);
     }
 
+    let lockstep_member = group_size.map(|size| {
+        let group = lockstep_group(&handshake_address, size);
+        let membership = Membership {
+            group: group.clone(),
+            handshake_address: handshake_address.clone(),
+        };
+        (group, membership)
+    });
     let (die_tx, mut die_rx) = watch::channel(false);
     register_live_rank(&name, die_tx);
     let mut shutdown = pin!(shutdown);
@@ -1034,17 +1055,11 @@ pub async fn serve_until_with_kv(
         }
     };
     let add_delay = Duration::from_millis(cfg.zmq_add_delay_ms);
-    let mut lockstep = group_size.map(|size| {
-        let group = lockstep_group(&handshake_address, size);
-        Lockstep {
-            _membership: Membership {
-                group: group.clone(),
-                handshake_address: handshake_address.clone(),
-            },
-            group,
-            wave: 0,
-            unfinished: unfinished.clone(),
-        }
+    let mut lockstep = lockstep_member.map(|(group, _membership)| Lockstep {
+        _membership,
+        group,
+        wave: 0,
+        unfinished: unfinished.clone(),
     });
     #[expect(
         clippy::disallowed_methods,
@@ -1221,6 +1236,9 @@ pub async fn serve_until_with_kv(
                 }
             }
         };
+        if *die_rx.borrow() {
+            break RankExit::EngineDead;
+        }
         match inbound {
             Ok(EngineInbound::Add(request)) if stopped => {
                 admitter.send_direct(terminal_batch(
@@ -1495,6 +1513,12 @@ pub async fn serve_until_with_kv(
             }
         }
     };
+    let fired = retire_live_rank(&name, die_rx);
+    let exit = match exit {
+        // On a multi-thread runtime a hook can land between the loop's Drained break and retire.
+        RankExit::Drained if fired => RankExit::EngineDead,
+        other => other,
+    };
     match exit {
         RankExit::Drained => {
             // Keep the input alive until the writer's linger finishes: dropping it early makes the
@@ -1505,6 +1529,10 @@ pub async fn serve_until_with_kv(
             }
         }
         RankExit::EngineDead => {
+            tracing::info!(
+                "zmq engine {engine_index}: engine-dead hook fired; aborting {} in flight and sending ENGINE_CORE_DEAD",
+                forwarders.len()
+            );
             // Stop and join forwarders before aborting on the engine so none can forward the
             // abort's `Done` as an `Abort` output ahead of the dead frame.
             forwarders.abort_all();
@@ -4616,25 +4644,15 @@ mod tests {
         }
 
         async fn add(&mut self, id: &str, prompt: &[u32], max_tokens: u32) {
-            let req = EngineCoreRequest {
-                request_id: id.to_string(),
-                prompt_token_ids: Some(prompt.to_vec()),
-                sampling_params: Some(EngineCoreSamplingParams {
-                    max_tokens,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let (payload, aux) = VllmProtocol::encode_add(&req, &self.layout).expect("encode add");
-            send_message(
+            send_raw_add(
                 &mut self.input,
                 &self.engine_id,
-                EngineCoreRequestType::Add.to_frame(),
-                payload.into(),
-                aux,
+                &self.layout,
+                id,
+                prompt,
+                max_tokens,
             )
-            .await
-            .expect("send add");
+            .await;
         }
 
         async fn abort(&mut self, ids: &[&str]) {
@@ -7190,6 +7208,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tie_between_engine_dead_and_inbound_add_emits_only_the_dead_frame() {
+        use zeromq::prelude::SocketRecv;
+
+        const ROUNDS: u32 = 20;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let mut pf_cfg = linear_cfg(false, 0.0);
+        pf_cfg.realistic = false;
+        pf_cfg.role = Some(Role::Prefill);
+        let pf_cfg = Arc::new(pf_cfg);
+
+        // Drive each rank future directly so it parks inside `select!` after its warm request,
+        // then queue both the inbound Add and the death trigger before polling the rank again.
+        let mut parked = Vec::with_capacity(ROUNDS as usize);
+        for i in 0..ROUNDS {
+            let index = 4_620 + i;
+            let (hs, inp, out) = (
+                ep(&format!("hs-tie-{i}.sock")),
+                ep(&format!("in-tie-{i}.sock")),
+                ep(&format!("out-tie-{i}.sock")),
+            );
+            let mut rank_fut = Box::pin(serve_until(
+                Arc::clone(&pf_cfg),
+                hs.clone(),
+                index,
+                pending(),
+            ));
+            let mut transport = tokio::select! {
+                () = &mut rank_fut => panic!("rank {index} exited during handshake"),
+                connected = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10)) => {
+                    connected.expect("handshake")
+                }
+            };
+            let id = transport.engines[0].engine_id.clone();
+            let layout = VllmProtocol::read_layout(&transport.engines[0].ready_response);
+            let warm = async {
+                send_raw_add(&mut transport.input_send, &id, &layout, "warm", &[1, 2], 1).await;
+                let frames = within(transport.output_socket.recv(), "warm Stop")
+                    .await
+                    .expect("recv")
+                    .into_vec();
+                let batch = VllmProtocol::decode_batch(&frames, &layout).expect("warm decode");
+                assert_eq!(
+                    batch.outputs[0].finish_reason,
+                    Some(EngineCoreFinishReason::Stop)
+                );
+            };
+            tokio::select! {
+                () = &mut rank_fut => panic!("rank {index} exited during warm request"),
+                () = warm => {}
+            }
+            send_raw_add(
+                &mut transport.input_send,
+                &id,
+                &layout,
+                "tie",
+                &[1, 2, 3],
+                1,
+            )
+            .await;
+            parked.push((index, rank_fut, transport));
+        }
+
+        // Let the socket IO tasks deliver the queued Adds while every rank future stays paused.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for (index, _, _) in &parked {
+            assert!(send_engine_dead(&format!("zmq:{index}")));
+        }
+
+        let checks = parked
+            .into_iter()
+            .map(|(index, rank_fut, mut transport)| async move {
+                let recv_dead = async {
+                    let frames = within(transport.output_socket.recv(), &format!("tie-{index}"))
+                        .await
+                        .expect("recv")
+                        .into_vec();
+                    assert_eq!(
+                        frames.len(),
+                        1,
+                        "rank {index} admitted Add instead of dead frame: {frames:?}"
+                    );
+                    assert_eq!(
+                        frames[0].as_ref(),
+                        ENGINE_CORE_DEAD_SENTINEL,
+                        "rank {index} emitted a batch before ENGINE_CORE_DEAD: {frames:?}"
+                    );
+                };
+                let exit_tag = format!("tie-exit-{index}");
+                tokio::join!(within(rank_fut, &exit_tag), recv_dead);
+            });
+        futures::future::join_all(checks).await;
+    }
+
+    #[tokio::test]
+    async fn a_draining_rank_retires_its_engine_dead_registration_before_linger() {
+        use zeromq::prelude::SocketRecv;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (stop, mut tasks) = spawn_ranks(Arc::new(linear_cfg(false, 0.0)), &hs, &[4_615]);
+        let task = tasks.pop().expect("rank task");
+        let mut transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+            .await
+            .expect("handshake");
+        let engine_id = transport.engines[0].engine_id.clone();
+        let layout = VllmProtocol::read_layout(&transport.engines[0].ready_response);
+
+        // Complete one request so the rank is in the serving loop before shutdown fires.
+        send_raw_add(
+            &mut transport.input_send,
+            &engine_id,
+            &layout,
+            "warm",
+            &[1, 2],
+            1,
+        )
+        .await;
+        loop {
+            let frames = within(transport.output_socket.recv(), "warm output")
+                .await
+                .expect("recv")
+                .into_vec();
+            let batch = VllmProtocol::decode_batch(&frames, &layout).expect("decode");
+            if batch.outputs.iter().any(|o| o.finish_reason.is_some()) {
+                break;
+            }
+        }
+
+        let _ = stop.send(true);
+        within(
+            async {
+                while LIVE_RANKS
+                    .get()
+                    .is_some_and(|ranks| ranks.lock().unwrap().contains_key("zmq:4615"))
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            },
+            "draining rank retired live registration",
+        )
+        .await;
+        assert!(
+            !send_engine_dead("zmq:4615"),
+            "hook must answer false once the rank commits to drain"
+        );
+        within(task, "draining rank exits").await.expect("join");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), transport.output_socket.recv())
+                .await
+                .is_err(),
+            "draining rank must not emit ENGINE_CORE_DEAD"
+        );
+    }
+
+    #[tokio::test]
     async fn a_dead_rank_fails_servicer_streams_loads_and_health() {
         use smg_grpc_client::common_proto::SubscribeKvEventsRequest;
         use tonic::Code;
@@ -9154,6 +9329,13 @@ mod tests {
                     let frames = out.recv().await.expect("recv").into_vec();
                     match decode_engine_core_outputs(&frames).expect("decode") {
                         EngineCoreOutputs::RequestBatch(batch) => {
+                            if want_req.is_none() {
+                                assert!(
+                                    batch.outputs.is_empty(),
+                                    "idle rank emitted unexpected outputs before WaveComplete({want_wave}): {:?}",
+                                    batch.outputs
+                                );
+                            }
                             for o in batch.outputs {
                                 if want_req.is_some_and(|req| o.request_id.as_str() == req) {
                                     tokens += o.new_token_ids.len();
@@ -9271,6 +9453,117 @@ mod tests {
         let _ = stop.send(true);
         within(r1.task, "rank B stop").await.expect("join rank B");
         within(r2.task, "rank C stop").await.expect("join rank C");
+    }
+
+    #[tokio::test]
+    async fn a_pre_armed_lockstep_rank_dying_before_its_sibling_handshakes_does_not_strand_the_sibling(
+    ) {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, encode_msgpack},
+            protocol::handshake::ReadyMessage,
+        };
+        use zeromq::{
+            prelude::{Socket, SocketRecv, SocketSend},
+            PullSocket, RouterSocket, ZmqMessage,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let hs = ep("hs.sock");
+        let mut hs_sock = RouterSocket::new();
+        within(hs_sock.bind(&hs), "hs").await.expect("hs");
+
+        let mut in0 = RouterSocket::new();
+        let mut out0 = PullSocket::new();
+        let mut in1 = RouterSocket::new();
+        let mut out1 = PullSocket::new();
+        let in0_addr = within(in0.bind(&ep("in0.sock")), "in0")
+            .await
+            .expect("in0")
+            .to_string();
+        let out0_addr = within(out0.bind(&ep("out0.sock")), "out0")
+            .await
+            .expect("out0")
+            .to_string();
+        let in1_addr = within(in1.bind(&ep("in1.sock")), "in1")
+            .await
+            .expect("in1")
+            .to_string();
+        let out1_addr = within(out1.bind(&ep("out1.sock")), "out1")
+            .await
+            .expect("out1")
+            .to_string();
+
+        let mut cfg = linear_cfg(false, 0.0);
+        cfg.zmq_count = 2;
+        cfg.zmq_start_index = 4_613;
+        cfg.zmq_step_ms = 5;
+        cfg.zmq_lockstep = true;
+        cfg.output_tokens = 2;
+        let (stop, mut tasks) = spawn_ranks(Arc::new(cfg), &hs, &[4_613, 4_614]);
+        let task1 = tasks.pop().expect("rank B task");
+        let task0 = tasks.pop().expect("rank A task");
+        let id0 = EngineId::from_engine_index(4_613);
+        let id1 = EngineId::from_engine_index(4_614);
+
+        // Wait for both ranks of the launch cohort to send HELLO before answering only A.
+        let mut hellos = 0;
+        while hellos < 2 {
+            let msg = within(hs_sock.recv(), "HELLO")
+                .await
+                .expect("hello")
+                .into_vec();
+            let status = decode_msgpack::<ReadyMessage>(&msg[1])
+                .expect("status")
+                .status;
+            assert_eq!(status.as_deref(), Some("HELLO"));
+            hellos += 1;
+        }
+        assert!(send_engine_dead("zmq:4613"));
+
+        let send_init = |id: &EngineId, i_addr: String, o_addr: String| {
+            let init = init_message(vec![i_addr], vec![o_addr], None, None, None);
+            let mut reply = ZmqMessage::from(id.to_frame());
+            reply.push_back(encode_msgpack(&init).expect("init").into());
+            reply
+        };
+        within(hs_sock.send(send_init(&id0, in0_addr, out0_addr)), "INIT A")
+            .await
+            .expect("init A");
+        let ready0 = within(hs_sock.recv(), "READY A")
+            .await
+            .expect("ready A")
+            .into_vec();
+        assert_eq!(ready0[0], id0.to_frame());
+        let reg0 = within(in0.recv(), "reg A").await.expect("reg A").into_vec();
+        let layout0 = VllmProtocol::read_layout(
+            &decode_msgpack::<EngineCoreReadyResponse>(&reg0[1]).expect("r0"),
+        );
+        assert_dead_frame_then_quiet(&mut out0, &layout0, task0, "pre-armed-lockstep-A").await;
+
+        // Now complete sibling B's handshake after A has already sent the sentinel and exited.
+        within(hs_sock.send(send_init(&id1, in1_addr, out1_addr)), "INIT B")
+            .await
+            .expect("init B");
+        let ready1 = within(hs_sock.recv(), "READY B")
+            .await
+            .expect("ready B")
+            .into_vec();
+        assert_eq!(ready1[0], id1.to_frame());
+        let reg1 = within(in1.recv(), "reg B").await.expect("reg B").into_vec();
+        let layout1 = VllmProtocol::read_layout(
+            &decode_msgpack::<EngineCoreReadyResponse>(&reg1[1]).expect("r1"),
+        );
+        let (mut in1_send, _in1_recv) = in1.split();
+
+        send_raw_add(&mut in1_send, &id1, &layout1, "late-b", &[1, 2, 3], 2).await;
+        send_raw_wave(&mut in1_send, &id1, 0).await;
+        assert_eq!(drain_raw_wave(&mut out1, Some("late-b"), 0).await, 2);
+
+        let _ = stop.send(true);
+        within(task1, "rank B clean stop")
+            .await
+            .expect("join rank B");
     }
 
     #[tokio::test]
