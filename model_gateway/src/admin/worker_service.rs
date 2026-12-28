@@ -950,7 +950,7 @@ impl WorkerService {
 
         // An id with no worker is a POST's registration still in flight; removing it cancels that
         // job, which releases the id and the URL when it ends.
-        let cancelled = if self.worker_registry.get(&worker_id).is_none() {
+        let ended_registration = if self.worker_registry.get(&worker_id).is_none() {
             let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
@@ -959,9 +959,12 @@ impl WorkerService {
                     worker_id: worker_id_raw.to_string(),
                 });
             };
-            cancelled
+            if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
+                return Ok(DeleteWorkerResult { worker_id, url });
+            }
+            cancelled > 0
         } else {
-            0
+            false
         };
 
         #[cfg(test)]
@@ -975,13 +978,13 @@ impl WorkerService {
                 Some((id.as_str().to_string(), None))
             })
             .collect::<HashMap<String, Option<u64>>>();
-        // Read after the workers: a retry among them registered once the id had left the URL. And
-        // before the test of a cancelled registration, whose end can release the id at any time.
+        // Read after the workers: a retry among them registered once the id had left the URL.
         let named = self.worker_registry.get_id_by_url_or_reservation(&url);
-        if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
-            return Ok(DeleteWorkerResult { worker_id, url });
-        }
         if named.as_ref() != Some(&worker_id) {
+            // The registration that this request ended removes the worker it had registered.
+            if ended_registration {
+                return Ok(DeleteWorkerResult { worker_id, url });
+            }
             return Err(WorkerServiceError::NotFound {
                 worker_id: worker_id_raw.to_string(),
             });

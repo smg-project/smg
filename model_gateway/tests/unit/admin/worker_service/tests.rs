@@ -544,11 +544,7 @@ async fn a_delete_of_a_released_id_leaves_the_worker_a_retry_registered() {
     }
 }
 
-#[tokio::test]
-async fn a_delete_that_ended_a_registration_is_accepted_when_the_id_is_released_meanwhile() {
-    let (context, mut next) = context_with_recorded_jobs();
-    let url = "http://10.0.0.13:8000";
-    let id = context.worker_registry.reserve_id_for_url(url);
+async fn start_a_registration_that_never_ends(context: &Arc<AppContext>, url: &str) {
     let engine = &context
         .workflow_engines
         .get()
@@ -567,14 +563,44 @@ async fn a_delete_that_ended_a_registration_is_accepted_when_the_id_is_released_
     let registration = create_worker_workflow_data(
         worker_spec(url),
         WorkerRegistrationMode::CreateOnly,
-        Arc::clone(&context),
+        Arc::clone(context),
         WorkerJobAsker::Api,
     );
     engine
         .start_workflow(WorkflowId::new("worker_registration"), registration)
         .await
         .expect("the registration starts");
-    let (answer, _retry) = delete_as_a_retry_registers(&context, &id, url).await;
+}
+
+#[tokio::test]
+async fn a_delete_that_ended_a_registration_is_accepted_without_a_removal() {
+    let (context, mut next) = context_with_recorded_jobs();
+    let url = "http://10.0.0.13:8000";
+    let id = context.worker_registry.reserve_id_for_url(url);
+    start_a_registration_that_never_ends(&context, url).await;
+    let answer = context.worker_service.delete_worker(id.as_str()).await;
+    assert_eq!(answer.expect("the DELETE is accepted").worker_id, id);
+    assert!(next().is_none(), "nothing stands to remove");
+}
+
+/// The registration has its worker in place as it is ended, and takes it out itself.
+#[tokio::test]
+async fn a_delete_that_ended_a_registration_is_accepted_when_its_worker_is_gone_already() {
+    let (context, mut next) = context_with_recorded_jobs();
+    let url = "http://10.0.0.15:8000";
+    let registry = &context.worker_registry;
+    let id = registry.reserve_id_for_url(url);
+    start_a_registration_that_never_ends(&context, url).await;
+    let listed = registration_hold::place(&format!("listed {}", id.as_str()));
+    let registers = async {
+        listed.reached.notified().await;
+        register_worker(registry, url, Some("served"));
+        assert_eq!(registry.get_id_by_url(url).as_ref(), Some(&id));
+        listed.release.notify_one();
+    };
+    let ((answer, retry), ()) =
+        tokio::join!(delete_as_a_retry_registers(&context, &id, url), registers);
+    assert_ne!(retry, id);
     assert_eq!(answer.expect("the DELETE is accepted").worker_id, id);
     assert!(next().is_none(), "the retry's worker stays");
 }

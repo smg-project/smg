@@ -1176,6 +1176,30 @@ async fn a_delete_whose_mark_the_job_took_ended_the_registration_of_the_released
 }
 
 #[tokio::test]
+async fn a_delete_whose_mark_is_taken_behind_its_listing_ended_the_registration() {
+    use crate::app_context::testing::live_app_context;
+    let url = "http://127.0.0.1:9";
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let registry = &context.worker_registry;
+    let id = registry.reserve_id_for_url(url);
+    queue.set_cancel_mark(&id);
+    let marks = QueueTest::state(queue).cancelled_before_start;
+    let hold = registration_hold::place(&format!("listed {}", id.as_str()));
+    let job_ends = async {
+        hold.reached.notified().await;
+        marks.remove(&id);
+        registry.release_reservation_if_id(url, &id);
+        hold.release.notify_one();
+    };
+    let (ended, ()) = tokio::join!(
+        cancel_registration_marked(queue, &context, url, &id),
+        job_ends,
+    );
+    assert_eq!(ended, Ok(Some(1)), "the job took the mark and ended");
+}
+
+#[tokio::test]
 async fn a_delete_ends_nothing_for_a_released_id_and_marks_the_job_of_its_own() {
     use crate::app_context::testing::live_app_context;
     let url = "http://127.0.0.1:9";

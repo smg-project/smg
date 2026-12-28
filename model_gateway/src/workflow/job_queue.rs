@@ -24,6 +24,8 @@ use wfaas::{
     WorkflowInstanceId, WorkflowStatus,
 };
 
+#[cfg(test)]
+use crate::workflow::steps::shared::registration_hold;
 use crate::{
     app_context::AppContext,
     config::{RouterConfig, RoutingMode},
@@ -257,8 +259,8 @@ enum CleanupRemoval {
 }
 
 /// Returns how many registrations the `DELETE` ended. Two cases count as one: a mark left for a
-/// job that has not saved its state yet, and a mark that is gone when the second listing finds
-/// that the id no longer names the URL. `None` when a listing finds that and no job took this
+/// job that has not saved its state yet, and a mark that is gone when the id no longer names the
+/// URL at or after the second listing. `None` when a listing finds that and no job took this
 /// `DELETE`'s mark: the id was released while the `DELETE` waited, and the registrations at the
 /// URL now are another id's.
 pub(crate) async fn cancel_registration(
@@ -299,10 +301,13 @@ async fn cancel_registration_marked(
         return Ok(Some(1));
     }
     // A mark that is gone was taken by the job or by its end. With the id released as well, that
-    // job ended without a worker: this `DELETE` ended the registration.
+    // job ended without a worker: this `DELETE` ended the registration. A job releases its id
+    // before its entry reads as ended, so the id is read behind that entry.
+    let registry = &context.worker_registry;
+    let released = registry.get_id_by_url_or_reservation(worker_url).as_ref() != Some(worker_id);
     let taken = !queue.take_back_cancel_mark(worker_id);
     Ok(match found? {
-        None if taken => Some(1),
+        None | Some((0, _)) if taken && released => Some(1),
         found => found.map(|(cancelled, _)| cancelled),
     })
 }
@@ -379,6 +384,8 @@ async fn cancel_registration_states(
             WorkflowStatus::Paused | WorkflowStatus::Completed | WorkflowStatus::Failed => {}
         }
     }
+    #[cfg(test)]
+    registration_hold::honour(&format!("listed {}", worker_id.as_str())).await;
     Ok(Some((cancelled, upsert_running)))
 }
 
