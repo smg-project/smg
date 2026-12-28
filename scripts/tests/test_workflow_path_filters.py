@@ -139,3 +139,23 @@ def test_e2e_discovery_does_not_share_build_wheel_rust_cache():
         step for step in doc["jobs"]["build"]["steps"] if step.get("name") == "Setup Rust"
     )
     assert setup_rust.get("with", {}).get("cache") == "false"
+
+
+def test_setup_qemu_action_disables_binfmt_image_cache():
+    """Every workflow using docker/setup-qemu-action must set cache-image: false so
+    per-PR refs do not accumulate duplicate ~31 MB tonistiigi/binfmt entries in the
+    10 GB repo Actions cache."""
+    workflows_dir = ROOT / ".github" / "workflows"
+    found = 0
+    for path in sorted(workflows_dir.glob("*.yml")):
+        doc = yaml.safe_load(path.read_text())
+        for job_name, job in (doc.get("jobs") or {}).items():
+            for step in job.get("steps") or []:
+                uses = str(step.get("uses", ""))
+                if uses.startswith("docker/setup-qemu-action@"):
+                    found += 1
+                    cache_image = (step.get("with") or {}).get("cache-image")
+                    assert cache_image is False or str(cache_image).lower() == "false", (
+                        f"{path.name} job {job_name!r} uses {uses} without cache-image: false"
+                    )
+    assert found >= 4, f"expected at least 4 setup-qemu-action usages, found {found}"
