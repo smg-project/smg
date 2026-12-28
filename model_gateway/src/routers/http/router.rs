@@ -172,6 +172,43 @@ enum HttpSelectionError {
     Missing(MissingHttpDispatch),
 }
 
+struct SimpleRequest<'a> {
+    method: Method,
+    route: String,
+    client_auth: Option<HeaderValue>,
+    filtered_headers: Vec<(&'a http::HeaderName, &'a HeaderValue)>,
+}
+
+impl SimpleRequest<'_> {
+    fn build(
+        &self,
+        outbound: &Outbound,
+        worker: &dyn Worker,
+    ) -> Result<reqwest::RequestBuilder, Response> {
+        let mut builder = match self.method {
+            Method::GET => outbound.client().get(outbound.url()),
+            Method::POST => outbound.client().post(outbound.url()),
+            _ => {
+                return Err(error::method_not_allowed(
+                    "unsupported_method",
+                    "Unsupported method for simple routing",
+                ))
+            }
+        };
+        let auth = self
+            .client_auth
+            .clone()
+            .or_else(|| header_utils::extract_auth_header(None, worker.api_key()));
+        if let Some(auth) = auth {
+            builder = builder.header("Authorization", auth);
+        }
+        for &(name, value) in &self.filtered_headers {
+            builder = builder.header(name, value);
+        }
+        Ok(builder)
+    }
+}
+
 enum CancelTarget {
     Regular(HttpSelection<Arc<dyn Worker>>),
     Decode(Arc<dyn Worker>),
@@ -246,6 +283,16 @@ fn missing_dispatch_response(
 }
 
 impl binding::Fenced {
+    // A refusal can move to a new placement, but isn't a failed worker attempt
+    // when the retry executor checks for exhaustion on the last try.
+    fn for_attempt(self, moves: bool) -> Response {
+        let mut response = self.response();
+        if !moves {
+            mark_non_retryable(&mut response);
+        }
+        response
+    }
+
     fn response(self) -> Response {
         error::service_unavailable(
             "worker_draining",
@@ -440,56 +487,7 @@ impl Router {
         let scope = scope_of_extensions(req.extensions());
 
         match self.select_first_worker(scope) {
-            Ok(selection) => {
-                let worker = selection.target();
-                let route = format!("/{endpoint}");
-                let outbound = match self.outbound_for(worker.as_ref(), &route, scope) {
-                    Ok(outbound) => outbound,
-                    Err(resp) => return resp,
-                };
-                let mut request_builder = outbound.client().get(outbound.url());
-                // A public route outside the auth middleware: adding a configured worker key would
-                // authenticate an anonymous caller as the worker.
-                for (name, value) in headers {
-                    if header_utils::should_forward_request_header(&name) {
-                        request_builder = request_builder.header(name, value);
-                    }
-                }
-
-                match send_with_stale_conn_retry(request_builder).await {
-                    Ok(res) => {
-                        let status = res.status();
-
-                        let response_headers =
-                            header_utils::preserve_response_headers(res.headers());
-
-                        match Self::read_worker_body_capped(
-                            res.bytes_stream(),
-                            self.max_payload_size,
-                            worker.url(),
-                        )
-                        .await
-                        {
-                            Ok(body) => {
-                                let mut response = Response::new(Body::from(body));
-                                *response.status_mut() = status;
-                                *response.headers_mut() = response_headers;
-                                response
-                            }
-                            Err(refusal) => refusal,
-                        }
-                    }
-                    Err(e) => {
-                        error!(
-                            worker = Endpoint::redacted_str(worker.url()),
-                            endpoint,
-                            "Failed to proxy GET request: {}",
-                            cause(&e)
-                        );
-                        convert_reqwest_error(e)
-                    }
-                }
-            }
+            Ok(selection) => selection.proxy_get(self, endpoint, scope, headers).await,
             Err(resp) => resp,
         }
     }
@@ -890,7 +888,7 @@ impl Router {
         attempt: &TypedAttempt<'_, T>,
         endpoint: &'static str,
     ) -> Response {
-        let res = self.route_typed_request_once(attempt).await;
+        let res = self.route_typed_request_once(attempt, false).await;
         if is_retryable_response(&res) {
             Metrics::record_worker_retries_exhausted(metrics_labels::WORKER_REGULAR, endpoint);
         }
@@ -903,9 +901,10 @@ impl Router {
         retry_config: &RetryConfig,
         endpoint: &'static str,
     ) -> Response {
+        let last = retry_config.max_retries.max(1) - 1;
         RetryExecutor::execute_response_with_retry(
             retry_config,
-            |_: u32| self.route_typed_request_once(attempt),
+            |index| self.route_typed_request_once(attempt, index < last),
             |res, _attempt| is_retryable_response(res),
             |delay, attempt| {
                 Metrics::record_worker_retry(metrics_labels::WORKER_REGULAR, endpoint);
@@ -961,10 +960,11 @@ impl Router {
     async fn route_typed_request_once<T: TenantCharge + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
+        moves: bool,
     ) -> Response {
         let response = match self.try_typed_request(attempt).await {
             Ok(response) => response,
-            Err(fenced) => return fenced.response(),
+            Err(fenced) => return fenced.for_attempt(moves),
         };
         Metrics::record_router_upstream_response(
             metrics_labels::ROUTER_HTTP,
@@ -1586,85 +1586,37 @@ impl Router {
             })
             .unwrap_or_default();
 
-        let route = format!("/{endpoint}");
-        let request = |worker: &dyn Worker| {
-            let outbound = self.outbound_for(worker, &route, scope)?;
-            let mut builder = match method {
-                Method::GET => outbound.client().get(outbound.url()),
-                Method::POST => outbound.client().post(outbound.url()),
-                _ => {
-                    return Err(error::method_not_allowed(
-                        "unsupported_method",
-                        "Unsupported method for simple routing",
-                    ))
-                }
-            };
-            let auth = client_auth
-                .clone()
-                .or_else(|| header_utils::extract_auth_header(None, worker.api_key()));
-            if let Some(auth) = auth {
-                builder = builder.header("Authorization", auth);
-            }
-            for &(name, value) in &filtered_headers {
-                builder = builder.header(name, value);
-            }
-            Ok(builder)
+        let request = &SimpleRequest {
+            method,
+            route: format!("/{endpoint}"),
+            client_auth,
+            filtered_headers,
         };
 
-        // Bind the fleet once, but check TLS policy and prepare only branches we poll.
-        let futures = targets.into_iter().map(|target| async move {
-            let builder = request(target.worker().as_ref())?;
-            send_with_stale_conn_retry(builder).await.map_err(|e| {
-                error!(
-                    worker = Endpoint::redacted_str(target.worker().url()),
-                    endpoint,
-                    "Failed to send request: {}",
-                    cause(&e)
-                );
-                convert_reqwest_error(e)
-            })
-        });
+        // Bind the fleet once, but admit and validate only branches we poll.
+        let futures = targets
+            .into_iter()
+            .map(|target| async move { target.send_simple(self, request, scope, endpoint).await });
         let mut stream = stream::iter(futures).buffer_unordered(32);
-        let mut last_response: Option<Response> = None;
-
+        let mut last_response = None;
+        let mut fenced = None;
         while let Some(result) = stream.next().await {
             match result {
-                Ok(res) => {
-                    let status = res.status();
-
-                    let response_headers = header_utils::preserve_response_headers(res.headers());
-                    let worker_url = res.url().clone();
-
-                    let answer = match Self::read_worker_body_capped(
-                        res.bytes_stream(),
-                        self.max_payload_size,
-                        worker_url.as_str(),
-                    )
-                    .await
-                    {
-                        Ok(body) => {
-                            let mut response = Response::new(Body::from(body));
-                            *response.status_mut() = status;
-                            *response.headers_mut() = response_headers;
-                            response
-                        }
-                        Err(refusal) => refusal,
-                    };
-                    // A 2xx is from the worker that holds the call: it ends the fan-out, even when
-                    // its body is over the limit, cut short or timed out.
-                    if status.is_success() {
+                Ok(head) => {
+                    // A 2xx identifies the holder even if reading its answer fails.
+                    let success = head.status().is_success();
+                    let answer = head.buffer_simple(self.max_payload_size, None).await;
+                    if success {
                         return answer;
                     }
                     last_response = Some(answer);
                 }
-                Err(e) => {
-                    last_response = Some(e);
-                }
+                Err(transport::BranchError::Failed(response)) => last_response = Some(response),
+                Err(transport::BranchError::Fenced(refusal)) => fenced = Some(refusal),
             }
         }
 
-        last_response
-            .unwrap_or_else(|| error::bad_gateway("no_worker_response", "No worker response"))
+        last_response.unwrap_or_else(|| fenced.expect("nonempty fan-out with no answer").response())
     }
 
     async fn route_multipart_transcription(
@@ -1791,7 +1743,7 @@ impl Router {
         let admitted = match selection.admit() {
             Ok(admitted) => admitted,
             Err(fenced) => {
-                let refusal = fenced.response();
+                let refusal = fenced.for_attempt(moves);
                 if moves {
                     placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
                 } else {
@@ -3447,9 +3399,7 @@ impl Router {
         let admitted = match selection.admit() {
             Ok(admitted) => admitted,
             Err(fenced) => {
-                let mut refusal = fenced.response();
-                mark_non_retryable(&mut refusal);
-                return Ok(self.refused_unread(route, stream_reason, refusal));
+                return Ok(self.refused_unread(route, stream_reason, fenced.for_attempt(false)));
             }
         };
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);

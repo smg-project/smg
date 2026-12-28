@@ -26,6 +26,7 @@ const UPSTREAM: &str = "smg_router_upstream_responses_total{";
 const ROUTER_ERRORS: &str = "smg_router_request_errors_total{";
 const DURATIONS: &str = "smg_router_request_duration_seconds_count{";
 const RETRIES: &str = "smg_worker_retries_total{";
+const EXHAUSTED: &str = "smg_worker_retries_exhausted_total{";
 const AUDIO: &str = "/v1/audio/transcriptions";
 
 fn assert_one(rows: &[String], family: &str, label: &str) {
@@ -200,6 +201,7 @@ async fn observe_pick<T>(
 
 fn assert_terminal_fence(response: &Response, rows: &[String], endpoint: &str) {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!is_retryable_response(response));
     assert_eq!(
         extract_error_code_from_response(response),
         "worker_draining"
@@ -216,6 +218,7 @@ fn assert_terminal_fence(response: &Response, rows: &[String], endpoint: &str) {
         UPSTREAM,
         DURATIONS,
         RETRIES,
+        EXHAUSTED,
     ] {
         assert!(
             holds::rows_of(rows, family).is_empty(),
@@ -230,6 +233,63 @@ fn rejoin(registry: &WorkerRegistry, url: &str) {
     let worker = registry.remove_by_url(url).unwrap();
     worker.set_status(WorkerStatus::Ready);
     registry.register(worker).unwrap();
+}
+
+#[tokio::test]
+async fn issue_9777_cancel_fences_a_queued_regular_before_first_poll() {
+    use smg_worker::http_dispatch::HttpDrainState::Drained;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut workers = Vec::new();
+        let mut peers = Vec::new();
+        for _ in 0..33 {
+            let (url, hits) =
+                tests::fixed_status_upstream(&["/v1/responses/{id}/cancel"], StatusCode::NOT_FOUND)
+                    .await;
+            workers.push(plain_worker(&url));
+            peers.push((url, hits));
+        }
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024, workers);
+        let registry = &router.worker_registry;
+        let targets = cancellation_targets(&registry.global_generation(), None).unwrap();
+        assert_eq!(targets.len(), 33);
+        let CancelTarget::Regular(queued) = &targets[32] else {
+            panic!("expected a regular worker");
+        };
+        let worker = Arc::clone(queued.target());
+        let gate = Arc::clone(selection::gate(queued));
+        drop(targets);
+
+        // No loopback task can reply during this first poll. The last target
+        // is captured, but cannot reserve or initialize its client yet.
+        let tenant = TenantRequestMeta::new(TenantKey::new("tenant"));
+        let mut cancel = std::pin::pin!(router.cancel_response(None, &tenant, "one"));
+        assert!(futures_util::poll!(&mut cancel).is_pending());
+        rejoin(registry, worker.url());
+        assert_eq!(gate.state(), Drained);
+        assert!(worker.http_client_handle_if_initialized().is_none());
+        assert_eq!(cancel.await.status(), StatusCode::NOT_FOUND);
+        assert!(worker.http_client_handle_if_initialized().is_none());
+        for (url, hits) in &peers {
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                usize::from(url != worker.url()),
+                "{url}"
+            );
+        }
+
+        let fresh = router.cancel_response(None, &tenant, "two").await;
+        assert_eq!(fresh.status(), StatusCode::NOT_FOUND);
+        for (url, hits) in peers {
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1 + usize::from(url != worker.url()),
+                "{url}"
+            );
+        }
+    })
+    .await
+    .expect("both fan-outs finish");
 }
 
 #[tokio::test]
@@ -263,7 +323,6 @@ async fn issue_9777_raw_route_refuses_a_fenced_pick_without_reading_the_upload()
     .await;
     let response = response.unwrap_or_else(|_| panic!("unexpected buffering: {heard:?}, {rows:?}"));
     assert_terminal_fence(&response, &rows, "generate");
-    assert!(!is_retryable_response(&response));
     assert_eq!(polls.load(Ordering::SeqCst), 0);
     assert_eq!(arrivals.load(Ordering::SeqCst), 0);
     assert_eq!(worker.load(), 0);
@@ -344,11 +403,13 @@ async fn issue_9777_multipart_fence_only_counts_a_terminal_router_error_or_the_r
         assert_one(&rows, UPSTREAM, status.as_str());
         let completed = if status.is_success() {
             assert_one(&rows, DURATIONS, "transcriptions");
+            assert!(holds::rows_of(&rows, EXHAUSTED).is_empty());
             assert!(holds::rows_of(&rows, ROUTER_ERRORS).is_empty());
             assert!(holds::rows_of(&rows, WORKER_ERRORS).is_empty());
             "completed Ok 200"
         } else {
             assert_one(&rows, ROUTER_ERRORS, "transcriptions");
+            assert_one(&rows, EXHAUSTED, "regular");
             assert_one(&rows, WORKER_ERRORS, "regular");
             assert!(holds::rows_of(&rows, DURATIONS).is_empty());
             let payload = answer.into_body().collect().await.unwrap().to_bytes();

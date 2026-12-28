@@ -9,6 +9,7 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use openai_protocol::model_card::ModelCard;
 use smg_grpc_client::h2::{self, server::SendResponse, RecvStream, SendStream};
 use smg_worker::{
+    health::circuit_breaker::CircuitBreakerConfig,
     http_dispatch::{
         HttpDispatchGate,
         HttpDrainState::{Drained, Stopped},
@@ -26,6 +27,9 @@ use crate::{
     server::http_client_builder,
     tenant::TenantKey,
 };
+
+#[path = "bodyless.rs"]
+mod bodyless;
 
 const LIMIT: Duration = Duration::from_secs(10);
 const CHAT: &str = "/v1/chat/completions";
@@ -205,6 +209,22 @@ enum End {
     ReadError,
 }
 
+// Hyper returns credit only when the gateway polls the partial response body.
+async fn read_window(
+    upstream: &mut SendStream<Bytes>,
+    response: &mut (impl Future<Output = Response> + Unpin),
+) {
+    let mut prefix = vec![b' '; WINDOW];
+    prefix[0] = b'{';
+    upstream.send_data(Bytes::from(prefix), false).unwrap();
+    upstream.reserve_capacity(1);
+    tokio::select! {
+        capacity = poll_fn(|cx| upstream.poll_capacity(cx)) => assert!(capacity.unwrap().unwrap() > 0),
+        early = &mut *response => panic!("partial body returned {}", early.status()),
+    }
+    assert!(poll!(&mut *response).is_pending());
+}
+
 async fn buffered(
     a: &mut Peer,
     app: &axum::Router,
@@ -220,17 +240,7 @@ async fn buffered(
         .body(())
         .unwrap();
     let mut upstream = reply.send_response(head, false).unwrap();
-    // Consume all stream credit. Hyper returns credit only when the gateway polls the
-    // partial body. Do not send the closing brace until the read has actually started.
-    let mut prefix = vec![b' '; WINDOW];
-    prefix[0] = b'{';
-    upstream.send_data(Bytes::from(prefix), false).unwrap();
-    upstream.reserve_capacity(1);
-    tokio::select! {
-        capacity = poll_fn(|cx|upstream.poll_capacity(cx)) => assert!(capacity.unwrap().unwrap() > 0),
-        early = &mut response => panic!("partial body returned {}", early.status()),
-    }
-    assert!(poll!(&mut response).is_pending());
+    read_window(&mut upstream, &mut response).await;
     assert_eq!(gate.state(), Stopped, "reading a partial worker response");
     match end {
         End::Cancel => {
@@ -466,8 +476,10 @@ async fn issue_9777_fenced_handback_retries_on_b_and_counts_only_its_real_answer
             assert!(holds::rows_of(&rows, "smg_router_upstream_send_retries_total{").is_empty());
             if status.is_success() {
                 assert!(holds::rows_of(&rows, WORKER_ERRORS).is_empty());
+                assert!(holds::rows_of(&rows, EXHAUSTED).is_empty());
             } else {
                 assert_one(&rows, WORKER_ERRORS, "regular");
+                assert_one(&rows, EXHAUSTED, "regular");
             }
             assert_eq!(
                 *heard.lock().unwrap(),
@@ -495,7 +507,14 @@ async fn issue_9777_fenced_handback_retries_on_b_and_counts_only_its_real_answer
 async fn issue_9777_typed_fenced_booking_is_released_without_a_worker_verdict() {
     timeout(LIMIT, async {
         let mut peer = Peer::listen("m").await;
-        let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![peer.worker()]);
+        let candidate = peer
+            .builder()
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build();
+        let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![candidate]);
         router.retry_config.max_retries = 1;
         let (policies, heard) = hearing_session_engine();
         router.policy_registry = Arc::new(policies);
@@ -520,11 +539,14 @@ async fn issue_9777_typed_fenced_booking_is_released_without_a_worker_verdict() 
         assert_eq!(peer.arrivals.load(Ordering::SeqCst), 0);
         assert_eq!(worker.load(), 0);
         assert_eq!(*heard.lock().unwrap(), ["issued", "released Abandoned"]);
+        assert!(worker.circuit_breaker_can_execute());
+        assert!(!is_retryable_response(&response));
         for family in [
             WORKER_REQUESTS,
             BREAKER,
             WORKER_ERRORS,
             UPSTREAM,
+            EXHAUSTED,
             "smg_router_upstream_send_retries_total{",
         ] {
             assert!(
@@ -646,11 +668,16 @@ async fn issue_9777_typed_resend_keeps_the_original_validated_client() {
 async fn issue_9777_typed_connection_failure_counts_one_dispatch_and_no_response_owner() {
     let refused = RefusedAddress::reserve();
     let url = format!("http://{}", refused.addr());
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
-        1 << 20,
-        vec![holds::worker_of(&url, "m")],
-    );
+    let worker = BasicWorkerBuilder::new(&url)
+        .worker_type(WorkerType::Regular)
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        })
+        .build();
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![worker]);
     router.retry_config.max_retries = 1;
     let heard = hearing_engine_on(&router.policy_registry);
     let selected = router.select_first_worker(None).unwrap();
@@ -679,6 +706,7 @@ async fn issue_9777_typed_connection_failure_counts_one_dispatch_and_no_response
         *heard.lock().unwrap(),
         ["issued", "dispatched Single", "completed ConnectFailed 502"]
     );
+    assert!(!selected.target().circuit_breaker_can_execute());
     router.worker_registry.remove_by_url(&url).unwrap();
     assert_eq!(tracker.len(), 1, "the local error is still at the edge");
     assert_eq!(

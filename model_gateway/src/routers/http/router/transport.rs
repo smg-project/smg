@@ -23,17 +23,21 @@ use http_body_util::Full;
 use reqwest::{multipart::Form, RequestBuilder};
 use smg_worker::{
     http_dispatch::{HttpDispatchHandoff, HttpDispatchPermit},
-    identity::basic::WorkerLoadGuard,
+    identity::{
+        basic::{Worker, WorkerLoadGuard},
+        endpoint::Endpoint,
+    },
     metrics::writers::Metrics as WorkerMetrics,
 };
 use tracing::error;
 
 use super::{
     binding::Fenced, buffer_transcription_response, convert_reqwest_error, header_utils,
-    mark_non_retryable, placement, relay_transcription_stream, retry_after_error, untraced,
-    worker_reply, CountAtSend, GuardedStream, HttpSelection, InferencePoolScope, Outbound,
-    RelaySource, Router, StreamProgress, StreamRelayMode, TranscriptionAttempt,
-    DATA_PARALLEL_RANK_HEADER, ROUTED_DP_RANK_OVERRIDE_HEADER,
+    mark_non_retryable, placement, relay_transcription_stream, retry_after_error,
+    send_with_stale_conn_retry, untraced, worker_reply, CancelTarget, CountAtSend, GuardedStream,
+    HttpSelection, InferencePoolScope, Outbound, RelaySource, Router, SimpleRequest,
+    StreamProgress, StreamRelayMode, TranscriptionAttempt, DATA_PARALLEL_RANK_HEADER,
+    ROUTED_DP_RANK_OVERRIDE_HEADER,
 };
 use crate::{
     middleware::edge_body::BodyDuties,
@@ -43,6 +47,104 @@ use crate::{
         http::{request_stream::CappedBodyStream, stream_failure::cause},
     },
 };
+
+impl HttpSelection<Arc<dyn Worker>> {
+    pub(super) async fn proxy_get(
+        &self,
+        router: &Router,
+        endpoint: &str,
+        scope: Option<&InferencePoolScope>,
+        headers: Vec<(String, String)>,
+    ) -> Response {
+        let handoff = match self.reserve() {
+            Ok(handoff) => handoff,
+            Err(fenced) => return fenced.response(),
+        };
+        let worker = self.target();
+        let outbound = match router.outbound_for(worker.as_ref(), &format!("/{endpoint}"), scope) {
+            Ok(outbound) => outbound,
+            Err(response) => return response,
+        };
+        let mut builder = outbound.client().get(outbound.url());
+        // These public routes must never authenticate an anonymous caller with the worker key.
+        for (name, value) in headers {
+            if header_utils::should_forward_request_header(&name) {
+                builder = builder.header(name, value);
+            }
+        }
+        match execute_bodyless(self, handoff, builder).await {
+            Ok(head) => {
+                head.buffer_simple(router.max_payload_size, Some(worker.url()))
+                    .await
+            }
+            Err(e) => {
+                error!(
+                    worker = Endpoint::redacted_str(worker.url()),
+                    endpoint,
+                    "Failed to proxy GET request: {}",
+                    cause(&e)
+                );
+                convert_reqwest_error(e)
+            }
+        }
+    }
+}
+
+pub(super) enum BranchError {
+    Fenced(Fenced),
+    Failed(Response),
+}
+
+impl CancelTarget {
+    pub(super) async fn send_simple(
+        &self,
+        router: &Router,
+        request: &SimpleRequest<'_>,
+        scope: Option<&InferencePoolScope>,
+        endpoint: &str,
+    ) -> Result<RegularUpstream, BranchError> {
+        let worker = self.worker().as_ref();
+        let prepare = || {
+            let outbound = router.outbound_for(worker, &request.route, scope)?;
+            request.build(&outbound, worker)
+        };
+        let result = match self {
+            Self::Regular(selection) => {
+                let handoff = selection.reserve().map_err(BranchError::Fenced)?;
+                let builder = prepare().map_err(BranchError::Failed)?;
+                execute_bodyless(selection, handoff, builder).await
+            }
+            Self::Decode(_) => {
+                let builder = prepare().map_err(BranchError::Failed)?;
+                send_with_stale_conn_retry(builder)
+                    .await
+                    .map(|response| RegularUpstream {
+                        response,
+                        drain: None,
+                    })
+            }
+        };
+        result.map_err(|e| {
+            error!(
+                worker = Endpoint::redacted_str(worker.url()),
+                endpoint,
+                "Failed to send request: {}",
+                cause(&e)
+            );
+            BranchError::Failed(convert_reqwest_error(e))
+        })
+    }
+}
+
+async fn execute_bodyless(
+    selection: &HttpSelection<Arc<dyn Worker>>,
+    handoff: Option<HttpDispatchHandoff>,
+    builder: RequestBuilder,
+) -> Result<RegularUpstream, reqwest::Error> {
+    let replay = builder.try_clone();
+    let first = Reserved::build(builder, handoff)?;
+    execute_retryable(first, || reserve_head(replay?, selection)).await
+}
 
 pub(super) struct Admitted<'a> {
     selection: &'a HttpSelection<placement::Placed>,
@@ -239,6 +341,31 @@ impl RegularUpstream {
     }
     pub(super) fn headers(&self) -> &HeaderMap {
         self.response.headers()
+    }
+
+    pub(super) async fn buffer_simple(self, limit: usize, worker_url: Option<&str>) -> Response {
+        let Self { response, drain } = self;
+        let status = response.status();
+        let headers = header_utils::preserve_response_headers(response.headers());
+        let response_url;
+        let url = match worker_url {
+            Some(url) => url,
+            None => {
+                response_url = response.url().clone();
+                response_url.as_str()
+            }
+        };
+        let answer =
+            match Router::read_worker_body_capped(response.bytes_stream(), limit, url).await {
+                Ok(bytes) => {
+                    let mut answer = Response::new(Body::from(bytes));
+                    *answer.status_mut() = status;
+                    *answer.headers_mut() = headers;
+                    answer
+                }
+                Err(refusal) => refusal,
+            };
+        at_edge(answer, drain)
     }
 
     pub(super) async fn forward(

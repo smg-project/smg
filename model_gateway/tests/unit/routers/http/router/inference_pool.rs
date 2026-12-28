@@ -450,7 +450,8 @@ async fn a_cancel_asks_each_http_regular_and_decode_worker_and_no_other() {
     ));
     let unscoped = TenantRequestMeta::new(TenantKey::new("tenant-a"));
 
-    for (round, meta) in [unscoped, meta_with_scope(scope)].iter().enumerate() {
+    let scoped = meta_with_scope(scope);
+    for (round, meta) in [&unscoped, &scoped].into_iter().enumerate() {
         let resp = router.cancel_response(None, meta, "resp-123").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let asked = round + 1;
@@ -468,6 +469,25 @@ async fn a_cancel_asks_each_http_regular_and_decode_worker_and_no_other() {
             "round {round}: regular a, regular b, prefill, decode, gRPC regular, ZMQ regular"
         );
     }
+
+    for url in [&url_a, &url_b] {
+        let id = router.worker_registry.get_id_by_url(url).unwrap();
+        router
+            .worker_registry
+            .transition_status(&id, smg_worker::worker::WorkerStatus::Draining)
+            .unwrap();
+    }
+    let resp = router.cancel_response(None, &scoped, "resp-123").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let hits = [
+        hits_a,
+        hits_b,
+        hits_prefill,
+        hits_decode,
+        hits_grpc,
+        hits_zmq,
+    ];
+    assert_eq!(hits.map(|h| h.load(Ordering::SeqCst)), [2, 2, 0, 3, 0, 0]);
 }
 
 #[tokio::test]
