@@ -12,6 +12,7 @@ use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
     identity::running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
+    labels::{accepts_media_refs, runs_gateway_pipeline, worker_language_model_only},
     pd::pairing::{PdPairing, PdPairingMode},
     realtime::RealtimeOperation,
     runtime::PoolRoutingSummary,
@@ -492,6 +493,35 @@ pub struct RealtimePoolSummary {
     pub has_wildcard_http_realtime: bool,
 }
 
+/// Static per-worker facts captured during snapshot publication, aligned with
+/// [`NativeRealtimeView::workers`], so downstream `PublishedList` wrappers need not re-read workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeRealtimeWorkerFacts {
+    pub runtime_type: RuntimeType,
+    pub connection_mode: ConnectionMode,
+    pub vision: bool,
+    pub references: bool,
+    pub host_pipeline: bool,
+}
+
+impl NativeRealtimeWorkerFacts {
+    fn of(worker: &dyn Worker) -> Self {
+        let runtime_type = worker.metadata().spec.runtime_type;
+        let connection_mode = *worker.connection_mode();
+        let decode = *worker.worker_type() == WorkerType::Decode;
+        let held_to_no_word = decode && !runtime_type.decode_held_to_vision();
+        let unstated = decode && !runtime_type.is_specified();
+        let vision = !unstated && (held_to_no_word || !worker_language_model_only(worker));
+        Self {
+            runtime_type,
+            connection_mode,
+            vision,
+            references: accepts_media_refs(worker),
+            host_pipeline: runs_gateway_pipeline(worker),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct NativeListenerMeta {
     max_sessions: u32,
@@ -503,6 +533,7 @@ struct NativeListenerMeta {
 #[derive(Clone, Debug)]
 struct NativeRealtimeIndex {
     workers: Workers,
+    worker_facts: Box<[NativeRealtimeWorkerFacts]>,
     summary: Option<Arc<PoolRoutingSummary>>,
     member_index: Option<Arc<PoolMemberIndex>>,
     operations_mask: u32,
@@ -565,6 +596,13 @@ impl<'a> NativeRealtimeView<'a> {
         &self.0.workers
     }
 
+    /// Static per-worker facts aligned 1:1 with [`Self::workers`] on indexed views (O(1)).
+    #[inline]
+    #[must_use]
+    pub fn worker_facts(self) -> &'a [NativeRealtimeWorkerFacts] {
+        &self.0.worker_facts
+    }
+
     /// URL-fingerprint member index covering [`Self::workers`].
     #[must_use]
     pub fn member_index(self) -> Option<&'a PoolMemberIndex> {
@@ -625,6 +663,7 @@ impl Default for NativeRealtimeIndex {
     fn default() -> Self {
         Self {
             workers: Arc::from([]),
+            worker_facts: Box::default(),
             summary: None,
             member_index: None,
             operations_mask: 0,
@@ -907,6 +946,11 @@ impl RoutingSnapshot {
                             .zip(target.workers.iter())
                             .all(|(a, b)| Arc::ptr_eq(a, b)));
                 if indexed {
+                    target.worker_facts = target
+                        .workers
+                        .iter()
+                        .map(|w| NativeRealtimeWorkerFacts::of(w.as_ref()))
+                        .collect();
                     target.member_index = if same_as_grpc {
                         grpc_member_index.cloned()
                     } else {

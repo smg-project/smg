@@ -8536,26 +8536,39 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
-    fn entry_needs_hard_retry_digest(&self, entry: &Entry, phase: Phase) -> bool {
+    fn entry_own_needs_hard_retry_digest(&self, entry: &Entry, phase: Phase) -> bool {
         profile_index(&entry.binding, phase)
             .is_some_and(|i| self.profile_needs_hard_retry_digest(usize::from(i)))
             || shadow_index(&entry.binding, phase)
                 .is_some_and(|i| self.profile_needs_hard_retry_digest(usize::from(i)))
-            || entry
-                .canary
-                .as_ref()
-                .is_some_and(|canary| self.profile_needs_hard_retry_digest(canary.at()))
     }
 
-    /// Whether the profile matched on this post-override deciding engine for `(model, phase)` (or
-    /// `find()` when request-matched bindings exist) is a catalog `round-robin` picker applying
-    /// `Healthy` filtering (and thus consuming `HardExclusions::stalled_digest`).
     #[cfg(feature = "in-process")]
-    pub(crate) fn needs_hard_retry_digest_matching(
+    fn entry_needs_hard_retry_digest(
+        &self,
+        entry: &Entry,
+        phase: Phase,
+        facts: &RequestFacts<'_>,
+    ) -> bool {
+        if let Some(canary) = entry.canary.as_ref() {
+            if canary.takes(facts) {
+                return self.profile_needs_hard_retry_digest(canary.at());
+            }
+        }
+        self.entry_own_needs_hard_retry_digest(entry, phase)
+    }
+
+    /// Whether the profile selected on this post-override engine for `(model, phase)` is a catalog
+    /// `round-robin` picker applying `Healthy` filtering (consuming `stalled_digest`). Calls
+    /// `facts` only for ambiguous canaries or request-matched bindings, and `estimate` only when
+    /// an `uncached_tokens` gate can flip the answer (including a single conditional binding).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn needs_hard_retry_digest_for<'a>(
         &self,
         model: &str,
         phase: Phase,
-        find: impl FnOnce() -> Option<u32>,
+        facts: impl FnOnce() -> RequestFacts<'a>,
+        estimate: impl FnOnce(&RequestFacts<'a>) -> u32,
     ) -> bool {
         if !self.turns_a_set {
             return false;
@@ -8564,13 +8577,59 @@ impl Engine {
             return (0..self.set_turns.len()).any(|at| self.profile_needs_hard_retry_digest(at));
         }
         match self.binding_position(model, phase) {
-            Some(at) => self
-                .bindings
-                .get(at as usize)
-                .is_some_and(|entry| self.entry_needs_hard_retry_digest(entry, phase)),
-            None if self.matches_requests() => find()
-                .and_then(|at| self.bindings.get(at as usize))
-                .is_some_and(|entry| self.entry_needs_hard_retry_digest(entry, phase)),
+            Some(at) => {
+                let Some(entry) = self.bindings.get(at as usize) else {
+                    return false;
+                };
+                let own = self.entry_own_needs_hard_retry_digest(entry, phase);
+                let Some(canary) = entry.canary.as_ref() else {
+                    return own;
+                };
+                let canary_needs = self.profile_needs_hard_retry_digest(canary.at());
+                if own == canary_needs {
+                    return own;
+                }
+                let req = facts();
+                if canary.takes(&req) {
+                    canary_needs
+                } else {
+                    own
+                }
+            }
+            None if self.matches_requests() => {
+                let mut req = facts();
+                if self.matches_by_estimate() {
+                    let size = req.prompt_size();
+                    let (mut any_needs, mut any_not, mut any_gate, mut last_uncond) =
+                        (false, false, false, false);
+                    for at in self.estimate_takers(&req, phase) {
+                        let gated = self.binding_has_uncached_gate(at, size);
+                        any_gate |= gated;
+                        last_uncond = !gated;
+                        let needs = self
+                            .bindings
+                            .get(at)
+                            .is_some_and(|e| self.entry_needs_hard_retry_digest(e, phase, &req));
+                        any_needs |= needs;
+                        any_not |= !needs;
+                    }
+                    if !last_uncond {
+                        any_not = true;
+                    }
+                    if !any_needs {
+                        return false;
+                    }
+                    if !any_not {
+                        return true;
+                    }
+                    if any_gate {
+                        req.held_tokens = estimate(&req);
+                    }
+                }
+                self.binding_position_of(&req, phase)
+                    .and_then(|at| self.bindings.get(at as usize))
+                    .is_some_and(|entry| self.entry_needs_hard_retry_digest(entry, phase, &req))
+            }
             None => false,
         }
     }

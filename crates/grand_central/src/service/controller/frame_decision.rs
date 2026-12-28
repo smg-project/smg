@@ -387,39 +387,55 @@ fn decide_at(
             let list = (reach, records);
             let has_native_exclusions = frame.native_realtime()
                 && (!frame.tried().is_empty() || !frame.tried_engines().is_empty());
-            let needs_digest = has_native_exclusions
-                && spec
-                    .engine()
-                    .needs_hard_retry_digest_matching(model, phase, || {
-                        let mut facts = frame.facts(&read, 0, 0);
-                        if spec.engine().matches_by_estimate()
-                            && spec.engine().estimates_binding(&facts, phase)
-                        {
-                            let asker = taken.asker();
-                            let held = *already_estimated.get_or_insert_with(|| {
-                                estimate_held(front, members, (frame, &read, depth), &asker, now)
-                            });
-                            facts.held_tokens = held;
-                        } else if let Some(held) = already_estimated {
-                            facts.held_tokens = held;
-                        }
-                        spec.engine().binding_position_of(&facts, phase)
-                    });
-            let track_stalled = if needs_digest {
-                let place_engines = records.place_engines();
-                if !frame.tried_engines().is_empty() && !place_engines.is_empty() {
-                    Some(StalledTrack::ByEngine {
-                        place_engines,
-                        by_engine: stalled_by_engine,
-                    })
-                } else {
-                    Some(StalledTrack::TotalOnly)
-                }
-            } else {
-                None
-            };
+            let named_honored = frame
+                .named_worker()
+                .filter(|_| held_alone(spec, frame, &read, phase));
             let (projected, stalled_digest) =
-                taken_of_digest(places, joins, leaving, list, asking, vetoes, track_stalled);
+                taken_of_digest(places, joins, leaving, list, asking, vetoes, || {
+                    if !has_native_exclusions {
+                        return None;
+                    }
+                    let initial_estimated = already_estimated;
+                    let needs_digest = spec.engine().needs_hard_retry_digest_for(
+                        model,
+                        phase,
+                        || {
+                            let mut facts = frame.facts(&read, 0, 0);
+                            if let Some(held) = initial_estimated {
+                                facts.held_tokens = held;
+                            }
+                            facts
+                        },
+                        |_| {
+                            if named_honored.is_some() {
+                                already_estimated.unwrap_or(0)
+                            } else {
+                                let asker = taken.asker();
+                                *already_estimated.get_or_insert_with(|| {
+                                    estimate_held(
+                                        front,
+                                        members,
+                                        (frame, &read, depth),
+                                        &asker,
+                                        now,
+                                    )
+                                })
+                            }
+                        },
+                    );
+                    if !needs_digest {
+                        return None;
+                    }
+                    let place_engines = records.place_engines();
+                    if !frame.tried_engines().is_empty() && !place_engines.is_empty() {
+                        Some(StalledTrack::ByEngine {
+                            place_engines,
+                            by_engine: stalled_by_engine,
+                        })
+                    } else {
+                        Some(StalledTrack::TotalOnly)
+                    }
+                });
             let decided = match projected {
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
@@ -465,8 +481,7 @@ fn decide_at(
                     let front = front
                         .for_ticket(asker.ticket, asker.gateway)
                         .for_list_revision(list_rev);
-                    let stated = frame.named_worker();
-                    match stated.filter(|_| held_alone(spec, frame, &read, phase)) {
+                    match named_honored {
                         None => {
                             let maker = maker.naming_entry(depth, spec.block_size());
                             if spec.engine().decides_apart() {
@@ -786,25 +801,25 @@ fn taken_of<'a>(
         (reach, records),
         asking,
         (vetoes, of, now),
-        None,
+        || None,
     )
     .0
 }
 
 #[inline(always)]
-fn taken_of_digest<'a>(
+fn taken_of_digest<'a, 'b>(
     places: &'a mut GatewayPlaces,
     joins: &mut Joins,
     leaving: Option<Leaving<'_>>,
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
-    track_stalled: Option<StalledTrack<'_>>,
+    track_stalled: impl FnOnce() -> Option<StalledTrack<'b>>,
 ) -> (Taken<'a>, Option<StalledDigest>) {
     debug_assert_eq!(reach.worker_count(), records.len(), "one list");
     let ids = records.by_id();
     match leaving {
-        None => places.taken_under_digest(
+        None => places.taken_under_digest_with(
             joins,
             reach,
             asking,
@@ -963,13 +978,13 @@ fn resolve_native_exclusions<'a>(
 /// let go; a decider loads its world, then reads in [`leaving_then_generation`]'s order.
 #[cold]
 #[inline(never)]
-fn taken_of_members<'a>(
+fn taken_of_members<'a, 'b>(
     places: &'a mut GatewayPlaces,
     (store, world): Leaving<'_>,
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
-    track_stalled: Option<StalledTrack<'_>>,
+    track_stalled: impl FnOnce() -> Option<StalledTrack<'b>>,
 ) -> (Taken<'a>, Option<StalledDigest>) {
     let member = |id| world.lists(id) || store.lists(id);
     let vetoes = vetoes.inspect(|veto| {
@@ -980,7 +995,7 @@ fn taken_of_members<'a>(
     // The places of the workers that are no member. The ids go by place: the places rise.
     let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
     let hold = left.map(|(place, _)| StandingVeto { place, held: true });
-    places.taken_digest(reach, asking, vetoes.chain(hold), track_stalled)
+    places.taken_digest_with(reach, asking, vetoes.chain(hold), track_stalled)
 }
 
 /// A request made with no keys (`keyed` false) books under no session, and its lease counts for

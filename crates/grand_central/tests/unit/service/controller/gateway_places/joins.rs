@@ -1,4 +1,4 @@
-use std::{ptr, sync::Weak};
+use std::{cell::Cell, ptr, sync::Weak};
 
 use smg_worker::{registry::Generation, test_support::ready_worker};
 
@@ -6,7 +6,7 @@ use super::{
     super::{Hold, Join, Joins, Listed, Most, Named, JOINS},
     *,
 };
-use crate::store::StoreSnapshot;
+use crate::{engine::Identity, service::controller::Controller, store::StoreSnapshot};
 
 fn fleet(count: usize) -> (MemoryStore, Vec<WorkerId>) {
     let store = MemoryStore::new();
@@ -196,10 +196,10 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
     };
     assert!(!validate("power_of_two")
         .engine()
-        .needs_hard_retry_digest_matching(MODEL, Phase::Single, || None));
+        .needs_hard_retry_digest_for(MODEL, Phase::Single, RequestFacts::default, |_| 0,));
     assert!(validate("round_robin")
         .engine()
-        .needs_hard_retry_digest_matching(MODEL, Phase::Single, || None));
+        .needs_hard_retry_digest_for(MODEL, Phase::Single, RequestFacts::default, |_| 0,));
     let no_healthy: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["not-tried"],"pick":"round-robin"}},
@@ -209,7 +209,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
     assert!(!AppliedSpec::validate(&no_healthy)
         .expect("valid")
         .engine()
-        .needs_hard_retry_digest_matching(MODEL, Phase::Single, || None));
+        .needs_hard_retry_digest_for(MODEL, Phase::Single, RequestFacts::default, |_| 0));
 
     // A power-of-two binding with `override: allowed` beside an unused round-robin profile does
     // not need the digest on its base deciding engine (overrides swap to a named document first).
@@ -226,7 +226,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
     assert!(!AppliedSpec::validate_in(&mixed, &catalog, &[])
         .expect("valid")
         .engine()
-        .needs_hard_retry_digest_matching(MODEL, Phase::Single, || None));
+        .needs_hard_retry_digest_for(MODEL, Phase::Single, RequestFacts::default, |_| 0));
 
     // Conditional request-matched bindings evaluate only the matched binding, not every taker.
     let conditional: PolicySpec = serde_json::from_str(
@@ -255,16 +255,119 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
         prompt_tokens: 10,
         ..RequestFacts::default()
     };
-    assert!(
-        cond_engine.needs_hard_retry_digest_matching(MODEL, Phase::Single, || {
-            cond_engine.binding_position_of(&rr_facts, Phase::Single)
-        })
+    assert!(cond_engine.needs_hard_retry_digest_for(MODEL, Phase::Single, || rr_facts, |_| 0));
+    assert!(!cond_engine.needs_hard_retry_digest_for(MODEL, Phase::Single, || p2c_facts, |_| 0));
+
+    // Single conditional `uncached_tokens` binding (no fallback) still calls `estimate` when its
+    // profile needs a digest, and skips `estimate` when it does not.
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let single_rr: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"max_block_hashes":512},
+        "profiles":{"rr":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*","uncached_tokens":{"min":6144}},"profile":"rr"}]}"#,
+    )
+    .expect("valid single conditional rr spec");
+    let single_rr_engine = AppliedSpec::validate_in(&single_rr, &served, &[]).expect("valid");
+    let long = RequestFacts {
+        model: MODEL,
+        prompt_tokens: 8192,
+        ..RequestFacts::default()
+    };
+    let calls = Cell::new(0_usize);
+    assert!(!single_rr_engine.engine().needs_hard_retry_digest_for(
+        MODEL,
+        Phase::Single,
+        || long,
+        |_| {
+            calls.set(calls.get() + 1);
+            4096
+        },
+    ));
+    assert_eq!(calls.get(), 1);
+    assert!(single_rr_engine.engine().needs_hard_retry_digest_for(
+        MODEL,
+        Phase::Single,
+        || long,
+        |_| {
+            calls.set(calls.get() + 1);
+            1000
+        },
+    ));
+    assert_eq!(calls.get(), 2);
+
+    let single_p2c: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"max_block_hashes":512},
+        "profiles":{"p2c":{"filter":["healthy"],"score":["least-requests"],"pick":"power-of-two"}},
+        "bindings":[{"match":{"model":"*","uncached_tokens":{"min":6144}},"profile":"p2c"}]}"#,
+    )
+    .expect("valid single conditional p2c spec");
+    assert!(!AppliedSpec::validate_in(&single_p2c, &served, &[])
+        .expect("valid")
+        .engine()
+        .needs_hard_retry_digest_for(
+            MODEL,
+            Phase::Single,
+            || long,
+            |_| {
+                panic!("estimate must not run when no candidate binding needs a digest");
+            }
+        ));
+
+    // An untaken round-robin canary on a power-of-two binding does not request a digest.
+    let canary_spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "tenants":{"acme":{}},
+        "profiles":{
+            "p2c":{"filter":["healthy"],"score":["least-requests"],"pick":"power-of-two"},
+            "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[{"match":{"model":"*"},"profile":"p2c",
+            "canary":{"profile":"rr","tenants":["acme"]}}]}"#,
+    )
+    .expect("valid canary spec");
+    let canary_applied = AppliedSpec::validate_in(&canary_spec, &served, &[]).expect("valid");
+    let other = RequestFacts {
+        model: MODEL,
+        tenant: Identity::plain("other"),
+        ..RequestFacts::default()
+    };
+    let acme = RequestFacts {
+        model: MODEL,
+        tenant: Identity::plain("acme"),
+        ..RequestFacts::default()
+    };
+    assert!(!canary_applied.engine().needs_hard_retry_digest_for(
+        MODEL,
+        Phase::Single,
+        || other,
+        |_| 0
+    ));
+    assert!(canary_applied.engine().needs_hard_retry_digest_for(
+        MODEL,
+        Phase::Single,
+        || acme,
+        |_| 0
+    ));
+
+    // Lazy tracking does not invoke `make_track` when reach projection empties the pool.
+    let empty_ask = Asking {
+        gateway: ASKER,
+        wires: None,
+        subset: Some(0),
+    };
+    let (proj, digest) = buffers.taken_under_digest_with(
+        &mut table,
+        &list.reach,
+        empty_ask,
+        world.gateway_vetoes(ASKER),
+        list.listed(),
+        base,
+        || panic!("make_track must not run when reach projection empties candidates"),
     );
-    assert!(
-        !cond_engine.needs_hard_retry_digest_matching(MODEL, Phase::Single, || {
-            cond_engine.binding_position_of(&p2c_facts, Phase::Single)
-        })
-    );
+    assert!(matches!(proj, Taken::Emptied(_)));
+    assert_eq!(digest, None);
 }
 
 fn asked(

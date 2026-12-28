@@ -3093,87 +3093,78 @@ impl GatewayRealtimePlacer {
                 break prev;
             }
             // Fallback only when a non-BasicWorker, untracked stale state, unprobeable breaker,
-            // custom filter, or rapid churn occurs; skip `supports_dp_rank` revalidation when
-            // `fast_filter` matches.
+            // custom filter, or rapid churn occurs; runs at most once per setup call.
             let summary = view.summary_arc();
-            break loop {
-                let before_seq = summary
-                    .and_then(|s| s.try_snapshot_with_sequence())
-                    .map(|(_, seq)| seq);
-                let Some(stats) = classify_native_pool_slow(
-                    view,
-                    model_id,
-                    (!fast_filter).then_some(filter),
-                    allow_vetoed_slow,
-                    caller_excluded,
-                    local,
-                    &self.tracker,
-                ) else {
-                    return Ok(PoolAction::Proceed);
-                };
-                if !probed_due {
-                    probed_due = true;
-                    if let Some(summary) = summary {
-                        match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
-                            BreakerProbeOutcome::Drained => {
-                                last_summary_snap = None;
-                                if fast_filter && !revalidated_fast {
-                                    revalidated_fast = true;
-                                    continue 'classify;
-                                }
-                                continue;
-                            }
-                            BreakerProbeOutcome::InProgress => {
-                                saw_probe_in_progress = true;
-                                last_summary_snap = None;
-                                if before_seq.is_some_and(|seq| !summary.sequence_unchanged(seq)) {
-                                    if fast_filter && !revalidated_fast {
-                                        revalidated_fast = true;
-                                        continue 'classify;
-                                    }
-                                    continue;
-                                }
-                                if before_seq.is_none() && fast_filter && !revalidated_fast {
-                                    revalidated_fast = true;
-                                    cached_slow = Some(stats);
-                                    continue 'classify;
-                                }
-                                break stats;
-                            }
-                            BreakerProbeOutcome::NoneDue
-                                if before_seq
-                                    .is_some_and(|seq| !summary.sequence_unchanged(seq)) =>
-                            {
-                                last_summary_snap = None;
-                                if fast_filter && !revalidated_fast {
-                                    revalidated_fast = true;
-                                    continue 'classify;
-                                }
-                                continue;
-                            }
-                            BreakerProbeOutcome::NoneDue
-                                if before_seq.is_none() && fast_filter && !revalidated_fast =>
-                            {
-                                revalidated_fast = true;
-                                last_summary_snap = None;
-                                cached_slow = Some(stats);
-                                continue 'classify;
-                            }
-                            _ => {}
-                        }
-                    }
-                } else if fast_filter
-                    && !revalidated_fast
-                    && before_seq
-                        .is_some_and(|seq| summary.is_some_and(|s| !s.sequence_unchanged(seq)))
-                {
-                    revalidated_fast = true;
-                    last_summary_snap = None;
-                    cached_slow = Some(stats);
-                    continue 'classify;
-                }
-                break stats;
+            let before_seq = summary
+                .and_then(|s| s.try_snapshot_with_sequence())
+                .map(|(_, seq)| seq);
+            let unvalidated = (!fast_filter).then_some(filter);
+            let Some(mut stats) = classify_native_pool_slow(
+                view,
+                model_id,
+                unvalidated,
+                allow_vetoed_slow,
+                caller_excluded,
+                local,
+                &self.tracker,
+            ) else {
+                return Ok(PoolAction::Proceed);
             };
+            if !probed_due {
+                probed_due = true;
+                if let Some(summary) = summary {
+                    let mut transitioned = Vec::new();
+                    let outcome = summary
+                        .probe_due_breakers_reporting(MAX_SYNC_BREAKER_PROBES, &mut transitioned);
+                    if !transitioned.is_empty() {
+                        let Some(delta) = classify_native_workers_slow(
+                            &transitioned,
+                            view,
+                            model_id,
+                            unvalidated,
+                            allow_vetoed_slow,
+                            caller_excluded,
+                            local,
+                            &self.tracker,
+                        ) else {
+                            return Ok(PoolAction::Proceed);
+                        };
+                        stats.merge_routable_max(delta);
+                    }
+                    let changed_or_unknown =
+                        before_seq.is_none_or(|seq| !summary.sequence_unchanged(seq));
+                    let retry_fast = match outcome {
+                        BreakerProbeOutcome::Drained => true,
+                        BreakerProbeOutcome::InProgress => {
+                            saw_probe_in_progress = true;
+                            changed_or_unknown
+                        }
+                        BreakerProbeOutcome::NoneDue => changed_or_unknown,
+                        _ => false,
+                    };
+                    if matches!(
+                        outcome,
+                        BreakerProbeOutcome::Drained | BreakerProbeOutcome::InProgress
+                    ) || (matches!(outcome, BreakerProbeOutcome::NoneDue) && changed_or_unknown)
+                    {
+                        last_summary_snap = None;
+                    }
+                    if retry_fast && fast_filter && !revalidated_fast {
+                        revalidated_fast = true;
+                        cached_slow = Some(stats);
+                        continue 'classify;
+                    }
+                }
+            } else if fast_filter
+                && !revalidated_fast
+                && before_seq.is_some_and(|seq| summary.is_some_and(|s| !s.sequence_unchanged(seq)))
+            {
+                revalidated_fast = true;
+                last_summary_snap = None;
+                cached_slow = Some(stats);
+                continue 'classify;
+            }
+            break stats;
         };
         let may_be_overloaded = stats.eligible_overloaded > 0
             || last_summary_snap
@@ -4191,6 +4182,37 @@ fn compute_native_ask_wait(configured: Duration, remaining: Option<Duration>) ->
     }
 }
 
+impl NativePoolStats {
+    fn merge_routable_max(&mut self, other: Self) {
+        self.eligible_available = self.eligible_available.max(other.eligible_available);
+        self.eligible_available_unexcluded = self
+            .eligible_available_unexcluded
+            .max(other.eligible_available_unexcluded);
+        self.eligible_overloaded = self.eligible_overloaded.max(other.eligible_overloaded);
+        self.eligible_overloaded_unexcluded = self
+            .eligible_overloaded_unexcluded
+            .max(other.eligible_overloaded_unexcluded);
+        self.eligible_stalled = self.eligible_stalled.max(other.eligible_stalled);
+        self.eligible_stalled_unexcluded = self
+            .eligible_stalled_unexcluded
+            .max(other.eligible_stalled_unexcluded);
+        self.eligible_unexcluded_with_room = self
+            .eligible_unexcluded_with_room
+            .max(other.eligible_unexcluded_with_room);
+        self.eligible_overloaded_unexcluded_with_room = self
+            .eligible_overloaded_unexcluded_with_room
+            .max(other.eligible_overloaded_unexcluded_with_room);
+        self.eligible_stalled_unexcluded_with_room = self
+            .eligible_stalled_unexcluded_with_room
+            .max(other.eligible_stalled_unexcluded_with_room);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SLOW_POOL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Returns `None` immediately upon finding a routable, unexcluded worker with room.
 #[cold]
 #[inline(never)]
@@ -4203,11 +4225,41 @@ fn classify_native_pool_slow(
     local: &LocalExclusions,
     tracker: &RealtimeAdmissionTracker,
 ) -> Option<NativePoolStats> {
+    #[cfg(test)]
+    SLOW_POOL_SCANS.with(|count| count.set(count.get() + 1));
+    classify_native_workers_slow(
+        view.workers(),
+        view,
+        model_id,
+        unvalidated_filter,
+        allow_vetoed,
+        caller_excluded,
+        local,
+        tracker,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared fallback classifier over either the whole view or the bounded probed subset"
+)]
+fn classify_native_workers_slow(
+    workers: &[Arc<dyn Worker>],
+    view: NativeRealtimeView<'_>,
+    model_id: &str,
+    unvalidated_filter: Option<RealtimeRouteFilter>,
+    allow_vetoed: bool,
+    caller_excluded: &[String],
+    local: &LocalExclusions,
+    tracker: &RealtimeAdmissionTracker,
+) -> Option<NativePoolStats> {
     let mut stats = NativePoolStats::default();
     let mut last_full_base: Option<&str> = None;
     let caller_set: Option<HashSet<&str>> =
         (caller_excluded.len() > 8).then(|| caller_excluded.iter().map(String::as_str).collect());
-    for worker in view.workers() {
+    for worker in workers {
         let base = worker.base_url();
         let max_sessions = match unvalidated_filter {
             Some(filter) => {

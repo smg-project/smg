@@ -51,9 +51,12 @@ pub(super) fn preserve_hard<'b, 'a: 'b>(
     slot: &'b mut HardExclusions<'a>,
 ) -> Option<&'b HardExclusions<'a>> {
     let hard = cx.hard_excluded?;
-    if !engine.needs_hard_retry_digest_matching(facts.model, facts.phase, || {
-        engine.binding_position_of(facts, facts.phase)
-    }) {
+    if !engine.needs_hard_retry_digest_for(
+        facts.model,
+        facts.phase,
+        || *facts,
+        |req| req.held_tokens,
+    ) {
         return cx.hard_excluded;
     }
     let digest = hard

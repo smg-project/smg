@@ -6,7 +6,7 @@
 use std::{
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
     },
 };
@@ -32,7 +32,7 @@ use smg_worker::{
         RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL, REALTIME_PROTOCOL_VERSION,
     },
     runtime::StallReason,
-    test_support::no_health_check,
+    test_support::{counting_url_reads, no_health_check},
 };
 use tokio::sync::{oneshot, watch};
 
@@ -41,9 +41,12 @@ use crate::{
     config::types::{PolicyConfig, RouterConfig},
     middleware::request_id::OWN_REQUEST_ID,
     routers::{
-        common::placement::{
-            hold::{engine_under, holding_engine},
-            tests::{engine_on, hearing_engine_on},
+        common::{
+            place_request::stated_facts,
+            placement::{
+                hold::{engine_under, holding_engine},
+                tests::{engine_on, hearing_engine_on},
+            },
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -2503,9 +2506,10 @@ fn probe_cursor_stalled_lift_and_incremental_engine_exclusions() {
 
     // When `native_view` is supplied, use its published per-listener representative (e.g. rank 3
     // when ranks 0..3 are not advertised) in O(1) without probing siblings.
+    let sibling_reads = Arc::new(AtomicUsize::new(0));
     let sparse: Vec<Arc<dyn Worker>> = (0..4_usize)
         .map(|rank| {
-            Arc::new(
+            let built: Arc<dyn Worker> = Arc::new(
                 native_worker("grpc://dp-sparse:50052", 1)
                     .dp_config(rank, 4)
                     .label(
@@ -2513,11 +2517,23 @@ fn probe_cursor_stalled_lift_and_incremental_engine_exclusions() {
                         caps(MODEL, 1, 4, vec![3]),
                     )
                     .build(),
-            ) as Arc<dyn Worker>
+            );
+            if rank < 3 {
+                counting_url_reads(built, Arc::clone(&sibling_reads))
+            } else {
+                built
+            }
         })
         .collect();
     let rank3_id = worker_id(sparse[3].as_ref());
     let sparse_routing = Arc::new(RoutingSnapshot::of_model(MODEL, Arc::from(sparse)));
+    assert_eq!(
+        sparse_routing
+            .ranks_at(RoutingPool::GrpcPipelineRegular, "grpc://dp-sparse:50052")
+            .len(),
+        4
+    );
+    sibling_reads.store(0, Ordering::SeqCst);
     let mut sparse_excl = LocalExclusions::default();
     assert!(sparse_excl.insert_listener("grpc://dp-sparse:50052".to_owned()));
     sparse_excl.ensure_engine_ids(
@@ -2526,6 +2542,11 @@ fn probe_cursor_stalled_lift_and_incremental_engine_exclusions() {
         sparse_routing.native_realtime_view(MODEL),
     );
     assert_eq!(sparse_excl.cached_engine_ids, vec![rank3_id]);
+    assert_eq!(
+        sibling_reads.load(Ordering::SeqCst),
+        0,
+        "ensure_engine_ids must not read unadvertised sibling ranks"
+    );
 }
 
 #[test]
@@ -3078,6 +3099,7 @@ async fn slow_fallback_partial_breaker_recovery_returns_proceed_on_in_progress()
         }));
     });
     let excluded = [healthy.url().to_owned()];
+    SLOW_POOL_SCANS.with(|count| count.set(0));
     assert!(matches!(
         placer.classify_native_pool_outcome(
             MODEL,
@@ -3090,4 +3112,68 @@ async fn slow_fallback_partial_breaker_recovery_returns_proceed_on_in_progress()
         ),
         Ok(PoolAction::Proceed)
     ));
+    assert_eq!(
+        SLOW_POOL_SCANS.with(std::cell::Cell::get),
+        1,
+        "partial breaker recovery under churn must not repeat the full worker scan"
+    );
+}
+
+#[test]
+fn native_realtime_lent_preserves_stated_facts_and_shadows_aliases() {
+    use smg_worker::labels::{MM_PROCESSOR_LABEL, SUPPORTS_VISION_LABEL};
+
+    let (workers, _, _) = make_placer();
+    register(
+        &workers,
+        native_worker("grpc://facts-v:50095", 1)
+            .runtime_type(RuntimeType::Vllm)
+            .label(SUPPORTS_VISION_LABEL, "true")
+            .label(MM_PROCESSOR_LABEL, "smg"),
+    );
+    register(
+        &workers,
+        native_worker("grpc://facts-lm:50096", 1)
+            .runtime_type(RuntimeType::Sglang)
+            .label(SUPPORTS_VISION_LABEL, "false")
+            .label(MM_PROCESSOR_LABEL, "smg"),
+    );
+    register(&workers, native_worker("grpc://facts-default:50097", 1));
+    let snap = workers.get_routing_snapshot(MODEL);
+    let native_list = snap.lent_native_realtime(MODEL).expect("native list");
+    let mut expected = stated_facts(native_list.workers);
+    for fact in &mut expected {
+        fact.demands.support.native_realtime = true;
+    }
+    assert_eq!(native_list.facts.expect("facts"), &*expected);
+
+    let card_a = ModelCard::new("model-a").with_alias("model-b");
+    let card_b = ModelCard::new("model-b");
+    let shadowed: Arc<dyn Worker> = Arc::new(
+        native_worker("grpc://shadow-1:50098", 1)
+            .models(WorkerModels::Multi(vec![card_a, card_b]))
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                caps("model-a", 1, 1, vec![0]),
+            )
+            .build(),
+    );
+    assert!(shadowed.supports_native_realtime_model("model-a"));
+    assert!(!shadowed.supports_native_realtime_model("model-b"));
+    let snap_b = RoutingSnapshot::of_model("model-b", Arc::from([shadowed]));
+    assert!(!snap_b.realtime_summary().has_native_realtime);
+
+    let card_x = ModelCard::new("model-x").with_alias("shared-alias");
+    let card_a2 = ModelCard::new("model-a").with_alias("shared-alias");
+    let alias_shadowed: Arc<dyn Worker> = Arc::new(
+        native_worker("grpc://shadow-2:50099", 1)
+            .models(WorkerModels::Multi(vec![card_x, card_a2]))
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                caps("model-a", 1, 1, vec![0]),
+            )
+            .build(),
+    );
+    assert!(alias_shadowed.supports_native_realtime_model("model-a"));
+    assert!(!alias_shadowed.supports_native_realtime_model("shared-alias"));
 }

@@ -455,9 +455,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Whether this worker's native gRPC Realtime capability serves `model_id`.
     ///
-    /// When the worker declares model cards, `caps.model_id` must match the card's canonical `id`
-    /// (not a gateway-local `--model-alias`) so gateway and controller projections agree;
-    /// `model_id` itself may still match an alias on that same card.
+    /// When the worker declares model cards, resolution follows `card_by_name` precedence (first
+    /// exact `card.id`, then first matching alias) so a canonical card or earlier alias shadows a
+    /// later alias; `caps.model_id` must match the resolved card's canonical `id`.
     fn supports_native_realtime_model(&self, model_id: &str) -> bool {
         let Some(caps) = self.native_realtime_capabilities() else {
             return false;
@@ -466,13 +466,21 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             return true;
         }
         let mut has_cards = false;
-        let matched = self.any_model(&mut |card| {
+        let mut exact: Option<bool> = None;
+        let mut first_alias: Option<bool> = None;
+        self.any_model(&mut |card| {
             has_cards = true;
-            card.id == caps.model_id
-                && (card.id == model_id || card.aliases.iter().any(|a| a == model_id))
+            if card.id == model_id {
+                exact = Some(card.id == caps.model_id);
+                return true;
+            }
+            if first_alias.is_none() && card.aliases.iter().any(|a| a == model_id) {
+                first_alias = Some(card.id == caps.model_id);
+            }
+            false
         });
         if has_cards {
-            matched
+            exact.or(first_alias).unwrap_or(false)
         } else {
             caps.model_id == model_id
         }
@@ -2344,6 +2352,34 @@ impl Worker for BasicWorker {
             return card_by_name(&active.models, &active.index, model_id).is_some();
         }
         self.metadata.supports_model(model_id)
+    }
+
+    fn supports_native_realtime_model(&self, model_id: &str) -> bool {
+        let Some(caps) = self.native_realtime_capabilities() else {
+            return false;
+        };
+        if model_id == crate::UNKNOWN_MODEL_ID {
+            return true;
+        }
+        let active = self.card_index.active.load();
+        if !active.models.is_wildcard() {
+            return card_by_name(&active.models, &active.index, model_id)
+                .is_some_and(|card| card.id == caps.model_id);
+        }
+        let cards = self.metadata.spec.models.all();
+        if cards.is_empty() {
+            caps.model_id == model_id
+        } else {
+            cards
+                .iter()
+                .find(|card| card.id == model_id)
+                .or_else(|| {
+                    cards
+                        .iter()
+                        .find(|card| card.aliases.iter().any(|a| a == model_id))
+                })
+                .is_some_and(|card| card.id == caps.model_id)
+        }
     }
 
     fn models(&self) -> Vec<ModelCard> {

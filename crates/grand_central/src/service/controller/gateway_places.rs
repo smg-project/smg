@@ -127,25 +127,33 @@ impl GatewayPlaces {
         self.taken_digest(reach, asking, vetoes, None).0
     }
 
+    #[cfg(test)]
     pub(crate) fn taken_digest<'a>(
         &'a mut self,
         reach: &'a ListReach,
         asking: Asking,
         vetoes: impl Iterator<Item = StandingVeto>,
-        mut track: Option<StalledTrack<'_>>,
+        track: Option<StalledTrack<'_>>,
+    ) -> (Taken<'a>, Option<StalledDigest>) {
+        self.taken_digest_with(reach, asking, vetoes, || track)
+    }
+
+    pub(crate) fn taken_digest_with<'a, 'b>(
+        &'a mut self,
+        reach: &'a ListReach,
+        asking: Asking,
+        vetoes: impl Iterator<Item = StandingVeto>,
+        make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
         self.held.clear();
-        if let Some(StalledTrack::ByEngine { by_engine, .. }) = &mut track {
-            if !by_engine.is_empty() {
-                by_engine.clear();
-            }
-        }
         let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
             Ok(places) => places,
             Err(early) => return (early, None),
         };
         let narrowed = places.is_some();
+        let mut make_track = Some(make_track);
+        let mut track: Option<StalledTrack<'b>> = None;
         let mut digest = MaskDigest::EMPTY;
         vetoes.for_each(|StandingVeto { place, held }| {
             debug_assert!((place as usize) < reach.worker_count(), "of the list");
@@ -153,6 +161,14 @@ impl GatewayPlaces {
                 return;
             }
             self.stalled.push(place);
+            if let Some(build) = make_track.take() {
+                track = build();
+                if let Some(StalledTrack::ByEngine { by_engine, .. }) = &mut track {
+                    if !by_engine.is_empty() {
+                        by_engine.clear();
+                    }
+                }
+            }
             match &mut track {
                 None => {}
                 Some(StalledTrack::TotalOnly) => digest.add(place),
@@ -198,6 +214,7 @@ impl GatewayPlaces {
             .0
     }
 
+    #[cfg(test)]
     #[inline]
     #[expect(
         clippy::too_many_arguments,
@@ -213,13 +230,31 @@ impl GatewayPlaces {
         now: Instant,
         track: Option<StalledTrack<'_>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
+        self.taken_under_digest_with(joins, reach, asking, vetoes, list, now, || track)
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adds lazy stalled digest tracking to the join lookup after reach projection"
+    )]
+    pub(crate) fn taken_under_digest_with<'a, 'b>(
+        &'a mut self,
+        joins: &mut Joins,
+        reach: &'a ListReach,
+        asking: Asking,
+        vetoes: GatewayVetoes<'_>,
+        list: Listed<'_>,
+        now: Instant,
+        make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
+    ) -> (Taken<'a>, Option<StalledDigest>) {
         if vetoes.is_none() {
-            return self.taken_digest(reach, asking, std::iter::empty(), track);
+            return self.taken_digest_with(reach, asking, std::iter::empty(), || None);
         }
         if list.ids.is_empty() {
-            return self.taken_with_no_ids(reach, asking, track);
+            return self.taken_with_no_ids(reach, asking);
         }
-        self.remembered(joins, reach, asking, vetoes, list, now, track)
+        self.remembered(joins, reach, asking, vetoes, list, now, make_track)
     }
 
     /// Empty ids all read one address, which names no join: two lists would share a name and each
@@ -230,17 +265,16 @@ impl GatewayPlaces {
         &'a mut self,
         reach: &'a ListReach,
         asking: Asking,
-        track: Option<StalledTrack<'_>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
-        self.taken_digest(reach, asking, std::iter::empty(), track)
+        self.taken_digest_with(reach, asking, std::iter::empty(), || None)
     }
 
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors `taken_under_digest` while keeping the cached join path out of line"
+        reason = "mirrors `taken_under_digest_with` while keeping the cached join path out of line"
     )]
-    fn remembered<'a>(
+    fn remembered<'a, 'b>(
         &'a mut self,
         joins: &mut Joins,
         reach: &'a ListReach,
@@ -248,7 +282,7 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
-        mut track: Option<StalledTrack<'_>>,
+        make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
         self.held.clear();
@@ -289,6 +323,12 @@ impl GatewayPlaces {
                 }
             },
         };
+        let mut standing = kept.standing(now).peekable();
+        let mut track = if standing.peek().is_some() {
+            make_track()
+        } else {
+            None
+        };
         let use_cached_index =
             last_join.is_some() && matches!(track, Some(StalledTrack::ByEngine { .. }));
         if !use_cached_index {
@@ -299,7 +339,7 @@ impl GatewayPlaces {
             }
         }
         let mut digest = MaskDigest::EMPTY;
-        for StandingVeto { place, held } in kept.standing(now) {
+        for StandingVeto { place, held } in standing {
             self.stalled.push(place);
             if !use_cached_index {
                 match &mut track {
