@@ -2534,8 +2534,12 @@ An apply in audit mode names such compare profiles itself: [An audit](guarantees
   That edit alone changes no digest, so write a higher `generation` with it.
   Check with `GetPolicySpec` that the leader's document no longer holds the key before you upgrade.
 
-- An audit that a controller of v1.17 or earlier runs holds the old key in the document it sends.
-  End it before you upgrade: apply its base spec there.
+- An audit holds the old key in the document its leader sends.
+  A controller of v1.17 or earlier starts it, and a v1.18 leader keeps it across take-over.
+
+- End it before you upgrade: write the leader's spec file with a `generation` above the audit's number.
+  Under a v1.17 spec store, enforce its base spec instead.
+  Check that `GetPolicySpec` no longer answers the mode `AUDIT`.
 
 - A compare profile can hold a [plugin](#plugins) stage: a `single` binding's, and each side's of a pair.
 
