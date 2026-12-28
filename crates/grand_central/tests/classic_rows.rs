@@ -2,6 +2,7 @@
 #![expect(clippy::expect_used, reason = "a replay that stops on a broken setup")]
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
@@ -192,6 +193,8 @@ struct Head {
 struct Module {
     policy: &'static str,
     inline: &'static str,
+    /// Must use `source` only to label defects: `replay_sheet` memoizes
+    /// defect-free outcomes by sheet JSON text alone.
     replay: fn(&str, &str) -> (usize, Vec<String>),
     copied: fn(&str, &str, &str) -> Vec<String>,
 }
@@ -333,16 +336,17 @@ const MODULES: [Module; 25] = [
     },
 ];
 
-/// Entry cap for process-local memoization of defect-free sheet replays.
-/// All 25 inline sheets plus all 25 on-disk sheets fit well below this bound.
 const MAX_CACHED_SHEETS: usize = 128;
 
-/// Process-local cache of defect-free `replay_sheet` row counts keyed by exact sheet JSON.
 static CLEAN_REPLAYS: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Replay a sheet without reading or updating `CLEAN_REPLAYS`.
+thread_local! {
+    static UNCACHED_REPLAYS: Cell<usize> = const { Cell::new(0) };
+}
+
 fn replay_sheet_uncached(text: &str, source: &str) -> (usize, Vec<String>) {
+    UNCACHED_REPLAYS.with(|count| count.set(count.get() + 1));
     let head: Head = match serde_json::from_str(text) {
         Ok(head) => head,
         Err(err) => return (0, vec![format!("{source} is not a sheet of rows: {err}")]),
@@ -365,13 +369,10 @@ fn replay_sheet_uncached(text: &str, source: &str) -> (usize, Vec<String>) {
     (rows, defects)
 }
 
-/// Replay a sheet and memoize defect-free outcomes within the current test process.
-///
-/// A defect-free replay returns `(rows, Vec::new())`, which is independent of `source`.
-/// Any sheet that produces defects or differs in text misses the cache and replays in full
-/// so every defect carries its exact `source` label.
+/// Replay a sheet and memoize defect-free outcomes in `CLEAN_REPLAYS`.
+/// Defective or edited sheets miss and replay in full with their exact `source`.
 fn replay_sheet(text: &str, source: &str) -> (usize, Vec<String>) {
-    // Release the lock before running a replay so concurrent threads under
+    // Release the lock before replaying so concurrent threads under
     // single-process `cargo test` do not serialize on a slow sheet.
     if let Some(&rows) = CLEAN_REPLAYS.lock().get(text) {
         return (rows, Vec::new());
@@ -1508,7 +1509,8 @@ fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
     let counted: Vec<(&str, usize)> = MODULES
         .iter()
         .map(|module| {
-            let (rows, _) = replay_sheet(module.inline, "the inline rows");
+            let (rows, defects) = replay_sheet(module.inline, "the inline rows");
+            assert_eq!(defects, Vec::<String>::new(), "{}", module.policy);
             (module.policy, rows)
         })
         .collect();
@@ -1630,8 +1632,14 @@ fn every_recorded_classic_row_replays() {
 
 #[test]
 fn memoized_clean_replays_miss_on_edits_and_never_cache_defects() {
-    let inline = classic::least_load::INLINE;
-    let (rows, defects) = replay_sheet(inline, "first.json");
+    let mut sheet: Value =
+        serde_json::from_str(classic::least_load::INLINE).expect("the inline sheet");
+    *sheet.get_mut("recorded_from").expect("its commit") =
+        Value::from("memoize-clean-replays-test-unique");
+    let unique_clean = sheet.to_string();
+
+    let base = UNCACHED_REPLAYS.get();
+    let (rows, defects) = replay_sheet(&unique_clean, "first.json");
     assert!(rows >= 8, "{rows} inline rows");
     assert_eq!(
         defects,
@@ -1639,13 +1647,27 @@ fn memoized_clean_replays_miss_on_edits_and_never_cache_defects() {
         "unmodified inline sheet replays cleanly"
     );
     assert_eq!(
-        replay_sheet(inline, "second.json"),
+        UNCACHED_REPLAYS.get() - base,
+        1,
+        "first clean replay must execute uncached"
+    );
+    assert!(
+        CLEAN_REPLAYS.lock().contains_key(unique_clean.as_str()),
+        "a defect-free replay is memoized"
+    );
+
+    assert_eq!(
+        replay_sheet(&unique_clean, "second.json"),
         (rows, Vec::new()),
         "a cached defect-free sheet returns its row count regardless of source label"
     );
+    assert_eq!(
+        UNCACHED_REPLAYS.get() - base,
+        1,
+        "second clean replay must hit the cache instead of replaying uncached"
+    );
 
-    let mut edited: Value = serde_json::from_str(inline).expect("the inline sheet");
-    let pick = edited
+    let pick = sheet
         .get_mut("rows")
         .and_then(Value::as_array_mut)
         .expect("its rows")
@@ -1653,12 +1675,21 @@ fn memoized_clean_replays_miss_on_edits_and_never_cache_defects() {
         .find_map(|row| row.get_mut("outcome")?.get_mut("sequence")?.get_mut(0))
         .expect("a sequence pick");
     *pick = Value::from(pick.as_u64().expect("a worker index") + 1);
-    let edited = edited.to_string();
+    let edited = sheet.to_string();
 
     let (edited_rows, first_defects) = replay_sheet(&edited, "first.json");
     assert_eq!(
         edited_rows, rows,
         "all rows still replay on an edited sheet"
+    );
+    assert_eq!(
+        UNCACHED_REPLAYS.get() - base,
+        2,
+        "edited sheet must miss the clean cache and replay uncached"
+    );
+    assert!(
+        !CLEAN_REPLAYS.lock().contains_key(edited.as_str()),
+        "a defective replay must not enter CLEAN_REPLAYS"
     );
     assert!(
         !first_defects.is_empty()
@@ -1667,7 +1698,17 @@ fn memoized_clean_replays_miss_on_edits_and_never_cache_defects() {
                 .all(|defect| defect.starts_with("first.json:")),
         "edited sheet must miss the clean cache and name first.json: {first_defects:#?}"
     );
+
     let (_, second_defects) = replay_sheet(&edited, "second.json");
+    assert_eq!(
+        UNCACHED_REPLAYS.get() - base,
+        3,
+        "defective sheet must replay uncached again on a second call"
+    );
+    assert!(
+        !CLEAN_REPLAYS.lock().contains_key(edited.as_str()),
+        "repeated defective replay must still stay out of CLEAN_REPLAYS"
+    );
     assert!(
         !second_defects.is_empty()
             && second_defects
