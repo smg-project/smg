@@ -345,12 +345,6 @@ fn patchify_group(
     }
 }
 
-fn planned_pair_rows(images: &[&DynamicImage], plans: &[ResizePlan]) -> usize {
-    images.iter().zip(plans).fold(0usize, |acc, (_, plan)| {
-        acc.saturating_add(plan.grid_h.saturating_mul(plan.grid_w))
-    })
-}
-
 fn frame_byte_len(plan: ResizePlan) -> Result<usize, TransformError> {
     plan.width
         .checked_mul(plan.height)
@@ -553,7 +547,7 @@ impl MuseSparkVisionProcessor {
         Ok(plans)
     }
 
-    /// Expects `plans` from `plan_images(images)`; with other plans each image is still written whole by its own plan.
+    /// `plans` holds one plan per image, in order; each image is written whole by its own plan.
     fn preprocess_with_plans(
         &self,
         images: &[&DynamicImage],
@@ -569,15 +563,17 @@ impl MuseSparkVisionProcessor {
         let settings = self.image;
         let do_resize = self.do_resize;
         let features = settings.patch_features();
-        let total_rows = planned_pair_rows(images, plans);
-        let pair_count = images.len().min(plans.len());
+        let plans = &plans[..plans.len().min(images.len())];
+        let total_rows = plans.iter().fold(0usize, |rows, plan| {
+            rows.saturating_add(plan.grid_h.saturating_mul(plan.grid_w))
+        });
         let mut out = PooledFrame(
             buffer_pool::try_take(total_rows.saturating_mul(features)).map_err(refused)?,
         );
-        let mut tokens = Vec::with_capacity(pair_count);
-        let mut sizes = Vec::with_capacity(pair_count);
-        let mut grids = Vec::with_capacity(pair_count * 3);
-        let mut rows = Vec::with_capacity(pair_count);
+        let mut tokens = Vec::with_capacity(plans.len());
+        let mut sizes = Vec::with_capacity(plans.len());
+        let mut grids = Vec::with_capacity(plans.len() * 3);
+        let mut rows = Vec::with_capacity(plans.len());
         let mut written = 0;
         #[derive(Default)]
         struct RunScratch {
@@ -656,7 +652,7 @@ impl MuseSparkVisionProcessor {
         )
         .with_extra(
             "image_grid_thw",
-            ModelSpecificValue::int_2d(grids, pair_count, 3),
+            ModelSpecificValue::int_2d(grids, plans.len(), 3),
         )
         .with_extra("patches_per_image", ModelSpecificValue::int_1d(rows)))
     }
@@ -1930,7 +1926,7 @@ mod tests {
             Rgb([x as u8, y as u8, (x ^ y) as u8])
         }));
         let plans = proc.plan_images(&[&aligned, &unaligned]).unwrap();
-        let total_rows = planned_pair_rows(&[&aligned, &unaligned], &plans);
+        let total_rows: usize = plans.iter().map(|plan| plan.grid_h * plan.grid_w).sum();
         let out_bytes = total_rows * proc.image.patch_features();
         let expected_cap = buffer_pool::allocation_capacity(out_bytes);
         assert_eq!(plans.len(), 2);
@@ -2034,27 +2030,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn planned_pair_rows_counts_only_zipped_image_plan_pairs() {
-        let proc = MuseSparkVisionProcessor::new();
-        let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(280, 280, |x, y| {
-            Rgb([x as u8, y as u8, (x ^ y) as u8])
-        }));
-        let img_b = DynamicImage::ImageRgb8(RgbImage::from_fn(336, 308, |x, y| {
-            Rgb([x as u8, y as u8, (x ^ y) as u8])
-        }));
-        let plans = proc.plan_images(&[&img_a, &img_b]).unwrap();
-        let rows_a = plans[0].grid_h * plans[0].grid_w;
-        let rows_b = plans[1].grid_h * plans[1].grid_w;
-        assert_eq!(
-            planned_pair_rows(&[&img_a, &img_b], &plans),
-            rows_a + rows_b
-        );
-        assert_eq!(planned_pair_rows(&[&img_a, &img_b], &plans[..1]), rows_a);
-        assert_eq!(planned_pair_rows(&[&img_a], &plans), rows_a);
-        assert_eq!(planned_pair_rows(&[], &plans), 0);
-    }
-
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Muse Spark plans")]
@@ -2141,5 +2116,52 @@ mod tests {
                 assert_eq!(DIFF_PLAN_POOL.held(), 0);
             });
         }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn preprocess_with_plans_truncates_extra_plans_in_release() {
+        static RELEASE_TRUNC_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let proc = MuseSparkVisionProcessor::new();
+        let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+            Rgb([(10 + (x % 20)) as u8, (20 + (y % 20)) as u8, 30])
+        }));
+        let img_b = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+            Rgb([(40 + (x % 20)) as u8, (50 + (y % 20)) as u8, 60])
+        }));
+        let plans = proc.plan_images(&[&img_a, &img_b]).unwrap();
+        let single_a = proc
+            .preprocess_with_plans(&[&img_a], &plans[..1])
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Uint8)
+            .unwrap();
+        let cap_a = buffer_pool::allocation_capacity(single_a.len());
+        let cap_both = buffer_pool::allocation_capacity(single_a.len() * 2);
+        assert!(cap_a >= buffer_pool::SMALLEST);
+
+        buffer_pool::with_pool(&RELEASE_TRUNC_POOL, || {
+            for (imgs, call_plans) in [
+                (&[&img_a][..], &plans[..]),
+                (&[&img_a, &img_b][..], &plans[..1]),
+            ] {
+                let _ = RELEASE_TRUNC_POOL.trim_if_quiet() + RELEASE_TRUNC_POOL.trim_if_quiet();
+                for cap in [cap_a, cap_both] {
+                    let mut poisoned = Vec::with_capacity(cap);
+                    poisoned.resize(cap, 0xA5);
+                    buffer_pool::recycle(poisoned);
+                }
+                let out = proc
+                    .preprocess_with_plans(imgs, call_plans)
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Uint8)
+                    .unwrap();
+                assert!(out.iter().all(|&b| b != 0xA5));
+                assert_eq!(out.as_slice(), single_a.as_slice());
+                drop(out);
+                let _ = RELEASE_TRUNC_POOL.trim_if_quiet() + RELEASE_TRUNC_POOL.trim_if_quiet();
+            }
+        });
     }
 }
