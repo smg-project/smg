@@ -4,8 +4,12 @@ use tokio::{sync::mpsc, time::timeout};
 use tonic::Code;
 
 use super::*;
+use crate::testing;
 
 const PANIC: &str = "injected rank panic";
+
+/// Under a paused clock a sleep this long ends only once no task is ready to run.
+const SETTLE: Duration = Duration::from_millis(1);
 
 /// A publisher whose frames come off a channel; closing the channel panics the task that reads it.
 struct ChannelSub(mpsc::UnboundedReceiver<FrameMessage>);
@@ -57,7 +61,7 @@ struct PanicLab {
     relay: Arc<KvEventRelay>,
 }
 
-async fn start_panic_lab(ranks: i32) -> PanicLab {
+fn start_panic_lab(ranks: i32) -> PanicLab {
     let transport = Arc::new(ChannelTransport::default());
     let mut publishers = Vec::new();
     let mut sources = Vec::new();
@@ -83,13 +87,6 @@ async fn start_panic_lab(ranks: i32) -> PanicLab {
         Arc::clone(&transport) as Arc<dyn ZmqFrameTransport>,
     );
     relay.start();
-    timeout(MOCK_DEADLINE, async {
-        while !relay.subscribed() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("every rank subscribed");
     PanicLab {
         transport,
         publishers,
@@ -126,7 +123,9 @@ async fn a_panicked_rank_ends_open_streams_and_refuses_later_ones() {
             transport,
             mut publishers,
             relay,
-        } = start_panic_lab(ranks).await;
+        } = start_panic_lab(ranks);
+        tokio::time::sleep(SETTLE).await;
+        assert!(relay.subscribed(), "every rank subscribed");
         let request = common::SubscribeKvEventsRequest::default();
         let mut streams = [(); 2].map(|()| relay.subscribe(request).expect("a healthy relay"));
 
@@ -150,6 +149,7 @@ async fn a_panicked_rank_ends_open_streams_and_refuses_later_ones() {
 
         let later = relay.subscribe(request).err().expect("a refusal");
         assert_down(&later, panicked);
+        tokio::time::sleep(SETTLE).await;
         assert_eq!(
             transport.subscribed.load(Ordering::Relaxed),
             ranks as u64,
@@ -165,10 +165,40 @@ async fn a_panicked_rank_ends_open_streams_and_refuses_later_ones() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_second_panicked_rank_is_logged_and_keeps_the_first_failure() {
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::ERROR);
+    let lab = start_panic_lab(2);
+    tokio::time::sleep(SETTLE).await;
+    assert!(lab.relay.subscribed(), "every rank subscribed");
+    for (rank, publisher) in lab.publishers.into_iter().enumerate() {
+        drop(publisher);
+        tokio::time::sleep(SETTLE).await;
+        let logged = logs.lines_containing("KV event task panicked");
+        assert_eq!(logged.len(), rank + 1, "{logged:?}");
+        let own = format!("endpoint=inproc://rank-{rank} rank={rank} ");
+        assert!(logged[rank].contains(&own), "{logged:?}");
+
+        let refused = lab
+            .relay
+            .subscribe(common::SubscribeKvEventsRequest::default())
+            .err()
+            .expect("a refusal");
+        assert_down(&refused, 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscriber_that_joins_during_the_panic_is_refused_or_ended() {
     for round in 0..256 {
-        let mut lab = start_panic_lab(1).await;
+        let mut lab = start_panic_lab(1);
+        timeout(MOCK_DEADLINE, async {
+            while !lab.relay.subscribed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the rank subscribed");
         drop(lab.publishers.pop());
         for _ in 0..round * 8 {
             std::hint::spin_loop();
