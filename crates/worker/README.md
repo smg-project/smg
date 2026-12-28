@@ -335,6 +335,49 @@ task opens the worker's place in the sink, and `model_left` when a model's
 last events subscription is gone. A subscription for the pushed load records
 alone (`SubscriptionKind::Loads`) calls none of the three.
 
+## The transport hook of a gRPC channel
+
+`EngineDial::with_transport_hook` hands a gRPC channel (`Channel` of
+`smg-grpc-client`) a function that hears when the connection its clones share
+ends or a dial fails, and when a reply confirms the connection. The channel
+calls the hook on the thread that saw the change, inside the poll that saw it,
+and holds locks meanwhile:
+
+| Change | Where the hook runs | What is locked |
+|---|---|---|
+| `Connected`: a call other than a health check, `GetLoads`, `Generate`, `SubscribeKvEvents` or a realtime session ends in OK after a whole message. At most once for a connection, and not for one that was shared when a failed dial was told. | The poll that reads the reply's trailers. | The report lock (`Shared::notify_lock` in `channel.rs`). |
+| `Failed`: the shared connection ends. | The connection's own task. | The report lock. |
+| `Failed`: a dial fails, or its connection has ended by the time it is shared. | The poll of the call that dials. | The report lock and the dial lock (`Shared::dial`). The first dial of `connect_channel_with` holds the report lock alone. |
+
+Every report takes the report lock before it decides whether the hook has to
+hear it. That is a `std::sync::Mutex`, so whoever waits for it blocks a thread,
+usually a worker of the runtime. A reply that begins on a connection that is
+already confirmed reports nothing. The dial lock is a `tokio::sync::Mutex`: a
+call that has to dial waits for it and blocks no thread.
+
+So a hook must keep to this:
+
+- **Return promptly.** Every other report on the channel waits for it.
+- **Never poll or wait for a call on the same channel.** A call that reports
+  waits for the lock that is held for the hook. If the hook polls that call or
+  waits for it, neither ends, and every later report hangs too. One poll is
+  enough when the reply has arrived or the dial fails at once. While the hook
+  hears of a call's failed dial, a call that has to dial waits for the dial
+  lock. A call that does none of this can still hang with the hook, because it
+  needs a worker of the runtime:
+  - A hook that spawns the call on its own worker and blocks that worker keeps
+    the call from running, even if nothing else reports.
+  - Reports that wait for the hook block workers. Once they block all of them,
+    the call cannot end. One can be enough on a runtime that is otherwise idle:
+    if it blocks the worker that polls for I/O, no other wakes up to take over.
+- **Hand the work to a task.** Spawn the call, or send the state to a task
+  that makes it, and return. What the call reports then waits its turn.
+- **Expect a state to be out of date.** A report that waited is judged at its
+  turn. A failed dial is always told. The end of a connection is dropped if a
+  redial has replaced the connection by then. A confirmation is dropped then
+  too, and also if the connection has ended. A load poll that was answered
+  meanwhile can be newer than any state.
+
 ## The constrained decoding labels
 
 A gateway that shapes a request's grammar itself reads three labels of a

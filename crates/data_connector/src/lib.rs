@@ -27,6 +27,7 @@ pub use core::{
     ConversationItemStorageError, ConversationStorage, ConversationStorageError, Failure,
     ListParams, NewConversation, NewConversationItem, ResponseId, ResponseStorage,
     ResponseStorageError, SortOrder, StorageFailure, StoredResponse, TERMINAL_RESPONSE_STATUSES,
+    UNSTORED_RETENTION,
 };
 
 pub use config::{HistoryBackend, MemoryConfig, OracleConfig, PostgresConfig, RedisConfig};

@@ -129,10 +129,11 @@ answered in the scheduler map of the server info too, and a
 `constrained_decoding` text in the field of that name, spelled as the patch
 spells it (`requested` and `always` are the policies a gateway accepts),
 where the gateway reads them; each stays in the server args. Epochs or peer
-endpoints stated as a text (an entry of the library's `Config::server_args`
-is always one) enter the scheduler map as a list where the text is a JSON
-array of strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any
-other text stays a text there, and the gateway makes no label of it. The
+endpoints stated as a text (`--server-arg <key>=<value>`, repeated for more,
+and an entry of the library's `Config::server_args` always state one) enter
+the scheduler map as a list where the text is a JSON array of strings
+(`["epoch-a","epoch-b"]`), the kind the gateway reads; any other text stays a
+text there, and the gateway makes no label of it. The
 encode role (`--worker-type encode`) is the TokenSpeed, vLLM and SGLang
 wires'. On each of them an admitted request's media count in the admin API's
 `encode_references` by modality (`image`, `video`, `audio`), and
@@ -335,18 +336,19 @@ from `--kv-tokens`/`--kv-blocks` after `--worker-kv-tokens`, and
 `num_gpu_blocks` from the engine's block pool, or `0` when KV capacity is `0`),
 in both canned and realistic modes. In realistic mode, the first output of each
 request served by the engine carries `prefill_stats` (`num_prompt_tokens`,
-`num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens
-when prefill completed, or `0` on a pre-token abort or error); subsequent
-outputs omit it, and a canned rank sends none outside a scripted answer. A
-scripted answer reports `prefill_stats` on its first output by the same rule:
+`num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens),
+except that a terminal output with no preceding token that ends with `Abort` or
+`Error` omits `prefill_stats` (matching vLLM's engine core); subsequent outputs
+omit it, and a canned rank sends none outside a scripted answer. A scripted
+answer reports `prefill_stats` on its first output by the same rule:
 `num_prompt_tokens` from `"prompt_tokens"` or the request prompt,
 `num_cached_tokens` from `"cached_tokens"`, and `num_computed_tokens` as the
-saturating difference (or `0` when it has no output tokens and finishes with
-`abort` or `error`). A realistic ZMQ rank (including a prefill rank under
-`--prefill-engine true`) keys its prefix cache by the request's `cache_salt` as
-opaque bytes and stamps it on stored KV events; no salt and an empty salt share
-the unsalted cache, and `POST /admin/truth/{worker}` queries the unsalted
-cache.
+saturating difference, and omits `prefill_stats` when it has no output tokens
+and finishes with `abort` or `error`. A realistic ZMQ rank (including a prefill
+rank under `--prefill-engine true`) keys its prefix cache by the request's
+`cache_salt` as opaque bytes and stamps it on stored KV events; no salt and an
+empty salt share the unsalted cache, and `POST /admin/truth/{worker}` queries
+the unsalted cache.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -456,7 +458,14 @@ experiments against it transfer to engines:
   none is waiting), so prompts arriving during that pass are admitted at
   earliest on the pass after it unless the following pass would be empty; when
   only decode passes run and nothing waits, or while idle, arrivals are
-  admitted as before.
+  admitted as before. At the end of each pass the engine publishes the pass's
+  shared-tier blocks, cache view, admission records, KV replay entry and load
+  snapshot (holding the replay lock until the snapshot is published), and
+  hands its KV-event batch to the publisher, before delivering the pass's
+  token and completion events, so a reader woken by an event or replaying KV
+  batches never observes state older than the pass that made it (live KV
+  subscribers still receive the batch asynchronously, after any `delay`
+  fault).
 - **block-level KV pool** — `--kv-blocks`/`--kv-tokens` physical blocks of
   `--block-size` tokens, keyed by content hash with reference counts; idle
   cached blocks sit in an LRU and are evicted head-first when an allocation
@@ -941,11 +950,11 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   none armed a prompt the engine aborts ends with `abort`. On ZMQ the rank
   skips any queued script and ends the request with one terminal output
   carrying no tokens, `Stop` where the engine reached its zero-token limit
-  (`Abort` or `Error` unchanged), `prefill_stats`, the scheduling events,
-  and `scheduler_stats`; without the flag it short-circuits without the
-  engine. The flag needs `--engine realistic` and `--worker-type
-  prefill` on gRPC workers or ZMQ ranks: an HTTP worker in the prefill role
-  answers without the engine.
+  (`Abort` or `Error` unchanged), `prefill_stats` (omitted on `Abort` or
+  `Error`), the scheduling events, and `scheduler_stats`; without the flag it
+  short-circuits without the engine. The flag needs `--engine realistic` and
+  `--worker-type prefill` on gRPC workers or ZMQ ranks: an HTTP worker in the
+  prefill role answers without the engine.
 - A **decode** worker generates as a regular worker (canned, realistic or
   scripted: the answers a test states go to the decode side) and advertises
   `disaggregation_mode: decode`.
@@ -1089,9 +1098,10 @@ an empty list among them, stream a `Chunk` of no ids each and leave the
 output to the `Complete`) and ends with the `Complete`
 (`output_ids`, `finish_reason`, `matched_stop`, `cached_tokens`,
 `output_logprobs` when `return_logprob` is set), or with the `status` of an
-answer that states one; a ZMQ rank
-pushes one `EngineCoreOutputs` batch per frame, the prompt's prefill stats
-on the first, the finish reason and `stop_reason` on the last; an HTTP worker
+answer that states one; a ZMQ rank pushes one `EngineCoreOutputs` batch per
+frame, the prompt's prefill stats on the first (none on an answer of no tokens
+that finishes with `abort` or `error`), the finish reason and `stop_reason` on
+the last; an HTTP worker
 answers `/v1/chat/completions`, `/v1/completions`, `/generate` and `/v1/messages` with the
 `output_text` pieces (on chat and text completions: one SSE frame per
 `chunk_tokens` pieces, the finish frame with `matched_stop`, under

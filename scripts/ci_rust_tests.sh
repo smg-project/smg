@@ -46,6 +46,7 @@ protocols    rust-protocols  -                      20
 engine       rust-engine     nextest                20
 kv           rust-kv         nextest                20
 grand-central rust-grand-central policy-guest,nextest 20
+grand-central-subsets rust-grand-central-subsets -  20
 grand-central-example rust-grand-central-example policy-import 20
 '
 
@@ -75,6 +76,7 @@ packages_of() {
         engine)     echo smg-grpc-client engine-zmq-client engine-zmq-adapter engine-servicer mock-worker gateway-perf grand-central-perf gateway-e2e ;;
         kv)         echo kv-index smg-mesh smg-mm-rdma ;;
         grand-central) echo smg-grand-central ;;
+        grand-central-subsets) echo smg-grand-central ;;
         grand-central-example) echo grand-central-example ;;
         *) shard_row "$1" >/dev/null ;;
     esac
@@ -158,16 +160,17 @@ commands_of() {
             # Every controller feature together (including `discovery`, matching the stock
             # controller image): runs all unit tests, integration targets (including
             # `faults::join_leave`), and doctests once under nextest.
-            echo "-p smg-grand-central --features smg-grand-central/follower,smg-grand-central/controller,smg-grand-central/discovery,smg-grand-central/kubernetes,smg-grand-central/worker-host"
+            echo "-p smg-grand-central --features smg-grand-central/follower,smg-grand-central/controller,smg-grand-central/discovery,smg-grand-central/kubernetes,smg-grand-central/worker-host" ;;
+        grand-central-subsets)
             # The Grand Central crate's library without `discovery`, under `controller`:
             # verifies the `not(feature = "discovery")` paths compile and runs the refusal
             # case without re-running the whole library test suite.
             echo "-p smg-grand-central --lib --features smg-grand-central/controller :: --exact service::controller::run::tests::a_build_without_discovery_refuses_its_flags"
-            # The Grand Central crate's case for a host that builds the `operator` feature alone. The shard's
-            # first line turns the controller on, so that case would never run as such a host builds it.
+            # The Grand Central crate's case for a host that builds the `operator` feature alone.
+            # The grand-central shard turns the controller on, so that case would never run as such a host builds it.
             echo "-p smg-grand-central --no-default-features --features operator --test operator_door"
             # The Grand Central crate's library as a host in process builds it: `worker-host` without the
-            # controller. The shard's first line turns the controller on, so that build would never be made.
+            # controller. The grand-central shard turns the controller on, so that build would never be made.
             echo "-p smg-grand-central --lib --no-default-features --features worker-host" ;;
         grand-central-example)
             echo "-p grand-central-example" ;;
@@ -176,7 +179,7 @@ commands_of() {
 }
 
 # nextest can overlap binaries. The gateway selects its library and all
-# integration tests together. Grand Central's explicit selectors each run one binary.
+# integration tests together; explicit --lib/--test selectors elsewhere each run one binary.
 multiple_targets() {
     case " $2 " in
         *" --doc "*) return 1 ;;
@@ -391,15 +394,21 @@ if smg_benches:
     problems.append(f"smg has bench targets {sorted(smg_benches)}; move them to smg-gateway-benches")
 if bench_only_non_benches:
     problems.append(f"smg-gateway-benches has non-bench targets {sorted(bench_only_non_benches)}; keep it bench-only or assign a test shard")
-# Only `smg` is split: unit tests in gateway-unit (no rlib), doctests in gateway-integration (reuses rlib).
+# Two packages are split across paired shards:
+# - `smg`: unit tests in gateway-unit (no rlib), doctests in gateway-integration (reuses rlib).
+# - `smg-grand-central`: full feature suite in grand-central, isolated feature-subset builds in grand-central-subsets.
 # `smg-gateway-benches` holds only [[bench]] targets (linted by rust-lint all-features), so no test shard runs it.
+split = {
+    "smg": {"gateway-unit", "gateway-integration"},
+    "smg-grand-central": {"grand-central", "grand-central-subsets"},
+}
 owners = {}
 for shard, pkgs in packages.items():
     for p in pkgs: owners.setdefault(p, set()).add(shard)
 for p in sorted(members):
     got = owners.get(p, set())
-    if p == "smg":
-        want = {"gateway-unit", "gateway-integration"}
+    if p in split:
+        want = split[p]
         if got != want: problems.append(f"{p}: tested by {sorted(got)}, expected {sorted(want)}")
     elif p == "smg-gateway-benches":
         if got: problems.append(f"{p}: bench-only package should not be in test shards {sorted(got)}")
