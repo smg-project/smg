@@ -197,7 +197,7 @@ impl Bed {
         let groups = || spec.peer_groups(&*worker);
         index
             .peers
-            .join(index.first_number + number, &*worker, groups);
+            .join(&*worker, || Some(index.first_number + number), groups);
         worker
     }
 
@@ -208,7 +208,7 @@ impl Bed {
         let spec = &self.engine.in_force().spec;
         self.index
             .peers
-            .join(number, worker, || spec.peer_groups(worker));
+            .join(worker, || Some(number), || spec.peer_groups(worker));
     }
 
     fn peer_under(&self, model: &str, reader: &str, tokens: &[u32]) -> Option<(String, u32)> {
@@ -366,11 +366,13 @@ fn a_worker_reads_in_a_group_for_each_way_its_models_tell_peers_apart() {
     let edited = applied(&document);
     index
         .peers
-        .join(0, &*in_rack, || edited.peer_groups(&*in_rack));
-    index.peers.join(1, &*bare, || edited.peer_groups(&*bare));
+        .join(&*in_rack, || Some(0), || edited.peer_groups(&*in_rack));
+    index
+        .peers
+        .join(&*bare, || Some(1), || edited.peer_groups(&*bare));
     assert_eq!(of(&plain), None, "the first's reads are off");
     assert_eq!(of(&racked), Some(vec![0b01]));
-    index.peers.leave(0);
+    index.peers.leave(0, || ());
     assert_eq!(of(&racked), None);
 
     // A label may have any name and value, and still puts nobody into an `InferencePool`.

@@ -894,6 +894,17 @@ pub(crate) fn init_metrics() {
          kept on their holder by the price of the prefix it holds (--balance-prefix-margin-tokens)"
     );
     describe_counter!(
+        "smg_peer_prefix_sources_total",
+        "Prompts given a peer that their worker may read a cached prefix from \
+         (index.<model>.peer_reads of the policy spec), retries included, and once for all the \
+         samples of a prompt; one whose send then fails is counted too"
+    );
+    describe_counter!(
+        "smg_peer_prefix_source_tokens_total",
+        "Tokens the named peers held past their workers' own share of the prompts, by the KV index \
+         at the send: what the reads could add, not what the engines read"
+    );
+    describe_counter!(
         "smg_policy_inflight_reconciled_total",
         "Policy bookings released at the per-poll in-flight reconciliation because their \
          completion never arrived, by policy"
@@ -2351,6 +2362,12 @@ impl Metrics {
                 |first_token| first_token.record(seconds),
             );
         });
+    }
+
+    /// Count a prompt given a peer to read `tokens` tokens of its prefix from.
+    pub fn record_peer_source(tokens: u32) {
+        counter!("smg_peer_prefix_sources_total").increment(1);
+        counter!("smg_peer_prefix_source_tokens_total").increment(tokens.into());
     }
 
     /// Count an affinity pick the held prefix's price kept on its holder when the spill gate's

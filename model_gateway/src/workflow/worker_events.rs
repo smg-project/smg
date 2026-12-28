@@ -67,12 +67,11 @@ async fn next_event(
     }
 }
 
-/// Spawns the task that follows the registry's events. With tokenizer
-/// autoload on it also walks the registry at its start and after a lag, when
-/// an event had no reader; with autoload off it walks nothing.
+/// Spawns the task that follows the registry's events. It also walks the
+/// registry at its start and after a lag, when an event had no reader: for the
+/// peer groups, and with tokenizer autoload on for the tokenizers.
 pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
-    // With autoload off the gateway manages no tokenizer: the task then
-    // follows the removals alone.
+    // With autoload off the gateway manages no tokenizer.
     let manages_tokenizers = !app_context.router_config.disable_tokenizer_autoload;
     let mut events = app_context.worker_registry.subscribe_events();
     let mut deferred = manages_tokenizers.then(|| {
@@ -99,6 +98,20 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     &context.worker_registry,
                     worker.base_url(),
                 );
+            }
+            if let Some(monitor) = &context.kv_event_monitor {
+                let registry = &context.worker_registry;
+                let changed = match &event {
+                    Some(
+                        WorkerEvent::StatusChanged { worker, .. }
+                        | WorkerEvent::Replaced { new: worker, .. },
+                    ) => vec![Arc::clone(worker)],
+                    None => registry.get_all(),
+                    Some(_) => Vec::new(),
+                };
+                for worker in &changed {
+                    monitor.regroup_peer(registry, worker);
+                }
             }
             match event {
                 _ if !manages_tokenizers => {}
