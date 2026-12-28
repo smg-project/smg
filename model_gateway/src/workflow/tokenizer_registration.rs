@@ -180,6 +180,14 @@ impl ModelLoadState {
         self.removed_during_flight || matches!(self.failure, Some(TokenizerLoadFailure::Removed))
     }
 
+    fn has_active_candidate(&self, source: &str, tpl: Option<&str>) -> bool {
+        self.in_flight > 0
+            && self
+                .active_candidates
+                .values()
+                .any(|(src, t)| src == source && t.as_deref() == tpl)
+    }
+
     fn note_pending_failure(&mut self, failure: TokenizerLoadFailure) {
         if let TokenizerLoadFailure::Failed(ref err) = failure {
             if self.deferred_error.is_some() {
@@ -540,6 +548,19 @@ impl TokenizerLoadFailures {
         !self.should_submit_reconcile(model, source, tpl, None)
     }
 
+    /// Return `true` to submit immediately for a fresh import; skip while a load of the same
+    /// `(source, tpl)` is already in flight unless the model was marked removed.
+    pub(crate) fn should_submit_direct(
+        &self,
+        model: &str,
+        source: &str,
+        tpl: Option<&str>,
+    ) -> bool {
+        self.by_model
+            .get(model)
+            .is_none_or(|s| s.is_removed() || !s.has_active_candidate(source, tpl))
+    }
+
     /// Return `true` to submit immediately; while the same `(source, tpl)` is in flight, arm at
     /// most one `ready_recovery` per worker instance per failure chain and return `false`.
     pub(crate) fn should_submit_reconcile(
@@ -555,11 +576,7 @@ impl TokenizerLoadFailures {
         if s.is_removed() {
             return false;
         }
-        let same_in_flight = s.in_flight > 0
-            && s.active_candidates
-                .values()
-                .any(|(src, t)| src == source && t.as_deref() == tpl);
-        if same_in_flight {
+        if s.has_active_candidate(source, tpl) {
             if let Some(recovery) = ready_recovery {
                 let already_armed = s
                     .reconcile_armed_workers

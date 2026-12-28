@@ -4139,3 +4139,50 @@ async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_suc
         assert_eq!(loaded.config_source, factory::ModelConfigSource::ConfigJson);
     }
 }
+
+#[test]
+fn should_submit_direct_deduplicates_in_flight_candidates_except_when_removed() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+
+    // Idle model submits immediately.
+    assert!(failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+
+    // Same (source, template) in flight is skipped; distinct source or template still submits.
+    failures.load_started_job(
+        "m",
+        "j-1",
+        ("/src/a".to_owned(), Some("/tpl/a.jinja".to_owned())),
+    );
+    assert!(!failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+    assert!(failures.should_submit_direct("m", "/src/a", Some("/tpl/b.jinja")));
+    assert!(failures.should_submit_direct("m", "/src/a", None));
+    assert!(failures.should_submit_direct("m", "/src/b", Some("/tpl/a.jinja")));
+
+    // Mid-flight removal (`removed_during_flight`) lets a fresh import submit even for the same
+    // candidate, while reconcile remains suppressed.
+    failures.record_removed("m");
+    assert!(failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+    assert!(failures.blocks_reconcile("m", "/src/a", Some("/tpl/a.jinja")));
+
+    // After the fresh import starts, `removed_during_flight` clears and duplicate ranks skip again.
+    failures.load_started_job(
+        "m",
+        "j-2",
+        ("/src/a".to_owned(), Some("/tpl/a.jinja".to_owned())),
+    );
+    assert!(!failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+
+    // Once all loads finish and the model is marked Removed while idle, a fresh import still submits.
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-1"), "failed", |_| false)
+        .is_none());
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-2"), "failed", |_| false)
+        .is_none());
+    failures.record_removed("m");
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+    assert!(failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+    assert!(failures.blocks_reconcile("m", "/src/a", Some("/tpl/a.jinja")));
+}
