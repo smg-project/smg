@@ -60,6 +60,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_yaml.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 tonic.workspace = true
+tonic-prost.workspace = true
+tonic-types.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid = { workspace = true, features = ["serde", "fast-rng"] }
