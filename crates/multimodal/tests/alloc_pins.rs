@@ -1888,6 +1888,8 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
         }))
     };
     let small = pixels(640, 480);
+    // `pool_bytes` is the cut's class (4 and 8 MiB) plus one band's 1 MiB class. The bands ask
+    // 532,224 and 538,272 bytes, under 3% over 512 KiB, so a smaller band budget moves the pin.
     for (sent_images, width, height, crops, pool_calls, pool_bytes) in [
         (2, 1024, 768, 4, 2, 5 << 20),
         (4, 1920, 1080, 8, 2, 9 << 20),

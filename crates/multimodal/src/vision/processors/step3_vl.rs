@@ -294,7 +294,7 @@ impl Step3VLProcessor {
                     dst.0, dst.1
                 ))
             })?;
-        let mut frame = PooledFrame(buffer_pool::take(len));
+        let mut frame = PooledFrame(buffer_pool::take_kept(len));
         transforms::resize_bilinear_pil_rgb_pooled_into(raw, src, dst, &mut frame.0)?;
         Ok(Some(frame))
     }
@@ -1029,6 +1029,27 @@ mod tests {
                 .expect("parallel ref ok")
                 .into_raw()
         );
+
+        static SHORT_CUT_POOL: BufferPool = BufferPool::new();
+        let s_img =
+            DynamicImage::ImageRgb8(RgbImage::from_raw(40, 700, lcg_bytes(84_000, 59)).expect("s"));
+        let s_want = crops_bits(processor.preprocess(&[&s_img]).expect("short ref"));
+        let s_seed = vec![0xA5_u8; buffer_pool::SMALLEST];
+        let s_ptr = s_seed.as_ptr();
+        SHORT_CUT_POOL.recycle(s_seed);
+        assert_eq!(SHORT_CUT_POOL.trim_if_quiet(), 0);
+        let s_out = with_pool(&SHORT_CUT_POOL, || {
+            on_caller(|| processor.preprocess(&[&s_img]))
+        })
+        .expect("s");
+        assert_eq!(
+            (SHORT_CUT_POOL.trim_if_quiet(), SHORT_CUT_POOL.held()),
+            (0, buffer_pool::SMALLEST)
+        );
+        let s_re = SHORT_CUT_POOL.take_kept(40 * 720 * 3);
+        assert_eq!(s_re.as_ptr(), s_ptr);
+        SHORT_CUT_POOL.recycle(s_re);
+        assert_eq!(crops_bits(s_out), s_want, "short cut poison leak");
     }
 
     #[test]
@@ -1061,11 +1082,16 @@ mod tests {
             RgbImage::from_raw(1008, 1009, lcg_bytes(1008 * 1009 * 3, 31)).expect("valid"),
         );
         let refused = DynamicImage::new_rgb8(6048, 64);
+        PREFLIGHT_POOL.recycle(vec![0xA5_u8; cap]);
         assert!(with_pool(&PREFLIGHT_POOL, || {
             on_caller(|| processor.preprocess(&[&valid, &refused]))
         })
         .is_err());
-        assert_eq!(PREFLIGHT_POOL.held(), 0);
+        assert_eq!(
+            PREFLIGHT_POOL.held(),
+            cap,
+            "a refused batch leaks no buffer"
+        );
     }
 
     #[test]
