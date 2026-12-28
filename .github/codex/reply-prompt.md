@@ -8,7 +8,7 @@ be the JSON the schema describes and nothing else: no prose around it, no code f
   `diff_hunk` of the thread's root comment, and `thread`, the whole conversation in order as
   `author` and `body`. The last entry is the message you are answering.
 - `.codex-review/pr.diff`: the whole pull request as it stands now, with a deleted file named but
-  not its text (`git show <base>:<path>` has that).
+  not its text (that is `git show <id>`, with the first id of the deletion's `index` line).
 - The checkout is at `head_sha`, the current head. Read the file; `git log -p` on it shows
   whether a later push changed the lines in question. Read-only sandbox, no network.
 

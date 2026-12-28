@@ -127,7 +127,7 @@ jobs:
             If EVENT is "opened" or "reopened", do a full review using
             `git diff --irreversible-delete origin/main...HEAD`.
             The flag names a deleted file without its text. Judge whether anything still needs
-            the file; `git show <base>:<path>` has the text.
+            the file. Its text is `git show <id>`, with the first id of the deletion's `index` line.
 
             IMPORTANT — Output early:
             Always post inline comments BEFORE doing further exploration.
