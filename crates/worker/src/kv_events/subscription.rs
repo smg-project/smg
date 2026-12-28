@@ -1409,10 +1409,11 @@ impl Rounds {
                 }
                 continue;
             };
+            let mut opens_snapshot = false;
             if let Some(chunk) = &batch.snapshot {
                 match count_snapshot_chunk(snapshot, chunk) {
                     Ok(true) => {
-                        sink.resync(id, None, ResyncReason::Snapshot);
+                        opens_snapshot = true;
                         if let Some(state) = runtime {
                             state.record_kv_event_resync(ResyncReason::Snapshot);
                         }
@@ -1430,7 +1431,7 @@ impl Rounds {
                     sequence: batch.sequence_number,
                 });
             }
-            match admit_batch(sink, id, rank, &batch) {
+            match admit_batch(sink, id, rank, &batch, opens_snapshot) {
                 BatchOutcome::Applied => {
                     on_batch(rank, &batch);
                     if let Some(state) = runtime {
@@ -1486,6 +1487,7 @@ pub fn batch_rank(batch: &KvEventBatch) -> Option<u16> {
 /// The steps of one batch past which the sink admits it in a blocking
 /// section of the runtime: one per event, named block, and stored token id.
 /// Past this count, queued tasks move to another thread while `admit` runs.
+/// A clear is past any count: it does not name the blocks it drops.
 const BLOCKING_ADMIT_STEPS: usize = 32_768;
 
 fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
@@ -1507,29 +1509,38 @@ fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
                 steps = steps.saturating_add(removed.block_hashes.len());
                 steps > limit
             }
-            Some(kv_cache_event::Data::Cleared(_)) | None => steps > limit,
+            Some(kv_cache_event::Data::Cleared(_)) => true,
+            None => steps > limit,
         }
     })
 }
 
 /// `block_in_place` is used only on a multi-thread runtime, where this loop runs as a spawned task;
 /// a single-thread runtime admits in place.
+/// A batch that opens a snapshot resyncs the sink first: either call may drop the stream's blocks.
 fn admit_batch<S: KvEventSink<Batch = KvEventBatch>>(
     sink: &S,
     id: S::Id,
     rank: u16,
     batch: &KvEventBatch,
+    opens_snapshot: bool,
 ) -> BatchOutcome {
     use tokio::runtime::{Handle, RuntimeFlavor};
 
     let facts = batch_facts(batch);
-    let hands_on = takes_more_steps_than(batch, BLOCKING_ADMIT_STEPS)
+    let admit = || {
+        if opens_snapshot {
+            sink.resync(id, None, ResyncReason::Snapshot);
+        }
+        sink.admit(id, rank, facts, batch)
+    };
+    let hands_on = (opens_snapshot || takes_more_steps_than(batch, BLOCKING_ADMIT_STEPS))
         && Handle::try_current()
             .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
     if hands_on {
-        tokio::task::block_in_place(|| sink.admit(id, rank, facts, batch))
+        tokio::task::block_in_place(admit)
     } else {
-        sink.admit(id, rank, facts, batch)
+        admit()
     }
 }
 
@@ -1567,6 +1578,7 @@ fn count_snapshot_chunk(
 mod tests {
     mod contact_tests;
     mod fallback_tests;
+    mod offload_tests;
     mod silence_tests;
 
     use std::sync::Mutex;
@@ -3145,8 +3157,8 @@ mod tests {
                 })),
             }],
             snapshot: snapshot.then_some(KvSnapshotChunk {
-                index: 0,
-                count: 1,
+                index: 1,
+                count: 2,
                 blocks: blocks as u64,
                 unknown_before: 0,
             }),
@@ -3178,6 +3190,15 @@ mod tests {
         stream
     }
 
+    /// The snapshot a stream has open when `batch` arrives: one for a chunk past the first.
+    fn open_before(batch: &KvEventBatch) -> Option<SnapshotProgress> {
+        let chunk = batch.snapshot.as_ref().filter(|chunk| chunk.index > 0)?;
+        Some(SnapshotProgress {
+            count: chunk.count,
+            next_index: chunk.index,
+        })
+    }
+
     /// Returns whether a task ran while `sink.admit` held the call for `batch`.
     async fn admit_ran_meanwhile(batch: KvEventBatch, wait: Duration, label: &str) -> bool {
         use std::sync::{
@@ -3185,6 +3206,7 @@ mod tests {
             mpsc,
         };
 
+        let mut open = open_before(&batch);
         let (_worker, client) = connected(Script::Stream(vec![Ok(batch)]));
         let stream = event_stream(&client).await;
         // Inside `admit` the sink spawns a task and waits for its answer.
@@ -3219,7 +3241,7 @@ mod tests {
                 URL,
                 &sink,
                 7,
-                &mut None,
+                &mut open,
                 Some(STREAM_SILENCE_TIMEOUT),
                 |_, _| {},
                 |_, _, _, _| {},

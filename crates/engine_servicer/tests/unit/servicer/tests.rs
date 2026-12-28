@@ -16,6 +16,7 @@ fn shared() -> Shared {
             matches_string_stops: false,
             processes_media: false,
             reports_cache_hits: false,
+            serves_realtime: false,
         },
         false,
     )
@@ -331,6 +332,7 @@ fn shared_with_relay(relay: Option<Arc<KvEventRelay>>) -> Shared {
             matches_string_stops: false,
             processes_media: false,
             reports_cache_hits: false,
+            serves_realtime: false,
         },
         false,
     )
