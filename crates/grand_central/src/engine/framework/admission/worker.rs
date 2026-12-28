@@ -421,6 +421,11 @@ impl LoadLimits {
     }
 
     pub(super) fn moved_over(&self, was: u64, is: u64) {
+        let refused = |w: u64| w & (RETIRED | UNREPORTED) == 0 && w & self.report_rules != 0;
+        let by = i32::from(refused(is)) - i32::from(refused(was));
+        if by != 0 {
+            self.refused.fetch_add(by, SeqCst);
+        }
         if !self.takes_ends {
             return;
         }

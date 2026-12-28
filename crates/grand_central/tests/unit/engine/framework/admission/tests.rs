@@ -52,6 +52,7 @@ mod measure;
 mod own_ceiling;
 mod pub_latch;
 mod ranks;
+mod refused;
 mod restate_panics;
 mod shared;
 mod signals;

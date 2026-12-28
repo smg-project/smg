@@ -643,6 +643,8 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     request_rules: u64,
     report_rules: u64,
+    /// How many members a report-only rule refuses, at any level ([`Self::moved_over`]).
+    refused: AtomicI32,
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
@@ -733,6 +735,7 @@ impl LoadLimits {
             queue_rules,
             request_rules,
             report_rules,
+            refused: AtomicI32::new(0),
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
             takes_ends,
@@ -847,6 +850,11 @@ impl LoadLimits {
     #[inline(always)]
     pub(crate) const fn reads_request(&self) -> bool {
         self.request_pools != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn refuses_one(&self) -> bool {
+        self.refused.load(SeqCst) != 0
     }
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
@@ -3300,6 +3308,12 @@ impl Admitted {
 
     pub(crate) fn named_at(&self, at: u32) -> bool {
         self.of_binding(at).is_some() || !self.limits_of(at).is_empty()
+    }
+
+    pub(crate) fn reads_reports_alone_at(&self, at: u32) -> bool {
+        let of = self.of_binding(at).and_then(|of| self.admissions.get(of));
+        let by_report = |rule: &LoadLimitRule| !rule.reads_sends() && !rule.reads_request();
+        self.limits_of(at).is_empty() && of.is_some_and(|of| of.rules.iter().all(by_report))
     }
 
     pub(crate) fn has_load_limits(&self) -> bool {

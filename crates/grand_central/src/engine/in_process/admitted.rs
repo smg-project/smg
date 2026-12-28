@@ -214,6 +214,22 @@ impl<'d> Loaded<'_, 'd> {
         })
     }
 
+    /// Whether a report puts any worker of the list's room over a load limit. A list's first ask
+    /// enters its workers and judges them.
+    #[inline(never)]
+    pub(super) fn refuses_one(
+        self,
+        facts: &RequestFacts<'_>,
+        members: &PoolMembers,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> bool {
+        members.admits_ahead(&self.document.spec, facts.model, facts.phase)
+            && self
+                .worker_limits(facts, (&[members], None), loads, now)
+                .is_some_and(|(_, limits)| limits.refuses_one())
+    }
+
     fn worker_limits<'m>(
         self,
         facts: &RequestFacts<'_>,
