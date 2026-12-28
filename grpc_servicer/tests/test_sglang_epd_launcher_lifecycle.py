@@ -638,8 +638,8 @@ async def test_serve_outer_cleanup_timeout_logs_error_and_forces_exit(
 
 
 @pytest.mark.asyncio
-async def test_serve_propagates_unexpected_child_task_cancellation(monkeypatch, tmp_path):
-    """Unexpected cancellation of warmup_task or native_task propagates CancelledError out of serve()."""
+async def test_serve_propagates_unexpected_child_task_cancellation(monkeypatch, tmp_path, caplog):
+    """Unexpected cancellation of warmup_task or native_task logs and propagates CancelledError."""
     for cancel_stage in ("warmup", "native"):
         events = []
 
@@ -674,7 +674,7 @@ async def test_serve_propagates_unexpected_child_task_cancellation(monkeypatch, 
             events.append("serve_native")
             if cancel_stage == "native":
                 raise asyncio.CancelledError
-            await asyncio.Future()
+            pytest.fail("serve_native started after cancelled warmup")
 
         backend = SimpleNamespace(
             encoder=SimpleNamespace(
@@ -711,12 +711,111 @@ async def test_serve_propagates_unexpected_child_task_cancellation(monkeypatch, 
             "processor_options": {},
             "shutdown_timeout_seconds": 0.5,
         }
-        with pytest.raises(asyncio.CancelledError):
+        caplog.clear()
+        with (
+            caplog.at_level("ERROR", logger=epd_launcher.logger.name),
+            pytest.raises(asyncio.CancelledError),
+        ):
             await epd_launcher.serve(cfg, args)
 
+        assert "ended cancelled unexpectedly" in caplog.text
         if cancel_stage == "warmup":
             assert "serve_native" not in events
         else:
             assert "serve_native" in events
         assert "drain" in events
         assert "server_stop" in events
+
+
+@pytest.mark.asyncio
+async def test_serve_graceful_stop_during_warmup_cancels_warmup_cleanly(
+    monkeypatch, tmp_path, caplog
+):
+    """SIGTERM during warm-up cancels warmup_task cleanly without leaking CancelledError."""
+    events = []
+    warmup_started = asyncio.Event()
+
+    class _FakeServer:
+        def __init__(self, *_args):
+            pass
+
+        def reserve_cpu_bytes(self, _n):
+            return None
+
+        def running(self):
+            return True
+
+        def last_error(self):
+            return None
+
+        def drain(self):
+            events.append("drain")
+
+        def active(self):
+            return 0
+
+        def stop(self, _timeout):
+            events.append("server_stop")
+
+    async def fake_warmup(_backend, _server, _setting, _pending):
+        warmup_started.set()
+        await asyncio.Future()
+
+    async def fake_serve_native(_cfg, _backend, _reserve):
+        events.append("serve_native")
+        pytest.fail("serve_native started after graceful SIGTERM during warmup")
+
+    backend = SimpleNamespace(
+        encoder=SimpleNamespace(
+            _smg_item_cache_budget_bytes=0,
+            preprocessor=SimpleNamespace(max_artifact_bytes=epd_launcher.MAX_CONTEXT_BYTES),
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_vl")),
+            model=SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16")),
+        ),
+        scheduler=SimpleNamespace(max_batch_size=8),
+        tp_processes=[],
+        start=lambda: None,
+        stop=lambda: asyncio.sleep(0),
+    )
+
+    monkeypatch.setitem(
+        sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=_FakeServer)
+    )
+    monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _a: ("/m", "/t"))
+    monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _a, _m: backend)
+    monkeypatch.setattr(epd_encoder, "warmup_encoder", fake_warmup)
+    monkeypatch.setattr(epd_encoder, "serve_native", fake_serve_native)
+    monkeypatch.setattr(epd_launcher, "fetch_options", lambda overrides=None: {})
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / "epd-sigterm-warmup"))
+    monkeypatch.setenv(WARMUP_ENV, "fast")
+
+    args = SimpleNamespace(host="127.0.0.1", port=30000, model_path="m", served_model_name=None)
+    cfg = {
+        "max_active": 8,
+        "max_context_bytes": epd_launcher.MAX_CONTEXT_BYTES,
+        "max_control_bytes": 1024 * 1024,
+        "max_receivers": 4,
+        "embedding_dtype": "bfloat16",
+        "embedding_backend": "mooncake",
+        "processor_options": {},
+        "shutdown_timeout_seconds": 0.5,
+    }
+    caplog.clear()
+    with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
+        serve_task = asyncio.create_task(epd_launcher.serve(cfg, args))
+        try:
+            await asyncio.wait_for(warmup_started.wait(), timeout=2.0)
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            done, _ = await asyncio.wait((serve_task,), timeout=2.0)
+            assert serve_task in done
+            assert not serve_task.cancelled(), "intentional warm-up cancel escaped serve()"
+            assert serve_task.result() is None
+        finally:
+            if not serve_task.done():
+                serve_task.cancel()
+                await asyncio.gather(serve_task, return_exceptions=True)
+
+    assert "serve_native" not in events
+    assert "drain" in events
+    assert "server_stop" in events
+    assert "ended cancelled unexpectedly" not in caplog.text

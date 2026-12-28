@@ -556,6 +556,9 @@ async def serve(config, args):
                         raise errors[0]
                     for task in tasks:
                         if task in done and task.cancelled():
+                            logger.error(
+                                "Managed encoder task ended cancelled unexpectedly: %r", task
+                            )
                             task.result()
 
                 if warmup_setting.enabled:
