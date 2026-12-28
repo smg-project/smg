@@ -136,14 +136,15 @@ fn the_engines_shadow_counts_are_published_from_zero_and_added_by_their_growth()
         let agreed = |count| [Some(count), Some(0), Some(0), Some(0)];
         assert!(!handle
             .render()
-            .contains("smg_policy_shadow_decisions_total"));
+            .contains("smg_policy_compare_decisions_total"));
 
         let first = Shadowing::new();
         assert_eq!(scraped(&first), agreed(0));
         let rendered = handle.render();
-        let help = "# HELP smg_policy_shadow_decisions_total Shadow decisions of Grand Central";
+        let help =
+            "# HELP smg_policy_compare_decisions_total Compare profiles' decisions beside the";
         assert!(rendered.contains(help));
-        let series = |line: &&str| line.starts_with("smg_policy_shadow_decisions_total{");
+        let series = |line: &&str| line.starts_with("smg_policy_compare_decisions_total{");
         assert_eq!(rendered.lines().filter(series).count(), 4, "{rendered}");
         first.place(3);
         assert_eq!(scraped(&first), agreed(3));
@@ -173,7 +174,7 @@ fn a_pair_bindings_shadow_counts_are_published_by_side() {
             document.profiles.insert(next.clone(), twin);
             (side.to_owned(), next)
         });
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into()));
+        document.bindings[0].compare = Some(ShadowSpec::Sides(sides.into()));
         let config = RouterConfig::default();
         let spec = config.hosted_policy(&document, &StageRegistry::builtin());
         let registry = one_pair();

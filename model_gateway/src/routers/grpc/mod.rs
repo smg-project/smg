@@ -27,7 +27,7 @@ pub(crate) mod testing;
 pub mod tokenizer_cache;
 pub mod utils;
 #[cfg(any(test, feature = "test-util"))]
-pub use regular::streaming::bench::{EngineScript, ForcedChat, StreamBench};
+pub use regular::streaming::bench::{EngineScript, ForcedChat, StoppedChat, StreamBench};
 pub(crate) mod wire;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/worker_identity_tests/mod.rs"]
