@@ -122,6 +122,22 @@ pub(crate) async fn status_stream(status: &tonic::Status) -> (ProtoStream, JoinH
     (response_stream(frames, client), server)
 }
 
+pub(crate) async fn gated_status_stream(
+    gate: oneshot::Receiver<()>,
+    status: &tonic::Status,
+) -> (ProtoStream, JoinHandle<()>) {
+    let mut trailers = status.metadata().clone().into_headers();
+    trailers.insert("grpc-status", HeaderValue::from(status.code() as i32));
+    let message = HeaderValue::from_str(status.message()).expect("a header-safe message");
+    trailers.insert("grpc-message", message);
+    let (client, server) = mock_client().await;
+    let body = stream::once(async move {
+        let _ = gate.await;
+        Ok(Frame::trailers(trailers))
+    });
+    (response_stream(body, client), server)
+}
+
 pub(crate) async fn gated_stream(
     first: Vec<proto::GenerateResponse>,
     gate: oneshot::Receiver<()>,

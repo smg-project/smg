@@ -427,7 +427,7 @@ pub(crate) fn execute_plan<'a>(
                 }
                 ExecutionPlan::EncodePrefillDecode { request } => {
                     let prefill = require_prefill_guard(prefill_guard)?;
-                    Box::pin(execute_epd_dispatch(
+                    Box::pin(execute_epd_dispatch_with_deadline(
                         request,
                         clients,
                         workers,
@@ -439,6 +439,7 @@ pub(crate) fn execute_plan<'a>(
                         behind.take(),
                         language_model_reads_grids,
                         selection.worker_registry(),
+                        deadline.map(RequestDeadline::at),
                     ))
                     .await
                 }
@@ -936,7 +937,7 @@ async fn execute_fanout_pd(
     ledger: &AttemptLedger,
     room_residue: Option<RoomResidue>,
     encode: Option<EncodeWatch>,
-    prepared: Option<PreparedInputPlan>,
+    prepared: Option<(PreparedInputPlan, Option<tokio::time::Instant>)>,
 ) -> Result<ExecutionResult, Response> {
     let mut subs = pd_fanout_requests(&proto_request, n, workers, room_residue);
     debug!(
@@ -945,10 +946,12 @@ async fn execute_fanout_pd(
         "PD fan-out: one single-sample pair per sample, each with its own room"
     );
     let child_encodes: Vec<(Option<EncodeWatch>, Option<tokio::time::Instant>)> =
-        if let Some(input) = prepared {
+        if let Some((input, request_deadline)) = prepared {
             launch_fanout_prepared_encodes(&mut subs, input, workers, &mut count, ledger)?
                 .into_iter()
-                .map(|(watch, deadline)| (Some(watch), Some(deadline)))
+                .map(|(watch, deadline)| {
+                    (Some(watch.with_deadline(request_deadline)), Some(deadline))
+                })
                 .collect()
         } else {
             vec![(encode, None); subs.len()]
@@ -1021,8 +1024,40 @@ async fn execute_fanout_pd(
 
 /// Dispatch one EPD attempt: launch the encode handoff alongside PD dispatch and disarm push
 /// cleanups on success.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn execute_epd_dispatch(
+    proto_request: ProtoGenerateRequest,
+    clients: &mut ClientSelection,
+    workers: &WorkerSelection,
+    model: &str,
+    encode: Option<EncodeOutputs>,
+    encode_watch: &mut Option<EncodeWatch>,
+    prefill: PrefillAhead,
+    ledger: &AttemptLedger,
+    behind: Option<DecodeBehindPrefill<'_>>,
+    language_model_reads_grids: bool,
+    worker_registry: &WorkerRegistry,
+) -> Result<ExecutionResult, Response> {
+    execute_epd_dispatch_with_deadline(
+        proto_request,
+        clients,
+        workers,
+        model,
+        encode,
+        encode_watch,
+        prefill,
+        ledger,
+        behind,
+        language_model_reads_grids,
+        worker_registry,
+        None,
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn execute_epd_dispatch_with_deadline(
     mut proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
@@ -1034,6 +1069,7 @@ pub(super) async fn execute_epd_dispatch(
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
+    request_deadline: Option<tokio::time::Instant>,
 ) -> Result<ExecutionResult, Response> {
     let is_push = matches!(encode, Some(EncodeOutputs::Push(_)));
     let is_prepared = matches!(encode, Some(EncodeOutputs::PreparedInput(_)));
@@ -1056,7 +1092,7 @@ pub(super) async fn execute_epd_dispatch(
                     ledger,
                     None,
                     None,
-                    Some(*input),
+                    Some((*input, request_deadline)),
                 )
                 .await?;
                 return Ok(attribute_pd_sides(result, workers, streaming, None));
@@ -1071,6 +1107,9 @@ pub(super) async fn execute_epd_dispatch(
             ledger,
         )
         .await?;
+        if let Some(watch) = encode_watch.as_mut() {
+            watch.request_deadline = request_deadline;
+        }
         let result = execute_pd_dispatch(
             proto_request,
             clients,
@@ -1167,6 +1206,7 @@ impl FailedEncode {
 pub(crate) struct EncodeWatch {
     watch: watch::Receiver<Option<EncodeDispatchFailure>>,
     encoders: Arc<[Arc<dyn Worker>]>,
+    request_deadline: Option<tokio::time::Instant>,
 }
 
 impl EncodeWatch {
@@ -1174,7 +1214,26 @@ impl EncodeWatch {
         watch: watch::Receiver<Option<EncodeDispatchFailure>>,
         encoders: Arc<[Arc<dyn Worker>]>,
     ) -> Self {
-        Self { watch, encoders }
+        Self {
+            watch,
+            encoders,
+            request_deadline: None,
+        }
+    }
+
+    fn with_deadline(mut self, deadline: Option<tokio::time::Instant>) -> Self {
+        self.request_deadline = deadline;
+        self
+    }
+
+    /// Caps the encoder grace window strictly inside any active request deadline so grace cannot
+    /// push an already-answered decoder into the outer `dispatch_timed_out` 504 handler.
+    fn grace_deadline(&self) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        let grace = now + ENCODE_FAILURE_GRACE;
+        self.request_deadline.map_or(grace, |d| {
+            grace.min(d.checked_sub(Duration::from_millis(1)).unwrap_or(now))
+        })
     }
 
     pub(crate) fn encoders(&self) -> &[Arc<dyn Worker>] {
@@ -1431,7 +1490,7 @@ async fn await_encode_grace(
     decode: Option<&mut ProtoStream>,
     allow_retryable: bool,
 ) -> GraceOutcome {
-    let deadline = tokio::time::Instant::now() + ENCODE_FAILURE_GRACE;
+    let deadline = watch.grace_deadline();
     await_encode_grace_until(watch, decode, deadline, allow_retryable).await
 }
 
@@ -1540,7 +1599,7 @@ async fn resolve_prefill_alone_grace(
     mut decode: SideDispatch,
     handoff_to: Option<&Arc<dyn Worker>>,
 ) -> PdDispatchOutcome {
-    let deadline = tokio::time::Instant::now() + ENCODE_FAILURE_GRACE;
+    let deadline = race.watch.grace_deadline();
     let allow_retryable = !is_decode_internal(&error);
     let mut held_dec_err: Option<tonic::Status> = None;
     loop {
@@ -3615,20 +3674,27 @@ pub(crate) async fn first_prefill_response_within(
             .is_some_and(|item| item.as_ref().err().is_some_and(is_decode_internal))
     };
     let on_decode_rej =
-        |encode: &Option<EncodeWatch>, error: &tonic::Status, prefill_internal: bool| match encode
-            .as_ref()
-            .and_then(|w| w.published_for_decode(error))
-            .filter(|f| !prefill_internal || f.retryable_encoder().is_none())
-        {
-            Some(failure) => Err(first_verdict(&failure)),
-            None => Ok(FirstItem::Failure),
+        |encode: &Option<EncodeWatch>, error: &tonic::Status, stream: &mut ProtoStream| {
+            let _ = futures::FutureExt::now_or_never(stream.first_response());
+            if stream.has_output_ahead() {
+                return Ok(FirstItem::Response);
+            }
+            let prefill_internal = prefill_is_internal(stream);
+            match encode
+                .as_ref()
+                .and_then(|w| w.published_for_decode(error))
+                .filter(|f| !prefill_internal || f.retryable_encoder().is_none())
+            {
+                Some(failure) => Err(first_verdict(&failure)),
+                None => Ok(FirstItem::Failure),
+            }
         };
     if encode.is_some() {
         if let Some(error) = partner
             .as_ref()
             .and_then(|(_, d)| terminal_decode_rejection(d))
         {
-            return on_decode_rej(&encode, &error, prefill_is_internal(stream));
+            return on_decode_rej(&encode, &error, stream);
         }
     }
     let mut decode_engine_err = partner.as_ref().is_some_and(|(_, d)| {
@@ -3673,7 +3739,7 @@ pub(crate) async fn first_prefill_response_within(
                         }
                     }
                     DecodeFirstItem::TerminalRejection(error) if encode.is_some() => {
-                        return on_decode_rej(&encode, &error, prefill_is_internal(stream));
+                        return on_decode_rej(&encode, &error, stream);
                     }
                     DecodeFirstItem::TerminalRejection(_) | DecodeFirstItem::Other => {}
                 }
@@ -3765,7 +3831,7 @@ pub(crate) mod tests {
             common::stages::encode,
             proto_wrapper::ProtoEmbedComplete,
             regular::streaming::tests::eof::{
-                complete, gated_stream, scripted_stream, status_stream,
+                complete, gated_status_stream, gated_stream, scripted_stream, status_stream,
             },
         },
     };
@@ -9916,7 +9982,8 @@ pub(crate) mod tests {
                 _ => false,
             });
             let (dg_tx, dg_rx) = oneshot::channel();
-            let (d_g, _ds_g) = gated_stream(Vec::new(), dg_rx, Vec::new(), "13").await;
+            let (d_g, _ds_g) =
+                gated_status_stream(dg_rx, &Status::internal("kv transfer failed")).await;
             let (p_i, _ps_i) = status_stream(&Status::internal("scheduler oom")).await;
             let (w_i, tx_i) = encode_watch();
             #[expect(
@@ -9931,8 +9998,46 @@ pub(crate) mod tests {
             });
             let r_i = run_parallel_err(&sides, p_i, d_g, w_i).await;
             assert!(r_i.extensions().get::<FailedEncode>().is_none());
-            assert_eq!(r_i.status() == StatusCode::BAD_REQUEST, want_enc);
+            assert_eq!(
+                r_i.status(),
+                if want_enc {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            );
         }
+        for pre_buffered in [false, true] {
+            let (p_rdy, _ps_rdy) = status_stream(&Status::internal("scheduler oom")).await;
+            let (mut d_rdy, _ds_rdy) = status_stream(&Status::internal("kv transfer failed")).await;
+            if pre_buffered {
+                assert!(d_rdy.first_item_ahead().await.is_some());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let r_rdy = run_parallel_err(&sides, p_rdy, d_rdy, pw(ret("d"))).await;
+            assert!(r_rdy.extensions().get::<FailedEncode>().is_none());
+            assert_eq!(r_rdy.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+
+        let (de_cap, _s_cap) = status_stream(&Status::internal(ENGINE_ERROR_MESSAGE)).await;
+        let (w_cap, _tx_cap) = encode_watch();
+        let req_dl = tokio::time::Instant::now() + Duration::from_millis(100);
+        let bounded = tokio::time::timeout_at(
+            req_dl,
+            disp(
+                Box::pin(async { Err(Status::unavailable("prefill unavail")) }),
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok(de_cap)
+                }),
+                w_cap.with_deadline(Some(req_dl)),
+            ),
+        )
+        .await
+        .expect("grace wait must settle before request deadline");
+        assert!(
+            matches!(bounded, PdDispatchOutcome::Both(Err(ref e), Ok(_)) if e.code() == Code::Unavailable)
+        );
     }
 
     #[tokio::test]
