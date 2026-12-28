@@ -1393,9 +1393,9 @@ impl Engine {
         let taken =
             self.emits() == Emits::Arguments && self.close_call(Closed::Marker, &terminal, out);
         let shown = !taken && shows;
+        let opens_call = next != 0 && self.format.emits(next) == Emits::Arguments;
         let ends_thought_first = self.emits() == Emits::Reasoning
-            && (self.format.emits(next) == Emits::Arguments
-                || (shown && self.format.emits(next) != Emits::Reasoning));
+            && (opens_call || (shown && self.format.emits(next) != Emits::Reasoning));
         if ends_thought_first {
             out.push(Event::ReasoningEnd);
         }

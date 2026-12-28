@@ -161,6 +161,7 @@ mod tests {
             let name = &case["name"];
             let output = case["output"].as_str().unwrap();
             let forced = case["choice"]["function"]["name"].as_str();
+            // SGLang narrows the grammar for a named choice, while its parser sees all tools.
             let allowed: Vec<_> = tools
                 .iter()
                 .filter(|tool| forced.is_none_or(|name| tool.function.name == name))

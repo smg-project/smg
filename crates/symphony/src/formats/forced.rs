@@ -990,4 +990,42 @@ mod tests {
             "a tool with no name"
         );
     }
+
+    #[test]
+    fn explicit_think_closer_precedes_reasoning_end_for_forced_calls() {
+        for (written, payload) in [
+            (ForcedCall::List, r#"plan</think>{"name":"loo"#),
+            (ForcedCall::Arguments, r#"plan</think>{"city":"Pa"#),
+        ] {
+            let format = qwen3(CallSyntax::Json).with_forced_call(written);
+            for finish in [EngineFinish::Length, EngineFinish::Stop] {
+                let events = drive_to(
+                    &mut Engine::new(format.clone(), Declared::default().forcing("lookup")),
+                    "<|im_start|>assistant\n<think>\n",
+                    &[payload],
+                    finish,
+                );
+                let dropped_at = events
+                    .iter()
+                    .position(|event| {
+                        matches!(
+                            event,
+                            Event::Dropped {
+                                text,
+                                why: DropReason::Wrapper
+                            } if text.text == "</think>"
+                        )
+                    })
+                    .expect("think closer dropped as wrapper");
+                let ended_at = events
+                    .iter()
+                    .position(|event| matches!(event, Event::ReasoningEnd))
+                    .expect("reasoning end");
+                assert!(
+                    dropped_at < ended_at,
+                    "{written:?}: </think> must precede ReasoningEnd: {events:?}"
+                );
+            }
+        }
+    }
 }

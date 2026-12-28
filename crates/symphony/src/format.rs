@@ -594,6 +594,8 @@ impl Format {
         self
     }
 
+    /// A stop inside `state`'s open call ends the call as a cut would: its arguments stay a JSON
+    /// prefix, and its end still says `CallEnd::Stop`.
     #[must_use]
     pub(crate) fn cuts_at_stop(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -601,6 +603,8 @@ impl Format {
         self
     }
 
+    /// For [`Self::unprompted`] alone: a text whose first marker leaves the thought, and leads
+    /// into none, began inside the thought, though another row reads that marker in the answer.
     #[must_use]
     pub(crate) fn unprompted_thought_on_exit(mut self) -> Self {
         self.unprompted_starts_in_thought = true;
