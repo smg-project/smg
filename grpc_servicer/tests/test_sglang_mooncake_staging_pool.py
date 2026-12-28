@@ -22,9 +22,12 @@ from smg_grpc_servicer.sglang import epd_encoder, epd_staging_pool
 def _clear_mooncake_pool_env(monkeypatch):
     """Isolate tests from inherited pool env vars and process-lifetime slab quarantine."""
     monkeypatch.delenv(epd_encoder.MOONCAKE_POOL_MB_ENV, raising=False)
+    orig_slabs = epd_encoder._PINNED_FAILED_SLABS
     yield
     with epd_encoder._PINNED_FAILED_SLABS_LOCK:
         epd_encoder._PINNED_FAILED_SLABS.clear()
+        if orig_slabs is not epd_encoder._PINNED_FAILED_SLABS:
+            orig_slabs.clear()
 
 
 class _FakeMooncakeEngine:
@@ -1719,6 +1722,7 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
                 gc.collect()
             super().put(key, slab)
 
+    orig_slabs10 = epd_encoder._PINNED_FAILED_SLABS
     reentrant_slabs = _GCOnPutRegistry()
     monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", reentrant_slabs)
     was_gc_enabled = gc.isenabled()
@@ -1754,6 +1758,8 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
             gc.enable()
         with epd_encoder._PINNED_FAILED_SLABS_LOCK:
             reentrant_slabs.clear()
+            orig_slabs10.discard_key(pool10._slab_pin_key)
+    assert not any(s is slab10 for s in orig_slabs10)
 
 
 def test_epd_launcher_serve_closes_staging_pool_when_startup_skips_serve_native(
