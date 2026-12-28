@@ -174,6 +174,7 @@ pub struct Answers {
     /// entry states it, so no other rule passes answers whose status the cell did not name.
     pub status: Statuses,
     pub code: Option<String>,
+    pub param: Option<String>,
     #[serde(default, deserialize_with = "header_rules")]
     pub headers: BTreeMap<String, HeaderRule>,
     #[serde(default)]
