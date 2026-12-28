@@ -199,7 +199,9 @@ impl DeepseekV41Processor {
                 .unwrap_or(DEFAULT_MAX_NUM_TOKENS)
                 .max(MIN_MAX_NUM_TOKENS),
             min_pixels: config.min_pixels.unwrap_or(DEFAULT_MIN_PIXELS),
-            max_wh_ratio: config.get_extra("max_wh_ratio"),
+            max_wh_ratio: config
+                .get_extra::<f64>("max_wh_ratio")
+                .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
         }
     }
 
@@ -345,6 +347,12 @@ impl DeepseekV41Processor {
     /// every image.
     fn checked_plan(&self, width: u32, height: u32) -> Result<GridPlan, TransformError> {
         let plan = self.plan_image_grid(width, height);
+        if plan.n_vit_h == 0 || plan.n_vit_w == 0 {
+            return Err(TransformError::ShapeError(format!(
+                "a {width}x{height} image plans an empty {}x{} patch grid",
+                plan.n_vit_h, plan.n_vit_w
+            )));
+        }
         if let Some((bytes, limit)) = buffer_over_decoder_limit(
             plan.best_width as u64,
             plan.best_height as u64,
@@ -499,6 +507,11 @@ fn with_spans(
 }
 
 impl VisionPreProcessor for DeepseekV41Processor {
+    /// An image's resize plan, padding and patches depend on that image and the config only.
+    fn supports_per_image_preprocessing(&self) -> bool {
+        true
+    }
+
     fn default_mean(&self) -> [f64; 3] {
         [0.5, 0.5, 0.5]
     }
@@ -572,6 +585,19 @@ impl VisionPreProcessor for DeepseekV41Processor {
         Ok(self.checked_plan(width, height)?.num_image_tokens())
     }
 
+    fn image_input_elements(&self, width: u32, height: u32) -> Option<usize> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let plan = self.checked_plan(width, height).ok()?;
+        let p = self.patch_size;
+        output_len(&[plan.n_vit_h, plan.n_vit_w, 3, p, p]).ok()
+    }
+
+    fn patch_downsample_geometry(&self) -> Option<(usize, usize)> {
+        Some((self.patch_size, self.downsample_ratio))
+    }
+
     fn model_name(&self) -> &'static str {
         "deepseek_v41"
     }
@@ -583,6 +609,7 @@ mod tests {
     use crate::{
         encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits},
         vision::transforms::RGB_PIXEL_BYTES,
+        FieldLayout,
     };
 
     fn plan(width: u32, height: u32) -> GridPlan {
@@ -937,6 +964,48 @@ mod tests {
         }
     }
 
+    /// What the pixel cache relies on: images prepared one by one and joined equal the batch.
+    #[test]
+    fn images_prepared_one_by_one_and_joined_equal_the_batch() {
+        let processor = DeepseekV41Processor::new();
+        assert!(processor.supports_per_image_preprocessing());
+        let layouts = std::collections::HashMap::from([
+            ("vit_grid".to_string(), FieldLayout::Batched),
+            ("llm_grid".to_string(), FieldLayout::Batched),
+            ("types".to_string(), FieldLayout::flat("types_per_image")),
+            ("patches_per_image".to_string(), FieldLayout::Batched),
+            ("types_per_image".to_string(), FieldLayout::Batched),
+        ]);
+        let images = [
+            gradient(640, 480, 3),
+            gradient(1920, 1080, 5),
+            gradient(96, 48, 9),
+        ];
+        let refs = [&images[0], &images[1], &images[2], &images[0]];
+        let batch = processor.preprocess(&refs).unwrap();
+        let parts: Vec<_> = refs
+            .iter()
+            .map(|image| processor.preprocess(&[*image]).unwrap())
+            .collect();
+        let joined =
+            PreprocessedEncoderInputs::concat_refs(&parts.iter().collect::<Vec<_>>(), &layouts)
+                .unwrap();
+        assert_eq!(joined.encoder_input.shape(), batch.encoder_input.shape());
+        assert!(
+            joined.encoder_input.write_as(EncoderDtype::Uint8)
+                == batch.encoder_input.write_as(EncoderDtype::Uint8)
+        );
+        assert_eq!(joined.feature_token_counts, batch.feature_token_counts);
+        assert_eq!(joined.item_sizes, batch.item_sizes);
+        for (key, value) in &batch.model_specific {
+            assert_eq!(
+                format!("{:?}", joined.model_specific[key]),
+                format!("{value:?}"),
+                "{key}"
+            );
+        }
+    }
+
     /// The two roads of a band write the same bytes: the tables' walk, which
     /// every core runs for `float16` and a core without the vector unit for
     /// `bfloat16`, and the road the writer picks on this host, over an image
@@ -1102,5 +1171,72 @@ mod tests {
         assert!(width * width * TENSOR_PIXEL_BYTES <= limit);
         assert!(width * height * TENSOR_PIXEL_BYTES > limit);
         assert!(processor.calculate_num_tokens(300, 900).is_err());
+    }
+
+    #[test]
+    fn image_input_elements_matches_preprocessed_patch_tensors() {
+        let default_proc = DeepseekV41Processor::new();
+        for (w, h) in [(100, 100), (640, 480), (1920, 1080), (546, 546)] {
+            let image = gradient(w, h, 3);
+            let out = default_proc.preprocess(&[&image]).unwrap();
+            assert_eq!(
+                default_proc.image_input_elements(w, h),
+                Some(out.encoder_input.view().len()),
+                "{w}x{h}"
+            );
+            let wire = default_proc
+                .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+                .expect("bf16 wire")
+                .unwrap();
+            assert_eq!(
+                default_proc.image_input_elements(w, h),
+                Some(wire.encoder_input.view().len()),
+                "{w}x{h} wire"
+            );
+        }
+
+        let custom_cfg: PreProcessorConfig =
+            serde_json::from_value(serde_json::json!({"patch_size": 16, "downsample_ratio": 2}))
+                .unwrap();
+        let custom_proc = DeepseekV41Processor::from_preprocessor_config(&custom_cfg);
+        let image = gradient(640, 480, 5);
+        let out = custom_proc.preprocess(&[&image]).unwrap();
+        assert_eq!(
+            custom_proc.image_input_elements(640, 480),
+            Some(out.encoder_input.view().len())
+        );
+    }
+
+    #[test]
+    fn image_input_elements_rejects_zero_and_over_limit_dimensions() {
+        let processor = DeepseekV41Processor::new();
+        for (w, h) in [(0, 0), (0, 100), (100, 0)] {
+            assert_eq!(processor.image_input_elements(w, h), None, "{w}x{h}");
+        }
+        let huge_plan_cfg = PreProcessorConfig::from_json(
+            r#"{"min_pixels":67108864,"max_image_tokens":1099511627776}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            DeepseekV41Processor::from_preprocessor_config(&huge_plan_cfg)
+                .image_input_elements(640, 480),
+            None
+        );
+        let oversized_patch = DeepseekV41Processor {
+            patch_size: 1 << 30,
+            ..DeepseekV41Processor::new()
+        };
+        assert_eq!(oversized_patch.image_input_elements(1, 1), None);
+        let degenerate_grid = DeepseekV41Processor {
+            downsample_ratio: 1,
+            max_n_token: 5,
+            min_pixels: 0,
+            ..DeepseekV41Processor::new()
+        };
+        assert_eq!(degenerate_grid.image_input_elements(199, 100), None);
+        assert!(matches!(
+            degenerate_grid.calculate_num_tokens(199, 100),
+            Err(TransformError::ShapeError(_))
+        ));
     }
 }

@@ -45,8 +45,8 @@ use crate::{
                 decode_wire_output, SlimOutputLayout, TokenSpeedOutput, TokenSpeedWireOutput,
             },
             request::{
-                supports_cache_session_id, TokenSpeedRequestType, TokenizedGenerateReqInput,
-                TOKENIZED_GENERATE_REQ_INPUT_TAG,
+                supports_cache_session_id, supports_peer_holder, TokenSpeedRequestType,
+                TokenizedGenerateReqInput, TOKENIZED_GENERATE_REQ_INPUT_TAG,
             },
         },
         EngineBatch, EngineLoad, EngineProtocol, UtilityReply,
@@ -69,6 +69,14 @@ impl TokenSpeedProtocol {
             .positional_layouts
             .get(TOKENIZED_GENERATE_REQ_INPUT_TAG)
             .is_some_and(|fields| supports_cache_session_id(fields))
+    }
+
+    /// Whether this engine declares the request fields that name a peer to read the prefix from.
+    pub fn supports_peer_holder(ready: &EngineCoreReadyResponse) -> bool {
+        ready
+            .positional_layouts
+            .get(TOKENIZED_GENERATE_REQ_INPUT_TAG)
+            .is_some_and(|fields| supports_peer_holder(fields))
     }
 }
 

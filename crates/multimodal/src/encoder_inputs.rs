@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, TryReserveError},
     fmt,
     mem::{size_of, size_of_val},
     ops::Range,
@@ -11,7 +11,9 @@ use anyhow::{Context, Result as AnyhowResult};
 use ndarray::{Array, ArrayD, ArrayViewD, Axis, Dimension, IxDyn, Slice};
 
 use crate::{
-    buffer_pool, pixel_convert,
+    buffer_pool,
+    error::TransformError,
+    pixel_convert,
     types::FieldLayout,
     vision::{execution, scratch},
     WireBytes,
@@ -680,19 +682,28 @@ impl EncoderInput {
     }
 }
 
+// The gateway answers this error with a 500: the request is not at fault.
+fn refused_join(refused: TryReserveError) -> TransformError {
+    TransformError::ReserveRefused(format!("cannot reserve the joined wire: {refused}"))
+}
+
 fn concat_byte_slices(slices: &[&[u8]], len: usize) -> AnyhowResult<Vec<u8>> {
     let tasks = execution::task_count(len, slices.len(), 1);
-    if tasks == 1 {
+    let taken = if tasks == 1 {
         // Pooled like the banded join below: a buffer of the exact length is
         // no class of the pool, so every request would allocate it anew.
-        let mut bytes = buffer_pool::take_empty(len).context("cannot reserve the joined wire")?;
+        buffer_pool::take_empty(len)
+    } else {
+        buffer_pool::try_take(len)
+    };
+    let mut bytes = taken.map_err(refused_join)?;
+    if tasks == 1 {
         for slice in slices {
             bytes.extend_from_slice(slice);
         }
         return Ok(bytes);
     }
 
-    let mut bytes = buffer_pool::try_take(len).context("cannot reserve the joined wire")?;
     let mut remaining = bytes.as_mut_slice();
     execution::scope(|spawner| {
         for group in slices.chunks(slices.len().div_ceil(tasks)) {
@@ -1986,6 +1997,15 @@ mod tests {
     use ndarray::Array4;
 
     use super::*;
+
+    #[test]
+    fn a_join_that_cannot_reserve_its_bytes_is_refused_as_the_gateways_fault() {
+        let error = concat_byte_slices(&[&[]], isize::MAX as usize).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<TransformError>(),
+            Some(TransformError::ReserveRefused(_))
+        ));
+    }
 
     #[test]
     fn floats_on_the_bfloat16_wire_take_the_word_of_each_value_alone() {

@@ -134,7 +134,26 @@ pub async fn serve_with_listener_until(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
-    serve_on(cfg, listener, None, Subscriptions::Enabled, shutdown).await;
+    serve_on(cfg, listener, None, Subscriptions::Enabled, None, shutdown).await;
+}
+
+/// Serve a mock gRPC worker with an optional `smg.grpc.realtime.v1.RealtimeService` mounted on the
+/// same listener. Pass `None` to emulate an older worker that predates the service.
+pub async fn serve_with_realtime_until(
+    cfg: Arc<Config>,
+    listener: TcpListener,
+    realtime: Option<crate::realtime::MockRealtimeService>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    serve_on(
+        cfg,
+        listener,
+        None,
+        Subscriptions::Enabled,
+        realtime,
+        shutdown,
+    )
+    .await;
 }
 
 pub async fn serve_polled_until(
@@ -142,7 +161,15 @@ pub async fn serve_polled_until(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
-    serve_on(cfg, listener, None, Subscriptions::Unimplemented, shutdown).await;
+    serve_on(
+        cfg,
+        listener,
+        None,
+        Subscriptions::Unimplemented,
+        None,
+        shutdown,
+    )
+    .await;
 }
 
 pub async fn serve_with_listeners_until(
@@ -156,6 +183,7 @@ pub async fn serve_with_listeners_until(
         listener,
         Some(bootstrap),
         Subscriptions::Enabled,
+        None,
         shutdown,
     )
     .await;
@@ -232,6 +260,7 @@ async fn serve_on(
     listener: TcpListener,
     bootstrap: Option<TcpListener>,
     subscriptions: Subscriptions,
+    realtime: Option<crate::realtime::MockRealtimeService>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
     let addr = listener.local_addr().ok();
@@ -332,6 +361,7 @@ async fn serve_on(
             }
         }
     });
+    let realtime = realtime.map(|service| service.with_shutdown(stopped.clone()));
     let service = MockScheduler {
         cfg,
         name,
@@ -410,6 +440,7 @@ async fn serve_on(
             ),
         };
         if let Err(e) = routes
+            .add_optional_service(realtime.map(crate::realtime::MockRealtimeService::into_server))
             .add_service(HealthServer::new(health))
             .serve_with_incoming_shutdown(incoming, pending())
             .await
@@ -3620,6 +3651,59 @@ mod tests {
         assert_eq!(engine.fault_status().cut_total, 1, "one cut, counted once");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn abort_on_rank_zero_leaves_rank_one_gen_throughput_untouched() {
+        let (service, _stop) = scheduler_with_ranks(2, 65_418);
+        let rank1_tp = || async {
+            TokenSpeedScheduler::get_loads(&service, Request::new(Default::default()))
+                .await
+                .expect("loads")
+                .into_inner()
+                .loads[1]
+                .gen_throughput
+        };
+        let finish = |frames: Vec<Result<ts::GenerateResponse, Status>>| match frames.last() {
+            Some(Ok(ts::GenerateResponse {
+                response: Some(ts::generate_response::Response::Complete(c)),
+                ..
+            })) => c.finish_reason.clone(),
+            other => panic!("expected Complete, got {other:?}"),
+        };
+        let req = |id, rank, max_new| Request::new(generate_request(id, Some(rank), max_new));
+        let warm = TokenSpeedScheduler::generate(&service, req("r1-warm", 1, 4))
+            .await
+            .expect("rank 1")
+            .into_inner();
+        let frames: Vec<_> = tokio::time::timeout(Duration::from_secs(5), warm.collect())
+            .await
+            .expect("rank 1 finished");
+        assert_eq!(finish(frames), "length");
+        tokio::time::sleep(Duration::from_millis(7)).await;
+        let before = rank1_tp().await;
+        assert!(before > 0.0);
+
+        service.ranks[0].engine.pause();
+        let on_rank0 = TokenSpeedScheduler::generate(&service, req("r0-aborted", 0, 6))
+            .await
+            .expect("rank 0")
+            .into_inner();
+        tokio::time::sleep(Duration::from_millis(9)).await;
+        let abort_req = ts::AbortRequest {
+            request_id: "r0-aborted".to_string(),
+            ..Default::default()
+        };
+        TokenSpeedScheduler::abort(&service, Request::new(abort_req))
+            .await
+            .expect("abort rpc");
+        let frames: Vec<_> = tokio::time::timeout(Duration::from_secs(5), on_rank0.collect())
+            .await
+            .expect("rank 0 aborted");
+        assert_eq!(finish(frames), "abort");
+        tokio::time::sleep(Duration::from_millis(11)).await;
+        let after = rank1_tp().await;
+        assert_eq!(after.to_bits(), before.to_bits(), "{before} -> {after}");
+    }
+
     #[tokio::test]
     async fn a_prefill_worker_under_prefill_engine_runs_the_prompt_on_its_engine() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -4253,6 +4337,129 @@ mod tests {
             .expect("an item")
             .expect("a record");
         assert!(first.load.is_some_and(|load| load.load_only));
+    }
+
+    #[tokio::test]
+    async fn grpc_multi_turn_pair_omits_last_token_block_and_streams_ruled_kv_events() {
+        let out = vec![201_u32, 202, 203, 204, 205, 206];
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                engine: engine::EngineParams {
+                    block_size: 4,
+                    output_prefix: out.clone(),
+                    timing: engine::TimingModel::linear(),
+                    pass_time_scale: 0.001,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            65_144,
+        );
+        let mut kv_stream = service
+            .subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                load_records_before_first_batch: false,
+                loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: 0,
+            }))
+            .await
+            .expect("kv events")
+            .into_inner();
+
+        let run = |id: &'static str, ids: Vec<u32>, max_new: u32| {
+            let service = &service;
+            async move {
+                tokio::time::timeout(Duration::from_secs(20), async move {
+                    let mut req = generate_request(id, None, max_new);
+                    req.tokenized = Some(ts::TokenizedInput {
+                        input_ids: ids,
+                        ..Default::default()
+                    });
+                    let mut stream = service
+                        .generate(Request::new(req))
+                        .await
+                        .expect("accepted")
+                        .into_inner();
+                    let mut streamed = Vec::new();
+                    while let Some(frame) = stream.next().await {
+                        match frame.expect("frame").response {
+                            Some(ts::generate_response::Response::Chunk(chunk)) => {
+                                streamed.extend(chunk.token_ids);
+                            }
+                            Some(ts::generate_response::Response::Complete(complete)) => {
+                                assert_eq!(complete.output_ids, streamed);
+                                return (complete.cached_tokens, complete.output_ids);
+                            }
+                            _ => {}
+                        }
+                    }
+                    panic!("{id}: missing Complete");
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{id}: timed out after 20s"))
+            }
+        };
+
+        let p_bound: Vec<u32> = (10..16).collect();
+        let (c1, o1) = run("turn-1-bound", p_bound.clone(), 6).await;
+        assert_eq!((c1, o1.as_slice()), (0, out.as_slice()));
+        let t2_bound: Vec<u32> = p_bound
+            .iter()
+            .copied()
+            .chain(o1.iter().copied())
+            .chain([301, 302])
+            .collect();
+        let keys_bound = Engine::block_keys(&t2_bound, 4);
+        let (c2, _) = run("turn-2-bound", t2_bound, 1).await;
+        assert_eq!(c2, 8, "turn 2 misses turn 1's last-token block");
+
+        let p_short: Vec<u32> = (40..46).collect();
+        let (c1s, o1s) = run("turn-1-short", p_short.clone(), 5).await;
+        assert_eq!((c1s, o1s.as_slice()), (0, &out[..5]));
+        let t2_short: Vec<u32> = p_short
+            .iter()
+            .copied()
+            .chain(o1s.iter().copied())
+            .chain([501, 502])
+            .collect();
+        let keys_short = Engine::block_keys(&t2_short, 4);
+        let (c2s, _) = run("turn-2-short", t2_short, 1).await;
+        assert_eq!(c2s, 8, "one token short of boundary loses nothing");
+
+        let mut stores = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stores.len() < 6 {
+            let batch = tokio::time::timeout_at(deadline, kv_stream.next())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for 6 Stored events (got {})",
+                        stores.len()
+                    )
+                })
+                .expect("open")
+                .expect("ok");
+            for ev in batch.events {
+                if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                    let hashes: Vec<u64> = s.blocks.iter().map(|b| b.block_hash as u64).collect();
+                    stores.push((s.parent_block_hash.map(|h| h as u64), hashes));
+                }
+            }
+        }
+        assert_eq!(
+            stores,
+            [
+                (None, vec![keys_bound[0]]),
+                (Some(keys_bound[0]), vec![keys_bound[1]]),
+                (Some(keys_bound[1]), vec![keys_bound[2]]),
+                (None, vec![keys_short[0]]),
+                (Some(keys_short[0]), vec![keys_short[1]]),
+                (Some(keys_short[1]), vec![keys_short[2]]),
+            ],
+            "both multi-turn chains emit their ruled Stored events and parents"
+        );
     }
 
     #[tokio::test]
