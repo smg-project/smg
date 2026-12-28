@@ -208,8 +208,9 @@ fn a_concurrent_reader_sees_each_step_of_a_reuse_whole() {
                 let first = taken.load(Ordering::Acquire);
                 let groups = view.groups();
                 let cap = view.cap(&path, 4, 16);
-                // The writer may have taken one step more than it has told.
-                let last = (taken.load(Ordering::Acquire) + 1).min(held.len() - 1);
+                // The writer waits until a step is seen, then may take the next before telling.
+                let waits = seen.load(Ordering::Relaxed) < first;
+                let last = (first + usize::from(!waits)).min(held.len() - 1);
                 let steps = &held[first..=last];
                 assert!(
                     steps.iter().any(|step| groups == [step.0]),

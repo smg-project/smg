@@ -215,7 +215,7 @@ impl WorkerGroups {
 
     /// A missing or unknown kind preserves a known kind.
     /// [`GroupKind::Main`] with width 0 instead resets a learned group to [`GroupKind::Unknown`]
-    /// with zero width and counts, as every group starts; it adds no group and drops no membership.
+    /// with zero width and counts. Its blocks stay: it caps as if new only after [`Self::clear`].
     pub fn learn(&self, index: u32, kind: Option<GroupKind>, width: u32) {
         let inner = &mut *self.inner.write();
         if width == 0 && kind == Some(GroupKind::Main) {
