@@ -3,7 +3,8 @@
 use symphony::quoted::Quoted;
 
 /// `pieces` as a parser is given them, where each begins, and what takes the marks out again. A
-/// piece that is a tag's text was the tag's token where `written(at)`; any other tag was spelled.
+/// piece that is a tag's text was the tag's token where `written(at)`; any other tag was spelled,
+/// a character at a time.
 pub fn quoting(
     tokens: &[&'static str],
     pieces: &[&str],
@@ -14,11 +15,18 @@ pub fn quoting(
     for (at, piece) in pieces.iter().enumerate() {
         let from = text.len();
         starts.push(from);
-        text.push_str(piece);
         let token = read..read + piece.len();
         read = token.end;
-        let is_token = tokens.contains(piece) && written(at);
-        quoted.mark(&mut text, from, is_token.then_some(token));
+        if tokens.contains(piece) && written(at) {
+            text.push_str(piece);
+            quoted.mark(&mut text, from, Some(token));
+            continue;
+        }
+        for letter in piece.chars() {
+            let from = text.len();
+            text.push(letter);
+            quoted.mark(&mut text, from, None);
+        }
     }
     (text, starts, quoted)
 }
