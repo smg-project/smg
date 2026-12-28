@@ -1763,21 +1763,10 @@ async fn run(
             }
             tokio::task::yield_now().await;
         }
-        // The pass's blocks reach the shared tier before its tokens reach the
-        // streams, so nothing a finished stream sets off can miss them.
+        // Publish every state of the pass (shared tier, cache mirror, records,
+        // replay, load) before releasing its KV batch and delivering its events,
+        // so no reader woken by an event or batch sees state older than the pass.
         publish_to_global_l3(&params, &step.inserted, step.restored_tokens);
-        if params.request_overhead_ms > 0.0 {
-            let overhead = Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
-            let at = Instant::now() + overhead;
-            state.deliver_sends(step.sends, |tx, mut ev| {
-                ev.shift_scheduling(overhead);
-                let _ = shared.deliver_tx.send((at, tx, ev));
-            });
-        } else {
-            state.deliver_sends(step.sends, |tx, ev| {
-                let _ = tx.send(ev);
-            });
-        }
         if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
             let mut mirror = shared
                 .cache_mirror
@@ -1801,7 +1790,7 @@ async fn run(
                 admitted_unix_ms: unix_ms(admitted_at),
             });
         }
-        if let Some(mut batch) = step.batch {
+        let replay_batch = step.batch.map(|mut batch| {
             batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
             let batch = Arc::new(batch);
             let evicted = {
@@ -1815,6 +1804,16 @@ async fn run(
                 evicted
             };
             drop(evicted);
+            batch
+        });
+        if let Some(sample) = step.prefill_sample {
+            let rate = state.record_prefill_sample(Instant::now(), sample);
+            step.snapshot.prefill_throughput = Some(rate);
+        }
+        shared.note_output();
+        shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
+        shared.publish(&state, step.snapshot);
+        if let Some(batch) = replay_batch {
             let faults = &shared.faults;
             let dropped = faults
                 .drop_batches
@@ -1834,13 +1833,18 @@ async fn run(
             };
             release(&shared, item, release_at);
         }
-        if let Some(sample) = step.prefill_sample {
-            let rate = state.record_prefill_sample(Instant::now(), sample);
-            step.snapshot.prefill_throughput = Some(rate);
+        if params.request_overhead_ms > 0.0 {
+            let overhead = Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
+            let at = Instant::now() + overhead;
+            state.deliver_sends(step.sends, |tx, mut ev| {
+                ev.shift_scheduling(overhead);
+                let _ = shared.deliver_tx.send((at, tx, ev));
+            });
+        } else {
+            state.deliver_sends(step.sends, |tx, ev| {
+                let _ = tx.send(ev);
+            });
         }
-        shared.note_output();
-        shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
-        shared.publish(&state, step.snapshot);
     }
 }
 
@@ -11955,6 +11959,350 @@ mod tests {
             (notice.sequence_number, notice.publisher_incarnation),
             (0, inc_b)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pass_publishes_state_before_delivering_events() {
+        #[derive(Clone, Copy, Debug)]
+        enum LockCase {
+            Mirror,
+            KvReplay,
+            Snapshot,
+            Release,
+        }
+
+        async fn run_case(case: LockCase, overhead_ms: f64) -> Option<String> {
+            let engine = Engine::spawn(EngineParams {
+                block_size: 16,
+                prefix_cache: true,
+                request_overhead_ms: overhead_ms,
+                timing: TimingModel::Linear {
+                    prefill_tps: 100_000.0,
+                    decode_base_ms: 0.5,
+                    decode_per_req_ms: 0.0,
+                },
+                ..EngineParams::default()
+            });
+
+            let stop_tick = Arc::new(AtomicBool::new(false));
+            let (ticker, _prime_rx) = if overhead_ms > 0.0 {
+                let stop = Arc::clone(&stop_tick);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "ticker task is stopped and awaited before run_case returns"
+                )]
+                let task = tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                });
+                engine.pause();
+                let (prime, prime_rx) = req("pub-order-prime", vec![9], 1);
+                engine.submit(prime);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while engine.in_flight() < 1 {
+                    assert!(Instant::now() < deadline, "{case:?}: prime never queued");
+                    tokio::task::yield_now().await;
+                }
+                engine.resume();
+                while engine.in_flight() > 0 {
+                    assert!(Instant::now() < deadline, "{case:?}: prime never finished");
+                    tokio::task::yield_now().await;
+                }
+                (Some(task), Some(prime_rx))
+            } else {
+                (None, None)
+            };
+
+            engine.pause();
+            if matches!(case, LockCase::Snapshot) {
+                engine.fault_duplicate(1);
+            }
+            let kv_rx = engine.shared.kv_tx.subscribe();
+            let prompt: Vec<u32> = (1..=32).collect();
+            let (request, rx) = req(
+                &format!("pub-order-{case:?}-{overhead_ms}"),
+                prompt.clone(),
+                2,
+            );
+            engine.submit(request);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine.in_flight() < 1 {
+                assert!(Instant::now() < deadline, "{case:?}: request never queued");
+                tokio::task::yield_now().await;
+            }
+
+            let (locked_tx, locked_rx) = oneshot::channel();
+            let (resume_tx, resume_rx) = {
+                use std::sync::mpsc::channel;
+                channel()
+            };
+            let shared = Arc::clone(&engine.shared);
+            let holder = std::thread::spawn(move || {
+                let (mut rx, mut kv_rx) = (rx, kv_rx);
+                let poll = |rx: &mut mpsc::UnboundedReceiver<GenEvent>,
+                            kv_rx: &mut broadcast::Receiver<Published>| {
+                    let _ = locked_tx.send(());
+                    let _ = resume_rx.recv();
+                    let until = std::time::Instant::now() + Duration::from_millis(50);
+                    let mut event_leaked = false;
+                    let mut kv_leaked = false;
+                    let check = |rx: &mut mpsc::UnboundedReceiver<GenEvent>,
+                                 kv_rx: &mut broadcast::Receiver<Published>,
+                                 event_leaked: &mut bool,
+                                 kv_leaked: &mut bool| {
+                        if rx.try_recv().is_ok() {
+                            *event_leaked = true;
+                        }
+                        if matches!(case, LockCase::Snapshot)
+                            && (kv_rx.try_recv().is_ok()
+                                || shared.faults.duplicated_total.load(Ordering::Relaxed) > 0)
+                        {
+                            *kv_leaked = true;
+                        }
+                    };
+                    while std::time::Instant::now() < until {
+                        check(rx, kv_rx, &mut event_leaked, &mut kv_leaked);
+                        if event_leaked || kv_leaked {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    check(rx, kv_rx, &mut event_leaked, &mut kv_leaked);
+                    (event_leaked, kv_leaked)
+                };
+                let leaked = match case {
+                    LockCase::Mirror => {
+                        let _g = shared
+                            .cache_mirror
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner());
+                        poll(&mut rx, &mut kv_rx)
+                    }
+                    LockCase::KvReplay => {
+                        let _g = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
+                        poll(&mut rx, &mut kv_rx)
+                    }
+                    LockCase::Snapshot => {
+                        let _g = shared.snapshot.read().unwrap_or_else(|p| p.into_inner());
+                        poll(&mut rx, &mut kv_rx)
+                    }
+                    LockCase::Release => {
+                        let _g = shared
+                            .faults
+                            .swap_held
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        poll(&mut rx, &mut kv_rx)
+                    }
+                };
+                (leaked, rx, kv_rx)
+            });
+
+            locked_rx.await.expect("holder locked");
+            engine.resume();
+            let _ = resume_tx.send(());
+
+            let ((event_leaked, kv_leaked), mut rx, mut kv_rx) =
+                tokio::task::spawn_blocking(move || holder.join().expect("holder thread"))
+                    .await
+                    .expect("join holder");
+            stop_tick.store(true, Ordering::Relaxed);
+            if let Some(task) = ticker {
+                let _ = task.await;
+            }
+            if event_leaked || kv_leaked {
+                return Some(format!(
+                    "{case:?} overhead_ms={overhead_ms}: event_leaked={event_leaked} kv_leaked={kv_leaked}"
+                ));
+            }
+
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("post-release event")
+            {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+            if matches!(case, LockCase::Snapshot) {
+                let item = tokio::time::timeout(Duration::from_secs(5), kv_rx.recv())
+                    .await
+                    .expect("post-release KV batch")
+                    .expect("broadcast open");
+                assert_eq!(item.batch.sequence_number, 1);
+                assert_eq!(engine.fault_status().duplicated_total, 1);
+            }
+            assert_eq!(engine.load().num_running_reqs, 0);
+            assert_eq!(engine.cache_len(), 2);
+            assert_eq!(engine.cached_tokens_for(&prompt).cached_tokens, 16);
+            None
+        }
+
+        let mut failures = Vec::new();
+        for overhead_ms in [0.0, 12.0] {
+            for case in [
+                LockCase::Snapshot,
+                LockCase::Mirror,
+                LockCase::KvReplay,
+                LockCase::Release,
+            ] {
+                if let Some(failure) = run_case(case, overhead_ms).await {
+                    failures.push(failure);
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "events or KV batch escaped before state publish: {failures:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reader_woken_by_done_sees_published_pass_state() {
+        let fast = EngineParams {
+            block_size: 16,
+            prefix_cache: true,
+            kv_capacity_tokens: 524_288,
+            timing: TimingModel::Linear {
+                prefill_tps: 100_000.0,
+                decode_base_ms: 0.2,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        };
+        let e_rec = Engine::spawn(fast.clone());
+        let e_pf = Engine::spawn(EngineParams {
+            timing: TimingModel::Polynomial {
+                prefill: [0.2, 0.001, 0.0],
+                decode: [0.2, 0.0, 0.0],
+            },
+            ..fast.clone()
+        });
+        let e_out = Engine::spawn(fast.clone());
+        let e_inf = Engine::spawn(fast.clone());
+        let e_all = Engine::spawn(fast);
+
+        let wait_done = |rx: &mut mpsc::UnboundedReceiver<GenEvent>| loop {
+            match rx.try_recv() {
+                Ok(GenEvent::Done { .. }) => return,
+                Ok(GenEvent::Token { .. }) => {}
+                Err(mpsc::error::TryRecvError::Empty) => std::thread::yield_now(),
+                Err(mpsc::error::TryRecvError::Disconnected) => panic!("engine closed"),
+            }
+        };
+
+        tokio::task::spawn_blocking(move || {
+            for i in 0..150u32 {
+                let base = 60_000_000 + i * 64;
+                let id = format!("pub-rec-{i}");
+                let cursor = records().lock().unwrap_or_else(|p| p.into_inner()).0;
+                let (request, mut rx) = req(&id, (base..base + 48).collect(), 1);
+                e_rec.submit(request);
+                wait_done(&mut rx);
+                assert!(
+                    records_since(cursor, usize::MAX)
+                        .iter()
+                        .any(|r| r.request_id == id),
+                    "records iter {i}: admitted record missing at Done"
+                );
+            }
+
+            let mut prev_rate = None;
+            for i in 0..150u32 {
+                let base = 61_000_000 + i * 64;
+                let len = if i % 2 == 0 { 16 } else { 64 };
+                let (request, mut rx) =
+                    req(&format!("pub-pf-{i}"), (base..base + len).collect(), 1);
+                e_pf.submit(request);
+                wait_done(&mut rx);
+                let rate = e_pf.load().prefill_throughput;
+                assert!(
+                    rate.is_some() && rate != prev_rate,
+                    "prefill iter {i}: got {rate:?}, prev {prev_rate:?}"
+                );
+                prev_rate = rate;
+            }
+
+            for i in 0..150u32 {
+                let base = 62_000_000 + i * 64;
+                e_out.pause();
+                let (request, mut rx) =
+                    req(&format!("pub-out-{i}"), (base..base + 30).collect(), 1);
+                e_out.submit(request);
+                while e_out.in_flight() < 1 {
+                    std::thread::yield_now();
+                }
+                e_out
+                    .shared
+                    .last_output_ms
+                    .store(u64::MAX, Ordering::SeqCst);
+                e_out.resume();
+                wait_done(&mut rx);
+                let after_ms = e_out.shared.last_output_ms.load(Ordering::Relaxed);
+                assert_ne!(
+                    after_ms,
+                    u64::MAX,
+                    "note_output iter {i}: clock not refreshed"
+                );
+            }
+
+            for i in 0..150u32 {
+                let base = 63_000_000 + i * 64;
+                let (request, mut rx) =
+                    req(&format!("pub-inf-{i}"), (base..base + 32).collect(), 1);
+                e_inf.submit(request);
+                wait_done(&mut rx);
+                assert_eq!(e_inf.in_flight(), 0, "in_flight iter {i}");
+                assert_eq!(e_inf.output_silence(), None, "output_silence iter {i}");
+            }
+
+            for i in 0..150u32 {
+                let base = 64_000_000 + i * 64;
+                let prompt: Vec<u32> = (base..base + 48).collect();
+                e_all.fault_drop(1);
+                let (request, mut rx) = req(&format!("pub-all-{i}"), prompt.clone(), 1);
+                e_all.submit(request);
+                wait_done(&mut rx);
+                let expected_blocks = (i as usize + 1) * 3;
+                let expected_seq = u64::from(i + 1);
+                let load = e_all.load();
+                assert_eq!(load.num_running_reqs, 0, "all iter {i}: num_running_reqs");
+                assert_eq!(
+                    load.num_cached_blocks, expected_blocks as i32,
+                    "all iter {i}: num_cached_blocks"
+                );
+                assert_eq!(
+                    load.num_kv_batches, expected_seq as i64,
+                    "all iter {i}: num_kv_batches"
+                );
+                assert_eq!(
+                    e_all.cache_len(),
+                    expected_blocks,
+                    "all iter {i}: cache_len"
+                );
+                assert_eq!(
+                    e_all.cached_tokens_for(&prompt).cached_tokens,
+                    32,
+                    "all iter {i}: cached_tokens_for"
+                );
+                assert_eq!(
+                    e_all.fault_status().dropped_total,
+                    expected_seq,
+                    "all iter {i}: dropped_total"
+                );
+                let seq = e_all
+                    .shared
+                    .kv_replay
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .back()
+                    .map(|b| b.sequence_number);
+                assert_eq!(seq, Some(expected_seq), "all iter {i}: kv_replay");
+            }
+        })
+        .await
+        .expect("reader checks");
     }
 
     #[tokio::test]

@@ -440,7 +440,11 @@ experiments against it transfer to engines:
   none is waiting), so prompts arriving during that pass are admitted at
   earliest on the pass after it unless the following pass would be empty; when
   only decode passes run and nothing waits, or while idle, arrivals are
-  admitted as before.
+  admitted as before. At the end of each pass the engine publishes the pass's
+  shared-tier blocks, cache view, admission records, KV replay entry, load
+  snapshot, and KV-event batch before delivering the pass's token and
+  completion events, so a reader woken by an event never observes state older
+  than the pass that made it.
 - **block-level KV pool** — `--kv-blocks`/`--kv-tokens` physical blocks of
   `--block-size` tokens, keyed by content hash with reference counts; idle
   cached blocks sit in an LRU and are evicted head-first when an allocation
