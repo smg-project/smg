@@ -129,10 +129,11 @@ answered in the scheduler map of the server info too, and a
 `constrained_decoding` text in the field of that name, spelled as the patch
 spells it (`requested` and `always` are the policies a gateway accepts),
 where the gateway reads them; each stays in the server args. Epochs or peer
-endpoints stated as a text (an entry of the library's `Config::server_args`
-is always one) enter the scheduler map as a list where the text is a JSON
-array of strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any
-other text stays a text there, and the gateway makes no label of it. The
+endpoints stated as a text (`--server-arg <key>=<value>`, repeated for more,
+and an entry of the library's `Config::server_args` always state one) enter
+the scheduler map as a list where the text is a JSON array of strings
+(`["epoch-a","epoch-b"]`), the kind the gateway reads; any other text stays a
+text there, and the gateway makes no label of it. The
 encode role (`--worker-type encode`) is the TokenSpeed, vLLM and SGLang
 wires'. On each of them an admitted request's media count in the admin API's
 `encode_references` by modality (`image`, `video`, `audio`), and
