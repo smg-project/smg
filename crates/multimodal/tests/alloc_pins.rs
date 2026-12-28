@@ -2936,6 +2936,87 @@ fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
     }
 }
 
+#[test]
+fn a_refused_muse_spark_patch_planes_scratch_is_reserve_refused() {
+    use common::counting_alloc::{record, recorded, refuse};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "muse_spark" });
+    let metadata = ModelMetadata {
+        model_id: "muse-spark",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the muse_spark spec");
+    let large_patch = PreProcessorConfig::from_json(
+        r#"{"do_resize":false,"patch_size":512,"merge_size":1,"temporal_patch_size":1,"max_image_tokens":16}"#,
+    )
+    .unwrap();
+    let processor = spec
+        .vision_processor(&config, &large_patch, Modality::Image)
+        .expect("the muse_spark processor");
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(512, 512, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    }));
+    let scratch = 3 * 512 * 512;
+    let two_pass = processor.preprocess(&[&image]).unwrap().encoder_input;
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let recording = record();
+    drop(processor.preprocess_wire(&[&image], EncoderDtype::BFloat16));
+    drop(recording);
+    let (sizes, seen) = recorded();
+    assert!(seen <= sizes.len(), "{seen} large requests");
+    assert_eq!(
+        sizes.iter().filter(|&&size| size == scratch).count(),
+        1,
+        "the scratch is the call's one request of its size: {sizes:?}"
+    );
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let u8_cap = buffer_pool::allocation_capacity(scratch);
+    let u8_refusal = refuse(u8_cap);
+    let two_pass_err = processor.preprocess(&[&image]);
+    drop(u8_refusal);
+    assert!(
+        matches!(two_pass_err, Err(TransformError::ReserveRefused(_))),
+        "two-pass refusal must be ReserveRefused, got {:?}",
+        two_pass_err.map(drop)
+    );
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let refusal = refuse(scratch);
+    let answer = processor.preprocess_wire(&[&image], EncoderDtype::BFloat16);
+    drop(refusal);
+    assert!(
+        matches!(
+            &answer,
+            Some(Err(TransformError::ReserveRefused(reason))) if reason.contains("planes")
+        ),
+        "refused scratch must return ReserveRefused mentioning planes: {:?}",
+        answer.map(|answer| answer.map(drop))
+    );
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let wire = processor
+        .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+        .expect("bfloat16 wire must return Some")
+        .unwrap()
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .unwrap();
+    assert!(
+        wire == two_pass.into_bytes_as(EncoderDtype::BFloat16).unwrap(),
+        "bfloat16 wire must match two-pass bytes"
+    );
+}
+
 /// Malformed borrowed GLM-5.3-Flash video frames are refused before any shared resize kernel
 /// is built, allocating zero large buffers on oversized empty or overflowing frame shapes.
 #[test]
