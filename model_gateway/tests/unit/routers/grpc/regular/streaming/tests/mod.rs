@@ -373,7 +373,7 @@ fn generate_event_frames_write_the_bytes_of_the_serialized_event() {
                         output_text.extend(std::slice::from_ref(row));
                     }
                     let logprobs = lists.map(|(_, output)| GenerateLogprobs {
-                        input_token_logprobs: &input_text,
+                        input_token_logprobs: Some(&input_text),
                         output_token_logprobs: output
                             .map_or(NO_LOGPROB_ROWS, |_| output_text.as_bytes()),
                     });

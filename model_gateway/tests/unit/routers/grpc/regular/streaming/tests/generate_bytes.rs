@@ -267,6 +267,105 @@ async fn a_generate_stream_writes_each_logprob_row_once() {
     );
 }
 
+#[tokio::test]
+async fn single_generate_keeps_output_logprobs_per_choice() {
+    check_generate_logprobs(false).await;
+}
+
+#[tokio::test]
+async fn pd_generate_keeps_output_logprobs_per_choice() {
+    check_generate_logprobs(true).await;
+}
+
+async fn check_generate_logprobs(pd: bool) {
+    let scores = |ids: &[u32], value| scheduler::OutputLogProbs {
+        token_logprobs: vec![value; ids.len()],
+        token_ids: ids.to_vec(),
+        ..Default::default()
+    };
+    let piece = |index, token, rows: &[u32]| scheduler::GenerateResponse {
+        response: Some(SchedulerEvent::Chunk(scheduler::GenerateStreamChunk {
+            index,
+            token_ids: vec![token],
+            output_logprobs: (!rows.is_empty()).then(|| scores(rows, -0.5)),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let finish = |index, ids: &[u32]| scheduler::GenerateResponse {
+        response: Some(SchedulerEvent::Complete(scheduler::GenerateComplete {
+            index,
+            finish_reason: "stop".to_string(),
+            output_ids: ids.to_vec(),
+            output_logprobs: Some(scores(ids, -0.25)),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    for requested in [true, false] {
+        let (stream, server) = scheduler_stream(vec![
+            piece(0, 97, &[97]),
+            piece(1, 98, &[98]),
+            piece(0, 97, &[97]),
+            piece(1, 99, &[98, 99]),
+            piece(1, 100, &[]),
+            finish(0, &[97]),
+            finish(1, &[98, 99, 100]),
+            piece(2, 101, &[]),
+            finish(2, &[101]),
+        ])
+        .await;
+        let ctx = GenerateStreamContext {
+            request_id: "scores".to_string(),
+            weight_version: "default".to_string(),
+            return_logprob: requested,
+            backend_type: "test",
+            model: "fixture-model".to_string(),
+            expected_choices: 3,
+            dispatch_wait: None,
+            selection: None,
+        };
+        let tokenizer = Arc::new(CharacterTokenizer::default());
+        let (tx, rx) = sse_channel();
+        let run = async move {
+            if pd {
+                StreamingProcessor::process_generate_streaming_with_input_logprobs(
+                    tokenizer, stream, ctx, None, &tx, None, None,
+                )
+                .await
+            } else {
+                StreamingProcessor::process_generate_streaming(tokenizer, stream, ctx, &tx, None)
+                    .await
+            }
+            .expect("generate stream");
+        };
+        let ((), events) = tokio::join!(run, super::eof::collect_events(rx));
+        server.abort();
+        let expected: [(&[u32], f64); 9] = [
+            (&[97], -0.5),
+            (&[98], -0.5),
+            (&[97, 97], -0.5),
+            (&[98, 99], -0.5),
+            (&[98, 99], -0.5),
+            (&[97, 97], -0.5),
+            (&[98, 99, 100], -0.25),
+            (&[], -0.5),
+            (&[101], -0.25),
+        ];
+        assert_eq!(events.len(), expected.len());
+        for (event, (ids, score)) in events.iter().zip(expected) {
+            let meta = &event["meta_info"];
+            let rows: Vec<_> = ids.iter().map(|&id| [score, f64::from(id)]).collect();
+            let want = (requested && !ids.is_empty()).then(|| json!(rows));
+            assert_eq!(
+                meta.get("output_token_logprobs"),
+                want.as_ref().or(pd.then_some(&Value::Null))
+            );
+            assert_eq!(meta.get("input_token_logprobs").is_some(), pd);
+        }
+    }
+}
+
 async fn cumulative_logprob_rows_written(chunks: &[Vec<(f32, u32)>]) -> usize {
     const ROWS_PART: &str = "\"output_token_logprobs\":";
     let token = u32::from('a');
