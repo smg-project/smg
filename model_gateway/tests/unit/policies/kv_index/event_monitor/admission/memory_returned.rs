@@ -1526,6 +1526,149 @@ fn a_pinned_rows_own_clear_lifts_degraded_after_another_ranks_unindexed_batches(
     }
 }
 
+/// Loses a large gap on rank 1 of a pinned row, then clears it on rank 1. Returns the degraded
+/// gauge after each step.
+fn rank_one_gap_then_clear(
+    sim: &mut Sim,
+    last: u64,
+    gauge: impl Fn() -> Option<f64>,
+) -> [Option<f64>; 2] {
+    let far = last + 1 + GAP_CLEAR_THRESHOLD + 1;
+    let gap = batch(far, Some(1), vec![stored(None, &[90])]);
+    assert_eq!(
+        sim.feed(&gap),
+        BatchOutcome::Gap {
+            expected: last + 1,
+            received: far,
+        }
+    );
+    assert_eq!(sim.feed(&gap), BatchOutcome::Applied);
+    assert!(sim.state.ranks[&1].is_degraded());
+    let after_gap = gauge();
+    assert_eq!(
+        sim.feed(&batch(far + 1, Some(1), vec![kv_cache_cleared()])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sim.indexer.worker_block_count(sim.worker), 0);
+    [after_gap, gauge()]
+}
+
+#[test]
+fn a_snapshot_decides_anew_whether_a_pinned_row_counts_rank_zero() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    // The ranks of the two chunks, rank 1's last sequence, and whether rank 0 counts afterwards.
+    for (ranks, last, counted) in [
+        ([Some(0), Some(1)], 5, false),
+        ([None, Some(1)], 5, true),
+        ([Some(1), None], 4, true),
+    ] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let worker = "worker=\"grpc://w1:9000\"";
+        let gauge = || series_value(&handle, "smg_kv_event_degraded_ranks", &[worker]);
+
+        metrics::with_local_recorder(&recorder, || {
+            Metrics::init_kv_event_series("grpc://w1:9000");
+            let mut sim = Sim::new();
+            sim.state = WorkerStreamState::of_rank(Some(1));
+            // Only the ranked snapshot follows an unranked batch: the others must count rank 0
+            // from their own chunk.
+            if !counted {
+                assert_eq!(
+                    sim.feed(&batch(1, None, vec![stored(None, &[1])])),
+                    BatchOutcome::Applied
+                );
+            }
+
+            let mut chunks = snapshot_chunks(
+                5,
+                None,
+                &[vec![stored(None, &[1, 2, 3])], vec![stored(None, &[4, 5])]],
+                5,
+            );
+            for (chunk, rank) in chunks.iter_mut().zip(ranks) {
+                chunk.dp_rank = rank;
+                sim.feed(chunk);
+            }
+            assert!(sim.state.snapshot.is_none());
+            assert!(matches!(sim.state.ranks[&0].cursor(), Cursor::Live(_)));
+            assert_eq!(sim.state.ranks[&1].cursor(), Cursor::Live(last));
+            assert_eq!(gauge(), Some(0.0));
+
+            let gauges = rank_one_gap_then_clear(&mut sim, last, gauge);
+            assert_eq!(sim.state.ranks[&0].is_degraded(), counted, "{ranks:?}");
+            let want = if counted { [2.0, 2.0] } else { [1.0, 0.0] };
+            assert_eq!(gauges, want.map(Some), "{ranks:?}");
+        });
+    }
+}
+
+#[test]
+fn a_reset_or_a_restart_decides_anew_whether_a_pinned_row_counts_rank_zero() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Emptied {
+        Reset,
+        Restart(Option<i32>),
+    }
+
+    for (emptied, counted) in [
+        (Emptied::Reset, false),
+        (Emptied::Restart(Some(1)), false),
+        (Emptied::Restart(None), true),
+    ] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let worker = "worker=\"grpc://w1:9000\"";
+        let gauge = || series_value(&handle, "smg_kv_event_degraded_ranks", &[worker]);
+
+        metrics::with_local_recorder(&recorder, || {
+            Metrics::init_kv_event_series("grpc://w1:9000");
+            let mut sim = Sim::new();
+            sim.state = WorkerStreamState::of_rank(Some(1));
+            for rank in [None, Some(1)] {
+                assert_eq!(
+                    sim.feed(&batch(5, rank, vec![stored(None, &[1])])),
+                    BatchOutcome::Applied
+                );
+            }
+
+            match emptied {
+                Emptied::Reset => KvEventMonitor::reset_worker(
+                    &sim.indexer,
+                    sim.worker,
+                    &mut sim.state,
+                    "grpc://w1:9000",
+                    ResyncReason::OutOfRange,
+                ),
+                Emptied::Restart(rank) => assert_eq!(
+                    sim.feed(&batch(1, rank, vec![kv_cache_cleared()])),
+                    BatchOutcome::Applied
+                ),
+            }
+            assert_eq!(sim.indexer.worker_block_count(sim.worker), 0);
+
+            // Rank 0's own batch makes its cursor live without entering this row's index.
+            assert_eq!(
+                sim.feed(&batch(2, Some(0), vec![stored(None, &[2])])),
+                BatchOutcome::Skipped
+            );
+            assert_eq!(
+                sim.feed(&batch(2, Some(1), vec![stored(None, &[3])])),
+                BatchOutcome::Applied
+            );
+            assert_eq!(sim.state.ranks[&0].cursor(), Cursor::Live(2));
+
+            let gauges = rank_one_gap_then_clear(&mut sim, 2, gauge);
+            assert_eq!(sim.state.ranks[&0].is_degraded(), counted, "{emptied:?}");
+            let want = if counted { [2.0, 2.0] } else { [1.0, 0.0] };
+            assert_eq!(gauges, want.map(Some), "{emptied:?}");
+        });
+    }
+}
+
 #[test]
 fn a_large_gap_preserves_sibling_incarnation_so_an_in_place_restart_still_clears() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -1831,6 +1974,8 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
     struct MainState {
         ranks: BTreeMap<i32, MainRank>,
         pinned: Option<i32>,
+        /// Only `counts_rank` reads it, so it follows the new rule: a snapshot or a restart of the
+        /// row starts it over.
         saw_unranked: bool,
         shared_ranks: Option<BTreeSet<i32>>,
         snapshot_remaining: u32,
@@ -1867,19 +2012,24 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 }
             }
         }
+        fn restart_row(&mut self, b: &KvEventBatch) {
+            self.reset_siblings(b.dp_rank.unwrap_or(0));
+            self.saw_unranked = b.dp_rank.is_none();
+        }
         fn feed(&mut self, b: &KvEventBatch) -> BatchOutcome {
             let facts = batch_facts(b);
             let rank = b.dp_rank.unwrap_or(0);
             if let Some(chunk) = &b.snapshot {
-                if self.shared_ranks.is_none() && b.dp_rank.is_none() {
-                    self.saw_unranked = true;
-                }
                 let unknown_before = facts.snapshot.is_some_and(|s| s.unknown_before);
                 if chunk.index == 0 || self.snapshot_remaining == 0 {
                     for c in self.ranks.values_mut() {
                         c.reset();
                     }
+                    self.saw_unranked = false;
                     self.snapshot_remaining = chunk.count.max(1);
+                }
+                if self.shared_ranks.is_none() && b.dp_rank.is_none() {
+                    self.saw_unranked = true;
                 }
                 let c = self.ranks.entry(rank).or_default();
                 c.resync_to(facts.sequence, facts.publisher_incarnation);
@@ -1904,7 +2054,7 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 Admission::Stale => return BatchOutcome::Skipped,
                 Admission::Restart if indexed => {
                     if self.shared_ranks.is_none() {
-                        self.reset_siblings(rank);
+                        self.restart_row(b);
                     }
                 }
                 Admission::Restart => {}
@@ -2031,7 +2181,14 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 .get(&rank)
                 .and_then(RankState::replay_pending);
             let before_cursor = self.sim.state.ranks.get(&rank).map(RankState::cursor);
-            let effective_clear = batch_clears_cache(b);
+            // Read off the generated events, not asked of the code under test.
+            let effective_clear = b.events.iter().any(|event| match &event.data {
+                Some(kv_cache_event::Data::Cleared(cleared)) => !cleared
+                    .ownership
+                    .as_deref()
+                    .is_some_and(|owner| owner.eq_ignore_ascii_case("kvcr")),
+                _ => false,
+            });
 
             let patch_out = self.sim.feed(b);
             let main_out = self.main.feed(b);
@@ -2068,7 +2225,7 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                         .filter(|e| matches!(&e.data, Some(kv_cache_event::Data::Stored(_))))
                         .count();
                     assert_eq!(self.sim.indexer.worker_block_count(self.sim.worker), stores);
-                    self.main.reset_siblings(rank);
+                    self.main.restart_row(b);
                     self.stats.inc_restart_after_gap += 1;
                 }
 

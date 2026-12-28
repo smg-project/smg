@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
     kv_events::SubscriptionKind,
+    registry::WorkerOrigin,
 };
 use tracing::{debug, warn};
 use wfaas::{
@@ -12,6 +13,8 @@ use wfaas::{
 
 use crate::{
     app_context::AppContext,
+    policies::{kv_index::event_monitor::KvEventMonitor, PolicyRegistry},
+    routers::common::snapshot::{WorkerMonitor, WorkerRegistry},
     workflow::data::{require_app_context, WorkerRegistrationData},
 };
 
@@ -40,19 +43,50 @@ pub(crate) async fn start_kv_stream(
     let Some(monitor) = app_context.kv_event_monitor.as_ref() else {
         return;
     };
-    let kind = if needs_kv_events && *worker.connection_mode() == ConnectionMode::Grpc {
-        Some(SubscriptionKind::Events)
-    } else {
-        app_context
-            .worker_monitor
-            .as_ref()
-            .is_some_and(|loads| loads.loads_wanted(std::slice::from_ref(worker)))
-            .then_some(SubscriptionKind::Loads)
-    };
-    match kind {
+    let loads = app_context.worker_monitor.as_deref();
+    match stream_kind(loads, worker, needs_kv_events) {
         Some(kind) if retire_on_drop => monitor.on_worker_added(worker, kind).await,
         Some(kind) => monitor.on_worker_added_retrying(worker, kind).await,
         None => monitor.on_worker_added_without_stream(worker).await,
+    }
+}
+
+fn stream_kind(
+    loads: Option<&WorkerMonitor>,
+    worker: &Arc<dyn Worker>,
+    needs_kv_events: bool,
+) -> Option<SubscriptionKind> {
+    if needs_kv_events && *worker.connection_mode() == ConnectionMode::Grpc {
+        return Some(SubscriptionKind::Events);
+    }
+    loads
+        .is_some_and(|loads| loads.loads_wanted(std::slice::from_ref(worker)))
+        .then_some(SubscriptionKind::Loads)
+}
+
+/// Moves the stream of each gRPC worker of this node's own to what the spec in force now asks of it:
+/// a live edit can read cache events that nothing read when the worker registered.
+pub(crate) async fn follow_spec(
+    events: &KvEventMonitor,
+    loads: &WorkerMonitor,
+    policies: &PolicyRegistry,
+    workers: &WorkerRegistry,
+) {
+    // A worker of the mesh leaves by no workflow that would end a stream.
+    let mut listed = workers.get_all_with_ids();
+    listed.retain(|(id, worker)| {
+        let own = workers.origin_of(id) == Some(WorkerOrigin::Local);
+        own && *worker.connection_mode() == ConnectionMode::Grpc
+    });
+    // The ranks of one engine share the stream that its rank 0 opens.
+    listed.sort_by_key(|(_, worker)| worker.dp_rank());
+    for (_, worker) in &listed {
+        let desired = |worker: &Arc<dyn Worker>| {
+            let needs_kv_events = policies.worker_needs_kv_events(worker.as_ref());
+            stream_kind(Some(loads), worker, needs_kv_events)
+        };
+        events.reconcile_worker(worker, desired).await;
+        events.regroup_peer(workers, worker);
     }
 }
 
@@ -279,7 +313,7 @@ mod tests {
         document::{AppliedSpec, PolicySpec},
         engine::InProcess,
     };
-    use smg_worker::jobs::WorkerJobAsker;
+    use smg_worker::{jobs::WorkerJobAsker, registry::RemoteWorkerState};
     use tracing_test::traced_test;
     use wfaas::WorkflowInstanceId;
 
@@ -465,6 +499,75 @@ mod tests {
             assert_eq!(app_context.policy_registry.classic_made_or_asked(), 0);
             monitor.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_peers_events_stream_follows_a_live_edit_of_peer_reads() {
+        let mut config = RouterConfig::builder()
+            .policy(PolicyConfig::RoundRobin)
+            .build_unchecked();
+        config.grand_central = true;
+        let spec = |generation: u64, enabled: bool| {
+            let text = format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                     "index":{{"*":{{"peer_reads":{{"enabled":false}}}},
+                               "behind":{{"peer_reads":{{"enabled":{enabled}}}}}}},
+                     "profiles":{{"p":{{"pick":"round-robin"}}}}}}"#
+            );
+            let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+            let spec = config.hosted_policy(&document, &config.stage_table(None));
+            spec.expect("the gateway takes the document")
+        };
+        let mut context = AppContext::clone(&app_context_for_tests(
+            config.clone(),
+            Arc::new(WorkerRegistry::new()),
+        ));
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec(1, false))));
+        let policies = PolicyRegistry::of_config(&config);
+        policies.set_engine(engine);
+        context.policy_registry = Arc::new(policies);
+        let monitor = Arc::new(KvEventMonitor::new());
+        context.kv_event_monitor = Some(Arc::clone(&monitor));
+        monitor.set_worker_registry(&context.worker_registry);
+        monitor.follow_peers(&context.policy_registry);
+        let app_context = Arc::new(context);
+        let peer = |url: &str, model: &str| {
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .models(vec![ModelCard::new(model), ModelCard::new("behind")])
+                .label("peer_prefix_endpoints", r#"["10.0.0.2:7100"]"#)
+                .label("peer_prefix_identity", "0a")
+                .build()
+        };
+        let own = peer("grpc://127.0.0.1:2", "peers");
+        register(&app_context, Arc::new(own), &[]).await;
+        register(&app_context, grpc_worker(WorkerType::Regular), &[]).await;
+        let imported = peer("grpc://127.0.0.1:3", "imported");
+        let published = RemoteWorkerState {
+            worker_id: "of-another-node".to_owned(),
+            model_id: "imported".to_owned(),
+            url: imported.url().to_owned(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&imported.metadata().spec).expect("a spec encodes"),
+        };
+        app_context
+            .worker_registry
+            .on_remote_worker_state(&published);
+        assert!(monitor.get_indexer("peers").is_none(), "peer reads are off");
+
+        engine.apply(spec(2, true)).expect("a later generation");
+        let (policies, workers) = (&app_context.policy_registry, &app_context.worker_registry);
+        let loads = WorkerMonitor::new(Arc::clone(workers), Arc::clone(policies), 1, false, true);
+        follow_spec(&monitor, &loads, policies, workers).await;
+        assert!(monitor.get_indexer("peers").is_some());
+        assert!(monitor.get_indexer(MODEL).is_none(), "it is no peer");
+        let import = workers.get_by_url(imported.url()).expect("the import");
+        assert!(policies.worker_needs_kv_events(import.as_ref()));
+        let streams = monitor.get_indexer("imported").is_some();
+        assert!(!streams, "its own node reads its events");
+        monitor.stop().await;
     }
 
     #[tokio::test]

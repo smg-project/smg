@@ -143,6 +143,7 @@ impl Hasher for TenantHasher {
 pub(super) type TenantHashBuilder = BuildHasherDefault<TenantHasher>;
 
 const TENANT_MAP_INITIAL_CAPACITY: usize = 4;
+const TENANT_MAP_MIN_SHRINK_CAPACITY: usize = 14;
 
 pub(super) struct InlineEntry {
     key: TenantKey,
@@ -410,6 +411,10 @@ impl NodeTenants {
                         },
                     );
                     *guard = TenantEntries::Inline(surviving);
+                } else {
+                    // Halves a table under 25% load. `shrink_to` compares bucket counts, whereas
+                    // `capacity()` leaves out the slots that removals turned into tombstones.
+                    map.shrink_to((2 * (map.len() + 1)).max(TENANT_MAP_MIN_SHRINK_CAPACITY));
                 }
                 removed
             }
@@ -466,6 +471,23 @@ impl NodeTenants {
             ),
         };
         single.into_iter().chain(many)
+    }
+
+    /// Every stamp by tenant name, in one buffer sorted in place after the lock is released.
+    pub(super) fn snapshot_sorted(&self) -> Vec<(TenantId, u64)> {
+        let mut entries = match &*self.entries.read() {
+            TenantEntries::Inline(None) => Vec::new(),
+            TenantEntries::Inline(Some(entry)) => vec![(
+                Arc::clone(&entry.key),
+                entry.timestamp.load(Ordering::Relaxed),
+            )],
+            TenantEntries::Many(map) => map
+                .iter()
+                .map(|(key, stamp)| (Arc::clone(key), stamp.load(Ordering::Relaxed)))
+                .collect(),
+        };
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        entries
     }
 
     pub(super) fn for_each_key_mut(&mut self, mut visit: impl FnMut(&TenantKey)) {

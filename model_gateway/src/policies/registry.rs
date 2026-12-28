@@ -15,12 +15,12 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
 use smg_grand_central::{
     document::{AppliedSpec, Needs, OverloadSwitch, PolicySpec},
-    engine::{Engine, InProcess, Phase},
+    engine::{Engine, InProcess, PeerGroup, Phase},
     service::worker_follower::{self, UnderControllerCell},
 };
 use smg_worker::{
     identity::{
-        basic::{RequestCompletionSink, Worker, WorkerType},
+        basic::{ConnectionMode, RequestCompletionSink, Worker, WorkerType},
         endpoint::Endpoint,
     },
     load::{monitor::LoadConsumer, state::LoadReceiver},
@@ -1474,10 +1474,18 @@ impl PolicyRegistry {
             };
             return self.engine().is_some_and(|engine| {
                 let reads = engine.spec().engine().needs_for(worker.model_id(), phase);
-                reads.events
+                reads.events || !self.peer_groups(worker).is_empty()
             });
         }
         self.policy_for_worker(worker).needs_kv_events()
+    }
+
+    /// The groups of peers that `worker` reads from and is read by, whose cache events tell a
+    /// request which peer to name. Only a gRPC worker streams them.
+    pub(crate) fn peer_groups(&self, worker: &dyn Worker) -> Vec<PeerGroup> {
+        let streams = *worker.connection_mode() == ConnectionMode::Grpc;
+        let engine = self.engine().filter(|_| streams);
+        engine.map_or_else(Vec::new, |engine| engine.spec().peer_groups(worker))
     }
 
     /// Initialize cache-aware policy with workers if applicable

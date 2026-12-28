@@ -36,6 +36,8 @@ pub(super) struct WorkerStreamState {
     /// On a standalone row only this rank's batches (and unranked ones) enter or clear `index`; on
     /// a shared row every batch routes to the target of `dp_rank.unwrap_or(0)`, if attached.
     pub(super) rank: Option<i32>,
+    /// An unranked batch arrived since a snapshot, a reset or a restart last emptied `index`; that
+    /// snapshot's or restart's own batches count.
     pub(super) saw_unranked: bool,
     pub(super) targets: Option<HashMap<i32, RankTarget>>,
     pub(super) resync_applied: u64,
@@ -223,6 +225,7 @@ impl KvEventMonitor {
             }
             Admission::Restart if indexed => {
                 let dropped = Self::clear_worker(worker_id, indexer, state, rank, false);
+                state.saw_unranked &= batch.dp_rank.is_none();
                 let url = state.target_url(worker_url, rank);
                 warn!(
                     worker_url = %Endpoint::redacted_str(url),
@@ -317,9 +320,6 @@ impl KvEventMonitor {
         on_batch: &mut impl FnMut(&KvEventBatch),
     ) -> BatchOutcome {
         let rank = batch.dp_rank.unwrap_or(0);
-        if state.targets.is_none() && batch.dp_rank.is_none() {
-            state.saw_unranked = true;
-        }
         let unknown_before = facts.snapshot.is_some_and(|said| said.unknown_before);
         if chunk.index == 0 || state.snapshot.is_none() {
             if chunk.index != 0 {
@@ -366,11 +366,15 @@ impl KvEventMonitor {
             for cursor in state.ranks.values_mut() {
                 cursor.reset();
             }
+            state.saw_unranked = false;
             state.snapshot = Some(SnapshotProgress {
                 count: chunk.count.max(1),
                 applied: 0,
                 blocks: chunk.blocks,
             });
+        }
+        if state.targets.is_none() && batch.dp_rank.is_none() {
+            state.saw_unranked = true;
         }
         let cursor = state.ranks.entry(rank).or_default();
         cursor.resync_to(facts.sequence, facts.publisher_incarnation);
@@ -512,6 +516,7 @@ impl KvEventMonitor {
         for cursor in state.ranks.values_mut() {
             cursor.reset();
         }
+        state.saw_unranked = false;
         state.snapshot = None;
         Metrics::record_kv_event_missed_batches(worker_url, pending);
         Metrics::record_kv_event_resync(worker_url, reason);

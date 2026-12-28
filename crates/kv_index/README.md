@@ -490,8 +490,11 @@ prefix missing from replay is marked in the snapshot, keeping that rank degraded
     large gap clears the worker; either way the rank stays degraded until a publisher restart, a
     complete snapshot, a reset, or an indexed effective cache clear on a shared-DP row or a
     standalone row where no other counted rank is live or degraded. A rank counts if the row
-    indexes its batches. On a standalone row where another counted rank is live or degraded, a
-    large gap also marks each such rank degraded, and a cache clear lifts none of them.
+    indexes its batches; on a row pinned to another rank, rank 0 counts only if an unranked batch
+    has arrived since a snapshot, a reset or a publisher restart last emptied the row (that
+    snapshot's or restart's own batches count). On a standalone row where another counted rank is
+    live or degraded, a large gap also marks each such rank degraded, and a cache clear lifts none
+    of them.
   - Publisher restarts clear worker state; `OUT_OF_RANGE` and `DATA_LOSS` reset everything;
     snapshot chunks apply as a resync.
 
