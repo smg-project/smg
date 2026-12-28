@@ -1,6 +1,9 @@
 use super::{hands_to, DecodeClasses, EncodeClasses, EncodeMember, EncoderClasses};
 use crate::{
-    engine::EncoderFacts,
+    engine::{
+        view::{Candidate, Role, WorkerId},
+        EncoderFacts,
+    },
     store::{EncodeHandoff, EncodeOffer},
 };
 
@@ -431,4 +434,29 @@ fn an_encoders_facts_are_its_class_and_what_its_offer_states() {
     let facts: Vec<EncoderFacts> = EncodeClasses::default().encoder_facts(offers());
     let unclassed = stated.map(|fact| EncoderFacts { class: 0, ..fact });
     assert_eq!(facts, unclassed);
+}
+
+#[test]
+fn a_class_with_none_open_opens_and_an_open_one_keeps_its_encoders() {
+    // Numbers past the bit set's width go to the lists beside it.
+    for (first, second) in [(1, 2), (500, 900), (900, 500)] {
+        let row = |at: u32| Candidate::ready(at, WorkerId(u64::from(at)), Role::Encode);
+        let rows: Vec<Candidate> = (0..6).map(row).collect();
+        let class = |class| EncoderFacts {
+            class,
+            ..EncoderFacts::default()
+        };
+        let facts = [second, first, first, second, second, 0].map(class);
+        let taken = |at: usize, _: &Candidate, _: EncoderFacts| at != 4;
+        let mut classes = EncoderClasses::default();
+        let mut widened = |places: Option<&[u32]>| {
+            classes.read(&rows, &facts, places, taken, |row| row.position == 1);
+            let opened = classes.open_shut(&rows, &facts, places, taken, |_| true);
+            let open = classes.every_open(&[first, second]);
+            (opened, open, classes.opened().to_vec())
+        };
+        assert_eq!(widened(None), (true, true, vec![0, 1, 3]));
+        assert_eq!(widened(Some(&[1, 3, 5])), (true, true, vec![1, 3]));
+        assert_eq!(widened(Some(&[1, 2, 4])), (false, false, vec![1]));
+    }
 }

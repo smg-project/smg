@@ -1,6 +1,6 @@
 use super::*;
 
-fn encode_profile(engine: &Engine) -> Option<u16> {
+pub(super) fn encode_profile(engine: &Engine) -> Option<u16> {
     let mut names = engine
         .profiles()
         .iter()

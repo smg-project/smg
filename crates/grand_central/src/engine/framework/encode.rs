@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use super::{
-    carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
+    carries_a_column, classed, column_fits, debug_assert_cells, debug_assert_indexed,
     encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts},
     reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
     PairPools, PairSide, Plan, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
@@ -25,7 +25,7 @@ use crate::{
     },
     load::signals::{SignalCell, SignalCells},
     policies::consistent_hashing::{Head, LentRing},
-    stages::filters::{HasCapacity, NotOverloaded},
+    stages::filters::{HasCapacity, Healthy, NotOverloaded},
     store::EncodeHandoff,
     Draw,
 };
@@ -307,6 +307,91 @@ pub(super) struct EncodeScratch {
     bounded: Vec<u32>,
     among: Vec<u32>,
     pair_under: Option<[bool; 2]>,
+}
+
+impl EncodeScratch {
+    /// Whether an open encoder serves a pair that no veto but overload keeps out: the test the
+    /// gateway's classic lines make before they turn to overloaded encoders. It reads no other
+    /// filter of the profiles.
+    fn serves_usable_pair(
+        &mut self,
+        facts: &RequestFacts<'_>,
+        pools: &PairPools<'_>,
+        prefill_classes: &[u32],
+        (cx, decode_cx, vision): (&Constraints<'_>, &Constraints<'_>, bool),
+    ) -> bool {
+        let open = self.encoders.open();
+        let served = |row: &&Candidate| {
+            let class = prefill_classes.get(row.position as usize);
+            class.is_some_and(|&class| open.holds(class)) && Healthy.keep(facts, row, cx)
+        };
+        let mut prefills = super::places::rows(pools.prefills, cx).filter(served);
+        let Some(first) = prefills.next() else {
+            return false;
+        };
+        let usable =
+            |row: &&Candidate| (row.vision || !vision) && Healthy.keep(facts, row, decode_cx);
+        let decodes = || super::places::rows(pools.decodes, decode_cx).filter(usable);
+        // The first prefill mostly has a partner near the head of the decodes. Only where it has
+        // none are the decodes' classes laid out for the others.
+        let listed = pools.table.of(&first.pair_class);
+        if decodes().any(|row| classed(listed, row.pair_class)) {
+            return true;
+        }
+        let fleet = pools.decodes.len();
+        let classes = self.decode_classes.fill(decodes(), fleet, &pools.table);
+        let mut listed = prefills.flat_map(|row| pools.table.of(&row.pair_class));
+        listed.any(|&class| classes.holds(class))
+    }
+
+    /// Where no open encoder serves a usable pair, opens the encoders that overload alone keeps
+    /// out, in each class with none open. Returns the constraints an item then runs under and
+    /// whether every prefill's class is open now, `None` where the pass stays as it was.
+    #[cold]
+    #[inline(never)]
+    fn widen<'a>(
+        &mut self,
+        profile: Planned<'_>,
+        facts: &RequestFacts<'_>,
+        pools: &PairPools<'_>,
+        sides: (&Constraints<'_>, &Constraints<'_>, bool),
+        (encode, encode_cx): (&EncodePool<'_>, &Constraints<'a>),
+        wanted: &Wanted<'_>,
+    ) -> Option<(Constraints<'a>, bool)> {
+        if self.serves_usable_pair(facts, pools, encode.prefill_classes, sides) {
+            return None;
+        }
+        let lifted = Constraints {
+            overload_lifted: true,
+            ..*encode_cx
+        };
+        let over_alone = |row: &Candidate| {
+            row.health.overloaded
+                && Healthy.keep(facts, row, &lifted)
+                && profile.hard_filters().all(|f| f.keep(facts, row, &lifted))
+        };
+        let opened = self.encoders.open_shut(
+            encode.encoders,
+            encode.facts,
+            encode_cx.places,
+            |at, row, of| wanted.takes(at, row, of),
+            over_alone,
+        );
+        let every_open = self.encoders.every_open(encode.prefill_classes);
+        let places = None;
+        opened.then_some((Constraints { places, ..lifted }, every_open))
+    }
+
+    /// Whether the opened encoders of `class` are over their thresholds. A widened pass can still
+    /// pick a prefill of a class that was open under the veto.
+    #[cold]
+    #[inline(never)]
+    fn opened_overloaded(&self, encode: &EncodePool<'_>, class: u32) -> bool {
+        self.encoders.opened().iter().any(|&at| {
+            let at = at as usize;
+            encode.facts[at].class == class && encode.encoders[at].health.overloaded
+        })
+    }
 }
 
 #[cfg(feature = "in-process")]
@@ -869,7 +954,18 @@ impl Engine {
             return;
         }
         let vision = items.decode_images || (items.references && pixels && any_vision);
-        let every_prefill = !needs || ahead.unwrap_or_else(&every_open);
+        let mut every_prefill = !needs || ahead.unwrap_or_else(&every_open);
+        let widened;
+        if !every_prefill && vetoed == AllVetoed::Steer && !key_cx.overload_lifted {
+            let (sides, encoders) = ((cx, decode_cx, vision), (&encode, encode_cx));
+            let read = side.widen(profile, &encode_facts, &pools, sides, encoders, &wanted);
+            if let Some((lifted, every_open)) = read {
+                widened = lifted;
+                key_cx = &widened;
+                every_prefill = every_open;
+            }
+        }
+        let encoders = &side.encoders;
         let (mut cx, mut decode_cx) = (cx, decode_cx);
         let (prefill_held, decode_held);
         if !every_prefill {
@@ -918,13 +1014,15 @@ impl Engine {
         if !needs {
             return;
         }
-        let encoders_lifted = key_cx.overload_lifted && !encode_cx.overload_lifted;
+        let chosen = pick.targets.first().map(|target| target.position as usize);
+        let class = chosen.map_or(0, class_of);
+        let encoders_lifted = key_cx.overload_lifted
+            && !encode_cx.overload_lifted
+            && side.opened_overloaded(&encode, class);
         placed.overload_lifted = encoders_lifted;
         if encoders_lifted && pick.trace.lifted == LiftedVeto::None {
             pick.trace.lifted = LiftedVeto::Overload;
         }
-        let chosen = pick.targets.first().map(|target| target.position as usize);
-        let class = chosen.map_or(0, class_of);
         let mut form = EncodeHandoff::None;
         let kept = encoders.opened().iter().filter_map(|&at| {
             let at = at as usize;

@@ -1869,8 +1869,13 @@ When the binding and its profiles [refuse overload](stages.md#when-every-worker-
   Under `false` the items go to encoders over their thresholds where the veto left none open.
   Under `true` they are shed as saturated there.
 
-- One encoder open under the veto keeps it standing for every other: no item is steered past an open encoder.
-  A hard filter listed behind the veto that refuses an encoder the veto kept leaves a missing endpoint, under either word.
+- Under `false` the items also go to encoders over their thresholds where no open one serves a usable pair.
+  A usable pair is a prefill and a decode that are healthy, or kept out by overload alone.
+
+- An open encoder that serves a usable pair keeps the veto standing for every other encoder.
+  One that serves none still keeps it for the encoders that hand to the same prefills.
+
+- A hard filter listed behind the veto that refuses an encoder the veto kept leaves a missing endpoint, under either word.
 
 ### Sessions
 

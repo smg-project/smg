@@ -26,6 +26,7 @@ mod canary_by_request;
 mod item_placement;
 mod lent_rings;
 mod masks;
+mod overloaded_beside_open;
 mod pins_and_claims;
 mod places;
 mod prepared_input;

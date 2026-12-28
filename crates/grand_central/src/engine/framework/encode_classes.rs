@@ -297,6 +297,39 @@ impl EncoderClasses {
         self.any_open()
     }
 
+    /// Opens what `open` takes in each class with no open encoder. A class with an open one keeps
+    /// its open ones alone, so an item goes past none of them. Returns whether an encoder opened.
+    pub(super) fn open_shut(
+        &mut self,
+        encoders: &[Candidate],
+        facts: &[EncoderFacts],
+        places: Option<&[u32]>,
+        takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
+        open: impl Fn(&Candidate) -> bool,
+    ) -> bool {
+        let before = self.opened.len();
+        for (at, (row, of)) in (0u32..).zip(encoders.iter().zip(facts)) {
+            if of.class != 0
+                && !self.open().holds(of.class)
+                && places.is_none_or(|places| places.binary_search(&at).is_ok())
+                && takes(at as usize, row, *of)
+                && open(row)
+            {
+                self.opened.push(at);
+            }
+        }
+        for &at in &self.opened[before..] {
+            let class = facts[at as usize].class;
+            if !self.open.insert(class) {
+                self.far_open.push(class);
+            }
+        }
+        let widened = self.opened.len() > before;
+        self.far_open.sort_unstable();
+        self.opened.sort_unstable();
+        widened
+    }
+
     #[cold]
     #[inline(never)]
     fn hold(&mut self, facts: &[EncoderFacts], width: usize, places: &[u32]) {
@@ -373,9 +406,9 @@ pub(super) struct DecodeClasses {
 
 impl DecodeClasses {
     #[inline(always)]
-    pub(super) fn fill(
+    pub(super) fn fill<'d>(
         &mut self,
-        decodes: &[Candidate],
+        decodes: impl IntoIterator<Item = &'d Candidate>,
         fleet: usize,
         table: &PairTable<'_>,
     ) -> &Self {
@@ -385,7 +418,7 @@ impl DecodeClasses {
         self.vision.reset(width);
         self.far.clear();
         self.far_vision.clear();
-        for row in decodes.iter().filter(|row| row.pair_class != 0) {
+        for row in decodes.into_iter().filter(|row| row.pair_class != 0) {
             if self.registered.insert(row.pair_class) {
                 if row.vision {
                     self.vision.insert(row.pair_class);
