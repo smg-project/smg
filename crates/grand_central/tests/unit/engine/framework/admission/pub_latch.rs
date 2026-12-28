@@ -222,6 +222,19 @@ async fn incremental_publication_latches_all_rooms_of_shared_worker_and_skips_un
         latch_c_before,
         "unrelated room must not be latched on shared worker publication"
     );
+
+    // A lost room closes its latch by itself; only the publication's latch opens one again.
+    let t2 = t1 + Duration::from_millis(20);
+    monitor.apply_pushed_load(&shared, 0, &QueuedSample(1), t2);
+    monitor.flush_pushed_for_test();
+    assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t2), 0);
+    assert!(lim_a.open(), "shared worker's first room must open again");
+    assert!(lim_b.open(), "shared worker's second room must open again");
+    assert_eq!(
+        lim_c.latch.load(Relaxed),
+        latch_c_before,
+        "unrelated room must not be latched as the shared rooms open"
+    );
     drop((list_a, list_b, list_c));
 }
 
