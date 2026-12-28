@@ -2,10 +2,13 @@
 #![expect(clippy::expect_used, reason = "a replay that stops on a broken setup")]
 
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
+use parking_lot::Mutex;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{Map, Value};
 
@@ -330,7 +333,16 @@ const MODULES: [Module; 25] = [
     },
 ];
 
-fn replay_sheet(text: &str, source: &str) -> (usize, Vec<String>) {
+/// Entry cap for process-local memoization of defect-free sheet replays.
+/// All 25 inline sheets plus all 25 on-disk sheets fit well below this bound.
+const MAX_CACHED_SHEETS: usize = 128;
+
+/// Process-local cache of defect-free `replay_sheet` row counts keyed by exact sheet JSON.
+static CLEAN_REPLAYS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Replay a sheet without reading or updating `CLEAN_REPLAYS`.
+fn replay_sheet_uncached(text: &str, source: &str) -> (usize, Vec<String>) {
     let head: Head = match serde_json::from_str(text) {
         Ok(head) => head,
         Err(err) => return (0, vec![format!("{source} is not a sheet of rows: {err}")]),
@@ -349,6 +361,27 @@ fn replay_sheet(text: &str, source: &str) -> (usize, Vec<String>) {
     };
     if head.recorded_from.is_empty() {
         defects.push(format!("{source}: no commit the rows were recorded from"));
+    }
+    (rows, defects)
+}
+
+/// Replay a sheet and memoize defect-free outcomes within the current test process.
+///
+/// A defect-free replay returns `(rows, Vec::new())`, which is independent of `source`.
+/// Any sheet that produces defects or differs in text misses the cache and replays in full
+/// so every defect carries its exact `source` label.
+fn replay_sheet(text: &str, source: &str) -> (usize, Vec<String>) {
+    // Release the lock before running a replay so concurrent threads under
+    // single-process `cargo test` do not serialize on a slow sheet.
+    if let Some(&rows) = CLEAN_REPLAYS.lock().get(text) {
+        return (rows, Vec::new());
+    }
+    let (rows, defects) = replay_sheet_uncached(text, source);
+    if defects.is_empty() {
+        let mut cache = CLEAN_REPLAYS.lock();
+        if cache.len() < MAX_CACHED_SHEETS {
+            cache.insert(text.to_owned(), rows);
+        }
     }
     (rows, defects)
 }
@@ -1592,5 +1625,54 @@ fn every_recorded_classic_row_replays() {
     assert!(
         policies.iter().all(|line| !line.contains(": 0 rows, ")),
         "a policy replayed no row: {lines:#?}"
+    );
+}
+
+#[test]
+fn memoized_clean_replays_miss_on_edits_and_never_cache_defects() {
+    let inline = classic::least_load::INLINE;
+    let (rows, defects) = replay_sheet(inline, "first.json");
+    assert!(rows >= 8, "{rows} inline rows");
+    assert_eq!(
+        defects,
+        Vec::<String>::new(),
+        "unmodified inline sheet replays cleanly"
+    );
+    assert_eq!(
+        replay_sheet(inline, "second.json"),
+        (rows, Vec::new()),
+        "a cached defect-free sheet returns its row count regardless of source label"
+    );
+
+    let mut edited: Value = serde_json::from_str(inline).expect("the inline sheet");
+    let pick = edited
+        .get_mut("rows")
+        .and_then(Value::as_array_mut)
+        .expect("its rows")
+        .iter_mut()
+        .find_map(|row| row.get_mut("outcome")?.get_mut("sequence")?.get_mut(0))
+        .expect("a sequence pick");
+    *pick = Value::from(pick.as_u64().expect("a worker index") + 1);
+    let edited = edited.to_string();
+
+    let (edited_rows, first_defects) = replay_sheet(&edited, "first.json");
+    assert_eq!(
+        edited_rows, rows,
+        "all rows still replay on an edited sheet"
+    );
+    assert!(
+        !first_defects.is_empty()
+            && first_defects
+                .iter()
+                .all(|defect| defect.starts_with("first.json:")),
+        "edited sheet must miss the clean cache and name first.json: {first_defects:#?}"
+    );
+    let (_, second_defects) = replay_sheet(&edited, "second.json");
+    assert!(
+        !second_defects.is_empty()
+            && second_defects
+                .iter()
+                .all(|defect| defect.starts_with("second.json:")),
+        "defective sheets must not be cached across source labels: {second_defects:#?}"
     );
 }
