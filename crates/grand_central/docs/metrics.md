@@ -644,9 +644,10 @@ The engine writes them as text at each scrape, with the admissions' families (`I
 
 ### Admissions
 
-Ten families show what a spec's admissions count.
-The engine writes them as text at each scrape (`InProcess::render_series`), and its host appends that text to its page.
-An SMG gateway does, and so does the standalone controller on its own metrics page.
+The families below show what a spec's admissions count.
+The engine writes them as text at each scrape, and its host appends that text to its page.
+An SMG gateway does (`InProcess::render_series`), and so does the standalone controller on its own metrics page.
+`smg_policy_admission_preempt_tries_total` stands on the controller's page alone.
 
 - `smg_policy_admission_requests_total{admission,band,result}` counts the requests of a held band by their first answer.
   Under a scheduler that holds requests, `result` is `passed`, `held`, `full`, `band-full` or `closed`.
@@ -731,9 +732,20 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - The contract states no word of its own for a request put out.
   So a named lease that its own client cancels ahead of a first token counts here too.
 
-- A named lease that ends any other way counts as a lost try, and the series counts nothing.
+- A named lease that ends any other way counts as a lost try, and that series counts nothing.
   Mostly a byte went first, and nobody was put out.
   A lease whose worker failed by itself ends so too.
+
+- `smg_policy_admission_preempt_tries_total{result}` counts a controller's tries, under a spec with an admission, at zero too.
+  `sent` counts the frames that named a lease, and `put-out` the named requests put out.
+
+- `lost` counts the named tries that did not end as `put-out`.
+  It does not say that the request has ended, or that a worker has room.
+
+- `untold` counts the names that no gateway's list took: the gateway had no list, or a full one.
+  Such a name counts again when its lease ends, mostly as `lost`, so `lost` can pass `sent`.
+
+- A frame names a lease alone, so that series has no `admission` label.
 
 - A gateway may refuse a request just as its worker's answer ends.
   That request was put out, and its lease counts as a lost try.
@@ -872,10 +884,10 @@ A host's `InProcess::close_admission` writes the step's close to the log once, w
 It writes the line under a spec whose bindings name an admission, and wherever the close ended a ticket.
 
 A controller's engine writes one line of the leases it named to be put out: `requests named to be put out`.
-The line states four counts since the engine's start: the frames sent, the requests put out, the tries lost, and the names that no frame carried.
-No frame carries a name where the gateway's session takes no such list, or where its list holds 1,024 names.
+The line states four counts since the engine's start: frames sent, requests put out, named tries that did not end so, and names that no gateway's list took.
+No list takes a name where the gateway's session has none, or where its list holds 1,024 names.
 It comes where a count moved, a minute behind the last line at the soonest, and at the step's close.
-No series counts a lost try.
+`smg_policy_admission_preempt_tries_total` shows the same four counts.
 
 ### A tenant's highest band
 
