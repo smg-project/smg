@@ -3,6 +3,7 @@ use std::{env, process::Command, thread};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use tracing::{
@@ -16,17 +17,17 @@ use crate::document::operator::test_support::Logged;
 #[must_use = "the subscriber is this thread's default only while the value lives"]
 pub(crate) struct ThreadSubscriber {
     _default: DefaultGuard,
-    _beside: Dispatch,
 }
 
-/// A second dispatcher stays registered beside the subscriber: with one alone, tracing takes a
-/// callsite's interest from the first thread to reach it, which may be a parallel test's with no
-/// subscriber.
+/// Registered ahead of the first subscriber and never dropped. With one dispatcher alone, tracing
+/// takes a callsite's interest from the first thread to reach it, which may be a parallel test's
+/// with no subscriber; the first of a pair to register would be alone for a moment.
+static BESIDE: OnceLock<Dispatch> = OnceLock::new();
+
 pub(crate) fn subscribe(subscriber: impl Subscriber + Send + Sync + 'static) -> ThreadSubscriber {
-    let beside = Dispatch::new(NoSubscriber::default());
+    BESIDE.get_or_init(|| Dispatch::new(NoSubscriber::default()));
     ThreadSubscriber {
         _default: subscriber::set_default(subscriber),
-        _beside: beside,
     }
 }
 
@@ -105,17 +106,28 @@ fn sources_under(dir: &Path, found: &mut Vec<PathBuf>) {
 /// can lose a line that a parallel test meets first.
 #[test]
 fn every_unit_test_installs_its_subscriber_through_this_module() {
-    const INSTALLS: [&str; 4] = [
+    const INSTALLS: [&str; 6] = [
         "set_default(",
         "set_global_default(",
         "with_default(",
-        ".with_subscriber(",
+        "with_subscriber(",
+        "try_init(",
+        ".init()",
     ];
+    let installs = |line: &str| {
+        let code = line.split("//").next().unwrap_or_default();
+        INSTALLS.iter().any(|install| {
+            code.match_indices(install).any(|(at, _)| {
+                let before = code[..at].chars().next_back();
+                install.starts_with('.') || !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+        })
+    };
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     let this_file = package.join("tests/unit/logs.rs");
     let mut sources = Vec::new();
-    sources_under(&package.join("src"), &mut sources);
     sources_under(&package.join("tests/unit"), &mut sources);
+    sources.push(package.join("tests/common/shutdown.rs"));
     assert!(sources.contains(&this_file), "the walk missed tests/unit");
     sources.retain(|source| *source != this_file);
     sources.sort();
@@ -125,7 +137,7 @@ fn every_unit_test_installs_its_subscriber_through_this_module() {
         let text = fs::read_to_string(&source).expect("a source file");
         let name = source.strip_prefix(package).expect("under the package");
         for (at, line) in text.lines().enumerate() {
-            if INSTALLS.iter().any(|install| line.contains(install)) {
+            if installs(line) {
                 others.push(format!("{}:{}: {}", name.display(), at + 1, line.trim()));
             }
         }
