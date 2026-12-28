@@ -2525,7 +2525,17 @@ An apply in audit mode names such compare profiles itself: [An audit](guarantees
   A standby stops following its leader and does not become ready.
 
 - So upgrade in three steps, each a rollout of its own: take the key out, upgrade every gateway and controller, write `compare`.
-  Take `compare` out before you go back to v1.18 or earlier.
+  Take `compare` out in the same way before you go back to v1.18 or earlier.
+
+- With the key, take out the profile that it names and that profile's plugins, and put them back with `compare`.
+  Under `override: allowed` a request could otherwise name that profile, and the profiles that a request can name share one rule for a full pool.
+
+- A key written as `null` must go too.
+  That edit alone changes no digest, so write a higher `generation` with it.
+  Check with `GetPolicySpec` that the leader's document no longer holds the key before you upgrade.
+
+- An audit that a controller of v1.17 or earlier runs holds the old key in the document it sends.
+  End it before you upgrade: apply its base spec there.
 
 - A compare profile can hold a [plugin](#plugins) stage: a `single` binding's, and each side's of a pair.
 

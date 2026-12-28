@@ -993,8 +993,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - No spec handed to a host's door writes a profile under `audit/`.
   A file, an apply in every mode and a dry run refuse it by the name, on a controller and in a host's own process.
 
-- A standby that follows an older leader's audit says `AUDIT` on reads and snapshots.
-  It holds its standing file as the audit's base under no `generation` line or a lower one, keeping the audit across take-over.
+- A standby that follows an audit says `AUDIT` on reads and snapshots.
+  A leader of v1.17 or earlier writes an audit under the old key `shadow`, which a standby of this version refuses.
+
+- A standby that follows an audit holds its standing file as the audit's base under no `generation` line or a lower one, keeping the audit across take-over.
 
 - Two moves of that file end the audit on take-over: a changed spec, or a `generation` above the audit's number.
   Rewriting the same bytes ends it when the leader looks; restating the audit's own number is refused.
