@@ -786,6 +786,19 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().supports_model(model_id)
     }
 
+    /// The id of the model card that `model_id` names, by its id or else by an alias.
+    fn canonical_model_id(&self, model_id: &str) -> Option<String> {
+        let mut named = None;
+        self.any_model(&mut |card| {
+            let id = card.id == model_id;
+            if id || (named.is_none() && card.matches(model_id)) {
+                named = Some(card.id.clone());
+            }
+            id
+        });
+        named
+    }
+
     /// Get all models this worker can serve.
     fn models(&self) -> Vec<ModelCard> {
         self.metadata().spec.models.all().to_vec()
@@ -2288,6 +2301,16 @@ impl Worker for BasicWorker {
             return card_by_name(&active.models, &active.index, model_id).is_some();
         }
         self.metadata.supports_model(model_id)
+    }
+
+    fn canonical_model_id(&self, model_id: &str) -> Option<String> {
+        let active = self.card_index.active.load();
+        let card = if active.models.is_wildcard() {
+            self.metadata.find_model(model_id)
+        } else {
+            card_by_name(&active.models, &active.index, model_id)
+        };
+        card.map(|card| card.id.clone())
     }
 
     fn models(&self) -> Vec<ModelCard> {

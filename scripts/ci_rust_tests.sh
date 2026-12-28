@@ -148,9 +148,10 @@ commands_of() {
             # The Gateway API crate without its Kubernetes controller: the pure compiler and matcher.
             echo "-p smg-gateway-api --no-default-features" ;;
         engine)
-            # `engine-port` and both `test-util` features are on for engine-port, `in_memory_transport`,
-            # and `in_process_servicer`: no package of the shard asks for them, so nothing else would turn them on.
-            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port,smg-grpc-client/test-util,engine-servicer/test-util" ;;
+            # `engine-port` and the `test-util` features are on for engine-port, `in_memory_transport`,
+            # `in_process_servicer`, and `bind_observer`: no package of the shard asks for them, so
+            # nothing else would turn them on.
+            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port,smg-grpc-client/test-util,engine-servicer/test-util,engine-zmq-adapter/test-util" ;;
         kv)
             echo "-p kv-index -p smg-mesh -p smg-mm-rdma" ;;
         grand-central)

@@ -305,13 +305,31 @@ impl NodeTenants {
         false
     }
 
-    /// Overwrites instead of taking the max: a string-tree stamp may come from another process's
-    /// clock through `Tree::from_snapshot`, and a local touch must be able to lower it.
+    /// [`Self::restamp`] with an `epoch` drawn before the call as its first draw. Inlines only the
+    /// common case: no newer stamp, and none that lands between the load and the exchange.
     #[inline]
-    pub(super) fn store_existing(&self, key: &TenantKey, timestamp: u64) {
-        if let Some(stamp) = self.entries.read().get(key) {
-            stamp.store(timestamp, Ordering::Relaxed);
+    pub(super) fn restamp_drawn(&self, key: &TenantKey, epoch: u64, next: fn() -> u64) {
+        let entries = self.entries.read();
+        let Some(stamp) = entries.get(key) else {
+            return;
+        };
+        let seen = stamp.load(Ordering::Relaxed);
+        if seen <= epoch
+            && stamp
+                .compare_exchange(seen, epoch, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return;
         }
+        drop(entries);
+        self.restamp_contended(key, epoch, next);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restamp_contended(&self, key: &TenantKey, epoch: u64, next: fn() -> u64) {
+        let mut drawn = Some(epoch);
+        self.restamp(key, || drawn.take().unwrap_or_else(next));
     }
 
     /// Stamps `key` with `next` under the read lock; drops to the write lock only to lower a

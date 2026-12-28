@@ -181,13 +181,10 @@ fn ensure_root_node_rows_populates_once_and_allows_shared_lock_updates() {
             assert_eq!(inline_map.get(&t1), Some(41));
             assert!(!inline_map.upsert_max(&t1, 10));
             assert_eq!(inline_map.get(&t1), Some(41));
-            inline_map.store_existing(&t1, 17);
-            assert_eq!(inline_map.get(&t1), Some(17));
-            inline_map.restamp(&t1, || 19);
-            assert_eq!(inline_map.get(&t1), Some(19));
-            let mut contended = [15_u64, 20].into_iter();
-            inline_map.restamp(&t1, || contended.next().expect("draw"));
-            assert_eq!(inline_map.get(&t1), Some(19));
+            inline_map.restamp_drawn(&t1, 43, || panic!("a second draw"));
+            assert_eq!(inline_map.get(&t1), Some(43));
+            inline_map.restamp_drawn(&t1, 42, || 44);
+            assert_eq!(inline_map.get(&t1), Some(43));
             assert!(inline_map.first_key().is_some());
             let touched = inline_map.touch_first(53).expect("touch_first");
             assert_eq!(inline_map.get(&touched), Some(53));
@@ -202,7 +199,7 @@ fn ensure_root_node_rows_populates_once_and_allows_shared_lock_updates() {
     recv_result.expect("shared-lock updates blocked on a held read guard");
 
     let t3 = intern_tenant("http://node-tenants-race-3:8000");
-    inline_map.store_existing(&t3, 88);
+    inline_map.restamp_drawn(&t3, 88, || 89);
     assert!(!inline_map.contains_key(&t3));
     assert_eq!(inline_map.insert(t3.clone(), 88), None);
     assert_eq!(inline_map.get(&t3), Some(88));

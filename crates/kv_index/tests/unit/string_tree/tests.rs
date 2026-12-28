@@ -371,151 +371,129 @@ fn test_prefix_match_tenant_never_stores_a_stale_epoch_over_a_newer_one() {
     });
 }
 
-#[test]
-fn test_delayed_sampled_match_keeps_newer_local_stamp_and_lowers_foreign() {
-    struct ClearMatchHook;
-    impl Drop for ClearMatchHook {
+/// Matches `text` until a sampled lookup reaches its touch and runs `hook` there.
+fn match_until_sampled(tree: &Tree, text: &str, hook: TestHook) {
+    struct Clear;
+    impl Drop for Clear {
         fn drop(&mut self) {
-            BEFORE_MATCH_TOUCH_HOOK.with(|cell| {
-                *cell.borrow_mut() = None;
+            AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _clear = Clear;
+    AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+    for _ in 0..10_000 {
+        let _ = tree.match_prefix_with_counts(text);
+        if AFTER_TOUCH_DRAW_HOOK.with(|cell| cell.borrow().is_none()) {
+            return;
+        }
+    }
+    panic!("sampled hook never fired");
+}
+
+type HeldTouch = fn(&Tree, &str, TestHook);
+
+/// Every path that draws an epoch before it stamps `alpha`, with `hook` run between the two.
+const HELD_TOUCHES: [(&str, HeldTouch); 3] = [
+    ("sampled match", |tree, _, hook| {
+        match_until_sampled(tree, "alpha", hook);
+    }),
+    ("insert", |tree, tenant, hook| {
+        AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+        tree.insert_text("alpha", tenant);
+    }),
+    ("match_and_insert", |tree, tenant, hook| {
+        tree.match_and_insert_with("alpha", |_| {
+            AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+            Some(tenant)
+        });
+    }),
+];
+
+#[test]
+fn a_touch_held_after_its_draw_keeps_the_newer_stamp_of_another_thread() {
+    let one_leaf = 5 + NODE_WEIGHT;
+    for (path, touch) in HELD_TOUCHES {
+        for (multi_owner, foreign) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{path}, multi_owner={multi_owner}, foreign={foreign}");
+            let tree = Arc::new(Tree::new());
+            tree.insert_text("alpha", "t1");
+            if multi_owner {
+                tree.insert_text("alpha", "peer");
+            }
+            let owner = tree.match_prefix_with_counts("alpha").tenant;
+            tree.insert_text("bravo", &owner);
+            let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+            let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
+            if foreign {
+                let key = intern_tenant(&owner);
+                alpha.tenant_last_access_time.insert(key.clone(), u64::MAX);
+                bravo.tenant_last_access_time.insert(key, u64::MAX - 1);
+            }
+
+            let newer = Arc::new(AtomicU64::new(0));
+            let (tree2, owner2) = (Arc::clone(&tree), Arc::clone(&owner));
+            let (alpha2, newer2) = (Arc::clone(&alpha), Arc::clone(&newer));
+            let hook = move || {
+                let other = thread::spawn(move || {
+                    assert_eq!(tree2.prefix_match_tenant("bravo", &owner2), "bravo");
+                    assert_eq!(tree2.prefix_match_tenant("alpha", &owner2), "alpha");
+                    let stamp = alpha2.tenant_last_access_time.get(&*owner2);
+                    newer2.store(stamp.expect("alpha ts"), Ordering::Relaxed);
+                });
+                other.join().expect("other thread panicked");
+            };
+            touch(&tree, &owner, Box::new(hook));
+
+            let newer = newer.load(Ordering::Relaxed);
+            assert!(newer > 0, "{case}: hook never ran");
+            let after = alpha.tenant_last_access_time.get(&*owner);
+            assert_eq!(after, Some(newer), "{case}: the held touch moved alpha");
+            tree.evict_by_tenant(&owner, one_leaf);
+            assert_eq!(tree.prefix_match_tenant("alpha", &owner), "alpha", "{case}");
+            assert_eq!(tree.prefix_match_tenant("bravo", &owner), "", "{case}");
+        }
+    }
+}
+
+#[test]
+fn racing_touches_never_lower_the_stamp() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+    let key = intern_tenant("t1");
+    let start = Barrier::new(4);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..50_000 {
+                    let epoch = get_epoch();
+                    alpha.touch_drawn(&key, epoch);
+                    let stamp = alpha.tenant_last_access_time.get("t1").expect("alpha ts");
+                    assert!(stamp >= epoch, "a stale touch put {stamp} over {epoch}");
+                }
             });
         }
-    }
+    });
+}
 
+#[test]
+fn every_touch_lowers_a_stamp_ahead_of_the_local_clock() {
     let one_leaf = 5 + NODE_WEIGHT;
-
-    // Delayed sampled match pauses after drawing a multiple-of-8 epoch while newer lookups
-    // refresh `bravo` and then `alpha`; the stale sampled draw must not overwrite `alpha`.
-    for multi_owner in [false, true] {
-        let tree = Arc::new(Tree::new());
-        tree.insert_text("alpha", "t1");
-        if multi_owner {
-            tree.insert_text("alpha", "peer");
+    for (path, touch) in HELD_TOUCHES {
+        let tree = Tree::new();
+        for (leaf, stamp) in [("alpha", u64::MAX), ("bravo", u64::MAX - 1)] {
+            tree.insert_text(leaf, "t1");
+            let node = tree.root.children.get(&leaf.chars().next().expect("first"));
+            node.expect("leaf")
+                .tenant_last_access_time
+                .insert(intern_tenant("t1"), stamp);
         }
-        let chosen = tree.match_prefix_with_counts("alpha").tenant;
-        tree.insert_text("bravo", &chosen);
-
-        let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
-        let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
-        let fired = Arc::new(AtomicBool::new(false));
-        let ts_alpha_mid = Arc::new(AtomicU64::new(0));
-        let ts_bravo_mid = Arc::new(AtomicU64::new(0));
-        {
-            let _clear = ClearMatchHook;
-            for iter in 0..10_000 {
-                let (t_h, c_h, f_h) = (Arc::clone(&tree), Arc::clone(&chosen), Arc::clone(&fired));
-                let (a_h, b_h, ta_h, tb_h) = (
-                    Arc::clone(&alpha),
-                    Arc::clone(&bravo),
-                    Arc::clone(&ts_alpha_mid),
-                    Arc::clone(&ts_bravo_mid),
-                );
-                BEFORE_MATCH_TOUCH_HOOK.with(|cell| {
-                    *cell.borrow_mut() = Some(Box::new(move || {
-                        assert_eq!(t_h.prefix_match_tenant("bravo", &c_h), "bravo");
-                        assert_eq!(t_h.prefix_match_tenant("alpha", &c_h), "alpha");
-                        tb_h.store(
-                            b_h.tenant_last_access_time.get(c_h.as_ref()).expect("b ts"),
-                            Ordering::Relaxed,
-                        );
-                        ta_h.store(
-                            a_h.tenant_last_access_time.get(c_h.as_ref()).expect("a ts"),
-                            Ordering::Relaxed,
-                        );
-                        f_h.store(true, Ordering::Relaxed);
-                    }));
-                });
-                let _ = tree.match_prefix_with_counts("alpha");
-                if fired.load(Ordering::Relaxed) {
-                    break;
-                }
-                if iter & 0x3f == 0x3f {
-                    thread::yield_now();
-                }
-            }
-        }
-        assert!(fired.load(Ordering::Relaxed), "sampled hook never fired");
-        let mid_b = ts_bravo_mid.load(Ordering::Relaxed);
-        let mid_a = ts_alpha_mid.load(Ordering::Relaxed);
-        assert!(mid_a > mid_b);
-        let after_a = alpha
-            .tenant_last_access_time
-            .get(chosen.as_ref())
-            .expect("alpha ts");
-        assert!(
-            after_a >= mid_a,
-            "delayed sampled match regressed alpha from {mid_a} to {after_a}"
-        );
-
-        tree.evict_by_tenant(&chosen, one_leaf);
-        assert_eq!(tree.prefix_match_tenant("alpha", &chosen), "alpha");
-        assert_eq!(tree.prefix_match_tenant("bravo", &chosen), "");
-    }
-
-    // Sampled match must still lower a foreign timestamp ahead of the local clock (both via
-    // snapshot restore and direct foreign stamp injection), and a delayed sampled match racing
-    // concurrent lowering + refresh must keep `alpha` newer than `bravo`.
-    for racing_lower in [false, true] {
-        let snap = TreeSnapshot {
-            nodes: vec![
-                SnapshotNode {
-                    edge: String::new(),
-                    tenants: vec![("t1".into(), 1)],
-                    child_count: 2,
-                },
-                SnapshotNode {
-                    edge: "alpha".into(),
-                    tenants: vec![("t1".into(), u64::MAX)],
-                    child_count: 0,
-                },
-                SnapshotNode {
-                    edge: "bravo".into(),
-                    tenants: vec![("t1".into(), u64::MAX - 1)],
-                    child_count: 0,
-                },
-            ],
-        };
-        let tree = Arc::new(Tree::from_snapshot(&snap));
-        let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
-        alpha
-            .tenant_last_access_time
-            .insert(intern_tenant("t1"), u64::MAX);
-        let fired = Arc::new(AtomicBool::new(false));
-        {
-            let _clear = ClearMatchHook;
-            for iter in 0..10_000 {
-                let (t_h, f_h) = (Arc::clone(&tree), Arc::clone(&fired));
-                BEFORE_MATCH_TOUCH_HOOK.with(|cell| {
-                    *cell.borrow_mut() = Some(Box::new(move || {
-                        if racing_lower {
-                            assert_eq!(t_h.prefix_match_tenant("bravo", "t1"), "bravo");
-                            assert_eq!(t_h.prefix_match_tenant("alpha", "t1"), "alpha");
-                        }
-                        f_h.store(true, Ordering::Relaxed);
-                    }));
-                });
-                let _ = tree.match_prefix_with_counts("alpha");
-                if fired.load(Ordering::Relaxed) {
-                    break;
-                }
-                if iter & 0x3f == 0x3f {
-                    thread::yield_now();
-                }
-            }
-        }
-        assert!(fired.load(Ordering::Relaxed), "sampled hook never fired");
-        let ts_a = alpha.tenant_last_access_time.get("t1").expect("alpha ts");
-        assert!(ts_a < u64::MAX - 1, "foreign stamp was not lowered: {ts_a}");
-        if racing_lower {
-            tree.evict_tenant_by_size(one_leaf);
-            assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "alpha");
-            assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "");
-        } else {
-            assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
-            tree.evict_tenant_by_size(one_leaf);
-            assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "");
-            assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
-        }
+        touch(&tree, "t1", Box::new(|| ()));
+        assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+        tree.evict_tenant_by_size(one_leaf);
+        assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "", "{path}");
+        assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo", "{path}");
     }
 }
 
@@ -6280,7 +6258,7 @@ type Hook<T = TestHook> = RefCell<Option<T>>;
 
 thread_local! {
     static BEFORE_LEAF_TOUCH_HOOK: Hook = const { Hook::new(None) };
-    static BEFORE_MATCH_TOUCH_HOOK: Hook = const { Hook::new(None) };
+    static AFTER_TOUCH_DRAW_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_SPLIT_PARENT_LINK_HOOK: Hook<SplitNodeHook> = const { Hook::new(None) };
     static AFTER_SPLIT_ATTACH_HOOK: Hook = const { Hook::new(None) };
     static AFTER_MERGE_ATTACH_HOOK: Hook = const { Hook::new(None) };
@@ -6335,8 +6313,8 @@ pub(super) fn on_leaf_touch() {
     fire_hook(true, &BEFORE_LEAF_TOUCH_HOOK);
 }
 
-pub(super) fn on_match_touch() {
-    fire_hook(true, &BEFORE_MATCH_TOUCH_HOOK);
+pub(super) fn on_touch_drawn() {
+    fire_hook(true, &AFTER_TOUCH_DRAW_HOOK);
 }
 
 pub(super) fn on_evict_leaf() {
