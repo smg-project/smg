@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::{
     any::Any,
-    cmp::Reverse,
     num::{NonZeroU32, NonZeroU64},
     ptr,
     sync::{
@@ -86,6 +85,9 @@ pub(super) struct ReadBaselines {
     decode_window: DecodeWindow,
 }
 
+/// A placeholder's rank, when it was observed, and whether its servicer states that rank alone.
+pub(super) type PlaceholderObserve = (i32, Instant, bool);
+
 #[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum LoadOutcome {
     Start,
@@ -102,7 +104,7 @@ impl LoadOutcome {
 
     pub(super) fn report_with_observe(
         load: Arc<WorkerLoadResponse>,
-        placeholder_observe: &[(i32, Instant)],
+        placeholder_observe: &[PlaceholderObserve],
     ) -> Self {
         let sampled_at = load
             .sampled_at
@@ -315,6 +317,7 @@ pub(super) struct Reading {
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
     overlap: Option<Arc<[OverlapRank]>>,
+    lone_estimate_lead_ms: u8,
     complete_at: Option<Instant>,
     complete_ranks: u32,
 }
@@ -328,7 +331,7 @@ impl Reading {
         load: Arc<WorkerLoadResponse>,
         sampled_at: Instant,
         state: SampleState,
-        placeholder_observe: &[(i32, Instant)],
+        placeholder_observe: &[PlaceholderObserve],
     ) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
         let has_pushed = load.source == LoadReportSource::Events;
@@ -379,14 +382,13 @@ impl Reading {
         };
         let placeholder_waiting = has_ph && has_wait;
         let overlap = placeholder_waiting.then(|| {
-            let mut ranks: Vec<_> = load
-                .current_ranks()
+            load.current_ranks()
                 .map(|row| {
                     let s_at = row.sampled_at.unwrap_or(sampled_at);
                     let observe_at = if row.is_placeholder {
                         placeholder_observe
                             .iter()
-                            .find_map(|&(rank, at)| (rank == row.dp_rank).then_some(at))
+                            .find_map(|&(rank, at, _)| (rank == row.dp_rank).then_some(at))
                             .unwrap_or(s_at)
                     } else {
                         s_at
@@ -400,13 +402,19 @@ impl Reading {
                         is_placeholder: row.is_placeholder,
                     }
                 })
-                .collect();
-            ranks.sort_by_key(|rank| {
-                let waits = rank.waiting_tokens > 0 || rank.waiting_reqs > 0;
-                Reverse((waits, rank.observe_at))
-            });
-            ranks.into()
+                .collect::<Vec<_>>()
+                .into()
         });
+        // A servicer of one rank reads an estimate and hands it to the stream in one poll; one of
+        // several reads them all first. A placeholder states no age, so a wait for a full HTTP/2
+        // window to open does not show here, nor does the trip.
+        let lone_estimate_lead_ms = match (load.loads.as_slice(), placeholder_observe) {
+            ([row], &[(_, at, true)]) if row.num_waiting_reqs == 0 => {
+                let lead = at.saturating_duration_since(row.sampled_at.unwrap_or(sampled_at));
+                u8::try_from(lead.as_millis()).unwrap_or(0)
+            }
+            _ => 0,
+        };
         Self {
             load,
             sampled_at,
@@ -427,6 +435,7 @@ impl Reading {
             decode_mean: None,
             unmeasured_decode: false,
             overlap,
+            lone_estimate_lead_ms,
             complete_at,
             complete_ranks,
         }
@@ -636,7 +645,8 @@ impl LoadEntry {
     fn scored_cell(&self) -> Option<ScoredRowCell> {
         let sample = self.sample.as_ref().filter(|s| s.scored())?;
         let publication = NonZeroU64::new(self.publication)?;
-        let (summary, oldest) = ScoredSummary::from_report(&sample.load, sample.sampled_at);
+        let (mut summary, oldest) = ScoredSummary::from_report(&sample.load, sample.sampled_at);
+        summary.lone_estimate_lead_ms = sample.lone_estimate_lead_ms;
         #[cfg(any(test, feature = "test-util"))]
         let source_addr = if Weak::ptr_eq(&self.source, &LoadSnapshot::no_source()) {
             0
@@ -762,8 +772,7 @@ pub struct LoadSample<'a> {
 }
 
 /// Current-rank overlap metadata for a report mixing a placeholder with waiting work
-/// ([`LoadSnapshot::has_placeholder_waiting`]). A worker's ranks stand newest `observe_at` first,
-/// those with no waiting work last.
+/// ([`LoadSnapshot::has_placeholder_waiting`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlapRank {
     /// Data-parallel rank identifier (`SchedulerLoadSnapshot::dp_rank`).
@@ -1489,16 +1498,6 @@ impl LoadSnapshot {
     #[inline(always)]
     pub fn overlap_table(&self) -> OverlapTable<'_> {
         self.scored_rows.overlap_table()
-    }
-
-    /// The placeholder overlap ranks of the scored report that stands at `slot` as `publication`. A
-    /// batch shares one number, so the two together name the report: a row that holds any other
-    /// report finds none, and a row of another snapshot finds these where its report stands here.
-    #[inline]
-    pub fn overlap_ranks_at(&self, slot: NonZeroU32, publication: u64) -> Option<&[OverlapRank]> {
-        let ranks = self.overlap_table().get(slot)?;
-        let row = self.scored_rows.get_by_slot(Some(slot))?;
-        (row.publication.get() == publication).then_some(ranks)
     }
 
     /// Precomputed scored load row for `worker` via its [`LoadKey`], verified against `worker`'s

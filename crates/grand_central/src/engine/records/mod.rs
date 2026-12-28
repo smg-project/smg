@@ -46,8 +46,8 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverlapView, OverloadRegime,
-        Phase, PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
+        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -58,35 +58,6 @@ use crate::{
     },
     policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
 };
-
-macro_rules! bind_overlap {
-    ($live:expr, $engine:expr, $facts:ident, $lists:expr) => {
-        let overlap_view = $live.overlap($lists);
-        let (mut rebound, _lending);
-        let $facts = if $facts.overlap == overlap_view.as_ref() {
-            &*$facts
-        } else {
-            rebound = *$facts;
-            rebound.overlap = overlap_view.as_ref();
-            _lending = $engine.lend_on($facts, &rebound);
-            &rebound
-        };
-    };
-}
-pub(crate) use bind_overlap;
-
-#[cold]
-#[inline(never)]
-pub(crate) fn rebind_overlap<R>(
-    live: &Live<'_>,
-    engine: &Engine,
-    pool: &PoolRecords,
-    facts: &RequestFacts<'_>,
-    run: impl FnOnce(&RequestFacts<'_>) -> R,
-) -> R {
-    bind_overlap!(live, engine, facts, [pool; 3]);
-    run(facts)
-}
 
 /// The fingerprint of the worker's address, so every object registered at one address shares it
 /// across a request's attempts and membership changes.
@@ -393,28 +364,6 @@ impl<'a> Live<'a> {
     #[must_use]
     pub fn now_micros(&self) -> u64 {
         self.now_micros
-    }
-
-    #[inline(always)]
-    pub(crate) fn needs_overlap(&self, facts: &RequestFacts<'_>) -> bool {
-        facts.overlap.is_some()
-            || self
-                .loads
-                .is_some_and(|loads| loads.has_placeholder_waiting())
-    }
-
-    #[inline(always)]
-    pub(crate) fn overlap<'b>(&self, lists: [&'b PoolRecords; 3]) -> Option<OverlapView<'b>>
-    where
-        'a: 'b,
-    {
-        let loads = self.loads.filter(|loads| loads.has_placeholder_waiting())?;
-        Some(OverlapView {
-            from: &[],
-            loads,
-            lists,
-            origin: self.clock.origin,
-        })
     }
 
     #[inline(never)]
@@ -1086,12 +1035,6 @@ impl PoolRecords {
     #[must_use]
     pub fn place_of(&self, id: WorkerId) -> Option<u32> {
         self.places.of_id(id)
-    }
-
-    /// `None` for each place of a list with a worker of a type that is not the worker crate's.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn load_slot(&self, place: u32) -> Option<std::num::NonZeroU32> {
-        self.states.get(place as usize)?.load_key().slot()
     }
 
     pub(crate) fn places_by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {

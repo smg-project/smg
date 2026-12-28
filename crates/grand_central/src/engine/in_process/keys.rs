@@ -6,7 +6,7 @@ use super::made::Made;
 use crate::engine::{
     decision::Decision,
     framework::{Engine, PoolRows},
-    records::{rebind_overlap, Live, PoolRecords},
+    records::{Live, PoolRecords},
     view::{Candidate, Constraints, RequestFacts, WorkerId},
 };
 
@@ -53,12 +53,6 @@ pub(super) fn decide(
         live,
     };
     let first_alone = move || live.is_unread() && late.is_some_and(Made::names_first_target_alone);
-    let facts = &*facts;
-    if live.needs_overlap(facts) {
-        return rebind_overlap(live, engine, records, facts, |facts| {
-            engine.decide_keyed_among(facts, &rows, cx, records.regular(), first_alone)
-        });
-    }
     engine.decide_keyed_among(facts, &rows, cx, records.regular(), first_alone)
 }
 
@@ -77,12 +71,6 @@ pub(super) fn decide_pin(
         workers,
         live,
     };
-    let facts = &*facts;
-    if live.needs_overlap(facts) {
-        return rebind_overlap(live, engine, records, facts, |facts| {
-            engine.decide_pin_among(facts, &rows, cx)
-        });
-    }
     engine.decide_pin_among(facts, &rows, cx)
 }
 

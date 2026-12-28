@@ -11,11 +11,9 @@ use std::sync::atomic::AtomicU64;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::load::state::{DecodeSlot, LoadSnapshot, OverlapRank};
+use smg_worker::load::state::DecodeSlot;
 
 use super::demands::DemandFacts;
-#[cfg(feature = "in-process")]
-use super::records::PoolRecords;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
 
 /// The identity of a candidate, as its host states it. A controller's
@@ -404,6 +402,9 @@ pub struct LoadRow {
     /// The engine's admission window (maximum running requests); `0` when
     /// unknown.
     pub max_running: u32,
+    /// How long after the row's sample an estimate of its only rank's queue was observed, in
+    /// milliseconds; `0` for any other report (host-only).
+    pub(crate) lone_estimate_lead_ms: u8,
 }
 
 impl LoadRow {
@@ -1286,45 +1287,6 @@ impl DecodeKv<'_> {
     }
 }
 
-/// The placeholder ranks of a decision's snapshot, with what finds a row's among them.
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(feature = "in-process"), derive(PartialEq, Eq))]
-pub(crate) struct OverlapView<'a> {
-    /// The place in its list of each row that a pass numbered anew; empty where none did.
-    pub from: &'a [u32],
-    #[cfg(feature = "in-process")]
-    pub loads: &'a LoadSnapshot,
-    #[cfg(feature = "in-process")]
-    pub lists: [&'a PoolRecords; 3],
-    #[cfg(feature = "in-process")]
-    pub origin: std::time::Instant,
-}
-
-#[cfg(feature = "in-process")]
-impl PartialEq for OverlapView<'_> {
-    #[inline(always)]
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.loads, other.loads)
-            && self.origin == other.origin
-            && self.from == other.from
-            && (self.lists.iter().zip(other.lists)).all(|(own, its)| std::ptr::eq(*own, its))
-    }
-}
-
-#[cfg(feature = "in-process")]
-impl<'a> OverlapView<'a> {
-    /// The ranks of the report that `row` holds, where this snapshot holds that report too.
-    pub fn ranks_of(&self, row: &Candidate) -> Option<&'a [OverlapRank]> {
-        // A queue told whole holds no placeholder.
-        row.load.as_ref().filter(|load| !load.queue_complete)?;
-        let at = row.position;
-        let place = *self.from.get(at as usize).unwrap_or(&at);
-        let holds = |list: &&&PoolRecords| list.ids().get(place as usize) == Some(&row.id);
-        let slot = self.lists.iter().find(holds)?.load_slot(place)?;
-        self.loads.overlap_ranks_at(slot, row.load_publication)
-    }
-}
-
 /// One request as a decision sees it. Borrowed from the host for the
 /// duration of the decision.
 ///
@@ -1590,8 +1552,6 @@ pub struct RequestFacts<'a> {
     pub(crate) held_tokens: u32,
     /// Worker-owned measurements for the decode side of a PD placement.
     pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
-    /// Worker-owned placeholder overlap table when a mixed placeholder report is live.
-    pub(crate) overlap: Option<&'a OverlapView<'a>>,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

@@ -15,6 +15,8 @@ use parking_lot::Mutex;
 #[cfg(feature = "in-process")]
 use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
+use crate::stages::cost_terms::Coefficients;
+#[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 #[cfg(all(test, feature = "in-process"))]
 use crate::tracking::rank_credit::SentCredit;
@@ -25,8 +27,6 @@ use crate::{
         Lease, Membership, Side,
     },
 };
-#[cfg(feature = "in-process")]
-use crate::{load::load_report::single_placeholder_cap, stages::cost_terms::Coefficients};
 
 /// What the deciding host sent a row that no report of the row reflects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -609,32 +609,31 @@ impl DispatchCreditPass<'_> {
             })
     }
 
-    /// [`Self::counts`], where the tokens that the row's one placeholder holds too leave the cheaper
-    /// of the two terms: the sent tokens, or else the number returned of its waiting tokens.
+    /// [`Self::counts`] for a row that holds an estimate of its only rank's queue. The tokens that
+    /// the estimate and the sends both hold leave the cheaper of the two terms: `row`'s waiting
+    /// tokens, or the count.
     #[cfg(feature = "in-process")]
-    pub(crate) fn reconciled(
-        &self,
-        facts: &RequestFacts<'_>,
-        row: &Candidate,
-        terms: &Coefficients,
-    ) -> (DispatchCounts, u32) {
-        let shared = || {
-            let rel = self.through(row.load_sampled_at_micros);
-            let (hi, cap) =
-                single_placeholder_cap(facts.overlap?, row, rel, |at| self.through(at))?;
-            let cap = cap.min(row.load?.waiting_uncached_tokens).into();
-            let since = self.tally.get(&(row.id, row.dp_rank))?;
-            Some(since.counts_reconciling_single(rel, hi, cap))
-        };
+    pub(crate) fn reconciled(&self, row: &mut Candidate, terms: &Coefficients) -> DispatchCounts {
+        let sampled_at = row.load_sampled_at_micros;
         let (waiting, sent) = (terms.waiting_uncached_tokens, terms.sent_tokens);
-        match (waiting > 0.0 && sent > 0.0).then(shared).flatten() {
-            Some((counts, shared)) if waiting < sent => (counts, shared as u32),
-            Some((mut counts, shared)) => {
-                counts.tokens -= shared;
-                (counts, 0)
-            }
-            None => (self.counts(row), 0),
+        // A report older than the clock reads 0, which is no date to count from.
+        let counts_both = sampled_at > 0 && waiting > 0.0 && sent > 0.0;
+        let since = self.tally.get(&(row.id, row.dp_rank));
+        let (Some(load), Some(since)) = (&mut row.load, since.filter(|_| counts_both)) else {
+            return self.counts(row);
+        };
+        let observed_at = sampled_at + u64::from(load.lone_estimate_lead_ms) * 1_000;
+        let (mut counts, shared) = since.counts_reconciling_single(
+            self.through(sampled_at),
+            self.through(observed_at),
+            load.waiting_uncached_tokens.into(),
+        );
+        if waiting < sent {
+            load.waiting_uncached_tokens -= shared as u32;
+        } else {
+            counts.tokens -= shared;
         }
+        counts
     }
 
     /// Past the row's far bound the ended sends may stand under zero: the row then holds fewer

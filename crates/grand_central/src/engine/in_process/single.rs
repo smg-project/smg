@@ -1003,7 +1003,6 @@ fn looked_up<A: overlap::Again>(
     };
     let hand = Lending::new(
         |facts, holders, head| {
-            records::bind_overlap!(live, engine, facts, [records; 3]);
             let test = engine.keeps_for(by_request, facts.model, facts.phase, facts, cx)?;
             let read = |place: u32| records.read(workers, live, place);
             let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));

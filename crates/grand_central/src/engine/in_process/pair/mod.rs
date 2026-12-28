@@ -37,9 +37,7 @@ use crate::{
         in_process::lists::LentList,
         lease_events,
         prompt_hashes::PromptHashes,
-        records::{
-            bind_overlap, vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, PoolRecords,
-        },
+        records::{vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, PoolRecords},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
@@ -661,8 +659,6 @@ impl<'a> PairLists<'a> {
             let mut read = None;
             let apart;
             let came = facts.seed;
-            let lists = [prefill_records, decode_records, decode_records];
-            bind_overlap!(live, spec.engine(), facts, lists);
             let view = live.decode_kv(spec.engine(), decode_records, facts.model);
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),

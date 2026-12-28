@@ -205,7 +205,6 @@ pub fn request_facts() -> &'static [&'static str] {
             decode_ring_positions,
             held_tokens,
             decode_kv,
-            overlap,
         }
     )
 }
@@ -227,6 +226,7 @@ pub fn load_row() -> &'static [&'static str] {
             source,
             max_running,
             queue_complete,
+            lone_estimate_lead_ms,
         }
     )
 }

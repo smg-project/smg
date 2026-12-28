@@ -587,38 +587,29 @@ async fn record_construction_delay_after_measurement_is_included_in_age_ms() {
     );
 }
 
-/// Grand Central's `has-room` trusts the date of rank 0's estimate alone, for this order.
+/// Grand Central's `has-room` dates a lone rank's estimate by its arrival, for this order.
 #[tokio::test(start_paused = true)]
-async fn rank_0s_estimate_leaves_as_it_is_read_and_a_later_ranks_waits_with_no_age() {
-    struct WaitingSince(Instant);
-    impl RankedLoads for WaitingSince {
-        fn rank_ids(&self, ranks: &mut Vec<i32>) {
-            ranks.extend_from_slice(&[0, 1]);
+async fn a_lone_ranks_record_leaves_on_the_poll_that_reads_it_and_no_other_does() {
+    for (ranks, read_as_it_left) in [(1, [1, 1, 1, 1]), (2, [2, 0, 2, 0])] {
+        let source = Ranks::new(vec![Some(record(1, 0)); ranks]);
+        let mut stream = source.stream(cadence());
+        let mut reads = Vec::new();
+        for left in 0..4 {
+            tokio::time::advance(Duration::from_millis(20)).await;
+            if left > 0 && left % ranks == 0 {
+                for rank in 0..ranks {
+                    source.set(rank, Some(record(1 + left as u32, 0)));
+                }
+            }
+            let read = std::future::poll_fn(|cx| {
+                let before = source.reads();
+                let batch = stream.poll_next_unpin(cx);
+                batch.map(|_| source.reads() - before)
+            });
+            reads.push(read.await);
         }
-
-        fn rank_record(&self, _: i32) -> Option<common::EngineLoad> {
-            let waited = u32::try_from(self.0.elapsed().as_millis()).ok()?;
-            Some(common::EngineLoad {
-                waiting_uncached_tokens: Some(waited),
-                ..Default::default()
-            })
-        }
-
-        fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
-            self.rank_record(rank).map(LoadSample::unmeasured)
-        }
+        assert_eq!(reads, read_as_it_left, "{ranks} ranks");
     }
-
-    let mut stream = load_records(Arc::new(WaitingSince(Instant::now())), None, cadence());
-    let mut sent = Vec::new();
-    for _ in 0..2 {
-        tokio::time::advance(Duration::from_millis(10)).await;
-        let batch = read(&mut stream).await;
-        let load = batch.load.expect("a load");
-        sent.push((batch.dp_rank, load.waiting_uncached_tokens, load.age_ms));
-    }
-    // At 20 ms, rank 1's record still holds what was read at 10 ms.
-    assert_eq!(sent, [(Some(0), Some(10), 0), (Some(1), Some(10), 0)]);
 }
 
 #[tokio::test(start_paused = true)]

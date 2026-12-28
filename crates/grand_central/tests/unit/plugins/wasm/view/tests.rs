@@ -35,6 +35,7 @@ fn candidate_row() -> Candidate {
             report_age_ms: 15,
             source: SignalSource::Relay,
             max_running: 16,
+            lone_estimate_lead_ms: 0,
         }),
         load_sampled_at_micros: 99,
         decode_slot: std::num::NonZeroU32::new(28),
@@ -520,7 +521,6 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         session_key_from_rid: false,
         held_tokens: 6,
         decode_kv: None,
-        overlap: None,
     };
     let exposure = Exposure {
         tenant: Reveal::Plain,

@@ -5,13 +5,13 @@ use std::{
 };
 
 use smg_worker::{
-    load::state::{OverlapRank, ScoredSummary},
+    load::state::ScoredSummary,
     worker::{NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 
 use crate::{
     document::spec::AcrossRanks,
-    engine::view::{Candidate, LoadRow, OverlapView, Role, SignalSource},
+    engine::view::{LoadRow, Role, SignalSource},
     load::signals::SignalColumn,
 };
 
@@ -62,6 +62,7 @@ pub(crate) fn load_row_of(summary: &ScoredSummary, role: Role, source: SignalSou
         report_age_ms: 0,
         source,
         max_running: summary.max_running,
+        lone_estimate_lead_ms: summary.lone_estimate_lead_ms,
     }
 }
 
@@ -81,6 +82,7 @@ pub(crate) fn load_row_regular(summary: &ScoredSummary, report_age_ms: u32) -> L
         report_age_ms,
         source: summary.source.into(),
         max_running: summary.max_running,
+        lone_estimate_lead_ms: summary.lone_estimate_lead_ms,
     }
 }
 
@@ -302,30 +304,6 @@ fn joined(across: AcrossRanks, so_far: f64, next: f64) -> f64 {
         AcrossRanks::Max => so_far.max(next),
         AcrossRanks::Min => so_far.min(next),
     }
-}
-
-/// The cutoff by `through` and the waiting tokens of rank 0's placeholder that alone stands past
-/// `rel`. Ranks stand newest first and `through` never falls, so the second answers for the rest.
-pub(crate) fn single_placeholder_cap(
-    view: &OverlapView<'_>,
-    row: &Candidate,
-    rel: u64,
-    through: impl Fn(u64) -> u64,
-) -> Option<(u64, u32)> {
-    let ranks = view.ranks_of(row)?;
-    let cutoff = |rank: &OverlapRank| {
-        let at = rank.observe_at.saturating_duration_since(view.origin);
-        through(u64::try_from(at.as_micros()).unwrap_or(u64::MAX))
-    };
-    let first = ranks.first()?;
-    let hi = cutoff(first);
-    let waits = |rank: &&OverlapRank| rank.waiting_tokens > 0 || rank.waiting_reqs > 0;
-    let next = ranks.get(1).filter(waits).map_or(0, cutoff);
-    // A servicer sends rank 0 as it reads it. Another rank's placeholder waits behind that one and
-    // states no age for it, so its date can be later than sends that it does not hold.
-    let dated = first.is_placeholder && first.dp_rank == 0;
-    (next <= rel && rel < hi && dated && first.waiting_reqs == 0)
-        .then_some((hi, first.waiting_tokens))
 }
 
 #[cfg(test)]

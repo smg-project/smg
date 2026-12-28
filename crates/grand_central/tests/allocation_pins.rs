@@ -2859,20 +2859,18 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
 }
 
 #[cfg(feature = "in-process")]
-#[test]
-fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
+#[tokio::test]
+async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
     use std::sync::Arc;
 
     use smg_grand_central::engine::{
         decide as decide_pool, worker_id, DecisionClock, Live, PoolRecords,
     };
     use smg_worker::{
+        common_proto::EngineLoad,
         identity::basic::Worker,
-        load::state::LoadSnapshot,
-        test_support::{BasicWorkerBuilder, WorkerRegistry},
-        worker::{
-            ConnectionMode, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
-        },
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerMonitor, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
     };
 
     let registry = Arc::new(WorkerRegistry::new());
@@ -2894,46 +2892,32 @@ fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
     let workers = [Arc::clone(&a), Arc::clone(&b)];
     let clock = DecisionClock::new();
     let t0 = Instant::now() + Duration::from_secs(5);
-    let t_rel = t0 + Duration::from_millis(80);
     let t_send = t0 + Duration::from_millis(95);
     let t_ph = t0 + Duration::from_millis(100);
     let t_after = t0 + Duration::from_millis(105);
     let now = t0 + Duration::from_millis(110);
 
-    let grouped = WorkerLoadResponse {
-        dp_rank_count: 2,
-        dp_rank_count_unverified: true,
-        sampled_at: Some(t_rel),
-        loads: vec![
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                is_placeholder: true,
-                num_waiting_uncached_tokens: 4_000,
-                sampled_at: Some(t_ph),
-                ..Default::default()
-            },
-            SchedulerLoadSnapshot {
-                dp_rank: 1,
-                sampled_at: Some(t_rel),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let estimate = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        dp_rank_mask: Some(0b1),
+        ..EngineLoad::default()
     };
-    let idle = WorkerLoadResponse {
-        dp_rank_count: 1,
-        sampled_at: Some(t_ph),
-        loads: vec![SchedulerLoadSnapshot {
-            dp_rank: 0,
-            sampled_at: Some(t_ph),
-            ..Default::default()
-        }],
-        ..Default::default()
+    let idle = EngineLoad {
+        dp_rank_count: Some(1),
+        ..EngineLoad::default()
     };
-    let loads = LoadSnapshot::from_loads_with_sources_for_test(
-        vec![(a.url().to_owned(), grouped), (b.url().to_owned(), idle)],
-        |url| registry.get_by_url(url),
-    );
+    monitor.apply_pushed_load(&a, 0, &estimate, t_ph);
+    monitor.apply_pushed_load(&b, 0, &idle, t_ph);
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
 
     let doc: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",

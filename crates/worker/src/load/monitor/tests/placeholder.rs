@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    load::state::{LoadUpdate, OverlapRank},
-    test_support::no_health_check,
-};
+use crate::{load::state::LoadUpdate, test_support::no_health_check};
 
 fn worker_with_mode(url: &str, model: &str, mode: ConnectionMode) -> Arc<dyn Worker> {
     let worker = BasicWorkerBuilder::new(url)
@@ -13,14 +10,6 @@ fn worker_with_mode(url: &str, model: &str, mode: ConnectionMode) -> Arc<dyn Wor
         .build();
     worker.set_status(WorkerStatus::Ready);
     Arc::new(worker)
-}
-
-/// `worker`'s published ranks in the order of their numbers.
-fn overlap_by_rank(snap: &LoadSnapshot, worker: &Arc<dyn Worker>) -> Vec<OverlapRank> {
-    let ranks = snap.overlap_ranks_for(worker.as_ref());
-    let mut ranks = ranks.expect("overlap ranks of a mixed report").to_vec();
-    ranks.sort_by_key(|rank| rank.dp_rank);
-    ranks
 }
 
 fn publish_poll_at(
@@ -88,7 +77,9 @@ async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
         Some(t_aged_recv - Duration::from_millis(2_000) - PUSHED_ONE_WAY_MARGIN)
     );
     assert!(snap.has_placeholder_waiting());
-    let ranks = overlap_by_rank(&snap, &worker);
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks for mixed report");
     assert_eq!(ranks.len(), 2);
     assert_eq!(ranks[0].dp_rank, 0);
     assert!(!ranks[0].is_placeholder);
@@ -129,7 +120,9 @@ async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
     assert_eq!(at, expected_rep);
     assert_eq!(report.loads[1].num_waiting_uncached_tokens, 2_500);
     assert!(snap.has_placeholder_waiting());
-    let ranks = overlap_by_rank(&snap, &worker);
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks for refreshed mixed report");
     assert_eq!(ranks[0].dp_rank, 0);
     assert_eq!(ranks[0].observe_at, expected_rep);
     assert_eq!(ranks[1].dp_rank, 1);
@@ -203,7 +196,9 @@ async fn placeholder_push_derives_sampled_at_from_remaining_reported_ranks() {
     );
     assert_eq!(at, expected_fresh);
     assert!(snap.has_placeholder_waiting());
-    let ranks = overlap_by_rank(&snap, &worker);
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks for mixed report");
     assert_eq!(ranks[0].observe_at, ranks[0].sampled_at);
     assert_eq!(ranks[0].sampled_at, expected_fresh);
     assert_eq!(ranks[1].sampled_at, t_ph_recv - PUSHED_ONE_WAY_MARGIN);
@@ -533,7 +528,9 @@ async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
         .expect("mixed poll with retained placeholder");
     assert_eq!(report.source, LoadReportSource::Poll);
     assert!(snap.has_placeholder_waiting());
-    let ranks = overlap_by_rank(&snap, &grpc_poll_mix);
+    let ranks = snap
+        .overlap_ranks_for(grpc_poll_mix.as_ref())
+        .expect("overlap ranks in mixed Poll publication");
     assert_eq!(ranks.len(), 2);
     assert!(!ranks[0].is_placeholder);
     assert_eq!(ranks[0].sampled_at, poll_at);
@@ -601,7 +598,9 @@ async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
         .expect("events publication with polled placeholder");
     assert_eq!(report.source, LoadReportSource::Events);
     assert!(snap.has_placeholder_waiting());
-    let ranks = overlap_by_rank(&snap, &grpc_events_mix);
+    let ranks = snap
+        .overlap_ranks_for(grpc_events_mix.as_ref())
+        .expect("overlap ranks in mixed Events publication");
     assert_eq!(ranks.len(), 2);
     assert_eq!(ranks[0].sampled_at, t_next - PUSHED_ONE_WAY_MARGIN);
     assert_eq!(ranks[0].observe_at, t_next - PUSHED_ONE_WAY_MARGIN);
@@ -629,7 +628,9 @@ async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
     let (report, _) = snap.report(zmq.url()).expect("zmq events publication");
     assert_eq!(report.source, LoadReportSource::Events);
     assert!(snap.has_placeholder_waiting());
-    let ranks = overlap_by_rank(&snap, &zmq);
+    let ranks = snap
+        .overlap_ranks_for(zmq.as_ref())
+        .expect("overlap ranks for ZMQ worker");
     assert_eq!(ranks.len(), 2);
     assert_eq!(ranks[0].sampled_at, t0);
     assert_eq!(ranks[0].observe_at, t0);
@@ -706,7 +707,9 @@ async fn overlap_ranks_exclude_verdict_excluded_busy_rank() {
     assert!(report.loads[0].verdict_excluded);
     assert!(!report.loads[1].verdict_excluded);
     assert!(snap.has_placeholder_waiting());
-    let ranks = overlap_by_rank(&snap, &worker);
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks for current waiting placeholder");
     assert_eq!(
         ranks.len(),
         1,
@@ -734,7 +737,9 @@ async fn overlap_ranks_exclude_verdict_excluded_busy_rank() {
         .expect("pushed events with excluded busy rank");
     assert_eq!(report.loads.len(), 2);
     assert!(report.loads[0].verdict_excluded);
-    let ranks = overlap_by_rank(&snap, &worker);
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks after follow-up placeholder push");
     assert_eq!(
         ranks.len(),
         1,
@@ -1608,110 +1613,98 @@ async fn overlap_table_clears_on_demotion_withdrawal_and_clear() {
 }
 
 #[tokio::test]
-async fn overlap_ranks_stand_newest_first_with_idle_ranks_last() {
+async fn only_an_estimate_of_a_rank_stated_alone_says_when_it_was_observed() {
     let (registry, monitor) = build_monitor();
-    let worker = worker_with_mode(
-        "grpc://ov-order.invalid:50051",
-        "llama-3",
-        ConnectionMode::Grpc,
-    );
-    registry.register(Arc::clone(&worker)).expect("register");
-    let reported = |waiting_requests, waiting_tokens| common::EngineLoad {
-        waiting_requests,
-        waiting_uncached_tokens: Some(waiting_tokens),
-        dp_rank_count: Some(5),
-        ..Default::default()
-    };
-    let placeholder = common::EngineLoad {
+    let estimate = |ranks| common::EngineLoad {
         waiting_uncached_tokens: Some(4_000),
         dp_rank_count: Some(0),
-        age_ms: 5,
+        dp_rank_mask: ranks,
         ..Default::default()
     };
-    let t0 = Instant::now() + Duration::from_secs(10);
-    let at = |ms| t0 + Duration::from_millis(ms);
-    monitor.apply_pushed_load(&worker, 0, &reported(1, 100), t0);
-    monitor.apply_pushed_load(&worker, 1, &reported(0, 0), at(100));
-    monitor.apply_pushed_load(&worker, 2, &placeholder, at(50));
-    monitor.apply_pushed_load(&worker, 3, &reported(1, 0), at(60));
-    monitor.apply_pushed_load(&worker, 4, &reported(1, 100), at(60));
-    monitor.flush_pushed();
-
-    // Rank 2 was observed at 45 ms and sampled, margin included, at 25 ms: it stands ahead of the
-    // ranks sampled at 40 ms by the first instant alone.
-    let snap = monitor.load_snapshot();
-    let ranks = snap
-        .overlap_ranks_for(worker.as_ref())
-        .expect("overlap ranks for mixed report");
-    let order: Vec<i32> = ranks.iter().map(|rank| rank.dp_rank).collect();
-    assert_eq!(order, [2, 3, 4, 0, 1]);
-}
-
-#[tokio::test]
-async fn overlap_ranks_answer_for_the_report_that_holds_the_slot_and_the_number_alone() {
-    let (registry, monitor) = build_monitor();
-    let workers = ["a", "b"].map(|name| {
-        let url = format!("grpc://ov-at-{name}.invalid:50051");
-        worker_with_mode(&url, "llama-3", ConnectionMode::Grpc)
-    });
-    for worker in &workers {
-        registry.register(Arc::clone(worker)).expect("register");
-    }
-    let [worker, other] = &workers;
-    let placeholder = |tokens| common::EngineLoad {
-        waiting_uncached_tokens: Some(tokens),
-        dp_rank_count: Some(0),
-        ..Default::default()
+    let reported = common::EngineLoad {
+        dp_rank_count: Some(1),
+        ..estimate(Some(0b1))
     };
-    let at = |snap: &LoadSnapshot, worker: &Arc<dyn Worker>| {
-        let row = snap.scored_row_with_slot_for(worker.as_ref());
-        row.map(|(row, slot)| (slot, row.publication.get()))
+    let counted = common::EngineLoad {
+        waiting_requests: 1,
+        ..estimate(Some(0b1))
     };
-    let tokens = |snap: &LoadSnapshot, (slot, publication)| {
-        let ranks = snap.overlap_ranks_at(slot, publication);
-        ranks.map(|ranks| ranks[0].waiting_tokens)
-    };
-    let failed = || {
-        let outcome = vec![(Arc::clone(worker), LoadOutcome::Failed)];
-        monitor.load_state.publish(outcome);
-        monitor.load_snapshot()
-    };
-
-    // A busy rank beside the placeholder, so that a failed poll keeps the report.
-    let busy = common::EngineLoad {
-        running_requests: 1,
-        dp_rank_count: Some(2),
-        ..Default::default()
-    };
-    let t0 = Instant::now();
-    monitor.apply_pushed_load(worker, 0, &busy, t0);
-    monitor.apply_pushed_load(worker, 1, &placeholder(4_000), t0);
-    monitor.apply_pushed_load(other, 0, &placeholder(700), t0);
-    monitor.flush_pushed();
-    let first = monitor.load_snapshot();
-    let (own, its) = (at(&first, worker).unwrap(), at(&first, other).unwrap());
-    assert_eq!(own.1, its.1, "one batch, one number");
-    let read = [own, its, (own.0, 0)].map(|row| tokens(&first, row));
-    assert_eq!(read, [Some(4_000), Some(700), None]);
-
-    // A newer report of one worker: its older row finds none, the other's row still finds its own.
-    monitor.apply_pushed_load(
-        worker,
-        1,
-        &placeholder(2_500),
-        t0 + Duration::from_millis(5),
+    let (one, two) = (Some(0b1), Some(0b11));
+    let grpc = ConnectionMode::Grpc;
+    let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
+    // Mode, pinned rank and size, pushed ranks, and the lead that the row states.
+    type Case = (
+        ConnectionMode,
+        Option<(usize, usize)>,
+        Vec<(i32, common::EngineLoad)>,
+        u8,
     );
-    monitor.flush_pushed();
-    let second = monitor.load_snapshot();
-    let newer = at(&second, worker).unwrap();
-    let read = [own, newer, its].map(|row| tokens(&second, row));
-    assert_eq!(read, [None, Some(2_500), Some(700)]);
-    assert_eq!(tokens(&first, newer), None);
+    let cases: [Case; 12] = [
+        (grpc, None, vec![(0, estimate(one))], margin),
+        (grpc, None, vec![(3, estimate(Some(0b1000)))], margin),
+        (grpc, None, vec![(0, estimate(two))], 0),
+        (grpc, None, vec![(0, estimate(None))], 0),
+        (grpc, None, vec![(1, estimate(one))], 0),
+        (grpc, None, vec![(0, reported)], 0),
+        (grpc, None, vec![(0, counted)], 0),
+        (
+            grpc,
+            None,
+            vec![(0, estimate(None)), (1, estimate(Some(0b10)))],
+            margin,
+        ),
+        (grpc, None, vec![(0, estimate(one)), (0, estimate(two))], 0),
+        (grpc, Some((0, 1)), vec![(0, estimate(one))], margin),
+        (grpc, Some((1, 2)), vec![(1, estimate(two))], 0),
+        (ConnectionMode::Zmq, None, vec![(0, estimate(one))], 0),
+    ];
+    let t0 = Instant::now();
+    for (i, (mode, pinned, pushes, lead)) in cases.into_iter().enumerate() {
+        let url = format!("grpc://lone-{i}.invalid:50051");
+        let mut builder = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(mode)
+            .health_config(no_health_check());
+        if let Some((rank, size)) = pinned {
+            builder = builder.dp_config(rank, size);
+        }
+        let worker: Arc<dyn Worker> = Arc::new(builder.build());
+        registry.register(Arc::clone(&worker)).expect("register");
+        for (at, (rank, record)) in (0..).zip(&pushes) {
+            let received = t0 + Duration::from_millis(at);
+            monitor.apply_pushed_load(&worker, *rank, record, received);
+        }
+        monitor.flush_pushed();
+        let stated = || {
+            let snap = monitor.load_snapshot();
+            let row = snap.scored_row_for(worker.as_ref()).copied();
+            let summary = row.expect("a scored row").summary;
+            (
+                summary.waiting_uncached_tokens,
+                summary.lone_estimate_lead_ms,
+            )
+        };
+        assert_eq!(stated(), (4_000, lead), "case {i}: {pushes:?}");
 
-    // A failed poll keeps the report under its number until its life ends.
-    assert_eq!(tokens(&failed(), newer), Some(2_500));
-    let past_its_life = KEPT_REPORT_LIFE + Duration::from_secs(1);
-    let state = &monitor.load_state;
-    state.backdate_sample_for_test(worker.url(), past_its_life);
-    assert_eq!(tokens(&failed(), newer), None);
+        // A push behind a poll's ask, which the poll's answer publishes.
+        if pushes.len() == 1 && mode == ConnectionMode::Grpc {
+            let (dp_rank, record) = &pushes[0];
+            let next = common::EngineLoad {
+                waiting_uncached_tokens: Some(5_000),
+                ..record.clone()
+            };
+            let asked = t0 + Duration::from_millis(5);
+            monitor.apply_pushed_load(&worker, *dp_rank, &next, asked + Duration::from_millis(5));
+            let answer = WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: *dp_rank,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            publish_poll_at(&monitor, &worker, asked, answer);
+            assert_eq!(stated(), (5_000, lead), "case {i}, by a poll");
+        }
+    }
 }
