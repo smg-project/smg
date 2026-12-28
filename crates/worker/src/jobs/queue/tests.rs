@@ -16,7 +16,8 @@ enum Work {
     Other(&'static str),
     Removal(&'static str),
     /// A removal that tells each time the queue asks whether it is one. The queue asks when it
-    /// keeps the job, and right after it has refused the job's claim.
+    /// keeps the job, right after it has refused the job's claim, and when `submit_or_defer` takes
+    /// it back out to submit it.
     Told(&'static str, sync_mpsc::Sender<()>),
 }
 
