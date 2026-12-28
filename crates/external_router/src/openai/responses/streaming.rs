@@ -28,7 +28,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use smg_mcp::{McpOrchestrator, McpServerBinding, McpToolSession};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::{
     accumulator::StreamingResponseAccumulator,
@@ -745,7 +745,9 @@ pub(super) async fn handle_simple_streaming_passthrough(
                     warn!("Failed to persist conversation items (stream): {}", err);
                 }
             } else if let Some(error_payload) = encountered_error {
-                warn!("Upstream streaming error payload: {}", error_payload);
+                let (error_type, error_code) = error::error_type_and_code(&error_payload);
+                warn!(error_type, error_code, "Upstream streaming error");
+                debug!(%error_payload, "Upstream streaming error payload");
             } else {
                 warn!("Streaming completed without a final response payload");
             }

@@ -230,3 +230,22 @@ fn test_sanitize_json_without_error_field() {
     let parsed: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(parsed["status"].as_str().unwrap(), "ok");
 }
+
+#[test]
+fn an_errors_type_and_code_are_read_nested_or_flat() {
+    for payload in [
+        serde_json::json!({"type": "response.error", "error": {"type": "server_error", "code": "overloaded"}}),
+        serde_json::json!({"type": "server_error", "code": "overloaded", "message": "m"}),
+    ] {
+        assert_eq!(
+            error_type_and_code(&payload),
+            (Some("server_error".into()), Some("overloaded".into()))
+        );
+    }
+    let odd = serde_json::json!({"error": {"type": "x".repeat(1000), "code": 400}});
+    assert_eq!(
+        error_type_and_code(&odd),
+        (Some("x".repeat(64)), Some("400".into()))
+    );
+    assert_eq!(error_type_and_code(&Value::Null), (None, None));
+}

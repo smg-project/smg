@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use smg_data_connector::StorageFailure;
+use tracing::{debug, warn};
 
 #[derive(Serialize)]
 struct ErrorResponse<'a> {
@@ -184,6 +185,33 @@ static ORG_ID_RE: Lazy<Regex> = Lazy::new(|| {
 )]
 static PROJ_ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\s*\bproject proj_\S+").expect("static regex pattern is valid"));
+
+/// The error type and code an upstream's error names. Its message may quote the request, so a log
+/// line above DEBUG takes these and never the body.
+pub(crate) fn error_type_and_code(payload: &Value) -> (Option<String>, Option<String>) {
+    const SHOWN: usize = 64;
+    let error = payload.get("error").unwrap_or(payload);
+    let field = |name| match error.get(name)? {
+        Value::String(text) => Some(text.chars().take(SHOWN).collect()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    };
+    (field("type"), field("code"))
+}
+
+pub(crate) fn warn_upstream_error(model: &str, status: StatusCode, body: &str) {
+    let payload: Value = serde_json::from_str(body).unwrap_or_default();
+    let (error_type, error_code) = error_type_and_code(&payload);
+    warn!(
+        model = %model,
+        status = %status,
+        error_type,
+        error_code,
+        body_bytes = body.len(),
+        "Upstream error"
+    );
+    debug!(model = %model, body, "Upstream error body");
+}
 
 /// Returns the original body if parsing or reserialization fails.
 pub fn sanitize_error_body(body: &str) -> String {

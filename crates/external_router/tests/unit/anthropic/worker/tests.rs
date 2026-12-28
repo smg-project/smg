@@ -3,8 +3,8 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 
 use super::{probe::counted_failure, *};
 use crate::test_support::{
-    answering, text_of, upstream, RefusedAddress, StubWorker, CREDENTIALED_WORKER_URL,
-    MASKED_WORKER_URL,
+    answering, only_debug_quotes, text_of, upstream, RefusedAddress, StubWorker,
+    CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
 };
 
 const UPSTREAM_REFUSAL: &str = r#"{"error":{"message":"Rate limit reached for model in organization org-abc123 project proj_xyz789","type":"rate_limit","code":"rate_limit_exceeded"}}"#;
@@ -359,4 +359,21 @@ fn the_configured_key_goes_out_when_the_caller_sent_none() {
     assert!(with_bearer.get("x-api-key").is_none());
 
     assert!(propagated_headers(None, None).is_empty());
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn an_upstream_errors_line_names_its_type_and_not_its_text() {
+    let refusal = upstream(
+        400,
+        None,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid message: my private prompt"}}"#,
+    );
+
+    let response = handle_error_response(refusal, "m", Instant::now()).await;
+
+    assert!(text_of(response).await.contains("my private prompt"));
+    assert!(logs_contain("Upstream error"));
+    assert!(logs_contain("invalid_request_error"));
+    logs_assert(only_debug_quotes("my private prompt"));
 }

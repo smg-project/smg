@@ -1,5 +1,5 @@
 use super::*;
-use crate::error::HEADER_X_SMG_ERROR_CODE;
+use crate::{error::HEADER_X_SMG_ERROR_CODE, test_support::only_debug_quotes};
 
 #[test]
 fn build_sse_response_drops_smg_owned_error_code() {
@@ -133,4 +133,21 @@ fn test_decode_events_split_across_chunks() {
     assert_eq!(event_type.as_ref(), "content_block_delta");
     let parsed: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(parsed["index"], 1);
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn a_tool_input_cut_short_is_logged_without_its_text() {
+    let block = BlockAccumulator::ToolUse {
+        id: "toolu_1".to_string(),
+        name: "lookup".to_string(),
+        input_json: r#"{"q": "my private argument"#.to_string(),
+    };
+
+    let (_, tool_use) = block.finalize();
+
+    assert_eq!(tool_use.expect("a tool call").input, serde_json::json!({}));
+    assert!(logs_contain("Failed to parse tool input JSON"));
+    assert!(logs_contain("json_bytes=26"));
+    logs_assert(only_debug_quotes("my private argument"));
 }

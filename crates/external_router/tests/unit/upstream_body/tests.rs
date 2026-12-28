@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{text_of, upstream};
+use crate::test_support::{only_debug_quotes, text_of, upstream};
 
 const UPSTREAM_REFUSAL: &str = r#"{"error":{"message":"Rate limit reached for model in organization org-abc123 project proj_xyz789","type":"rate_limit","code":"rate_limit_exceeded"}}"#;
 
@@ -47,4 +47,22 @@ async fn an_upstream_error_body_that_cannot_be_read_keeps_the_upstreams_status()
         "{text}"
     );
     assert!(!text.contains("connection reset"), "{text}");
+}
+
+const QUOTING_REFUSAL: &str = r#"{"error":{"message":"invalid message: my private prompt","type":"invalid_request_error","code":"invalid_value"}}"#;
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn an_upstream_errors_line_names_its_type_and_code_and_not_its_text() {
+    let response = answer_error(
+        upstream(400, Some("application/json"), QUOTING_REFUSAL),
+        "m",
+    )
+    .await;
+
+    assert!(text_of(response).await.contains("my private prompt"));
+    assert!(logs_contain("Upstream error"));
+    assert!(logs_contain("invalid_request_error"));
+    assert!(logs_contain("invalid_value"));
+    logs_assert(only_debug_quotes("my private prompt"));
 }
