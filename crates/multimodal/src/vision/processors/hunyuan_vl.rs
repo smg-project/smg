@@ -33,6 +33,12 @@ const DEFAULT_MAX_PIXELS: usize = 2048 * 2048;
 pub(crate) const IMAGE_GRID_THW: &str = "image_grid_thw";
 pub(crate) const NUM_IMAGE_PATCHES: &str = "num_image_patches";
 
+#[cfg(test)]
+thread_local! {
+    static BORROWED_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static POOLED_RESIZE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct HunyuanVlProcessor {
     geometry: QwenVLProcessorBase,
     patch: usize,
@@ -181,13 +187,17 @@ impl HunyuanVlProcessor {
         image: &'a DynamicImage,
         (rows, columns): (usize, usize),
     ) -> Cow<'a, DynamicImage> {
-        if self.do_resize {
-            Cow::Owned(transforms::resize_bicubic_torch_aa(
-                image,
-                (columns * self.patch) as u32,
-                (rows * self.patch) as u32,
+        let target_w = (columns * self.patch) as u32;
+        let target_h = (rows * self.patch) as u32;
+        if self.do_resize && image.dimensions() != (target_w, target_h) {
+            #[cfg(test)]
+            POOLED_RESIZE_COUNT.with(|c| c.set(c.get() + 1));
+            Cow::Owned(transforms::resize_bicubic_torch_aa_pooled(
+                image, target_w, target_h,
             ))
         } else {
+            #[cfg(test)]
+            BORROWED_COUNT.with(|c| c.set(c.get() + 1));
             Cow::Borrowed(image)
         }
     }
@@ -253,9 +263,14 @@ impl HunyuanVlProcessor {
         let mut written = 0;
         for (&image, &grid) in images.iter().zip(&grids) {
             let source = self.patch_pixels(image, grid);
-            let (_, _, rgb) = transforms::rgb_bytes(&source);
             let band = grid.0 * grid.1 * patch_bytes;
-            self.write_patches(&rgb, grid, writer, &mut wire[written..written + band]);
+            {
+                let (_, _, rgb) = transforms::rgb_bytes(&source);
+                self.write_patches(&rgb, grid, writer, &mut wire[written..written + band]);
+            }
+            if let Cow::Owned(resized) = source {
+                buffer_pool::recycle_image(resized);
+            }
             written += band;
         }
         let encoder_input = EncoderInput::wire(wire, dtype, vec![patches, features], self.norm)
@@ -342,8 +357,13 @@ impl VisionPreProcessor for HunyuanVlProcessor {
         let table = self.norm.table_f32();
         for (&image, &grid) in images.iter().zip(&grids) {
             let source = self.patch_pixels(image, grid);
-            let (_, _, rgb) = transforms::rgb_bytes(&source);
-            self.push_patches(&rgb, grid, &table, &mut values);
+            {
+                let (_, _, rgb) = transforms::rgb_bytes(&source);
+                self.push_patches(&rgb, grid, &table, &mut values);
+            }
+            if let Cow::Owned(resized) = source {
+                buffer_pool::recycle_image(resized);
+            }
         }
         let pixel_values = Array2::from_shape_vec((patches, features), values)
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
@@ -795,5 +815,175 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn patch_pixels_borrows_exact_size_and_pools_on_either_axis_mismatch() {
+        let proc = HunyuanVlProcessor::from_config(&PreProcessorConfig::default()).expect("cfg");
+        let reset = || {
+            BORROWED_COUNT.with(|c| c.set(0));
+            POOLED_RESIZE_COUNT.with(|c| c.set(0));
+        };
+        let counts = || {
+            (
+                BORROWED_COUNT.with(std::cell::Cell::get),
+                POOLED_RESIZE_COUNT.with(std::cell::Cell::get),
+            )
+        };
+
+        let exact = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(512, 512, lcg_bytes(512 * 512 * 3, 1)).expect("exact"),
+        );
+        reset();
+        let grid = proc.grid(512, 512).expect("grid");
+        assert_eq!(grid, (32, 32));
+        assert!(matches!(proc.patch_pixels(&exact, grid), Cow::Borrowed(_)));
+        assert_eq!(counts(), (1, 0));
+
+        let wide_by_one = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 2)).expect("wide"),
+        );
+        reset();
+        let grid_w = proc.grid(513, 512).expect("grid_w");
+        assert_eq!(grid_w, (32, 32));
+        let owned_w = proc.patch_pixels(&wide_by_one, grid_w);
+        assert!(matches!(owned_w, Cow::Owned(_)));
+        assert_eq!(counts(), (0, 1));
+        if let Cow::Owned(img) = owned_w {
+            buffer_pool::recycle_image(img);
+        }
+
+        let tall_by_one = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(512, 513, lcg_bytes(512 * 513 * 3, 3)).expect("tall"),
+        );
+        reset();
+        let grid_h = proc.grid(512, 513).expect("grid_h");
+        assert_eq!(grid_h, (32, 32));
+        let owned_h = proc.patch_pixels(&tall_by_one, grid_h);
+        assert!(matches!(owned_h, Cow::Owned(_)));
+        assert_eq!(counts(), (0, 1));
+        if let Cow::Owned(img) = owned_h {
+            buffer_pool::recycle_image(img);
+        }
+
+        let no_resize = HunyuanVlProcessor::from_config(&PreProcessorConfig {
+            do_resize: Some(false),
+            ..PreProcessorConfig::default()
+        })
+        .expect("no_resize");
+        reset();
+        assert!(matches!(
+            no_resize.patch_pixels(&wide_by_one, (32, 32)),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(counts(), (1, 0));
+    }
+
+    #[test]
+    fn scale_one_bicubic_resize_is_bit_exact_identity_across_color_types() {
+        let ramp: Vec<u8> = (0..64 * 64 * 3).map(|i| (i % 256) as u8).collect();
+        let cases: Vec<DynamicImage> = vec![
+            DynamicImage::ImageRgb8(RgbImage::from_raw(64, 64, ramp).expect("rgb8")),
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(32, 96, Rgb([0, 0, 0]))),
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(96, 32, Rgb([255, 255, 255]))),
+            DynamicImage::ImageRgba8(
+                RgbaImage::from_raw(64, 32, lcg_bytes(64 * 32 * 4, 11)).expect("rgba8"),
+            ),
+            DynamicImage::ImageLuma8(
+                GrayImage::from_raw(32, 64, lcg_bytes(32 * 64, 13)).expect("luma8"),
+            ),
+            DynamicImage::ImageLumaA8(
+                image::GrayAlphaImage::from_raw(32, 32, lcg_bytes(32 * 32 * 2, 17)).expect("la8"),
+            ),
+            DynamicImage::ImageRgb16(
+                image::ImageBuffer::from_raw(
+                    32,
+                    32,
+                    lcg_bytes(32 * 32 * 6, 19)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| u16::from_le_bytes(c))
+                        .collect(),
+                )
+                .expect("rgb16"),
+            ),
+        ];
+        for image in &cases {
+            let (w, h) = image.dimensions();
+            let resized = transforms::resize_bicubic_torch_aa(image, w, h);
+            let (_, _, direct) = transforms::rgb_bytes(image);
+            let (_, _, via_resize) = transforms::rgb_bytes(&resized);
+            assert_eq!(
+                direct.as_ref(),
+                via_resize.as_ref(),
+                "scale-1 mismatch for {w}x{h} {:?}",
+                image.color()
+            );
+        }
+    }
+
+    #[test]
+    fn pooled_resize_reuses_seeded_buffer_and_recycles_once_on_wire_and_f32() {
+        use crate::{
+            buffer_pool::{allocation_capacity, with_pool, BufferPool},
+            vision::execution::on_caller,
+        };
+        let proc = HunyuanVlProcessor::from_config(&PreProcessorConfig::default()).expect("cfg");
+        // 513x512 smart-resizes to 512x512 (786,432 B -> 1 MiB class; bf16 wire = 1,572,864 B -> 2 MiB class).
+        let img = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 29)).expect("img"),
+        );
+        let resize_bytes = 512 * 512 * 3;
+        let resize_cap = allocation_capacity(resize_bytes);
+        let wire_cap = allocation_capacity(512 * 512 * 3 * 2);
+
+        let pool: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+        let seeded = vec![0xA5_u8; resize_cap];
+        let ptr = seeded.as_ptr();
+        pool.recycle(seeded);
+        assert_eq!(pool.held(), resize_cap);
+
+        let wire_out = with_pool(pool, || {
+            on_caller(|| proc.preprocess_wire(&[&img], EncoderDtype::BFloat16))
+        })
+        .expect("wire supported")
+        .expect("wire ok");
+        assert_eq!(
+            pool.held(),
+            resize_cap,
+            "pooled resized frame must return once while wire is still live"
+        );
+        let reused = pool.take(resize_bytes);
+        assert_eq!(
+            reused.as_ptr(),
+            ptr,
+            "resize must reuse the seeded pooled buffer"
+        );
+        pool.recycle(reused);
+        let payload = wire_out
+            .encoder_input
+            .into_wire_bytes_as(EncoderDtype::BFloat16)
+            .expect("wire bytes");
+        with_pool(pool, || drop(payload.into_payload()));
+        assert_eq!(pool.held(), resize_cap + wire_cap);
+
+        let pool_f32: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+        let seeded2 = vec![0x5A_u8; resize_cap];
+        let ptr2 = seeded2.as_ptr();
+        pool_f32.recycle(seeded2);
+        let _f32_out = with_pool(pool_f32, || on_caller(|| proc.preprocess(&[&img]))).expect("f32");
+        assert_eq!(
+            pool_f32.held(),
+            resize_cap,
+            "f32 road must return resized frame once"
+        );
+        let reused2 = pool_f32.take(resize_bytes);
+        assert_eq!(
+            reused2.as_ptr(),
+            ptr2,
+            "f32 resize must reuse seeded buffer"
+        );
+        pool_f32.recycle(reused2);
     }
 }
