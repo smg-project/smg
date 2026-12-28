@@ -9,7 +9,7 @@ from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
-from smg_grpc_servicer.sglang import epd_encoder, epd_plugin
+from smg_grpc_servicer.sglang import epd_encoder, epd_plugin, epd_staging_pool
 
 
 class _FakeDevice:
@@ -1311,7 +1311,7 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
             with monkeypatch.context() as mp_9e:
                 if fail_attr == "_smg_mooncake_staging_pool":
                     mp_9e.setattr(
-                        epd_encoder,
+                        epd_staging_pool,
                         "range",
                         lambda *_a: (_ for _ in ()).throw(MemoryError("range OOM")),
                         raising=False,

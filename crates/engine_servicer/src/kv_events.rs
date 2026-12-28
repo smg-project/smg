@@ -1323,6 +1323,17 @@ impl RelayCore {
         generation
     }
 
+    /// Sent under the lock subscribers join under, so each is refused or reads the failure. Only
+    /// the first failure is kept: a later one may be its consequence.
+    fn fail(&self, live: &broadcast::Sender<Live>, error: String) {
+        let mut global = self.global();
+        if global.failed.is_some() {
+            return;
+        }
+        global.failed = Some(error.clone());
+        let _ = live.send(Live::Failed(error));
+    }
+
     fn counts(&self) -> RelayCounts {
         let mut total = self.global().counts.clone();
         for rank in &self.ranks {
@@ -1827,7 +1838,7 @@ impl KvEventRelay {
             let live = self.live.clone();
             let prime_request = Arc::clone(prime_request);
             let load_source = Arc::clone(&self.load_source);
-            let task = run(config, index, shared, live, prime_request, load_source);
+            let task = run_or_fail(config, index, shared, live, prime_request, load_source);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the publisher subscription outlives any one RPC; aborted when the relay drops"
@@ -2190,11 +2201,7 @@ impl PendingCopy {
             }
             Ok(None) => {}
             Err(panic) => {
-                let reason = panic
-                    .downcast_ref::<&str>()
-                    .map(|reason| (*reason).to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "a panic without a message".to_string());
+                let reason = panic_reason(panic.as_ref());
                 {
                     let mut shared = self.shared.global();
                     shared.counts.snapshots_failed += 1;
@@ -2728,6 +2735,46 @@ fn decode(payload: &[u8], sequence: u64) -> Decoded {
     }
 }
 
+fn panic_reason(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|reason| (*reason).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_string())
+}
+
+/// Runs one rank's task. Nothing else reads that rank's publisher, so a panic fails the whole
+/// relay: its streams would otherwise stay open without the rank's batches.
+async fn run_or_fail(
+    config: Arc<RelayConfig>,
+    index: usize,
+    shared: Arc<RelayCore>,
+    live: broadcast::Sender<Live>,
+    prime_request: Arc<Notify>,
+    load_source: Arc<LoadSourceSlot>,
+) {
+    let task = run(
+        Arc::clone(&config),
+        index,
+        Arc::clone(&shared),
+        live.clone(),
+        prime_request,
+        load_source,
+    );
+    let ended = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(task)).await;
+    if let Err(panic) = ended {
+        let rank = config.sources[index].rank;
+        let reason = panic_reason(panic.as_ref());
+        shared.fail(&live, format!("rank {rank}'s task panicked: {reason}"));
+        error!(
+            endpoint = %config.sources[index].endpoint,
+            rank,
+            reason,
+            "a rank's KV event task panicked; the relay's subscribers end with FAILED_PRECONDITION"
+        );
+    }
+}
+
 async fn run(
     config: Arc<RelayConfig>,
     index: usize,
@@ -2744,10 +2791,7 @@ async fn run(
             socket
         }
         Err(status) => {
-            let error = status.message().to_string();
-            let mut global = shared.global();
-            global.failed = Some(error.clone());
-            let _ = live.send(Live::Failed(error));
+            shared.fail(&live, status.message().to_string());
             return;
         }
     };
@@ -3842,3 +3886,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/unit/kv_events/sequence_overflow_tests.rs"]
 mod sequence_overflow_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/kv_events/rank_panic_tests.rs"]
+mod rank_panic_tests;
