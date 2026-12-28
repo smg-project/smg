@@ -171,10 +171,9 @@ pub struct RouterConfig {
     /// connections until the client closes them.
     #[serde(default = "default_idle_connection_timeout_secs")]
     pub idle_connection_timeout_secs: u64,
-    /// HTTP/2 receive credit shared by all request streams on a data connection.
-    /// A larger window lets other uploads progress while some bodies await admission.
-    #[serde(default = "default_http2_connection_window_bytes")]
-    pub http2_connection_window_bytes: u32,
+    /// HTTP/2 receive credit shared by all streams on a data connection. Omit for Hyper's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_connection_window_bytes: Option<u32>,
     /// Most client connections the data listener holds open at once, counted
     /// from accept to close (idle keep-alive connections, connections inside
     /// a TLS handshake and upgraded connections included). A connection
@@ -1829,13 +1828,6 @@ fn default_idle_connection_timeout_secs() -> u64 {
     90
 }
 
-/// Initial HTTP/2 connection receive window on data listeners (8 MiB).
-pub const DEFAULT_HTTP2_CONNECTION_WINDOW_BYTES: u32 = 8_388_608;
-
-fn default_http2_connection_window_bytes() -> u32 {
-    DEFAULT_HTTP2_CONNECTION_WINDOW_BYTES
-}
-
 fn default_sse_keepalive_secs() -> u64 {
     15
 }
@@ -2140,7 +2132,7 @@ impl Default for RouterConfig {
             stream_body_stall_timeout_secs: default_stream_body_stall_timeout_secs(),
             header_read_timeout_secs: default_header_read_timeout_secs(),
             idle_connection_timeout_secs: default_idle_connection_timeout_secs(),
-            http2_connection_window_bytes: DEFAULT_HTTP2_CONNECTION_WINDOW_BYTES,
+            http2_connection_window_bytes: None,
             max_connections: 0,
             enable_responses_websocket: false,
             admin_max_connections: 0,
@@ -2976,24 +2968,21 @@ mod tests {
     /// Older configurations inherit the default. Both protocol limits are inclusive.
     #[test]
     fn http2_connection_window_defaults_and_bounds() {
-        let mut json = serde_json::to_value(RouterConfig::default()).unwrap();
-        json.as_object_mut()
-            .unwrap()
-            .remove("http2_connection_window_bytes")
-            .unwrap();
+        let json = serde_json::to_value(RouterConfig::default()).unwrap();
+        assert!(json.get("http2_connection_window_bytes").is_none());
         let config: RouterConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(config.http2_connection_window_bytes, 8 * 1024 * 1024);
+        assert_eq!(config.http2_connection_window_bytes, None);
         for bytes in [65_535, 2_147_483_647] {
             RouterConfig::builder()
                 .regular_mode(vec![])
-                .http2_connection_window_bytes(bytes)
+                .http2_connection_window_bytes(Some(bytes))
                 .build()
                 .unwrap();
         }
         for bytes in [65_534, 2_147_483_648] {
             let err = RouterConfig::builder()
                 .regular_mode(vec![])
-                .http2_connection_window_bytes(bytes)
+                .http2_connection_window_bytes(Some(bytes))
                 .build()
                 .unwrap_err();
             assert!(err.to_string().contains("http2_connection_window_bytes"));

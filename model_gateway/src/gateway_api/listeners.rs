@@ -56,15 +56,20 @@ use tower::Service;
 use tracing::{info, warn};
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
-use crate::server::{
-    connection_limit::{BoundedListener, ConnectionLimitAcceptor},
-    connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
-    install_crypto_provider,
+use crate::{
+    config::validation::validate_http2_connection_window,
+    server::{
+        connection_limit::{BoundedListener, ConnectionLimitAcceptor},
+        connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
+        install_crypto_provider,
+    },
 };
 
 /// Errors returned when validating certificates/hostnames or reconciling listeners.
 #[derive(Debug, Error)]
 pub enum ListenerError {
+    #[error(transparent)]
+    Config(crate::config::ConfigError),
     #[error("certificate PEM contains no certificates")]
     EmptyCertificateChain,
     #[error("invalid certificate PEM: {0}")]
@@ -819,7 +824,7 @@ pub struct ListenerSetConfig {
     pub graceful_shutdown_timeout: Duration,
     pub connection_timeouts: ConnectionTimeouts,
     /// Initial receive credit shared by all HTTP/2 streams on each connection.
-    pub http2_connection_window_bytes: u32,
+    pub http2_connection_window_bytes: Option<u32>,
     /// Per-listener concurrent connection bound (`0` = unbounded).
     pub max_connections: usize,
     pub alpn_protocols: Vec<Vec<u8>>,
@@ -831,7 +836,7 @@ impl Default for ListenerSetConfig {
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             graceful_shutdown_timeout: Duration::from_secs(30),
             connection_timeouts: ConnectionTimeouts::from_secs(30, 90),
-            http2_connection_window_bytes: crate::config::DEFAULT_HTTP2_CONNECTION_WINDOW_BYTES,
+            http2_connection_window_bytes: None,
             max_connections: 0,
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         }
@@ -1030,6 +1035,8 @@ impl ListenerManager {
     /// Binds, rebinds and drains listeners until the running set matches `desired`; an error when a
     /// binding is invalid or its port cannot be bound.
     pub async fn reconcile(&self, desired: Vec<ListenerBinding>) -> Result<(), ListenerError> {
+        validate_http2_connection_window(self.config.http2_connection_window_bytes)
+            .map_err(ListenerError::Config)?;
         let ReconcilePlan {
             prepared,
             seen_ports,

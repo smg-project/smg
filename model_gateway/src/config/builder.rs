@@ -281,7 +281,7 @@ impl RouterConfigBuilder {
     }
 
     /// Set the HTTP/2 receive window shared by requests on each data connection.
-    pub fn http2_connection_window_bytes(mut self, bytes: u32) -> Self {
+    pub fn http2_connection_window_bytes(mut self, bytes: Option<u32>) -> Self {
         self.config.http2_connection_window_bytes = bytes;
         self
     }

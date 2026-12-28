@@ -2064,9 +2064,9 @@ class TestHelpGroups:
 
 
 def test_http2_connection_window_default_and_override():
-    assert parse_router_args([]).http2_connection_window_bytes == 8 * 1024 * 1024
-    args = parse_router_args(["--http2-connection-window-bytes", "2097152"])
-    assert args.http2_connection_window_bytes == 2 * 1024 * 1024
+    assert parse_router_args([]).http2_connection_window_bytes is None
+    args = parse_router_args(["--http2-connection-window-bytes", "8388608"])
+    assert args.http2_connection_window_bytes == 8 * 1024 * 1024
 
 
 class TestConnectionTimeouts:

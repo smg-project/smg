@@ -1074,16 +1074,14 @@ async fn http2_connection_window_on_http_and_https() {
     connector.cert_store_mut().add_cert(ca.ca_cert).unwrap();
     connector.set_alpn_protos(b"\x02h2").unwrap();
     let connector = connector.build();
-    for override_bytes in [None, Some(2 * 1024 * 1024)] {
+    for override_bytes in [None, Some(8 * 1024 * 1024)] {
         for tls in [false, true] {
-            let mut config = RouterConfig {
+            let config = RouterConfig {
+                http2_connection_window_bytes: override_bytes,
                 server_cert: tls.then(|| cert.cert_pem.clone()),
                 server_key: tls.then(|| cert.key_pem.clone()),
                 ..RouterConfig::default()
             };
-            if let Some(bytes) = override_bytes {
-                config.http2_connection_window_bytes = bytes;
-            }
             let listeners = bind_listeners("127.0.0.1:0".parse().unwrap(), None).unwrap();
             let addr = listeners.data.local_addr().unwrap();
             let handle = HttpsListenerHandle::new();
@@ -1108,24 +1106,59 @@ async fn http2_connection_window_on_http_and_https() {
             .unwrap();
             let mut tasks = JoinSet::new();
             tasks.spawn(server);
-            let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
-            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            let window = if tls {
-                let stream = connector.connect("localhost", tcp).unwrap();
+            let check_window = |addr: SocketAddr| {
+                let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let window = if tls {
+                    let stream = connector.connect("localhost", tcp).unwrap();
+                    assert_eq!(
+                        stream.ssl().selected_alpn_protocol(),
+                        Some(b"h2".as_slice())
+                    );
+                    http2_connection_window(stream)
+                } else {
+                    http2_connection_window(tcp)
+                };
                 assert_eq!(
-                    stream.ssl().selected_alpn_protocol(),
-                    Some(b"h2".as_slice())
+                    window,
+                    override_bytes.unwrap_or(1024 * 1024),
+                    "TLS enabled: {tls}"
                 );
-                http2_connection_window(stream)
-            } else {
-                http2_connection_window(tcp)
             };
-            assert_eq!(
-                window,
-                override_bytes.unwrap_or(8 * 1024 * 1024),
-                "TLS enabled: {tls}"
-            );
+            check_window(addr);
             tasks.shutdown().await;
+
+            #[cfg(feature = "gateway-api")]
+            {
+                use crate::gateway_api::listeners::{
+                    ListenerBinding, ListenerManager, ListenerProtocol, ListenerSetConfig,
+                    PemKeyPair, SniTableConfig,
+                };
+
+                let settings = ListenerSetConfig {
+                    http2_connection_window_bytes: override_bytes,
+                    bind_ip: addr.ip(),
+                    ..ListenerSetConfig::default()
+                };
+                let manager = ListenerManager::new(Router::new(), settings);
+                let protocol = if tls {
+                    ListenerProtocol::Https(SniTableConfig {
+                        default: Some(PemKeyPair {
+                            cert_pem: cert.cert_pem.clone(),
+                            key_pem: cert.key_pem.clone(),
+                        }),
+                        ..SniTableConfig::default()
+                    })
+                } else {
+                    ListenerProtocol::Http
+                };
+                manager
+                    .reconcile(vec![ListenerBinding { port: 0, protocol }])
+                    .await
+                    .unwrap();
+                check_window(manager.active_addr(0).await.unwrap());
+                manager.shutdown_all().await;
+            }
         }
     }
 }

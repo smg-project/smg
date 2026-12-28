@@ -2351,10 +2351,15 @@ fn serve_listeners(
     let max_connections = router_config.max_connections;
     info!(
         max_connections,
-        http2_connection_window_bytes = router_config.http2_connection_window_bytes,
         "HTTP connection limit on the data listener (0 = unlimited; the admin listener has a bound \
          of its own, the probe listener none)"
     );
+    if let Some(http2_connection_window_bytes) = router_config.http2_connection_window_bytes {
+        info!(
+            http2_connection_window_bytes,
+            "HTTP/2 connection receive window on data listeners"
+        );
+    }
     let admission_limit = effective_max_concurrent_requests(router_config.max_concurrent_requests);
     if let Some(admission_limit) =
         admission_limit.filter(|limit| max_connections > 0 && max_connections < *limit)
@@ -2433,7 +2438,7 @@ fn serve_listeners(
                 router: app,
                 tls_state,
                 timeouts: connection_timeouts,
-                http2_connection_window_bytes: Some(router_config.http2_connection_window_bytes),
+                http2_connection_window_bytes: router_config.http2_connection_window_bytes,
                 listener: BoundedListener::Data,
                 max_connections,
                 handle,
