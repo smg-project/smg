@@ -641,6 +641,7 @@ struct EngineShared {
     kv_cache_groups: Vec<KvCacheGroup>,
     global_l3: bool,
     name: String,
+    oracle_retired: AtomicBool,
     cache_mirror: RwLock<KeyMap<u8>>,
     faults: Faults,
     cut_streams: watch::Sender<u64>,
@@ -673,6 +674,7 @@ impl EngineShared {
             kv_cache_groups: params.kv_cache_groups.clone(),
             global_l3: params.prefix_cache && params.global_l3_blocks > 0,
             name,
+            oracle_retired: AtomicBool::new(false),
             cache_mirror: RwLock::new(KeyMap::default()),
             faults: Faults::default(),
             cut_streams: watch::channel(0).0,
@@ -1158,6 +1160,10 @@ impl Engine {
 
     pub(crate) fn abort(&self, request_id: String) {
         let _ = self.tx.send(EngineMsg::Abort(request_id));
+    }
+
+    pub(crate) fn retire_from_oracle(&self) {
+        self.shared.oracle_retired.store(true, Ordering::Release);
     }
 
     pub(crate) fn clock(&self) -> Instant {
@@ -1928,6 +1934,7 @@ fn arrival_oracle_tokens(
     for engine in fleet
         .iter()
         .map(|e| e.shared.as_ref())
+        .filter(|e| !e.oracle_retired.load(Ordering::Acquire))
         .chain(std::iter::once(shared))
     {
         if !engine.prefix_cache {

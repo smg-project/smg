@@ -398,7 +398,11 @@ worker that stops). The route knows a rank once it starts dialing the frontend
 (after binding its local sockets): called before the rank has connected, it
 answers `200`, the rank still completes its handshake when a frontend binds,
 and then sends the frame as its first message and ends (`GET /admin/zmq/{worker}`
-still answers `404` for that rank until it has connected). Known limits: prefill ranks do not read `fail`,
+still answers `404` for that rank until it has connected). A lockstep rank
+reserves its group seat as soon as its task starts (before local binds, so a
+rank that exits on a bind failure releases its seat for surviving siblings),
+while a rank whose task starts after a cohort member has already left gets a
+group of its own. Known limits: prefill ranks do not read `fail`,
 and structured `RequestError` causes (`validation_error`, `engine_paused`) are
 not emitted. A rank waits for the frontend to
 bind its handshake endpoint in three rounds of 30 s, each round it misses
@@ -774,7 +778,10 @@ engines do not expose:
   tokens restored from the shared KV tier), queue wait and the **arrival-time
   oracle**: the most cached tokens any worker of the process held when the
   request arrived, with the shared tier on counting what the worker would
-  restore after its own hit (the best a router could have obtained). Join on the
+  restore after its own hit (the best a router could have obtained). A ZMQ rank
+  that has ended (`engine-dead`, clean drain, or a closed input) leaves other
+  workers' arrival-time oracle while remaining in the admin fleet and summary
+  counts. Join on the
   gateway's response `id`. `injected_failures` beside the records counts, per
   worker, the requests the `fail` hook answered before admission (they left no
   record) and the streams it cut;

@@ -278,7 +278,7 @@ impl LockstepGroup {
         if state.members > 0 && state.arrived >= state.members {
             self.complete(&mut state);
         }
-        state.members == 0
+        state.members == 0 || state.size.saturating_sub(state.members) >= state.joined
     }
 
     fn complete(&self, state: &mut SyncState) -> Step {
@@ -860,6 +860,17 @@ pub async fn serve_until_with_kv(
     kv: Option<(kv_zmq::KvZmqConfig, kv_zmq::BoundPublisher)>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
+    // Reserve any lockstep seat before the first `.await` or early return so a sibling still
+    // binding its sockets holds its place and an early return gives its seat back.
+    let group_size = cfg.zmq_lockstep.then(|| usize::from(cfg.zmq_count));
+    let lockstep_member = group_size.map(|size| {
+        let group = lockstep_group(&handshake_address, size);
+        let membership = Membership {
+            group: group.clone(),
+            handshake_address: handshake_address.clone(),
+        };
+        (group, membership)
+    });
     let Ok(rank_u16) = u16::try_from(engine_index) else {
         tracing::error!("zmq engine {engine_index}: engine_index exceeds u16::MAX");
         close_kv(kv).await;
@@ -927,7 +938,6 @@ pub async fn serve_until_with_kv(
     }
     // A lockstep group states its size in its HELLO (a frontend not told the count awaits the whole
     // group) and in the ready response (which makes the connector wake the group).
-    let group_size = cfg.zmq_lockstep.then(|| usize::from(cfg.zmq_count));
     if let Some(size) = group_size {
         ready.data_parallel_size = size as u64;
     }
@@ -961,14 +971,6 @@ pub async fn serve_until_with_kv(
         ready.bootstrap_port = Some(port);
     }
 
-    let lockstep_member = group_size.map(|size| {
-        let group = lockstep_group(&handshake_address, size);
-        let membership = Membership {
-            group: group.clone(),
-            handshake_address: handshake_address.clone(),
-        };
-        (group, membership)
-    });
     let (die_tx, mut die_rx) = watch::channel(false);
     register_live_rank(&name, die_tx);
     let mut shutdown = pin!(shutdown);
@@ -1513,12 +1515,15 @@ pub async fn serve_until_with_kv(
             }
         }
     };
-    let fired = retire_live_rank(&name, die_rx);
-    let exit = match exit {
-        // On a multi-thread runtime a hook can land between the loop's Drained break and retire.
-        RankExit::Drained if fired => RankExit::EngineDead,
-        other => other,
+    // On a multi-thread runtime a hook can land between any non-dead loop break and retire.
+    let exit = if retire_live_rank(&name, die_rx) {
+        RankExit::EngineDead
+    } else {
+        exit
     };
+    if let Some(engine) = &engine {
+        engine.retire_from_oracle();
+    }
     match exit {
         RankExit::Drained => {
             // Keep the input alive until the writer's linger finishes: dropping it early makes the
@@ -7339,18 +7344,20 @@ mod tests {
         }
 
         let _ = stop.send(true);
-        within(
-            async {
-                while LIVE_RANKS
-                    .get()
-                    .is_some_and(|ranks| ranks.lock().unwrap().contains_key("zmq:4615"))
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            },
-            "draining rank retired live registration",
-        )
-        .await;
+        tokio::time::timeout(OUTPUT_LINGER, async {
+            while LIVE_RANKS
+                .get()
+                .is_some_and(|ranks| ranks.lock().unwrap().contains_key("zmq:4615"))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a draining rank retires its live registration before the writer's linger ends");
+        assert!(
+            !task.is_finished(),
+            "registration must retire while the writer is still lingering"
+        );
         assert!(
             !send_engine_dead("zmq:4615"),
             "hook must answer false once the rank commits to drain"
@@ -7362,6 +7369,158 @@ mod tests {
                 .is_err(),
             "draining rank must not emit ENGINE_CORE_DEAD"
         );
+    }
+
+    #[tokio::test]
+    async fn an_ended_zmq_rank_leaves_the_arrival_oracle_on_every_exit() {
+        use zeromq::prelude::SocketRecv;
+
+        use crate::engine::{records_since, GenEvent, NewRequest};
+
+        let base_cfg = linear_cfg(false, 0.0);
+        let probe_params = EngineParams {
+            block_size: 16,
+            prefix_cache: true,
+            kv_capacity_tokens: 4096,
+            ..base_cfg.engine.clone()
+        };
+
+        async fn probe_oracle(params: &EngineParams, id: &str, prompt: &[u32]) -> u32 {
+            let observer = Engine::spawn_named(params.clone(), "oracle-probe".into(), false);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            observer.submit(NewRequest {
+                request_id: id.to_string(),
+                prompt_token_ids: prompt.to_vec(),
+                max_new: 1,
+                choice: 0,
+                events: tx,
+            });
+            within(
+                async {
+                    while let Some(ev) = rx.recv().await {
+                        if matches!(ev, GenEvent::Done { .. }) {
+                            return;
+                        }
+                    }
+                    panic!("observer closed without Done for {id}");
+                },
+                id,
+            )
+            .await;
+            let rec = records_since(0, usize::MAX)
+                .into_iter()
+                .rev()
+                .find(|r| r.request_id == id)
+                .expect("record recorded");
+            assert_eq!(rec.cached_tokens, 0, "{id}: fresh observer has empty cache");
+            rec.oracle_tokens
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let mut cfg = base_cfg;
+        cfg.engine = probe_params.clone();
+        cfg.output_tokens = 1;
+        let cfg = Arc::new(cfg);
+
+        #[derive(Clone, Copy)]
+        enum ExitMode {
+            EngineDead,
+            Drained,
+            InputClosed,
+            Live,
+        }
+        for (mode, tag, index, base_tok) in [
+            (ExitMode::EngineDead, "engine-dead", 4_650u32, 910_000u32),
+            (ExitMode::Drained, "drained", 4_651, 920_000),
+            (ExitMode::InputClosed, "input-closed", 4_652, 930_000),
+            (ExitMode::Live, "live", 4_653, 940_000),
+        ] {
+            let prompt: Vec<u32> = (base_tok + 1..=base_tok + 32).collect();
+            let (hs, inp, out) = (
+                ep(&format!("hs-{tag}.sock")),
+                ep(&format!("in-{tag}.sock")),
+                ep(&format!("out-{tag}.sock")),
+            );
+            let (stop, mut tasks) = spawn_ranks(Arc::clone(&cfg), &hs, &[index]);
+            let task = tasks.pop().expect("rank task");
+            let mut transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+                .await
+                .expect("handshake");
+            let engine_id = transport.engines[0].engine_id.clone();
+            let layout = VllmProtocol::read_layout(&transport.engines[0].ready_response);
+            let name = format!("zmq:{index}");
+
+            send_raw_add(
+                &mut transport.input_send,
+                &engine_id,
+                &layout,
+                "warm",
+                &prompt,
+                1,
+            )
+            .await;
+            loop {
+                let frames = within(transport.output_socket.recv(), tag)
+                    .await
+                    .expect("recv")
+                    .into_vec();
+                let batch = VllmProtocol::decode_batch(&frames, &layout).expect("decode");
+                if batch.outputs.iter().any(|o| o.finish_reason.is_some()) {
+                    break;
+                }
+            }
+
+            assert_eq!(
+                probe_oracle(&probe_params, &format!("before-{tag}"), &prompt).await,
+                32,
+                "{tag}: live rank prefix counted in oracle"
+            );
+
+            match mode {
+                ExitMode::EngineDead => {
+                    assert!(send_engine_dead(&name));
+                    assert_dead_frame_then_quiet(&mut transport.output_socket, &layout, task, tag)
+                        .await;
+                }
+                ExitMode::Drained => {
+                    let _ = stop.send(true);
+                    within(task, "drained exit").await.expect("join");
+                }
+                ExitMode::InputClosed => {
+                    send_message(
+                        &mut transport.input_send,
+                        &engine_id,
+                        bytes::Bytes::from_static(b"\xff"),
+                        bytes::Bytes::new(),
+                        Vec::new(),
+                    )
+                    .await
+                    .expect("send malformed frame");
+                    within(task, "input-closed exit").await.expect("join");
+                }
+                ExitMode::Live => {
+                    assert_eq!(
+                        probe_oracle(&probe_params, "still-live", &prompt).await,
+                        32,
+                        "live rank stays in oracle"
+                    );
+                    let _ = stop.send(true);
+                    within(task, "live clean stop").await.expect("join");
+                    continue;
+                }
+            }
+
+            assert_eq!(
+                probe_oracle(&probe_params, &format!("after-{tag}"), &prompt).await,
+                0,
+                "{tag}: ended rank prefix must drop out of oracle"
+            );
+            assert!(
+                fleet_engines().iter().any(|e| e.name() == name),
+                "{tag}: ended rank stays in fleet_engines for admin counters"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9567,6 +9726,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lockstep_cohort_continues_when_one_rank_fails_to_bind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+
+        // Allocate 4 consecutive ports for ranks 4640 (ports, ports+1) and 4641 (ports+2, ports+3),
+        // then occupy rank 4641's replay port so its KV bind fails while rank 4640 succeeds.
+        let ports = kv_zmq::alloc_non_ephemeral_port(4);
+        let _occupied =
+            std::net::TcpListener::bind(("127.0.0.1", ports + 3)).expect("occupy rank 1 replay");
+
+        let mut cfg = linear_cfg(false, 0.0);
+        cfg.zmq_count = 2;
+        cfg.zmq_start_index = 4_640;
+        cfg.zmq_step_ms = 5;
+        cfg.zmq_lockstep = true;
+        cfg.output_tokens = 2;
+        cfg.engine.prefix_cache = true;
+        cfg.kv_events_zmq_base_port = Some(ports - 4_640 * 2);
+
+        let (stop, mut tasks) = spawn_ranks(Arc::new(cfg), &hs, &[4_640, 4_641]);
+        let task1 = tasks.pop().expect("colliding rank task");
+        let task0 = tasks.pop().expect("surviving rank task");
+
+        within(task1, "colliding rank exits on bind failure")
+            .await
+            .expect("colliding rank join");
+
+        let mut transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+            .await
+            .expect("surviving rank handshake");
+        let id0 = transport.engines[0].engine_id.clone();
+        let layout0 = VllmProtocol::read_layout(&transport.engines[0].ready_response);
+
+        send_raw_add(
+            &mut transport.input_send,
+            &id0,
+            &layout0,
+            "solo",
+            &[1, 2, 3],
+            2,
+        )
+        .await;
+        send_raw_wave(&mut transport.input_send, &id0, 0).await;
+        assert_eq!(
+            drain_raw_wave(&mut transport.output_socket, Some("solo"), 0).await,
+            2
+        );
+
+        let _ = stop.send(true);
+        within(task0, "surviving rank clean stop")
+            .await
+            .expect("surviving rank join");
+    }
+
+    #[tokio::test]
     async fn stepped_lockstep_group_completes_waves_without_finished_requests() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
@@ -9878,6 +10093,20 @@ mod tests {
             .expect("the second rank releases the sync")
             .expect("the sync task ends");
         assert_eq!(outcome, Step::Park);
+    }
+
+    #[test]
+    fn an_abandoned_lockstep_group_leaves_the_registry_when_its_only_member_exits() {
+        let address = "lockstep-registry-abandoned-cohort";
+        let only = lockstep_group(address, 2);
+        drop(Membership {
+            group: only,
+            handshake_address: address.to_string(),
+        });
+        assert!(
+            !lockstep_groups().lock().unwrap().contains_key(address),
+            "an abandoned group must not stay in the registry after its last actual member leaves"
+        );
     }
 
     #[tokio::test]
