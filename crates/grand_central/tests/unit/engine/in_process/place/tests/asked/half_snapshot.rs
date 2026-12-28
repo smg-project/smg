@@ -1758,3 +1758,198 @@ async fn paused_in_place_relabel_adding_dp_size_one_keeps_predecessors_without_f
     );
     drop(keep_b);
 }
+
+/// What another writer does between the pass that finds the pair full and the pass that keeps it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    Relabels,
+    ReplacesInRegistry,
+    BeginsToReplaceTheList,
+    StallsMovingTheEngine,
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_full_pair_is_held_to_the_rules_of_the_first_pass_at_its_saved_places() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder, model_card::ModelCard,
+        test_support::no_health_check, worker::WorkerType,
+    };
+
+    use crate::store::MembershipChange;
+
+    #[derive(Debug)]
+    struct Full;
+
+    impl PairAdmission for Full {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            false
+        }
+
+        fn waits_for_room(&self, _: usize, _: usize) -> bool {
+            true
+        }
+    }
+
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0_u32, 1][..]]);
+    let (prefill, decode) = (Side::Prefill, Side::Decode);
+    for (side, replaced_before, meanwhile, kept) in [
+        (prefill, false, Meanwhile::Nothing, true),
+        (prefill, false, Meanwhile::Relabels, true),
+        (decode, false, Meanwhile::Relabels, false),
+        (decode, false, Meanwhile::ReplacesInRegistry, false),
+        (prefill, true, Meanwhile::Nothing, true),
+        (decode, true, Meanwhile::Nothing, true),
+        (prefill, true, Meanwhile::BeginsToReplaceTheList, false),
+        (decode, true, Meanwhile::BeginsToReplaceTheList, false),
+        (decode, false, Meanwhile::StallsMovingTheEngine, false),
+    ] {
+        let case = format!("{side:?}, replaced before: {replaced_before}, {meanwhile:?}");
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let host = Host::stating(paired(), 4, &peer, |at, stated| {
+            stated.role = if at < 2 { Role::Prefill } else { Role::Decode };
+            if at == 2 {
+                for (name, value) in [
+                    ("kv_connector", "MooncakeConnector"),
+                    ("kv_engine_id", "engine-1"),
+                ] {
+                    stated.labels.insert(name.to_owned(), value.to_owned());
+                }
+            }
+        });
+        let (objects, store) = (&host.objects, &host.store);
+        let registry = objects.registry();
+        let (at, worker_type) = match side {
+            Side::Prefill => (0, WorkerType::Prefill),
+            _ => (2, WorkerType::Decode),
+        };
+        let (row, own) = (host.rows[at], Arc::clone(&host.workers[at]));
+        let relabelled = |id: WorkerId, label: &str, value: &str| {
+            let object = objects.object(id).expect("the row's object");
+            let mut stood = objects.row_of(&object).expect("the row stands");
+            stood.revision += 1;
+            let label = label.to_owned();
+            stood.facts.labels.insert(label, value.to_owned());
+            stood
+        };
+        let follow = |row: WorkerRow| {
+            let change = MembershipChange::Relabelled { id: row.id };
+            let to = Position { seq: 10, term: 2 };
+            assert!(objects.follow_at(store, to, store.epoch() + 1, change, Some(row)));
+        };
+        let replace = || {
+            let other: Arc<dyn Worker> = Arc::new(
+                <BasicWorkerBuilder>::new(own.url())
+                    .worker_type(worker_type)
+                    .model(ModelCard::new(MODEL))
+                    .health_config(no_health_check())
+                    .status(ObjectStatus::Ready)
+                    .build(),
+            );
+            registry.register_or_replace(Arc::clone(&other));
+            other
+        };
+        let stands = if replaced_before {
+            replace()
+        } else {
+            Arc::clone(&own)
+        };
+        let of_type = |wanted: WorkerType| {
+            let listed = registry.get_by_model(MODEL);
+            let of = listed.iter().filter(|held| *held.worker_type() == wanted);
+            PublishedList::new(of.cloned().collect())
+        };
+        let (prefills, decodes) = (of_type(WorkerType::Prefill), of_type(WorkerType::Decode));
+
+        let lists = PairLists::of(prefills.lent(), decodes.lent(), &classes, &Full);
+        let told = pairs_of(&[(host.rows[0], host.rows[2])]);
+        let request = PairHost::request(ID, lists);
+        let (_, asked) = host.asked(&mut peer, &request, told).await;
+
+        let (written, gave_up, chosen) = thread::scope(|scope| {
+            let (release, held) = mpsc::channel::<()>();
+            let held = Cell::new(Some(held));
+            let written = Cell::new(false);
+            let write = || match meanwhile {
+                Meanwhile::Nothing => {}
+                Meanwhile::Relabels => follow(relabelled(row, "tier", "canary")),
+                Meanwhile::ReplacesInRegistry => drop(replace()),
+                Meanwhile::BeginsToReplaceTheList => {
+                    let rows = [1, 0, 2, 3].map(|at| relabelled(host.rows[at], "tier", "canary"));
+                    let cut = StoreCheckpoint {
+                        at: Position { seq: 10, term: 2 },
+                        epoch: 10,
+                        rows: rows.into(),
+                    };
+                    let (began, begun) = mpsc::channel();
+                    let held = held.take().expect("one write a case");
+                    scope.spawn(move || {
+                        let _hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+                            if done == 1 {
+                                let _ = began.send(());
+                                let _ = held.recv();
+                            }
+                        });
+                        assert!(objects.watch_from(store, cut));
+                    });
+                    begun.recv().expect("the write paused after another row");
+                    assert!(objects.leaving());
+                }
+                Meanwhile::StallsMovingTheEngine => {
+                    let moved = relabelled(row, "kv_engine_id", "engine-2");
+                    let (locked, is_locked) = mpsc::channel();
+                    let held = held.take().expect("one write a case");
+                    let stalled = Arc::clone(&own);
+                    scope.spawn(move || {
+                        let ran = registry.with_current_worker(&stalled, || {
+                            let _ = locked.send(());
+                            let _ = held.recv();
+                        });
+                        assert_eq!(ran, Some(()));
+                    });
+                    is_locked.recv().expect("the registry entry is locked");
+                    scope.spawn(move || follow(moved));
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while objects
+                        .object_of(row)
+                        .is_some_and(|now| Arc::ptr_eq(&now, &own))
+                    {
+                        assert!(Instant::now() < until, "the row did not get its new object");
+                        thread::yield_now();
+                    }
+                }
+            };
+            // The decode's own state is read before its filter is asked: only the lookup is left.
+            let admits = |worker: &dyn Worker| {
+                if worker.url() == host.workers[2].url() && !written.replace(true) {
+                    write();
+                }
+                true
+            };
+            let stated = PlaceRequest {
+                admits: Some(&admits),
+                ..PairHost::request(ID, lists)
+            };
+            let (placed, gave_up) = asked.place_saying(&stated);
+            let chosen = placed.ok().map(|placed| match side {
+                Side::Prefill => Arc::clone(&placed.worker),
+                _ => Arc::clone(placed.decode.as_ref().expect("a decode")),
+            });
+            drop(release);
+            (written.get(), gave_up, chosen)
+        });
+        assert!(written, "{case}");
+        if kept {
+            assert_eq!(gave_up, None, "{case}");
+            let chosen = chosen.expect("the controller's pair");
+            assert!(Arc::ptr_eq(&chosen, &stands), "{case}");
+        } else {
+            assert_eq!(gave_up, Some(GivenUp::NoTargetHeld), "{case}");
+        }
+    }
+}

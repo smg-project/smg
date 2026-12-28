@@ -850,7 +850,12 @@ impl KvAdapter {
                 }
             }
             BatchOutcome::Skipped => {
-                if self.tables.cursor(row, rank).is_some() {
+                if note.overflowed {
+                    Metrics::record_kv_event_batch(url, KvBatchDisposition::NotIndexed.as_str());
+                    if let Some(runtime) = &feed.runtime {
+                        runtime.record_kv_event_batch(KvBatchDisposition::NotIndexed);
+                    }
+                } else if self.tables.cursor(row, rank).is_some() {
                     Metrics::record_kv_event_batch(url, KvBatchDisposition::Stale.as_str());
                     if let Some(runtime) = &feed.runtime {
                         runtime.record_kv_event_batch(KvBatchDisposition::Stale);
