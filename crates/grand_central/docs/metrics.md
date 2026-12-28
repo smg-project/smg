@@ -739,8 +739,8 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
 - `smg_policy_admission_preempt_tries_total{result}` counts a controller's tries, under a spec with an admission, at zero too.
   `sent` counts the frames that named a lease, and `put-out` the named requests put out.
 
-- `lost` counts the tries after which the named request ended by itself.
-  Its room is free then all the same.
+- `lost` counts the named tries that did not end as `put-out`.
+  It does not say that the request has ended, or that a worker has room.
 
 - `untold` counts the names that no gateway's list took: the gateway had no list, or a full one.
 
@@ -883,7 +883,7 @@ A host's `InProcess::close_admission` writes the step's close to the log once, w
 It writes the line under a spec whose bindings name an admission, and wherever the close ended a ticket.
 
 A controller's engine writes one line of the leases it named to be put out: `requests named to be put out`.
-The line states four counts since the engine's start: the frames sent, the requests put out, the tries lost, and the names that no gateway's list took.
+The line states four counts since the engine's start: frames sent, requests put out, named tries that did not end so, and names that no gateway's list took.
 No list takes a name where the gateway's session has none, or where its list holds 1,024 names.
 It comes where a count moved, a minute behind the last line at the soonest, and at the step's close.
 `smg_policy_admission_preempt_tries_total` shows the same four counts.

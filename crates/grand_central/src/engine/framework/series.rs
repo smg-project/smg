@@ -73,7 +73,7 @@ const LIMIT_TOKENS: Family = Family {
 const PREEMPT_TRIES: Family = Family {
     name: "smg_policy_admission_preempt_tries_total",
     kind: "counter",
-    help: "A controller's tries to have a gateway put a placed request out: frames sent, requests put out, tries lost as the request ended by itself, and names untold as no gateway's list took them.",
+    help: "A controller's tries to have a gateway put a placed request out: frames sent, requests put out, named tries lost as they did not end as put-out, and names untold as no gateway's list took them.",
 };
 /// Count once at the first decision. Omit tenant labels because a spec may name 65,536 tenants.
 const TENANT_CUTS: Family = Family {
