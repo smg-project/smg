@@ -1901,6 +1901,7 @@ async fn unsent_booking_survives_publication_expiry_sweep_and_rejoin() {
         panic!("third pick must wait while second unsent booking is held across rejoin");
     };
     second_placed.sent(Side::Single);
+    assert_eq!(held(engine), (vec![1.0], 0), "one send and no booking");
     engine.upkeep(Instant::now());
     let mut noop_cx = Context::from_waker(Waker::noop());
     assert_eq!(

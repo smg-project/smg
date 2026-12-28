@@ -14,7 +14,10 @@ use super::{
     ring_owner::{named, unfiltered, KEYS},
     *,
 };
-use crate::{engine::EncoderFacts, store::EncodeHandoff};
+use crate::{
+    engine::{EncoderFacts, LiftedVeto},
+    store::EncodeHandoff,
+};
 
 const TOLD: [bool; 2] = [false, true];
 
@@ -206,14 +209,20 @@ fn an_idle_removed_worker_does_not_keep_the_overload_lift_from_the_live_one() {
             let older = Older::of(SINGLE, [2]);
             let ring = older.ring();
             let headers = [(MANUAL_SESSION_HEADER, key)];
-            let ask = || single(&older, &headers, lends.then_some(&ring as &dyn LentRing));
+            let lifted = Cell::default();
+            let ask = || PlaceRequest {
+                lifted_veto_kept: Some(&lifted),
+                ..single(&older, &headers, lends.then_some(&ring as &dyn LentRing))
+            };
             let owner = placed(engine, &ask());
             let live = &older.others(0, &owner)[0];
             live.set_overloaded(true);
             assert!(Arc::ptr_eq(&placed(engine, &ask()), &owner), "{case}");
+            assert_eq!(lifted.get(), LiftedVeto::None, "{case}: the owner stands");
 
             older.remove(engine, &owner, told);
             assert!(Arc::ptr_eq(&placed(engine, &ask()), live), "{case}");
+            assert_eq!(lifted.get(), LiftedVeto::Overload, "{case}");
         }
     }
 }
@@ -420,12 +429,13 @@ fn an_item_leaves_a_removed_encoder_even_where_the_live_one_is_overloaded() {
         handoff: EncodeHandoff::Rendezvous,
         references: false,
     }; 2];
-    for (loaded, told) in [false, true]
-        .into_iter()
-        .flat_map(|loaded| TOLD.map(|told| (loaded, told)))
-    {
+    let cases = [false, true].into_iter().flat_map(|loaded| {
+        let lent = LENDS.into_iter().flat_map(|l| TOLD.map(|told| (l, told)));
+        lent.map(move |(l, told)| (loaded, l, told))
+    });
+    for (loaded, lends, told) in cases {
         for key in KEYS {
-            let case = format!("{key}, loaded={loaded}, told={told}");
+            let case = format!("{key}, loaded={loaded}, lends={lends}, told={told}");
             let preset = "consistent_hashing";
             let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("presets");
             document.generation = 1;
@@ -437,9 +447,9 @@ fn an_item_leaves_a_removed_encoder_even_where_the_live_one_is_overloaded() {
             let ask = || PlaceRequest {
                 encode: Some(EncodeItems {
                     keys: &keys,
-                    ring: Some(&ring),
                     ..EncodeItems::default()
                 }),
+                ring: lends.then_some(&ring as &dyn LentRing),
                 ..PlaceRequest::of(
                     MODEL,
                     WorkerLists::Encode(EncodeLists {
