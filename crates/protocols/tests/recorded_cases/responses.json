@@ -268,7 +268,7 @@
       "documented": "The create-response schema declares tool_choice as a top-level parameter with allowed_tools.mode restricted to auto or required; the reference states no error.param path format for tool_choice refusals.",
       "kind": "undecided",
       "source": "https://developers.openai.com/api/reference/resources/responses/methods/create",
-      "reason": "validate_tool_choice_with_tools runs inside struct-level validate_responses_cross_parameters (crates/protocols/src/responses.rs), so ValidatedJson maps __all__ to error.param: null; kept as-is until changing the reported parameter path is decided.",
+      "reason": "validate_tool_choice_with_tools (crates/protocols/src/responses.rs) builds these refusals with invalid() rather than invalid_at(), so the schema-level error names no field and ValidatedJson reports error.param: null; kept as-is until changing the reported parameter path is decided.",
       "case_ids": [
         "request_tool_choice_required_without_tools_refused",
         "request_tool_choice_undeclared_function_refused",
