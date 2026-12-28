@@ -6,14 +6,17 @@ use std::{hint::black_box, sync::OnceLock, time::Duration};
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use openai_protocol::common::{Function, Tool};
+use quoting::{at_tokens, quoting};
 use serde_json::json;
 use slices::{Slice, FAMILIES};
 use symphony::{
     adapt::{chat, messages},
-    formats::Table,
+    formats::{deepseek_v4_1::TAG_TOKENS, Table},
     Declared, Engine, EngineFinish, Event, Events, Input, Parser,
 };
 
+#[path = "../tests/common/quoting.rs"]
+mod quoting;
 #[path = "../tests/common/slices.rs"]
 mod slices;
 
@@ -371,6 +374,14 @@ fn parse(c: &mut Criterion) {
                 BatchSize::SmallInput,
             );
         });
+        if subject.table == Table::DeepSeekV4_1 {
+            // What marking its quoted tags adds to the row above.
+            let cut = at_tokens(TAG_TOKENS, subject.output).into_iter();
+            let cut: Vec<&str> = cut.flat_map(|piece| pieces(piece, 8)).collect();
+            group.bench_function(BenchmarkId::new("quoting8", name), |b| {
+                b.iter(|| quoting(TAG_TOKENS, &cut, |_| true));
+            });
+        }
     }
     group.finish();
 }

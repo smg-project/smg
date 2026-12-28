@@ -17,6 +17,7 @@ pub mod json;
 mod markers;
 pub mod parser;
 mod pythonic;
+pub mod quoted;
 pub mod shape;
 pub mod tagged;
 #[cfg(test)]

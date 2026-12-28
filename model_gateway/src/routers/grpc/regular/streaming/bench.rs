@@ -272,6 +272,7 @@ impl StreamBench {
             opener: None,
             forced_ids: None,
             json_answer: false,
+            quoted: None,
             span: tracing::Span::none(),
             marked: None,
         };

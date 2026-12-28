@@ -5,7 +5,7 @@ use openai_protocol::common::{Function, Tool};
 use serde_json::json as value;
 use symphony::{
     format::CallId,
-    formats::{self, Table},
+    formats::{self, deepseek_v4_1::TAG_TOKENS, Table},
     json::Prefix,
     shape::{
         self, Arguments, Atom, CallShape, Class, Dialect, End, NameSource, Path, Pattern, Slot,
@@ -17,7 +17,10 @@ use symphony::{
 
 use crate::{
     common,
-    common::{bytes_of, chunkings, delta, prompt},
+    common::{
+        bytes_of, chunkings, delta, prompt,
+        quoting::{at_tokens, quoting},
+    },
 };
 
 struct Subject {
@@ -2645,6 +2648,50 @@ fn what_the_parser_says_does_not_depend_on_the_chunking() {
             );
         }
     }
+}
+
+fn said_by_token(text: &str, written: impl Fn(usize) -> bool + Copy) -> Result<Said, ParseError> {
+    let pieces = at_tokens(TAG_TOKENS, text);
+    let (marked, _, quoted) = quoting(TAG_TOKENS, &pieces, written);
+    let read = |cuts: &[usize]| {
+        let mut engine = Engine::new(Table::DeepSeekV4_1.format(), Declared::default());
+        let mut events = common::replay(&mut engine, &marked, cuts, &EngineFinish::Stop, false)?;
+        quoted.unmark(&mut events);
+        assert_eq!(events.iter().map(bytes_of).collect::<String>(), text);
+        Ok(Said::of(&events))
+    };
+    let whole = read(&[])?;
+    for (_, cuts) in chunkings(&marked, 256) {
+        assert_eq!(read(&cuts)?, whole, "{text:?} cut at {cuts:?}");
+    }
+    Ok(whole)
+}
+
+#[test]
+fn a_tag_deepseek_v4_1_spells_is_text_and_one_it_writes_as_a_token_is_a_tag() {
+    for (subject, text) in corpus() {
+        if subject.table != Some(Table::DeepSeekV4_1) {
+            continue;
+        }
+        let by_text = Said::of(&replay(subject, text, &[], false).expect("read"));
+        let written = said_by_token(text, |_| true).expect("read");
+        assert_eq!(written, by_text, "{text:?}");
+        let spelled = said_by_token(text, |_| false).expect("read");
+        assert!(spelled.calls.is_empty(), "{text:?}: {spelled:?}");
+    }
+}
+
+#[test]
+fn a_tag_deepseek_v4_1_quotes_in_an_argument_is_the_arguments_text() {
+    let value = "a</｜DSML｜ parameter>\n</｜DSML｜ invoke>b";
+    let call = format!(
+        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"x\" string=\"true\">\
+         {value}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    );
+    // The fourth and fifth of the call's tags, each a piece between two of other text.
+    let said = said_by_token(&call, |at| !matches!(at, 7 | 9)).expect("read");
+    let arguments: serde_json::Value = serde_json::from_str(&said.arguments[0].1).expect("JSON");
+    assert_eq!(arguments, serde_json::json!({"x": value}));
 }
 
 #[test]

@@ -17,6 +17,9 @@ use crate::{
     tagged::attributed::Tags,
 };
 
+/// The tokens its tags are written with, the thought's two first, for [`Quoted`](crate::quoted::Quoted).
+pub const TAG_TOKENS: &[&str] = &["<think>", "</think>", "｜DSML｜"];
+
 /// The DeepSeek V4.1 table.
 pub fn deepseek_v4_1() -> Format {
     Format::new("deepseek_v4.1")

@@ -11,7 +11,7 @@ use openai_protocol::common::{Function, Tool};
 use serde_json::{json, Value};
 use symphony::{
     adapt::{chat, messages, responses},
-    formats::Table,
+    formats::{deepseek_v4_1::TAG_TOKENS, Table},
     json::{PartialJson, Prefix},
     CallIds, CallSyntax, Declared, DropReason, Engine, EngineFinish, Event, Events, FinishReason,
     Input, MalformedReason, Parser,
@@ -21,6 +21,9 @@ use symphony::{
 pub mod slices;
 
 pub use slices::{Recorded, Slice};
+
+#[path = "../../tests/common/quoting.rs"]
+mod quoting;
 
 pub const TARGETS: &[(&str, Option<Table>)] = &[
     ("any_table", None),
@@ -161,7 +164,25 @@ fn plan(text: &str, sizes: &[usize]) -> Vec<usize> {
 }
 
 pub fn run(data: &[u8], table: Option<Table>) {
-    check(&decode(data, table));
+    let mut case = decode(data, table);
+    check(&case);
+    if case.table != Table::DeepSeekV4_1 {
+        return;
+    }
+    // The output again, read by token, with the tags the data picks spelled in other tokens.
+    let written = |at: usize| data[at % data.len()] & 1 == 0;
+    let pieces = quoting::at_tokens(TAG_TOKENS, &case.output);
+    let (marked, starts, quoted) = quoting::quoting(TAG_TOKENS, &pieces, written);
+    let output = std::mem::replace(&mut case.output, marked);
+    case.cuts = starts;
+    check(&case);
+    let mut events = replay(&case, &case.cuts).events;
+    quoted.unmark(&mut events);
+    let said: String = events.iter().map(bytes_of).collect();
+    let sent = output.replace('\u{FDD0}', "");
+    breach("by-token-bytes", said == sent, || {
+        format!("{}: {said:?} for {output:?}", describe(&case))
+    });
 }
 
 pub fn events(case: &Case, cuts: &[usize]) -> Vec<Event<'static>> {

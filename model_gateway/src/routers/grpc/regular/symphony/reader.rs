@@ -11,8 +11,8 @@ use openai_protocol::{
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use symphony::{
-    grammar::GrammarStart, Declared, DropReason, Engine, EngineFinish, Event, Events, ForcedCall,
-    Format, Input, Parser as _, Text, TokenSpan,
+    grammar::GrammarStart, quoted::Quoted, Declared, DropReason, Engine, EngineFinish, Event,
+    Events, ForcedCall, Format, Input, Parser as _, Text, TokenSpan,
 };
 use tracing::{debug, Span};
 
@@ -38,6 +38,8 @@ pub(crate) struct Assignment {
     pub opener: Option<u8>,
     pub forced_ids: Option<(CallIdFamily, usize)>,
     pub json_answer: bool,
+    /// Tells the table's tags from their quotes; `None` where every spelling of a tag is one.
+    pub quoted: Option<Quoted>,
     pub span: Span,
     pub marked: Option<Arc<AtomicBool>>,
 }
@@ -53,6 +55,7 @@ impl Assignment {
             opener: None,
             forced_ids: None,
             json_answer: false,
+            quoted: None,
             span: Span::none(),
             marked: None,
         }
@@ -85,6 +88,7 @@ pub(super) fn assignment(
         opener: None,
         forced_ids,
         json_answer: false,
+        quoted: None,
         span,
         marked,
     }
@@ -420,6 +424,7 @@ pub(crate) struct Reader {
     table: &'static str,
     tally: Tally,
     last_token: Option<u32>,
+    quoted: Option<Quoted>,
     read: usize,
     ended: bool,
     first_call_only: bool,
@@ -460,6 +465,7 @@ impl Reader {
             engine,
             tally: Tally::new(assignment.past_the_end),
             last_token: None,
+            quoted: assignment.quoted.clone(),
             read: 0,
             ended: false,
             first_call_only: false,
@@ -597,14 +603,18 @@ impl Reader {
         let mut stopped = false;
         for &token_id in token_ids {
             let start = delta.text.len();
-            stopped = decoder
-                .process_token_into(token_id, &mut delta.text)
+            let tag = self.quoted.as_ref().and_then(|tags| tags.token(token_id));
+            let (step, written) = decoder
+                .process_token_into_with_origin(token_id, &mut delta.text, tag)
                 .map_err(|e| {
                     self.failed(format!(
                         "Stop decoder failed to process token {token_id}: {e}"
                     ))
-                })?
-                .stopped();
+                })?;
+            stopped = step.stopped();
+            if let Some(quoted) = &mut self.quoted {
+                quoted.mark(&mut delta.text, start, written);
+            }
             delta.spans.push(TokenSpan {
                 token_id,
                 start,
@@ -642,12 +652,15 @@ impl Reader {
 
     pub(crate) fn tail<'d>(
         &mut self,
-        text: String,
+        mut text: String,
         delta: &'d mut Delta,
         out: &mut Events<'d>,
     ) -> Result<(), SymphonyError> {
         if text.is_empty() {
             return Ok(());
+        }
+        if let Some(quoted) = &mut self.quoted {
+            quoted.mark(&mut text, 0, None);
         }
         delta.clear();
         delta
@@ -720,6 +733,9 @@ impl Reader {
                 self.table
             ))
         })?;
+        if let Some(quoted) = &self.quoted {
+            quoted.unmark(&mut out.as_mut_slice()[before.saturating_sub(1)..]);
+        }
         // Text pushed right after text of its kind joins it (`Events::push`): such bytes are
         // counted without an event of their own.
         if let Some(grown) = before.checked_sub(1).map(|at| &out.as_slice()[at]) {
