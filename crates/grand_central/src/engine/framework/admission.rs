@@ -3788,9 +3788,8 @@ impl Admitted {
         faults
     }
 
-    /// Once a second, refresh health and list membership. Sweep ended eviction
-    /// entries after restating, even for lists nobody visits. Outside the restate lock,
-    /// drop refilled rate counters and report once why a request passed uncounted.
+    /// Once a second, and every 100 ms while a request waits, refresh health and list
+    /// membership. Sweep ended eviction entries after restating, even for lists nobody visits.
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
         let mut deferred = DeferredDrops::default();
         {
@@ -3812,6 +3811,11 @@ impl Admitted {
             );
         }
         let faults = deferred.payloads.faults;
+        (deferred, faults)
+    }
+
+    /// Once a second, drop refilled rate counters and report once why a request passed uncounted.
+    pub(crate) fn limits_swept(&self, clock: &DecisionClock, now: Instant) {
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
@@ -3819,7 +3823,6 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
-        (deferred, faults)
     }
 
     /// Set during validation when an automatic share gets the whole amount because the

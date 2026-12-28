@@ -25,9 +25,9 @@ use crate::{
         },
         elector::{ElectionSettings, Elector, TickOutcome},
     },
-    store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
+    store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord, WorkerStatus},
     tracking::lease::{Lease, LeaseId},
-    worker_host::{KvTables, Members, Objects, SentTrees},
+    worker_host::{tests::stand, KvTables, Members, Objects, SentTrees},
 };
 
 mod block_sizes;
@@ -1865,6 +1865,43 @@ async fn a_controller_wake_grants_a_first_fit_follower_after_starved_promotion_b
         [follower_2.ticket],
         "controller task must wake runnable 2-token follower off-request before the 1 s sweep"
     );
+
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), task.join_next())
+        .await
+        .expect("task ends")
+        .expect("one task")
+        .expect("clean stop");
+}
+
+/// The table's own tick is a tenth of the grace period: four seconds here.
+#[tokio::test(start_paused = true)]
+async fn a_held_request_gets_its_turn_within_100_ms_of_a_workers_recovery() {
+    let (_elector, store, gateways, _) = leading(4 * GRACE);
+    let objects = slot_tests::holder(&store);
+    let worker = slot_tests::ready(&store, &objects, "w0", "m", Role::Single, WireModes::HTTP);
+    let status = |to| stand(&objects, &store, worker, to);
+    store
+        .apply(slot_tests::holding_requests(1))
+        .expect("apply holding spec");
+    assert!(taken(&store, TERM, true));
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let sweeper = Arc::clone(&gateways);
+    task.spawn(async move { sweeper.run(stopped).await });
+    tokio::time::sleep(MS).await;
+
+    status(WorkerStatus::NotReady);
+    let now = tokio::time::Instant::now().into_std();
+    let Decision::Queue(waits) = decide_held(&store, &objects, A, TERM, 1, None, now) else {
+        panic!("no worker is ready");
+    };
+    let turns = store.with_snapshot(|world| world.front().turned_of(A));
+    tokio::time::sleep(250 * MS).await;
+    assert!(turns.take().is_empty(), "no worker is ready yet");
+    status(WorkerStatus::Ready);
+    tokio::time::sleep(100 * MS).await;
+    assert_eq!(turns.take(), [waits.ticket]);
 
     stop.send_replace(true);
     timeout(Duration::from_secs(5), task.join_next())

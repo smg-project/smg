@@ -849,18 +849,19 @@ impl DerefMut for Told {
 }
 
 #[derive(Debug, Default)]
-struct FileMutex(Mutex<File>);
+struct FileMutex(Mutex<File>, AtomicBool);
 
 impl FileMutex {
     #[inline(always)]
     fn lock(&self) -> FileLock<'_> {
-        FileLock(self.0.lock(), Wakes::default())
+        FileLock(self.0.lock(), Wakes::default(), &self.1)
     }
 }
 
 /// Releases `File` before dropping `Wakes` so wakers never execute under `Tickets::file`.
+/// Its drop says in the flag whether a ticket waits; `unlocked` leaves the flag to that drop.
 #[derive(Debug)]
-struct FileLock<'a>(MutexGuard<'a, File>, Wakes);
+struct FileLock<'a>(MutexGuard<'a, File>, Wakes, &'a AtomicBool);
 
 impl FileLock<'_> {
     fn into_wakes(mut self) -> Wakes {
@@ -897,6 +898,7 @@ impl Drop for FileLock<'_> {
         if !self.0.turned.wakes.is_empty() {
             self.1.append(std::mem::take(&mut self.0.turned.wakes));
         }
+        self.2.store(!self.0.held.is_empty(), Ordering::Relaxed);
     }
 }
 
@@ -2638,6 +2640,10 @@ impl Tickets {
         self.file.lock().first.clone()
     }
 
+    pub(super) fn any_waits(&self) -> bool {
+        self.file.1.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn orders_wake(&self) -> Arc<Notify> {
         Arc::clone(&self.file.lock().turned.orders)
     }
@@ -2649,7 +2655,7 @@ impl Tickets {
             ..File::default()
         };
         Self {
-            file: FileMutex(Mutex::new(file)),
+            file: FileMutex(Mutex::new(file), AtomicBool::default()),
             #[cfg(feature = "follower")]
             asked: asked::AskedTickets::default(),
             #[cfg(feature = "controller")]
