@@ -97,8 +97,8 @@ impl Publisher {
         }
     }
 
-    /// Sends one more batch until the relay's cursor stands on it (a subscription lands a moment
-    /// after its connect), and answers the relay's replay requests meanwhile.
+    /// Sends one more batch until the relay asks for a replay or its cursor stands on the batch (a
+    /// subscription lands a moment after its connect). Answers requests until the cursor is there.
     async fn publish(&mut self, relay: &KvEventRelay) {
         self.make(1);
         let made = self.payloads.len() as u64;
@@ -107,11 +107,15 @@ impl Publisher {
             counts.relayed + counts.gap_batches_lost < made
         };
         let run = async {
+            let mut arrived = false;
             while behind() {
-                let payload = self.payloads.last().expect("a batch");
-                let frames = message([b"kv", &(made - 1).to_be_bytes(), payload]);
-                self.live.send(frames).await.expect("publish");
+                if !arrived {
+                    let payload = self.payloads.last().expect("a batch");
+                    let frames = message([b"kv", &(made - 1).to_be_bytes(), payload]);
+                    self.live.send(frames).await.expect("publish");
+                }
                 while let Ok(request) = timeout(RESEND_AFTER, self.replay.recv()).await {
+                    arrived = true;
                     self.answer(request.expect("a request")).await;
                 }
             }
@@ -260,19 +264,21 @@ async fn a_publisher_that_rebinds_and_counts_on_is_rejoined_without_a_restart() 
 
 #[tokio::test]
 async fn a_replay_ends_at_its_64th_page_and_live_batches_go_on() {
-    for lost in [0, 3] {
-        let (mut publisher, relay, mut open) = joined(1).await;
-        let missed = MAX_REPLAY_PAGES + lost;
+    for (burst, lost) in [(1, 0), (2, 3)] {
+        let (mut publisher, relay, mut open) = joined(burst).await;
+        let recovered = MAX_REPLAY_PAGES * burst as u64;
+        let missed = recovered + lost;
         publisher.make(missed);
         publisher.publish(&relay).await;
         publisher.publish(&relay).await;
-        let asked: Vec<u64> = (0..=MAX_REPLAY_PAGES).collect();
+        let pages = (1..=recovered).step_by(burst);
+        let asked: Vec<u64> = [0].into_iter().chain(pages).collect();
         assert_eq!(
             publisher.asked_from, asked,
             "the start replay, then each page, {lost} lost"
         );
 
-        let replayed = (1..=MAX_REPLAY_PAGES).map(|sequence| (sequence, true));
+        let replayed = (1..=recovered).map(|sequence| (sequence, true));
         let live = [(missed + 1, false), (missed + 2, false)];
         let after: Vec<(u64, bool)> = replayed.chain(live).collect();
         assert_eq!(read(&mut open, after.len()).await, after, "{lost} lost");
@@ -282,9 +288,9 @@ async fn a_replay_ends_at_its_64th_page_and_live_batches_go_on() {
         assert_eq!(snapshot(&relay).await, (blocks, lost));
         assert!(open.next().now_or_never().is_none(), "open, all read");
         let expected = RelayCounts {
-            relayed: 1 + MAX_REPLAY_PAGES + 2,
+            relayed: 1 + recovered + 2,
             publisher_gaps: 1,
-            gap_batches_recovered: MAX_REPLAY_PAGES,
+            gap_batches_recovered: recovered,
             gap_batches_lost: lost,
             served_from_history: 1,
             served_snapshots: 1,
