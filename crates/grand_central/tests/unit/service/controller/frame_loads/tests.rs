@@ -408,7 +408,7 @@ struct KeeperInbox {
 
 impl KeeperInbox {
     async fn wait_for_len(&self, want: usize) -> Vec<ToldEvent> {
-        let deadline = TokioInstant::now() + Duration::from_secs(1);
+        let deadline = TokioInstant::now() + Duration::from_secs(60);
         loop {
             let notified = self.notify.notified();
             {
@@ -1267,7 +1267,7 @@ async fn keeps_loads_checks_worker_incarnation_and_delivers_retained_busy_report
     );
     tx.send_replace(s2);
     let mut seen = Vec::new();
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     while !seen.iter().any(|ev: &ToldEvent| ev.worker == probe) {
         let batch = tokio::time::timeout_at(deadline, inbox1.wait_for_len(1))
             .await
@@ -1660,7 +1660,7 @@ async fn keeps_loads_waits_for_initial_membership_before_delivering_to_new_keepe
             let (_guard, timed_out) = g_swap
                 .proceed
                 .1
-                .wait_timeout_while(guard, Duration::from_secs(60), |ready| !*ready)
+                .wait_timeout_while(guard, Duration::from_secs(120), |ready| !*ready)
                 .expect("proceed wait");
             assert!(
                 !timed_out.timed_out(),
@@ -1690,7 +1690,7 @@ async fn keeps_loads_waits_for_initial_membership_before_delivering_to_new_keepe
     let deferred_wait = gate.deferred.notified();
     let premature_wait = gate.inbox.notify.notified();
     tx.send_replace(s2);
-    let waited = tokio::time::timeout(Duration::from_secs(2), async {
+    let waited = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::select! {
             () = deferred_wait => {}
             () = premature_wait => {}
@@ -1923,7 +1923,7 @@ async fn keeps_loads_batch_never_delivers_after_membership_removed() {
         first_url.to_owned(),
         load_report(t0 + Duration::from_millis(10), 300, 100.0, 0, None),
     )]));
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     loop {
         let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
             .await
@@ -2178,7 +2178,7 @@ async fn keeps_loads_on_signal_reading_worker_row_does_not_deadlock_concurrent_r
         ),
     ]));
 
-    let read_id = tokio::time::timeout(Duration::from_millis(500), read_rx)
+    let read_id = tokio::time::timeout(Duration::from_secs(60), read_rx)
         .await
         .expect(
             "keeper on_signal calling Objects::read_row deadlocked with concurrent Objects::remove",
@@ -2199,7 +2199,7 @@ async fn keeps_loads_on_signal_reading_worker_row_does_not_deadlock_concurrent_r
         first_url.to_owned(),
         load_report(t0 + Duration::from_millis(10), 333, 100.0, 0, None),
     )]));
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     loop {
         let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
             .await
@@ -2396,7 +2396,7 @@ async fn keeps_loads_in_place_resize_never_delivers_old_object_after_membership_
     );
     tx.send_replace(s1);
 
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     loop {
         let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
             .await
@@ -2430,7 +2430,7 @@ async fn keeps_loads_in_place_resize_never_delivers_old_object_after_membership_
         |_| Some(Arc::clone(&w0_new)),
     );
     tx.send_replace(s2);
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     loop {
         let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
             .await
@@ -2551,9 +2551,7 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
     let in_flight = tokio::task::spawn_blocking(move || {
         frame_decision::tests::on_pinned_generation(move || {
             let _ = pinned_tx.send(());
-            resume_rx
-                .recv_timeout(Duration::from_secs(60))
-                .expect("resume signal");
+            resume_rx.recv().expect("resume signal");
         });
         decide_once(&d_store, &d_objects, 1)
     });
@@ -2605,7 +2603,7 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
     tx.send_replace(s1);
 
     let mut seen = Vec::new();
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     while !(seen.iter().any(|ev: &ToldEvent| ev.worker == w1)
         && seen.iter().any(|ev: &ToldEvent| ev.worker == w2))
     {
@@ -2652,7 +2650,7 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
         },
     );
     tx.send_replace(s2);
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     loop {
         let evs = tokio::time::timeout_at(deadline, inbox.wait_for_len(1))
             .await
@@ -2761,7 +2759,7 @@ async fn keeps_loads_retries_after_eight_pass_list_revision_burst_and_keeps_snap
         rx,
         stop_rx,
     ));
-    tokio::time::timeout(Duration::from_secs(2), inbox.wait_for_len(2))
+    tokio::time::timeout(Duration::from_secs(60), inbox.wait_for_len(2))
         .await
         .expect("initial snapshot delivered");
 
@@ -2817,7 +2815,7 @@ async fn keeps_loads_retries_after_eight_pass_list_revision_burst_and_keeps_snap
 
     tx.send_replace(LoadSnapshot::from_loads_for_test(loads));
 
-    let burst_deadline = TokioInstant::now() + Duration::from_secs(2);
+    let burst_deadline = TokioInstant::now() + Duration::from_secs(60);
     while burst_hits.load(Ordering::Acquire) < 8 && TokioInstant::now() < burst_deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

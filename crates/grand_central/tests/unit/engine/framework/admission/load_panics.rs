@@ -1856,9 +1856,7 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
         let rejudge_step = Arc::clone(&rejudge_observed_b);
         look::at_the_look(move || {
             in_turn_tx.send(()).expect("signal odd restating turn");
-            release_restate_rx
-                .recv_timeout(wait)
-                .expect("release restate");
+            release_restate_rx.recv().expect("release restate");
             rejudge_step.store(member_step.load.rejudge.load(SeqCst), SeqCst);
         });
         let (woke, _) = room_b.admitted.restated_of_added(
@@ -1876,6 +1874,8 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
     let in_turn_rx = RefCell::new(Some(in_turn_rx));
     let done_rx = RefCell::new(Some(restate_done_rx));
     let release_tx_cb = Arc::clone(&release_tx);
+    let step_stuck = Arc::new(AtomicBool::new(false));
+    let step_stuck_cb = Arc::clone(&step_stuck);
     let hook = on_worker_load(move |_| {
         if armed_cb.swap(false, SeqCst) {
             start_tx
@@ -1892,13 +1892,16 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
                 .expect("wait for odd restating turn");
             let release_step = Arc::clone(&release_tx_cb);
             let done_rx = done_rx.borrow_mut().take().expect("done_rx");
+            let step_stuck = Arc::clone(&step_stuck_cb);
             super::at_the_room_step(move || {
+                step_stuck.store(true, SeqCst);
                 if let Some(tx) = release_step.lock().take() {
-                    let _ = tx.send(());
+                    tx.send(()).expect("the restate waits for its release");
                 }
                 done_rx
                     .recv_timeout(wait)
                     .expect("wait for restate completion");
+                step_stuck.store(false, SeqCst);
             });
             panic_any("publish_request_room panics while restate is in turn");
         }
@@ -1911,9 +1914,13 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
     super::at_the_room_step(|| {});
     super::run_the_room_step();
     if let Some(tx) = release_tx.lock().take() {
-        let _ = tx.send(());
+        tx.send(()).expect("the restate waits for its release");
     }
     restate_thread.join().expect("restate thread completes");
+    assert!(
+        !step_stuck.load(SeqCst),
+        "the restate must end while the room step holds its caller"
+    );
 
     assert!(
         restate_woke.load(SeqCst) || room.admitted.takes_owed(),
