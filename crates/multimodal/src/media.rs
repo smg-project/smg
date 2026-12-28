@@ -1224,13 +1224,13 @@ fn redirect_target(response: &reqwest::Response) -> Option<Result<Url, RefusedRe
     let location = response.headers().get(LOCATION)?;
     let Ok(location) = location.to_str() else {
         return Some(Err(RefusedRedirect {
-            target: String::from_utf8_lossy(location.as_bytes()).into_owned(),
+            target: "<invalid redirect location>".to_string(),
             reason: "the redirect location is not text".to_string(),
         }));
     };
     let Ok(target) = response.url().join(location) else {
         return Some(Err(RefusedRedirect {
-            target: location.to_string(),
+            target: "<invalid redirect location>".to_string(),
             reason: "the redirect location is not a URL".to_string(),
         }));
     };

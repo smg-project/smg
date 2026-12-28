@@ -214,20 +214,23 @@ fn serve_chunked_once(chunks: Vec<Vec<u8>>, content_type: &'static str) -> Strin
     format!("http://127.0.0.1:{port}/media")
 }
 
-fn serve_redirect_once(location: String) -> String {
+fn serve_redirect_bytes_once(location: Vec<u8>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("local addr").port();
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
         common::read_head(&mut stream);
-        let resp = format!(
-            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
-             Connection: close\r\n\r\n"
-        );
-        let _ = stream.write_all(resp.as_bytes());
+        let mut resp = b"HTTP/1.1 302 Found\r\nLocation: ".to_vec();
+        resp.extend_from_slice(&location);
+        resp.extend_from_slice(b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(&resp);
         let _ = stream.flush();
     });
     format!("http://127.0.0.1:{port}/redirect")
+}
+
+fn serve_redirect_once(location: String) -> String {
+    serve_redirect_bytes_once(location.into_bytes())
 }
 
 fn serve_counting_target() -> (u16, Arc<AtomicUsize>) {
@@ -343,6 +346,38 @@ async fn fetch_url_bytes_rejects_credential_bearing_redirects() {
                 && !rendered.contains("topsecret")
                 && !rendered.contains('@'),
             "credentials leaked in error: {rendered}"
+        );
+    }
+    for (label, location, expected_reason) in [
+        (
+            "malformed url with credentials",
+            b"http://alice:topsecret@[invalid]/media".to_vec(),
+            "the redirect location is not a URL",
+        ),
+        (
+            "non-text header with credentials",
+            b"http://alice:topsecret@127.0.0.1/media\xff".to_vec(),
+            "the redirect location is not text",
+        ),
+    ] {
+        let redirect_url = serve_redirect_bytes_once(location);
+        let err = connector
+            .fetch_url_bytes(&redirect_url, Modality::Image, 1024)
+            .await
+            .expect_err("malformed redirect must be refused");
+        match &err {
+            MediaConnectorError::DisallowedRedirect { target, reason, .. } => {
+                assert_eq!(target, "<invalid redirect location>", "{label}");
+                assert_eq!(reason, expected_reason, "{label}");
+            }
+            other => panic!("expected DisallowedRedirect for {label}, got {other:?}"),
+        }
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("alice")
+                && !rendered.contains("topsecret")
+                && !rendered.contains('@'),
+            "credentials leaked in error for {label}: {rendered}"
         );
     }
     assert_eq!(
