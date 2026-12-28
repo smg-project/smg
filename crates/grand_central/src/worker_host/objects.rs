@@ -1191,7 +1191,7 @@ impl<G: Generation> Objects<G> {
             let holds = |tables: &Arc<KvTables>| tables.holds_lane_of(row.id, model, rank);
             tables.as_ref().and_then(holds) == Some(false)
         });
-        let vacated: Vec<_> = moved.map(|row| row.id).chain(replaced.clone()).collect();
+        let vacated: FxHashSet<_> = moved.map(|row| row.id).chain(replaced.clone()).collect();
         let mutations: usize = rows
             .iter()
             .zip(&built)
@@ -1213,7 +1213,7 @@ impl<G: Generation> Objects<G> {
                 self.end(id);
             }
             // Ahead of every row that takes a lane: one that finds its index full is not tried again.
-            for id in vacated {
+            for &id in &vacated {
                 if let Some(tables) = &self.held.write().tables {
                     tables.free_lane(id);
                 }
@@ -1232,7 +1232,7 @@ impl<G: Generation> Objects<G> {
                             }
                         });
                     }
-                } else if self.remade(row) {
+                } else if vacated.contains(&row.id) || self.remade(row) {
                     self.restate(row);
                 }
             }

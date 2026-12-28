@@ -1607,6 +1607,55 @@ fn a_cut_that_builds_a_row_again_keeps_its_lane_and_its_blocks() {
     }
 }
 
+/// [`tabled`], with a standby that judges overload by thresholds of its own.
+fn judging() -> (Replica, Replica, Arc<KvTables>) {
+    let (leader, mut standby, tables) = tabled();
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let objects = Objects::new(Arc::new(WorkerRegistry::new()));
+    let objects = objects.with_kv_tables(Arc::clone(&tables));
+    standby.objects = objects.with_overload_thresholds(defaults);
+    (leader, standby, tables)
+}
+
+/// Has the row serve `model`, as a card refresh does; its record keeps the model it named.
+fn serve(standby: &Replica, id: WorkerId, model: &str) {
+    let object = standby.objects.object_of(id).expect("the row's object");
+    let registry = standby.objects.registry();
+    assert!(registry.refresh_models(&object, vec![ModelCard::new(model)]));
+}
+
+#[test]
+fn a_cut_gives_a_row_that_it_does_not_build_again_the_lane_it_names() {
+    for (way, lay) in LAYS {
+        let (leader, standby, tables) = judging();
+        leader.upsert(WorkerFacts {
+            models: vec!["m".to_owned()],
+            ..asking(A, true)
+        });
+        let cut = leader.objects.checkpoint(&leader.store);
+        let (objects, store) = (&standby.objects, &standby.store);
+        assert!(lay(objects, store, cut.clone()), "{way}");
+        let id = cut.rows[0].id;
+        serve(&standby, id, "late");
+        assert_eq!(objects.state_overload_switch(store, false, &|| true), 1);
+        serve(&standby, id, "m");
+        let lane = |model| tables.holds_lane_of(id, Some(model), 0);
+        assert_eq!(lane("late"), Some(true), "{way}: under the refreshed model");
+        let stood = objects.object_of(id).expect("the row's object");
+
+        assert!(lay(objects, store, cut), "{way}: the same cut");
+        let stands = objects.object_of(id).expect("the row's object");
+        assert!(Arc::ptr_eq(&stood, &stands), "{way}: not built again");
+        assert_eq!(lane("m"), Some(true), "{way}: under the model it names");
+        let heard = stored_chain(&tables, id, 1, &[1]);
+        assert_eq!(heard, BatchOutcome::Applied, "{way}");
+        assert_eq!(tables.indexed_blocks(id, 0), 1, "{way}: the block");
+    }
+}
+
 /// A card refresh and then an overload switch leave a row's lane under a model that its record
 /// does not name.
 #[test]
@@ -1616,16 +1665,9 @@ fn a_cut_frees_a_lane_by_the_model_it_stands_under() {
         models: vec![model.to_owned()],
         ..asking(key, events)
     };
-    let defaults = OverloadThresholds {
-        waiting_requests: Some(8),
-        token_usage: Some(0.8),
-    };
     for (stated, kept) in [("late", true), ("m", false)] {
         for (way, lay) in LAYS {
-            let (leader, mut standby, tables) = tabled();
-            let objects = Objects::new(Arc::new(WorkerRegistry::new()));
-            let objects = objects.with_kv_tables(Arc::clone(&tables));
-            standby.objects = objects.with_overload_thresholds(defaults);
+            let (leader, standby, tables) = judging();
             leader.upsert(served(A, "late", false));
             leader.upsert(served(Z, "m", true));
             let mut cut = leader.objects.checkpoint(&leader.store);
@@ -1635,9 +1677,7 @@ fn a_cut_frees_a_lane_by_the_model_it_stands_under() {
             let (first, moved) = (at(A).expect("a row"), at(Z).expect("a row"));
             let (first_id, id) = (cut.rows[first].id, cut.rows[moved].id);
 
-            let object = objects.object_of(id).expect("the row's object");
-            let registry = objects.registry();
-            assert!(registry.refresh_models(&object, vec![ModelCard::new("late")]));
+            serve(&standby, id, "late");
             assert!(objects.state_overload_switch(store, false, &|| true) > 0);
             let heard = stored_chain(&tables, id, 1, &[1]);
             assert_eq!(heard, BatchOutcome::Applied, "{way}: {stated}");
