@@ -4488,10 +4488,17 @@ mod tests {
     }
 
     fn messages_sse_events(body: &str) -> Vec<Value> {
-        body.lines()
+        let events: Vec<Value> = body
+            .lines()
             .filter_map(|line| line.strip_prefix("data: "))
             .map(|data| serde_json::from_str(data).expect("messages event json"))
-            .collect()
+            .collect();
+        assert_eq!(
+            events.last().and_then(|ev| ev["type"].as_str()),
+            Some("message_stop"),
+            "{body}"
+        );
+        events
     }
 
     fn joined_messages_delta(events: &[Value]) -> String {
@@ -4631,10 +4638,10 @@ mod tests {
                 .await;
         chat_req["stream"] = json!(true);
         let chat_chunks = post_sse(&state, Route::Chat, &chat_req).await;
-        let msg_events = messages_sse_events(
-            &text_of(handle_messages(Arc::clone(&state), Bytes::from(chat_req.to_string())).await)
-                .await,
-        );
+        let msg_stream =
+            handle_messages(Arc::clone(&state), Bytes::from(chat_req.to_string())).await;
+        assert_eq!(msg_stream.status(), StatusCode::OK);
+        let msg_events = messages_sse_events(&text_of(msg_stream).await);
         assert_eq!(chat["object"], "chat.completion", "{chat}");
         assert_eq!(
             chat["choices"],
@@ -4653,6 +4660,15 @@ mod tests {
         );
         assert_eq!(msg["stop_reason"], "max_tokens", "{msg}");
         assert_eq!(msg["usage"]["output_tokens"], 0, "{msg}");
+        let msg_delta = msg_events
+            .iter()
+            .find(|ev| ev["type"] == "message_delta")
+            .expect("message_delta");
+        assert_eq!(msg_delta["usage"]["output_tokens"], 0, "{msg_events:?}");
+        assert_eq!(
+            msg_delta["delta"]["stop_reason"], "max_tokens",
+            "{msg_events:?}"
+        );
         assert_eq!(joined_messages_delta(&msg_events), "");
 
         let mut cmpl_req =
