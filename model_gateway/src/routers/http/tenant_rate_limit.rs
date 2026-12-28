@@ -12,7 +12,7 @@ use openai_protocol::{
     classify::ClassifyRequest,
     common::{GenerationRequest, InputIds},
     completion::{CompletionPrompt, CompletionRequest},
-    decisions::DecisionsRequest,
+    decisions::{DecisionInput, DecisionInputContent, DecisionInputPart, DecisionsRequest},
     embedding::EmbeddingRequest,
     generate::GenerateRequest,
     interactions::InteractionsRequest,
@@ -274,6 +274,28 @@ impl TenantCharge for InteractionsRequest {
     }
 }
 
+/// Counts the whitespace-separated words of a Decisions request's text input
+/// directly from borrowed strings, matching `extract_text_for_routing` without
+/// allocating a concatenated copy or counting routing markers as words.
+fn decisions_routed_words(input: &DecisionInput) -> usize {
+    match input {
+        DecisionInput::Text(text) => word_count(text),
+        DecisionInput::Messages(messages) => messages
+            .iter()
+            .map(|message| match &message.content {
+                DecisionInputContent::Text(text) => word_count(text),
+                DecisionInputContent::Parts(parts) => parts
+                    .iter()
+                    .map(|part| match part {
+                        DecisionInputPart::InputText { text, .. } => word_count(text),
+                        DecisionInputPart::InputImage { .. } => 0,
+                    })
+                    .sum(),
+            })
+            .sum(),
+    }
+}
+
 // Routes that never reserve.
 impl TenantCharge for CountMessageTokensRequest {
     fn estimated_input_tokens(&self, _routing_text: Option<&str>) -> u32 {
@@ -282,7 +304,11 @@ impl TenantCharge for CountMessageTokensRequest {
         )
     }
 }
-impl TenantCharge for DecisionsRequest {}
+impl TenantCharge for DecisionsRequest {
+    fn estimated_input_tokens(&self, _routing_text: Option<&str>) -> u32 {
+        tokens_for_words(decisions_routed_words(&self.input) + self.unrouted_words())
+    }
+}
 impl TenantCharge for SystemOneRequest {}
 impl TenantCharge for RerankRequest {}
 
