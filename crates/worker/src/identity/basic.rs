@@ -453,6 +453,39 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
+    /// Whether this worker's native gRPC Realtime capability serves `model_id`.
+    ///
+    /// When the worker declares model cards, resolution follows `card_by_name` precedence (first
+    /// exact `card.id`, then first matching alias) so a canonical card or earlier alias shadows a
+    /// later alias; `caps.model_id` must match the resolved card's canonical `id`.
+    fn supports_native_realtime_model(&self, model_id: &str) -> bool {
+        let Some(caps) = self.native_realtime_capabilities() else {
+            return false;
+        };
+        if model_id == crate::UNKNOWN_MODEL_ID {
+            return true;
+        }
+        let mut has_cards = false;
+        let mut exact: Option<bool> = None;
+        let mut first_alias: Option<bool> = None;
+        self.any_model(&mut |card| {
+            has_cards = true;
+            if card.id == model_id {
+                exact = Some(card.id == caps.model_id);
+                return true;
+            }
+            if first_alias.is_none() && card.aliases.iter().any(|a| a == model_id) {
+                first_alias = Some(card.id == caps.model_id);
+            }
+            false
+        });
+        if has_cards {
+            exact.or(first_alias).unwrap_or(false)
+        } else {
+            caps.model_id == model_id
+        }
+    }
+
     /// Whether this worker serves Realtime as an HTTP relay or natively over gRPC.
     fn realtime_transport_kind(&self) -> Option<crate::realtime::RealtimeTransportKind> {
         match self.connection_mode() {
@@ -488,6 +521,24 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// vetoes the worker.
     fn is_healthy_and_eligible(&self) -> bool {
         self.is_healthy() && !self.is_overloaded() && self.stall_reason().is_none()
+    }
+
+    /// Whether this worker's published routing state is [`crate::runtime::PublishedRouting::Overloaded`].
+    fn is_published_overloaded(&self) -> bool {
+        !self.is_available()
+            && self.is_healthy()
+            && self.is_overloaded()
+            && self.circuit_breaker_can_execute()
+    }
+
+    /// Whether this worker's published routing state is stalled (`unreachable`/`wedged`, healthy,
+    /// not overloaded, and circuit breaker executable).
+    fn is_published_stalled(&self) -> bool {
+        !self.is_available()
+            && self.is_healthy()
+            && !self.is_overloaded()
+            && self.stall_reason().is_some()
+            && self.circuit_breaker_can_execute()
     }
 
     /// Publish the series this worker carries while it is registered: its health, its HTTP/2 flag
@@ -1428,13 +1479,17 @@ impl BasicWorker {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
         let (status, stall) = (rt.status(), rt.stall_reason());
-        let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
+        let open_until_ms = self.circuit_breaker.load().open_until_ms();
+        let circuit_open = open_until_ms.is_some();
         let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
         let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
-        let (prev, notify) =
-            rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
+        let (prev, notify) = rt.update_published_state_with_breaker(
+            |p| (p != code).then_some(code),
+            Some(ready),
+            open_until_ms,
+        );
         let previous = prev & SERIES_MASK;
         if previous == series {
             return notify;
@@ -2184,6 +2239,15 @@ impl Worker for BasicWorker {
         rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && rt.stall_reason().is_none()
     }
 
+    fn is_published_overloaded(&self) -> bool {
+        use crate::runtime::PublishedRouting;
+        self.runtime.load().published_routing() == PublishedRouting::Overloaded
+    }
+
+    fn is_published_stalled(&self) -> bool {
+        self.runtime.load().is_published_stalled()
+    }
+
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
         self.completion_sink
             .read()
@@ -2301,6 +2365,34 @@ impl Worker for BasicWorker {
             return card_by_name(&active.models, &active.index, model_id).is_some();
         }
         self.metadata.supports_model(model_id)
+    }
+
+    fn supports_native_realtime_model(&self, model_id: &str) -> bool {
+        let Some(caps) = self.native_realtime_capabilities() else {
+            return false;
+        };
+        if model_id == crate::UNKNOWN_MODEL_ID {
+            return true;
+        }
+        let active = self.card_index.active.load();
+        if !active.models.is_wildcard() {
+            return card_by_name(&active.models, &active.index, model_id)
+                .is_some_and(|card| card.id == caps.model_id);
+        }
+        let cards = self.metadata.spec.models.all();
+        if cards.is_empty() {
+            caps.model_id == model_id
+        } else {
+            cards
+                .iter()
+                .find(|card| card.id == model_id)
+                .or_else(|| {
+                    cards
+                        .iter()
+                        .find(|card| card.aliases.iter().any(|a| a == model_id))
+                })
+                .is_some_and(|card| card.id == caps.model_id)
+        }
     }
 
     fn canonical_model_id(&self, model_id: &str) -> Option<String> {

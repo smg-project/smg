@@ -24,7 +24,8 @@ use uuid::Uuid;
 pub use self::{
     alias_claims::PublishedModelAlias,
     snapshot::{
-        url_fingerprint, InferencePoolCounts, PoolMemberIndex, RoutingPool, RoutingSnapshot,
+        url_fingerprint, InferencePoolCounts, NativeRealtimeView, NativeRealtimeWorkerFacts,
+        PoolMemberIndex, RealtimePoolSummary, RoutingPool, RoutingSnapshot,
     },
 };
 use self::{
@@ -157,6 +158,13 @@ pub struct WorkerDescriptor {
     pub status: WorkerStatus,
     pub disable_health_check: bool,
     pub check_interval_secs: u64,
+}
+
+/// Weakly registered observer notified during model and fleet generation publication (before the
+/// new generation becomes visible in `model_index` or `global_routing_snapshot`, and with `None`
+/// when a model is emptied or removed). Implementations must not call back into the registry.
+pub trait GenerationObserver<G>: std::fmt::Debug + Send + Sync + 'static {
+    fn on_generation(&self, model_id: &str, generation: Option<&Arc<G>>);
 }
 
 /// A superseded value can fall during a registry write: its destructor must take no registry lock
@@ -814,6 +822,10 @@ pub struct WorkerRegistry<G> {
 
     connect_signal_home: Notify,
 
+    has_generation_observers: AtomicBool,
+
+    generation_observers: parking_lot::Mutex<Vec<Weak<dyn GenerationObserver<G>>>>,
+
     engine_connector: Option<Arc<dyn EngineConnector>>,
 }
 
@@ -887,7 +899,48 @@ impl<G: Generation> WorkerRegistry<G> {
             connect_signal_tx,
             connect_signal_rx: parking_lot::Mutex::new(Some(connect_signal_rx)),
             connect_signal_home: Notify::new(),
+            has_generation_observers: AtomicBool::new(false),
+            generation_observers: parking_lot::Mutex::new(Vec::new()),
             engine_connector: None,
+        }
+    }
+
+    /// Register a weak observer invoked during model and fleet generation publication, and
+    /// immediately replay the currently published model and fleet generations into `observer`.
+    pub fn register_generation_observer(&self, observer: &Arc<dyn GenerationObserver<G>>) {
+        {
+            let mut observers = self.generation_observers.lock();
+            observers.retain(|weak| weak.strong_count() > 0);
+            observers.push(Arc::downgrade(observer));
+            self.has_generation_observers.store(true, Ordering::Release);
+        }
+        // Hold `global_routing_update` (top of the registry lock hierarchy) so staged batch
+        // inserts and fleet swaps cannot interleave ahead of this initial replay.
+        let _update = self.global_routing_update.lock();
+        for entry in self.model_index.iter() {
+            if !entry.value().members().is_empty() {
+                observer.on_generation(entry.key(), Some(entry.value()));
+            }
+        }
+        let fleet = self.global_routing_snapshot.load_full();
+        observer.on_generation(UNKNOWN_MODEL_ID, Some(&fleet));
+    }
+
+    fn notify_generation(&self, model_id: &str, generation: Option<&Arc<G>>) {
+        if !self.has_generation_observers.load(Ordering::Acquire) {
+            return;
+        }
+        let mut observers = self.generation_observers.lock();
+        observers.retain(|weak| {
+            let Some(observer) = weak.upgrade() else {
+                return false;
+            };
+            observer.on_generation(model_id, generation);
+            true
+        });
+        if observers.is_empty() {
+            self.has_generation_observers
+                .store(false, Ordering::Release);
         }
     }
 
@@ -2662,7 +2715,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut previous = Vec::with_capacity(holding.len());
         for model_id in &holding {
             if let Some(mut entry) = self.model_index.get_mut(model_id) {
-                previous.push(Self::published_again(model_id, &mut entry));
+                previous.push(self.published_again(model_id, &mut entry));
             }
         }
         drop(previous);
@@ -2693,6 +2746,7 @@ impl<G: Generation> WorkerRegistry<G> {
         for mut entry in self.model_index.iter_mut() {
             let next = entry.again_model(entry.key());
             let next = Arc::new(next.unwrap_or_else(|| entry.again()));
+            self.notify_generation(entry.key(), Some(&next));
             previous.push(std::mem::replace(&mut *entry, next));
         }
         drop(previous);
@@ -2703,9 +2757,11 @@ impl<G: Generation> WorkerRegistry<G> {
         Arc::new(G::of_model(model_id, &members).unwrap_or_else(|| G::of(members)))
     }
 
-    fn published_again(model_id: &str, entry: &mut Arc<G>) -> Arc<G> {
+    fn published_again(&self, model_id: &str, entry: &mut Arc<G>) -> Arc<G> {
         let members = Arc::clone(entry.members());
-        std::mem::replace(entry, Self::model_value(model_id, members))
+        let next = Self::model_value(model_id, members);
+        self.notify_generation(model_id, (!next.members().is_empty()).then_some(&next));
+        std::mem::replace(entry, next)
     }
 
     fn indexed_under(&self, worker: &Arc<dyn Worker>) -> Vec<String> {
@@ -3223,6 +3279,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 if existing.members().is_empty() {
                     self.indexed_models.fetch_add(1, Ordering::Relaxed);
                 }
+                self.notify_generation(model_id, Some(&next));
                 previous = Some(std::mem::replace(existing, next));
             })
             .or_insert_with(|| {
@@ -3234,6 +3291,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 let first = Self::model_value(model_id, Arc::from([Arc::clone(&worker)]));
                 self.record_group_index_add(model_id, &worker, &[]);
                 self.indexed_models.fetch_add(1, Ordering::Relaxed);
+                self.notify_generation(model_id, Some(&first));
                 first
             });
         drop(previous);
@@ -3589,6 +3647,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut previous = Vec::with_capacity(built_models.len() + emptied_models.len());
         let mut deferred_models: FxHashMap<String, Arc<G>> = FxHashMap::default();
         let mut install_model = |model_id: String, next: Arc<G>| {
+            self.notify_generation(&model_id, (!next.members().is_empty()).then_some(&next));
             let prev = self.model_index.insert(model_id.clone(), Arc::clone(&next));
             let old_members = prev.as_ref().map_or(&[][..], |g| g.members());
             if old_members.is_empty() {
@@ -3694,6 +3753,7 @@ impl<G: Generation> WorkerRegistry<G> {
         }
         for model_id in emptied_models {
             if let Some((_, old)) = self.model_index.remove(&model_id) {
+                self.notify_generation(&model_id, None);
                 if !old.members().is_empty() {
                     self.indexed_models.fetch_sub(1, Ordering::Relaxed);
                 }
@@ -3827,7 +3887,9 @@ impl<G: Generation> WorkerRegistry<G> {
                 .again_fleet(|| self.active_aliases(&update))
                 .unwrap_or_else(|| current.again())
         };
-        let previous = self.global_routing_snapshot.swap(Arc::new(next));
+        let next = Arc::new(next);
+        self.notify_generation(UNKNOWN_MODEL_ID, Some(&next));
+        let previous = self.global_routing_snapshot.swap(next);
         #[cfg(any(test, feature = "test-util"))]
         {
             update.builds += 1;
@@ -3854,7 +3916,9 @@ impl<G: Generation> WorkerRegistry<G> {
             Some(generation) => generation,
             None => G::of(members),
         };
-        let previous = self.global_routing_snapshot.swap(Arc::new(next));
+        let next = Arc::new(next);
+        self.notify_generation(UNKNOWN_MODEL_ID, Some(&next));
+        let previous = self.global_routing_snapshot.swap(next);
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
@@ -4106,6 +4170,7 @@ impl<G: Generation> WorkerRegistry<G> {
             if removed_count > 0 {
                 self.record_group_index_remove(model_id, worker, removed_count);
             }
+            self.notify_generation(model_id, (!is_empty).then_some(&next));
             let replaced = std::mem::replace(&mut *entry, next);
             if is_empty {
                 if !replaced.members().is_empty() {

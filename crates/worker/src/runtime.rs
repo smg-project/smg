@@ -3,7 +3,7 @@
 use std::{
     any::Any,
     cell::RefCell,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     marker::PhantomData,
     sync::{
@@ -15,7 +15,7 @@ use std::{
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{Mutex, MutexGuard};
-use tokio::sync::Notify;
+use tokio::{runtime::Handle, sync::Notify};
 
 /// Called lock-free, outside any `WorkerRuntime` mutex, immediately after the atomic load counter
 /// update.
@@ -293,19 +293,37 @@ pub enum PublishedRouting {
     Other = 3,
 }
 
-const SUMMARY_BUCKETS: usize = 6;
+const SUMMARY_BUCKETS: usize = 7;
 const AVAILABLE_BUCKET: usize = classify_summary_bucket(AVAILABLE_CODE) as usize;
+const OVERLOADED_BUCKET: usize = classify_summary_bucket(OVERLOADED_CODE) as usize;
+const OVER_OPEN_BUCKET: usize =
+    classify_summary_bucket(OVERLOADED_CODE | BREAKER_OPEN_BIT) as usize;
+const STALLED_BUCKET: usize = classify_summary_bucket(UNREACHABLE_CODE) as usize;
+const BREAKER_OPEN_BUCKET: usize =
+    classify_summary_bucket(CIRCUIT_OPEN_SERIES | BREAKER_OPEN_BIT) as usize;
+const OTHER_BUCKET: usize = SUMMARY_BUCKETS - 1;
+
+#[inline]
+const fn is_ready_breaker_open_bucket(bucket: u8) -> bool {
+    bucket as usize == OVER_OPEN_BUCKET || bucket as usize == BREAKER_OPEN_BUCKET
+}
 
 #[inline]
 const fn classify_summary_bucket(code: u8) -> u8 {
     match code {
         AVAILABLE_CODE => 0,
         OVERLOADED_CODE => 1,
-        c if c & STALE_BIT != 0 => 5,
+        c if c & STALE_BIT != 0 => 6,
         c if matches!(c & SERIES_MASK, PENDING_CODE..=DRAINING_CODE) => 2,
         c if c == (OVERLOADED_CODE | BREAKER_OPEN_BIT) => 3,
         UNREACHABLE_CODE | WEDGED_CODE => 4,
-        _ => 5,
+        c if c == (CIRCUIT_OPEN_SERIES | BREAKER_OPEN_BIT)
+            || c == (UNREACHABLE_CODE | BREAKER_OPEN_BIT)
+            || c == (WEDGED_CODE | BREAKER_OPEN_BIT) =>
+        {
+            5
+        }
+        _ => 6,
     }
 }
 
@@ -324,23 +342,52 @@ const fn classify_published_state(code: u8) -> PublishedRouting {
     }
 }
 
+/// Maximum expired open-breaker members probed synchronously in one request-path call.
+pub const MAX_SYNC_BREAKER_PROBES: usize = 8;
+const DRAIN_BATCH_BREAKER_PROBES: usize = 16;
+
+/// Outcome of a bounded synchronous probe of due open-breaker members.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BreakerProbeOutcome {
+    /// No tracked ready open-breaker member was due for probing.
+    NoneDue,
+    /// Probed within the requested budget and no due members remain.
+    Drained,
+    /// Bounded work ran (or another caller holds the probe lock) and remaining due members are
+    /// draining asynchronously or concurrently.
+    InProgress,
+    /// The summary cannot probe due members or schedule an asynchronous drain.
+    Unprobeable,
+}
+
+/// Probe readiness of tracked ready open-breaker members in a [`PoolRoutingSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BreakerProbe {
+    None,
+    Due,
+    In(Duration),
+}
+
 /// Coherent snapshot of one pool's published routing-state counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolRoutingSnapshot {
     len: usize,
     counts: [usize; SUMMARY_BUCKETS],
+    breaker_open_until_ms: u64,
 }
 
 impl PoolRoutingSnapshot {
     /// Number of pool members in `state` at the snapshot instant.
     #[inline]
     pub const fn count(self, state: PublishedRouting) -> usize {
-        let [avail, over, not_ready, over_open, stalled, other] = self.counts;
+        let [avail, over, not_ready, over_open, stalled, breaker_open, other] = self.counts;
         match state {
             PublishedRouting::Available => avail,
             PublishedRouting::Overloaded => over,
             PublishedRouting::Unavailable => not_ready + over_open,
-            PublishedRouting::Other => stalled + other,
+            PublishedRouting::Other => stalled + breaker_open + other,
         }
     }
 
@@ -356,13 +403,77 @@ impl PoolRoutingSnapshot {
         self.count(PublishedRouting::Available) > 0
     }
 
+    /// Number of pool members in a stalled (`unreachable`/`wedged`) state whose liveness veto Grand
+    /// Central may lift as a last resort.
+    #[inline]
+    #[must_use]
+    pub const fn stalled(self) -> usize {
+        self.counts[STALLED_BUCKET]
+    }
+
+    /// Whether any member is in a stale/unpublished state or has a non-overloaded open breaker
+    /// whose probe deadline has elapsed (or is untracked).
+    #[inline]
+    #[must_use]
+    pub fn has_indeterminate(self) -> bool {
+        self.counts[OTHER_BUCKET] != 0
+            || (self.counts[BREAKER_OPEN_BUCKET] != 0
+                && super::health::circuit_breaker::now_ms() >= self.breaker_open_until_ms)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_untracked_indeterminate(self) -> bool {
+        self.counts[OTHER_BUCKET] != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_breaker_open(self) -> bool {
+        (self.counts[OVER_OPEN_BUCKET] | self.counts[BREAKER_OPEN_BUCKET]) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_due_breaker_probe(self) -> bool {
+        matches!(self.breaker_probe_status(), BreakerProbe::Due)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn breaker_probe_status(self) -> BreakerProbe {
+        if self.counts[OVER_OPEN_BUCKET] | self.counts[BREAKER_OPEN_BUCKET] == 0 {
+            return BreakerProbe::None;
+        }
+        match self
+            .breaker_open_until_ms
+            .checked_sub(super::health::circuit_breaker::now_ms())
+            .filter(|&ms| ms > 0)
+        {
+            Some(ms) => BreakerProbe::In(Duration::from_millis(ms)),
+            None => BreakerProbe::Due,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn breaker_probe_in(self) -> Option<Duration> {
+        match self.breaker_probe_status() {
+            BreakerProbe::In(wait) => Some(wait),
+            _ => None,
+        }
+    }
+
     /// Definite O(1) availability verdict, or `None` when an open-breaker or stale member needs a live check.
     #[inline]
     pub const fn has_available(self) -> Option<bool> {
-        match self.counts {
-            [avail, ..] if avail != 0 => Some(true),
-            [.., 0] => Some(false),
-            _ => None,
+        let [avail, .., breaker_open, other] = self.counts;
+        if avail != 0 {
+            Some(true)
+        } else if breaker_open | other == 0 {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -378,7 +489,8 @@ impl PoolRoutingSnapshot {
     /// Definite O(1) verdict for `selection_overloaded`, or `None` when an open-breaker or stale member needs a live check.
     #[inline]
     pub const fn selection_overloaded(self, saturated_by_policy: bool) -> Option<bool> {
-        let [avail, over, _, over_open, stalled, other] = self.counts;
+        let [avail, over, _, over_open, stalled, breaker_open, other_raw] = self.counts;
+        let other = breaker_open + other_raw;
         if self.len == 0 {
             return Some(false);
         }
@@ -446,6 +558,188 @@ impl DecodeMembers {
     }
 }
 
+/// Coherent snapshot of an [`AvailableAggregate`], paired with its release and mutation stamps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GatedCounts {
+    pub available: usize,
+    pub overloaded: usize,
+    pub stalled: usize,
+    pub release_seq: u64,
+    pub seq: u64,
+}
+
+/// Weak observer woken whenever a gated [`PoolRoutingSummary`] member enters `Available`, becomes
+/// routable via `Overloaded` or liftable `stalled`, or switches between `Overloaded` and `stalled`.
+pub trait AvailableWaker: fmt::Debug + Send + Sync + 'static {
+    fn wake_available(&self);
+}
+
+#[inline]
+fn add_signed_count(slot: &AtomicUsize, delta: isize) {
+    if delta > 0 {
+        slot.fetch_add(delta.unsigned_abs(), Ordering::Relaxed);
+    } else if delta < 0 {
+        slot.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+    }
+}
+
+/// Coherent aggregate of `Available`, `Overloaded`, and stalled counts across a dynamic subset of
+/// gated [`PoolRoutingSummary`] instances, guarded by a sequence stamp for lock-free O(1) reads.
+#[derive(Debug, Default)]
+pub struct AvailableAggregate {
+    available: AtomicUsize,
+    overloaded: AtomicUsize,
+    stalled: AtomicUsize,
+    pending: AtomicUsize,
+    release_seq: AtomicU64,
+    seq: AtomicU64,
+}
+
+impl AvailableAggregate {
+    #[inline]
+    fn begin_write(&self) {
+        self.seq.fetch_add(EPOCH_STEP + 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+    }
+
+    #[inline]
+    fn end_write(&self) {
+        self.seq.fetch_sub(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn apply_deltas(&self, d_avail: isize, d_over: isize, d_stalled: isize) {
+        if d_avail == 0 && d_over == 0 && d_stalled == 0 {
+            return;
+        }
+        self.begin_write();
+        add_signed_count(&self.available, d_avail);
+        add_signed_count(&self.overloaded, d_over);
+        add_signed_count(&self.stalled, d_stalled);
+        self.end_write();
+    }
+
+    #[inline]
+    fn finish_pending(&self) {
+        self.begin_write();
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+        self.end_write();
+    }
+
+    /// Read the aggregate counts paired with quiescent release and sequence stamps, or `None`
+    /// while any gated summary is still attaching or a writer is in flight.
+    #[inline]
+    #[must_use]
+    pub fn try_read_with_sequence(&self) -> Option<GatedCounts> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq & IN_FLIGHT_MASK != 0 || self.pending.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        let available = self.available.load(Ordering::Relaxed);
+        let overloaded = self.overloaded.load(Ordering::Relaxed);
+        let stalled = self.stalled.load(Ordering::Relaxed);
+        let release_seq = self.release_seq.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        (self.seq.load(Ordering::Relaxed) == seq).then_some(GatedCounts {
+            available,
+            overloaded,
+            stalled,
+            release_seq,
+            seq,
+        })
+    }
+
+    /// Whether `seq` still matches with no update started or completed since the read.
+    #[inline]
+    #[must_use]
+    pub fn sequence_unchanged(&self, seq: u64) -> bool {
+        fence(Ordering::Acquire);
+        self.seq.load(Ordering::Relaxed) == seq
+    }
+}
+
+#[derive(Debug)]
+struct GateEntry {
+    agg: Weak<AvailableAggregate>,
+    owner: u64,
+    counted_pending: bool,
+}
+
+type OpenBreakerEntry = (u64, Option<Weak<dyn Worker>>);
+
+struct SummaryGates {
+    ready: bool,
+    // Signed while pre-`finish_initial` notifications can briefly decrement before initial credit.
+    avail: isize,
+    overloaded: isize,
+    stalled: isize,
+    // Sorted `(rt_addr, weak_worker)` populated by `from_workers_gated` for due-only probing.
+    members: Box<[(usize, Weak<dyn Worker>)]>,
+    open_breakers: BTreeSet<(u64, usize)>,
+    open_breaker_by_rt: BTreeMap<usize, OpenBreakerEntry>,
+    // Runtimes cleared out of a ready open-breaker bucket before `finish_initial` ran.
+    closed_before_init: Vec<usize>,
+    entries: Vec<GateEntry>,
+    wakers: Vec<Weak<dyn AvailableWaker>>,
+}
+
+impl SummaryGates {
+    fn find_member(&self, rt_addr: usize) -> Option<Weak<dyn Worker>> {
+        self.members
+            .binary_search_by_key(&rt_addr, |&(addr, _)| addr)
+            .ok()
+            .map(|idx| Weak::clone(&self.members[idx].1))
+    }
+}
+
+struct DrainScheduleGuard {
+    summary: Weak<PoolRoutingSummary>,
+    armed: bool,
+}
+
+impl DrainScheduleGuard {
+    fn armed(summary: Weak<PoolRoutingSummary>) -> Self {
+        Self {
+            summary,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn rearm(&mut self) {
+        self.armed = true;
+    }
+}
+
+impl Drop for DrainScheduleGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(summary) = self.summary.upgrade() {
+            if let Some(gated) = &summary.gates {
+                gated.drain_scheduled.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+struct GatedSummary {
+    // Ordered strictly outside `WorkerRuntime::publish_lock -> routing_summaries -> gates`.
+    probe_lock: Mutex<()>,
+    drain_scheduled: AtomicBool,
+    gates: Mutex<SummaryGates>,
+}
+
+impl fmt::Debug for GatedSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatedSummary").finish_non_exhaustive()
+    }
+}
+
 /// Writers run three passes, each over every live summary attached to the runtime: add
 /// `EPOCH_STEP + 1` to `seq` (then one fence(Release) and the store of `published_state`);
 /// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
@@ -455,20 +749,61 @@ impl DecodeMembers {
 pub struct PoolRoutingSummary {
     len: usize,
     counts: [AtomicUsize; SUMMARY_BUCKETS],
+    next_breaker_probe_ms: AtomicU64,
     seq: AtomicU64,
     pending_init: AtomicUsize,
     decode_members: DecodeMembers,
+    gates: Option<Box<GatedSummary>>,
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(len: usize, decode_members: DecodeMembers) -> Arc<Self> {
+    fn new_empty(
+        len: usize,
+        decode_members: DecodeMembers,
+        gated: bool,
+        members: Box<[(usize, Weak<dyn Worker>)]>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
+            next_breaker_probe_ms: AtomicU64::new(if gated { u64::MAX } else { 0 }),
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
             decode_members,
+            gates: gated.then(|| {
+                Box::new(GatedSummary {
+                    probe_lock: Mutex::new(()),
+                    drain_scheduled: AtomicBool::new(false),
+                    gates: Mutex::new(SummaryGates {
+                        ready: len == 0,
+                        avail: 0,
+                        overloaded: 0,
+                        stalled: 0,
+                        members,
+                        open_breakers: BTreeSet::new(),
+                        open_breaker_by_rt: BTreeMap::new(),
+                        closed_before_init: Vec::new(),
+                        entries: Vec::new(),
+                        wakers: Vec::new(),
+                    }),
+                })
+            }),
         })
+    }
+
+    fn collect_live_wakers(gates: &mut SummaryGates) -> Vec<Arc<dyn AvailableWaker>> {
+        if gates.wakers.is_empty() {
+            return Vec::new();
+        }
+        let mut live = Vec::with_capacity(gates.wakers.len());
+        gates.wakers.retain(|weak| {
+            let Some(waker) = weak.upgrade() else {
+                return false;
+            };
+            live.push(waker);
+            true
+        });
+        live
     }
 
     /// Precomputed membership signature over the worker handle incarnations in this published pool,
@@ -478,18 +813,421 @@ impl PoolRoutingSummary {
         self.decode_members
     }
 
+    #[cold]
+    #[inline(never)]
+    fn adjust_gated_counts(&self, d_avail: isize, d_over: isize, d_stalled: isize, wake: bool) {
+        let Some(gated) = &self.gates else {
+            return;
+        };
+        let to_wake = {
+            let mut gates = gated.gates.lock();
+            gates.avail += d_avail;
+            gates.overloaded += d_over;
+            gates.stalled += d_stalled;
+            gates.entries.retain(|entry| {
+                let Some(agg) = entry.agg.upgrade() else {
+                    return false;
+                };
+                agg.apply_deltas(d_avail, d_over, d_stalled);
+                true
+            });
+            if wake {
+                Self::collect_live_wakers(&mut gates)
+            } else {
+                Vec::new()
+            }
+        };
+        for waker in to_wake {
+            waker.wake_available();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_breaker_gate(
+        &self,
+        rt_addr: usize,
+        open_until_ms: Option<u64>,
+        wake_on_earlier: bool,
+    ) -> Vec<Arc<dyn AvailableWaker>> {
+        let Some(gated) = &self.gates else {
+            return Vec::new();
+        };
+        let mut gates = gated.gates.lock();
+        if let Some((prev, _)) = gates.open_breaker_by_rt.remove(&rt_addr) {
+            gates.open_breakers.remove(&(prev, rt_addr));
+        }
+        if !gates.ready {
+            if let Some(pos) = gates
+                .closed_before_init
+                .iter()
+                .position(|&addr| addr == rt_addr)
+            {
+                gates.closed_before_init.swap_remove(pos);
+            }
+        }
+        match open_until_ms {
+            Some(until) => {
+                let weak = gates.find_member(rt_addr);
+                gates.open_breaker_by_rt.insert(rt_addr, (until, weak));
+                gates.open_breakers.insert((until, rt_addr));
+            }
+            None if !gates.ready => {
+                gates.closed_before_init.push(rt_addr);
+            }
+            None => {}
+        }
+        let prev_min = self.next_breaker_probe_ms.load(Ordering::Relaxed);
+        let new_min = gates.open_breakers.first().map_or(u64::MAX, |&(ms, _)| ms);
+        let stored = if gates.ready {
+            new_min
+        } else {
+            new_min.min(prev_min)
+        };
+        self.next_breaker_probe_ms.store(stored, Ordering::Release);
+        if wake_on_earlier && stored < prev_min {
+            Self::collect_live_wakers(&mut gates)
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_initial_breakers(&self, initial_breakers: &[(usize, u64)]) {
+        let Some(gated) = &self.gates else {
+            return;
+        };
+        let mut gates = gated.gates.lock();
+        for &(rt_addr, until) in initial_breakers {
+            if gates.open_breaker_by_rt.contains_key(&rt_addr)
+                || gates.closed_before_init.contains(&rt_addr)
+            {
+                continue;
+            }
+            let weak = gates.find_member(rt_addr);
+            gates.open_breaker_by_rt.insert(rt_addr, (until, weak));
+            gates.open_breakers.insert((until, rt_addr));
+        }
+        let new_min = gates.open_breakers.first().map_or(u64::MAX, |&(ms, _)| ms);
+        let prev_min = self.next_breaker_probe_ms.load(Ordering::Relaxed);
+        self.next_breaker_probe_ms.store(
+            if gates.ready {
+                new_min
+            } else {
+                new_min.min(prev_min)
+            },
+            Ordering::Release,
+        );
+    }
+
+    fn wake_available_wakers(&self) {
+        let Some(gated) = &self.gates else {
+            return;
+        };
+        let to_wake = {
+            let mut gates = gated.gates.lock();
+            Self::collect_live_wakers(&mut gates)
+        };
+        for waker in to_wake {
+            waker.wake_available();
+        }
+    }
+
+    /// Whether a bounded due-breaker probe or asynchronous drain task is currently active.
+    #[inline]
+    #[must_use]
+    pub fn is_breaker_probe_in_progress(&self) -> bool {
+        self.gates.as_ref().is_some_and(|gated| {
+            gated.drain_scheduled.load(Ordering::Acquire) || gated.probe_lock.is_locked()
+        })
+    }
+
+    fn probe_due_batch(
+        &self,
+        gated: &GatedSummary,
+        limit: usize,
+        now: u64,
+        mut transitioned: Option<&mut Vec<Arc<dyn Worker>>>,
+    ) -> Option<bool> {
+        let mut out = {
+            let mut gates = gated.gates.lock();
+            if self.len > 0 && gates.members.is_empty() {
+                return None;
+            }
+            let cap = limit.min(gates.open_breakers.len());
+            let mut out: Vec<(u64, usize, Weak<dyn Worker>)> = Vec::with_capacity(cap);
+            let mut dead = Vec::new();
+            for &(until, rt_addr) in gates.open_breakers.iter().take(limit) {
+                if until > now {
+                    break;
+                }
+                match gates
+                    .open_breaker_by_rt
+                    .get(&rt_addr)
+                    .and_then(|(_, weak)| weak.as_ref())
+                {
+                    Some(weak) => out.push((until, rt_addr, Weak::clone(weak))),
+                    None => dead.push((until, rt_addr)),
+                }
+            }
+            for (until, rt_addr) in dead {
+                gates.open_breakers.remove(&(until, rt_addr));
+                gates.open_breaker_by_rt.remove(&rt_addr);
+            }
+            if out.is_empty() {
+                if gates.ready {
+                    let new_min = gates.open_breakers.first().map_or(u64::MAX, |&(ms, _)| ms);
+                    self.next_breaker_probe_ms.store(new_min, Ordering::Release);
+                }
+                return Some(
+                    gates
+                        .open_breakers
+                        .first()
+                        .is_some_and(|&(ms, _)| ms <= now),
+                );
+            }
+            out
+        };
+        struct ProbeResult {
+            until: u64,
+            rt_addr: usize,
+            alive: bool,
+            moved: bool,
+            worker: Option<Arc<dyn Worker>>,
+        }
+        let track = transitioned.is_some();
+        let mut results = Vec::with_capacity(out.len());
+        for (until, rt_addr, weak) in out.drain(..) {
+            let (alive, moved, worker) = match weak.upgrade() {
+                Some(worker) => {
+                    let moved = worker.circuit_breaker_can_execute();
+                    (true, moved, track.then_some(worker))
+                }
+                None => (false, false, None),
+            };
+            results.push(ProbeResult {
+                until,
+                rt_addr,
+                alive,
+                moved,
+                worker,
+            });
+        }
+        let still_due = {
+            let mut gates = gated.gates.lock();
+            for result in &mut results {
+                let until = result.until;
+                let rt_addr = result.rt_addr;
+                let unchanged = gates
+                    .open_breaker_by_rt
+                    .get(&rt_addr)
+                    .is_some_and(|&(cur, _)| cur == until);
+                if let Some(out) = transitioned.as_deref_mut() {
+                    if !unchanged || result.moved {
+                        if let Some(worker) = result.worker.take() {
+                            out.push(worker);
+                        }
+                    }
+                }
+                if !unchanged {
+                    continue;
+                }
+                if !result.alive {
+                    gates.open_breakers.remove(&(until, rt_addr));
+                    gates.open_breaker_by_rt.remove(&rt_addr);
+                    if !gates.ready && !gates.closed_before_init.contains(&rt_addr) {
+                        gates.closed_before_init.push(rt_addr);
+                    }
+                    continue;
+                }
+                let bumped = now.saturating_add(1).max(until);
+                if bumped > until {
+                    gates.open_breakers.remove(&(until, rt_addr));
+                    if let Some(entry) = gates.open_breaker_by_rt.get_mut(&rt_addr) {
+                        entry.0 = bumped;
+                    }
+                    gates.open_breakers.insert((bumped, rt_addr));
+                }
+            }
+            if gates.ready {
+                let new_min = gates.open_breakers.first().map_or(u64::MAX, |&(ms, _)| ms);
+                self.next_breaker_probe_ms.store(new_min, Ordering::Release);
+            }
+            gates
+                .open_breakers
+                .first()
+                .is_some_and(|&(ms, _)| ms <= now)
+        };
+        drop(results);
+        Some(still_due)
+    }
+
+    fn schedule_breaker_drain(self: &Arc<Self>, gated: &GatedSummary) -> bool {
+        if gated.drain_scheduled.load(Ordering::Acquire) {
+            return true;
+        }
+        let Ok(handle) = Handle::try_current() else {
+            return false;
+        };
+        if gated
+            .drain_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return true;
+        }
+        let weak = Arc::downgrade(self);
+        let mut clear = DrainScheduleGuard::armed(Weak::clone(&weak));
+        // Best-effort batched breaker recovery: exits once due entries drain or the summary drops,
+        // and may terminate safely on runtime shutdown.
+        handle.spawn(async move {
+            let mut ran_batch = false;
+            while let Some(summary) = weak.upgrade() {
+                let Some(gated) = &summary.gates else {
+                    break;
+                };
+                let min_ms = summary.next_breaker_probe_ms.load(Ordering::Acquire);
+                if min_ms == u64::MAX || super::health::circuit_breaker::now_ms() < min_ms {
+                    clear.disarm();
+                    gated.drain_scheduled.store(false, Ordering::Release);
+                    let recheck = summary.next_breaker_probe_ms.load(Ordering::Acquire);
+                    if recheck != u64::MAX
+                        && super::health::circuit_breaker::now_ms() >= recheck
+                        && gated
+                            .drain_scheduled
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        clear.rearm();
+                        continue;
+                    }
+                    if ran_batch {
+                        summary.wake_available_wakers();
+                    }
+                    break;
+                }
+                let still_due = {
+                    let _probe = gated.probe_lock.lock();
+                    let now = super::health::circuit_breaker::now_ms();
+                    summary.probe_due_batch(gated, DRAIN_BATCH_BREAKER_PROBES, now, None)
+                };
+                ran_batch = true;
+                match still_due {
+                    Some(true) => tokio::task::yield_now().await,
+                    Some(false) => continue,
+                    None => break,
+                }
+            }
+        });
+        true
+    }
+
+    /// Probes at most `max_probes` due open-breaker members without blocking on `probe_lock` or
+    /// scanning non-due members, scheduling a single batched task for any remainder.
+    #[cold]
+    #[inline(never)]
+    pub fn probe_due_breakers(self: &Arc<Self>, max_probes: usize) -> BreakerProbeOutcome {
+        self.probe_due_breakers_inner(max_probes, None)
+    }
+
+    /// Like [`Self::probe_due_breakers`], appending up to `max_probes` synchronously probed workers
+    /// whose circuit breaker opened for execution or changed its tracked probe deadline.
+    #[cold]
+    #[inline(never)]
+    pub fn probe_due_breakers_reporting(
+        self: &Arc<Self>,
+        max_probes: usize,
+        transitioned: &mut Vec<Arc<dyn Worker>>,
+    ) -> BreakerProbeOutcome {
+        self.probe_due_breakers_inner(max_probes, Some(transitioned))
+    }
+
+    fn probe_due_breakers_inner(
+        self: &Arc<Self>,
+        max_probes: usize,
+        transitioned: Option<&mut Vec<Arc<dyn Worker>>>,
+    ) -> BreakerProbeOutcome {
+        let Some(gated) = &self.gates else {
+            return BreakerProbeOutcome::Unprobeable;
+        };
+        let min_ms = self.next_breaker_probe_ms.load(Ordering::Acquire);
+        if min_ms == u64::MAX {
+            return BreakerProbeOutcome::NoneDue;
+        }
+        let now = super::health::circuit_breaker::now_ms();
+        if now < min_ms {
+            return BreakerProbeOutcome::NoneDue;
+        }
+        // Let the scheduled drain task own remaining batches instead of taking synchronous probes
+        // between yields on a single-threaded runtime.
+        if gated.drain_scheduled.load(Ordering::Acquire) {
+            return BreakerProbeOutcome::InProgress;
+        }
+        let Some(probe) = gated.probe_lock.try_lock() else {
+            let _ = self.schedule_breaker_drain(gated);
+            return BreakerProbeOutcome::InProgress;
+        };
+        let limit = max_probes.clamp(1, DRAIN_BATCH_BREAKER_PROBES);
+        let now = super::health::circuit_breaker::now_ms();
+        let still_due = self.probe_due_batch(gated, limit, now, transitioned);
+        drop(probe);
+        match still_due {
+            None => BreakerProbeOutcome::Unprobeable,
+            Some(false) => BreakerProbeOutcome::Drained,
+            Some(true) => {
+                if self.schedule_breaker_drain(gated) {
+                    BreakerProbeOutcome::InProgress
+                } else {
+                    BreakerProbeOutcome::Unprobeable
+                }
+            }
+        }
+    }
+
     fn complete_init_step(&self) {
         if self.pending_init.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(gated) = &self.gates {
+                let mut gates = gated.gates.lock();
+                gates.ready = true;
+                gates.closed_before_init.clear();
+                gates.closed_before_init.shrink_to_fit();
+                let new_min = gates.open_breakers.first().map_or(u64::MAX, |&(ms, _)| ms);
+                self.next_breaker_probe_ms.store(new_min, Ordering::Release);
+                gates.entries.retain_mut(|entry| {
+                    let Some(agg) = entry.agg.upgrade() else {
+                        return false;
+                    };
+                    if entry.counted_pending {
+                        entry.counted_pending = false;
+                        agg.finish_pending();
+                    }
+                    true
+                });
+            }
             self.seq.fetch_sub(1, Ordering::Release);
         }
     }
 
-    fn finish_initial(&self, initial: [usize; SUMMARY_BUCKETS]) {
+    fn finish_initial(&self, initial: [usize; SUMMARY_BUCKETS], initial_breakers: &[(usize, u64)]) {
         if self.len == 0 {
             return;
         }
         for (bucket, count) in initial.into_iter().enumerate().filter(|&(_, c)| c != 0) {
             self.counts[bucket].fetch_add(count, Ordering::AcqRel);
+        }
+        if self.gates.is_some()
+            && (initial[AVAILABLE_BUCKET] != 0
+                || initial[OVERLOADED_BUCKET] != 0
+                || initial[STALLED_BUCKET] != 0)
+        {
+            let d_avail = isize::try_from(initial[AVAILABLE_BUCKET]).unwrap_or(0);
+            let d_over = isize::try_from(initial[OVERLOADED_BUCKET]).unwrap_or(0);
+            let d_stalled = isize::try_from(initial[STALLED_BUCKET]).unwrap_or(0);
+            self.adjust_gated_counts(d_avail, d_over, d_stalled, false);
+        }
+        if self.gates.is_some() && !initial_breakers.is_empty() {
+            self.record_initial_breakers(initial_breakers);
         }
         self.complete_init_step();
     }
@@ -497,20 +1235,35 @@ impl PoolRoutingSummary {
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default());
+        let summary = Self::new_empty(
+            runtimes.len(),
+            DecodeMembers::default(),
+            false,
+            Box::default(),
+        );
         let mut initial = [0usize; SUMMARY_BUCKETS];
         for rt in runtimes {
-            if let Some(state) = rt.attach_routing_summary(&summary) {
+            if let Some((state, _)) = rt.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
             }
         }
-        summary.finish_initial(initial);
+        summary.finish_initial(initial, &[]);
         summary
     }
 
     /// Returns `None` for empty lists or lists containing a custom or superseded `Worker`; while a
     /// runtime's summaries lock is held, `try_snapshot` returns `None` until the holder unlocks.
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
+        Self::from_workers_inner(workers, false)
+    }
+
+    /// Like [`Self::from_workers`], enabling [`Self::set_available_gate`] forwarding into
+    /// [`AvailableAggregate`] observers.
+    pub fn from_workers_gated(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
+        Self::from_workers_inner(workers, true)
+    }
+
+    fn from_workers_inner(workers: &[Arc<dyn Worker>], gated: bool) -> Option<Arc<Self>> {
         fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
             let object: &dyn Any = &**worker;
             object
@@ -520,19 +1273,144 @@ impl PoolRoutingSummary {
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers));
+        let members = if gated {
+            let mut list: Vec<(usize, Weak<dyn Worker>)> = Vec::with_capacity(workers.len());
+            for worker in workers {
+                let runtime = basic_of(worker)?.runtime.load();
+                list.push((Arc::as_ptr(&runtime).addr(), Arc::downgrade(worker)));
+            }
+            list.sort_unstable_by_key(|&(addr, _)| addr);
+            list.dedup_by_key(|(addr, _)| *addr);
+            list.into_boxed_slice()
+        } else {
+            Box::default()
+        };
+        let summary = Self::new_empty(
+            workers.len(),
+            DecodeMembers::from_workers(workers),
+            gated,
+            members,
+        );
         let mut initial = [0usize; SUMMARY_BUCKETS];
+        let mut initial_breakers = Vec::new();
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
-            if let Some(state) = runtime.attach_routing_summary(&summary) {
+            if let Some((state, until)) = runtime.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
+                if gated && is_ready_breaker_open_bucket(state) {
+                    initial_breakers.push((Arc::as_ptr(&runtime).addr(), until));
+                }
             }
         }
         if !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        summary.finish_initial(initial);
+        summary.finish_initial(initial, &initial_breakers);
         Some(summary)
+    }
+
+    /// Include (`active = true`) or exclude (`active = false`) this summary's live `Available`
+    /// and `Overloaded` counts in `aggregate`. `owner` is a strictly monotonic token; a stale
+    /// `owner` cannot downgrade a newer attachment or detach a gate owned by a different token.
+    pub fn set_available_gate(
+        &self,
+        aggregate: &Arc<AvailableAggregate>,
+        owner: u64,
+        active: bool,
+    ) -> bool {
+        let Some(gated) = &self.gates else {
+            return false;
+        };
+        let target = Arc::as_ptr(aggregate);
+        let mut gates = gated.gates.lock();
+        gates.entries.retain(|entry| entry.agg.strong_count() > 0);
+        let existing = gates
+            .entries
+            .iter()
+            .position(|entry| std::ptr::eq(entry.agg.as_ptr(), target));
+        let avail = usize::try_from(gates.avail).unwrap_or(0);
+        let over = usize::try_from(gates.overloaded).unwrap_or(0);
+        let stalled = usize::try_from(gates.stalled).unwrap_or(0);
+        match (existing, active) {
+            (None, true) => {
+                let counted_pending = !gates.ready;
+                aggregate.begin_write();
+                if counted_pending {
+                    aggregate.pending.fetch_add(1, Ordering::Relaxed);
+                }
+                if avail != 0 {
+                    aggregate.available.fetch_add(avail, Ordering::Relaxed);
+                }
+                if over != 0 {
+                    aggregate.overloaded.fetch_add(over, Ordering::Relaxed);
+                }
+                if stalled != 0 {
+                    aggregate.stalled.fetch_add(stalled, Ordering::Relaxed);
+                }
+                gates.entries.push(GateEntry {
+                    agg: Arc::downgrade(aggregate),
+                    owner,
+                    counted_pending,
+                });
+                aggregate.end_write();
+            }
+            (Some(idx), true) => {
+                gates.entries[idx].owner = gates.entries[idx].owner.max(owner);
+            }
+            (Some(idx), false) if gates.entries[idx].owner == owner => {
+                aggregate.begin_write();
+                let removed = gates.entries.swap_remove(idx);
+                if removed.counted_pending {
+                    aggregate.pending.fetch_sub(1, Ordering::Relaxed);
+                }
+                if avail != 0 {
+                    aggregate.available.fetch_sub(avail, Ordering::Relaxed);
+                }
+                if over != 0 {
+                    aggregate.overloaded.fetch_sub(over, Ordering::Relaxed);
+                }
+                if stalled != 0 {
+                    aggregate.stalled.fetch_sub(stalled, Ordering::Relaxed);
+                }
+                aggregate.release_seq.fetch_add(1, Ordering::Relaxed);
+                aggregate.end_write();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Register a weak waker notified whenever a member enters `Available`, becomes routable via
+    /// `Overloaded`/stalled, or publishes an earlier open-breaker probe deadline.
+    pub fn add_available_waker(&self, waker: &Arc<dyn AvailableWaker>) -> bool {
+        let Some(gated) = &self.gates else {
+            return false;
+        };
+        let target = Arc::as_ptr(waker);
+        let mut gates = gated.gates.lock();
+        gates.wakers.retain(|weak| weak.strong_count() > 0);
+        if !gates
+            .wakers
+            .iter()
+            .any(|weak| std::ptr::addr_eq(weak.as_ptr(), target))
+        {
+            gates.wakers.push(Arc::downgrade(waker));
+        }
+        true
+    }
+
+    /// Whether this summary currently contributes its `Available` count to `aggregate`.
+    #[must_use]
+    pub fn is_gated_by(&self, aggregate: &AvailableAggregate) -> bool {
+        let target = std::ptr::from_ref(aggregate);
+        self.gates.as_ref().is_some_and(|gated| {
+            gated
+                .gates
+                .lock()
+                .entries
+                .iter()
+                .any(|entry| std::ptr::eq(entry.agg.as_ptr(), target))
+        })
     }
 
     /// [`Self::from_workers`] of each of the `N` parts that `part_of` puts a worker's type in. A
@@ -600,12 +1478,20 @@ impl PoolRoutingSummary {
                 return None;
             }
             seqs[i] = seq;
+            let counts = pools[i]
+                .counts
+                .each_ref()
+                .map(|c| c.load(Ordering::Relaxed));
+            let breaker_open_until_ms =
+                if counts[OVER_OPEN_BUCKET] | counts[BREAKER_OPEN_BUCKET] == 0 {
+                    0
+                } else {
+                    pools[i].next_breaker_probe_ms.load(Ordering::Relaxed)
+                };
             snaps[i] = PoolRoutingSnapshot {
                 len: pools[i].len,
-                counts: pools[i]
-                    .counts
-                    .each_ref()
-                    .map(|c| c.load(Ordering::Relaxed)),
+                counts,
+                breaker_open_until_ms,
             };
             summary_hook(i as u8);
         }
@@ -620,6 +1506,39 @@ impl PoolRoutingSummary {
     #[inline]
     pub fn try_snapshot(&self) -> Option<PoolRoutingSnapshot> {
         Self::read_coherent([self]).map(|[s]| s)
+    }
+
+    /// Non-blocking snapshot paired with its quiescent sequence stamp so callers can validate
+    /// subsequent member reads against [`Self::sequence_unchanged`].
+    #[inline]
+    #[must_use]
+    pub fn try_snapshot_with_sequence(&self) -> Option<(PoolRoutingSnapshot, u64)> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq & IN_FLIGHT_MASK != 0 {
+            return None;
+        }
+        let counts = self.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let breaker_open_until_ms = if counts[OVER_OPEN_BUCKET] | counts[BREAKER_OPEN_BUCKET] == 0 {
+            0
+        } else {
+            self.next_breaker_probe_ms.load(Ordering::Relaxed)
+        };
+        let snap = PoolRoutingSnapshot {
+            len: self.len,
+            counts,
+            breaker_open_until_ms,
+        };
+        fence(Ordering::Acquire);
+        (self.seq.load(Ordering::Relaxed) == seq).then_some((snap, seq))
+    }
+
+    /// Whether `seq` (from [`Self::try_snapshot_with_sequence`]) still matches with no writer
+    /// having started, completed, or invalidated the summary since the snapshot was taken.
+    #[inline]
+    #[must_use]
+    pub fn sequence_unchanged(&self, seq: u64) -> bool {
+        fence(Ordering::Acquire);
+        self.seq.load(Ordering::Relaxed) == seq
     }
 
     /// Counts of two pools read at one instant, without blocking; `None` if initialization or a
@@ -727,7 +1646,49 @@ impl RoutingSummaries {
         replaced
     }
 
-    fn notify(&mut self, before: u8, after: u8, publish: impl FnOnce()) {
+    fn update_breaker_probe(&mut self, rt_addr: usize, until: u64) {
+        let mut inline = [const { None }; 4];
+        let mut n = 0;
+        for slot in &mut self.inline {
+            if let Some((w, _)) = slot.as_ref() {
+                if let Some(s) = w.upgrade() {
+                    inline[n] = Some(s);
+                    n += 1;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+        let mut overflow = Vec::new();
+        self.overflow.retain(|(w, _)| match w.upgrade() {
+            Some(s) => {
+                overflow.push(s);
+                true
+            }
+            None => false,
+        });
+        let mut to_wake = Vec::new();
+        for s in inline[..n].iter().flatten().chain(&overflow) {
+            if s.gates.is_some() {
+                s.seq.fetch_add(EPOCH_STEP + 1, Ordering::Relaxed);
+                fence(Ordering::Release);
+                to_wake.extend(s.set_breaker_gate(rt_addr, Some(until), true));
+                s.seq.fetch_sub(1, Ordering::Release);
+            }
+        }
+        for waker in to_wake {
+            waker.wake_available();
+        }
+    }
+
+    fn notify(
+        &mut self,
+        rt_addr: usize,
+        before: u8,
+        after: u8,
+        breaker_open_until_ms: u64,
+        publish: impl FnOnce(),
+    ) {
         let mut inline = [const { None }; 4];
         let mut n = 0;
         for slot in &mut self.inline {
@@ -777,9 +1738,50 @@ impl RoutingSummaries {
             s.counts[after as usize].fetch_add(*w, Ordering::Release);
             summary_hook(11);
         }
+        let avail_sign = isize::from(after as usize == AVAILABLE_BUCKET)
+            - isize::from(before as usize == AVAILABLE_BUCKET);
+        let over_sign = isize::from(after as usize == OVERLOADED_BUCKET)
+            - isize::from(before as usize == OVERLOADED_BUCKET);
+        let stalled_sign = isize::from(after as usize == STALLED_BUCKET)
+            - isize::from(before as usize == STALLED_BUCKET);
+        if avail_sign != 0 || over_sign != 0 || stalled_sign != 0 {
+            let is_bucket_routable =
+                |b: usize| matches!(b, AVAILABLE_BUCKET | OVERLOADED_BUCKET | STALLED_BUCKET);
+            let was_routable = is_bucket_routable(before as usize);
+            let is_routable = is_bucket_routable(after as usize);
+            let veto_changed = matches!(
+                (before as usize, after as usize),
+                (STALLED_BUCKET, OVERLOADED_BUCKET) | (OVERLOADED_BUCKET, STALLED_BUCKET)
+            );
+            let wake = avail_sign > 0 || (!was_routable && is_routable) || veto_changed;
+            for (s, w) in live() {
+                if s.gates.is_some() {
+                    if let Ok(weight) = isize::try_from(*w) {
+                        s.adjust_gated_counts(
+                            avail_sign * weight,
+                            over_sign * weight,
+                            stalled_sign * weight,
+                            wake,
+                        );
+                    }
+                }
+            }
+        }
+        let mut breaker_wakes = Vec::new();
+        if is_ready_breaker_open_bucket(before) || is_ready_breaker_open_bucket(after) {
+            let until = is_ready_breaker_open_bucket(after).then_some(breaker_open_until_ms);
+            for (s, _) in live() {
+                if s.gates.is_some() {
+                    breaker_wakes.extend(s.set_breaker_gate(rt_addr, until, true));
+                }
+            }
+        }
         for (s, _) in live() {
             s.seq.fetch_sub(1, Ordering::Release);
             summary_hook(12);
+        }
+        for waker in breaker_wakes {
+            waker.wake_available();
         }
     }
 }
@@ -951,6 +1953,8 @@ pub struct WorkerRuntime {
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
     /// and `STALE_BIT` when a retired instance marked it.
     published_state: AtomicU8,
+    /// Monotonic `circuit_breaker::now_ms` deadline for the last published open-breaker state.
+    breaker_open_until_ms: AtomicU64,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
@@ -1639,6 +2643,7 @@ impl WorkerRuntime {
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
+            breaker_open_until_ms: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
             has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries {
@@ -1868,6 +2873,20 @@ impl WorkerRuntime {
         classify_published_state(self.published_state())
     }
 
+    /// Whether the last published state falls in the stalled (`unreachable`/`wedged`) bucket.
+    #[inline]
+    #[must_use]
+    pub fn is_published_stalled(&self) -> bool {
+        classify_summary_bucket(self.published_state()) as usize == STALLED_BUCKET
+    }
+
+    /// Whether the last published state falls in either tracked ready open-breaker bucket.
+    #[inline]
+    #[must_use]
+    pub fn is_published_breaker_open(&self) -> bool {
+        is_ready_breaker_open_bucket(classify_summary_bucket(self.published_state()))
+    }
+
     /// Number of live [`PoolRoutingSummary`] observers currently attached to this runtime.
     #[cfg(any(test, feature = "test-util"))]
     pub fn live_routing_summary_count(&self) -> usize {
@@ -1929,11 +2948,24 @@ impl WorkerRuntime {
         let Some(mut node) = self.pending_summaries.swap(None) else {
             return;
         };
+        let rt_addr = std::ptr::from_ref(self).addr();
         let state = classify_summary_bucket(self.published_state.load(Ordering::Relaxed));
+        let breaker_until = self.breaker_open_until_ms.load(Ordering::Relaxed);
         loop {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
+                if summary.gates.is_some() {
+                    let d_avail = isize::from(state as usize == AVAILABLE_BUCKET);
+                    let d_over = isize::from(state as usize == OVERLOADED_BUCKET);
+                    let d_stalled = isize::from(state as usize == STALLED_BUCKET);
+                    if d_avail != 0 || d_over != 0 || d_stalled != 0 {
+                        summary.adjust_gated_counts(d_avail, d_over, d_stalled, true);
+                    }
+                    if is_ready_breaker_open_bucket(state) {
+                        let _ = summary.set_breaker_gate(rt_addr, Some(breaker_until), false);
+                    }
+                }
                 summary.complete_init_step();
             }
             let Some(next) = node.next.as_ref().cloned() else {
@@ -1960,13 +2992,14 @@ impl WorkerRuntime {
         }
     }
 
-    fn attach_routing_summary(&self, summary: &Arc<PoolRoutingSummary>) -> Option<u8> {
+    fn attach_routing_summary(&self, summary: &Arc<PoolRoutingSummary>) -> Option<(u8, u64)> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
             let replaced = guard.push(summary);
             let code = self.published_state.load(Ordering::Relaxed);
+            let until = self.breaker_open_until_ms.load(Ordering::Relaxed);
             self.unlock_and_drain(guard);
             drop(replaced);
-            return Some(classify_summary_bucket(code));
+            return Some((classify_summary_bucket(code), until));
         }
         self.attach_routing_summary_deferred(summary);
         None
@@ -1997,14 +3030,33 @@ impl WorkerRuntime {
         next: impl FnOnce(u8) -> Option<u8>,
         next_ready: Option<bool>,
     ) -> (u8, bool) {
+        self.update_published_state_with_breaker(next, next_ready, None)
+    }
+
+    pub(super) fn update_published_state_with_breaker(
+        &self,
+        next: impl FnOnce(u8) -> Option<u8>,
+        next_ready: Option<bool>,
+        open_until_ms: Option<u64>,
+    ) -> (u8, bool) {
         let mut summaries = self.routing_summaries.lock();
         let previous = self.published_state.load(Ordering::Relaxed);
+        let prev_until = self.breaker_open_until_ms.load(Ordering::Relaxed);
+        let next_until = open_until_ms.unwrap_or(0);
         let readiness_changed = next_ready.is_some_and(|ready| {
             let changed = summaries.published_ready != Some(ready);
             summaries.published_ready = Some(ready);
             changed
         });
+        let rt_addr = std::ptr::from_ref(self).addr();
         let Some(code) = next(previous) else {
+            if is_ready_breaker_open_bucket(classify_summary_bucket(previous))
+                && next_until != prev_until
+            {
+                self.breaker_open_until_ms
+                    .store(next_until, Ordering::Release);
+                summaries.update_breaker_probe(rt_addr, next_until);
+            }
             self.unlock_and_drain(summaries);
             return (previous, readiness_changed);
         };
@@ -2015,11 +3067,22 @@ impl WorkerRuntime {
             classify_summary_bucket(previous),
             classify_summary_bucket(code),
         );
+        self.breaker_open_until_ms.store(
+            if is_ready_breaker_open_bucket(after) {
+                next_until
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
         let store = || self.published_state.store(code, Ordering::Release);
         if before == after {
             store();
+            if is_ready_breaker_open_bucket(after) && next_until != prev_until {
+                summaries.update_breaker_probe(rt_addr, next_until);
+            }
         } else {
-            summaries.notify(before, after, store);
+            summaries.notify(rt_addr, before, after, next_until, store);
         }
         PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
         self.unlock_and_drain(summaries);
@@ -5481,6 +6544,104 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn has_indeterminate_excludes_stalled_buckets() {
+        for code in [
+            AVAILABLE_CODE,
+            OVERLOADED_CODE,
+            PENDING_CODE,
+            DRAINING_CODE,
+            OVERLOADED_CODE | BREAKER_OPEN_BIT,
+            UNREACHABLE_CODE,
+            WEDGED_CODE,
+        ] {
+            let mut counts = [0; SUMMARY_BUCKETS];
+            counts[classify_summary_bucket(code) as usize] = 1;
+            let snap = PoolRoutingSnapshot {
+                len: 1,
+                counts,
+                ..PoolRoutingSnapshot::default()
+            };
+            assert!(!snap.has_indeterminate(), "code={code:#x}");
+            assert_eq!(
+                snap.stalled(),
+                usize::from(matches!(code, UNREACHABLE_CODE | WEDGED_CODE)),
+                "code={code:#x}"
+            );
+        }
+        for code in [
+            CIRCUIT_OPEN_CODE,
+            UNREACHABLE_CODE | BREAKER_OPEN_BIT,
+            AVAILABLE_CODE | STALE_BIT,
+        ] {
+            let mut counts = [0; SUMMARY_BUCKETS];
+            counts[classify_summary_bucket(code) as usize] = 1;
+            let snap = PoolRoutingSnapshot {
+                len: 1,
+                counts,
+                ..PoolRoutingSnapshot::default()
+            };
+            assert!(snap.has_indeterminate(), "code={code:#x}");
+            assert_eq!(snap.stalled(), 0, "code={code:#x}");
+        }
+        let mut counts = [0; SUMMARY_BUCKETS];
+        counts[BREAKER_OPEN_BUCKET] = 1;
+        let active_open = PoolRoutingSnapshot {
+            len: 1,
+            counts,
+            breaker_open_until_ms: u64::MAX,
+        };
+        assert!(!active_open.has_indeterminate());
+        assert!(active_open.breaker_probe_in().is_some());
+    }
+
+    #[test]
+    fn overloaded_and_stalled_transitions_wake_available_waker() {
+        #[derive(Debug, Default)]
+        struct Counter(AtomicUsize);
+        impl AvailableWaker for Counter {
+            fn wake_available(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = WorkerRuntime::new("grpc://w:30003", WorkerStatus::Ready);
+        runtime.update_published_state_raw(|_| Some(UNREACHABLE_CODE), Some(false));
+        let summary = PoolRoutingSummary::new_empty(
+            1,
+            DecodeMembers::from_workers(&[]),
+            true,
+            Box::default(),
+        );
+        let mut initial = [0usize; SUMMARY_BUCKETS];
+        if let Some((state, until)) = runtime.attach_routing_summary(&summary) {
+            initial[state as usize] += 1;
+            let breakers = is_ready_breaker_open_bucket(state)
+                .then_some([(std::ptr::from_ref(&runtime).addr(), until)]);
+            summary.finish_initial(initial, breakers.as_ref().map_or(&[], <[_; 1]>::as_slice));
+        }
+        let counter = Arc::new(Counter::default());
+        let waker: Arc<dyn AvailableWaker> = Arc::<Counter>::clone(&counter);
+        assert!(summary.add_available_waker(&waker));
+
+        // Stalled -> Overloaded wakes waiters.
+        runtime.update_published_state_raw(|_| Some(OVERLOADED_CODE), Some(false));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+
+        // Overloaded -> Stalled wakes waiters so policies lifting liveness vetoes can re-check.
+        runtime.update_published_state_raw(|_| Some(UNREACHABLE_CODE), Some(false));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+        let snap = summary.try_snapshot().expect("snapshot ready");
+        assert_eq!(snap.stalled(), 1);
+        assert_eq!(snap.count(PublishedRouting::Overloaded), 0);
+
+        // Available -> Overloaded does not wake.
+        runtime.update_published_state_raw(|_| Some(AVAILABLE_CODE), Some(true));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 3);
+        runtime.update_published_state_raw(|_| Some(OVERLOADED_CODE), Some(false));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 3);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn load_timeline_follows_paused_tokio_clock() {
         let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
@@ -5496,5 +6657,56 @@ pub(crate) mod tests {
         );
         assert_eq!(runtime.load_at_window(t1, t1), Some(1));
         assert_eq!(runtime.load_at_window(t0, t1), None);
+    }
+
+    #[test]
+    fn drain_schedule_guard_disarm_preserves_successor_and_probe_yields_to_scheduled_drain() {
+        let summary = PoolRoutingSummary::new_empty(
+            1,
+            DecodeMembers::from_workers(&[]),
+            true,
+            Box::default(),
+        );
+        let gated = summary.gates.as_ref().expect("gated");
+
+        // Disarming when relinquishing ownership must not clear a successor's flag on drop.
+        gated.drain_scheduled.store(true, Ordering::Release);
+        {
+            let mut guard = DrainScheduleGuard::armed(Arc::downgrade(&summary));
+            guard.disarm();
+            gated.drain_scheduled.store(false, Ordering::Release);
+            gated.drain_scheduled.store(true, Ordering::Release);
+        }
+        assert!(gated.drain_scheduled.load(Ordering::Acquire));
+
+        // Rearming clears the flag when dropped without relinquishing ownership.
+        {
+            let mut guard = DrainScheduleGuard::armed(Arc::downgrade(&summary));
+            guard.disarm();
+            guard.rearm();
+        }
+        assert!(!gated.drain_scheduled.load(Ordering::Acquire));
+
+        // A due probe returns `InProgress` immediately without taking `probe_lock` while a drain
+        // task already owns `drain_scheduled`.
+        summary.next_breaker_probe_ms.store(0, Ordering::Release);
+        gated.drain_scheduled.store(true, Ordering::Release);
+        assert_eq!(
+            summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES),
+            BreakerProbeOutcome::InProgress
+        );
+        assert!(!gated.probe_lock.is_locked());
+        gated.drain_scheduled.store(false, Ordering::Release);
+
+        // Dropping an unpolled drain task when a runtime shuts down must release `drain_scheduled`.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let enter = rt.enter();
+        assert!(summary.schedule_breaker_drain(gated));
+        assert!(gated.drain_scheduled.load(Ordering::Acquire));
+        drop(enter);
+        drop(rt);
+        assert!(!gated.drain_scheduled.load(Ordering::Acquire));
     }
 }
