@@ -9727,9 +9727,30 @@ mod tests {
 
     #[tokio::test]
     async fn a_lockstep_cohort_continues_when_one_rank_fails_to_bind() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, encode_msgpack},
+            protocol::handshake::ReadyMessage,
+        };
+        use zeromq::{
+            prelude::{Socket, SocketRecv, SocketSend},
+            PullSocket, RouterSocket, ZmqMessage,
+        };
+
         let dir = tempfile::tempdir().expect("tempdir");
         let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
-        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let hs = ep("hs.sock");
+        let mut hs_sock = RouterSocket::new();
+        within(hs_sock.bind(&hs), "hs").await.expect("hs");
+        let mut in0 = RouterSocket::new();
+        let mut out0 = PullSocket::new();
+        let in0_addr = within(in0.bind(&ep("in.sock")), "in0")
+            .await
+            .expect("in0")
+            .to_string();
+        let out0_addr = within(out0.bind(&ep("out.sock")), "out0")
+            .await
+            .expect("out0")
+            .to_string();
 
         // Allocate 4 consecutive ports for ranks 4640 (ports, ports+1) and 4641 (ports+2, ports+3),
         // then occupy rank 4641's replay port so its KV bind fails while rank 4640 succeeds.
@@ -9754,26 +9775,38 @@ mod tests {
             .await
             .expect("colliding rank join");
 
-        let mut transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+        let id0 = EngineId::from_engine_index(4_640);
+        let hello_frames = within(hs_sock.recv(), "survivor HELLO")
             .await
-            .expect("surviving rank handshake");
-        let id0 = transport.engines[0].engine_id.clone();
-        let layout0 = VllmProtocol::read_layout(&transport.engines[0].ready_response);
-
-        send_raw_add(
-            &mut transport.input_send,
-            &id0,
-            &layout0,
-            "solo",
-            &[1, 2, 3],
-            2,
-        )
-        .await;
-        send_raw_wave(&mut transport.input_send, &id0, 0).await;
+            .expect("hello")
+            .into_vec();
+        assert_eq!(hello_frames[0], id0.to_frame());
+        let hello = decode_msgpack::<ReadyMessage>(&hello_frames[1]).expect("decode hello");
+        assert_eq!(hello.status.as_deref(), Some("HELLO"));
         assert_eq!(
-            drain_raw_wave(&mut transport.output_socket, Some("solo"), 0).await,
-            2
+            hello.engine_count,
+            Some(2),
+            "surviving rank still declares --zmq-count in HELLO"
         );
+
+        let init = init_message(vec![in0_addr], vec![out0_addr], None, None, None);
+        let mut reply = ZmqMessage::from(id0.to_frame());
+        reply.push_back(encode_msgpack(&init).expect("init").into());
+        within(hs_sock.send(reply), "INIT").await.expect("init");
+        let ready_frames = within(hs_sock.recv(), "survivor READY")
+            .await
+            .expect("ready")
+            .into_vec();
+        assert_eq!(ready_frames[0], id0.to_frame());
+        let reg0 = within(in0.recv(), "reg0").await.expect("reg0").into_vec();
+        let ready_resp = decode_msgpack::<EngineCoreReadyResponse>(&reg0[1]).expect("ready resp");
+        assert_eq!(ready_resp.data_parallel_size, 2);
+        let layout0 = VllmProtocol::read_layout(&ready_resp);
+        let (mut in0_send, _in0_recv) = in0.split();
+
+        send_raw_add(&mut in0_send, &id0, &layout0, "solo", &[1, 2, 3], 2).await;
+        send_raw_wave(&mut in0_send, &id0, 0).await;
+        assert_eq!(drain_raw_wave(&mut out0, Some("solo"), 0).await, 2);
 
         let _ = stop.send(true);
         within(task0, "surviving rank clean stop")
@@ -10112,14 +10145,26 @@ mod tests {
     #[tokio::test]
     async fn a_rank_joining_while_the_last_set_ends_gets_a_group_of_its_own() {
         let address = "lockstep-registry-overlapping-waves";
-        let old = lockstep_group(address, 2);
+        let old = lockstep_group(address, 3);
+        assert!(
+            Arc::ptr_eq(&old, &lockstep_group(address, 3)),
+            "two real joins share the three-seat group"
+        );
         let membership = |group: &Arc<LockstepGroup>| Membership {
             group: group.clone(),
             handshake_address: address.to_string(),
         };
         let (first_rank, second_rank) = (membership(&old), membership(&old));
         drop(first_rank);
-        let new = lockstep_group(address, 2);
+        assert!(
+            lockstep_groups()
+                .lock()
+                .unwrap()
+                .get(address)
+                .is_some_and(|current| Arc::ptr_eq(current, &old)),
+            "ending group stays registered while its second member still holds a seat"
+        );
+        let new = lockstep_group(address, 3);
         assert!(
             !Arc::ptr_eq(&old, &new),
             "a rank joined a group that is ending"

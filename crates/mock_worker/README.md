@@ -402,7 +402,12 @@ still answers `404` for that rank until it has connected). A lockstep rank
 reserves its group seat as soon as its task starts (before local binds, so a
 rank that exits on a bind failure releases its seat for surviving siblings),
 while a rank whose task starts after a cohort member has already left gets a
-group of its own. Known limits: prefill ranks do not read `fail`,
+group of its own that waits for `--zmq-count` members, and its seat in the
+cohort's group stays empty, so neither the late rank nor its surviving siblings
+complete a lockstep step. Each surviving rank still declares `--zmq-count` in
+its `HELLO`, so a frontend that takes the count from `HELLO` still waits for
+the failed rank while a frontend given the count is served by the survivors.
+Known limits: prefill ranks do not read `fail`,
 and structured `RequestError` causes (`validation_error`, `engine_paused`) are
 not emitted. A rank waits for the frontend to
 bind its handshake endpoint in three rounds of 30 s, each round it misses
