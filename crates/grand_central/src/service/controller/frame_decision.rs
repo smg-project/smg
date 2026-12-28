@@ -340,7 +340,7 @@ fn decide_at(
         ..
     } = *taken;
     let under = buffers.deciding(world, objects, taken, (phase, false), None);
-    let Some((front, spec, already_estimated, _)) = under else {
+    let Some((front, spec, mut already_estimated, _)) = under else {
         let none = Booked {
             session: Session::NONE,
             tokens: 0,
@@ -392,7 +392,17 @@ fn decide_at(
                     .engine()
                     .needs_hard_retry_digest_matching(model, phase, || {
                         let mut facts = frame.facts(&read, 0, 0);
-                        facts.held_tokens = already_estimated.unwrap_or(0);
+                        if spec.engine().matches_by_estimate()
+                            && spec.engine().estimates_binding(&facts, phase)
+                        {
+                            let asker = taken.asker();
+                            let held = *already_estimated.get_or_insert_with(|| {
+                                estimate_held(front, members, (frame, &read, depth), &asker, now)
+                            });
+                            facts.held_tokens = held;
+                        } else if let Some(held) = already_estimated {
+                            facts.held_tokens = held;
+                        }
                         spec.engine().binding_position_of(&facts, phase)
                     });
             let track_stalled = if needs_digest {

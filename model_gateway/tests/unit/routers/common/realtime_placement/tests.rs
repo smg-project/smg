@@ -2500,6 +2500,32 @@ fn probe_cursor_stalled_lift_and_incremental_engine_exclusions() {
     let alt_id = worker_id(ranks0[1].as_ref());
     assert!(excl.update_engine_representative("grpc://dp-0:50051", alt_id));
     assert!(!excl.update_engine_representative("grpc://dp-0:50051", alt_id));
+
+    // When `native_view` is supplied, use its published per-listener representative (e.g. rank 3
+    // when ranks 0..3 are not advertised) in O(1) without probing siblings.
+    let sparse: Vec<Arc<dyn Worker>> = (0..4_usize)
+        .map(|rank| {
+            Arc::new(
+                native_worker("grpc://dp-sparse:50052", 1)
+                    .dp_config(rank, 4)
+                    .label(
+                        REALTIME_NATIVE_CAPABILITIES_LABEL,
+                        caps(MODEL, 1, 4, vec![3]),
+                    )
+                    .build(),
+            ) as Arc<dyn Worker>
+        })
+        .collect();
+    let rank3_id = worker_id(sparse[3].as_ref());
+    let sparse_routing = Arc::new(RoutingSnapshot::of_model(MODEL, Arc::from(sparse)));
+    let mut sparse_excl = LocalExclusions::default();
+    assert!(sparse_excl.insert_listener("grpc://dp-sparse:50052".to_owned()));
+    sparse_excl.ensure_engine_ids(
+        &sparse_routing,
+        RoutingPool::GrpcPipelineRegular,
+        sparse_routing.native_realtime_view(MODEL),
+    );
+    assert_eq!(sparse_excl.cached_engine_ids, vec![rank3_id]);
 }
 
 #[test]
@@ -3008,4 +3034,60 @@ async fn embedded_target_worker_header_skips_excluded_and_full_listeners() {
         .await
         .expect("skip full target");
     assert_eq!(picked.worker.url(), other_url);
+}
+
+#[tokio::test]
+async fn slow_fallback_partial_breaker_recovery_returns_proceed_on_in_progress() {
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    let (workers, policies, placer) = make_placer();
+    let healthy = register(&workers, native_worker("grpc://part-h:50090", 1));
+    for i in 0..9_usize {
+        let w = register(
+            &workers,
+            native_worker(&format!("grpc://part-o-{i}:50091"), 1).circuit_breaker_config(
+                CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    window_duration: Duration::from_secs(60),
+                },
+            ),
+        );
+        w.set_overloaded(true);
+        w.record_circuit_breaker_outcome(false);
+    }
+    let mut spec = PolicySpec::preset("round_robin").expect("preset");
+    spec.generation = 1;
+    policies.set_engine(engine_under(&workers, &spec));
+    let snap = workers.get_routing_snapshot(MODEL);
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            CLASSIFY_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _clear = ClearHook;
+    let tracker = Arc::clone(&placer.tracker);
+    let churn = Arc::clone(&healthy);
+    CLASSIFY_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let guard = tracker.try_reserve_pending(churn.as_ref(), 1);
+            drop(guard);
+        }));
+    });
+    let excluded = [healthy.url().to_owned()];
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &excluded,
+            &mut LocalExclusions::default(),
+            false,
+        ),
+        Ok(PoolAction::Proceed)
+    ));
 }

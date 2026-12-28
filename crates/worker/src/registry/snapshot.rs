@@ -496,6 +496,7 @@ pub struct RealtimePoolSummary {
 struct NativeListenerMeta {
     max_sessions: u32,
     summary: Option<Arc<PoolRoutingSummary>>,
+    representative: Arc<dyn Worker>,
 }
 
 /// Allocated only when a snapshot generation contains at least one native Realtime gRPC worker.
@@ -595,6 +596,16 @@ impl<'a> NativeRealtimeView<'a> {
         self.0.listeners.get(base_url).map(|meta| meta.max_sessions)
     }
 
+    /// One indexed worker belonging to `base_url` for O(1) compact engine exclusion.
+    #[inline]
+    #[must_use]
+    pub fn listener_representative(self, base_url: &str) -> Option<&'a Arc<dyn Worker>> {
+        self.0
+            .listeners
+            .get(base_url)
+            .map(|meta| &meta.representative)
+    }
+
     /// Gated O(1) routing-state summary over the indexed ranks at `base_url`.
     #[must_use]
     pub fn listener_summary(self, base_url: &str) -> Option<&'a PoolRoutingSummary> {
@@ -663,6 +674,7 @@ impl NativeRealtimeIndex {
                 NativeListenerMeta {
                     max_sessions: caps.max_sessions,
                     summary: None,
+                    representative: Arc::clone(worker),
                 },
             );
         }

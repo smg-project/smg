@@ -1672,8 +1672,17 @@ fn stale_tried_engines_at_attempt_zero_takes_no_round_robin_turn() {
     with_departed.push(0xDEAD_BEEF_CAFE_0002);
     let pick_a = run_exact(base_tried);
     let pick_b = run_exact(with_departed);
-    assert_ne!(
-        pick_a, pick_b,
+    let mut next = (workers
+        .iter()
+        .position(|&id| id == pick_a)
+        .expect("pick_a in pool")
+        + 1)
+        % workers.len();
+    while (9..=11).contains(&next) {
+        next = (next + 1) % workers.len();
+    }
+    assert_eq!(
+        pick_b, workers[next],
         "departed or duplicate exact IDs must not split round-robin retry rotation"
     );
 }

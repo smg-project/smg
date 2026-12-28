@@ -232,7 +232,7 @@ pub(super) fn single<'a>(
                         fixed_engines = Some(records.fixed());
                     }
                 }
-                if request.demands.is_none() {
+                if request.demands.is_none() || records.all_meet(request.demands) {
                     Ok(false)
                 } else {
                     Ok(records

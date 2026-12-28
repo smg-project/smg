@@ -1810,32 +1810,18 @@ impl LocalExclusions {
             self.cached_engine_index.clear();
         }
         if self.engine_listener_count < self.listeners.len() {
-            let member_filter =
-                native_view.and_then(|v| v.member_index().map(|i| (v.workers(), i)));
-            let in_view = |w: &Arc<dyn Worker>| {
-                member_filter.is_none_or(|(workers, index)| {
-                    index
-                        .worker_by_url_fingerprint(workers, url_fingerprint(w.url()))
-                        .is_some_and(|m| Arc::ptr_eq(m, w))
-                })
-            };
             for base in &self.listeners[self.engine_listener_count..] {
-                let ranks = routing.ranks_at(pool, base);
-                let rep = self
-                    .preferred_reps
-                    .get(base)
-                    .copied()
-                    .filter(|wanted| {
-                        ranks
-                            .iter()
-                            .any(|w| worker_id(w.as_ref()) == *wanted && in_view(w))
-                    })
-                    .or_else(|| {
-                        ranks
-                            .iter()
-                            .find(|w| in_view(w))
-                            .map(|w| worker_id(w.as_ref()))
-                    });
+                let rep = if let Some(view) = native_view {
+                    view.listener_representative(base)
+                        .map(|w| worker_id(w.as_ref()))
+                } else {
+                    let ranks = routing.ranks_at(pool, base);
+                    self.preferred_reps
+                        .get(base)
+                        .copied()
+                        .filter(|wanted| ranks.iter().any(|w| worker_id(w.as_ref()) == *wanted))
+                        .or_else(|| ranks.first().map(|w| worker_id(w.as_ref())))
+                };
                 if let Some(id) = rep {
                     let idx = self.cached_engine_ids.len();
                     self.cached_engine_ids.push(id);
@@ -3140,6 +3126,18 @@ impl GatewayRealtimePlacer {
                             BreakerProbeOutcome::InProgress => {
                                 saw_probe_in_progress = true;
                                 last_summary_snap = None;
+                                if before_seq.is_some_and(|seq| !summary.sequence_unchanged(seq)) {
+                                    if fast_filter && !revalidated_fast {
+                                        revalidated_fast = true;
+                                        continue 'classify;
+                                    }
+                                    continue;
+                                }
+                                if before_seq.is_none() && fast_filter && !revalidated_fast {
+                                    revalidated_fast = true;
+                                    cached_slow = Some(stats);
+                                    continue 'classify;
+                                }
                                 break stats;
                             }
                             BreakerProbeOutcome::NoneDue
@@ -3557,11 +3555,8 @@ impl GatewayRealtimePlacer {
         // Use the pre-filtered native Realtime `PublishedList` (avoiding an opaque `admits`
         // closure and keeping mixed-pool `pool.draw` bounded) whenever the view covers the filter.
         let use_indexed_demand = is_default_native_filter(filter)
-            && native_view.is_some_and(|view| {
-                view.all_support(filter.operation)
-                    && (routing_arc.model_native_realtime_view().is_some()
-                        || model_id == UNKNOWN_MODEL_ID)
-            });
+            && snapshot.lent_native_realtime(model_id).is_some()
+            && native_view.is_some_and(|view| view.all_support(filter.operation));
         if use_indexed_demand {
             local.ensure_exact_ids(routing_arc, pool, request.exclude_workers);
             local.ensure_engine_ids(routing_arc, pool, native_view);
