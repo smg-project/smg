@@ -22,6 +22,7 @@ mod concurrent_recovery;
 mod hybrid_and_namespaces;
 mod memory_reclaim;
 mod new_life;
+mod overflow;
 mod reference;
 
 const MODEL: &str = "m";

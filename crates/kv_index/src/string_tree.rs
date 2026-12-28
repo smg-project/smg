@@ -318,7 +318,8 @@ impl Node {
         self.tenant_last_access_time.matched_tenants()
     }
 
-    /// Stamps `tenant` with an `epoch` drawn before the call, unless a newer local stamp landed since.
+    /// Raises `tenant`'s stamp to an `epoch` drawn before the call, or lowers a stamp ahead of the
+    /// local clock to a fresh draw. A newer local stamp stays.
     #[inline(always)]
     fn touch_drawn(&self, tenant: &TenantKey, epoch: u64) {
         hook!(on_touch_drawn);
@@ -1183,11 +1184,12 @@ impl Tree {
             );
         } else if remaining.is_empty() {
             hook!(on_leaf_touch);
+            let epoch = get_epoch();
             let leaf = match current {
                 Some(i) => &path[i],
                 None => &self.root,
             };
-            leaf.touch_drawn(&tenant_id, get_epoch());
+            leaf.touch_drawn(&tenant_id, epoch);
             self.record_if_live(leaf, path_hash.map_or(Naming::None, Naming::Newest));
         } else {
             let resume = current.map(|i| {
@@ -1230,7 +1232,8 @@ impl Tree {
         // tenant so it never enters the tree.
         let epoch = get_epoch();
         if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
-            match_node.touch_drawn(&tenant, epoch);
+            // By a copy: the cold path takes an address, which would spill `tenant` on every match.
+            match_node.touch_drawn(&tenant.clone(), epoch);
         }
 
         PrefixMatchResult {

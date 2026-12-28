@@ -23,6 +23,23 @@ pub(in super::super) fn before_exchange() {
     }
 }
 
+/// Touches `alpha` with an epoch drawn now, and runs `other` on another thread before the exchange.
+fn touch_alpha_beside(leaves: &Arc<Leaves>, other: impl FnOnce(&Leaves) + Send + 'static) -> u64 {
+    let shared = Arc::clone(leaves);
+    let hook = move || {
+        let other = thread::spawn(move || other(&shared));
+        other.join().expect("other thread panicked");
+    };
+    BEFORE_EXCHANGE.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    let epoch = leaves.draw();
+    leaves
+        .alpha
+        .restamp_drawn(&leaves.key, epoch, || leaves.draw());
+    let held = BEFORE_EXCHANGE.with(|cell| cell.borrow_mut().take().is_none());
+    assert!(held, "never held");
+    epoch
+}
+
 fn wait_for(what: &str, cond: impl Fn() -> bool) {
     let (_tx, pause) = mpsc::channel::<()>();
     for spin in 0..20_000 {
@@ -128,21 +145,22 @@ fn a_restamp_held_between_its_locks_keeps_the_order_of_another_thread() {
 fn a_restamp_held_after_its_last_draw_keeps_the_order_of_another_thread() {
     let leaves = &Leaves::new(u64::MAX);
     let (held_tx, held) = mpsc::channel();
-    let (done_tx, done) = mpsc::channel();
     let mut draws = 0;
     thread::scope(|scope| {
         scope.spawn(move || {
             held.recv().expect("no held hit");
             leaves.hit_both(false);
-            let _ = done_tx.send(());
         });
         leaves.alpha.restamp(&leaves.key, || {
             draws += 1;
             let epoch = leaves.draw();
             if draws == 3 {
+                assert!(leaves.alpha.is_write_locked(), "drew outside the lock");
                 held_tx.send(()).expect("other thread is gone");
-                // Time for the other thread to get past `alpha`, which the write lock must prevent.
-                let _ = done.recv_timeout(Duration::from_millis(100));
+                // Its next hit is on `alpha`, and has to wait for the lock.
+                wait_for("other hit on bravo", || {
+                    leaves.bravo.get(&leaves.key) != Some(3)
+                });
             }
             epoch
         });
@@ -156,21 +174,24 @@ fn a_restamp_held_after_its_last_draw_keeps_the_order_of_another_thread() {
 fn a_drawn_touch_held_before_its_exchange_keeps_the_order_of_another_thread() {
     for alpha_first in [true, false] {
         let leaves = Arc::new(Leaves::new(4));
-        let other = Arc::clone(&leaves);
-        BEFORE_EXCHANGE.with(|cell| {
-            *cell.borrow_mut() = Some(Box::new(move || {
-                let hits = thread::spawn(move || other.hit_both(alpha_first));
-                hits.join().expect("other thread panicked");
-            }));
-        });
-        let epoch = leaves.draw();
-        leaves
-            .alpha
-            .restamp_drawn(&leaves.key, epoch, || leaves.draw());
-        let held = BEFORE_EXCHANGE.with(|cell| cell.borrow().is_none());
-        assert!(held, "never held");
+        touch_alpha_beside(&leaves, move |leaves| leaves.hit_both(alpha_first));
         leaves.assert_newer(!alpha_first, &format!("alpha_first={alpha_first}"));
     }
+}
+
+#[test]
+fn a_drawn_touch_that_loses_its_exchange_to_an_older_one_still_lands() {
+    let leaves = Arc::new(Leaves::new(4));
+    let older = leaves.draw();
+    leaves.bravo.restamp(&leaves.key, || leaves.draw());
+    let newer = touch_alpha_beside(&leaves, move |leaves| {
+        leaves
+            .alpha
+            .restamp_drawn(&leaves.key, older, || leaves.draw());
+        assert_eq!(leaves.alpha.get(&leaves.key), Some(older));
+    });
+    assert_eq!(leaves.alpha.get(&leaves.key), Some(newer));
+    leaves.assert_newer(true, "bravo, then alpha");
 }
 
 /// When a hit drew its first epoch, and what the clock said once it had returned.
@@ -199,15 +220,23 @@ fn racing_hits_stand_in_the_order_they_returned_in() {
                 &leaves.bravo
             };
             let mut first = None;
+            let draw = || {
+                let epoch = leaves.draw();
+                // Between a draw and its use, so that hits overlap on one processor too.
+                if round.is_multiple_of(5) {
+                    thread::yield_now();
+                }
+                epoch
+            };
             if pick & 2 == 0 {
                 leaf.restamp(&leaves.key, || {
-                    let epoch = leaves.draw();
+                    let epoch = draw();
                     first.get_or_insert(epoch);
                     epoch
                 });
             } else {
-                let epoch = *first.insert(leaves.draw());
-                leaf.restamp_drawn(&leaves.key, epoch, || leaves.draw());
+                let epoch = *first.insert(draw());
+                leaf.restamp_drawn(&leaves.key, epoch, draw);
             }
             Hit {
                 on_alpha,
@@ -231,9 +260,13 @@ fn racing_hits_stand_in_the_order_they_returned_in() {
         threads.into_iter().map(join).collect()
     });
 
-    let mut ordered = 0;
+    let (mut ordered, mut overlapped) = (0, 0);
     for (round, leaves) in rounds.iter().enumerate() {
         let hits: Vec<&Hit> = threads.iter().flat_map(|hits| &hits[round]).collect();
+        for (nth, a) in hits.iter().enumerate() {
+            let beside = |b: &&&Hit| a.first < b.returned && b.first < a.returned;
+            overlapped += hits[..nth].iter().filter(beside).count();
+        }
         for newer in &hits {
             let on_other = || hits.iter().filter(|hit| hit.on_alpha != newer.on_alpha);
             if on_other().any(|hit| hit.returned <= newer.first)
@@ -245,4 +278,5 @@ fn racing_hits_stand_in_the_order_they_returned_in() {
         }
     }
     assert!(ordered > 0, "no round had two hits in order");
+    assert!(overlapped > 0, "no two hits ran at once");
 }

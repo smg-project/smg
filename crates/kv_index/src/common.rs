@@ -306,8 +306,7 @@ impl NodeTenants {
         false
     }
 
-    /// [`Self::restamp`] with an `epoch` drawn before the call as its first draw. Inlines only the
-    /// common case: no newer stamp, and none that lands between the load and the exchange.
+    /// [`Self::restamp`] whose first draw is an `epoch` drawn before. Inlines the uncontended case.
     #[inline(always)]
     pub(super) fn restamp_drawn(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
         let entries = self.entries.read();
@@ -338,8 +337,8 @@ impl NodeTenants {
     /// Stamps `key` with `next` under the read lock; drops to the write lock only to lower a
     /// foreign stamp ahead of the local clock. When `seen > draw`, a second `next()` distinguishes
     /// a foreign stamp (`seen >= second`) from a concurrent local writer (`seen < second`);
-    /// drawing again under `write()` prevents ABA and stale-epoch regressions. Every local stamp is
-    /// older than that draw, so `fetch_min` lowers a foreign one and nothing else.
+    /// drawing again under `write()` prevents ABA and stale-epoch regressions.
+    /// Every local stamp is older than that draw, so `fetch_min` lowers only a foreign one.
     pub(super) fn restamp(&self, key: &TenantKey, mut next: impl FnMut() -> u64) {
         let is_foreign = self.entries.read().get(key).is_some_and(|stamp| {
             let draw = next();
