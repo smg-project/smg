@@ -1627,6 +1627,7 @@ fn a_row_write_and_a_drain_that_name_a_term_land_only_while_the_lease_is_held() 
     };
     let asks = |held: bool| {
         log.start_turn();
+        assert_eq!(log.admits(1), held, "asked ahead of any write");
         assert_eq!((heard(Some(1)), log.admits(1)), ((held, held), held));
         assert_eq!(heard(None), (true, true), "names no term, held: {held}");
         for term in [None, Some(1)] {
