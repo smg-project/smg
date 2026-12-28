@@ -63,7 +63,9 @@ ARG FFMPEG_PREFIX=/opt/ffmpeg
 ARG OPENCV_PREFIX=/opt/opencv
 
 RUN mkdir -p /tmp/opencv \
-    && curl -fsSL "https://github.com/opencv/opencv/archive/refs/tags/${OPENCV_VERSION}.tar.gz" -o /tmp/opencv.tar.gz \
+    && curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 \
+        --max-time 120 --retry-max-time 300 \
+        "https://github.com/opencv/opencv/archive/refs/tags/${OPENCV_VERSION}.tar.gz" -o /tmp/opencv.tar.gz \
     && echo "${OPENCV_SHA256}  /tmp/opencv.tar.gz" | sha256sum -c - \
     && tar -C /tmp/opencv --strip-components=1 -xzf /tmp/opencv.tar.gz \
     && cmake -S /tmp/opencv -B /tmp/opencv-build -G Ninja \

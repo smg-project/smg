@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import importlib
 import logging
 import os
@@ -217,14 +219,15 @@ def advertise(result, scheduler):
     import msgspec
 
     native.verify_contract(scheduler)
-    return msgspec.structs.replace(
-        result,
-        sglang_managed={
-            "version": 1,
-            "role": os.environ[ROLE_ENV],
-            "layout": native.LAYOUT,
-        },
-    )
+    managed = {
+        "version": 1,
+        "role": os.environ[ROLE_ENV],
+        "layout": native.LAYOUT,
+        "envelope": "b64",
+    }
+    if native.supports_compact_layout():
+        managed["layouts"] = [native.LAYOUT, native.LAYOUT_COMPACT]
+    return msgspec.structs.replace(result, sglang_managed=managed)
 
 
 def initialized(result, scheduler, *args, **kwargs):
@@ -250,8 +253,36 @@ def initialized(result, scheduler, *args, **kwargs):
     return None
 
 
-def _decode_hex_field(raw, label):
-    """Decode a bounded hex-encoded protobuf payload from the managed control envelope."""
+def _select_b64_decoder():
+    """Choose C ``binascii.a2b_base64(strict_mode=True)`` on Python 3.11+, else ``base64.b64decode``."""
+    try:
+        binascii.a2b_base64("", strict_mode=True)
+    except TypeError:
+        return lambda payload: base64.b64decode(payload, validate=True)
+    return lambda payload: binascii.a2b_base64(payload, strict_mode=True)
+
+
+_B64_DECODE_STRICT = _select_b64_decoder()
+
+
+def _decode_envelope_bytes(raw, label):
+    """Decode a bounded b64-prefixed or legacy hex protobuf payload."""
+    if not isinstance(raw, str):
+        raise ValueError(f"managed {label} must be str, got {type(raw).__name__}")
+    if raw.startswith("b64:"):
+        max_b64_len = 4 + ((native.MAX_MANIFEST_BYTES + 2) // 3) * 4
+        if len(raw) > max_b64_len:
+            raise ValueError(f"managed {label} exceeds byte bound")
+        payload = raw[4:]
+        if len(payload) % 4 != 0 or payload.endswith("==="):
+            raise ValueError(f"invalid base64 managed {label}")
+        try:
+            decoded = _B64_DECODE_STRICT(payload)
+        except ValueError as exc:
+            raise ValueError(f"invalid base64 managed {label}") from exc
+        if len(decoded) > native.MAX_MANIFEST_BYTES:
+            raise ValueError(f"managed {label} exceeds byte bound")
+        return decoded
     if len(raw) > native.MAX_MANIFEST_BYTES * 2:
         raise ValueError(f"managed {label} exceeds byte bound")
     return bytes.fromhex(raw)
@@ -266,7 +297,7 @@ def _envelope(req):
     if not isinstance(envelope, dict) or envelope.get("role") != os.environ[ROLE_ENV]:
         raise ValueError("managed request role mismatch")
     binding = native._proto().InputBinding.FromString(
-        _decode_hex_field(envelope.get("binding", ""), "binding")
+        _decode_envelope_bytes(envelope.get("binding", ""), "binding")
     )
     return envelope, binding
 
@@ -290,7 +321,7 @@ def prepare_request(original, scheduler, recv_req, *args, **kwargs):
         envelope, binding = _envelope(recv_req)
         if envelope["role"] == "decode" and envelope.get("manifest"):
             manifest = native._proto().PreparedDecodeInput.FromString(
-                _decode_hex_field(envelope["manifest"], "manifest")
+                _decode_envelope_bytes(envelope["manifest"], "manifest")
             )
             if recv_req.mm_inputs is not None or recv_req.need_wait_for_mm_inputs:
                 raise ValueError("managed D refuses raw media or encoder dispatch")
@@ -298,10 +329,13 @@ def prepare_request(original, scheduler, recv_req, *args, **kwargs):
                 manifest,
                 require_mrope=getattr(scheduler.model_config, "model_is_mrope", True),
             )
+            unpadded_ids = getattr(recv_req.mm_inputs, "input_ids", None)
+            if unpadded_ids is None:
+                unpadded_ids = native.extract_unpadded_ids(manifest)
             if isinstance(recv_req.input_ids, array):
-                recv_req.input_ids = array(recv_req.input_ids.typecode, manifest.unpadded_ids)
+                recv_req.input_ids = array(recv_req.input_ids.typecode, unpadded_ids)
             else:
-                recv_req.input_ids = list(manifest.unpadded_ids)
+                recv_req.input_ids = list(unpadded_ids)
             recv_req.input_text = None
             logging.getLogger(__name__).info(
                 "managed D metadata bound rid=%s room=%s images=%s",
@@ -395,6 +429,9 @@ def before_queue(original, scheduler, req, *args, **kwargs):
         manifest = native.export_layout(
             req, binding, require_mrope=getattr(scheduler.model_config, "model_is_mrope", True)
         )
+        raw = manifest.SerializeToString()
+        if len(raw) > native.MAX_MANIFEST_BYTES:
+            raise ValueError("managed P manifest exceeds byte limit")
     except Exception as error:
         req.set_finish_with_abort(f"managed layout refused: {error}")
         return original(scheduler, req, *args, **kwargs)
@@ -402,9 +439,7 @@ def before_queue(original, scheduler, req, *args, **kwargs):
         import zmq
 
         try:
-            _sender.send_multipart(
-                [req.rid.encode(), manifest.SerializeToString()], flags=zmq.NOBLOCK
-            )
+            _sender.send_multipart([req.rid.encode(), raw], flags=zmq.NOBLOCK)
         except zmq.ZMQError:
             logging.getLogger(__name__).exception(
                 "managed metadata publication failed rid=%s", req.rid
