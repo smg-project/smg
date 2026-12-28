@@ -776,7 +776,12 @@ impl LoadLimits {
         let turn = load.restating.load(SeqCst);
         #[cfg(test)]
         super::tests::look::run_the_reopen_step();
-        let word = self.usable_word(load.over.load(SeqCst));
+        let over = load.over.load(SeqCst);
+        let word = if asked.is_some() {
+            self.usable_word(over)
+        } else {
+            over & self.queue_rules
+        };
         if word & super::UNCOUNTED != 0 || lacks && has_room(word, level) || turn & 1 != 0 {
             return false;
         }
@@ -818,9 +823,9 @@ impl LoadLimits {
             let sized = asked.filter(|_| rule.pool == pool);
             if !rule.reads_sends() {
                 let off = self.counts_nothing(rule);
-                return !over
-                    && sized
-                        .is_none_or(|p| off || rule.room_for(level, stated, (p.tokens, p.output)));
+                return sized.is_none_or(|p| {
+                    !over && (off || rule.room_for(level, stated, (p.tokens, p.output)))
+                });
             }
             if !over && sized.is_none() {
                 return true;

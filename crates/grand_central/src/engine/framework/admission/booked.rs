@@ -514,7 +514,9 @@ impl LoadLimits {
             whole = whole.min(cap);
             keep(room, req, mark);
         }
-        let (room, request_room, most, mark) = best?;
+        let Some((room, request_room, most, mark)) = best else {
+            return Some((f64::NEG_INFINITY, Measure::FULL));
+        };
         let measure = Measure {
             room,
             request_room,

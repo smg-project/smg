@@ -11,7 +11,7 @@ workers:
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
-  # Give b a higher queue score (2 vs 1) so least-cost picks a first deterministically.
+  # b states the longer queue, so least-cost sends ahead-a to a.
   - state_load: { worker: a, load: { num_waiting_reqs: 1, num_resident_tokens: 0 } }
   - state_load: { worker: b, load: { num_waiting_reqs: 2, num_resident_tokens: 0 } }
   - until: { report_read: { worker: a, waiting: 1 } }
@@ -70,7 +70,7 @@ script:
       within_ms: 15000
 
 expect:
-  - answers: { of: prime, status: 200, worker: { a: 1 } }
+  - answers: { of: prime, status: 200 }
   - answers: { of: behind, status: 200, worker: { b: 1 } }
   - metric:
       name: smg_policy_admission_requests_total

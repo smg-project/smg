@@ -1400,14 +1400,18 @@ async fn preemption_skips_worker_refused_by_report_only_request_hysteresis_or_ze
         !preempted(&wait_low),
         "hysteresis on report-only request rule must block eviction of victim"
     );
-    drop(hyst_engine.turn(high));
-    // Once load drops to the reopen mark, a new head arrival can preempt cleanly.
+    // An already-filed ticket stays Claimed across reopen; a fresh arrival after reopen preempts.
     publish_reports(hyst_engine, &HashMap::from([(url, report_with(5, 0))]));
+    assert!(
+        !preempted(&wait_low),
+        "already-waiting ticket does not re-seek when report-only rule reopens"
+    );
+    drop(hyst_engine.turn(high));
     let high2 = hyst_engine.place(&sized_req(&members, &t10, 0, -5));
     assert!(matches!(high2, Err(Unplaced::Held(_))));
     assert!(
         preempted(&wait_low),
-        "once report-only request rule reopens, eviction proceeds"
+        "once report-only request rule reopens, a fresh arrival preempts"
     );
     drop(low);
 
@@ -1438,15 +1442,188 @@ async fn preemption_skips_worker_refused_by_report_only_request_hysteresis_or_ze
         !preempted(&wait_low),
         "signal.cap == 0 must block eviction of victim on that worker"
     );
-    drop(sig_engine.turn(high));
     publish_reports(sig_engine, &HashMap::from([(url, report_cap(100.0))]));
+    assert!(
+        !preempted(&wait_low),
+        "already-waiting ticket does not re-seek when signal.cap becomes positive"
+    );
+    drop(sig_engine.turn(high));
     let high2 = sig_engine.place(&sized_req(&members, &t10, 0, -5));
     assert!(matches!(high2, Err(Unplaced::Held(_))));
     assert!(
         preempted(&wait_low),
-        "once signal.cap is positive, eviction proceeds"
+        "once signal.cap is positive, a fresh arrival preempts"
     );
     drop(low);
+}
+
+/// Whether a higher arrival puts out the request in the only slot of a worker that the report-only
+/// `limit` refuses after `reports`.
+fn puts_out_beside(
+    limit: &Value,
+    signals: &Value,
+    order: &str,
+    reports: &[WorkerLoadResponse],
+) -> bool {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    let limits = json!([{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }, limit]);
+    let doc = preempt_spec_with(limits, signals.clone(), order);
+    let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let t10 = [1_u32; 10];
+    let (low, wait_low) = engine.preemptible(|| engine.place(&sized_req(&members, &t10, 0, -100)));
+    let mut low = low.expect("low-priority request places").kept();
+    let wait_low = wait_low.expect("low-priority request is preemptible");
+    low.sent(Side::Single);
+    for report in reports {
+        let url = list[0].url().to_owned();
+        publish_reports(engine, &HashMap::from([(url, report.clone())]));
+    }
+    let high = engine.place(&sized_req(&members, &t10, 0, -5));
+    assert!(
+        matches!(high, Err(Unplaced::Held(_))),
+        "{order}: slot is taken"
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    let put_out = pin!(wait_low.preempted()).as_mut().poll(&mut cx).is_ready();
+    drop(low);
+    put_out
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn orders_that_do_not_size_put_out_beside_a_request_limit_in_hysteresis() {
+    let limit = json!({
+        "limit": 100,
+        "reopen_at_percent": 50,
+        "metrics": [
+            { "name": "load.running", "multiplier": 10 },
+            { "name": "request.prompt_tokens" }
+        ]
+    });
+    let reports = [report_with(10, 0), report_with(8, 0)];
+    for order in ["fifo", "smallest-first"] {
+        assert!(
+            puts_out_beside(&limit, &json!({}), order, &reports),
+            "{order}: a request limit in hysteresis must not stop preemption"
+        );
+    }
+    assert!(!puts_out_beside(&limit, &json!({}), "first-fit", &reports));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn orders_that_do_not_size_put_out_beside_a_zero_signal_request_limit() {
+    let limit = json!({
+        "limit": "signal.cap",
+        "metrics": [{ "name": "request.prompt_tokens" }]
+    });
+    let signals = json!({ "cap": { "unit": "tokens", "max_age_ms": 60_000 } });
+    let reports = [report_cap(0.0)];
+    for order in ["fifo", "smallest-first"] {
+        assert!(
+            puts_out_beside(&limit, &signals, order, &reports),
+            "{order}: a zero signal.cap must not stop preemption"
+        );
+    }
+    assert!(!puts_out_beside(&limit, &signals, "first-fit", &reports));
+}
+
+/// Default `reopen_at_percent` and `refuse_when_all_overloaded`: a full worker back at 95 % has
+/// room for the prompt, and the ticket waits until the worker is at 90 %.
+#[tokio::test(flavor = "current_thread")]
+async fn default_reopen_band_holds_a_sized_ticket_that_its_worker_has_room_for() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{
+        engine::{Ticket, Turn},
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let mut cx = Context::from_waker(Waker::noop());
+    for order in ["first-fit", "best-fit"] {
+        let doc: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "default": {
+                    "sent_report_delay_ms": 60_000,
+                    "filter": ["healthy", "has-capacity"],
+                    "pick": "round-robin"
+                }
+            },
+            "admissions": {
+                "batch": {
+                    "load_limits": {
+                        "single": [
+                            { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+                            {
+                                "limit": 100,
+                                "metrics": [
+                                    { "name": "load.running", "multiplier": 5 },
+                                    { "name": "request.prompt_tokens" }
+                                ]
+                            }
+                        ]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{ "priority": -1, "size": 16, "timeout_ms": 5000, "order": order }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
+        }))
+        .expect("valid policy spec");
+        let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let place = |ticket: Option<Ticket>| {
+            engine
+                .place(&PlaceRequest {
+                    ticket,
+                    ..sized_req(&members, &[1, 2, 3], 0, -100)
+                })
+                .map(Placement::kept)
+        };
+        let report = |running: i32| {
+            let url = list[0].url().to_owned();
+            publish_reports(engine, &HashMap::from([(url, report_with(running, 0))]));
+        };
+
+        let mut blocker = place(None).expect("first request takes the slot");
+        blocker.sent(Side::Single);
+        report(20);
+        let Err(Unplaced::Held(ticket)) = place(None) else {
+            panic!("{order}: second request must wait for the slot");
+        };
+        let mut wait = pin!(engine.turn(ticket));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        report(19);
+        blocker.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        assert!(
+            wait.as_mut().poll(&mut cx).is_pending(),
+            "{order}: must wait at 95 % after the worker was full"
+        );
+        report(18);
+        assert_eq!(
+            wait.as_mut().poll(&mut cx),
+            Poll::Ready(Turn::Now),
+            "{order}: must wake at 90 %"
+        );
+        drop(place(Some(ticket)).expect("woken ticket places"));
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

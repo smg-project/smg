@@ -1315,3 +1315,70 @@ fn plain_report_only_rule_without_request_metric_stays_out_of_sized_queue() {
     );
     assert_eq!(room.load_limits.measure(0).room, 10.0);
 }
+
+#[test]
+fn measure_is_full_where_a_request_rule_in_hysteresis_refuses_every_worker() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));
+    let req_rule = report_only_request_rule(1, 50);
+    let room = room_holding(sizing(COUNT_ONLY), |_| vec![sends, req_rule], 2);
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&report_running(&room, &[(0, 10), (1, 10)], start), start);
+    let t1 = start + Duration::from_secs(1);
+    let at_80 = report_running(&room, &[(0, 8), (1, 8)], t1);
+    room.admitted.reported(&at_80, &room.clock, t1);
+    assert_eq!(room.load_limits.measure(0), Measure::FULL);
+}
+
+#[test]
+fn measure_is_full_where_a_zero_signal_refuses_every_worker() {
+    use smg_worker::worker::NamedValue;
+
+    use crate::load::signals::SignalColumn;
+
+    let cap = SignalColumn::new("cap", "tokens", 0, Some(60_000));
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));
+    let cap_rule = LoadLimitRule {
+        index: 1,
+        capacity: Some(OwnLimit::Signal(cap.clone())),
+        request_terms: RequestTerms {
+            prompt: 1.0,
+            output: 0.0,
+        },
+        ..load_limit(&[], 1.0, None)
+    };
+    let mut room = room_holding(sizing(COUNT_ONLY), |_| vec![sends, cap_rule], 1);
+    room.admitted.name_signals(&[cap]);
+    room.load_limits.waits(true);
+    let start = Instant::now();
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.sampled_at = Some(start);
+    report.loads[0].values.push(NamedValue {
+        name: "cap".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    });
+    let zero = vec![(room.workers[0].url().to_owned(), report)];
+    room.staffed(&LoadSnapshot::from_loads_for_test(zero), start);
+    assert_eq!(room.load_limits.measure(0), Measure::FULL);
+}
+
+#[test]
+fn measure_stays_unbounded_where_a_usable_worker_states_no_window() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    let req_rule = report_only_request_rule(1, 50);
+    let room = room_holding(sizing(COUNT_ONLY), |_| vec![sends, req_rule], 1);
+    room.load_limits.waits(true);
+    let list = (&room.workers, &room.ids[..], None);
+    let start = Instant::now();
+    room.admitted
+        .staffed(&room.load_limits, 0, list, None, &room.clock, start);
+    assert_eq!(room.load_limits.measure(0), Measure::NONE);
+}
