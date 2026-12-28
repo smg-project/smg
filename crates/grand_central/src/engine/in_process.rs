@@ -796,7 +796,7 @@ impl InProcess {
     }
 
     /// At a reused address call this before [`Self::joined`] or the serving worker will appear
-    /// gone.
+    /// gone. Mark the worker not ready first: a request can still hold an older list that names it.
     pub fn forget(&self, address: &str) {
         self.left(WorkerId::from_address(address));
     }

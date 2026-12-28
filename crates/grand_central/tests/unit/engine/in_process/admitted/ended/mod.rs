@@ -39,6 +39,7 @@ use crate::{
 mod counts;
 mod kept;
 mod pushes;
+mod report_limits;
 
 fn sends_alone(capacity: u32) -> Value {
     json!({ "single": [{ "limit": capacity, "metrics": [{ "name": "sent.requests" }] }] })

@@ -43,7 +43,7 @@ use crate::{
                 Charges,
             },
             pd_admission,
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{deregistered_response, PdSide, SidePhase},
             placement::{CountAtSend, Placed, RequestEnd},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
             retry::mark_non_retryable,
@@ -280,7 +280,13 @@ pub(crate) fn execute_plan<'a>(
                         |runtime| plan_sub_requests_on(&execution_plan, Some(runtime)),
                     )
                 };
-                pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests).await?
+                let admission =
+                    pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests)
+                        .await?;
+                if admission.as_ref().is_some_and(|claim| claim.waited) {
+                    pair_still_registered(ctx.workers.as_ref(), selection.worker_registry())?;
+                }
+                admission
             }
             None => None,
         };
@@ -744,6 +750,21 @@ fn batch_decode_sent(
     let decode = workers.decode()?;
     behind.guards.map_decode(|ahead| decode.sent(ahead));
     Some(Instant::now())
+}
+
+/// A side can leave the registry while its request waits for a decode room.
+fn pair_still_registered(
+    workers: Option<&WorkerSelection>,
+    registry: &WorkerRegistry,
+) -> Result<(), Response> {
+    let prefill = workers.and_then(WorkerSelection::prefill_worker);
+    let decode = workers.and_then(WorkerSelection::decode_worker);
+    for (side, worker) in [(PdSide::Prefill, prefill), (PdSide::Decode, decode)] {
+        if let Some(gone) = worker.filter(|worker| !registry.is_current_handle(worker)) {
+            return Err(deregistered_response(side, gone.as_ref()));
+        }
+    }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -8363,6 +8384,7 @@ pub(crate) mod tests {
             language_model_reads_grids: false,
             cache_partition: CachePartitionDemand::default(),
             runtime_pin: None,
+            compiled_reading: false,
         };
         let wire = WireConstraint {
             runtime: RuntimeType::Vllm,

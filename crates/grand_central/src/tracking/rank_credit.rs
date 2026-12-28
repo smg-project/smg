@@ -107,7 +107,6 @@ impl SendSize {
         }
     }
 
-    #[cfg(feature = "in-process")]
     pub(crate) const fn read(self) -> u32 {
         self.0 & Self::MOST
     }
@@ -342,7 +341,6 @@ impl RankCredit {
         self.record_with(at_micros, size, |_| {});
     }
 
-    #[cfg(feature = "controller")]
     #[inline(always)]
     pub(crate) fn record_ahead(
         &self,

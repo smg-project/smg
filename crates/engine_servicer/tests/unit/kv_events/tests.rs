@@ -12,6 +12,7 @@ use zeromq::{PubSocket, RouterSocket, SocketEvent};
 use super::{golden, *};
 use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 
+mod replay_live_read;
 mod slow_subscriber;
 
 struct FixedLoads {
@@ -3738,49 +3739,6 @@ async fn a_gap_fills_page_stops_at_the_gaps_end_and_asks_no_more() {
     assert!(stopped);
     assert!(!replay.complete());
     assert!(asked_no_more, "no second page was asked");
-}
-
-#[tokio::test]
-async fn the_time_budget_bounds_a_page_that_never_goes_quiet() {
-    let (mut router, endpoint) = bare_replay_router().await;
-    let engine = async {
-        let request = router.recv().await.expect("request");
-        let frames = replay_request_frames(&request, 0);
-        for sequence in 0..500u64 {
-            if router
-                .send(replay_reply(&frames[0], sequence))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        std::future::pending::<()>().await;
-    };
-    let started = Instant::now();
-    let mut replay = Replay::new(
-        &endpoint,
-        0,
-        None,
-        Duration::from_millis(100),
-        Duration::from_millis(80),
-    );
-    let relay = async {
-        let mut received = 0;
-        while let Some(page) = replay.next_page().await.expect("no error") {
-            received += page.len();
-        }
-        received
-    };
-    let received = tokio::select! {
-        received = relay => received,
-        () = engine => unreachable!("the engine never returns"),
-    };
-    let took = started.elapsed();
-    assert!(took < Duration::from_millis(1_500), "{took:?}");
-    assert!(received > 0 && received < 100, "{received}");
-    assert!(!replay.complete());
 }
 
 #[tokio::test]
