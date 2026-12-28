@@ -11985,6 +11985,9 @@ mod tests {
             });
 
             let stop_tick = Arc::new(AtomicBool::new(false));
+            // Prime `deliver` into `sleep_until` so a leaked `deliver_tx.send` does not
+            // park it in `run`'s unstealable LIFO slot; the ticker keeps another worker
+            // driving timers while `run` blocks on the held lock.
             let (ticker, _prime_rx) = if overhead_ms > 0.0 {
                 let stop = Arc::clone(&stop_tick);
                 #[expect(
@@ -12117,14 +12120,7 @@ mod tests {
                 ));
             }
 
-            while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                .await
-                .expect("post-release event")
-            {
-                if matches!(ev, GenEvent::Done { .. }) {
-                    break;
-                }
-            }
+            assert_eq!(drain_to_done(&mut rx).await, (2, "length"));
             if matches!(case, LockCase::Snapshot) {
                 let item = tokio::time::timeout(Duration::from_secs(5), kv_rx.recv())
                     .await
@@ -12183,12 +12179,18 @@ mod tests {
         let e_inf = Engine::spawn(fast.clone());
         let e_all = Engine::spawn(fast);
 
-        let wait_done = |rx: &mut mpsc::UnboundedReceiver<GenEvent>| loop {
-            match rx.try_recv() {
-                Ok(GenEvent::Done { .. }) => return,
-                Ok(GenEvent::Token { .. }) => {}
-                Err(mpsc::error::TryRecvError::Empty) => std::thread::yield_now(),
-                Err(mpsc::error::TryRecvError::Disconnected) => panic!("engine closed"),
+        let wait_done = |rx: &mut mpsc::UnboundedReceiver<GenEvent>| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match rx.try_recv() {
+                    Ok(GenEvent::Done { .. }) => return,
+                    Ok(GenEvent::Token { .. }) => {}
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        assert!(std::time::Instant::now() < deadline, "no Done within 5 s");
+                        std::thread::yield_now();
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => panic!("engine closed"),
+                }
             }
         };
 
@@ -12230,7 +12232,12 @@ mod tests {
                 let (request, mut rx) =
                     req(&format!("pub-out-{i}"), (base..base + 30).collect(), 1);
                 e_out.submit(request);
+                let admit_deadline = std::time::Instant::now() + Duration::from_secs(5);
                 while e_out.in_flight() < 1 {
+                    assert!(
+                        std::time::Instant::now() < admit_deadline,
+                        "note_output iter {i}: request never queued within 5 s"
+                    );
                     std::thread::yield_now();
                 }
                 e_out
