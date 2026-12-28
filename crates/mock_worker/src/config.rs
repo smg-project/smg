@@ -353,6 +353,13 @@ impl Config {
                 "--output-prefix-ids" => {
                     cfg.engine.output_prefix = parse_ids(value(&mut args, &flag)?, &flag)?;
                 }
+                "--server-arg" => {
+                    let stated = value(&mut args, &flag)?;
+                    let Some((key, text)) = stated.split_once('=') else {
+                        return Err(format!("--server-arg must be <key>=<value>, got {stated}"));
+                    };
+                    cfg.server_args.insert(key.into(), text.into());
+                }
                 "--capture" => cfg.replay.capture = Some(value(&mut args, &flag)?.into()),
                 "--script" => cfg.replay.script = Some(value(&mut args, &flag)?.into()),
                 "--record-upstream" => {
@@ -1195,6 +1202,8 @@ pub fn usage() -> String {
        --output-prefix-ids <a,b,..>  token ids every output starts with, before the synthetic ids\n\
                                 (a stream shaped for a gateway that parses the engine's tokens: the\n\
                                 canned gRPC/ZMQ workers and the realistic engine; default none)\n\
+       --server-arg <key>=<value>  a server argument the gRPC workers state, as a text, in their\n\
+                                server info; repeat it for more\n\
        --capture <path>         append each gRPC Generate request to <path> as a JSON line\n\
        --script <path>          scripted answers (JSONL keyed by the prompt's token ids), served on\n\
                                 every wire ahead of the engine; the admin API enqueues more\n\
@@ -3182,6 +3191,25 @@ mod tests {
         assert!(
             parse(&flags).is_err(),
             "a value that is not an id is refused"
+        );
+    }
+
+    #[test]
+    fn server_arg_flags_state_server_arguments() {
+        let grpc = ["--grpc-base-port", "19000", "--grpc-count", "1"];
+        let stated = ["--server-arg", "a=1", "--server-arg", r#"b=["x=y"]"#];
+        let cfg = parse(&[&grpc[..], &stated].concat()).expect("--server-arg parses");
+        let args: Vec<(&str, &str)> = cfg
+            .server_args
+            .iter()
+            .map(|(key, text)| (key.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(args, [("a", "1"), ("b", r#"["x=y"]"#)]);
+
+        let bare = parse(&[&grpc[..], &["--server-arg", "a"]].concat()).expect_err("no value");
+        assert!(
+            bare.contains("--server-arg must be <key>=<value>"),
+            "{bare}"
         );
     }
 
