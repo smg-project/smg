@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use openai_protocol::common::CachePartition;
+use smg_grand_central::engine::PeerSource;
 use smg_grpc_client::{
     mlx_proto as mlx,
     sglang_managed::{proto::PrefillStart, Limits},
@@ -429,6 +430,19 @@ impl ProtoGenerateRequest {
             Self::TokenSpeed(req) => req.data_parallel_rank = Some(rank),
             Self::Trtllm(_) | Self::Mlx(_) => {}
         }
+    }
+
+    /// The peer to read a cached prefix from, which only a TokenSpeed engine reads. Answers whether
+    /// the request names one now.
+    pub fn set_peer_source(&mut self, source: Option<PeerSource>) -> bool {
+        let Self::TokenSpeed(req) = self else {
+            return false;
+        };
+        req.peer_prefix_hint = source.map(|source| tokenspeed::PeerPrefixHint {
+            holder: source.endpoint.to_string(),
+            expected_tokens: source.tokens.into(),
+        });
+        req.peer_prefix_hint.is_some()
     }
 
     /// Empty for text the engine tokenizes.
