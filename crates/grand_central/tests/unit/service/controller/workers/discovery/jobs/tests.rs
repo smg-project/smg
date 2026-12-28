@@ -1041,10 +1041,8 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
     use wfaas::{StateStore as _, StepStatus, WorkflowStatus};
 
     let h1_calls = Arc::new(AtomicUsize::new(0));
-    let attempt2_entered = Arc::new(Notify::new());
     let release_attempt2 = Arc::new(Notify::new());
     let calls = Arc::clone(&h1_calls);
-    let entered = Arc::clone(&attempt2_entered);
     let release = Arc::clone(&release_attempt2);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let addr = listener.local_addr().expect("the port's address");
@@ -1052,7 +1050,6 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
     let bare = addr.to_string();
     let routes = Router::new().fallback(move |request: Request| {
         let calls = Arc::clone(&calls);
-        let entered = Arc::clone(&entered);
         let release = Arc::clone(&release);
         async move {
             if request.uri().path() == "/health" && request.version() != Version::HTTP_2 {
@@ -1061,7 +1058,6 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 if seen == 1 {
-                    entered.notify_one();
                     release.notified().await;
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
@@ -1090,7 +1086,7 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
     );
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
     // The runtime moves a paused clock past a request that is on its socket, but not past a blocking
-    // task. This one holds the clock until the second attempt is with the engine.
+    // task. This one holds the clock until the second attempt's request is with the server.
     let (let_clock_go, held) = mpsc::channel::<()>();
     let _holds_clock = tokio::task::spawn_blocking(move || held.recv());
     let mut submit = JoinSet::new();
@@ -1109,27 +1105,19 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
 
     let detect = StepId::new(DETECT_CONNECTION_MODE_STEP);
     let started = std::time::Instant::now();
-    loop {
+    while h1_calls.load(Relaxed) < 2 {
         let states = jobs.registration.state_store().list_all().await;
         let states = states.expect("workflow states");
         let step = states.iter().find_map(|run| run.step_states.get(&detect));
-        match step.map(|step| (step.status, step.attempt)) {
-            Some((_, 2)) => break,
-            // Between two attempts no request is out: only then does the clock move.
-            Some((StepStatus::Retrying, 1)) => {
-                tokio::time::advance(Duration::from_millis(100)).await;
-            }
-            _ => tokio::task::yield_now().await,
+        // Between two attempts no request is out: only then does the clock move.
+        if step.is_some_and(|step| (step.status, step.attempt) == (StepStatus::Retrying, 1)) {
+            tokio::time::advance(Duration::from_millis(100)).await;
+        } else {
+            tokio::task::yield_now().await;
         }
         let early = submit.try_join_next();
         assert!(early.is_none(), "registration ended early: {early:?}");
         assert!(started.elapsed() < Duration::from_secs(60), "{step:?}");
-    }
-    tokio::select! {
-        () = attempt2_entered.notified() => {}
-        early = submit.join_next() => {
-            panic!("registration ended before attempt 2 entered: {early:?}");
-        }
     }
     drop(let_clock_go);
     let mut cancelled = false;
