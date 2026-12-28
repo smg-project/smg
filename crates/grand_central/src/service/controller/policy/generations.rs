@@ -321,7 +321,11 @@ impl Generations {
             |checked| {
                 if news {
                     match checked {
-                        Ok(passed) => self.sourced(passed.digest, passed.line),
+                        // It rested and passed, also where the lead is lost before it runs.
+                        Ok(passed) => {
+                            self.sourced(passed.digest, passed.line);
+                            self.restless(false);
+                        }
                         Err(_) => {
                             *self.handed.lock() = Handed::Undigested;
                             *self.file.lock() = file_of(checked);
