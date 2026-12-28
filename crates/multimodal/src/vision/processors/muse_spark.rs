@@ -435,7 +435,7 @@ impl MuseSparkVisionProcessor {
         let mut slot_count = 0usize;
         let mut original = (0u32, 0u32);
         let mut rows_per_group = 0;
-        let mut out: Vec<u8> = Vec::new();
+        let mut out = PooledFrame(Vec::new());
         let mut group: Vec<std::borrow::Cow<'a, [u8]>> = Vec::new();
         let mut written = 0;
         for (index, (width, height, data)) in frames.enumerate() {
@@ -445,12 +445,14 @@ impl MuseSparkVisionProcessor {
                     let first = settings.plan(height, width)?;
                     original = (width as u32, height as u32);
                     rows_per_group = first.grid_h.saturating_mul(first.grid_w);
-                    out = buffer_pool::try_take(
-                        groups
-                            .saturating_mul(rows_per_group)
-                            .saturating_mul(features),
-                    )
-                    .map_err(refused)?;
+                    out = PooledFrame(
+                        buffer_pool::try_take(
+                            groups
+                                .saturating_mul(rows_per_group)
+                                .saturating_mul(features),
+                        )
+                        .map_err(refused)?,
+                    );
                     if do_resize && !uniform_sizes {
                         return Err(TransformError::InconsistentShapes);
                     }
@@ -499,7 +501,7 @@ impl MuseSparkVisionProcessor {
                     group.iter().map(AsRef::as_ref).collect()
                 };
                 let slice =
-                    &mut out[written * rows_per_group * features..][..rows_per_group * features];
+                    &mut out.0[written * rows_per_group * features..][..rows_per_group * features];
                 patchify_group(&refs, plan, settings, slice);
                 written += 1;
                 slot_count = 0;
@@ -508,11 +510,12 @@ impl MuseSparkVisionProcessor {
         }
         let plan = plan.ok_or(TransformError::EmptyBatch)?;
         let num_rows = groups * rows_per_group;
-        let encoder_input = Array2::from_shape_vec((num_rows, features), out).map_err(|error| {
-            TransformError::ShapeError(format!(
-                "Muse Spark video encoder_input [{num_rows}, {features}]: {error}"
-            ))
-        })?;
+        let encoder_input =
+            Array2::from_shape_vec((num_rows, features), out.take()).map_err(|error| {
+                TransformError::ShapeError(format!(
+                    "Muse Spark video encoder_input [{num_rows}, {features}]: {error}"
+                ))
+            })?;
         Ok(PreprocessedEncoderInputs::new(
             EncoderInput::bytes(encoder_input, self.norm),
             vec![groups * plan.tokens],
@@ -1937,6 +1940,82 @@ mod tests {
             let _ = ERR_POOL.trim_if_quiet();
             assert_eq!(ERR_POOL.trim_if_quiet(), 0);
             assert_eq!(ERR_POOL.held(), 0);
+        });
+    }
+
+    #[test]
+    fn preprocess_video_error_after_take_recycles_pooled_output_once() {
+        static VIDEO_ERR_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let aligned = DynamicImage::ImageRgb8(RgbImage::from_fn(308, 308, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let wider = DynamicImage::ImageRgb8(RgbImage::from_fn(336, 308, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let unaligned = DynamicImage::ImageRgb8(RgbImage::from_fn(315, 300, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+
+        let resize_proc = MuseSparkVisionProcessor::new();
+        let plan_a = resize_proc.video.plan(308, 308).unwrap();
+        let cap_a = buffer_pool::allocation_capacity(
+            plan_a.grid_h * plan_a.grid_w * resize_proc.video.patch_features(),
+        );
+        assert!(cap_a >= buffer_pool::SMALLEST);
+
+        let no_resize_cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"max_video_frame_tokens":4096}"#,
+        )
+        .unwrap();
+        let no_resize_proc = MuseSparkVisionProcessor::from_preprocessor_config(&no_resize_cfg);
+        let plan_u = no_resize_proc.video.plan(300, 315).unwrap();
+        let cap_u = buffer_pool::allocation_capacity(
+            plan_u.grid_h * plan_u.grid_w * no_resize_proc.video.patch_features(),
+        );
+        assert!(cap_u >= buffer_pool::SMALLEST);
+
+        buffer_pool::with_pool(&VIDEO_ERR_POOL, || {
+            let _ = VIDEO_ERR_POOL.trim_if_quiet() + VIDEO_ERR_POOL.trim_if_quiet();
+            assert_eq!(VIDEO_ERR_POOL.held(), 0);
+
+            let err = resize_proc
+                .preprocess_video(
+                    &[aligned.clone(), wider.clone()],
+                    &VideoClipOptions::sampled_at(2.0),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, TransformError::InconsistentShapes),
+                "mismatched video frames must return InconsistentShapes, got {err:?}"
+            );
+            assert_eq!(
+                VIDEO_ERR_POOL.held(),
+                cap_a,
+                "video InconsistentShapes error must recycle pooled output once"
+            );
+
+            let _ = VIDEO_ERR_POOL.trim_if_quiet() + VIDEO_ERR_POOL.trim_if_quiet();
+            assert_eq!(VIDEO_ERR_POOL.held(), 0);
+
+            let err = no_resize_proc
+                .preprocess_video(
+                    &[unaligned.clone(), unaligned.clone()],
+                    &VideoClipOptions::sampled_at(2.0),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, TransformError::ShapeError(_)),
+                "unaligned video frames with do_resize=false must return ShapeError, got {err:?}"
+            );
+            assert_eq!(
+                VIDEO_ERR_POOL.held(),
+                cap_u,
+                "video resize error must recycle pooled output once"
+            );
+
+            let _ = VIDEO_ERR_POOL.trim_if_quiet() + VIDEO_ERR_POOL.trim_if_quiet();
+            assert_eq!(VIDEO_ERR_POOL.trim_if_quiet(), 0);
+            assert_eq!(VIDEO_ERR_POOL.held(), 0);
         });
     }
 }
