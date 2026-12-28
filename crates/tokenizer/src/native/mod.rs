@@ -1263,7 +1263,13 @@ impl AddedSlot {
             Self::Automaton(added) => {
                 added.emit_split(text, added.matches_automaton_from(text, from), f);
             }
-            Self::Fast(added) => added.split_fast(text, f),
+            Self::Fast(added) => {
+                debug_assert!(
+                    from == 0,
+                    "split_from with non-zero offset is only called after merged handover on Automaton slots"
+                );
+                added.split_fast(text, f);
+            }
             Self::None => f(Segment::Text(text)),
         }
     }
@@ -3402,6 +3408,7 @@ impl NativeEncoder {
         });
     }
 
+    /// Kept apart from `push_two_set`: a captured offset slows the hot two-set path.
     #[inline(always)]
     fn push_two_set_from<'t>(
         &self,
