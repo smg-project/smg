@@ -2138,6 +2138,10 @@ mod tests {
                 min_decode_ms <= run_ms + 1e-3,
                 "{dir_label} step medians imply >= {min_decode_ms:.2}ms across repeats, exceeding run wall {run_ms:.2}ms: {rows:?}"
             );
+            assert!(
+                rows[1].1 >= 2.0 * rows[0].1 && rows[2].1 >= 1.5 * rows[1].1,
+                "{dir_label} batch step ratio collapsed: {rows:?}"
+            );
         }
         for (&(b1, ms1), &(b2, ms2)) in rows1.iter().zip(&rows2) {
             assert_eq!(b1, b2);
@@ -2153,6 +2157,8 @@ mod tests {
         const CAP2_TOKENS: usize = 8;
         const CAP2_REPEATS: usize = 3;
         const CAP2_OVERFLOW_WAVES: usize = 2;
+        const CAP2_MIN_BATCH1_MS: f64 = 12.0;
+        const CAP2_MIN_BATCH2_MS: f64 = 40.0;
         let source = Calibration::from_value(&json!({
             "prefill_table_ms": [[16, 10], [128, 25]],
             "decode_table_vs_batch_ms": [[1, 15.0], [2, 50.0], [4, 100.0]],
@@ -2187,9 +2193,17 @@ mod tests {
         let rows = decode_table_from_fit(&fit_two);
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
-        assert!(rows[0].1 >= 12.0 && rows[1].1 >= 40.0, "{rows:?}");
-        let min_decode_ms = wall_floor(CAP2_REPEATS, CAP2_TOKENS - 1) * rows[0].1
-            + wall_floor(CAP2_REPEATS * (1 + CAP2_OVERFLOW_WAVES), CAP2_TOKENS - 1) * rows[1].1;
+        assert!(
+            rows[0].1 >= CAP2_MIN_BATCH1_MS && rows[1].1 >= CAP2_MIN_BATCH2_MS,
+            "{rows:?}"
+        );
+        assert!(
+            rows[1].1 >= 2.0 * rows[0].1,
+            "cap=2 batch step ratio collapsed: {rows:?}"
+        );
+        let overflow_steps = (CAP2_REPEATS * CAP2_OVERFLOW_WAVES * (CAP2_TOKENS - 1)) as f64;
+        let min_decode_ms = wall_floor(CAP2_REPEATS, CAP2_TOKENS - 1) * (rows[0].1 + rows[1].1)
+            + overflow_steps * CAP2_MIN_BATCH2_MS;
         assert!(
             min_decode_ms <= cap2_ms + 1e-3,
             "cap=2 step medians imply >= {min_decode_ms:.2}ms across repeats, exceeding run wall {cap2_ms:.2}ms: {rows:?}"
@@ -2584,6 +2598,10 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
         assert!(rows[0].1 >= 12.0 && rows[1].1 >= 48.0, "{rows:?}");
+        assert!(
+            rows[1].1 >= 2.0 * rows[0].1,
+            "scripted batch step ratio collapsed: {rows:?}"
+        );
         let min_scripted_ms =
             wall_floor(scripted_repeats, scripted_tokens - 1) * (rows[0].1 + rows[1].1);
         assert!(
@@ -2663,6 +2681,10 @@ mod tests {
             min_multi_ms <= multi_ms + 1e-3,
             "16-token chunks imply >= {min_multi_ms:.2}ms across batches, exceeding run wall {multi_ms:.2}ms: {multi_rows:?}"
         );
+        assert!(
+            multi_rows[1].1 <= 2.0 * multi_rows[0].1 && multi_rows[0].1 <= 2.0 * multi_rows[1].1,
+            "16-token chunk batches diverged: {multi_rows:?}"
+        );
 
         let (no_usage_tokens, no_usage_repeats) = (6, 3);
         let (no_usage, no_usage_log, no_usage_ms) = run_with_concurrent_sse_stub(
@@ -2698,6 +2720,10 @@ mod tests {
         assert!(
             no_usage_rows[0].1 >= 16.0 && no_usage_rows[1].1 >= 52.0,
             "{no_usage_rows:?}"
+        );
+        assert!(
+            no_usage_rows[1].1 >= 2.0 * no_usage_rows[0].1,
+            "no-usage batch step ratio collapsed: {no_usage_rows:?}"
         );
         let min_no_usage_ms = wall_floor(no_usage_repeats, no_usage_tokens - 1)
             * (no_usage_rows[0].1 + no_usage_rows[1].1);
@@ -2822,9 +2848,17 @@ mod tests {
                 min_sweep_ms <= sweep_ms + 1e-3,
                 "{label}: coalesced step medians imply >= {min_sweep_ms:.2}ms, exceeding run wall {sweep_ms:.2}ms: {coalesced_rows:?}"
             );
+            assert!(
+                coalesced_rows[1].1 <= 2.0 * coalesced_rows[0].1
+                    && coalesced_rows[0].1 <= 2.0 * coalesced_rows[1].1,
+                "{label}: coalesced batches diverged: {coalesced_rows:?}"
+            );
         }
 
-        let (slow_tokens, slow_repeats, fast_ms, slow_ms) = (5usize, 5usize, 15u64, 200u64);
+        const SLOW_TOKENS: usize = 5;
+        const SLOW_REPEATS: usize = 5;
+        const FAST_MS: u64 = 15;
+        const SLOW_MS: u64 = 200;
         let decode_wave = Arc::new(AtomicUsize::new(0));
         let decode_wave_srv = Arc::clone(&decode_wave);
         let (slow_rep, slow_rep_ms) = run_with_concurrent_sse_stub(
@@ -2838,17 +2872,18 @@ mod tests {
                     return StubPlan::stream(asked, |_| Duration::ZERO, Some(usage));
                 }
                 let seq = decode_wave_srv.fetch_add(1, AtomicOrdering::SeqCst);
-                let slow = seq == 2 || seq == 9 || seq == 10;
+                let mid = SLOW_REPEATS / 2;
+                let slow = seq == mid || (seq >= SLOW_REPEATS && (seq - SLOW_REPEATS) / 2 == mid);
                 let step_for = if slow {
-                    (|_: usize| Duration::from_millis(200)) as fn(usize) -> Duration
+                    (|_: usize| Duration::from_millis(SLOW_MS)) as fn(usize) -> Duration
                 } else {
-                    (|_: usize| Duration::from_millis(15)) as fn(usize) -> Duration
+                    (|_: usize| Duration::from_millis(FAST_MS)) as fn(usize) -> Duration
                 };
                 StubPlan::stream(asked, step_for, Some(usage))
             },
             |port| async move {
                 timed_run(
-                    &decode_cli(port, "1,2", slow_tokens, slow_repeats, "43"),
+                    &decode_cli(port, "1,2", SLOW_TOKENS, SLOW_REPEATS, "43"),
                     &mut Vec::new(),
                 )
                 .await
@@ -2861,15 +2896,19 @@ mod tests {
         for &(b, ms) in &slow_rows {
             assert!(
                 ms >= 12.0,
-                "one 200ms slow repeat of 5 below fast-step lower bound at batch={b}, got {ms:.2}ms"
+                "one {SLOW_MS}ms slow repeat of {SLOW_REPEATS} below fast-step lower bound at batch={b}, got {ms:.2}ms"
             );
         }
         let slow_floor = 0.5
-            * ((slow_repeats - 1) as f64 + slow_ms as f64 / fast_ms as f64)
-            * (slow_tokens - 1) as f64;
+            * ((SLOW_REPEATS - 1) as f64 + SLOW_MS as f64 / FAST_MS as f64)
+            * (SLOW_TOKENS - 1) as f64;
         assert!(
             slow_floor * (slow_rows[0].1 + slow_rows[1].1) <= slow_rep_ms,
             "slow repeat leaked into median: rows={slow_rows:?} run_wall={slow_rep_ms:.2}ms"
+        );
+        assert!(
+            slow_rows[1].1 <= 2.0 * slow_rows[0].1 && slow_rows[0].1 <= 2.0 * slow_rows[1].1,
+            "slow-repeat batches diverged: {slow_rows:?}"
         );
 
         let (stalled_tokens, stalled_repeats) = (10, 3);
@@ -2915,6 +2954,11 @@ mod tests {
                 * (stalled_rows[0].1 + stalled_rows[1].1)
                 <= stalled_ms,
             "mid-stream stall inflated step beyond window mean: rows={stalled_rows:?} run_wall={stalled_ms:.2}ms"
+        );
+        assert!(
+            stalled_rows[1].1 <= 2.0 * stalled_rows[0].1
+                && stalled_rows[0].1 <= 2.0 * stalled_rows[1].1,
+            "mid-stream stall batches diverged: {stalled_rows:?}"
         );
     }
 
@@ -2971,6 +3015,10 @@ mod tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
         assert!(rows[0].1 >= 12.0 && rows[1].1 >= 48.0, "{rows:?}");
+        assert!(
+            rows[1].1 >= 2.0 * rows[0].1,
+            "surviving batch step ratio collapsed: {rows:?}"
+        );
         let min_fit_ms = wall_floor(fit_repeats, fit_tokens - 1) * (rows[0].1 + rows[1].1);
         assert!(
             min_fit_ms <= fit_ms + 1e-3,
@@ -3074,6 +3122,10 @@ mod tests {
         assert!(
             eos_rows[0].1 >= 12.0 && eos_rows[1].1 >= 48.0,
             "{eos_rows:?}"
+        );
+        assert!(
+            eos_rows[1].1 >= 2.0 * eos_rows[0].1,
+            "EOS-repeat batch step ratio collapsed: {eos_rows:?}"
         );
         let min_eos_ms = wall_floor(eos_repeats, eos_tokens - 1) * eos_rows[0].1
             + wall_floor(eos_repeats - 1, eos_tokens - 1) * eos_rows[1].1;
@@ -3417,11 +3469,15 @@ mod tests {
         let t_one = calibrated_table(fit_one.expect("1-token sweep"));
         assert_eq!(t_def.len(), 2);
         assert_eq!(t_one.len(), 2);
-        for (&(x_def, _), &(x_one, y_one)) in t_def.iter().zip(&t_one) {
+        for (&(x_def, y_def), &(x_one, y_one)) in t_def.iter().zip(&t_one) {
             assert_eq!(x_def, x_one);
             assert!(
                 y_one >= 250.0,
                 "1-token sweep missed 300ms delay at x={x_one}: {y_one:.1}ms"
+            );
+            assert!(
+                y_one >= 2.0 * y_def,
+                "default sweep TTFT approached 1-token delay at x={x_def}: one={y_one:.1}ms default={y_def:.1}ms"
             );
         }
         let min_one_ms = wall_floor(REPEATS, 1) * (t_one[0].1 + t_one[1].1);
