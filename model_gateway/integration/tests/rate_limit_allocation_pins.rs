@@ -1,8 +1,3 @@
-//! What a tenant reservation allocates, pinned at today's count, so the
-//! next change that adds a copy to the reserve path fails a test rather
-//! than moving a bench inside its noise. A separate executable, so it can
-//! declare the counting allocator the pin needs.
-
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 #![expect(
     clippy::print_stderr,
@@ -27,7 +22,6 @@ use smg::{
 use uuid::Uuid;
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -55,15 +49,12 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// A manager over the in-memory backend: one tenant budget with a model rule
-/// the reserved model matches, so a reservation takes both buckets.
 fn manager(dir: &std::path::Path) -> Arc<RateLimitManager> {
     let path = dir.join("rate_limit.yaml");
     std::fs::write(
@@ -82,8 +73,6 @@ fn manager(dir: &std::path::Path) -> Arc<RateLimitManager> {
         .expect("the limiter is enabled")
 }
 
-/// One logical request's reservation under `charge_id` and its settlement,
-/// as the routers do it; a denial comes back with its retry-after seconds.
 async fn reserve_and_settle(
     manager: &RateLimitManager,
     charge_id: Uuid,
@@ -111,18 +100,6 @@ async fn reserve_and_settle(
     }
 }
 
-/// A reservation that takes the tenant-global bucket and a model rule's,
-/// settled: the shared handle alone, with or without a rule. The in-memory
-/// backend is called by static dispatch, so its reserve and settle build no
-/// boxed future, and a rule's scope key shares the rule's id with the
-/// compiled policy; nothing per bucket beyond its key.
-///
-/// The map of active reservations is sharded, and a shard allocates its
-/// table on its first insert; which shard a charge id lands in follows the
-/// process's hash seed, so a reservation under a fresh id grows the map or
-/// not by chance (the more shards, the more often). Each measured
-/// reservation therefore reuses a charge id a warm-up reservation settled:
-/// its shard has its table, and the count is the reserve path's own.
 #[test]
 fn a_reservation_with_a_model_rule_allocates_this_much() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -130,7 +107,6 @@ fn a_reservation_with_a_model_rule_allocates_this_much() {
         .enable_all()
         .build()
         .expect("a runtime");
-    // The manager spawns its idle-bucket sweep on the runtime it is built in.
     let manager = {
         let _runtime = runtime.enter();
         manager(dir.path())
@@ -138,8 +114,6 @@ fn a_reservation_with_a_model_rule_allocates_this_much() {
     let tenant = TenantKey::new("auth:team-red");
     let ruled_id = Uuid::now_v7();
     let plain_id = Uuid::now_v7();
-    // Warm: the buckets exist, and each measured charge id has been through
-    // the active map once.
     for _ in 0..8 {
         runtime
             .block_on(reserve_and_settle(
@@ -150,6 +124,7 @@ fn a_reservation_with_a_model_rule_allocates_this_much() {
             ))
             .expect("admitted under an ample budget");
     }
+    // Each measured id goes through once first: an active map shard allocates on first insert.
     for (charge_id, model) in [(ruled_id, "ruled-model"), (plain_id, "other-model")] {
         runtime
             .block_on(reserve_and_settle(&manager, charge_id, &tenant, model))

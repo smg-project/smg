@@ -1,15 +1,5 @@
-//! The wedge veto against an engine building a kernel for a prompt shape it
-//! has not run. A realistic mock engine behind a gRPC router pushes its load
-//! records, the engine's silence on its in-flight requests among them, over
-//! the KV-event stream; the wedge budget is the default three seconds (the
-//! built context applies its configuration's liveness budgets and this
-//! test's configuration leaves them). The first prompt longer than any the worker
-//! has answered holds
-//! the engine for several budgets with nothing produced (the mock's
-//! cold-shape hook; a minute on a real engine): the gateway must not veto
-//! the worker, and the request completes on it. An engine frozen on a shape
-//! the worker has shown (the mock's pause hook) is still vetoed within the
-//! budget, and re-admitted when it produces again.
+//! The wedge veto must not fire on an engine building a kernel for a prompt shape it has not run,
+//! but still vetoes an engine frozen on a shape it has shown.
 
 use std::{
     sync::Arc,
@@ -33,22 +23,14 @@ use smg_worker::{
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
 const MODEL: &str = "cold-shape-test-model";
-/// The wedge budget, the default: a worker whose engine is silent on its
-/// requests this long is vetoed.
+/// The default `worker_wedge_secs`, which this test leaves; `BUILD` must stay well past it.
 const WEDGE: Duration = Duration::from_secs(3);
-/// The engine's hold before the pass that first runs a prompt longer than
-/// any it has run: several budgets, as a kernel build is on a real engine.
 const BUILD: Duration = Duration::from_secs(8);
-/// A pushed record carries the engine's silence within about a second of
-/// it crossing a whole second: a veto due at the budget shows within this.
 const VERDICT_BOUND: Duration = Duration::from_secs(5);
-/// A shape shown, the same prompt again: served within this.
 const SERVED_BOUND: Duration = Duration::from_secs(2);
 const SHORT_PROMPT: usize = 8;
 const LONG_PROMPT: usize = 64;
 
-/// An in-process realistic mock engine with its admin API, both stopped
-/// when the test ends.
 struct MockEngine {
     port: u16,
     admin_port: u16,
@@ -70,8 +52,6 @@ impl MockEngine {
             .await
             .expect("bind the mock engine");
         let port = listener.local_addr().expect("mock engine address").port();
-        // Bound here and handed to the admin server below, as the engine's
-        // listener is: the port is never released for another test to take.
         let admin_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind the mock engine's admin API");
@@ -112,8 +92,6 @@ impl MockEngine {
             },
         ));
         let (stop_admin, admin_stopped) = oneshot::channel();
-        // The listener is bound and queuing connections already: the first
-        // admin call needs no wait for the server to come up.
         let admin = tokio::spawn(mock_worker::admin::serve_with_listener_until(
             cfg,
             admin_listener,
@@ -135,7 +113,6 @@ impl MockEngine {
         }
     }
 
-    /// Switch a fault hook of the engine through its admin API.
     #[expect(
         clippy::expect_used,
         reason = "test helper: an admin API that does not answer fails the test"
@@ -167,7 +144,6 @@ impl MockEngine {
     }
 }
 
-/// A completion of `prompt_tokens` tokens of the mock tokenizer's vocabulary.
 #[expect(
     clippy::expect_used,
     reason = "test helper: a malformed fixture request fails the fixture"
@@ -196,16 +172,12 @@ async fn request_status(router: &dyn RouterTrait, prompt_tokens: usize) -> u16 {
         .as_u16()
 }
 
-/// What a request saw of the worker's veto: its status, how long it took,
-/// and the first veto while it ran with when the veto came.
 struct Watched {
     status: u16,
     took: Duration,
     first_veto: Option<(String, Duration)>,
 }
 
-/// Run a completion of `prompt_tokens` tokens while watching the worker's
-/// veto.
 async fn request_watched(
     router: &dyn RouterTrait,
     worker: &Arc<dyn Worker>,
@@ -234,14 +206,9 @@ async fn request_watched(
     }
 }
 
-/// A gRPC regular router over one worker, with the worker's pushed load
-/// records reaching the gateway through its KV-event stream and the default
-/// wedge budget. The health probes are off: the worker is set ready.
 struct Bed {
     router: Box<dyn RouterTrait>,
     worker: Arc<dyn Worker>,
-    /// Held for the test: the KV-event monitor keeps the subscription up,
-    /// the context the worker monitor the records are applied through.
     _kv_monitor: Arc<KvEventMonitor>,
     _app_context: Arc<AppContext>,
 }
@@ -251,8 +218,6 @@ struct Bed {
     reason = "test helper: a router that does not build fails the fixture"
 )]
 async fn build_bed(port: u16) -> Bed {
-    // The gateway's log: what the KV-event subscription and the liveness
-    // rules did, for a failing run.
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::DEBUG)
         .try_init();
@@ -297,10 +262,6 @@ async fn build_bed(port: u16) -> Bed {
     }
 }
 
-/// The worker has answered a short prompt. The first longer prompt holds
-/// the engine for several budgets with nothing produced while its records
-/// keep coming: no veto, and the request completes on the worker. The shape
-/// built, the next prompt of it is served at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kernel_built_for_a_new_shape_is_not_a_wedge() {
     let engine = MockEngine::start().await;
@@ -354,10 +315,6 @@ async fn a_kernel_built_for_a_new_shape_is_not_a_wedge() {
     engine.stop().await;
 }
 
-/// The worker has answered the long prompt. Frozen on another one of the
-/// same shape (the mock's pause: no passes, records still flowing with the
-/// engine's silence), it is vetoed within the budget and a record; thawed,
-/// its first token re-admits it and the request completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
     clippy::disallowed_methods,

@@ -1,5 +1,4 @@
-//! The host's partner lists define which workers pair. Convert worker identities to pool
-//! positions for [`PartnerClasses::number_first`] so every caller uses the same pairing rule.
+//! Converts worker identities to pool positions so every caller uses the same pairing rule.
 
 use std::{ptr, sync::Arc};
 
@@ -39,18 +38,8 @@ struct Listed<'a> {
 }
 
 impl PartnerClasses {
-    /// Builds classes in pool order. Call once per membership, never per request. This allocates
-    /// and the work grows with the lists.
-    ///
-    /// `paired` must yield prefills with partners in `prefill_pool` order and each list in
-    /// `decode_pool` order, using the same worker objects. Omitted prefills have no partners.
-    /// Each sequence stops matching at the first worker outside its pool or out of order.
-    /// - That decode and the rest of its list are ignored. With debug assertions this panics.
-    /// - That prefill and the rest of `paired` get no partners in any build.
-    ///
-    /// With `first_on_runtime`, partners on the prefill's known runtime go first, ahead of
-    /// unknown runtimes. No partner goes first if the flag is off or the prefill's runtime
-    /// is unknown. Prefills sharing a list handle and runtime preference reuse pool positions.
+    /// Call once per membership, never per request: it allocates. `paired` must yield prefills in
+    /// `prefill_pool` order and each list in `decode_pool` order, with the same worker objects.
     #[must_use]
     pub fn of_worker_lists<'a>(
         prefill_pool: &[Arc<dyn Worker>],

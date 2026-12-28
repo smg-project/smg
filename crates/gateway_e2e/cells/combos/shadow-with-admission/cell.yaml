@@ -1,0 +1,39 @@
+shows: A shadowed request is admitted and charged once, so ten requests fill a budget of ten while the shadow decides beside each of them.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: turns, count: 10 }
+  - send: { as: over }
+
+expect:
+  # A shadow charged too would spend the budget at the fifth request.
+  - answers:
+      of: turns
+      status: 200
+      worker: { a: 5, b: 5 }
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+  - received: { a: 5, b: 5 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 10
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused }
+      is: 1
+  # The shadow's passthrough keeps one worker; the live profile takes both
+  # in turn, so half its decisions agree.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: agreed }
+      is: 5
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-target }
+      is: 5

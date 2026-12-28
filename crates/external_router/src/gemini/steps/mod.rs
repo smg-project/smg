@@ -1,8 +1,3 @@
-//! Step implementations for the Gemini Interactions state machine.
-//!
-//! Each step is a standalone async function that reads/writes `RequestContext`
-//! and updates `ctx.state` to drive the state machine forward.
-
 mod non_stream_execution;
 mod previous_interaction_loading;
 mod request_building;

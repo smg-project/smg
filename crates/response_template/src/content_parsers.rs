@@ -14,7 +14,6 @@ use crate::{
     response_templates::ResponseTemplateField,
 };
 
-/// transformers: the keys of `CONTENT_PARSERS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContentParser {
     Text,
@@ -46,7 +45,6 @@ impl ContentParser {
     }
 }
 
-/// A content parser with the `content_args` it reads.
 #[derive(Debug)]
 pub(crate) struct Content {
     pub(crate) parser: ContentParser,
@@ -56,7 +54,6 @@ pub(crate) struct Content {
     allow_non_json: bool,
     /// `None`: transformers raises `ValueError` on every close.
     tag_pattern: Option<Pattern>,
-    /// The tag pattern as the `regex` module reads it, for the compile.
     #[cfg(feature = "symphony")]
     tag_regex: Option<Regex>,
     value_parser: Option<Box<Content>>,
@@ -66,7 +63,6 @@ pub(crate) struct Content {
 }
 
 impl Content {
-    /// The parser without `content_args`.
     pub(crate) fn plain(parser: ContentParser) -> Self {
         Self {
             parser,
@@ -84,8 +80,6 @@ impl Content {
         }
     }
 
-    /// A value parser as a compiled table reads a tagged value with it: `parser`, its `strip`,
-    /// and for `json` its dialect and whether text that is not JSON reads as text.
     #[cfg(feature = "symphony")]
     pub(crate) fn value(
         parser: ContentParser,
@@ -103,47 +97,36 @@ impl Content {
         }
     }
 
-    /// Whether the parser strips its text (`strip`, on unless `content_args` turn it off).
     #[cfg(feature = "symphony")]
     pub(crate) fn strips(&self) -> bool {
         self.strip
     }
 
-    /// Whether the JSON is written in a dialect: keys without quotes, or strings between the
-    /// template's own delimiters.
     #[cfg(feature = "symphony")]
     pub(crate) fn json_dialect(&self) -> bool {
         self.unquoted_keys || !self.string_delims.is_empty()
     }
 
-    /// Whether a key written twice keeps every value (`merge_duplicates`).
     #[cfg(feature = "symphony")]
     pub(crate) fn merges_duplicates(&self) -> bool {
         self.merge_duplicates
     }
 
-    /// `xml-inline`'s `tag_pattern` as the `regex` module reads it, when there is one that this
-    /// crate runs.
     #[cfg(feature = "symphony")]
     pub(crate) fn tag_regex(&self) -> Option<&Regex> {
         self.tag_regex.as_ref()
     }
 
-    /// The parser a tagged value's text reads with (`value_parser`), when the template names one.
     #[cfg(feature = "symphony")]
     pub(crate) fn value_parser(&self) -> Option<&Self> {
         self.value_parser.as_deref()
     }
 
-    /// `json`'s dialect and fallback: whether keys may be bare (`unquoted_keys`), the delimiters
-    /// of its own strings (`string_delims`), and whether text that is not JSON reads as `text`
-    /// (`allow_non_json`).
     #[cfg(feature = "symphony")]
     pub(crate) fn json_args(&self) -> (bool, &[(String, String)], bool) {
         (self.unquoted_keys, &self.string_delims, self.allow_non_json)
     }
 
-    /// Check the `content_args` the parser reads (`None` when absent).
     pub(crate) fn new(parser: ContentParser, args: Option<&Value>) -> Result<Self, Unsupported> {
         let empty = Map::new();
         let args = match args {
@@ -196,7 +179,6 @@ impl Content {
         Ok(content)
     }
 
-    /// transformers: `parse_content`.
     pub(crate) fn parse(&self, text: &str, taint: &mut Taint) -> PyResult<Value> {
         let tainted = |(value, t): (Value, Taint), taint: &mut Taint| {
             if t.is_some() {
@@ -222,7 +204,6 @@ impl Content {
         }
     }
 
-    /// transformers: `_text`.
     fn text<'a>(&self, text: &'a str) -> &'a str {
         if self.strip {
             py::strip(text)
@@ -231,9 +212,6 @@ impl Content {
         }
     }
 
-    /// transformers: `_json`. `string_delims` spans are cut out first
-    /// (`re.sub` of `open(.*?)close`), bare keys are quoted, and the spans
-    /// come back as JSON strings.
     fn json(&self, text: &str, taint: &mut Taint) -> PyResult<Value> {
         if !self.string_delims.is_empty() && text.contains(['\x01', '\x02']) {
             return Err(PyError::value(
@@ -272,7 +250,6 @@ impl Content {
         }
     }
 
-    /// transformers: `_xml_inline`.
     fn xml_inline(&self, text: &str, taint: &mut Taint) -> PyResult<Value> {
         let Some(pattern) = &self.tag_pattern else {
             return Err(PyError::value(
@@ -311,7 +288,6 @@ impl Content {
         Ok(Value::Object(out))
     }
 
-    /// transformers: `_kv_lines`.
     fn kv_lines(&self, text: &str, taint: &mut Taint) -> PyResult<Value> {
         let mut out = Map::new();
         for line in text.split(self.line_sep.as_str()) {
@@ -326,7 +302,6 @@ impl Content {
     }
 }
 
-/// transformers: `_sub_parse`.
 fn sub_parse(raw: &str, value_parser: Option<&Content>, taint: &mut Taint) -> PyResult<Value> {
     match value_parser {
         None => Ok(Value::String(raw.to_owned())),
@@ -334,7 +309,6 @@ fn sub_parse(raw: &str, value_parser: Option<&Content>, taint: &mut Taint) -> Py
     }
 }
 
-/// `string_delims` as `(open, close)` pairs of non-empty strings.
 fn string_delims(value: &Value) -> Option<Vec<(String, String)>> {
     value
         .as_array()?
@@ -350,7 +324,6 @@ fn string_delims(value: &Value) -> Option<Vec<(String, String)>> {
         .collect()
 }
 
-/// A tag pattern whose `key` and `value` groups every match sets.
 fn tag_pattern(source: &str) -> Result<Pattern, Unsupported> {
     let pattern = Pattern::new(source, Role::Finditer)?;
     if ["key", "value"]
@@ -364,7 +337,6 @@ fn tag_pattern(source: &str) -> Result<Pattern, Unsupported> {
     Ok(pattern)
 }
 
-/// `value_parser`: a dict with a known `name` and dict `args`.
 fn value_parser(value: Option<&Value>) -> Result<Option<Box<Content>>, Unsupported> {
     let spec = match value {
         None | Some(Value::Null) => return Ok(None),
@@ -400,10 +372,8 @@ fn cut_delimited(text: &str, open: &str, close: &str, captured: &mut Vec<String>
     out
 }
 
-/// `for i, span in enumerate(captured): text = text.replace(f"\x01{i}\x02",
-/// json.dumps(span))`, in one pass. The sentinels are disjoint and a dumped
-/// span holds no `\x01` or `\x02`, so each replacement leaves the others'
-/// occurrences as they were.
+/// The sentinels are disjoint and a dumped span holds no `\x01` or `\x02`, so one pass gives the
+/// same result as replacing each in turn.
 fn restore_delimited(text: &str, captured: &[String]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -470,13 +440,9 @@ fn is_path(path: &str) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// The steps the checks of a transform took, one a byte `has_placeholder`
-    /// read and one a comparison of two paths in `shares_values`: for a test
-    /// to count.
     pub(crate) static TRANSFORM_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// One step of a check of a transform, counted in tests alone.
 fn transform_step() {
     #[cfg(test)]
     TRANSFORM_STEPS.with(|steps| steps.set(steps.get() + 1));
@@ -499,7 +465,6 @@ fn has_placeholder(s: &str) -> bool {
     })
 }
 
-/// transformers: `validate_transform_strings`.
 pub(crate) fn validate_transform_strings(scope: &str, transform: &Value) -> Result<(), LoadError> {
     match transform {
         Value::Object(map) => map
@@ -520,10 +485,8 @@ pub(crate) fn validate_transform_strings(scope: &str, transform: &Value) -> Resu
     }
 }
 
-/// Whether `transform` would put one value that transformers may later
-/// change in place (tool-call arguments) at two paths: two placeholders whose
-/// paths are equal or one extends the other. Captured groups are strings, so
-/// only paths into parsed content count.
+/// Whether `transform` would put one value that transformers may later change in place at two
+/// paths. Captured groups are strings, so only paths into parsed content count.
 pub(crate) fn shares_values(transform: &Value, each: bool, parser: ContentParser) -> bool {
     fn paths<'a>(t: &'a Value, out: &mut Vec<Vec<&'a str>>) {
         match t {
@@ -551,7 +514,6 @@ pub(crate) fn shares_values(transform: &Value, each: bool, parser: ContentParser
     })
 }
 
-/// transformers: `_apply_transform`.
 fn apply_transform(transform: &Value, scope: &Map<String, Value>) -> PyResult<Value> {
     match transform {
         Value::Object(map) => map
@@ -595,7 +557,6 @@ fn apply_transform(transform: &Value, scope: &Map<String, Value>) -> PyResult<Va
     }
 }
 
-/// transformers: `process_field`.
 pub(crate) fn process_field(
     body: &str,
     field: &ResponseTemplateField,

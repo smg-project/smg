@@ -1,5 +1,3 @@
-//! Core MCP client infrastructure.
-
 /// Sentinel value used as the server key when the actual server cannot be determined
 /// (e.g. tool not found, ambiguous collision).
 pub const UNKNOWN_SERVER_KEY: &str = "unknown";

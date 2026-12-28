@@ -1,4 +1,3 @@
-//! smg-tok: the adapter of this crate (`llm-tokenizer`, a path dependency on the checkout around it).
 #![allow(clippy::expect_used)]
 
 #[path = "../../cells.rs"]
@@ -139,9 +138,6 @@ fn factory(dir: &Path, flags: &HashMap<String, String>) -> Result<Box<dyn Tok>, 
             )
         })
         .unwrap_or_else(|| "tiktoken".to_string());
-    // `--l0 on` wraps the tokenizer in the crate's whole-text
-    // exact-match cache, `CachedTokenizer::new(inner, CacheConfig::default())` (L0 on: 10,000 entries, 256 MiB; L1 off),
-    // The crate is untouched; the wrap lives in this harness, and the published tables run without it.
     let inner: Arc<dyn TokenizerTrait> = if flags.get("l0").map(String::as_str) == Some("on") {
         path.push_str("+l0");
         Arc::new(llm_tokenizer::CachedTokenizer::new(
@@ -159,14 +155,12 @@ fn factory(dir: &Path, flags: &HashMap<String, String>) -> Result<Box<dyn Tok>, 
 }
 
 fn main() {
-    // SMG_TOK_TRACE=1 with RUST_LOG=info prints the crate's load log (the encode path chosen and the declines).
     if std::env::var_os("SMG_TOK_TRACE").is_some() {
         tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .with_writer(std::io::stderr)
             .init();
     }
-    // `dump-json <dir>`: the configured pipeline as the crate serializes it (what the v1 and fastokens paths read).
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("dump-json") {
         let inner = create_tokenizer(&args[2]).expect("load");

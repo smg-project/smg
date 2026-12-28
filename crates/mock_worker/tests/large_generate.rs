@@ -1,6 +1,5 @@
-//! The `Generate` of a long prompt reaches the mock worker. A gateway sends a
-//! prompt's token ids as one message; a million of them are a few megabytes,
-//! which tonic's default message limit (4 MiB) refuses.
+//! A million prompt token ids (three bytes each as varints) with 4 MiB of prompt text, about 7 MB
+//! on the wire, which tonic's default message limit (4 MiB) refuses.
 
 use futures::StreamExt;
 use mock_worker::config::Config;
@@ -10,9 +9,6 @@ use ts::generate_response::Response as GenResp;
 mod common;
 use common::start;
 
-/// A million-token prompt as a gateway sends it: ids of a six-figure
-/// vocabulary (three bytes each as varints) with the prompt text alongside,
-/// about 7 MB on the wire.
 fn million_token_request() -> ts::GenerateRequest {
     let input_ids: Vec<u32> = (0..1_048_576u32).map(|i| 100_000 + (i % 50_000)).collect();
     ts::GenerateRequest {
@@ -30,8 +26,6 @@ fn million_token_request() -> ts::GenerateRequest {
     }
 }
 
-/// By default the worker takes a message of any size, as the engine
-/// servicers do, and answers the stream through to its `Complete`.
 #[tokio::test]
 async fn a_million_token_generate_round_trips_by_default() {
     let client = start(Config::default()).await.expect("the worker starts");
@@ -55,8 +49,6 @@ async fn a_million_token_generate_round_trips_by_default() {
     );
 }
 
-/// `--grpc-max-message-bytes` sets the limit; a message above it is refused
-/// as tonic refuses it, naming the size it found.
 #[tokio::test]
 async fn a_configured_limit_refuses_a_larger_message() {
     let client = start(Config {

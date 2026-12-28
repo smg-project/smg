@@ -10,10 +10,9 @@ use tracing_subscriber::{filter::LevelFilter, Layer};
 use super::{is_otel_enabled, with_trace_context_http, CustomOtelFilter};
 use crate::observability::logging::test_support::test_subscriber;
 
-/// While tracing is off (no test of this binary turns it on) nothing is
-/// written into the headers, so the caller's map is lent, not copied.
 #[test]
 fn the_callers_headers_are_lent_while_tracing_is_off() {
+    // No test of this binary may turn tracing on: the flag is process-wide.
     assert!(!is_otel_enabled());
     let mut headers = HeaderMap::new();
     headers.insert("x-request-id", HeaderValue::from_static("r-1"));
@@ -24,8 +23,6 @@ fn the_callers_headers_are_lent_while_tracing_is_off() {
     assert!(with_trace_context_http(None).is_empty());
 }
 
-/// The trace layer's level is the more verbose of INFO and the log level: the spans export
-/// at `--log-level warn` and `error`, and a finer log level reaches the trace targets' events.
 #[test]
 fn the_trace_filter_sits_at_info_or_finer_with_the_log_level() {
     for (log_level, expected) in [
@@ -43,7 +40,6 @@ fn the_trace_filter_sits_at_info_or_finer_with_the_log_level() {
     }
 }
 
-/// A layer that records the level of every event it is handed.
 struct Recorder(Arc<Mutex<Vec<Level>>>);
 
 impl<S: Subscriber> Layer<S> for Recorder {
@@ -56,8 +52,6 @@ impl<S: Subscriber> Layer<S> for Recorder {
     }
 }
 
-/// Behind the filter at `--log-level warn`, an INFO event of a trace target reaches the
-/// layer and a DEBUG one does not; at `--log-level debug` the DEBUG one does too.
 #[test]
 fn the_filter_admits_the_trace_targets_at_its_own_level() {
     let seen = |log_level: LevelFilter| {

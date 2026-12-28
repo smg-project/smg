@@ -1,9 +1,5 @@
-//! The tokenizer fetch through a recorder on each wire: a fetch made through
-//! it ends as the engine ends it, and the info file of the recorder holds
-//! the fetch once, as the engine sent it. A test binary of its own: the
-//! answers the engine hands back stand in the store of the process, which
-//! keeps the first answer of a call path: every test here hands back the
-//! same answers.
+//! A test binary of its own: the store of the process keeps the first answer of a call path, so
+//! every test here hands back the same answers.
 
 use std::sync::Arc;
 
@@ -19,11 +15,8 @@ use smg_grpc_client::{
 };
 use tokio::net::TcpListener;
 
-/// The data of the two chunks the engine sends.
 const DATA: [&[u8]; 2] = [b"the first chunk of a tokenizer, ", b"the last chunk"];
-/// The fingerprint of the last chunk: the SHA-256 of the data of both.
 const SHA256: &str = "18012ae635f6231e0768caf4067c540382348cec0ff101234f9a90d114c83d56";
-/// Each wire with the service its calls are named by.
 const WIRES: [(SchedulerWire, &str); 4] = [
     (SchedulerWire::Vllm, "/vllm.grpc.engine.VllmEngine"),
     (
@@ -37,8 +30,6 @@ const WIRES: [(SchedulerWire, &str); 4] = [
     (SchedulerWire::Trtllm, "/trtllm.TrtllmService"),
 ];
 
-/// The fetch as an info file holds it, in hex: the chunks one behind the
-/// other, each behind its length.
 fn fetch() -> anyhow::Result<String> {
     let mut kept = Vec::new();
     for (data, sha256) in [(DATA[0], ""), (DATA[1], SHA256)] {
@@ -53,7 +44,6 @@ fn fetch() -> anyhow::Result<String> {
     Ok(kept.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Serve `cfg` as a gRPC worker of `wire` on a free port: its address.
 async fn start(wire: SchedulerWire, cfg: Config) -> anyhow::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -71,11 +61,8 @@ async fn start(wire: SchedulerWire, cfg: Config) -> anyhow::Result<String> {
     Ok(format!("http://127.0.0.1:{port}"))
 }
 
-/// What a tokenizer fetch gave: the data of its chunks with the fingerprint,
-/// or the failure as its client words it.
 type Fetched = Result<(Vec<u8>, String), String>;
 
-/// The tokenizer fetch of a client.
 macro_rules! fetched {
     ($client:ty, $address:expr) => {{
         let client = <$client>::connect($address)
@@ -85,12 +72,11 @@ macro_rules! fetched {
         client
             .get_tokenizer()
             .await
-            .map(|bundle| (bundle.compressed_data, bundle.sha256))
+            .and_then(|bundle| Ok((bundle.read_bytes()?, bundle.sha256)))
             .map_err(|e| e.to_string())
     }};
 }
 
-/// What a tokenizer fetch of the worker of `wire` at `address` gives.
 async fn fetched(wire: SchedulerWire, address: &str) -> anyhow::Result<Fetched> {
     Ok(match wire {
         SchedulerWire::Vllm => fetched!(VllmEngineClient, address),
@@ -100,16 +86,10 @@ async fn fetched(wire: SchedulerWire, address: &str) -> anyhow::Result<Fetched> 
     })
 }
 
-/// A wire by its name: what two fetches gave and the fetch lines its info
-/// file holds behind them.
 type Kept = (&'static str, [Fetched; 2], Vec<(String, String)>);
 
-/// What each wire kept and what is wanted of it: two fetches, one behind the
-/// other, through the first and the last of the `workers` gRPC workers of a
-/// recorder. The workers of a process serve the same flags: one record path.
 async fn two_fetches(workers: usize) -> anyhow::Result<(Vec<Kept>, Vec<Kept>)> {
     let dir = tempfile::tempdir().context("temp dir")?;
-    // The engine: a replay whose record holds the fetch of each wire.
     let engine = dir.path().join("engine.jsonl");
     std::fs::write(&engine, "").context("the record file of the engine")?;
     let sent = fetch()?;

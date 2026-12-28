@@ -10,8 +10,6 @@ fn bar(cell: &str, metric: &str, under: f64) -> Bar {
     }
 }
 
-/// Every bar of the harness names a cell of its table that is read beside a control,
-/// and one of the figures such a cell adds to its control's.
 #[test]
 fn the_harness_own_bars_name_cells_and_figures_of_its_table() {
     let (bars, table) = (Bars::builtin().unwrap(), Table::current().unwrap());
@@ -52,12 +50,10 @@ fn figures_miss_a_bar_only_where_no_repeat_is_under_it() {
     assert_eq!(judge(&most, &[1001.0, 1200.0, 1100.0]), "over");
     // A figure at the bar is not under it.
     assert_eq!(judge(&most, &[1000.0, 1000.0, 1000.0]), "over");
-    // The middle is over the bar and one repeat is under it: the noise's, not failed.
     assert_eq!(
         judge(&most, &[990.0, 1200.0, 1100.0]),
         "suspect (a repeat is under the bar)"
     );
-    // The middle is under it: one repeat over is no miss.
     assert_eq!(judge(&most, &[990.0, 995.0, 1100.0]), "within");
     assert_eq!(judge(&most, &[]), "no value");
 }
@@ -82,22 +78,16 @@ fn a_bar_is_read_at_every_pool_size_its_cell_ran_at() {
                 "rate-limit/64/ns_added_per_decision",
                 &[465.0, 470.0, 475.0],
             ),
-            // Another cell whose name begins alike, and another figure of the cell.
             (
                 "rate-limit-refused/8/ns_added_per_decision",
                 &[9000.0, 9000.0, 9000.0],
             ),
             ("rate-limit/8/ns_per_decision", &[9000.0, 9000.0, 9000.0]),
-            // A size the cell ran at with no figure beside its control.
             ("rate-limit/4096/ns_per_decision", &[9000.0, 9000.0, 9000.0]),
-            // A size where one repeat of the cell's three gave that figure: the one
-            // under the bar does not keep it.
             ("rate-limit/128/ns_per_decision", &[9000.0, 9000.0, 9000.0]),
             ("rate-limit/128/ns_added_per_decision", &[400.0]),
         ],
     );
-    // A size where one repeat gave that figure and another gave the cell's memory
-    // alone: two repeats ran the cell there, and no figure of it stands in both.
     let two = [
         (0, "rate-limit/256/ns_added_per_decision", 400.0),
         (1, "rate-limit/256/rss_anon_peak_mb", 5.0),

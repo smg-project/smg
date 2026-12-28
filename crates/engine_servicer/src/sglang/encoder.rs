@@ -2,7 +2,7 @@
 //! only an explicit released response permits the control owner to return execution permits.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -24,24 +24,38 @@ use smg_grpc_client::{
     sglang_proto as sg,
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch, Semaphore},
+    sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
 use tonic::{Request, Response, Status};
+use tonic_health::pb::health_server::HealthServer;
 use zeromq::{PullSocket, PushSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
-use crate::{BoxStream, ServerThread, ServicerError};
+use crate::{health::HealthReporter, BoxStream, ServerThread, ServicerError};
 
 const CANCEL_RECEIPT_GRACE: Duration = Duration::from_secs(30);
+const MAX_TRACKED_PINGS: usize = 8;
+
+/// Timing parameters for optional idle native-IPC liveness probing.
+#[derive(Clone, Copy)]
+pub(crate) struct HeartbeatConfig {
+    pub(crate) interval: Duration,
+    pub(crate) timeout: Duration,
+}
+
+const DEFAULT_HEARTBEAT: HeartbeatConfig = HeartbeatConfig {
+    interval: Duration::from_secs(5),
+    timeout: Duration::from_secs(20),
+};
 
 /// Distinguishes pre-send failures (slot may be released) from ambiguous post-send outcomes.
+#[derive(Debug)]
 enum NativeCallError {
     NotSent(Status),
     Ambiguous(Status),
 }
 
 impl NativeCallError {
-    /// Unwrap the underlying gRPC status regardless of send certainty.
     fn into_status(self) -> Status {
         match self {
             Self::NotSent(status) | Self::Ambiguous(status) => status,
@@ -51,18 +65,47 @@ impl NativeCallError {
 
 type PendingReply = Result<Value, NativeCallError>;
 
-/// Private same-host IPC command/reply channel to Python native encoder runtime.
+/// The same-host IPC channel that sends commands to the Python native encoder runtime and reads its
+/// replies.
 #[derive(Clone)]
 pub struct NativeEncoderLink {
     state: Arc<NativeState>,
-    commands: mpsc::Sender<(u64, ZmqMessage)>,
+    commands: mpsc::Sender<(CommandKind, ZmqMessage)>,
+}
+
+enum CommandKind {
+    Control,
+    Execute(u64),
+    Ping(u64),
+}
+
+struct PendingEntry {
+    sender: oneshot::Sender<PendingReply>,
+    dispatch_order: Option<u64>,
+}
+
+#[derive(Default)]
+struct PendingLedger {
+    entries: HashMap<u64, PendingEntry>,
+    next_dispatch_order: u64,
+    last_ping_dispatch: Option<(u64, u64)>,
 }
 
 struct NativeState {
     sequence: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<PendingReply>>>,
+    pending: Mutex<PendingLedger>,
     connected: AtomicBool,
+    alive: AtomicBool,
     failed: AtomicBool,
+    fatal_error: Mutex<Option<String>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReceiveOutcome {
+    Ready { heartbeat: bool },
+    Activity,
+    Pong(u64),
+    Ignored,
 }
 
 struct PendingCall {
@@ -72,8 +115,8 @@ struct PendingCall {
 
 impl Drop for PendingCall {
     fn drop(&mut self) {
-        if let Ok(mut pending) = self.state.pending.lock() {
-            pending.remove(&self.sequence);
+        if let Ok(mut ledger) = self.state.pending.lock() {
+            ledger.entries.remove(&self.sequence);
         }
     }
 }
@@ -84,6 +127,8 @@ struct NativeReply {
     sequence: u64,
     #[serde(default)]
     ready: bool,
+    #[serde(default)]
+    heartbeat: bool,
     #[serde(default)]
     result: Value,
     error: Option<String>,
@@ -97,6 +142,21 @@ impl NativeEncoderLink {
         events_endpoint: &str,
         capacity: usize,
     ) -> Result<Self, Status> {
+        Self::bind_with_heartbeat(
+            commands_endpoint,
+            events_endpoint,
+            capacity,
+            DEFAULT_HEARTBEAT,
+        )
+        .await
+    }
+
+    pub(crate) async fn bind_with_heartbeat(
+        commands_endpoint: &str,
+        events_endpoint: &str,
+        capacity: usize,
+        heartbeat: HeartbeatConfig,
+    ) -> Result<Self, Status> {
         if !commands_endpoint.starts_with("ipc://")
             || !events_endpoint.starts_with("ipc://")
             || capacity == 0
@@ -105,16 +165,24 @@ impl NativeEncoderLink {
                 "encoder wire requires bounded same-host IPC",
             ));
         }
+        if heartbeat.interval.is_zero() || heartbeat.timeout.is_zero() {
+            return Err(Status::invalid_argument(
+                "encoder heartbeat interval and timeout must be non-zero",
+            ));
+        }
         let mut commands = PushSocket::new();
         let mut events = PullSocket::new();
         commands.bind(commands_endpoint).await.map_err(wire_error)?;
         events.bind(events_endpoint).await.map_err(wire_error)?;
         let (tx, mut rx) = mpsc::channel(capacity);
+        let ping_commands = tx.downgrade();
         let state = Arc::new(NativeState {
             sequence: AtomicU64::new(1),
             pending: Mutex::default(),
             connected: AtomicBool::new(false),
+            alive: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            fatal_error: Mutex::new(None),
         });
         let link = Self {
             state: state.clone(),
@@ -127,10 +195,28 @@ impl NativeEncoderLink {
             reason = "server runtime owns the native IPC writer"
         )]
         tokio::spawn(async move {
-            while let Some((sequence, mut message)) = rx.recv().await {
+            while let Some((kind, mut message)) = rx.recv().await {
+                if let CommandKind::Ping(sequence) = kind {
+                    if let Ok(mut ledger) = writer.pending.lock() {
+                        ledger.next_dispatch_order += 1;
+                        let order = ledger.next_dispatch_order;
+                        ledger.last_ping_dispatch = Some((sequence, order));
+                    }
+                }
                 for attempt in 0..20 {
                     match commands.send(message).await {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            if let CommandKind::Execute(sequence) = kind {
+                                if let Ok(mut ledger) = writer.pending.lock() {
+                                    ledger.next_dispatch_order += 1;
+                                    let order = ledger.next_dispatch_order;
+                                    if let Some(entry) = ledger.entries.get_mut(&sequence) {
+                                        entry.dispatch_order = Some(order);
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         Err(zeromq::ZmqError::ReturnToSender {
                             message: returned, ..
                         }) if attempt < 19 => {
@@ -138,13 +224,15 @@ impl NativeEncoderLink {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                         Err(zeromq::ZmqError::ReturnToSender { .. }) => {
-                            if let Ok(mut pending) = writer.pending.lock() {
-                                if let Some(sender) = pending.remove(&sequence) {
-                                    let _ = sender.send(Err(NativeCallError::NotSent(
-                                        Status::unavailable(
-                                            "native encoder IPC peer not connected",
-                                        ),
-                                    )));
+                            if let CommandKind::Execute(sequence) = kind {
+                                if let Ok(mut ledger) = writer.pending.lock() {
+                                    if let Some(entry) = ledger.entries.remove(&sequence) {
+                                        let _ = entry.sender.send(Err(NativeCallError::NotSent(
+                                            Status::unavailable(
+                                                "native encoder IPC peer not connected",
+                                            ),
+                                        )));
+                                    }
                                 }
                             }
                             break;
@@ -157,7 +245,7 @@ impl NativeEncoderLink {
                     }
                 }
             }
-            writer.fail(Status::unavailable("native encoder command owner closed"));
+            writer.fail_closed(Status::unavailable("native encoder command owner closed"));
             closed.send_replace(true);
         });
         #[expect(
@@ -165,26 +253,120 @@ impl NativeEncoderLink {
             reason = "server runtime owns the native IPC reader"
         )]
         tokio::spawn(async move {
+            let mut heartbeat_enabled = false;
+            let mut last_reply = Instant::now();
+            let mut pending_ping: Option<(u64, Instant)> = None;
+            let mut sent_pings: VecDeque<u64> = VecDeque::with_capacity(MAX_TRACKED_PINGS);
             loop {
-                let message = tokio::select! {
-                    message = events.recv() => message,
-                    _ = closing.changed() => return,
-                };
-                let result = message.map_err(wire_error).and_then(|m| state.receive(m));
-                if let Err(error) = result {
-                    state.fail(error);
-                    return;
+                tokio::select! {
+                    biased;
+                    _ = closing.wait_for(|&closed| closed) => return,
+                    message = events.recv() => {
+                        match message.map_err(wire_error).and_then(|m| state.receive(m)) {
+                            Ok(ReceiveOutcome::Ready { heartbeat }) => {
+                                last_reply = Instant::now();
+                                pending_ping = None;
+                                sent_pings.clear();
+                                heartbeat_enabled |= heartbeat;
+                            }
+                            Ok(ReceiveOutcome::Activity) => {
+                                last_reply = Instant::now();
+                                pending_ping = None;
+                                if state.connected.load(Ordering::Acquire)
+                                    && !state.failed.load(Ordering::Acquire)
+                                    && !state.alive.swap(true, Ordering::AcqRel)
+                                {
+                                    tracing::info!("native encoder IPC liveness recovered");
+                                }
+                            }
+                            Ok(ReceiveOutcome::Pong(seq)) => {
+                                if accept_pong(&mut sent_pings, seq) {
+                                    last_reply = Instant::now();
+                                    if pending_ping.is_some_and(|(ping_seq, _)| ping_seq == seq) {
+                                        pending_ping = None;
+                                    }
+                                    if state.connected.load(Ordering::Acquire)
+                                        && !state.failed.load(Ordering::Acquire)
+                                        && !state.alive.swap(true, Ordering::AcqRel)
+                                    {
+                                        tracing::info!("native encoder IPC liveness recovered");
+                                    }
+                                }
+                            }
+                            Ok(ReceiveOutcome::Ignored) => {}
+                            Err(error) => {
+                                state.fail(error);
+                                return;
+                            }
+                        }
+                    }
+                    () = tokio::time::sleep_until(
+                        pending_ping.map_or_else(
+                            || last_reply + heartbeat.interval,
+                            |(_, deadline)| deadline,
+                        )
+                    ), if heartbeat_enabled => {
+                        let reason = if let Some((ping_seq, _)) = pending_ping.take() {
+                            if state.has_dispatched_pending_before_ping(ping_seq) {
+                                // Only a dispatched execute sent ahead of this ping on the
+                                // single writer can block it; newer executes must not mask a wedge.
+                                last_reply = Instant::now();
+                                None
+                            } else {
+                                Some("liveness probe timed out")
+                            }
+                        } else if state.has_dispatched_pending() {
+                            // Dispatched requests are bounded by their own deadline and
+                            // cancel_grace quarantine; skip emitting new idle pings while busy.
+                            last_reply = Instant::now();
+                            None
+                        } else {
+                            let seq = state.sequence.fetch_add(1, Ordering::Relaxed);
+                            match ping_commands.upgrade().map(|sender| {
+                                let frame = ZmqMessage::from(Bytes::from(format!(
+                                    r#"{{"operation":"ping","sequence":{seq}}}"#
+                                )));
+                                sender.try_send((CommandKind::Ping(seq), frame))
+                            }) {
+                                Some(Ok(())) => {
+                                    if sent_pings.len() == MAX_TRACKED_PINGS {
+                                        sent_pings.pop_front();
+                                    }
+                                    sent_pings.push_back(seq);
+                                    pending_ping = Some((seq, Instant::now() + heartbeat.timeout));
+                                    None
+                                }
+                                Some(Err(mpsc::error::TrySendError::Full(_))) => {
+                                    Some("command queue full during liveness probe")
+                                }
+                                None | Some(Err(mpsc::error::TrySendError::Closed(_))) => return,
+                            }
+                        };
+                        if let Some(reason) = reason {
+                            last_reply = Instant::now();
+                            if state.alive.swap(false, Ordering::AcqRel) {
+                                tracing::warn!(
+                                    reason,
+                                    "native encoder IPC unhealthy; marking not ready"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         });
         Ok(link)
     }
 
-    /// Enqueue one JSON command (and optional binary artifact frame) on the FIFO command channel
-    /// and return its pending reply handle.
+    fn next_sequence(&self) -> u64 {
+        self.state.sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// `header` must embed `sequence`, drawn from `Self::next_sequence`; replies route by it.
     async fn enqueue(
         &self,
-        mut command: Value,
+        sequence: u64,
+        header: Bytes,
         artifact: Option<Bytes>,
     ) -> Result<(PendingCall, oneshot::Receiver<PendingReply>), NativeCallError> {
         if self.state.failed.load(Ordering::Acquire) {
@@ -192,21 +374,13 @@ impl NativeEncoderLink {
                 "native encoder connection failed",
             )));
         }
-        let sequence = self.state.sequence.fetch_add(1, Ordering::Relaxed);
-        let fields = command.as_object_mut().ok_or_else(|| {
-            NativeCallError::NotSent(Status::internal("native encoder command must be an object"))
-        })?;
-        fields.insert("sequence".into(), sequence.into());
-        let header = serde_json::to_vec(&command)
-            .map_err(wire_error)
-            .map_err(NativeCallError::NotSent)?;
-        let mut message = ZmqMessage::from(Bytes::from(header));
+        let mut message = ZmqMessage::from(header);
         if let Some(artifact) = artifact {
             message.push_back(artifact);
         }
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self.state.pending.lock().map_err(|_| {
+            let mut ledger = self.state.pending.lock().map_err(|_| {
                 NativeCallError::NotSent(Status::internal("native reply ledger poisoned"))
             })?;
             if self.state.failed.load(Ordering::Acquire) {
@@ -214,13 +388,24 @@ impl NativeEncoderLink {
                     "native encoder connection failed",
                 )));
             }
-            pending.insert(sequence, tx);
+            ledger.entries.insert(
+                sequence,
+                PendingEntry {
+                    sender: tx,
+                    dispatch_order: None,
+                },
+            );
         }
         let pending = PendingCall {
             state: self.state.clone(),
             sequence,
         };
-        if self.commands.send((sequence, message)).await.is_err() {
+        if self
+            .commands
+            .send((CommandKind::Execute(sequence), message))
+            .await
+            .is_err()
+        {
             self.state
                 .fail(Status::unavailable("native encoder command stream closed"));
             return Err(NativeCallError::NotSent(Status::unavailable(
@@ -230,9 +415,21 @@ impl NativeEncoderLink {
         Ok((pending, rx))
     }
 
-    /// Return whether Python has connected its IPC sockets and the link has no fatal error.
+    /// Return whether Python has connected its IPC sockets, has no fatal error, and passes
+    /// liveness checks when heartbeat is negotiated.
     pub fn ready(&self) -> bool {
-        !self.state.failed.load(Ordering::Acquire) && self.state.connected.load(Ordering::Acquire)
+        !self.state.failed.load(Ordering::Acquire)
+            && self.state.connected.load(Ordering::Acquire)
+            && self.state.alive.load(Ordering::Acquire)
+    }
+
+    /// Terminal IPC transport or framing error recorded when the link failed, if any.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.state
+            .fatal_error
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     /// Build a JSON control frame for `rid` when the native IPC link is healthy and connected.
@@ -252,56 +449,102 @@ impl NativeEncoderLink {
         Some(ZmqMessage::from(Bytes::from(header)))
     }
 
-    /// Best-effort notification to wake early HTTP facade waiters when an encode fails before `execute`.
+    /// Tells the Python runtime, best effort, to forget `rid` when its encode fails before
+    /// `execute`, so its waiters wake.
     pub fn notify_forget(&self, rid: &str) {
         if let Some(frame) = self.control_frame("forget", rid) {
-            let _ = self.commands.try_send((0, frame));
+            let _ = self.commands.try_send((CommandKind::Control, frame));
         }
     }
 
     /// Enqueue a FIFO cancellation wakeup behind `execute` without waiting for a separate reply.
     async fn send_cancel(&self, rid: &str) {
         if let Some(frame) = self.control_frame("cancel", rid) {
-            let _ = self.commands.send((0, frame)).await;
+            let _ = self.commands.send((CommandKind::Control, frame)).await;
         }
     }
 }
 
+fn accept_pong(sent_pings: &mut VecDeque<u64>, seq: u64) -> bool {
+    let Some(pos) = sent_pings.iter().position(|&s| s == seq) else {
+        return false;
+    };
+    sent_pings.drain(..=pos);
+    true
+}
+
 impl NativeState {
+    fn has_dispatched_pending(&self) -> bool {
+        self.pending
+            .lock()
+            .is_ok_and(|ledger| ledger.entries.values().any(|e| e.dispatch_order.is_some()))
+    }
+
+    fn has_dispatched_pending_before_ping(&self, ping_seq: u64) -> bool {
+        self.pending
+            .lock()
+            .is_ok_and(|ledger| match ledger.last_ping_dispatch {
+                Some((seq, ping_order)) if seq == ping_seq => ledger
+                    .entries
+                    .values()
+                    .any(|e| e.dispatch_order.is_some_and(|order| order < ping_order)),
+                _ => ledger.entries.values().any(|e| e.dispatch_order.is_some()),
+            })
+    }
+
     /// Decode one JSON reply frame from Python and resolve the matching pending waiter.
-    fn receive(&self, message: ZmqMessage) -> Result<(), Status> {
+    fn receive(&self, message: ZmqMessage) -> Result<ReceiveOutcome, Status> {
         let frames = message.into_vec();
         if frames.len() != 1 || frames[0].len() > 4 * 1024 * 1024 {
             return Err(Status::data_loss("invalid native encoder reply frames"));
         }
         let reply: NativeReply = serde_json::from_slice(&frames[0]).map_err(wire_error)?;
         if reply.ready {
+            self.alive.store(true, Ordering::Release);
             self.connected.store(true, Ordering::Release);
-            return Ok(());
+            return Ok(ReceiveOutcome::Ready {
+                heartbeat: reply.heartbeat,
+            });
         }
-        let sender = self
+        let entry = self
             .pending
             .lock()
             .map_err(|_| Status::internal("native reply ledger poisoned"))?
+            .entries
             .remove(&reply.sequence);
-        if let Some(sender) = sender {
+        if let Some(entry) = entry {
             let result = reply.error.map_or(Ok(reply.result), |error| {
                 Err(NativeCallError::Ambiguous(Status::new(
                     tonic::Code::from_i32(reply.error_code.unwrap_or(13)),
                     error,
                 )))
             });
-            let _ = sender.send(result);
+            let _ = entry.sender.send(result);
+            return Ok(ReceiveOutcome::Activity);
         }
-        Ok(())
+        if reply.sequence != 0
+            && reply.error.is_none()
+            && reply.result.get("pong").and_then(Value::as_bool) == Some(true)
+        {
+            return Ok(ReceiveOutcome::Pong(reply.sequence));
+        }
+        Ok(ReceiveOutcome::Ignored)
     }
 
-    /// Mark the IPC link failed and wake all in-flight waiters with an ambiguous error.
     fn fail(&self, error: Status) {
+        if let Ok(mut slot) = self.fatal_error.lock() {
+            slot.get_or_insert_with(|| error.message().to_string());
+        }
+        self.fail_closed(error);
+    }
+
+    fn fail_closed(&self, error: Status) {
         self.failed.store(true, Ordering::Release);
-        if let Ok(mut pending) = self.pending.lock() {
-            for (_, sender) in pending.drain() {
-                let _ = sender.send(Err(NativeCallError::Ambiguous(error.clone())));
+        if let Ok(mut ledger) = self.pending.lock() {
+            for (_, entry) in ledger.entries.drain() {
+                let _ = entry
+                    .sender
+                    .send(Err(NativeCallError::Ambiguous(error.clone())));
             }
         }
     }
@@ -315,7 +558,6 @@ fn wire_error(error: impl std::fmt::Display) -> Status {
 const PRE_DECODE_CACHE_MAX_ENTRIES: usize = 65_536;
 
 /// RAII cleanup guard for a `/dev/shm` pixel payload file owned by an in-flight encoder command.
-/// Unlinks the file on drop if Python has not already unlinked it.
 #[derive(Debug)]
 pub struct ShmGuard {
     path: PathBuf,
@@ -347,6 +589,10 @@ pub struct NativeBatchMeta {
     pub second_per_grid_ts: Option<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub second_per_grid_shape: Vec<u32>,
+    /// Per-video temporal-group timestamps in seconds (`None` for a clip whose prefill lays it
+    /// out without stamps); mutually exclusive with `second_per_grid_ts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_timestamps: Option<Vec<Option<Vec<f64>>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub item_hashes: Vec<String>,
 }
@@ -354,9 +600,7 @@ pub struct NativeBatchMeta {
 /// Payload carried from the Rust encoder processor to the Python native encoder runtime.
 #[derive(Debug)]
 pub enum EncoderPayload {
-    /// Legacy serialized `sglang_proto::GenerateRequest` protobuf bytes.
     LegacyProto(Bytes),
-    /// Compact v2 metadata + zero-copy `/dev/shm` (or inline raw bytes) pixel tensors.
     Compact {
         batches: Vec<NativeBatchMeta>,
         shm_name: Option<String>,
@@ -402,15 +646,6 @@ struct CachedSourceMeta {
     token_count: u32,
 }
 
-struct PreDecodeHit {
-    item_keys: Vec<String>,
-    grid_thw: Vec<[i64; 3]>,
-    token_counts: Vec<u32>,
-    embedding_tokens: u64,
-}
-
-/// Bounded Rust-side pre-decode index mapping immutable `data:` image sources + options
-/// to resident Python `PerItemEmbeddingCache` keys and layout metadata.
 struct PreDecodeCache {
     by_source: HashMap<[u8; 32], (CachedSourceMeta, u64)>,
     order: VecDeque<([u8; 32], u64)>,
@@ -420,7 +655,6 @@ struct PreDecodeCache {
 }
 
 impl PreDecodeCache {
-    /// Create a bounded FIFO pre-decode index with at most `max_entries` cached sources.
     fn new(max_entries: usize) -> Self {
         Self {
             by_source: HashMap::new(),
@@ -431,32 +665,23 @@ impl PreDecodeCache {
         }
     }
 
-    /// Return cached item keys and layout metadata only when every item in the batch hits.
-    fn lookup_all(&self, source_keys: &[Option<[u8; 32]>]) -> Option<PreDecodeHit> {
-        if source_keys.is_empty() {
-            return None;
+    /// Partition `source_keys` into per-index cached hits and uncached miss indices in prompt order.
+    fn lookup_partial(
+        &self,
+        source_keys: &[Option<[u8; 32]>],
+    ) -> (Vec<(usize, CachedSourceMeta)>, Vec<usize>) {
+        let mut hits = Vec::new();
+        let mut miss_indices = Vec::new();
+        for (idx, maybe_key) in source_keys.iter().enumerate() {
+            if let Some((meta, _)) = maybe_key.and_then(|src| self.by_source.get(&src)) {
+                hits.push((idx, meta.clone()));
+            } else {
+                miss_indices.push(idx);
+            }
         }
-        let mut item_keys = Vec::with_capacity(source_keys.len());
-        let mut grid_thw = Vec::with_capacity(source_keys.len());
-        let mut token_counts = Vec::with_capacity(source_keys.len());
-        let mut embedding_tokens = 0u64;
-        for maybe_key in source_keys {
-            let src_key = (*maybe_key)?;
-            let (meta, _) = self.by_source.get(&src_key)?;
-            item_keys.push(meta.item_key_hex.clone());
-            grid_thw.push(meta.grid_thw);
-            token_counts.push(meta.token_count);
-            embedding_tokens = embedding_tokens.saturating_add(u64::from(meta.token_count));
-        }
-        Some(PreDecodeHit {
-            item_keys,
-            grid_thw,
-            token_counts,
-            embedding_tokens,
-        })
+        (hits, miss_indices)
     }
 
-    /// Record or update a source-to-resident-item mapping, evicting oldest entries at capacity.
     fn insert(&mut self, source_key: [u8; 32], meta: CachedSourceMeta) {
         if self.max_entries == 0 {
             return;
@@ -517,7 +742,6 @@ impl PreDecodeCache {
         self.by_source.insert(source_key, (meta, entry_gen));
     }
 
-    /// Drop all source mappings associated with item keys evicted by the Python cache.
     fn evict_item_keys<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) {
         for key in keys {
             if let Some(sources) = self.by_item_key.remove(key) {
@@ -529,7 +753,6 @@ impl PreDecodeCache {
     }
 }
 
-/// Compute a pre-decode cache key for immutable inline (`data:`) images + resize options.
 /// Remote URLs (`http:`/`https:`) return `None` because their bytes may change remotely.
 fn compute_source_key(modality: EncoderModality, item: &EncoderMediaItem) -> Option<[u8; 32]> {
     if modality != EncoderModality::Image {
@@ -589,7 +812,7 @@ impl EncoderModality {
     }
 }
 
-/// One media URL plus optional per-item preprocessing overrides forwarded from the gateway.
+/// One media URL and its optional `detail` hint, as the gateway forwards them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderMediaItem {
     pub url: String,
@@ -612,14 +835,14 @@ struct CpuBudget {
 }
 
 /// CPU bytes reserved by one request or native staging operation.
-/// The capacity is returned when its last owner drops the reservation.
 pub struct EncoderMemory {
     budget: Arc<CpuBudget>,
     reserved: AtomicUsize,
 }
 
 impl EncoderMemory {
-    /// Admit the bytes before allocation, sharing the limit with other owners.
+    /// Reserves `bytes` of the shared CPU budget, to call before allocating them;
+    /// `resource_exhausted` when the budget lacks room.
     pub fn reserve(&self, bytes: usize) -> Result<(), Status> {
         self.budget
             .used
@@ -672,7 +895,6 @@ pub struct EncoderConfig {
     pub max_control_bytes: usize,
     #[serde(default)]
     pub max_queued_control_bytes: usize,
-    /// CPU work bytes available after queued controls and caches are reserved.
     #[serde(default)]
     pub max_cpu_work_bytes: Option<usize>,
     #[serde(default)]
@@ -691,14 +913,59 @@ pub struct EncoderConfig {
     pub model_type: String,
     #[serde(default)]
     pub mm_item_limits: String,
-    /// Byte budget of the engine's per-item embedding cache, as the launcher writes it into
-    /// the host configuration. `Some(0)` means that cache is off: no item can ever be reported
-    /// as resident, so the runtime keeps no pre-decode entry and computes no source key.
-    /// Absent or `null` keeps the pre-decode index on.
+    /// `Some(0)` means the engine's per-item embedding cache is off, so no pre-decode entry is
+    /// kept; absent or `null` keeps the pre-decode index on.
     #[serde(default)]
     pub item_cache_bytes: Option<u64>,
+    /// Effective per-request image item limit enforced by the worker media pipeline
+    /// (incorporating `--limit-mm-per-prompt`, `SMG_IMAGE_MAX_COUNT`, and the model spec).
+    /// `None` defers solely to `max_images` and the processor.
+    #[serde(default)]
+    pub max_image_items: Option<usize>,
+    /// Source description for `max_image_items` (e.g. `"SMG_IMAGE_MAX_COUNT"`),
+    /// matching `WorkerMediaPipeline`'s rejection text.
+    #[serde(default)]
+    pub max_image_items_source: Option<String>,
+    /// Whether the companion native Python encoder accepts `artifact_v2.kind = "partial_cache_hit"`.
+    /// Defaults to `false` so older launchers remain on the all-hit / full-decode contract.
+    #[serde(default)]
+    pub partial_cache_hit: bool,
     #[serde(flatten)]
     pub capabilities: Capabilities,
+}
+
+fn trace_headers_retained_bytes(headers: &BTreeMap<String, String>) -> usize {
+    headers.iter().fold(0usize, |acc, (key, value)| {
+        acc.saturating_add(key.len()).saturating_add(value.len())
+    })
+}
+
+fn fit_trace_headers(
+    headers: Option<BTreeMap<String, String>>,
+    budget: usize,
+    rid: &str,
+) -> Option<BTreeMap<String, String>> {
+    let mut headers = headers.filter(|headers| !headers.is_empty())?;
+    if trace_headers_retained_bytes(&headers) <= budget {
+        return Some(headers);
+    }
+    if headers.remove("tracestate").is_some()
+        && !headers.is_empty()
+        && trace_headers_retained_bytes(&headers) <= budget
+    {
+        tracing::debug!(
+            rid,
+            budget,
+            "trimmed tracestate from queued encoder trace headers to fit control budget"
+        );
+        return Some(headers);
+    }
+    tracing::debug!(
+        rid,
+        budget,
+        "dropped queued encoder trace headers to fit control budget"
+    );
+    None
 }
 
 struct EncodeOwner {
@@ -715,7 +982,6 @@ struct OwnerLedger {
     queued_control_bytes: usize,
 }
 
-/// Rust owns E admission, CPU preprocessing, and execution-slot accounting.
 /// Execution permits return only on an explicit native release receipt.
 pub struct EncoderRuntime {
     config: EncoderConfig,
@@ -745,7 +1011,6 @@ impl EncoderRuntime {
         Self::with_cancel_grace(config, native, processor, CANCEL_RECEIPT_GRACE)
     }
 
-    /// Create the runtime state with an explicit post-cancel receipt timeout (used by tests).
     pub(crate) fn with_cancel_grace(
         config: EncoderConfig,
         native: NativeEncoderLink,
@@ -790,7 +1055,6 @@ impl EncoderRuntime {
         }))
     }
 
-    /// Create a reservation that shares the encoder's CPU work budget.
     fn cpu_memory(&self) -> Arc<EncoderMemory> {
         Arc::new(EncoderMemory {
             budget: self.cpu_budget.clone(),
@@ -798,19 +1062,25 @@ impl EncoderRuntime {
         })
     }
 
-    /// Return any fatal unconfirmed-release error that requires supervised shutdown.
+    /// The error recorded when a native release could not be confirmed or the native IPC link
+    /// failed fatally, after which the encoder must be shut down; `None` while there is none.
     pub fn fatal_error(&self) -> Option<String> {
-        self.fatal.lock().ok().and_then(|guard| guard.clone())
+        self.fatal
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .or_else(|| self.native.fatal_error())
     }
 
-    /// Return whether the encoder accepts new requests and its native IPC link is healthy.
+    /// Whether the encoder accepts new requests: not draining, no reservation quarantined and its
+    /// native IPC link ready.
     pub fn ready(&self) -> bool {
         !self.draining.load(Ordering::Acquire)
             && self.quarantined.load(Ordering::Acquire) == 0
             && self.native.ready()
     }
 
-    /// Return `(running, waiting)` request counts across currently admitted encoder owners.
+    /// The `(running, waiting)` counts of the encode requests admitted and not yet finished.
     pub fn loads(&self) -> (usize, usize) {
         self.owners.lock().map_or((0, 0), |ledger| {
             ledger
@@ -832,11 +1102,23 @@ impl EncoderRuntime {
         request: EncodeRequest,
         remaining: Duration,
     ) -> Result<(), Status> {
+        self.encode_with_trace(request, remaining, None).await
+    }
+
+    /// Admit an encode RPC with optional W3C trace headers, spawn an independent execution owner,
+    /// and observe its outcome.
+    pub async fn encode_with_trace(
+        self: &Arc<Self>,
+        request: EncodeRequest,
+        remaining: Duration,
+        trace_headers: Option<BTreeMap<String, String>>,
+    ) -> Result<(), Status> {
         if !self.ready() {
             self.forget_unowned(&request.req_id);
             return Err(Status::unavailable("encoder is not ready"));
         }
-        let (owner, modality) = match self.admit(&request, remaining) {
+        let (owner, modality, trace_headers) = match self.admit(&request, remaining, trace_headers)
+        {
             Ok(admitted) => admitted,
             Err(status) => {
                 self.forget_unowned(&request.req_id);
@@ -850,7 +1132,9 @@ impl EncoderRuntime {
             reason = "registry owns preprocessing/native work independently of RPC observers"
         )]
         tokio::spawn(async move {
-            runtime.execute(request, modality, execution_owner).await;
+            runtime
+                .execute(request, modality, execution_owner, trace_headers)
+                .await;
         });
         let _observer = CancelOnDrop(owner.cancel.clone());
         let mut result = owner.result.subscribe();
@@ -865,12 +1149,24 @@ impl EncoderRuntime {
         }
     }
 
-    /// Validate request limits, modality, and options, then register a bounded execution owner.
+    /// Validate request framing, effective image count limits, and admission budgets before queuing.
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal admission tuple pairs owner, modality, and bounded trace headers"
+    )]
     fn admit(
         &self,
         request: &EncodeRequest,
         remaining: Duration,
-    ) -> Result<(Arc<EncodeOwner>, EncoderModality), Status> {
+        trace_headers: Option<BTreeMap<String, String>>,
+    ) -> Result<
+        (
+            Arc<EncodeOwner>,
+            EncoderModality,
+            Option<BTreeMap<String, String>>,
+        ),
+        Status,
+    > {
         let modality = EncoderModality::from_proto(&request.modality)?;
         let control_bytes = request.encoded_len();
         if remaining.is_zero()
@@ -894,13 +1190,23 @@ impl EncoderRuntime {
         {
             return Err(Status::invalid_argument("invalid encoder request/deadline"));
         }
-        let owner = Arc::new(EncodeOwner {
-            deadline: Instant::now() + remaining,
-            cancel: watch::channel(false).0,
-            result: watch::channel(None).0,
-            running: AtomicBool::new(false),
-            queued_control_bytes: AtomicUsize::new(control_bytes),
-        });
+        if modality == EncoderModality::Image {
+            if let Some(limit) = self.config.max_image_items {
+                let count = request.mm_items.len();
+                if count > limit {
+                    let message = match self.config.max_image_items_source.as_deref() {
+                        Some(source) if !source.is_empty() => format!(
+                            "media_refs carries {count} image items, above this worker's limit of {limit} ({source})"
+                        ),
+                        _ => format!(
+                            "media_refs carries {count} image items, above this worker's limit of {limit}"
+                        ),
+                    };
+                    return Err(Status::invalid_argument(message));
+                }
+            }
+        }
+        let deadline = Instant::now() + remaining;
         let mut ledger = self
             .owners
             .lock()
@@ -917,12 +1223,33 @@ impl EncoderRuntime {
                 "encoder queued control memory full",
             ));
         }
-        ledger.queued_control_bytes = ledger.queued_control_bytes.saturating_add(control_bytes);
+        let queue_headroom = self
+            .max_queued_control_bytes
+            .saturating_sub(ledger.queued_control_bytes.saturating_add(control_bytes));
+        let trace_headers = fit_trace_headers(
+            trace_headers,
+            queue_headroom.min(self.config.max_control_bytes),
+            &request.req_id,
+        );
+        let total_control_bytes = control_bytes.saturating_add(
+            trace_headers
+                .as_ref()
+                .map_or(0, trace_headers_retained_bytes),
+        );
+        let owner = Arc::new(EncodeOwner {
+            deadline,
+            cancel: watch::channel(false).0,
+            result: watch::channel(None).0,
+            running: AtomicBool::new(false),
+            queued_control_bytes: AtomicUsize::new(total_control_bytes),
+        });
+        ledger.queued_control_bytes = ledger
+            .queued_control_bytes
+            .saturating_add(total_control_bytes);
         ledger.owners.insert(request.req_id.clone(), owner.clone());
-        Ok((owner, modality))
+        Ok((owner, modality, trace_headers))
     }
 
-    /// Release `owner`'s queued-control byte reservation once it enters execution or exits.
     fn release_queued_control(&self, owner: &EncodeOwner) {
         let bytes = owner.queued_control_bytes.swap(0, Ordering::AcqRel);
         if bytes > 0 {
@@ -932,7 +1259,6 @@ impl EncoderRuntime {
         }
     }
 
-    /// Remove `rid` from the active owner ledger after execution completes or is released.
     fn release_owner(&self, rid: &str) {
         if let Ok(mut ledger) = self.owners.lock() {
             if let Some(owner) = ledger.owners.remove(rid) {
@@ -942,7 +1268,6 @@ impl EncoderRuntime {
         }
     }
 
-    /// Wake P's early facade waiters for a rid that no live owner holds.
     fn forget_unowned(&self, rid: &str) {
         if self
             .owners
@@ -953,7 +1278,6 @@ impl EncoderRuntime {
         }
     }
 
-    /// Apply Python per-item cache evictions and resident keys reported on the execute receipt.
     fn apply_cache_feedback(
         &self,
         receipt: &Value,
@@ -996,28 +1320,95 @@ impl EncoderRuntime {
         }
     }
 
-    /// Enqueue an execute command to the native runtime and await its receipt or cancellation.
+    /// Serialize one `execute` command with `sequence` and optional `trace_headers`, trimming
+    /// `tracestate` then `trace_headers` while the wire bytes exceed `max_control_bytes`.
+    fn frame_execute_command(
+        &self,
+        rid: &str,
+        mut command: Value,
+        sequence: u64,
+        trace_headers: Option<&BTreeMap<String, String>>,
+    ) -> Result<Bytes, NativeCallError> {
+        let fields = command.as_object_mut().ok_or_else(|| {
+            NativeCallError::NotSent(Status::internal("native encoder command must be an object"))
+        })?;
+        fields.insert("sequence".into(), sequence.into());
+        let has_trace = match trace_headers {
+            Some(headers) if !headers.is_empty() => {
+                fields.insert("trace_headers".into(), serde_json::json!(headers));
+                true
+            }
+            _ => false,
+        };
+        let serialize = |value: &Value| {
+            serde_json::to_vec(value)
+                .map_err(wire_error)
+                .map_err(NativeCallError::NotSent)
+        };
+        let mut header = serialize(&command)?;
+        if header.len() > self.config.max_control_bytes && has_trace {
+            let dropped_tracestate = command
+                .as_object_mut()
+                .and_then(|fields| fields.get_mut("trace_headers"))
+                .and_then(Value::as_object_mut)
+                .is_some_and(|trace| trace.remove("tracestate").is_some());
+            if dropped_tracestate {
+                if command
+                    .get("trace_headers")
+                    .and_then(Value::as_object)
+                    .is_some_and(serde_json::Map::is_empty)
+                {
+                    if let Some(fields) = command.as_object_mut() {
+                        fields.remove("trace_headers");
+                    }
+                }
+                header = serialize(&command)?;
+                if header.len() <= self.config.max_control_bytes {
+                    tracing::debug!(
+                        rid,
+                        max_control_bytes = self.config.max_control_bytes,
+                        "trimmed tracestate from native encoder command to fit max_control_bytes"
+                    );
+                }
+            }
+            if header.len() > self.config.max_control_bytes
+                && command
+                    .as_object_mut()
+                    .is_some_and(|fields| fields.remove("trace_headers").is_some())
+            {
+                tracing::debug!(
+                    rid,
+                    max_control_bytes = self.config.max_control_bytes,
+                    "dropped trace_headers from native encoder command to fit max_control_bytes"
+                );
+                header = serialize(&command)?;
+            }
+        }
+        if header.len() > self.config.max_control_bytes {
+            return Err(NativeCallError::NotSent(Status::invalid_argument(
+                "serialized native encoder command exceeds max_control_bytes",
+            )));
+        }
+        Ok(Bytes::from(header))
+    }
+
     async fn send_and_await_execute(
         &self,
         rid: &str,
         command: Value,
         binary_frame: Option<Bytes>,
+        trace_headers: Option<&BTreeMap<String, String>>,
         cancelled: &mut watch::Receiver<bool>,
         owner: &Arc<EncodeOwner>,
     ) -> (PendingReply, bool) {
-        let header_bytes = serde_json::to_vec(&command)
-            .map(|bytes| bytes.len().saturating_add(32))
-            .unwrap_or(usize::MAX);
-        if header_bytes > self.config.max_control_bytes {
-            return (
-                Err(NativeCallError::NotSent(Status::invalid_argument(
-                    "serialized native encoder command exceeds max_control_bytes",
-                ))),
-                false,
-            );
-        }
+        let sequence = self.native.next_sequence();
+        let header = match self.frame_execute_command(rid, command, sequence, trace_headers) {
+            Ok(header) => header,
+            Err(error) => return (Err(error), false),
+        };
         let mut timed_out_sent = false;
-        let receipt: PendingReply = match self.native.enqueue(command, binary_frame).await {
+        let receipt: PendingReply = match self.native.enqueue(sequence, header, binary_frame).await
+        {
             Ok((_pending, rx)) => {
                 let mut exec = std::pin::pin!(async move {
                     rx.await.map_err(|_| {
@@ -1037,8 +1428,8 @@ impl EncoderRuntime {
                     Ok(receipt) => receipt,
                     Err(_elapsed) => {
                         // A slow cancel/release may still own RDMA/staging memory: quarantine
-                        // health, answer the caller promptly, and keep draining until Python
-                        // confirms safe release so the worker can recover without crashing.
+                        // health, answer promptly, and keep draining until Python confirms safe
+                        // release.
                         self.quarantined.fetch_add(1, Ordering::AcqRel);
                         timed_out_sent = true;
                         owner.result.send_replace(Some(Err(Status::unavailable(
@@ -1062,12 +1453,207 @@ impl EncoderRuntime {
         (receipt, timed_out_sent)
     }
 
-    /// Run bounded CPU preprocessing, dispatch native execution, and retain permits until `released=true`.
+    /// Return whether Python confirmed release and requested a full-decode retry on cache eviction.
+    fn is_cache_miss_retry(receipt: &PendingReply, timed_out_sent: bool) -> bool {
+        !timed_out_sent
+            && receipt.as_ref().is_ok_and(|val| {
+                val.get("released").and_then(Value::as_bool) == Some(true)
+                    && val.get("cache_miss").and_then(Value::as_bool) == Some(true)
+            })
+    }
+
+    /// Evict keys named by Python on a `cache_miss` receipt, falling back to `fallback_keys`.
+    fn evict_cache_miss(&self, receipt: &PendingReply, fallback_keys: &[String]) {
+        if let Ok(ref val) = receipt {
+            if let Ok(mut cache) = self.pre_decode_cache.lock() {
+                if let Some(evicted) = val.get("cache_evicted").and_then(Value::as_array) {
+                    cache.evict_item_keys(evicted.iter().filter_map(Value::as_str));
+                } else {
+                    cache.evict_item_keys(fallback_keys.iter().map(String::as_str));
+                }
+            }
+        }
+    }
+
+    /// Return the failure status when `owner` was cancelled or expired across a native cache miss.
+    fn status_after_cache_miss(owner: &EncodeOwner) -> Option<Status> {
+        if *owner.cancel.borrow() {
+            Some(Status::cancelled("encoder cancelled after cache miss"))
+        } else if Instant::now() >= owner.deadline {
+            Some(Status::deadline_exceeded(
+                "encoder expired after cache miss",
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Flatten per-item `(grid_thw, token_count)` pairs across compact batches when counts match.
+    fn compact_item_metas(
+        batches: &[NativeBatchMeta],
+        expected: usize,
+    ) -> Option<Vec<([i64; 3], u32)>> {
+        let flat: Vec<([i64; 3], u32)> = batches
+            .iter()
+            .filter(|b| b.grid_thw.len() == b.placeholder_lengths.len())
+            .flat_map(|b| {
+                b.grid_thw
+                    .iter()
+                    .copied()
+                    .zip(b.placeholder_lengths.iter().copied())
+            })
+            .collect();
+        (flat.len() == expected).then_some(flat)
+    }
+
+    /// Return the failure status when `owner` was cancelled or expired before preprocessing starts.
+    fn status_before_preprocess(owner: &EncodeOwner) -> Option<Status> {
+        if *owner.cancel.borrow() {
+            Some(Status::cancelled("encoder cancelled before preprocessing"))
+        } else if Instant::now() >= owner.deadline {
+            Some(Status::deadline_exceeded(
+                "encoder expired before preprocessing",
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Acquire `self.cpu` and verify cancellation and deadline before starting preprocessing.
+    async fn acquire_cpu_for_preprocess(
+        &self,
+        cancelled: &mut watch::Receiver<bool>,
+        owner: &EncodeOwner,
+    ) -> Result<OwnedSemaphorePermit, Status> {
+        let cpu = tokio::select! {
+            biased;
+            () = wait_cancel(cancelled, owner.deadline) => {
+                return Err(if *owner.cancel.borrow() {
+                    Status::cancelled("encoder cancelled while waiting for CPU")
+                } else {
+                    Status::deadline_exceeded("encoder timed out waiting for CPU")
+                });
+            }
+            permit = self.cpu.clone().acquire_owned() => permit
+                .map_err(|_| Status::unavailable("encoder CPU supply closed"))?,
+        };
+        if let Some(status) = Self::status_before_preprocess(owner) {
+            return Err(status);
+        }
+        Ok(cpu)
+    }
+
+    /// Execute `self.processor` under an already-acquired CPU permit, releasing any temporary
+    /// subset-clone charge and queued control bytes before returning the remaining deadline.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries the acquired CPU permit, optional clone guard, and owner"
+    )]
+    async fn finish_processor(
+        &self,
+        cpu: OwnedSemaphorePermit,
+        modality: EncoderModality,
+        items: Vec<EncoderMediaItem>,
+        clone_guard: Option<Arc<EncoderMemory>>,
+        memory: &Arc<EncoderMemory>,
+        release_control: bool,
+        owner: &EncodeOwner,
+    ) -> Result<(EncoderArtifact, u64), Status> {
+        if let Some(status) = Self::status_before_preprocess(owner) {
+            return Err(status);
+        }
+        owner.running.store(true, Ordering::Release);
+        let artifact = (self.processor)(modality, items, memory.clone()).await;
+        // `items` was moved into `self.processor` and dropped before returning.
+        drop(clone_guard);
+        if release_control {
+            self.release_queued_control(owner);
+        }
+        drop(cpu);
+        let artifact = artifact?;
+        let remaining_ms = u64::try_from(
+            owner
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        if *owner.cancel.borrow() {
+            return Err(Status::cancelled("encoder cancelled after preprocessing"));
+        }
+        if remaining_ms == 0 {
+            return Err(Status::deadline_exceeded(
+                "encoder expired after preprocessing",
+            ));
+        }
+        Ok((artifact, remaining_ms))
+    }
+
+    /// Acquire `self.cpu`, run `self.processor` on owned `items`, and validate deadline/cancel.
+    async fn run_processor(
+        &self,
+        modality: EncoderModality,
+        items: Vec<EncoderMediaItem>,
+        memory: &Arc<EncoderMemory>,
+        release_control: bool,
+        cancelled: &mut watch::Receiver<bool>,
+        owner: &EncodeOwner,
+    ) -> Result<(EncoderArtifact, u64), Status> {
+        let cpu = self.acquire_cpu_for_preprocess(cancelled, owner).await?;
+        self.finish_processor(cpu, modality, items, None, memory, release_control, owner)
+            .await
+    }
+
+    /// Acquire `self.cpu`, reserve the duplicated payload bytes for `indices` before cloning, and
+    /// run `self.processor`; returns `Ok(None)` without cloning when `self.cpu_budget` cannot fit
+    /// the duplicate so the caller can fall back to zero-copy full-request decoding.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors run_processor with borrowed items and subset indices"
+    )]
+    async fn run_processor_subset(
+        &self,
+        modality: EncoderModality,
+        items: &[EncoderMediaItem],
+        indices: &[usize],
+        memory: &Arc<EncoderMemory>,
+        release_control: bool,
+        cancelled: &mut watch::Receiver<bool>,
+        owner: &EncodeOwner,
+    ) -> Result<Option<(EncoderArtifact, u64)>, Status> {
+        let cpu = self.acquire_cpu_for_preprocess(cancelled, owner).await?;
+        let clone_bytes = indices.iter().fold(0usize, |acc, &idx| {
+            let item = &items[idx];
+            acc.saturating_add(size_of::<EncoderMediaItem>())
+                .saturating_add(item.url.len())
+                .saturating_add(item.detail.as_ref().map_or(0, String::len))
+        });
+        let clone_guard = self.cpu_memory();
+        if clone_guard.reserve(clone_bytes).is_err() {
+            return Ok(None);
+        }
+        let cloned = indices.iter().map(|&idx| items[idx].clone()).collect();
+        self.finish_processor(
+            cpu,
+            modality,
+            cloned,
+            Some(clone_guard),
+            memory,
+            release_control,
+            owner,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// Execute one admitted encode request, serving all-hit or partial-hit pre-decode matches
+    /// when possible and falling back to full-request decoding on native cache race evictions.
     async fn execute(
         self: Arc<Self>,
         request: EncodeRequest,
         modality: EncoderModality,
         owner: Arc<EncodeOwner>,
+        trace_headers: Option<BTreeMap<String, String>>,
     ) {
         let mut cancelled = owner.cancel.subscribe();
         let EncodeRequest {
@@ -1118,29 +1704,36 @@ impl EncoderRuntime {
             Vec::new()
         };
 
-        // Fast path: if every item is a known warm-cache hit, skip Rust decode/preprocess and
-        // pixel IPC altogether. If Python reports a race eviction (`cache_miss=true`), fall
-        // through seamlessly to the normal decode path under the same owner and permit.
-        let cached_hit = if can_pre_decode_cache {
+        // If Python reports a race eviction (`cache_miss=true`), fall through to the normal decode
+        // path under the same owner and permit.
+        let (hits, miss_indices) = if can_pre_decode_cache {
             self.pre_decode_cache
                 .lock()
                 .ok()
-                .and_then(|cache| cache.lookup_all(&source_keys))
+                .map(|cache| cache.lookup_partial(&source_keys))
+                .unwrap_or_default()
         } else {
-            None
+            (Vec::new(), Vec::new())
         };
-        if let Some(PreDecodeHit {
-            item_keys: hit_keys,
-            grid_thw: hit_grids,
-            token_counts: hit_counts,
-            embedding_tokens: hit_tokens,
-        }) = cached_hit
-        {
+        if !hits.is_empty() && miss_indices.is_empty() {
+            let mut hit_keys = Vec::with_capacity(hits.len());
+            let mut hit_grids = Vec::with_capacity(hits.len());
+            let mut hit_counts = Vec::with_capacity(hits.len());
+            let mut hit_tokens = 0u64;
+            for (_, meta) in hits {
+                hit_tokens = hit_tokens.saturating_add(u64::from(meta.token_count));
+                hit_keys.push(meta.item_key_hex);
+                hit_grids.push(meta.grid_thw);
+                hit_counts.push(meta.token_count);
+            }
             owner.running.store(true, Ordering::Release);
-            let remaining_ms = owner
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
+            let remaining_ms = u64::try_from(
+                owner
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
             if *owner.cancel.borrow() || remaining_ms == 0 {
                 drop(permit);
                 let status = if *owner.cancel.borrow() {
@@ -1173,32 +1766,15 @@ impl EncoderRuntime {
                         },
                     }),
                     None,
+                    trace_headers.as_ref(),
                     &mut cancelled,
                     &owner,
                 )
                 .await;
-            let is_cache_miss_retry = !timed_out_sent
-                && receipt.as_ref().is_ok_and(|val| {
-                    val.get("released").and_then(Value::as_bool) == Some(true)
-                        && val.get("cache_miss").and_then(Value::as_bool) == Some(true)
-                });
-            if is_cache_miss_retry {
-                if let Ok(ref val) = receipt {
-                    if let Ok(mut cache) = self.pre_decode_cache.lock() {
-                        if let Some(evicted) = val.get("cache_evicted").and_then(Value::as_array) {
-                            cache.evict_item_keys(evicted.iter().filter_map(Value::as_str));
-                        } else {
-                            cache.evict_item_keys(hit_keys.iter().map(String::as_str));
-                        }
-                    }
-                }
-                if *owner.cancel.borrow() || Instant::now() >= owner.deadline {
+            if Self::is_cache_miss_retry(&receipt, timed_out_sent) {
+                self.evict_cache_miss(&receipt, &hit_keys);
+                if let Some(status) = Self::status_after_cache_miss(&owner) {
                     drop(permit);
-                    let status = if *owner.cancel.borrow() {
-                        Status::cancelled("encoder cancelled after cache miss")
-                    } else {
-                        Status::deadline_exceeded("encoder expired after cache miss")
-                    };
                     self.fail_before_execute(&rid, &owner, status);
                     return;
                 }
@@ -1211,51 +1787,150 @@ impl EncoderRuntime {
                 self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
                 return;
             }
+        } else if self.config.partial_cache_hit
+            && !hits.is_empty()
+            && !miss_indices.is_empty()
+            // Only decode misses speculatively when every item is an inline `data:` URL so a
+            // race-eviction fallback can never repeat a remote HTTP/HTTPS download.
+            && source_keys.iter().all(Option::is_some)
+        {
+            let miss_memory = self.cpu_memory();
+            match self
+                .run_processor_subset(
+                    modality,
+                    &items,
+                    &miss_indices,
+                    &miss_memory,
+                    // Keep the queued control charge: `items` stays alive for the cache-miss fallback.
+                    false,
+                    &mut cancelled,
+                    &owner,
+                )
+                .await
+            {
+                Ok(Some((miss_artifact, remaining_ms))) => match miss_artifact.payload {
+                    EncoderPayload::Compact {
+                        batches,
+                        shm_name,
+                        shm_nbytes,
+                        shm_guard,
+                        inline_pixels,
+                    } if !batches.is_empty() => {
+                        if let Some(miss_metas) =
+                            Self::compact_item_metas(&batches, miss_indices.len())
+                        {
+                            let mut hit_indices = Vec::with_capacity(hits.len());
+                            let mut hit_keys = Vec::with_capacity(hits.len());
+                            let mut hit_grids = Vec::with_capacity(hits.len());
+                            let mut hit_counts = Vec::with_capacity(hits.len());
+                            let mut hit_tokens = 0u64;
+                            let mut full_metas = vec![([0i64; 3], 0u32); item_count];
+                            for (idx, meta) in hits {
+                                full_metas[idx] = (meta.grid_thw, meta.token_count);
+                                hit_tokens = hit_tokens.saturating_add(u64::from(meta.token_count));
+                                hit_indices.push(idx);
+                                hit_keys.push(meta.item_key_hex);
+                                hit_grids.push(meta.grid_thw);
+                                hit_counts.push(meta.token_count);
+                            }
+                            for (&idx, &meta) in miss_indices.iter().zip(&miss_metas) {
+                                full_metas[idx] = meta;
+                            }
+                            let total_tokens =
+                                hit_tokens.saturating_add(miss_artifact.embedding_tokens);
+                            let (receipt, timed_out_sent) = self
+                                .send_and_await_execute(
+                                    &rid,
+                                    serde_json::json!({
+                                        "operation": "execute",
+                                        "rid": rid,
+                                        "prefill_host": prefill_host,
+                                        "remaining_ms": remaining_ms,
+                                        "image_count": item_count,
+                                        "item_count": item_count,
+                                        "modality": modality.as_str(),
+                                        "num_parts": num_parts,
+                                        "part_idx": part_idx,
+                                        "embedding_tokens": total_tokens,
+                                        "artifact_v2": {
+                                            "kind": "partial_cache_hit",
+                                            "hit_indices": hit_indices,
+                                            "item_keys": hit_keys,
+                                            "grid_thw": hit_grids,
+                                            "token_counts": hit_counts,
+                                            "miss_indices": miss_indices,
+                                            "shm_name": shm_name,
+                                            "shm_nbytes": shm_nbytes,
+                                            "batches": batches,
+                                        },
+                                    }),
+                                    inline_pixels,
+                                    trace_headers.as_ref(),
+                                    &mut cancelled,
+                                    &owner,
+                                )
+                                .await;
+                            if Self::is_cache_miss_retry(&receipt, timed_out_sent) {
+                                drop(shm_guard);
+                                drop(miss_memory);
+                                self.evict_cache_miss(&receipt, &hit_keys);
+                                if let Some(status) = Self::status_after_cache_miss(&owner) {
+                                    drop(permit);
+                                    self.fail_before_execute(&rid, &owner, status);
+                                    return;
+                                }
+                            } else {
+                                if let Ok(ref val) = receipt {
+                                    if val.get("released").and_then(Value::as_bool) == Some(true) {
+                                        self.apply_cache_feedback(
+                                            val,
+                                            &source_keys,
+                                            Some(&full_metas),
+                                        );
+                                    }
+                                }
+                                drop(shm_guard);
+                                if !Self::safely_released(&receipt) {
+                                    miss_memory.forget();
+                                }
+                                drop(miss_memory);
+                                self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
+                                return;
+                            }
+                        } else {
+                            drop(shm_guard);
+                            drop(miss_memory);
+                        }
+                    }
+                    EncoderPayload::LegacyProto(_) | EncoderPayload::Compact { .. } => {
+                        drop(miss_memory);
+                    }
+                },
+                Ok(None) => {
+                    drop(miss_memory);
+                }
+                Err(error) if error.code() == tonic::Code::ResourceExhausted => {
+                    drop(miss_memory);
+                    if let Some(status) = Self::status_before_preprocess(&owner) {
+                        drop(permit);
+                        self.fail_before_execute(&rid, &owner, status);
+                        return;
+                    }
+                }
+                Err(error) => {
+                    drop(miss_memory);
+                    drop(permit);
+                    self.fail_before_execute(&rid, &owner, error);
+                    return;
+                }
+            }
         }
 
         let memory = self.cpu_memory();
-        let prepared = async {
-            let cpu = tokio::select! {
-                biased;
-                () = wait_cancel(&mut cancelled, owner.deadline) => {
-                    return Err(if *owner.cancel.borrow() {
-                        Status::cancelled("encoder cancelled while waiting for CPU")
-                    } else {
-                        Status::deadline_exceeded("encoder timed out waiting for CPU")
-                    });
-                }
-                permit = self.cpu.clone().acquire_owned() => permit
-                    .map_err(|_| Status::unavailable("encoder CPU supply closed"))?,
-            };
-            owner.running.store(true, Ordering::Release);
-            if *owner.cancel.borrow() {
-                return Err(Status::cancelled("encoder cancelled before preprocessing"));
-            }
-            if Instant::now() >= owner.deadline {
-                return Err(Status::deadline_exceeded(
-                    "encoder expired before preprocessing",
-                ));
-            }
-            let artifact = (self.processor)(modality, items, memory.clone()).await;
-            self.release_queued_control(&owner);
-            drop(cpu);
-            let artifact = artifact?;
-            let remaining_ms = owner
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
-            if *owner.cancel.borrow() {
-                return Err(Status::cancelled("encoder cancelled after preprocessing"));
-            }
-            if remaining_ms == 0 {
-                return Err(Status::deadline_exceeded(
-                    "encoder expired after preprocessing",
-                ));
-            }
-            Ok((artifact, remaining_ms))
-        }
-        .await;
-        let (artifact, remaining_ms) = match prepared {
+        let (artifact, remaining_ms) = match self
+            .run_processor(modality, items, &memory, true, &mut cancelled, &owner)
+            .await
+        {
             Ok(ready) => ready,
             Err(error) => {
                 drop(memory);
@@ -1286,21 +1961,9 @@ impl EncoderRuntime {
                 shm_guard,
                 inline_pixels,
             } => {
-                let metas = if can_pre_decode_cache {
-                    let flat: Vec<([i64; 3], u32)> = batches
-                        .iter()
-                        .filter(|b| b.grid_thw.len() == b.placeholder_lengths.len())
-                        .flat_map(|b| {
-                            b.grid_thw
-                                .iter()
-                                .copied()
-                                .zip(b.placeholder_lengths.iter().copied())
-                        })
-                        .collect();
-                    (flat.len() == item_count).then_some(flat)
-                } else {
-                    None
-                };
+                let metas = can_pre_decode_cache
+                    .then(|| Self::compact_item_metas(&batches, item_count))
+                    .flatten();
                 if let Some(fields) = command.as_object_mut() {
                     fields.insert(
                         "artifact_v2".into(),
@@ -1314,7 +1977,14 @@ impl EncoderRuntime {
         // Enqueue `execute` on the FIFO command channel before racing `cancel`, so Python
         // always observes `execute` before any subsequent `cancel` for the same `rid`.
         let (receipt, timed_out_sent) = self
-            .send_and_await_execute(&rid, command, binary_frame, &mut cancelled, &owner)
+            .send_and_await_execute(
+                &rid,
+                command,
+                binary_frame,
+                trace_headers.as_ref(),
+                &mut cancelled,
+                &owner,
+            )
             .await;
         if let Ok(ref val) = receipt {
             if val.get("released").and_then(Value::as_bool) == Some(true) {
@@ -1329,16 +1999,15 @@ impl EncoderRuntime {
         self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
     }
 
-    /// Release admission ownership, publish `error` to the gRPC caller, and then
-    /// wake any early Prefill facade waiters via `forget` so the gateway observes
-    /// typed media/validation faults directly before Prefill's cascading abort.
+    /// Release admission ownership, publish `error` to the gRPC caller, and then wake Prefill
+    /// facade waiters via `forget` so the gateway sees typed faults before Prefill's cascading
+    /// abort.
     fn fail_before_execute(&self, rid: &str, owner: &EncodeOwner, error: Status) {
         self.release_owner(rid);
         owner.result.send_replace(Some(Err(error)));
         self.native.notify_forget(rid);
     }
 
-    /// Reuse the native release receipt to decide when CPU artifacts and execution can return.
     fn safely_released(receipt: &PendingReply) -> bool {
         matches!(receipt, Err(NativeCallError::NotSent(_)))
             || receipt
@@ -1346,11 +2015,10 @@ impl EncoderRuntime {
                 .is_ok_and(|receipt| receipt.get("released").and_then(Value::as_bool) == Some(true))
     }
 
-    /// Finalize an encode execution, releasing admission state and publishing the result.
     fn finish_execute(
         &self,
         rid: &str,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        permit: Option<OwnedSemaphorePermit>,
         owner: &Arc<EncodeOwner>,
         receipt: PendingReply,
         timed_out_sent: bool,
@@ -1408,12 +2076,8 @@ impl EncoderRuntime {
         }
     }
 
-    /// Preprocess one image URL through the configured media pipeline for startup warmup
-    /// without registering an encode owner or populating the pre-decode cache.
-    ///
-    /// Once `self.processor` starts, the returned future must run to completion (for example in
-    /// a detached task) so both the CPU concurrency permit and `EncoderMemory` byte reservation
-    /// remain held until any blocking image transform finishes.
+    /// Once `self.processor` starts, the returned future must run to completion so the CPU permit
+    /// and `EncoderMemory` reservation stay held until blocking transforms finish.
     pub async fn prepare_warmup_image(
         &self,
         image_url: String,
@@ -1422,8 +2086,6 @@ impl EncoderRuntime {
             .await
     }
 
-    /// Preprocess one warmup image URL while enforcing an optional absolute `deadline` before
-    /// starting `self.processor` and registering `warmup_inflight` before the final drain check.
     async fn prepare_warmup_image_with_deadline(
         &self,
         image_url: String,
@@ -1488,7 +2150,7 @@ impl EncoderRuntime {
         Ok((artifact, memory))
     }
 
-    /// Begin draining active requests and reject new admissions.
+    /// Rejects new requests from now on and cancels every admitted one.
     pub fn drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
         self.drain_tx.send_replace(true);
@@ -1507,7 +2169,6 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Counts in-flight warmup preprocessing until the processor future finishes or drops.
 struct WarmupInflightGuard<'a>(&'a AtomicUsize);
 
 impl<'a> WarmupInflightGuard<'a> {
@@ -1523,7 +2184,6 @@ impl Drop for WarmupInflightGuard<'_> {
     }
 }
 
-/// Return whether a media detail override is empty or one of `auto`, `default`, `low`, or `high`.
 fn is_valid_detail(detail: &str) -> bool {
     detail.is_empty()
         || detail.eq_ignore_ascii_case("auto")
@@ -1532,7 +2192,6 @@ fn is_valid_detail(detail: &str) -> bool {
         || detail.eq_ignore_ascii_case("high")
 }
 
-/// Wait until either the cancellation channel triggers or `deadline` elapses.
 async fn wait_cancel(cancel: &mut watch::Receiver<bool>, deadline: Instant) {
     if *cancel.borrow_and_update() {
         return;
@@ -1546,7 +2205,6 @@ struct EncoderService {
 }
 
 impl EncoderService {
-    /// Snapshot current running and waiting encoder requests as a scheduler load record.
     fn load(&self) -> sg::SchedulerLoad {
         let (running, waiting) = self.runtime.loads();
         sg::SchedulerLoad {
@@ -1558,7 +2216,6 @@ impl EncoderService {
         }
     }
 
-    /// Build the advertised managed encoder capability payload with current readiness.
     fn capability(&self) -> Capabilities {
         let mut cap = self.runtime.config.capabilities.clone();
         cap.role = "encoder".into();
@@ -1568,14 +2225,16 @@ impl EncoderService {
 
 #[tonic::async_trait]
 impl ep::sglang_encoder_server::SglangEncoder for EncoderService {
-    /// Admit an encode RPC, spawn an independent execution owner, and observe its outcome.
     async fn encode(
         &self,
         request: Request<EncodeRequest>,
     ) -> Result<Response<ep::EncodeResponse>, Status> {
         let remaining = crate::grpc_timeout(request.metadata())
             .ok_or_else(|| Status::invalid_argument("Encode requires a valid bounded deadline"))?;
-        self.runtime.encode(request.into_inner(), remaining).await?;
+        let trace_headers = crate::trace_context::trace_headers(request.metadata());
+        self.runtime
+            .encode_with_trace(request.into_inner(), remaining, trace_headers)
+            .await?;
         Ok(Response::new(ep::EncodeResponse::default()))
     }
 
@@ -1599,8 +2258,8 @@ impl ep::sglang_encoder_server::SglangEncoder for EncoderService {
 }
 
 impl crate::load_stream::RankedLoads for EncoderService {
-    fn rank_count(&self) -> usize {
-        1
+    fn rank_ids(&self, ranks: &mut Vec<i32>) {
+        ranks.push(0);
     }
 
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
@@ -1612,6 +2271,7 @@ impl crate::load_stream::RankedLoads for EncoderService {
             running_requests: load.num_running_reqs as u32,
             waiting_requests: load.num_waiting_reqs as u32,
             max_running_requests: load.max_running_requests as u32,
+            dp_rank_mask: smg_grpc_client::engine_load::dp_rank_mask(1),
             ..Default::default()
         })
     }
@@ -1706,6 +2366,7 @@ impl sg::sglang_scheduler_server::SglangScheduler for EncoderService {
                 ..Default::default()
             }),
             loads: vec![load],
+            dp_rank_count_verified: true,
             ..Default::default()
         }))
     }
@@ -1717,8 +2378,6 @@ impl sg::sglang_scheduler_server::SglangScheduler for EncoderService {
         if !request.into_inner().loads_only {
             return Err(Status::unimplemented("encoder has no KV cache events"));
         }
-        // The admission ledger bumps no load signal: the records are read
-        // every load tick.
         Ok(Response::new(crate::load_stream::load_records(
             Arc::new(self.clone()),
             None,
@@ -1752,6 +2411,14 @@ impl EncoderServer {
         config: EncoderConfig,
         processor: EncoderProcessor,
     ) -> Result<Self, ServicerError> {
+        Self::start_with_heartbeat(config, processor, DEFAULT_HEARTBEAT)
+    }
+
+    pub(crate) fn start_with_heartbeat(
+        config: EncoderConfig,
+        processor: EncoderProcessor,
+        heartbeat: HeartbeatConfig,
+    ) -> Result<Self, ServicerError> {
         if config.control_listen.is_empty() {
             return Err(ServicerError::InvalidConfig(
                 "missing encoder control listener".into(),
@@ -1763,10 +2430,11 @@ impl EncoderServer {
             "sglang-encoder",
             &address,
             move |listener, shutdown, _| async move {
-                let link = NativeEncoderLink::bind(
+                let link = NativeEncoderLink::bind_with_heartbeat(
                     &config.native_commands,
                     &config.native_events,
                     config.max_active.saturating_mul(16).clamp(64, 65536),
+                    heartbeat,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -1779,8 +2447,13 @@ impl EncoderServer {
                 ready
                     .send((runtime.clone(), tokio::runtime::Handle::current()))
                     .map_err(|error| error.to_string())?;
+                let health_runtime = runtime.clone();
+                let health = HealthReporter::new(
+                    &["", super::SERVICE_NAME, super::ENCODER_SERVICE_NAME],
+                    Arc::new(move || health_runtime.ready()),
+                );
                 let draining = shutdown.clone().map(move |_| runtime.drain()).shared();
-                let grpc = tonic::transport::Server::builder()
+                let grpc = crate::servicer::grpc_server_builder()
                     .add_service(
                         ep::sglang_encoder_server::SglangEncoderServer::new(service.clone())
                             .max_decoding_message_size(max_control_bytes),
@@ -1788,8 +2461,9 @@ impl EncoderServer {
                     .add_service(sg::sglang_scheduler_server::SglangSchedulerServer::new(
                         service,
                     ))
+                    .add_service(HealthServer::new(health))
                     .serve_with_incoming_shutdown(
-                        tokio_stream::wrappers::TcpListenerStream::new(listener),
+                        crate::servicer::nodelay_incoming(listener),
                         draining,
                     )
                     .map_err(|error| error.to_string());
@@ -1806,11 +2480,8 @@ impl EncoderServer {
         })
     }
 
-    /// Preprocess one image URL for startup warmup on the encoder server runtime, bounded by `timeout`.
-    ///
-    /// On timeout or drain, the caller receives the error promptly while the detached owner task
-    /// keeps the CPU concurrency permit and `EncoderMemory` byte reservation until any in-flight
-    /// blocking work inside the processor finishes, then drops any late artifact and SHM guard.
+    /// On timeout or drain, the detached owner task keeps the CPU permit and `EncoderMemory`
+    /// reservation until in-flight blocking work finishes, then drops any late artifact.
     pub fn prepare_warmup_image(
         &self,
         image_url: String,
@@ -1864,19 +2535,21 @@ impl EncoderServer {
         }
     }
 
-    /// Begin draining active requests and reject new admissions.
+    /// Rejects new requests from now on and cancels every admitted one.
     pub fn drain(&self) {
         self.runtime.drain();
     }
 
-    /// Reserve native CPU bytes against the same capacity as preprocessing.
+    /// Reserves `bytes` of the encoder's CPU budget, which preprocessing shares;
+    /// `resource_exhausted` when the budget lacks room.
     pub fn reserve_cpu_bytes(&self, bytes: usize) -> Result<Arc<EncoderMemory>, Status> {
         let memory = self.runtime.cpu_memory();
         memory.reserve(bytes)?;
         Ok(memory)
     }
 
-    /// Return the total number of currently running, queued, and in-flight warmup encode operations.
+    /// Return the total number of currently running, queued, and in-flight warmup encode
+    /// operations.
     pub fn active(&self) -> usize {
         let (running, waiting) = self.runtime.loads();
         running + waiting + self.runtime.warmup_inflight.load(Ordering::SeqCst)
@@ -1887,7 +2560,8 @@ impl EncoderServer {
         self.thread.running()
     }
 
-    /// Return any terminal error captured by the control server thread or fatal release quarantine.
+    /// The error the server thread ended with, else [`EncoderRuntime::fatal_error`]; `None` when
+    /// neither has one.
     pub fn last_error(&self) -> Result<Option<String>, ServicerError> {
         if let Some(error) = self.thread.last_error()? {
             return Ok(Some(error));
@@ -1895,7 +2569,7 @@ impl EncoderServer {
         Ok(self.runtime.fatal_error())
     }
 
-    /// Drain in-flight requests and shut down the control server thread within `timeout`.
+    /// Cancels in-flight requests and stops the server thread, waiting up to `timeout`.
     pub fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
         self.drain();
         self.thread.stop(timeout)

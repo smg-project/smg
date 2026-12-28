@@ -4,13 +4,11 @@ use std::sync::{
 };
 
 use tracing::{subscriber::DefaultGuard, Dispatch, Level};
-use tracing_subscriber::{layer::SubscriberExt, Layer, Registry};
+use tracing_subscriber::{layer::SubscriberExt, registry::LookupSpan, Layer, Registry};
 
-/// This thread's default subscriber until drop.
-/// With one live dispatcher, `tracing` caches interest in a new callsite using only the
-/// registering thread's default. If a thread with no subscriber gets there first, the macro
-/// skips that callsite on every thread until another dispatcher registers. A second dispatcher
-/// keeps all live dispatchers, including this test's, in every cache rebuild.
+/// With one live dispatcher, `tracing` caches interest in a new callsite using only the registering
+/// thread's default, so a thread with no subscriber can disable the callsite everywhere; a second
+/// dispatcher keeps all live ones in every cache rebuild.
 #[must_use = "dropping the value uninstalls the subscriber"]
 pub(crate) struct TestSubscriber {
     dispatch: Dispatch,
@@ -33,7 +31,6 @@ impl TestSubscriber {
         }
     }
 
-    /// The returned hook sets the calling thread's default for that thread's lifetime.
     pub(crate) fn on_thread_start(&self) -> impl Fn() + Send + Sync + 'static {
         let dispatch = self.dispatch.clone();
         move || std::mem::forget(tracing::dispatcher::set_default(&dispatch))
@@ -83,7 +80,6 @@ impl<S: tracing::Subscriber> Layer<S> for ResponseLines {
     }
 }
 
-/// The WARN and ERROR events visible at the default log level.
 #[derive(Clone, Default)]
 pub(crate) struct LinesAtWarnOrAbove(Arc<Mutex<Vec<(Level, String)>>>);
 
@@ -119,8 +115,6 @@ fn line_of(event: &tracing::Event<'_>) -> (Level, String) {
     (*event.metadata().level(), message.0)
 }
 
-/// The `suppressed` field identifies refusal lines. Log refusals at WARN within the allowance
-/// and never at ERROR.
 pub(crate) struct RefusalLineCounter {
     pub(crate) errors: Arc<AtomicUsize>,
     pub(crate) refusal_lines: Arc<AtomicUsize>,
@@ -169,9 +163,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
     }
 }
 
-/// Captures this thread's plain log lines and fields from every crate at every level until drop.
-/// Use this to check for absent lines or secrets. `traced_test` only buffers targets starting
-/// with this crate's name.
+/// Captures every crate's lines, where `traced_test` only buffers targets starting with this
+/// crate's name; only on this thread and threads started with [`EveryLine::on_thread_start`].
 #[must_use = "dropping the value uninstalls the subscriber"]
 pub(crate) struct EveryLine {
     capture: Capture,
@@ -190,7 +183,6 @@ pub(crate) fn every_line() -> EveryLine {
 }
 
 impl EveryLine {
-    /// See [`TestSubscriber::on_thread_start`].
     pub(crate) fn on_thread_start(&self) -> impl Fn() + Send + Sync + 'static {
         self.subscriber.on_thread_start()
     }
@@ -218,6 +210,52 @@ impl Drop for EveryLine {
             print!("{}", String::from_utf8_lossy(&self.capture.0.lock()));
         }
     }
+}
+
+/// Runs the judge outside the lock of the shared log: `logs_assert` filters every line the whole
+/// test process wrote while holding that lock.
+pub(crate) fn traced_lines_assert(judge: impl Fn(&[&str]) -> Result<(), String>) {
+    let scope = tracing::Span::current().with_subscriber(|(id, traced)| {
+        let spans = traced.downcast_ref::<Registry>()?;
+        Some(spans.span(id)?.scope().from_root().next()?.name())
+    });
+    let scope = scope.flatten().expect("a traced test's span");
+    let log = tracing_test::internal::global_buf().lock();
+    let log = log.expect("the traced tests' log").clone();
+    let log = String::from_utf8(log).expect("utf-8 lines");
+    let scoped = format!(" {scope}:");
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains(&scoped)).collect();
+    if let Err(why) = judge(&lines) {
+        panic!("the judge of the lines: {why}");
+    }
+}
+
+#[tracing_test::traced_test]
+#[test]
+#[should_panic(expected = "the judge of the lines: its own test's one line")]
+fn traced_lines_assert_fails_the_test_whose_judge_refuses_its_own_lines() {
+    tracing::warn!("a line of this test");
+    traced_lines_assert(|lines: &[&str]| match lines {
+        [line] if line.contains("WARN") && line.contains("a line of this test") => {
+            Err("its own test's one line".to_owned())
+        }
+        _ => Ok(()),
+    });
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn traced_lines_assert_under_a_child_span_reads_the_lines_of_its_test() {
+    tracing::warn!("a line of this test");
+    tracing::info_span!("child").in_scope(|| {
+        tracing::warn!("a line under the child");
+        traced_lines_assert(|lines: &[&str]| match lines {
+            [own, under] if own.contains("of this test") && under.contains("under the child") => {
+                Ok(())
+            }
+            _ => Err(format!("the lines read: {lines:?}")),
+        });
+    });
 }
 
 #[test]
@@ -250,7 +288,6 @@ fn every_unit_test_installs_its_subscriber_through_test_subscriber() {
         "fmt::init()",
         "try_init()",
     ];
-    /// Exempt only these counts for server logs, `check` output and the upstream no-op dispatcher.
     const PRODUCTION: [(&str, &str, usize); 4] = [
         ("src/observability/logging.rs", ".init()", 1),
         ("src/observability/logging.rs", ".try_init()", 2),

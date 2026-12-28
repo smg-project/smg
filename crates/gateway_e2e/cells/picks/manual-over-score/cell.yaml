@@ -1,0 +1,58 @@
+shows: Under a manual profile a keyed request goes to the worker its key names, though another worker holds fewer requests in flight.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # 6,000 passes each: every request held open stays in flight for the
+  # cell's whole length.
+  - send:
+      as: held-on-b
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # A new key goes to the fewest in flight: `a`, which holds none.
+  - send:
+      as: keyed
+      open: true
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # `a` now holds three, `b` one.
+  - send:
+      as: held-on-a
+      count: 2
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # One pass each, sent one after the other.
+  - send:
+      as: again
+      count: 6
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: unkeyed
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # The fewest in flight, which places `unkeyed`, would send `again` to
+  # `b` too.
+  - answers:
+      of: again
+      status: 200
+      worker: { a: 6 }
+  - answers:
+      of: unkeyed
+      status: 200
+      worker: { b: 6 }
+  - received: { a: 9, b: 7 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: by-rule }
+      is: 16

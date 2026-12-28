@@ -1,0 +1,7 @@
+# One profile and no bindings: its picker draws two workers and takes the
+# one with the shorter expected wait.
+apiVersion: smg.policy/v1
+profiles:
+  two:
+    score: [least-load]
+    pick: power-of-two

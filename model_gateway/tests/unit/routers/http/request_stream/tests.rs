@@ -13,8 +13,6 @@ fn chunks(parts: &[&'static [u8]]) -> Vec<Result<Bytes, io::Error>> {
     parts.iter().map(|c| Ok(Bytes::from_static(c))).collect()
 }
 
-/// Inner stream that replays a fixed script of poll results, so tests
-/// control exactly when the body is pending versus delivering.
 struct Scripted {
     steps: VecDeque<Poll<Option<Result<Bytes, io::Error>>>>,
 }
@@ -77,7 +75,6 @@ async fn over_limit_body_errors_and_flags() {
     assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"abc");
     stream.next().await.unwrap().unwrap_err();
     assert!(progress.limit_exceeded());
-    // Terminal after the error: nothing further is forwarded.
     assert!(stream.next().await.is_none());
     assert!(!progress.body_complete.load(Ordering::Relaxed));
 }
@@ -141,7 +138,6 @@ async fn unpolled_body_never_stalls() {
         Arc::clone(&progress),
     );
 
-    // One delivery, then the sender stops polling (worker backpressure).
     assert!(matches!(poll_once(&mut stream), Poll::Ready(Some(Ok(_)))));
 
     timeout(Duration::from_secs(600), progress.stalled(IDLE))
@@ -181,8 +177,6 @@ async fn re_pending_restarts_the_wait_window() {
     assert!(matches!(poll_once(&mut stream), Poll::Ready(Some(Ok(_)))));
     assert!(poll_once(&mut stream).is_pending());
 
-    // The second wait began at t=50s: not stalled at t=109s, stalled by
-    // t=110s.
     timeout(Duration::from_secs(59), progress.stalled(IDLE))
         .await
         .expect_err("the wait window must restart at the second pending");

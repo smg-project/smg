@@ -1,15 +1,5 @@
-//! The lossy line queue between the subscriber layers and a sink's writer
-//! thread, on the unbounded std channel.
-//!
-//! It keeps what `tracing_appender`'s lossy `NonBlocking` gives a sink: the
-//! same bound, a line logged while [`LINE_BOUND`] lines wait is dropped and
-//! counted, `write` never blocks, the thread writes each line whole, drains
-//! the queue and flushes when it is empty, and the guard's drop ends the
-//! thread with the library's waits ([`WriterGuard`]). What changes is
-//! when the queue takes memory: the library's bounded channel writes every
-//! one of its 128,000 slots (32 bytes each, 4 MiB) when the sink starts, so a
-//! gateway at rest held that block for every sink; this queue takes a block
-//! of 31 slots as lines wait and gives it back once they are written.
+//! Matches `tracing_appender`'s lossy queue limit without reserving 128,000 slots per idle sink; a
+//! full queue drops and counts the line.
 
 use std::{
     io::{self, Write},
@@ -23,19 +13,12 @@ use std::{
 
 use tracing_subscriber::fmt::MakeWriter;
 
-/// How many lines may wait for the writer thread: the bound
-/// `tracing_appender` gives a lossy writer.
 pub(super) const LINE_BOUND: usize = tracing_appender::non_blocking::DEFAULT_BUFFERED_LINES_LIMIT;
 
-/// How long the guard's drop waits for the thread to write what was queued
-/// before it, as the library's guard does.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
-/// How long the guard's drop waits for a slot in a full queue, as the
-/// library's guard waits to queue its end.
 const SLOT_WAIT: Duration = Duration::from_millis(100);
 
-/// How often the guard's drop looks for that slot.
 const SLOT_POLL: Duration = Duration::from_millis(1);
 
 enum Msg {
@@ -51,33 +34,24 @@ enum State {
     Disconnected,
 }
 
-/// The lines waiting and the lines dropped, shared by every clone of a
-/// writer and its thread.
 #[derive(Default)]
 struct Counts {
     waiting: AtomicUsize,
     dropped: AtomicUsize,
 }
 
-/// The writer a subscriber layer writes through: every clone sends whole
-/// lines to the one thread of its sink.
 #[derive(Clone)]
 pub(super) struct LossyWriter {
     lines: Sender<Msg>,
     counts: Arc<Counts>,
-    /// [`LINE_BOUND`], smaller in the unit cases.
     bound: usize,
 }
 
-/// The count of lines a writer dropped.
 #[derive(Clone)]
 pub(super) struct DroppedLines(Arc<Counts>);
 
-/// Ends the writer thread when dropped, as the library's guard does: the end
-/// goes behind every line queued before it, and the drop waits up to
-/// [`SHUTDOWN_WAIT`] for the thread to write them and flush. Where the queue
-/// stays full for [`SLOT_WAIT`], the drop prints the library's line and
-/// returns without ending the thread.
+/// If the queue stays full for `SLOT_WAIT`, drop prints the library diagnostic and returns without
+/// sending shutdown.
 pub(super) struct WriterGuard {
     lines: Sender<Msg>,
     ended: Receiver<()>,
@@ -85,12 +59,6 @@ pub(super) struct WriterGuard {
     bound: usize,
 }
 
-/// Move `sink` to a thread named `thread_name` behind a lossy queue of
-/// [`LINE_BOUND`] lines.
-///
-/// # Panics
-///
-/// Where the OS refuses the thread, as `tracing_appender`'s writer does.
 pub(super) fn lossy<W: Write + Send + 'static>(
     sink: W,
     thread_name: &str,
@@ -116,8 +84,7 @@ pub(super) fn lossy_with_bound<W: Write + Send + 'static>(
         .spawn(move || {
             let mut sink = sink;
             drain(&queue, &mut sink, &thread_counts.waiting);
-            // The guard's wait ends here, ahead of the last flush, as the
-            // library's ends where its thread leaves the loop.
+            // As in `tracing_appender`, signal the guard before the final flush.
             drop(ended_tx);
             if let Err(error) = sink.flush() {
                 let _ = writeln!(io::stderr(), "Failed to flush. Error: {error}");
@@ -194,7 +161,6 @@ impl Drop for WriterGuard {
                 println!("Failed to send shutdown signal to logging worker. Error: Shutdown");
                 return;
             }
-            // The thread is gone: there is nothing to end.
             if self.ended.recv_timeout(left.min(SLOT_POLL)) != Err(RecvTimeoutError::Timeout) {
                 return;
             }
@@ -205,9 +171,8 @@ impl Drop for WriterGuard {
     }
 }
 
-/// The thread's loop: write every line as it comes, flush once the queue is
-/// empty, and leave at the guard's end or once every writer is gone. A
-/// failed write or flush ends one round, not the loop.
+/// A failed write or flush ends only the current round. Keep draining until shutdown
+/// or disconnection.
 fn drain<W: Write>(queue: &Receiver<Msg>, sink: &mut W, waiting: &AtomicUsize) {
     loop {
         match round(queue, sink, waiting) {

@@ -1,0 +1,19 @@
+# Three bindings, each with a profile of its own: the x-pin header picks
+# the first two, and every other request falls to the third.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+profiles:
+  first:
+    pick: round-robin
+  second:
+    pick: round-robin
+  third:
+    pick: passthrough
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [first] } }
+    profile: first
+  - match: { model: "*", header: { name: x-pin, values: [second] } }
+    profile: second
+  - match: { model: "*" }
+    profile: third

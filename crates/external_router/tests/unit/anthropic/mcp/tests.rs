@@ -33,7 +33,6 @@ use crate::{
 
 #[test]
 fn mcp_tool_schema_keeps_the_servers_key_order() {
-    // More keys than a hash map would keep in order by chance.
     let names = [
         "zeta", "alpha", "mu", "beta", "omega", "delta", "kappa", "gamma",
     ];
@@ -62,9 +61,6 @@ fn mcp_tool_schema_keeps_the_servers_key_order() {
     );
 }
 
-/// The answer's `mcp_tool_result` blocks say whether each call failed, as
-/// the stream's do: `false` for a call that succeeded, `true` for one
-/// that failed, never `null`.
 #[test]
 fn the_answers_mcp_tool_results_say_whether_each_call_failed() {
     let message: Message = serde_json::from_value(json!({
@@ -97,8 +93,6 @@ fn the_answers_mcp_tool_results_say_whether_each_call_failed() {
     assert_eq!(results[1]["is_error"], json!(true));
 }
 
-/// Every message as one line, `role: text` or `role: [block, ...]`, a
-/// block named by its kind and id or text.
 fn turns(request: &CreateMessageRequest) -> Vec<String> {
     let label = |block: &InputContentBlock| match block {
         InputContentBlock::ToolUse(call) => format!("tool_use {}", call.id),
@@ -122,7 +116,6 @@ fn turns(request: &CreateMessageRequest) -> Vec<String> {
         .collect()
 }
 
-/// The content blocks of `messages[index]`.
 fn blocks_of(request: &CreateMessageRequest, index: usize) -> &[InputContentBlock] {
     match &request.messages[index].content {
         InputContent::Blocks(blocks) => blocks,
@@ -130,10 +123,6 @@ fn blocks_of(request: &CreateMessageRequest, index: usize) -> &[InputContentBloc
     }
 }
 
-/// A client replaying an earlier MCP answer sends its `mcp_tool_use` and
-/// `mcp_tool_result` blocks back; the upstream gets the plain pair this
-/// loop sent the first time, the call in the assistant turn and the
-/// result in a user turn right after it, and every other block as it came.
 #[test]
 fn a_replayed_mcp_exchange_goes_upstream_as_the_plain_pair() {
     let mut request: CreateMessageRequest = serde_json::from_value(json!({
@@ -179,9 +168,6 @@ fn a_replayed_mcp_exchange_goes_upstream_as_the_plain_pair() {
     }
 }
 
-/// Two calls in one replayed answer, each with its result and a text
-/// after it: a user turn per result, and the text between them opens the
-/// assistant's next turn with the second call.
 #[test]
 fn a_replayed_exchange_of_two_calls_opens_a_user_turn_per_result() {
     let mut request: CreateMessageRequest = serde_json::from_value(json!({
@@ -213,9 +199,6 @@ fn a_replayed_exchange_of_two_calls_opens_a_user_turn_per_result() {
     );
 }
 
-/// A non-streamed answer writes two parallel calls as sequential pairs;
-/// the replay keeps them as one assistant turn with one user turn of
-/// results, the shape the loop sent the first time.
 #[test]
 fn a_replayed_answer_of_sequential_pairs_keeps_its_parallel_calls_in_one_turn() {
     let mut request: CreateMessageRequest = serde_json::from_value(json!({
@@ -244,8 +227,6 @@ fn a_replayed_answer_of_sequential_pairs_keeps_its_parallel_calls_in_one_turn() 
     );
 }
 
-/// A replayed answer that ends with its result closes on the user turn
-/// that carries it, nothing after.
 #[test]
 fn a_replayed_answer_ending_with_its_result_closes_on_the_user_turn() {
     let mut request: CreateMessageRequest = serde_json::from_value(json!({
@@ -270,8 +251,6 @@ fn a_replayed_answer_ending_with_its_result_closes_on_the_user_turn() {
     );
 }
 
-/// A request without an MCP block is left as it came, a plain tool pair
-/// included.
 #[test]
 fn a_request_without_mcp_blocks_is_left_as_it_came() {
     let messages = json!([
@@ -295,8 +274,6 @@ fn a_request_without_mcp_blocks_is_left_as_it_came() {
     );
 }
 
-/// A round's message as the model answers it: text, tool calls and a
-/// thought, read from the wire shape.
 fn round_message(blocks: usize) -> Message {
     let content: Vec<Value> = (0..blocks)
         .map(|i| match i % 3 {
@@ -314,11 +291,6 @@ fn round_message(blocks: usize) -> Message {
     .expect("a message")
 }
 
-/// A block of a kind the answer does not read goes back in the next
-/// round's history in its input form when the request reads it (a
-/// `search_result` here, which only the request names); one the request
-/// cannot read either is the loop's error, naming the block, so no tool
-/// runs with a history the upstream would get incomplete.
 #[test]
 fn an_answer_block_the_next_round_cannot_carry_stops_the_loop() {
     let readable: Vec<ContentBlock> = serde_json::from_value(json!([
@@ -347,12 +319,6 @@ fn an_answer_block_the_next_round_cannot_carry_stops_the_loop() {
     assert!(error.contains("'a_block_kind_of_no_api'"), "{error}");
 }
 
-/// What a round does with the message's content: the iteration result,
-/// the conversion into the next request's input blocks, the blocks kept
-/// for the final response. Taken and moved, the blocks are copied once
-/// (the conversion); the round that copied them into the result and again
-/// into the prior blocks allocated the two copies on top. The counts are
-/// printed for the Numbers table and the moved shape is pinned.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -364,7 +330,6 @@ fn a_round_takes_the_message_content_and_copies_it_once() {
     let mut moved = round_message(blocks);
     let expected = serde_json::to_value(&copied.content).expect("blocks as JSON");
 
-    // The shape before: cloned into the result, converted, cloned again.
     let before = counting_alloc::calls();
     let content_blocks = copied.content.clone();
     let tool_use_blocks = extract_tool_calls(&content_blocks);
@@ -374,7 +339,6 @@ fn a_round_takes_the_message_content_and_copies_it_once() {
     let copied_calls = counting_alloc::calls() - before;
     drop((content_blocks, tool_use_blocks, assistant, prior));
 
-    // The shape now: taken, converted, moved.
     let before = counting_alloc::calls();
     let result = IterationResult::take_from(&mut moved);
     let assistant =
@@ -394,22 +358,18 @@ fn a_round_takes_the_message_content_and_copies_it_once() {
     assert_eq!(assistant.len(), blocks);
     assert_eq!(result.tool_use_blocks.len(), blocks / 3);
     assert!(moved_calls < copied_calls, "{moved_calls} < {copied_calls}");
-    // Pinned at today's count: the conversion of the blocks (about 32
-    // calls for these six), the tool-call extraction's copies (about
-    // 25) and the prior vector's buffer (1).
+    // Pinned at today's count: the conversion of the blocks (about 32 calls for these six), the
+    // tool-call extraction's copies (about 25) and the prior vector's buffer (1).
     assert_eq!(
         moved_calls, PINNED_ROUND_CALLS,
         "the moved shape's allocation calls changed"
     );
 }
 
-/// Allocation calls of the moved shape for six blocks, today.
 const PINNED_ROUND_CALLS: usize = 58;
 
-/// The server the relay cases connect to and their requests name.
 const COUNTING_SERVER: &str = "counting-server";
 
-/// The address `app` serves on, at a loopback port of the system's choice.
 async fn serve(app: axum::Router) -> SocketAddr {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -425,8 +385,6 @@ async fn serve(app: axum::Router) -> SocketAddr {
     addr
 }
 
-/// An MCP server over HTTP that initializes, lists one tool, `lookup`, and
-/// answers its calls, counting them in `calls`; the URL it serves on.
 async fn counting_mcp_server(calls: Arc<AtomicUsize>) -> String {
     let mcp = move |Json(message): Json<Value>| {
         let calls = Arc::clone(&calls);
@@ -456,8 +414,6 @@ async fn counting_mcp_server(calls: Arc<AtomicUsize>) -> String {
     format!("http://{addr}/mcp")
 }
 
-/// A model at a loopback address whose n-th answer is `answers[n]` (the
-/// last one again past the end), of `content_type`; the URL it serves on.
 async fn model_answering(content_type: &'static str, answers: Vec<String>) -> String {
     let turn = Arc::new(AtomicUsize::new(0));
     let messages = move || {
@@ -469,8 +425,6 @@ async fn model_answering(content_type: &'static str, answers: Vec<String>) -> St
     format!("http://{addr}")
 }
 
-/// A model turn of `calls` calls of `lookup`, ids from `first` on; with no
-/// call, the final text.
 fn model_turn(first: usize, calls: usize) -> Value {
     let content: Vec<Value> = (first..first + calls)
         .map(|i| json!({"type": "tool_use", "id": format!("toolu_{i}"), "name": "lookup", "input": {}}))
@@ -487,7 +441,6 @@ fn model_turn(first: usize, calls: usize) -> Value {
     })
 }
 
-/// [`model_turn`] as the events of a streamed message.
 fn model_turn_streamed(first: usize, calls: usize) -> String {
     let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
     let mut turn = model_turn(first, calls);
@@ -529,8 +482,6 @@ fn model_turn_streamed(first: usize, calls: usize) -> String {
     text + &event("message_stop", json!({"type": "message_stop"}))
 }
 
-/// The relay's contexts for a request to the model at `model_url` that
-/// names the MCP server at `mcp_url`, streamed or not.
 async fn relay_to(model_url: &str, mcp_url: &str, stream: bool) -> (RouterContext, RequestContext) {
     let orchestrator = McpOrchestrator::new(McpConfig {
         servers: vec![McpServerConfig {
@@ -585,9 +536,6 @@ async fn relay_to(model_url: &str, mcp_url: &str, stream: bool) -> (RouterContex
     (router, req_ctx)
 }
 
-/// The calls the counting server saw and the answer's `mcp_tool_result`
-/// blocks of a non-streamed request whose model answers `turns` of calls,
-/// then its final text; the answer's status is 200.
 async fn run_turns(turns: &[usize]) -> (usize, Vec<Value>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let mcp_url = counting_mcp_server(Arc::clone(&calls)).await;
@@ -614,19 +562,13 @@ async fn run_turns(turns: &[usize]) -> (usize, Vec<Value>) {
     (calls.load(Ordering::SeqCst), results)
 }
 
-/// The text of a call past the allowance, as the model and the client read it.
 const NOT_RUN_PAST_ALLOWANCE: &str =
     "Not executed - the tool call limit of this request was reached";
 
-/// Whether `result` is the not-executed error of a call past the allowance.
 fn not_executed(result: &Value) -> bool {
     result["is_error"] == true && result.to_string().contains(NOT_RUN_PAST_ALLOWANCE)
 }
 
-/// A request whose model asks more MCP tool calls than the request's
-/// allowance, [`DEFAULT_MAX_ITERATIONS`], gets that many run: each call past
-/// it comes back to the model as not executed, an error result, and the
-/// answer stays 200 with the model's final message.
 #[tokio::test]
 async fn calls_past_the_requests_allowance_come_back_not_executed() {
     let (calls, results) = run_turns(&[25]).await;
@@ -642,7 +584,6 @@ async fn calls_past_the_requests_allowance_come_back_not_executed() {
     }
 }
 
-/// The allowance is the request's, counted over every turn of the loop.
 #[tokio::test]
 async fn the_allowance_counts_the_calls_of_every_turn() {
     let (calls, results) = run_turns(&[4, 4, 4]).await;
@@ -658,7 +599,6 @@ async fn the_allowance_counts_the_calls_of_every_turn() {
     }
 }
 
-/// Calls within the allowance all run and read as before.
 #[tokio::test]
 async fn calls_within_the_allowance_all_run() {
     let (calls, results) = run_turns(&[3]).await;
@@ -671,9 +611,6 @@ async fn calls_within_the_allowance_all_run() {
     );
 }
 
-/// The streamed loop keeps the same allowance: the calls past it are
-/// streamed back as not executed and the stream ends with the model's
-/// final message, not an error.
 #[tokio::test]
 async fn a_streamed_request_keeps_the_allowance() {
     let calls = Arc::new(AtomicUsize::new(0));

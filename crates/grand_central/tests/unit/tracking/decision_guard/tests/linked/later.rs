@@ -1,7 +1,3 @@
-//! A later decode stated by a handle its host asks over a link ([`DecisionGuard::asked`]). The
-//! frame states the request's own flag on protocol 2 and later, and the answer is held as it
-//! comes. Such a handle asks its decode again with [`DecisionGuard::asked_decode`].
-
 use std::{pin::pin, task::Poll};
 
 use tokio::time::timeout;
@@ -31,7 +27,6 @@ fn later() -> Request<'static> {
     ask
 }
 
-/// A controller that read the later decode answers a pair's pick under the prefill's lease alone.
 fn prefill_alone() -> proto::Decision {
     let mut told = paired();
     told.leases.truncate(1);
@@ -53,8 +48,6 @@ async fn asked(peer: &mut Peer, ask: &Request<'_>, told: proto::Decision, now: I
     timeout(PATIENCE, both).await.expect("an answer came back")
 }
 
-/// A protocol-2 ask states the later decode; the answer is the prefill's lease alone and the decode
-/// stays chosen: unbooked until its send, refused by `decide_decode`, unreported if never sent.
 #[tokio::test(start_paused = true)]
 async fn a_linked_pair_states_its_later_decode_and_books_it_at_its_send() {
     let now = Instant::now();
@@ -98,8 +91,6 @@ async fn a_linked_pair_states_its_later_decode_and_books_it_at_its_send() {
     assert!(!handle.expect("the pair is held").decode_chosen());
 }
 
-/// A frame that states the later decode can come back with both sides, from an older controller
-/// after a session change: held as issued, `decode_chosen` false. On protocol 1 it states no flag.
 #[tokio::test(start_paused = true)]
 async fn a_linked_pair_answered_both_sides_behind_its_later_decode_is_held_as_issued() {
     let now = Instant::now();
@@ -138,8 +129,6 @@ async fn a_linked_single_request_that_states_a_later_decode_is_held_as_a_single(
     reports(&mut peer, heard).await;
 }
 
-/// An encode request states its later decode like a pair. A `decode-later` decline keeps that name
-/// and holds no lease, so the host asks again without the flag; any other stage reads `controller`.
 #[tokio::test(start_paused = true)]
 async fn a_linked_encode_request_declined_for_its_later_decode_keeps_the_name() {
     for (told, kept) in [("decode-later", "decode-later"), ("a-stage", "controller")] {
@@ -196,11 +185,12 @@ async fn a_linked_encode_request_declined_for_its_later_decode_keeps_the_name() 
     }
 }
 
-/// The answer of a controller that read a decode call: the decode's lease alone, and two targets
-/// that name the held prefill, each with a decode the first answer did not name.
+/// The call tests the lease's deadline on the real clock, so `dispatch_ttl_ms` is an hour: no run
+/// reaches it.
 fn decode_alone() -> proto::Decision {
     let mut told = paired();
     told.leases.remove(0);
+    told.leases[0].dispatch_ttl_ms = 3_600_000;
     let Some(proto::decision::Outcome::Pick(pick)) = &mut told.outcome else {
         panic!("a pick");
     };
@@ -246,8 +236,6 @@ async fn sent_prefill(
     handle
 }
 
-/// The decode call re-asks the first frame under the lease it names, with no later-decode flag. The
-/// handle takes the first target naming its prefill; the dispatch spans from the first decision.
 #[tokio::test(start_paused = true)]
 async fn a_linked_handle_asks_its_decode_again_and_takes_the_calls_pick() {
     let now = Instant::now();
@@ -292,8 +280,6 @@ async fn a_linked_handle_asks_its_decode_again_and_takes_the_calls_pick() {
     reports(&mut peer, heard).await;
 }
 
-/// A decode call that issues nothing (spent budget, shed, busy) answers `None` and leaves the
-/// decode chosen: the host may ask again, and the first answer's decode is booked at its send.
 #[tokio::test(start_paused = true)]
 async fn a_linked_decode_call_that_issues_nothing_leaves_the_decode_chosen() {
     let now = Instant::now();
@@ -340,8 +326,6 @@ async fn a_linked_decode_call_that_issues_nothing_leaves_the_decode_chosen() {
     reports(&mut peer, heard).await;
 }
 
-/// A zero wait sends nothing and leaves the decode chosen: no answer could be read, so the frame
-/// could only give the side up. The placing call's decode call counts such a wait as unsent too.
 #[tokio::test(start_paused = true)]
 async fn a_linked_decode_call_under_a_wait_of_zero_sends_nothing() {
     let now = Instant::now();
@@ -362,8 +346,6 @@ async fn a_linked_decode_call_under_a_wait_of_zero_sends_nothing() {
     assert!(taken.is_some(), "a decode is taken");
 }
 
-/// With no session the call sends nothing and leaves the decode chosen: the gone session would read
-/// as ended under the call and give the side up. The placing call reads the link first too.
 #[tokio::test(start_paused = true)]
 async fn a_linked_decode_call_with_no_session_leaves_the_decode_chosen() {
     let now = Instant::now();
@@ -381,8 +363,6 @@ async fn a_linked_decode_call_with_no_session_leaves_the_decode_chosen() {
     assert!(!matches!(sent, Poll::Ready(Some(_))), "nothing sent");
 }
 
-/// A pick not taken gives the side up, released as abandoned past its dispatch deadline or as a
-/// failed commit if no target names the held prefill; with no answer, nothing: a lease may stand.
 #[tokio::test(start_paused = true)]
 async fn a_linked_decode_call_whose_pick_is_not_taken_gives_the_side_up() {
     let now = Instant::now();

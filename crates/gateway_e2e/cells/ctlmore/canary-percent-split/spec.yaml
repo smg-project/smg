@@ -1,0 +1,25 @@
+# The canary `next` decides half of the routing keys, and half of the
+# requests that carry none. A request with a key draws by the key's hash,
+# so a key's requests take one side, run after run; a request with no key
+# draws by the seed its gateway states for it. `stable` takes the worker
+# with the shorter queue and `next` the one with the longer, so a request's
+# worker tells which profile decided it.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv }]
+profiles:
+  stable:
+    score:
+      - least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero }
+    pick: best
+  next:
+    score:
+      - least-cost: { terms: { load.queued: -1 }, unreported: missing-as-zero }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      percent: 50

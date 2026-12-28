@@ -1,0 +1,5 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+view: { max_report_age_ms: 15000 }
+bindings:
+  - profile: main

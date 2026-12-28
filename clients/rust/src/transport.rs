@@ -3,14 +3,12 @@ use serde::Serialize;
 
 use crate::{config::ClientConfig, SmgError};
 
-/// HTTP transport with retry logic and auth.
 #[derive(Debug, Clone)]
 pub(crate) struct Transport {
     client: Client,
     config: ClientConfig,
 }
 
-/// HTTP status codes that are safe to retry.
 const RETRYABLE_STATUSES: &[u16] = &[429, 500, 503];
 
 impl Transport {
@@ -42,20 +40,16 @@ impl Transport {
         })
     }
 
-    /// Build a full URL from a path.
     fn url(&self, path: &str) -> String {
         let base = self.config.base_url.trim_end_matches('/');
         format!("{base}{path}")
     }
 
-    /// Send a GET request with retry.
     pub(crate) async fn get(&self, path: &str) -> Result<Response, SmgError> {
         let req = self.client.get(self.url(path));
         self.send_with_retry(req, None::<()>).await
     }
 
-    /// Send a GET request with a query string with retry; a repeated key sends
-    /// one pair per value, and an empty query sends the bare path.
     pub(crate) async fn get_with_query(
         &self,
         path: &str,
@@ -69,7 +63,6 @@ impl Transport {
         self.send_with_retry(req, None::<()>).await
     }
 
-    /// Send a POST request with a JSON body with retry.
     pub(crate) async fn post<T: Serialize>(
         &self,
         path: &str,
@@ -79,7 +72,6 @@ impl Transport {
         self.send_with_retry(req, Some(body)).await
     }
 
-    /// Send a PUT request with a JSON body with retry.
     pub(crate) async fn put<T: Serialize>(
         &self,
         path: &str,
@@ -89,17 +81,13 @@ impl Transport {
         self.send_with_retry(req, Some(body)).await
     }
 
-    /// Send a DELETE request with retry.
     pub(crate) async fn delete(&self, path: &str) -> Result<Response, SmgError> {
         let req = self.client.delete(self.url(path));
         self.send_with_retry(req, None::<()>).await
     }
 
-    /// Send a POST request for streaming (no retry once connected).
-    ///
-    /// Streaming requests are not retried because once the server starts generating
-    /// tokens the response cannot be replayed. Connection-level failures before any
-    /// bytes are received propagate as `SmgError::Connection`.
+    /// Streaming requests are not retried because once the server starts generating tokens the
+    /// response cannot be replayed.
     pub(crate) async fn post_stream<T: Serialize>(
         &self,
         path: &str,
@@ -109,7 +97,6 @@ impl Transport {
         check_status(resp).await
     }
 
-    /// Send a request with exponential backoff retry for transient errors.
     async fn send_with_retry<T: Serialize>(
         &self,
         builder: RequestBuilder,
@@ -133,9 +120,6 @@ impl Transport {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     if RETRYABLE_STATUSES.contains(&status) && attempt < max_attempts - 1 {
-                        // Parse Retry-After header as seconds if present.
-                        // HTTP-date values (e.g. "Wed, 21 Oct 2015 07:28:00 GMT")
-                        // fall through to backoff_delay, which is acceptable.
                         let delay = resp
                             .headers()
                             .get("retry-after")
@@ -167,7 +151,6 @@ impl Transport {
     }
 }
 
-/// Check the HTTP response status and return an error for non-2xx.
 async fn check_status(resp: Response) -> Result<Response, SmgError> {
     let status = resp.status().as_u16();
     if (200..300).contains(&status) {
@@ -177,12 +160,9 @@ async fn check_status(resp: Response) -> Result<Response, SmgError> {
     Err(SmgError::from_status(status, &body))
 }
 
-/// Exponential backoff with jitter: base of 0.5s, 1s, 2s, 4s, ... plus
-/// random jitter up to 50% of the base delay to avoid thundering-herd effects.
 fn backoff_delay(attempt: u32) -> std::time::Duration {
     let base_ms = 500u64.saturating_mul(2u64.saturating_pow(attempt));
     let capped_ms = base_ms.min(30_000);
-    // Simple jitter using system time to avoid adding a `rand` dependency.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -191,13 +171,10 @@ fn backoff_delay(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_millis((capped_ms + jitter_ms).min(30_000))
 }
 
-/// Check if a reqwest error is transient and worth retrying.
 fn is_retryable_error(err: &reqwest::Error) -> bool {
     err.is_connect() || err.is_timeout()
 }
 
-/// The URL of a GET with a query: the pairs form-encoded in the order given
-/// (the url crate's encoder, which the HTTP client re-exports).
 fn query_url(url: &str, query: &[(&str, String)]) -> Result<reqwest::Url, SmgError> {
     reqwest::Url::parse_with_params(url, query)
         .map_err(|e| SmgError::Stream(format!("invalid request url: {e}")))

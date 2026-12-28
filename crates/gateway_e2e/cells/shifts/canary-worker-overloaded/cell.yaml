@@ -1,0 +1,38 @@
+shows: When a worker turns overloaded the canary's requests leave it and come back once it clears, while the binding's own requests keep taking it in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: canary-before, count: 4, headers: { x-canary: "on" } }
+  # Eight waiting requests reach the spec's load limit.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  # The engine reads each report after the gateway shows it: 8 of 16.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.5 }
+  - send: { as: canary-over, count: 4, headers: { x-canary: "on" } }
+  - send: { as: main-over, count: 4 }
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0 }
+  - send: { as: canary-after, count: 4, headers: { x-canary: "on" } }
+
+expect:
+  - answers: { of: canary-before, status: 200, worker: { a: 2, b: 2 } }
+  - answers: { of: canary-over, status: 200, worker: { b: 4 } }
+  # Stable reads no overload: `a` keeps its turn.
+  - answers: { of: main-over, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: canary-after, status: 200, worker: { a: 2, b: 2 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 12
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 4

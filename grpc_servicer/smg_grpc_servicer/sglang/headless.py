@@ -114,6 +114,7 @@ def run(server_args: Any, handshake_address: str | None, engine_index: int = 0) 
     from sglang.srt.utils import configure_logger, kill_process_tree
 
     from smg_grpc_servicer.rust_lifecycle import ensure_spawn_start_method
+    from smg_grpc_servicer.sglang.compat import resolve_auto_parsers
     from smg_grpc_servicer.sglang.rust import start_bootstrap_server
     from smg_grpc_servicer.sglang.scheduler_launcher import terminate_scheduler_processes
 
@@ -123,6 +124,7 @@ def run(server_args: Any, handshake_address: str | None, engine_index: int = 0) 
     ensure_spawn_start_method("SGLang scheduler")
     load_plugins()
     server_args.check_server_args()
+    resolve_auto_parsers(server_args)
     # This process fills the tokenizer manager's role for argument resolution
     # only; the ranks publish their own records when they start.
     publish(server_args, role="tokenizer")

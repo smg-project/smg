@@ -1,11 +1,3 @@
-//! The classic pair-index rows: a prefill pool and a decode pool, what each
-//! worker reports of its KV handoff, and what the gateway's pair index made
-//! of the two pools on each of its two wires under each pairing mode: the
-//! rule's verdict on every pair, each prefill's partner list and the refusal
-//! where no pair exists. Nothing is drawn. Each key, verdict and partner
-//! list replays against this crate. The crate keeps no refusal, so a row's
-//! refusal is held to the row's own keys and verdicts ([`stated`]).
-
 use serde::Deserialize;
 use serde_json::Value;
 use smg_grand_central::{
@@ -14,27 +6,20 @@ use smg_grand_central::{
     store::pairing::{key, wire_mismatch, Member, PairClasses, PairingDescriptor, LAYOUT_FACTS},
 };
 
-/// The classic policy these rows record, as a sheet's head names it.
 pub const POLICY: &str = "pair-index";
 
-/// One worker of a row: its runtime (`None`: undetected), what it reports
-/// and the pairing key the gateway names its group by.
 #[derive(Debug, Deserialize)]
 struct Worker {
     runtime: Option<String>,
     protocol: Option<String>,
-    /// The prepared-input contract it states. A sheet leaves the field out
-    /// for a worker that states none.
     #[serde(default)]
     prepared: Option<String>,
     transport: Option<String>,
     version: Option<String>,
-    /// The layout facts it reports: each fact's name and its value.
     kv_layout: Vec<(String, String)>,
     key: String,
 }
 
-/// Why no pair exists on a wire, as the gateway reports it.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Refusal {
     prefill: Vec<String>,
@@ -42,18 +27,14 @@ struct Refusal {
     mismatches: Vec<String>,
 }
 
-/// What the pair index made of the two pools on one wire under one mode.
 #[derive(Debug, Deserialize)]
 struct Outcome {
     /// Per prefill, per decode: the component the pair is refused on.
     verdicts: Vec<Vec<Option<String>>>,
-    /// Per prefill: its partners, by index in the decode pool.
     partners: Vec<Vec<u32>>,
     refusal: Option<Refusal>,
 }
 
-/// What this crate makes of the two pools on one wire under one mode, in
-/// the shape of an outcome's first two columns.
 #[derive(Debug)]
 struct Replayed {
     verdicts: Vec<Vec<Option<String>>>,
@@ -67,8 +48,6 @@ struct Modes {
     off: Outcome,
 }
 
-/// The gateway's two pair wires: the one whose pairs share a runtime, and
-/// the plain one.
 #[derive(Debug, Deserialize)]
 struct Wires {
     grpc: Modes,
@@ -88,8 +67,6 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// Each worker's descriptor in this crate's shape; `None` when one reports
-/// a layout fact this crate does not compare.
 fn descriptors(pool: &[Worker]) -> Option<Vec<PairingDescriptor>> {
     pool.iter()
         .map(|worker| {
@@ -109,7 +86,6 @@ fn descriptors(pool: &[Worker]) -> Option<Vec<PairingDescriptor>> {
         .collect()
 }
 
-/// A pool as the pairing rule reads it on `wires`, numbered from `first`.
 fn members<'a>(
     pool: &'a [Worker],
     descriptors: &'a [PairingDescriptor],
@@ -126,9 +102,6 @@ fn members<'a>(
         .collect()
 }
 
-/// What this crate makes of the two pools under `mode`: the rule on every
-/// pair, and the derived class of each prefill read back as its partner
-/// list.
 fn outcome(prefills: &[Member<'_>], decodes: &[Member<'_>], mode: Pairing) -> Replayed {
     let classes = PairClasses::derive(prefills, decodes, mode);
     let verdict = |prefill, decode| wire_mismatch(prefill, decode, mode).map(|m| m.to_string());
@@ -150,12 +123,6 @@ fn outcome(prefills: &[Member<'_>], decodes: &[Member<'_>], mode: Pairing) -> Re
     }
 }
 
-/// The refusal a row's own columns state for one recorded outcome: where
-/// each pool holds a worker and every recorded verdict refuses its pair,
-/// each pool's recorded keys and the verdicts' words, each list sorted and
-/// each entry once; none elsewhere. No call of this crate is made: the keys
-/// and the verdicts are the columns that replay against it, and the replay
-/// asks this only where the verdicts replayed.
 fn stated(row: &Row, recorded: &Outcome) -> Option<Refusal> {
     let verdicts = recorded.verdicts.iter().flatten().cloned();
     let words: Vec<String> = verdicts.collect::<Option<_>>()?;
@@ -175,9 +142,6 @@ fn stated(row: &Row, recorded: &Outcome) -> Option<Refusal> {
     })
 }
 
-/// What of one row does not replay: a key, or a wire's verdicts and partner
-/// lists under a mode, each with the two sides; and a refusal that is not
-/// the one the row's own keys and verdicts state.
 fn replay(row: &Row) -> Vec<String> {
     let (Some(of_prefills), Some(of_decodes)) =
         (descriptors(&row.prefills), descriptors(&row.decodes))
@@ -212,8 +176,6 @@ fn replay(row: &Row) -> Vec<String> {
                     "{wire}/{name}: recorded {recorded:?}, replayed {here:?}"
                 ));
             }
-            // Verdicts that did not replay are the defect above, and nothing
-            // is asked of the refusal they would state.
             if !replayed {
                 continue;
             }
@@ -229,7 +191,6 @@ fn replay(row: &Row) -> Vec<String> {
     found
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = match serde_json::from_str(text) {
         Ok(sheet) => sheet,
@@ -253,19 +214,12 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// The names of one copied row beside its sheet's row: for each kind of
-/// name (a runtime, a protocol, a transport, a version, one layout fact's
-/// values, a pairing key), the sheet's name and the copy's token for it.
 #[derive(Default)]
 struct Renaming {
     names: Vec<(String, String, String)>,
 }
 
 impl Renaming {
-    /// Whether `copied` is `held` but for its names: one shape, every
-    /// number, flag and null the same, every word of the rule the same (a
-    /// verdict, a refused component, a layout fact), and each name noted
-    /// under its kind; `kind` is the kind of the names at this place.
     fn same_but_names(&mut self, held: &Value, copied: &Value, kind: Option<&str>) -> bool {
         match (held, copied) {
             (Value::String(held), Value::String(copied)) => match kind {
@@ -291,7 +245,6 @@ impl Renaming {
                             "runtime" | "protocol" | "transport" | "version" | "key" => {
                                 self.same_but_names(held, copied, Some(key))
                             }
-                            // A refusal lists each side's pairing keys.
                             "prefill" | "decode" => self.same_but_names(held, copied, Some("key")),
                             _ => self.same_but_names(held, copied, None),
                         })
@@ -301,8 +254,6 @@ impl Renaming {
         }
     }
 
-    /// A worker's layout facts: the same facts in the same order, each
-    /// fact's value a name of that fact's own kind.
     fn same_layout(&mut self, held: &Value, copied: &Value) -> bool {
         let (Some(held), Some(copied)) = (held.as_array(), copied.as_array()) else {
             return false;
@@ -324,8 +275,6 @@ impl Renaming {
             })
     }
 
-    /// Whether each kind's names are renamed one to one and in the sheet's
-    /// order: any two names of a kind compare as their tokens do.
     fn one_to_one_in_order(&self) -> bool {
         self.names.iter().all(|(kind, held, copied)| {
             self.names.iter().filter(|(other, ..)| other == kind).all(

@@ -2,9 +2,6 @@ use serde_json::json;
 
 use super::*;
 
-/// The generation-header switch reaches an engine only when the client
-/// turned it off (`true` is what an engine applies without it) and never
-/// reaches a third-party API.
 #[test]
 fn add_generation_prompt_is_forwarded_only_when_false_and_never_to_providers() {
     let mut on = json!({"model": "m", "add_generation_prompt": true});
@@ -44,9 +41,6 @@ fn strip_default_sglang_fields_removes_null_and_engine_default_values() {
     assert_eq!(payload.get("model"), Some(&json!("test-model")));
 }
 
-/// SGLang defaults these three to `true`, so `false` is the value a
-/// client sends on purpose; stripping it made the worker apply the
-/// opposite of what was asked (inline reasoning came back separated).
 #[test]
 fn strip_default_sglang_fields_keeps_explicit_false_on_true_default_fields() {
     let mut payload = json!({
@@ -84,8 +78,6 @@ fn strip_default_sglang_fields_keeps_explicit_true_on_false_default_fields() {
     }
 }
 
-/// Fields without a boolean default are stripped only when `null`; a
-/// concrete value, even one equal to the engine default, is forwarded.
 #[test]
 fn strip_default_sglang_fields_keeps_concrete_non_boolean_values() {
     let mut payload = json!({
@@ -128,9 +120,6 @@ fn raw_predicate_agrees_with_value_strip_for_every_field() {
     }
 }
 
-/// A client's `rid` never reaches a third-party API and always reaches
-/// an engine: the provider strip drops it, the proxy strip keeps a string
-/// and drops only a null.
 #[test]
 fn rid_is_dropped_for_providers_and_kept_for_an_engine() {
     let mut provider = json!({"model": "m", "rid": "conv_1", "messages": []});

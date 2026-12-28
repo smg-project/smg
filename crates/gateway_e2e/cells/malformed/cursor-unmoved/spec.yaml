@@ -1,0 +1,8 @@
+# A round-robin profile over two workers: each pick is the next in turn.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: rr

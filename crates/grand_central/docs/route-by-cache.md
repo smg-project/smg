@@ -164,11 +164,11 @@ A worker is warming while it is young or its cache is thin, and the settings say
 | `secs` | 60 | A worker is young until this many seconds have passed since it joined or its index has grown by `blocks` blocks, whichever comes first; 0 turns the age rule off. |
 | `blocks` | 1024 | The index growth that ends a worker's youth, in blocks, and the median index size from which the thin-cache rule applies. |
 | `thin_ratio` | 0.5 | A cache is thin while its index is empty or under this share of the median index size; 0 turns the thin-cache rule off. |
-| `share` | 0.25 | The share of the misses that go to a warming worker: one in four at 0.25. |
+| `share` | 0.25 | The share of the misses a warming worker can take (below) that go to it: one in four at 0.25. |
 | `divert_every` | 8 | At most one hit in this many goes to a thin worker; 0 turns this off. |
 | `miss_share` | 0.3 | The cached share of a prompt at or under which a request is a miss. |
 
-A warming worker gets a miss only while its load is under the spill bounds of the profile's `prefix-affinity`.
+A warming worker gets a miss only while no eligible peer has fewer requests in flight.
 While the model's index of cache events is empty, nobody warms: not a single request, and not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode).
 A request of text, or one that states no prompt, warms nobody either.
 
@@ -213,7 +213,7 @@ Its `factor` defaults to 1.25 and its `abs_margin` to 10, once `bounded_load` is
 `least-requests` places a request that is left with no owner.
 The ring's next worker gets the key of an owner that is down or was already tried.
 
-In a standalone service's spec, `prefix_tokens` must cover at least one whole block, and at most `view.max_block_hashes` blocks, 256 by default.
+In a standalone service's spec, `prefix_tokens` must cover at least one whole block, and at most `view.max_block_hashes` blocks, 4,096 by default.
 An SMG gateway applies neither bound to the preset's `prefix_tokens`.
 [`consistent-hash`](stages.md#consistent-hash) has the bounds.
 
@@ -297,6 +297,75 @@ The gateway trims each of its own trees toward `max_size` at each sweep, and a t
 Grand Central bounds its own record of sent prefixes at `max_size` divided by the block size: at the defaults, 4,194,304 entries for a model, about 230 MB.
 [Index](policy-spec.md#index) has the full rules.
 
+## Read a prefix from another worker
+
+A request that leaves the worker holding its prefix makes its new worker compute that prefix again.
+A TokenSpeed engine can read it from the holder's memory instead, when the request names the holder.
+A gateway that places its own requests names it by default, under any profile.
+The spec needs no word for it: a worker takes part when its engine runs with `--peer-prefix-port`.
+
+Naming a peer moves no request.
+As the gateway sends a request to its worker, it looks for the worker that holds the most of the prompt.
+It names that worker when it holds at least 2048 tokens more than the request's own worker does.
+A busy holder counts too, but not one whose health check fails.
+Equally deep holders share the reads at random.
+
+A draining worker takes no request and can still be read from.
+So the sessions of a worker that is removed take their cached prefixes with them while it drains.
+A worker drains for 5 seconds by default, which is shorter than many sessions wait between two requests.
+Set an SMG gateway's `--drain-settle-secs` higher to give them time.
+
+Two workers can read from each other when their engines state the same cache identity.
+TokenSpeed engines do when they run the same model, weights and KV layout.
+A pair's prefill can read from a decode worker, the only worker that caches the replies it wrote.
+The workers of an `InferencePool` read from each other alone.
+
+The gateway finds a holder by the workers' cache events.
+So a worker that takes part streams its events even under a profile that reads none.
+Only gRPC workers stream them.
+
+`peer_reads` changes this for a model, in its `index` entry:
+
+| Field | What it does | Default |
+|---|---|---|
+| `enabled` | `false` names no peer. | `true` |
+| `min_tokens` | The fewest tokens a peer must hold past the request's own worker. | `2048` |
+| `domain_label` | A worker label: only workers with the same value of it read from each other. | Unset: no label is asked for |
+
+Set `domain_label` where some workers cannot reach others over RDMA.
+A worker without the label then takes no part.
+
+The default `min_tokens` suits a dense model, where a shorter read saves nothing.
+On an idle pool, a model with a small KV cache computes a short prompt faster than it fetches one.
+A higher value can suit it there, such as `8192`.
+
+The name is advice.
+If the holder has lost the prefix since, the engine computes it, and the answer is the same.
+The load that Grand Central counts for the request does not change either.
+
+Peer reads work beside `prefix-affinity`, not in its place.
+Each read copies a prefix onto one more worker, where it takes the room of another.
+A profile that spreads requests by load alone, or that spills early, copies far more and hits its caches less.
+
+On a sliding-window model, a prefix that was read serves only prompts that continue it to its end.
+A prompt that shares an earlier part of it is computed.
+A model with full attention has no such limit.
+
+No peer is named for these requests:
+
+- A request that a standalone service places.
+  A gateway there hears no cache events, and the service refuses `peer_reads`.
+
+- A request to a ZMQ worker, which streams no cache events.
+
+- A prompt that the gateway sends as text, not as token ids.
+
+- The prompts of a batch that are left once its lookups have taken a millisecond.
+
+`smg_peer_prefix_sources_total` and `smg_peer_prefix_source_tokens_total` count the prompts given a peer and the tokens the peers held for them.
+A prompt that asks for several samples counts once.
+What the engines read is in their own metrics, `tokenspeed:peer_consumed_tokens` and `tokenspeed:peer_estimation_error_tokens`.
+
 ## From the gateway's cache flags
 
 The gateway's flags write the spec for you.
@@ -323,10 +392,10 @@ Under a `tree` index, that service keeps its own tree of the prompts it sent, on
 It bounds each tree at `max_size` divided by the spec's `block_size`, counted in blocks.
 A prompt shorter than one block is not recorded there.
 
-A gateway there hears no cache event, so it hashes a prompt's token ids by the spec's `view.block_size`, or by 16 tokens where the spec states none.
-Set that field to the size of your workers' cache blocks.
+A gateway there hears no cache event: with `view.block_size` unset it hashes a prompt's token ids by the size the service told it last, else by 16 tokens.
+The service tells each model's size at the gateway's connect and again when the size moves, and an explicit `view.block_size` wins.
 With another size no block of a prompt matches the service's index of cache events, for any stage.
-The service's leader writes one warning for each model whose recorded block size is another, with both sizes.
+When `view.block_size` is set explicitly, the service's leader writes one warning for each model whose recorded block size differs, with both sizes.
 
 A gateway that has no token ids for a request hashes its text instead, in windows of a fixed number of bytes.
 The service records such a request by its windows, and a window counts as a block.

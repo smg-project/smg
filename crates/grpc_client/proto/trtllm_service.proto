@@ -516,6 +516,10 @@ message GetLoadsResponse {
 
   // Per-DP-rank load metrics.
   repeated SchedulerLoad loads = 4;
+
+  // True when `dp_rank_count` states the servicer's managed rank width over
+  // real snapshots rather than a legacy `len(loads)` or placeholder rows.
+  bool dp_rank_count_verified = 5;
 }
 
 // One rank's load, field for field the vLLM service's SchedulerLoad so the
@@ -538,6 +542,9 @@ message SchedulerLoad {
   int32 num_waiting_uncached_tokens = 12;
   // Computed input tokens per active prefill second; absent if unknown or stale.
   optional double prefill_throughput = 13;
+  // True only for a rank the servicer zero-filled before its first snapshot.
+  // Older servicers omit this field. An idle reading alone implies nothing.
+  bool is_placeholder = 25;
 }
 
 // ============================================================================

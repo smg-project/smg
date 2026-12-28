@@ -1,28 +1,5 @@
-//! The model gateway: the library behind the `smg` binary (`main.rs`), its
-//! Python and Go bindings, and its integration tests.
-//!
-//! The crate root lists concerns, one module each. Where things live:
-//!
-//! - [`app_context`]: the composition root (`AppContext` and its builder), what every handler reads.
-//! - [`config`]: the router configuration: its types, builder, bounds and validation.
-//! - [`endpoints`]: handlers that do not route inference: tokenize, parse, conversations, stored responses, the model inventory.
-//! - [`mesh`]: gateway-side glue for the router mesh: the adapters and their wiring, and the discovery of its router peers.
-//! - [`middleware`]: the serving routes' tower layers: authentication, limits, logging, the scheduler, tenant resolution.
-//! - [`observability`]: metrics, logging, tracing, heap profiles, the in-flight tracker.
-//! - [`policies`]: worker selection policies and their registry, and the KV index the cache-aware policy reads.
-//! - [`rate_limit`]: per-tenant token and request rate limiting.
-//! - [`rl_adapter`]: the RL control plane's read-only view of the worker registry.
-//! - [`routers`]: the request paths (HTTP, gRPC, external providers) and what they share.
-//! - [`server`]: start-up and its phases, the route table, the listeners and their limits, graceful shutdown, the posture log, the private-key-file check, the process TLS crypto provider and the HTTP client constructors that need it; in [`server::health`](mod@server::health), liveness and readiness, the readiness snapshot and the optional probe listener.
-//! - [`tenant`]: tenant identity, keys and per-request metadata.
-//! - [`version`]: the build identity.
-//! - [`wasm`]: WebAssembly module support and its routes.
-//! - [`workflow`]: the workflow engine and its steps: worker registration and lifecycle, tokenizer, MCP and WASM registration.
-//!
-//! The worker domain (identity, registry, health, load, monitoring) is the
-//! `smg_worker` crate, and worker discovery (its providers and the
-//! reconciler) is the `smg_service_discovery` crate: the gateway names their
-//! types by the crates' paths.
+//! The model gateway: the library behind the `smg` binary, its Python bindings, and its integration
+//! tests.
 
 pub mod admin;
 pub mod app_context;
@@ -37,13 +14,14 @@ pub mod middleware;
 pub mod observability;
 pub mod policies;
 pub mod rate_limit;
+pub mod rayon_pool;
 pub mod rl_adapter;
 pub mod routers;
 pub mod secrets;
 pub mod server;
 pub mod tenant;
-/// Test-only TLS certificate generator for unit and integration tests
-/// (re-exported by `smg_test_harness::test_certs`).
+/// Test-only TLS certificate generator for unit and integration tests (re-exported by
+/// `smg_test_harness::test_certs`).
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub mod test_certs;
@@ -56,15 +34,8 @@ pub mod workflow;
 #[doc(hidden)]
 pub use tikv_jemallocator::Jemalloc as __StockAllocator;
 
-/// Installs the stock executable's global allocator and options for a long-running gateway.
-///
-/// Write this once at the binary's root. The allocator uses prefixed symbols
-/// so native libraries can keep their own allocator. On MSVC and musl the
-/// macro expands to nothing. No call registers it: the gateway finds out at
-/// its start that the process runs on it ([`main_from_args`]).
-///
-/// The expansion exports the options under an unsafe attribute, so a crate
-/// that forbids unsafe code cannot take the macro.
+/// Write this once at the binary's root; the expansion exports the options under an unsafe
+/// attribute, so a crate that forbids unsafe code cannot take the macro.
 #[macro_export]
 macro_rules! stock_allocator {
     () => {
@@ -138,26 +109,14 @@ pub fn main_with(
     cli::main_from_args(extensions)
 }
 
-/// Answers `--print-policy-spec` for a host that reads a command line of
-/// its own, as [`main_from_args`] answers it.
-///
-/// `routing` is the routing part of the host's configuration, built with no
-/// file read ([`config::RouterConfigBuilder::build_routing`]), or the
-/// refusal of its assembly. The document goes to stdout, and a refusal to
-/// stderr as one `error:` line. Returns whether the answer is a success,
-/// the binary's zero exit. Nothing is started.
+/// Build `routing` with [`config::RouterConfigBuilder::build_routing`], which reads no file, as
+/// the binary does. Returns whether the answer is a success, the binary's zero exit.
 pub fn print_policy_spec(routing: config::ConfigResult<config::RouterConfig>) -> bool {
     cli::print_policy_spec(&cli::configure::PolicySpecPrint::of(routing))
 }
 
-/// Answers `--check-policy-spec` for a host that builds its own
-/// configuration, as [`main_from_args`] answers it.
-///
-/// Supply the configuration for [`server::startup_with`] with `policy_spec` loaded
-/// from a file or set directly. The check starts nothing and returns startup refusals
-/// unchanged. Warnings go to stderr as `WARNING:` lines. On success, stdout shows the
-/// pass line and each profile's stages and built-in picker settings. Closing the pipe
-/// early ends the report successfully. Other stdout errors return `Err`.
+/// Answers `--check-policy-spec` for a host that builds its own configuration, as
+/// [`main_from_args`] answers it.
 pub fn check_policy_spec(
     config: &server::ServerConfig,
     extensions: server::Extensions,
@@ -165,9 +124,7 @@ pub fn check_policy_spec(
     cli::check_policy_spec(config, extensions)
 }
 
-/// The lib's tests run under the allocator the executable runs under
-/// (`main.rs`), so a test can read what a path allocates on its own thread
-/// through the allocator's counters (`routers::grpc::testing`).
+// Tests read this allocator's per-thread counters (`bytes_allocated_during` in `routers::grpc`).
 #[cfg(all(test, not(target_env = "msvc"), not(target_env = "musl")))]
 #[global_allocator]
 static TEST_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;

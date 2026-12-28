@@ -174,8 +174,6 @@ async fn entry_reports_the_control_url() {
     assert_eq!(by_id("g1")["control_url"], "http://a:40100");
     assert_eq!(by_id("n1")["control_url"], Value::Null);
     assert_eq!(by_id("g1")["engine"], "tokenspeed");
-    // A worker controlled over its engine connection says so; the
-    // others leave the flag out.
     assert_eq!(by_id("z1")["control_url"], Value::Null);
     assert_eq!(by_id("z1")["engine_control_calls"], true);
     assert_eq!(by_id("n1").get("engine_control_calls"), None);

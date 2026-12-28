@@ -1,11 +1,5 @@
-//! Replay classic bucket placements. Decide and book each request at its recorded offset
-//! in milliseconds from the row's start so window cuts match the recorder's adjustments.
-//! The classic size doubles as the prompt token count and the lease charge.
-//!
-//! Answers use zero-based worker numbers in listing order. The host reports a join
-//! on registration and a removal on departure. See `Bed::serve` for model updates.
-//! The classic policy lists prefill workers and draws for unlisted regular pools.
-//! For regular pools the single-phase picker draws because the bucket scorer places nothing.
+//! Decide and book each request at its recorded offset in milliseconds from the row's start so
+//! window cuts match the recorder's adjustments.
 
 use serde::Deserialize;
 use smg_grand_central::{
@@ -19,7 +13,6 @@ use crate::{same_outcome, Outcome};
 
 pub const POLICY: &str = "bucket";
 
-/// Runs with distinct seeds check that a sequence repeats across fresh engines.
 const RUNS: u32 = 32;
 
 /// Start above zero in microseconds so no request sees the sentinel for an absent clock.
@@ -35,7 +28,6 @@ struct Config {
     bucket_adjust_interval_secs: u32,
 }
 
-/// The defaults of the gateway's flags, which the preset carries.
 const FLAGS: Config = Config {
     balance_abs_threshold: 64,
     balance_rel_threshold: 1.5,
@@ -43,7 +35,6 @@ const FLAGS: Config = Config {
 };
 
 impl Config {
-    /// Leave the preset untouched for default rows so they also test its defaults.
     fn spec(self) -> PolicySpec {
         let preset = PolicySpec::preset(POLICY).expect("the preset's form");
         if self == FLAGS {
@@ -69,13 +60,11 @@ struct Request {
     tokens: Option<u32>,
     #[serde(default)]
     text: Option<u32>,
-    /// The workers an earlier attempt of the request already tried.
     #[serde(default)]
     tried: Vec<usize>,
 }
 
 impl Request {
-    /// Use the text's character count if tokens are absent, or zero if both are absent.
     fn size(&self) -> u32 {
         self.tokens.or(self.text).unwrap_or(0)
     }
@@ -85,12 +74,9 @@ impl Request {
 #[serde(rename_all = "snake_case")]
 enum Step {
     Pick(Request),
-    /// Whether each worker is ready, from here on.
     Ready(Vec<bool>),
-    /// A prefill worker registers, under the next number.
     Join,
     Leave(usize),
-    /// The worker of this number is updated to serve another model.
     Unserve(usize),
     Serve(usize),
 }
@@ -116,10 +102,8 @@ pub struct Row {
 struct Bed {
     engine: Engine,
     phase: Phase,
-    /// Host order. The parallel `numbers` vector maps view positions to worker numbers.
     view: Vec<Candidate>,
     numbers: Vec<usize>,
-    /// Whether each worker ever numbered is ready.
     ready: Vec<bool>,
     scratch: Scratch,
     seed: u64,
@@ -192,7 +176,6 @@ impl Bed {
         self.engine.on_membership(&Membership::Removed(gone.id));
     }
 
-    /// Losing the model is a membership change for that model only. The worker keeps its id.
     fn unserve(&mut self, number: usize) {
         let gone = self.unlisted(number);
         let models = [MODEL.to_owned()];
@@ -200,7 +183,6 @@ impl Bed {
             .on_membership(&Membership::left(gone.id, &models));
     }
 
-    /// Like the host, append a returning worker without announcing a new registration.
     fn serve(&mut self, number: usize) {
         self.view.push(Self::row_of(number));
         self.numbers.push(number);
@@ -288,7 +270,6 @@ impl Row {
         Ok(Outcome::Counts { draws, counts })
     }
 
-    /// If runs disagree, count last picks so the result cannot match a recorded sequence.
     fn decided(&self) -> Result<Outcome, String> {
         if let Outcome::Counts { draws, .. } = self.outcome {
             return self.counted(draws);
@@ -303,17 +284,14 @@ impl Row {
     }
 }
 
-/// An exception must match `here` and still differ from the recording.
-/// The gateway lists workers in a model's bucket only at registration. A worker that
-/// missed one can be offered on return but gets no size until some worker registers.
+/// The gateway lists workers in a model's bucket only at registration, so a worker that missed one
+/// can be offered on return but gets no size until some worker registers.
 struct Apart {
     row: &'static str,
     here: &'static [usize],
     rule: &'static str,
 }
 
-/// Here the first decision that sees the returning worker lists it last and splits
-/// the span evenly again.
 const APART: &[Apart] = &[Apart {
     row: "a-worker-away-at-a-registration-is-listed-no-longer",
     here: &[0, 1, 2, 3, 1, 0],
@@ -606,7 +584,6 @@ mod tests {
         replay_rows(&sheet.to_string(), "a sheet").1
     }
 
-    /// Keep every exception inline so it is checked even without a sheet.
     #[test]
     fn a_row_decided_apart_is_held_to_its_entry_until_it_replays() {
         let sheet: Value = serde_json::from_str(INLINE).expect("the inline sheet");
@@ -647,7 +624,6 @@ mod tests {
                 .find(|row| row["name"] == apart.row)
                 .unwrap_or_else(|| panic!("{} is no inline row", apart.row))
                 .clone();
-            // The row's last request at another size: a third outcome.
             let last = third["steps"].as_array().expect("its steps").len() - 1;
             third["steps"][last]["pick"]["tokens"] = json!(1_500);
             let defects = alone(&third);

@@ -1,8 +1,5 @@
-//! The stock profile reads named rows. An affinity reader without named rows gets a full column.
-
 use super::*;
 
-/// Across seeds the stock profile follows the indexed holder or, without an index, the first pick.
 #[test]
 fn the_engine_decides_by_the_rows_named() {
     const WORKERS: usize = 32;
@@ -59,8 +56,6 @@ fn the_engine_decides_by_the_rows_named() {
     }
 }
 
-/// A side's write follows the reader its profile chose for the column. For a worker with index
-/// blocks here, only the side reading sent prefixes alone records and sees the send.
 #[test]
 fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
     let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
@@ -121,7 +116,6 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
-/// Different warm-up windows in `handed_whole` prevent a single choice of warming rows.
 #[test]
 fn a_profile_named_no_row_is_handed_the_column() {
     let spec = handed_whole();
@@ -178,8 +172,6 @@ fn a_profile_named_no_row_is_handed_the_prefix_its_pick_sent() {
     assert_eq!(seen.expect("a decision"), [(0, 0), (0, 4), (0, 0), (0, 0)]);
 }
 
-/// For this worker with indexed blocks, only the text pick records a prefix. Text hashes
-/// bypass the event index.
 #[test]
 fn a_profile_named_no_row_is_handed_a_text_sent_to_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -218,8 +210,6 @@ fn a_profile_named_no_row_is_handed_a_text_sent_to_a_worker_the_index_holds_bloc
     assert_eq!(handed(&tokens), by_index);
 }
 
-/// A column can carry both counts even when the prefix stage reads only sent prefixes.
-/// Here the event reader neither records sends to that worker nor sees the other profile's write.
 #[test]
 fn a_profile_named_no_row_reads_the_record_alone_for_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);

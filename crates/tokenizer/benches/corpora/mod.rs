@@ -1,6 +1,5 @@
-//! The two synthetic corpora of the `parallel_encode` and `encode_volume`
-//! benches: one generator, so that a corpus, a seed and a byte target give
-//! both benches the same text.
+//! The two synthetic corpora of the `parallel_encode` and `encode_volume` benches: one generator,
+//! so that a corpus, a seed and a byte target give both benches the same text.
 
 const SYLLABLES: &[&str] = &[
     "ka", "ri", "to", "ne", "mu", "sa", "lo", "vi", "dek", "pon", "tra", "sel", "qui", "zam",
@@ -22,8 +21,6 @@ const PROSE: &[&str] = &[
      still smiling at the hut. ",
 ];
 
-/// Repeated paragraphs with a running number: the word reuse of ordinary text,
-/// which the encoders' piece caches serve well.
 fn prose(seed: u64, bytes: usize) -> String {
     let mut text = String::with_capacity(bytes + 256);
     let mut k = seed;
@@ -35,10 +32,6 @@ fn prose(seed: u64, bytes: usize) -> String {
     text
 }
 
-/// Pseudo-words, digits and short CJK runs: a vocabulary wider than a
-/// thread's piece-cache share, no special tokens (the cuts come from the
-/// pre-tokenizer's pieces alone). The environment variable named by
-/// `corpus_var`, set to `prose`, selects [`prose`] instead.
 pub(super) fn body(corpus_var: &str, seed: u64, bytes: usize) -> String {
     if std::env::var(corpus_var).is_ok_and(|v| v == "prose") {
         return prose(seed, bytes);

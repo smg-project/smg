@@ -1,5 +1,3 @@
-//! Core types for the tool inventory.
-
 use std::{fmt, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
@@ -15,19 +13,13 @@ pub enum ToolCategory {
     Alias,
     Dynamic,
     Custom,
-    /// Built-in tools (web_search, code_interpreter, file_search) exposed via aliasing.
     Builtin,
 }
 
-/// Synthetic `server_key` used by alias entries created via
-/// `McpOrchestrator::register_alias`. Exported so gateway-side code that
-/// indexes by `QualifiedToolName` (e.g. the response-format registry) can
-/// reconstruct the same key without hardcoding the literal.
+/// Synthetic `server_key` used by alias entries.
 pub const ALIAS_SERVER_KEY: &str = "alias";
 
 /// Unique tool identifier: `server_key:tool_name`.
-///
-/// Uses `Arc<str>` internally for cheap cloning in hot paths.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QualifiedToolName {
     server_key: Arc<str>,
@@ -42,7 +34,7 @@ impl QualifiedToolName {
         }
     }
 
-    /// Parse from "server:tool" format.
+    /// Parses `server:tool` at the first colon, or `None` when there is no colon.
     pub fn parse(s: &str) -> Option<Self> {
         let (server, tool) = s.split_once(':')?;
         Some(Self::new(server, tool))
@@ -98,7 +90,7 @@ impl AliasTarget {
     }
 }
 
-/// Argument mapping for tool aliases (renames and defaults).
+/// How a tool alias rewrites a call's arguments: renames, defaults and overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ArgMapping {
     pub renames: Vec<(String, String)>,
@@ -142,10 +134,8 @@ pub struct ToolEntry {
     pub arg_mapping: Option<ArgMapping>,
     pub cached_at: Instant,
     pub ttl: Option<Duration>,
-    /// The tool's position in its server's listing (`tools/list` order): the
-    /// order the server's tools are listed and offered in. `None` for an
-    /// entry made otherwise than by a listing; such an entry sorts after
-    /// the listed ones.
+    /// Position in its server's `tools/list` order; `None` for an entry not made by a listing,
+    /// which sorts after listed ones.
     pub position: Option<usize>,
 }
 

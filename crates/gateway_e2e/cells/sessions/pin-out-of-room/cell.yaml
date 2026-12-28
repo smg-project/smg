@@ -1,0 +1,37 @@
+shows: A pinned worker that has-room passes over loses the key's request to the worker with room, and the key returns to its first worker once that has room again.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `b` over its room: the key's first request goes to `a`. Until `a`
+  # reports, has-room finds no room on it either.
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 5 } }
+  - until:
+      report_read: { worker: b, running: 2, waiting: 5 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - send: { as: first, headers: { x-session-id: talk-1 } }
+  # `a` over its room, `b` with room: has-room passes over the pin.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 5 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 4 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 5 }
+  - until:
+      report_read: { worker: b, running: 2, waiting: 4 }
+  - send: { as: moved, count: 2, headers: { x-session-id: talk-1 } }
+  # Both with room: the key has two routable pins, and under the default
+  # recovery, `original`, the first leads.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 4 }
+  - send: { as: back, count: 3, headers: { x-session-id: talk-1 } }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: moved, status: 200, worker: { b: 2 } }
+  - answers: { of: back, status: 200, worker: { a: 3 } }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1

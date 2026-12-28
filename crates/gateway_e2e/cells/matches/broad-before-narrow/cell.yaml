@@ -1,0 +1,22 @@
+shows: A catch-all listed first takes every request, so a narrow binding after it takes none, even of the requests it names.
+
+workers:
+  - name: a
+
+script:
+  # The gold requests hold for both bindings; the first listed decides.
+  - send: { as: gold, count: 1, headers: { x-tier: gold } }
+  - send: { as: bare, count: 2 }
+
+expect:
+  - answers: { of: gold, status: 200 }
+  - answers: { of: bare, status: 200 }
+  # Every selection is the first binding's: the second took none.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: broad }
+      is: 3
+  - metric:
+      name: smg_worker_selection_total
+      is: 3
+  - received: { a: 3 }

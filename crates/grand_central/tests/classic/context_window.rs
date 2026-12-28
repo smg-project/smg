@@ -1,7 +1,5 @@
-//! Replay the gateway's context-window checks during selection of regular workers.
-//! Only gRPC enforces a registered window here. An unstated window imposes no size limit.
-//! Input and completion must each fit separately. Scoring the position after the prompt
-//! requires one extra input token.
+//! Only gRPC enforces a registered window. Input and completion must each fit separately; scoring
+//! the position after the prompt needs one extra input token.
 
 use serde::Deserialize;
 use smg_grand_central::{
@@ -34,7 +32,6 @@ impl Worker {
         self.window.filter(|_| bound).unwrap_or(0)
     }
 
-    /// Read the model card as a controller would on discovery, with no standing worker row.
     fn found_window(&self) -> Result<u32, String> {
         let dialed = match self.transport.as_str() {
             "grpc" => ConnectionMode::Grpc,
@@ -56,7 +53,6 @@ impl Worker {
 
 #[derive(Debug, Deserialize)]
 struct Asked {
-    /// Absent on a first attempt, which stays on no wire.
     wire: Option<Wire>,
     #[serde(default)]
     input_tokens: u32,
@@ -72,7 +68,6 @@ impl Asked {
     }
 }
 
-/// The gateway reports an overlong context when the window check eliminates the last candidate.
 fn refusal(reason: ShedReason, emptied_by: &str) -> Refusal {
     if emptied_by == "context-window" {
         Refusal::of(400, "context_length_exceeded")
@@ -84,7 +79,6 @@ fn refusal(reason: ShedReason, emptied_by: &str) -> Refusal {
 #[derive(Debug, Deserialize)]
 pub struct Row {
     name: String,
-    /// Whether a pool over its thresholds on every worker is shed.
     shed: bool,
     workers: Vec<Worker>,
     requests: Vec<Asked>,
@@ -146,7 +140,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Row>(text, source, POLICY)
 }
 
-/// Check the same answers using windows read from worker objects.
 #[derive(Debug, Deserialize)]
 #[serde(transparent)]
 pub struct Found(Row);
@@ -169,7 +162,6 @@ pub fn replay_rows_found(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Found>(text, source, POLICY)
 }
 
-/// Complete sheet. Runtime tokens preserve name order. Replay compares names only for equality.
 pub const INLINE: &str = r#"{
   "recorded_from": "a4935a5acd15151641b1988e234016a95fd172da",
   "policy": "context-window",

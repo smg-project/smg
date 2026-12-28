@@ -52,6 +52,10 @@
 //! pair's placement reads them: a policy spec's own where the gateway runs
 //! one, else the gateway's two settings.
 //!
+//! With built-in policies, SGLang EPD can still serve text during an encoder
+//! outage. The gateway reports `degraded_mode: "text_only"` when a compatible pair remains but
+//! no model has a complete pipeline. Role and model diagnostics stay visible.
+//!
 //! # Drain semantics
 //!
 //! Once graceful shutdown begins (`InFlightRequestTracker::begin_drain`),
@@ -121,101 +125,70 @@ use crate::{
     routers::{
         common::{
             overload,
-            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            pair_index::PdWire,
+            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         grpc::multimodal::{mm_settings, models_without_media_processing},
     },
     server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
 };
 
-/// How often the maintainer re-derives readiness from the registry even
-/// without worker events. This bounds the staleness of what no event
-/// carries (tokenizer registrations and removals, and the pairing mode and
-/// the shed word in force) and is deliberately
-/// shorter than the metrics collectors' 3s checkpoint: readiness gates
-/// traffic, so a flip should land within one probe interval.
+/// Bounds staleness of what no event carries (tokenizers, pairing mode, shed word); shorter than
+/// the metrics 3s checkpoint so a readiness flip lands within one probe interval.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The reason `/readiness` gives while a gateway under a controller has
-/// taken no first snapshot of the controller's worker list.
 pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
     "no worker list from the controller yet (--grand-central-address)";
 
-/// The reason `/readiness` gives while the engine waits for a first count
-/// of gateways.
 pub(crate) const NO_COUNT_OF_GATEWAYS: &str =
     "no count of gateways yet for `share: auto` (the mesh, --router-selector or the controller)";
 
-/// Result of one readiness evaluation. Field semantics are identical to the
-/// values the `/readiness` handler used to compute inline per probe.
+/// Result of one readiness evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReadinessSnapshot {
-    /// Per-mode worker capacity: any healthy worker in IGW/single-pool modes,
-    /// or every pipeline role meeting its configured threshold in PD/EPD.
     pub workers_ready: bool,
-    /// Tokenizer-autoload gate: every healthy gRPC/ZMQ worker's tokenizer is
-    /// registered (`true` when autoload is disabled — the gateway does not
-    /// manage tokenizers at all then).
+    /// SGLang EPD has a text pair but no complete pipeline.
+    pub text_only: bool,
+    /// Tokenizer-autoload gate: every advertised model of every healthy
+    /// gRPC/ZMQ worker has a registered tokenizer (`true` when autoload is
+    /// disabled — the gateway does not manage tokenizers at all then).
     pub tokenizers_ready: bool,
     /// Number of healthy workers (reported in the ready response body).
     pub healthy_workers: usize,
-    /// Total number of registered workers (reported in the ready response
-    /// body).
     pub total_workers: usize,
-    /// Models whose requests that forward media references worker-side media
-    /// placement (`--mm-processing worker`) cannot serve: a worker of the model
-    /// reports a vision encoder and no worker of it processes media references
-    /// (`multimodal::models_without_media_processing`, over every registered
-    /// worker: the capability is configuration, not health). Every such
-    /// request is refused `no_media_ref_capable_worker`; the ready body names
-    /// the models (and the change is logged once) rather than holding
-    /// readiness, since the router still serves the model's text requests
-    /// and every other model, and a probe that failed would take all of them
-    /// out of rotation. Empty under the other placements.
     pub models_without_media_processing: Vec<String>,
-    /// Per-role capacity details for PD/EPD modes.
     pub roles: Option<ReadinessRolesSnapshot>,
-    /// One entry per served model, sorted by id: the gateway's predicates
-    /// above applied to the model's own workers (reported in both bodies).
     pub models: Vec<ModelReadiness>,
 }
 
 /// One served model's readiness, the `models` section of the `/readiness`
 /// body. The same predicates the gateway-level decision reads, over the
 /// workers of this model alone: a Ready worker (one per role the PD/EPD mode
-/// needs; the fleet-level thresholds stay the gateway's), then the tokenizer
-/// of every healthy worker on the gRPC pipeline.
+/// needs; the fleet-level thresholds stay the gateway's), then this model's
+/// tokenizer whenever a healthy worker on the gRPC pipeline serves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelReadiness {
     pub model: String,
     pub ready: bool,
-    /// Why the model is not ready (`no_healthy_worker`, `draining` when every
-    /// worker of it drains, `no_healthy_prefill_worker` and its encode and
-    /// decode siblings, `tokenizer_not_ready`); absent on a ready model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     pub healthy_workers: usize,
     pub total_workers: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EpdCapacity {
+    Full,
+    TextOnly,
+    Unavailable,
+}
+
 impl ModelReadiness {
-    /// The entry for `model` from its workers (at least one: a model with
-    /// none is not served and gets no entry), under the gateway's mode and
-    /// tokenizer rule.
-    ///
-    /// `pairing` and `shed` are the two words a pair's placement reads now:
-    /// the pairing mode ([`PolicyRegistry::pd_pairing_mode`]) and whether a
-    /// pool whose every worker is vetoed is refused
-    /// ([`WorkerRegistry::overload_shed_enabled`]). A prepared-input
-    /// pipeline is judged under them, so a model reads ready where its
-    /// pairs are placed. With no policy spec they are the gateway's two
-    /// settings. Under a spec they are the spec's own.
     fn derive(
         model: String,
         workers: &[Arc<dyn Worker>],
         router_config: &RouterConfig,
-        pairing: PdPairingMode,
-        shed: bool,
+        capacity: EpdCapacity,
         tokenizer_registered: &impl Fn(&str) -> bool,
     ) -> Self {
         let healthy_of = |role: Option<WorkerType>| {
@@ -227,13 +200,6 @@ impl ModelReadiness {
                 .count()
         };
         let healthy_workers = healthy_of(None);
-        // The roles the mode needs a healthy worker of, with the reason a
-        // model that lacks one reports. Under encode-prefill-decode the
-        // encode role is asked of a model that has an encode worker
-        // registered: routing asks for one only when a request carries
-        // media, so a text-only model on that pipeline serves all of its
-        // traffic on prefill and decode alone, and a model whose encode
-        // pool is down still serves its text requests but is not whole.
         const PREFILL: (WorkerType, &str) = (WorkerType::Prefill, "no_healthy_prefill_worker");
         const DECODE: (WorkerType, &str) = (WorkerType::Decode, "no_healthy_decode_worker");
         const ENCODE: (WorkerType, &str) = (WorkerType::Encode, "no_healthy_encode_worker");
@@ -267,18 +233,15 @@ impl ModelReadiness {
             .find(|(role, _)| healthy_of(Some(*role)) == 0)
         {
             Some(*lacking)
-        } else if router_config.is_sglang_epd()
-            && has_encode_worker()
-            && !prepared_pipeline_ready(workers, pairing, shed)
+        } else if capacity == EpdCapacity::Unavailable
+            || (capacity == EpdCapacity::TextOnly && has_encode_worker())
         {
             Some("no_compatible_epd_pipeline")
         } else if !router_config.disable_tokenizer_autoload
-            && !workers
+            && workers
                 .iter()
-                .filter(|worker| {
-                    worker.is_healthy() && worker.connection_mode().uses_grpc_pipeline()
-                })
-                .all(|worker| tokenizer_registered(worker.model_id()))
+                .any(|worker| worker.is_healthy() && worker.connection_mode().uses_grpc_pipeline())
+            && !tokenizer_registered(&model)
         {
             Some("tokenizer_not_ready")
         } else {
@@ -321,20 +284,11 @@ pub struct ReadinessRolesSnapshot {
     pub decode: ReadinessRoleSnapshot,
 }
 
-/// Shared O(1) probe state: the cached readiness snapshot plus the drain
-/// flag. Handlers on the main listener and on the dedicated probe listener
-/// read the same instance.
+/// The state the probes read: the cached readiness snapshot and whether the gateway is draining.
 pub struct ProbeState {
     readiness: ArcSwap<ReadinessSnapshot>,
     inflight_tracker: Arc<InFlightRequestTracker>,
-    /// The follower of a controller's worker list, where the gateway is
-    /// under a controller: readiness waits for its first snapshot. It is
-    /// held weakly. The dedicated listener keeps this state until the
-    /// process exits, and the follower's task ends with its context.
     follower: Option<Weak<ListFollower>>,
-    /// The policy registry of the gateway's own server, which the pairing
-    /// mode in force and the wait for a count are read off. It is held
-    /// weakly, as the follower is.
     policies: Option<Weak<PolicyRegistry>>,
 }
 
@@ -348,19 +302,11 @@ impl std::fmt::Debug for ProbeState {
 }
 
 impl ProbeState {
-    /// Create probe state with an all-not-ready snapshot (matches the
-    /// previous behaviour for an empty registry). The first recompute by
-    /// the maintainer replaces it.
+    /// Create probe state with an all-not-ready snapshot.
     pub fn new(inflight_tracker: Arc<InFlightRequestTracker>) -> Arc<Self> {
         Self::following(inflight_tracker, None, None)
     }
 
-    /// [`Self::new`] over the follower of a controller's worker list, where
-    /// the gateway is under a controller (`--grand-central-address`):
-    /// readiness then waits for the follower's first snapshot
-    /// ([`Self::readiness_response`]). And over the policy registry the
-    /// gateway's routes read, for the pairing mode in force
-    /// and the wait for a count. With neither it is [`Self::new`].
     pub(crate) fn following(
         inflight_tracker: Arc<InFlightRequestTracker>,
         follower: Option<&Arc<ListFollower>>,
@@ -380,11 +326,6 @@ impl ProbeState {
         engine.is_some_and(|engine| engine.awaits_hosts())
     }
 
-    /// The pairing mode in force, which a prepared-input pipeline is judged
-    /// under: the policy registry's word, where a pair's route reads it at
-    /// each request. A state that holds no registry, or whose registry went
-    /// with its context, reads the word the configuration puts in force at
-    /// a start. With no policy spec both are the gateway's own setting.
     fn pairing_in_force(&self, router_config: &RouterConfig) -> PdPairingMode {
         match self.policies.as_ref().and_then(Weak::upgrade) {
             Some(policies) => policies.pd_pairing_mode(),
@@ -392,10 +333,7 @@ impl ProbeState {
         }
     }
 
-    /// Whether a gateway under a controller still waits for the first
-    /// snapshot of the controller's worker list. Never under no controller.
-    /// A follower that is gone went with its context: the gateway is
-    /// stopping, and it waits on.
+    /// A follower that is gone means the gateway is stopping, and it keeps waiting.
     fn waits_for_the_controllers_list(&self) -> bool {
         self.follower.as_ref().is_some_and(|follower| {
             !follower
@@ -410,10 +348,6 @@ impl ProbeState {
     }
 
     /// Re-derive the readiness snapshot from live state.
-    ///
-    /// This is the exact computation the `/readiness` handler used to run
-    /// inline per probe (see `server::readiness` before #1694), relocated
-    /// onto the maintainer task so probes become O(1) reads.
     pub fn recompute(
         &self,
         worker_registry: &WorkerRegistry,
@@ -428,20 +362,6 @@ impl ProbeState {
         );
     }
 
-    /// Core of [`Self::recompute`] with the tokenizer lookup and the media
-    /// placement injected, so tests can exercise the gating logic without
-    /// loading real tokenizers or seeding the process-wide settings.
-    ///
-    /// A prepared-input pipeline is judged under the two words in force,
-    /// read here where a pair's placement reads them: the pairing mode
-    /// ([`Self::pairing_in_force`]) and the shed word of `worker_registry`.
-    ///
-    /// The workers come from the registry's immutable membership snapshot
-    /// (the one the routing paths and the liveness sweep read): one pointer
-    /// load while the fleet is stable, so the one-second checkpoint does not
-    /// walk the worker map, lock its shards and clone every worker out of it
-    /// when nothing has changed. Health and status are read live from each
-    /// worker, as before.
     fn recompute_with(
         &self,
         worker_registry: &WorkerRegistry,
@@ -452,6 +372,9 @@ impl ProbeState {
         let workers = worker_registry.get_routing_workers();
         let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
 
+        let allow_text = router_config.is_sglang_epd()
+            && router_config.policy_spec.is_none()
+            && router_config.grand_central_address.is_none();
         let role_snapshot = |worker_type: WorkerType, threshold: ReadinessRoleConfig| {
             let registered_workers = workers
                 .iter()
@@ -473,10 +396,9 @@ impl ProbeState {
             }
         };
 
-        // PD/EPD capacity gates take precedence over the IGW shortcut. Service
-        // discovery automatically enables IGW, so checking IGW first would
-        // silently reduce configured role thresholds back to "any healthy
-        // worker" in the deployment mode that needs them most.
+        // PD/EPD capacity gates take precedence over the IGW shortcut: service discovery enables
+        // IGW, so checking IGW first would reduce configured role thresholds to "any healthy
+        // worker".
         let (workers_ready, roles) = match &router_config.mode {
             RoutingMode::PrefillDecode { .. } => {
                 let thresholds = router_config.pd_readiness.unwrap_or_default();
@@ -497,7 +419,7 @@ impl ProbeState {
                 let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
                 let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
                 (
-                    encode.ready && prefill.ready && decode.ready,
+                    (allow_text || encode.ready) && prefill.ready && decode.ready,
                     Some(ReadinessRolesSnapshot {
                         encode: Some(encode),
                         prefill,
@@ -518,16 +440,17 @@ impl ProbeState {
         // 503 `tokenizer_not_ready` (503 `tokenizer_load_failed` once a load
         // was skipped or failed for good, or the tokenizer was removed), so
         // `/readiness` must not report ready yet.
-        // Hold readiness until every healthy gRPC and ZMQ worker's tokenizer
-        // is registered — both ride the gRPC pipeline and speak tokens on the
-        // wire. HTTP/proxy workers never autoload a local tokenizer and are
-        // exempt; when autoload is disabled the gateway does not manage
-        // tokenizers at all.
+        // Hold readiness until every advertised model of every healthy gRPC
+        // and ZMQ worker has a registered tokenizer — both ride the gRPC
+        // pipeline and speak tokens on the wire. HTTP/proxy workers never
+        // autoload a local tokenizer and are exempt; when autoload is disabled
+        // the gateway does not manage tokenizers at all.
         let tokenizers_ready = router_config.disable_tokenizer_autoload
             || healthy_workers
                 .iter()
+                .copied()
                 .filter(|w| w.connection_mode().uses_grpc_pipeline())
-                .all(|w| tokenizer_registered(w.model_id()));
+                .all(|w| worker_tokenizers_registered(w.as_ref(), &tokenizer_registered));
 
         // Under worker-side media placement, a model whose workers report a
         // vision encoder and none of which processes media references refuses
@@ -539,30 +462,48 @@ impl ProbeState {
         // would take the whole pod out of rotation for all of them.
         let media_unserved = models_without_media_processing(mm_processing, &workers);
 
-        // The per-model section, from the registry's model index (a worker
-        // that serves several models counts for each); the gateway's own
-        // wildcard id is not a model, and a model whose last worker left
-        // between the two reads has no entry (the removal's own recompute
-        // follows).
         let mut model_ids = worker_registry.get_models();
         model_ids.sort_unstable();
         let pairing = self.pairing_in_force(router_config);
         let shed = worker_registry.overload_shed_enabled();
+        let mut full_pipeline = false;
+        let mut text_pair = false;
         let models: Vec<_> = model_ids
             .into_iter()
             .filter(|model| model != UNKNOWN_MODEL_ID)
             .filter_map(|model| {
-                let of_model = worker_registry.get_by_model(&model);
-                (!of_model.is_empty()).then(|| {
-                    ModelReadiness::derive(
-                        model,
-                        &of_model,
-                        router_config,
-                        pairing,
-                        shed,
-                        &tokenizer_registered,
-                    )
-                })
+                let workers = worker_registry.model_routing_snapshot(&model)?;
+                if workers.is_empty() {
+                    return None;
+                }
+                let capacity = if allow_text {
+                    epd_capacity(&workers, router_config, pairing, shed, true)
+                } else if router_config.is_sglang_epd()
+                    && workers
+                        .iter()
+                        .any(|w| *w.worker_type() == WorkerType::Encode)
+                    && !prepared_pipeline_ready(&workers, pairing, shed)
+                {
+                    EpdCapacity::Unavailable
+                } else {
+                    EpdCapacity::Full
+                };
+                let entry = ModelReadiness::derive(
+                    model,
+                    &workers,
+                    router_config,
+                    capacity,
+                    &tokenizer_registered,
+                );
+                full_pipeline |= capacity == EpdCapacity::Full && entry.ready;
+                // Encoder health may change between the pair scan and the per-role counts.
+                text_pair |= capacity == EpdCapacity::TextOnly
+                    || (allow_text
+                        && capacity == EpdCapacity::Full
+                        && entry.reason == Some("no_healthy_encode_worker")
+                        && epd_capacity(&workers, router_config, pairing, shed, false)
+                            == EpdCapacity::TextOnly);
+                Some(entry)
             })
             .collect();
         {
@@ -589,7 +530,8 @@ impl ProbeState {
 
         self.readiness.store(Arc::new(ReadinessSnapshot {
             workers_ready: workers_ready
-                && (!router_config.is_sglang_epd() || models.iter().any(|m| m.ready)),
+                && (!router_config.is_sglang_epd() || full_pipeline || text_pair),
+            text_only: text_pair && !full_pipeline,
             tokenizers_ready,
             healthy_workers: healthy_workers.len(),
             total_workers: workers.len(),
@@ -599,26 +541,8 @@ impl ProbeState {
         }));
     }
 
-    /// Build the `/readiness` response from cached state only: one drain
-    /// flag load plus one snapshot pointer load — no registry access.
-    ///
-    /// While draining, readiness reports not-ready with reason `"draining"`
-    /// so load balancers stop routing new connections during shutdown
-    /// (liveness intentionally stays OK). Under worker-side media placement,
-    /// the ready body names models no worker processes media for under
-    /// `models_without_media_processing`; status stays ready because the pod
-    /// serves everything else. PD/EPD responses additionally expose the
-    /// cached per-role capacity decision. Both bodies carry the per-model
-    /// section (`models`).
-    ///
-    /// A gateway under a controller reports not-ready, behind the drain's
-    /// answer, until its follower has taken a first snapshot of the
-    /// controller's worker list (`NO_LIST_FROM_THE_CONTROLLER`): one more
-    /// flag read, and none under no controller; so does a wait for a count
-    /// of gateways (`NO_COUNT_OF_GATEWAYS`). The follower lays a snapshot's
-    /// workers into the registry one after another, so the cached state can
-    /// read ready over a part of the first list. The follower's word comes
-    /// behind the whole of it.
+    /// The follower lays a snapshot's workers into the registry one by one, so the cached state can
+    /// read ready over part of the first list; the follower's wait is checked before that state.
     pub fn readiness_response(&self) -> Response {
         if self.inflight_tracker.is_draining() {
             return mark_probe(
@@ -657,6 +581,10 @@ impl ProbeState {
                 "healthy_workers": snapshot.healthy_workers,
                 "total_workers": snapshot.total_workers
             });
+            if snapshot.text_only {
+                body["degraded"] = json!(true);
+                body["degraded_mode"] = json!("text_only");
+            }
             if let Some(roles) = snapshot.roles {
                 body["roles"] = json!(roles);
             }
@@ -682,55 +610,26 @@ impl ProbeState {
     }
 }
 
-/// Body served by `/liveness` and `/health` on both listeners. Liveness
-/// deliberately stays OK while draining: the process is healthy, it is
-/// just not accepting new work.
+/// Liveness stays OK while draining: the process is healthy, just not accepting new work.
 pub fn liveness_response() -> Response {
     mark_probe((StatusCode::OK, "OK").into_response())
 }
 
-/// Attach the [`ProbeResponse`] logging marker: probe statuses (503 "not
-/// ready" included) are expected states polled on a tight interval, and the
-/// HTTP logging layer demotes marked responses to DEBUG.
 fn mark_probe(mut response: Response) -> Response {
     response.extensions_mut().insert(ProbeResponse);
     response
 }
 
-/// Spawn the readiness maintainer: recomputes the snapshot on every
-/// `WorkerRegistry` event (bursts coalesced into one recompute) and on a
-/// checkpoint interval that catches what no event carries, which the doc of
-/// `CHECKPOINT_INTERVAL` lists (a lagged broadcast recomputes in the event
-/// arm itself). The loop runs on the caller's runtime — if that runtime is
-/// starved the snapshot goes stale but probes still answer in O(1), which
-/// is the failure mode we want (stale-but-served, never timed out).
-///
-/// The initial snapshot is computed synchronously, after subscribing (so no
-/// event can fall between snapshot and subscription): workers registered
-/// before this call are reflected the moment it returns.
-///
-/// The task holds the worker and tokenizer registries by [`Weak`] and
-/// `upgrade()`s them each iteration, stopping the moment the owning server
-/// drops them. Holding strong `Arc`s would form a reference cycle — the
-/// registry owns the event `Sender`, so a task that also owned a registry
-/// `Arc` would keep that `Sender` (and thus the whole registry graph and
-/// `ProbeState`) alive for the entire process, never observing
-/// `RecvError::Closed` and never exiting. That leak is invisible for a
-/// single long-lived process but matters for tests and embedded callers that
-/// create and drop servers. This task takes the Weak route since readiness
-/// gates traffic and the fix is self-contained. `probe_state` stays a strong
-/// `Arc` because the dedicated listener thread shares it and outlives the
-/// maintainer.
+/// Holds the registries by Weak: the registry owns the event Sender, so a strong Arc would keep it
+/// alive and the task would never see `RecvError::Closed` or exit.
 pub fn spawn_readiness_maintainer(
     probe_state: Arc<ProbeState>,
     worker_registry: Arc<WorkerRegistry>,
     tokenizer_registry: Arc<TokenizerRegistry>,
     router_config: RouterConfig,
 ) -> JoinHandle<()> {
-    // Subscribe before downgrading: the broadcast `Receiver` is independent
-    // of the registry `Arc`, so it keeps delivering events (and reports
-    // `Closed` once every `Sender` is gone) even though the task no longer
-    // holds the registry strongly.
+    // Subscribe before the first recompute, so no event falls between them. The broadcast Receiver
+    // is independent of the registry Arc and reports `Closed` once every Sender is gone.
     let mut rx = worker_registry.subscribe_events();
     // Initial synchronous recompute while the strong Arcs are still in scope,
     // so workers registered before this call are reflected on return.
@@ -745,8 +644,7 @@ pub fn spawn_readiness_maintainer(
     )]
     tokio::spawn(async move {
         let mut checkpoint = tokio::time::interval(CHECKPOINT_INTERVAL);
-        // Recompute is idempotent, so a starved maintainer only needs one
-        // catch-up tick, not the default `Burst` of backlogged ticks.
+        // Recompute is idempotent, so a starved maintainer needs one catch-up tick, not a burst.
         checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         checkpoint.tick().await; // skip first immediate tick
 
@@ -770,9 +668,6 @@ pub fn spawn_readiness_maintainer(
                 }
             }
 
-            // Stop once the owning server drops the registries: upgrading
-            // fails, breaking the would-be reference cycle so the task and
-            // the registries deallocate on teardown.
             let (Some(workers), Some(tokenizers)) =
                 (worker_registry.upgrade(), tokenizer_registry.upgrade())
             else {
@@ -784,9 +679,6 @@ pub fn spawn_readiness_maintainer(
     })
 }
 
-/// Drain every event already queued behind the one just received so a burst
-/// collapses into a single recompute. The recompute reads live registry
-/// state, so dropped/lagged event payloads are irrelevant.
 fn drain_pending(rx: &mut Receiver<WorkerEvent>) {
     loop {
         match rx.try_recv() {
@@ -799,8 +691,6 @@ fn drain_pending(rx: &mut Receiver<WorkerEvent>) {
     }
 }
 
-// ── Dedicated probe listener ────────────────────────────────────────────
-
 async fn probe_liveness() -> Response {
     liveness_response()
 }
@@ -809,10 +699,8 @@ async fn probe_readiness(State(state): State<Arc<ProbeState>>) -> Response {
     state.readiness_response()
 }
 
-/// Minimal router for the dedicated probe listener: the three trivial probe
-/// routes only (`health_generate` stays on the main listener — it proxies
-/// to workers and is not an orchestrator probe), no middleware, no fallback
-/// surprises beyond axum's default 404.
+/// The router of the dedicated probe listener: only `/liveness`, `/readiness` and `/health`, with
+/// no middleware.
 pub fn probe_router(probe_state: Arc<ProbeState>) -> Router {
     Router::new()
         .route("/liveness", get(probe_liveness))
@@ -821,28 +709,17 @@ pub fn probe_router(probe_state: Arc<ProbeState>) -> Router {
         .with_state(probe_state)
 }
 
-/// Handle to a running dedicated probe listener and its OS thread, allowing
-/// startup error paths to shut the listener down and wait for its socket to
-/// close before returning.
-///
-/// Dropping this handle does NOT shut down the listener (so
-/// [`start_probe_listener`] keeps running for process lifetime, and
-/// `ObservabilityGuard::disarm` leaves probes alive across shutdown drain).
+/// Dropping this handle does not shut down the listener.
 pub(crate) struct ProbeListenerHandle {
     handle: axum_server::Handle<SocketAddr>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ProbeListenerHandle {
-    /// Non-blocking shutdown signal used by `ObservabilityGuard::drop` as a
-    /// best-effort fallback when the future is dropped without awaiting
-    /// [`Self::shutdown`].
     pub(crate) fn request_shutdown(&self) {
         self.handle.shutdown();
     }
 
-    /// Request shutdown and wait for the dedicated probe thread to exit so the
-    /// bound socket is closed and immediately rebindable before returning.
     pub(crate) async fn shutdown(&mut self) {
         self.handle.shutdown();
         if let Some(thread) = self.thread.take() {
@@ -854,17 +731,8 @@ impl ProbeListenerHandle {
     }
 }
 
-/// Start the dedicated probe listener on `host:port`.
-///
-/// Binds synchronously so startup fails fast on port conflicts, then serves
-/// the [`probe_router`] from a current-thread tokio runtime that drives the
-/// event loop directly on its own OS thread (the `build_in_runtime`
-/// pattern): probes keep answering even when every request-runtime worker is
-/// busy, and the O(1) handlers never need extra worker threads. The thread
-/// and runtime live until process exit — probes must stay answerable through
-/// the whole drain window. `timeouts` bound a connection that carries no
-/// request, as on the data listener. Returns the bound address (useful when
-/// `port` is `0`).
+/// The probe thread and runtime live until process exit: probes must stay answerable through the
+/// whole drain window.
 pub fn start_probe_listener(
     host: &str,
     port: u16,
@@ -874,21 +742,14 @@ pub fn start_probe_listener(
     start_probe_listener_with_handle(host, port, probe_state, timeouts).map(|(addr, _)| addr)
 }
 
-/// Like [`start_probe_listener`], also returning a [`ProbeListenerHandle`] so
-/// `server::startup_with` can shut down and join the probe listener thread if
-/// a later startup step fails before serving begins.
 pub(crate) fn start_probe_listener_with_handle(
     host: &str,
     port: u16,
     probe_state: Arc<ProbeState>,
     timeouts: ConnectionTimeouts,
 ) -> Result<(SocketAddr, ProbeListenerHandle), String> {
-    // Parse host+port exactly like the main listener (server.rs), through the
-    // shared bind-host rule: IPv6 with or without brackets (`::`, `[::]`,
-    // `::1`), and a bad host is a hard error rather than a silent rebind to
-    // 0.0.0.0 (which would hide a config typo and widen exposure). `port` may
-    // be 0 here on purpose — the ephemeral-port tests bind through this path;
-    // the config-sourced value is rejected for 0 at the validation layer.
+    // A bad host is a hard error rather than a rebind to 0.0.0.0; `port` may be 0 here for
+    // ephemeral-port tests, config rejects 0 at validation.
     let addr = bind_socket_addr(host, port).map_err(|err| format!("probe listener: {err}"))?;
 
     let listener = std::net::TcpListener::bind(addr)
@@ -948,9 +809,124 @@ pub(crate) fn start_probe_listener_with_handle(
     ))
 }
 
-/// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill
-/// and a decode under the contracts, the pairing rule and the overload fallback that
-/// request placement applies.
+fn worker_tokenizers_registered(w: &dyn Worker, has: &impl Fn(&str) -> bool) -> bool {
+    let mut saw_card = false;
+    let missing = w.any_model(&mut |card| {
+        saw_card = true;
+        !has(&card.id)
+    });
+    if saw_card {
+        !missing
+    } else {
+        has(w.model_id())
+    }
+}
+
+fn admitted(worker: &dyn Worker, lift_overload: bool) -> bool {
+    worker.is_available() || (lift_overload && overload::vetoed_by_overload_alone(worker))
+}
+
+fn epd_capacity(
+    workers: &ModelWorkerSnapshot,
+    config: &RouterConfig,
+    mode: PdPairingMode,
+    shed: bool,
+    check_media: bool,
+) -> EpdCapacity {
+    use openai_protocol::worker::RuntimeType;
+
+    use crate::{
+        config::types::PolicyConfig,
+        routers::{
+            common::kv_transfer::is_moriio_worker,
+            grpc::common::stages::{
+                pd_protocol::{PdDispatch, PdProtocol},
+                WorkerSelectionStage,
+            },
+        },
+    };
+
+    let pairs = workers.pd_pairs(PdWire::Grpc, mode);
+    let cache_aware = matches!(
+        config.mode.get_prefill_policy(&config.policy),
+        PolicyConfig::CacheAware { .. }
+    );
+    let lift_prefill = !shed && cache_aware;
+    let bare = |w: &dyn Worker| {
+        !w.metadata()
+            .spec
+            .labels
+            .contains_key(prepared_input::CAPABILITY_LABEL)
+    };
+    let fits = |p: &dyn Worker, d: &dyn Worker, media: bool| {
+        if media {
+            return p.metadata().spec.runtime_type == RuntimeType::Sglang
+                && prepared_input::pd_pair_fits(p, d);
+        }
+        let runtime = p.metadata().spec.runtime_type;
+        let Some(protocol) = PdProtocol::for_runtime(runtime) else {
+            return false;
+        };
+        d.metadata().spec.runtime_type == runtime
+            && (protocol.dispatch != PdDispatch::Sequential
+                || !(is_moriio_worker(p) || is_moriio_worker(d)))
+            && ((bare(p) && bare(d))
+                || (runtime == RuntimeType::Sglang && prepared_input::pd_pair_fits(p, d)))
+    };
+
+    let mut engine = config.engine_decides();
+    let candidates =
+        check_media.then(|| WorkerSelectionStage::reference_candidates(workers, &pairs, shed));
+    let mut served = candidates.as_ref().map(|select| select(engine));
+    loop {
+        let media = served.is_some();
+        let eligible =
+            |w: &Arc<dyn Worker>| served.as_ref().is_none_or(|pool| pool.contains(w.url()));
+        let lift = |pool: &[Arc<dyn Worker>]| {
+            !shed && !pool.iter().any(|w| eligible(w) && w.is_available())
+        };
+        let lift_decode = lift(&pairs.decode_pool);
+        let mut open = false;
+        for retry in [false, true] {
+            // Even an open pair that cannot dispatch prevents a whole-pair retry.
+            if retry && (open || !(lift_decode || lift(&pairs.prefill))) {
+                break;
+            }
+            for (p, partners) in pairs.prefill.iter().zip(&pairs.partners) {
+                if !eligible(p) || !admitted(p.as_ref(), lift_prefill || retry) {
+                    continue;
+                }
+                for d in partners
+                    .iter()
+                    .filter(|d| eligible(d) && admitted(d.as_ref(), lift_decode || retry))
+                {
+                    open = true;
+                    if fits(p.as_ref(), d.as_ref(), media) {
+                        return if media {
+                            EpdCapacity::Full
+                        } else {
+                            EpdCapacity::TextOnly
+                        };
+                    }
+                }
+            }
+        }
+        // A placement miss retries with Classic's filter, but Grand Central
+        // still enforces the original encoder classes on the second ask.
+        let (Some(pool), Some(select)) = (&served, &candidates) else {
+            return EpdCapacity::Unavailable;
+        };
+        if engine && !open && pairs.prefill.iter().any(eligible) {
+            let mut retry = select(false);
+            retry.retain(|url| pool.contains(url));
+            served = Some(retry);
+            engine = false;
+        } else {
+            served = None;
+        }
+    }
+}
+
 pub(crate) fn prepared_pipeline_ready(
     workers: &[Arc<dyn Worker>],
     mode: PdPairingMode,
@@ -959,7 +935,7 @@ pub(crate) fn prepared_pipeline_ready(
     let admitted: Vec<&dyn Worker> = workers
         .iter()
         .map(|w| w.as_ref())
-        .filter(|w| w.is_available() || (!overload_shed && overload::vetoed_by_overload_alone(*w)))
+        .filter(|w| admitted(*w, !overload_shed))
         .filter(|w| w.prepared_input().is_some())
         .collect();
     let of = |pool: RoutingPool| -> Vec<&dyn Worker> {

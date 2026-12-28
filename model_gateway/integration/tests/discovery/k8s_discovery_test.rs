@@ -1,7 +1,3 @@
-//! K8s service discovery integration tests against a scripted fake API
-//! server: the real watcher/reflector/reconciler, JobQueue, registration
-//! workflow, and worker registry run end to end; only the Kubernetes API
-//! and the engine servers are test doubles.
 #![allow(clippy::unwrap_used, clippy::allow_attributes)]
 
 use std::{
@@ -46,22 +42,15 @@ use tokio::{
 use super::{start_mock_engine, test_context_with_drain};
 use crate::common;
 
-// ========== Fake Kubernetes API server ==========
-
 #[derive(Clone)]
 struct FakeState {
     pods: Arc<Mutex<BTreeMap<String, Pod>>>,
     resource_version: Arc<AtomicU64>,
     watch_tx: Arc<Mutex<broadcast::Sender<String>>>,
-    /// Whether the next LIST is refused.
     refuse_next_list: Arc<AtomicBool>,
-    /// LIST calls answered, a refused one too.
     lists: Arc<AtomicU64>,
 }
 
-/// Minimal pods endpoint: LIST returns the current pod set, or refuses as
-/// scripted; WATCH streams scripted line-delimited events; a 410 ERROR event
-/// forces a re-LIST.
 struct FakeK8s {
     state: FakeState,
     base_url: String,
@@ -91,14 +80,10 @@ impl FakeK8s {
         }
     }
 
-    /// The client configuration that names this API server, as a served
-    /// gateway infers the one of its cluster.
     fn config(&self) -> kube::Config {
         kube::Config::new(self.base_url.parse().unwrap())
     }
 
-    /// Worker discovery on this API server, started as a served gateway
-    /// starts it on the configuration it infers.
     fn start_workers(
         &self,
         config: ServiceDiscoveryConfig,
@@ -112,7 +97,6 @@ impl FakeK8s {
         self.state.refuse_next_list.store(true, Ordering::SeqCst);
     }
 
-    /// The LIST calls answered so far, and whether a refusal is still owed.
     fn lists_and_refusal_owed(&self) -> (u64, bool) {
         (
             self.state.lists.load(Ordering::SeqCst),
@@ -146,14 +130,12 @@ impl FakeK8s {
         (self.state.resource_version.fetch_add(1, Ordering::SeqCst) + 1).to_string()
     }
 
-    /// Remove a pod without emitting a watch event (only visible via re-LIST).
     fn silently_remove_pod(&self, name: &str) {
         self.state.pods.lock().unwrap().remove(name);
         self.state.resource_version.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Sever every open watch stream without a 410: the watcher re-WATCHes
-    /// (no re-LIST). Returns once a new watch has subscribed.
+    /// Sever every open watch stream without a 410: the watcher re-WATCHes (no re-LIST).
     async fn sever_watch_and_await_reconnect(&self) {
         *self.state.watch_tx.lock().unwrap() = broadcast::channel(64).0;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -181,8 +163,6 @@ impl FakeK8s {
         }
     }
 
-    /// Expire every open watch: send a 410 Gone ERROR event (the "too old
-    /// resource version" desync) and end the streams, forcing a re-LIST.
     fn expire_watch(&self) {
         let status = serde_json::json!({
             "type": "ERROR",
@@ -266,8 +246,6 @@ async fn pods_handler(State(state): State<FakeState>, RawQuery(query): RawQuery)
     }
 }
 
-// ========== Test fixtures ==========
-
 fn worker_pod(name: &str, uid: &str, ports: &str, ready: bool) -> Pod {
     let labels: BTreeMap<String, String> = [("app".to_string(), "smg-it".to_string())].into();
     let annotations: BTreeMap<String, String> =
@@ -306,7 +284,6 @@ fn discovery_config() -> ServiceDiscoveryConfig {
     }
 }
 
-/// The Ready router Pod `r-0`, which names its mesh port 7100.
 fn router_pod() -> Pod {
     let mut router = worker_pod("r-0", "uid-r-0", "1", true);
     router.metadata.labels = Some([("role".to_string(), "router".to_string())].into());
@@ -324,7 +301,6 @@ fn second_router_pod(ready: bool) -> Pod {
     second
 }
 
-/// Router discovery by the label of [`router_pod`].
 fn router_discovery_config() -> MeshDiscoveryConfig {
     MeshDiscoveryConfig {
         router_selector: [("role".to_string(), "router".to_string())].into(),
@@ -336,7 +312,6 @@ async fn test_context() -> Arc<AppContext> {
     test_context_with_drain(0).await
 }
 
-/// Poll until the registry satisfies `predicate` or fail with its contents.
 async fn wait_for(
     app_context: &AppContext,
     what: &str,
@@ -361,8 +336,6 @@ fn has_url(urls: &[String], port: u16) -> bool {
     urls.iter()
         .any(|url| url.ends_with(&format!("127.0.0.1:{port}")))
 }
-
-// ========== Scenarios ==========
 
 #[tokio::test]
 async fn multi_port_pod_registers_and_removes_all_workers() {
@@ -391,7 +364,6 @@ async fn multi_port_pod_registers_and_removes_all_workers() {
     )
     .await;
 
-    // Every discovery-created worker carries the pod ownership labels.
     for worker in app_context.worker_registry.get_all() {
         assert_eq!(
             worker.metadata().spec.labels.get(POD_UID_LABEL),
@@ -458,10 +430,8 @@ async fn zombie_worker_removed_and_manual_worker_kept() {
     let fake = FakeK8s::start().await;
     let app_context = test_context().await;
 
-    // A worker registered for a pod that no longer exists (e.g. by a
-    // registration workflow that outlived its pod). It carries the Kubernetes
-    // provider label, which is what makes it the reconciler's to remove; the
-    // Pod UID label is only the compatibility label it also wrote.
+    // The Kubernetes provider label is what makes the reconciler remove the worker; the Pod UID
+    // label is only a compatibility label.
     let zombie = Arc::new(
         BasicWorkerBuilder::new("http://127.0.0.1:19")
             .label(DISCOVERY_PROVIDER_LABEL, "kubernetes")
@@ -469,7 +439,6 @@ async fn zombie_worker_removed_and_manual_worker_kept() {
             .label(POD_UID_LABEL, "uid-ghost")
             .build(),
     );
-    // An operator-added worker without the label — never touched.
     let manual = Arc::new(BasicWorkerBuilder::new("http://127.0.0.1:21").build());
     app_context.worker_registry.register(zombie).unwrap();
     app_context.worker_registry.register(manual).unwrap();
@@ -487,7 +456,6 @@ async fn zombie_worker_removed_and_manual_worker_kept() {
     )
     .await;
 
-    // Give the reconciler further passes to prove the manual worker survives.
     tokio::time::sleep(Duration::from_millis(900)).await;
     assert!(
         has_url(&app_context.worker_registry.get_all_urls(), 21),
@@ -516,8 +484,6 @@ async fn watch_interruption_relists_and_converges() {
     )
     .await;
 
-    // Force-delete while the watch stream is down: the deletion is only
-    // observable through the re-LIST the watcher performs after the 410.
     fake.silently_remove_pod("re-0");
     fake.expire_watch();
 
@@ -576,10 +542,8 @@ async fn drain_window_is_honored_despite_reconcile_passes() {
         "worker must be Ready to exercise the drain path"
     );
 
-    // Ready=False must enter the same drain workflow as deletion. The 300ms
-    // check interval guarantees several reconcile passes during the 2s drain;
-    // none may cut it short. Anchor on the observed Draining transition so
-    // discovery latency does not pad the measurement.
+    // The 300ms check interval guarantees several reconcile passes during the 2s drain; none may
+    // cut it short.
     fake.apply_pod(worker_pod(
         "drain-0",
         "uid-drain-0",
@@ -624,7 +588,6 @@ async fn drain_window_is_honored_despite_reconcile_passes() {
     handle.abort();
 }
 
-/// Poll until the worker at `port` carries the given pod-uid label.
 async fn wait_for_pod_uid(app_context: &AppContext, port: u16, uid: &str, what: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -692,16 +655,12 @@ async fn failed_registration_retries_until_engine_appears() {
         Arc::clone(&app_context) as Arc<dyn DiscoveryHost>,
     );
 
-    // Many reconcile passes with the engine down: registration keeps failing
-    // and must never leave a phantom worker behind.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert!(
         !has_url(&app_context.worker_registry.get_all_urls(), port),
         "no worker may exist while the engine is unreachable"
     );
 
-    // Engine comes up on the annotated port, on the held socket itself: a
-    // later pass must register it.
     let mut engine = MockWorker::new(MockWorkerConfig {
         port,
         worker_type: WorkerType::Regular,
@@ -727,8 +686,6 @@ async fn pod_added_after_start_registers_only_once_ready() {
     let app_context = test_context().await;
     let (_engine, port) = start_mock_engine().await;
 
-    // Discovery starts against an empty cluster; everything below arrives
-    // through watch events, not the initial LIST.
     let handle = fake.start_workers(
         discovery_config(),
         Arc::clone(&app_context) as Arc<dyn DiscoveryHost>,
@@ -861,7 +818,6 @@ async fn same_url_pod_replacement_reregisters_with_new_uid() {
         Some("engine-gen1")
     );
 
-    // Stable-IP restart: same name and URL, new uid.
     fake.delete_pod("stable-0");
     let mut replacement = worker_pod("stable-0", "uid-gen2", &port.to_string(), true);
     replacement.metadata.annotations.as_mut().unwrap().extend([
@@ -895,7 +851,6 @@ fn with_annotation(mut pod: Pod, key: &str, value: &str) -> Pod {
     pod
 }
 
-/// The KV connector of every registered worker at `port`.
 fn kv_connectors_at(app_context: &AppContext, port: u16) -> Vec<Option<String>> {
     app_context
         .worker_registry
@@ -906,14 +861,8 @@ fn kv_connectors_at(app_context: &AppContext, port: u16) -> Vec<Option<String>> 
         .collect()
 }
 
-/// Editing a live Pod's KV annotation keeps its UID, so the instance is the
-/// same, but its configuration is not: the worker is updated to the new
-/// connector instead of keeping the old one until the Pod is recreated.
-///
-/// It must stay registered throughout. The drain window is real here and the
-/// worker is Ready before the edit: a removal submitted beside the update
-/// would drain the worker, then delete whatever sits at its URL once the
-/// drain ends, which by then is the updated worker.
+/// The worker must stay registered throughout: a removal submitted beside the update would drain
+/// it, then delete whatever sits at its URL once the drain ends, which is the updated worker.
 #[tokio::test]
 async fn kv_annotation_edit_on_a_live_pod_updates_its_worker_in_place() {
     const DRAIN: Duration = Duration::from_secs(2);
@@ -955,7 +904,6 @@ async fn kv_annotation_edit_on_a_live_pod_updates_its_worker_in_place() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Past the drain window and several passes, it is still there.
     let settled = tokio::time::Instant::now() + DRAIN + Duration::from_secs(1);
     while tokio::time::Instant::now() < settled {
         assert_eq!(
@@ -996,7 +944,6 @@ async fn annotation_port_change_reconciles_worker_set() {
     )
     .await;
 
-    // Shrink then grow the annotated port set on the live pod.
     fake.apply_pod(worker_pod(
         "resize-0",
         "uid-resize-0",
@@ -1047,8 +994,6 @@ async fn severed_watch_reconnects_and_converges_without_relist() {
     )
     .await;
 
-    // Drop the stream mid-watch (no 410): the watcher must reconnect and
-    // process events delivered on the new stream.
     fake.sever_watch_and_await_reconnect().await;
     fake.delete_pod("re2-0");
 
@@ -1070,8 +1015,6 @@ async fn mesh_router_discovery_runs_without_worker_discovery() {
     let fake = FakeK8s::start().await;
     let app_context = test_context().await;
 
-    // Mesh router discovery runs on its own lifecycle: no worker discovery
-    // is started here, and none of these router pods may become workers.
     let cluster_state: smg_mesh::ClusterState = Arc::default();
     fake.apply_pod(router_pod());
 
@@ -1162,11 +1105,9 @@ async fn the_router_watch_states_its_count_of_gateways() {
     handle.abort();
 }
 
-/// A watch's client sends a call once: the client library's own retry, on by
-/// default since its 4.0 release, is off. A LIST the API server refuses with
-/// 503 comes back to the watcher, whose own backoff sends the next one within
-/// seconds. A client that sent the call again by itself would first wait out
-/// the hour the answer's `Retry-After` names, and the worker would not show.
+/// A watch's client sends a call once: the client library's own retry is off, so a LIST refused
+/// with 503 returns to the watcher, whose backoff re-sends within seconds instead of waiting out
+/// the `Retry-After` hour.
 #[tokio::test]
 async fn a_worker_watch_lists_again_by_its_own_backoff_after_a_refusal() {
     let fake = FakeK8s::start().await;
@@ -1201,8 +1142,6 @@ async fn a_worker_watch_lists_again_by_its_own_backoff_after_a_refusal() {
     handle.abort();
 }
 
-/// The router watch runs on the same client: its refused LIST is followed by
-/// the watcher's own too, and the first count is the whole list's.
 #[tokio::test]
 async fn a_router_watch_lists_again_by_its_own_backoff_after_a_refusal() {
     let fake = FakeK8s::start().await;

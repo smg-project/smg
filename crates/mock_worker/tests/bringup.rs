@@ -1,10 +1,3 @@
-//! The process when a worker cannot come up. A ZMQ rank's frontend may bind
-//! its handshake endpoint late (a gateway binds a start-up worker's at that
-//! worker's first health probe): the rank dials in rounds and takes it. A
-//! worker that stops on its own leaves the others serving; the last one's
-//! stop ends the process with a failure status, so a launcher that waits for
-//! the fleet to answer reads the failure at once, with the log that says why,
-//! instead of waiting on a process that serves nothing.
 #![cfg(unix)]
 
 use std::{
@@ -30,22 +23,16 @@ use common::{free_port, ipc_endpoints};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mock-worker");
 
-/// The binary under test: this build's, or the one `MOCK_WORKER_BIN` names
-/// (to run the suite against another build for a before/after).
 fn binary() -> String {
     std::env::var("MOCK_WORKER_BIN").unwrap_or_else(|_| BIN.to_string())
 }
 
-/// A port held by this test, so a worker told to bind it cannot.
 fn held_port() -> anyhow::Result<(TcpListener, String)> {
     let held = TcpListener::bind("127.0.0.1:0").context("hold a port")?;
     let port = held.local_addr().context("listener address")?.port();
     Ok((held, port.to_string()))
 }
 
-/// A mock worker process started with `args`, its log read as it comes (so a
-/// chatty process never blocks on a full pipe while the test waits) into a
-/// buffer the test can read while the process runs.
 struct Process {
     child: Child,
     log: Arc<Mutex<String>>,
@@ -93,7 +80,6 @@ impl Process {
         })
     }
 
-    /// The log so far.
     fn log(&self) -> String {
         self.log
             .lock()
@@ -101,7 +87,6 @@ impl Process {
             .clone()
     }
 
-    /// Wait up to `limit` for `needle` to appear in the log.
     fn wait_for_log(&self, needle: &str, limit: Duration) {
         let deadline = Instant::now() + limit;
         while !self.log().contains(needle) {
@@ -114,7 +99,6 @@ impl Process {
         }
     }
 
-    /// SIGTERM, as a container runtime sends it.
     fn terminate(&self) -> anyhow::Result<()> {
         let status = Command::new("kill")
             .arg("-TERM")
@@ -125,8 +109,6 @@ impl Process {
         Ok(())
     }
 
-    /// Wait up to `limit` for the exit; a process still alive by then is
-    /// killed and the test fails. Returns the exit status and the log.
     fn exit(mut self, limit: Duration) -> anyhow::Result<(ExitStatus, String)> {
         let deadline = Instant::now() + limit;
         loop {
@@ -147,7 +129,6 @@ impl Process {
         }
     }
 
-    /// The whole log is in the buffer once the reader has seen the pipe close.
     fn join_reader(&mut self) -> anyhow::Result<()> {
         if let Some(reader) = self.reader.take() {
             reader
@@ -172,10 +153,6 @@ fn wait_until_listening(port: u16) {
 
 #[test]
 fn the_last_workers_stop_ends_the_process_with_a_failure_status() {
-    // The one worker cannot bind its port (held here); the admin API can
-    // bind its own. The process ends all the same, with status 1, and the
-    // worker's own error line comes before the line that says the process
-    // stops: a launcher that quotes a log's last error line quotes the cause.
     let (held, held_port) = held_port().expect("a held port");
     let admin_port = free_port().expect("a free port").to_string();
     let mock = Process::start(&[
@@ -204,8 +181,6 @@ fn the_last_workers_stop_ends_the_process_with_a_failure_status() {
 
 #[test]
 fn a_worker_that_stops_leaves_the_others_serving() {
-    // One worker cannot bind, one can: the process stays up on the one that
-    // serves, says so, and still stops cleanly on a signal.
     let (held, held_port) = held_port().expect("a held port");
     let http_port = free_port().expect("a free port");
     let mock = Process::start(&[
@@ -239,12 +214,10 @@ fn a_worker_that_stops_leaves_the_others_serving() {
     assert!(log.contains("drained; exiting"), "log:\n{log}");
 }
 
-/// Longer than the mock engine module's one read or wait.
 fn past_the_mock_deadline() -> Duration {
     MOCK_DEADLINE + Duration::from_secs(2)
 }
 
-/// A request of four prompt tokens for four output tokens.
 fn a_request(id: &str) -> EngineCoreRequest {
     EngineCoreRequest {
         request_id: id.to_string(),
@@ -257,15 +230,8 @@ fn a_request(id: &str) -> EngineCoreRequest {
     }
 }
 
-// The two tests below each wait out one mock deadline (30 s), the behaviour
-// under test; they run side by side, so the file's wall time is one deadline.
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_zmq_rank_waits_for_a_frontend_that_binds_after_its_first_round() {
-    // The frontend binds its handshake endpoint after the rank's first wait
-    // for it has ended (the rank's own line says so; no fixed margin, which a
-    // slow start could eat): the rank registers, answers, and still stops
-    // cleanly on a signal.
     let (_dir, handshake, input, output) = ipc_endpoints().expect("the ipc endpoints");
     let mock = Process::start(&["--zmq-handshake", &handshake, "--zmq-count", "1"])
         .expect("the mock worker starts");
@@ -300,9 +266,6 @@ async fn a_zmq_rank_waits_for_a_frontend_that_binds_after_its_first_round() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_connected_zmq_rank_waits_past_the_read_bound_for_its_requests() {
-    // The frontend is there for the rank's first round. Then nothing arrives
-    // for longer than the mock's read bound: the rank is still there for the
-    // next request, as an engine is, and still stops cleanly on a signal.
     let (_dir, handshake, input, output) = ipc_endpoints().expect("the ipc endpoints");
     let mock = Process::start(&["--zmq-handshake", &handshake, "--zmq-count", "1"])
         .expect("the mock worker starts");

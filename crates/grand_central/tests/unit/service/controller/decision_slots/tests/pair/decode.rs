@@ -1,9 +1,6 @@
-//! Pair lease tests for deferred decode, retries, abandoned answers, and frames without a lease.
-
 use super::*;
 use crate::document::ProfileNames;
 
-/// Ranks workers equally and records which sides are issued or released.
 #[derive(Debug)]
 struct HeardSides(Arc<Mutex<SideCalls>>);
 
@@ -32,8 +29,6 @@ impl Scorer for HeardSides {
     }
 }
 
-/// Returns a least-in-flight pair fixture, its decode stage's lifecycle log,
-/// and its prefill worker.
 fn later_bed() -> (Bed, Arc<Mutex<SideCalls>>, WorkerId) {
     later_bed_of(1)
 }
@@ -84,7 +79,6 @@ fn hearing_sides(catalog: &mut StageRegistry, told: &Arc<Mutex<SideCalls>>) {
         .expect("a free name");
 }
 
-/// Validate reload fixtures with the same stage registry to retain stages of unchanged profiles.
 fn later_spec_over(
     catalog: &StageRegistry,
     generation: u64,
@@ -113,15 +107,11 @@ fn later_spec_over(
         .expect("the catalog holds the stage")
 }
 
-/// Asks a pair with its decode later and dispatches its prefill. Returns its lease, its two
-/// decodes in pick order, and the lease of a whole pair that books the first, so a decode
-/// call picks the other.
 async fn held(bed: &mut Bed) -> (u64, [WorkerId; 2], u64) {
     let answer = bed.ask(pair_frame(1, true)).await;
     let (targets, sides) = pair_of(&answer);
     let id = sides.first().expect("the prefill's lease").0;
     let decodes = [0, 1].map(|at| WorkerId(targets[at].1.expect("a pair's target")));
-    // The matching seed and decode counts make the whole pair reproduce the deferred pick.
     let whole = bed.ask(pair_frame(2, false)).await;
     let (targets, sides) = pair_of(&whole);
     assert_eq!(targets[0].1, Some(decodes[0].0));
@@ -132,15 +122,11 @@ async fn held(bed: &mut Bed) -> (u64, [WorkerId; 2], u64) {
     (id, decodes, whole)
 }
 
-/// A decode call keeps its shed under an unproven list, where a request of its own would get a
-/// reasonless `Busy`: its pair was picked over that list, and the shed refuses no request.
 #[tokio::test]
 async fn a_decode_call_over_no_decode_is_shed_under_an_unproven_list_too() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let journaled = journaled_at(&LeasePlace::Process, 0, 1);
-    // Take and open the lead on an empty store before registering the fleet to
-    // leave the list unproven.
-    journaled.0.lead_taken();
+    journaled.0.lead_taken(1, true);
     journaled.0.lead_opened(Instant::now());
     let mut bed = bed_over(journaled, Some(later_spec(1, &told)), true, (1, 8), []);
     let (store, objects) = (&bed.store, &bed.reads.objects);
@@ -181,7 +167,6 @@ fn file(store: &MemoryStore, id: u64, target: WorkerId, now: Instant) {
     assert_eq!(filed, Ok(()));
 }
 
-/// The call picks using current counts while retaining the original prefill in every target.
 #[tokio::test]
 async fn a_served_decode_call_answers_a_decode_pick_under_the_same_lease() {
     let (mut bed, told, prefill) = later_bed();
@@ -200,7 +185,6 @@ async fn a_served_decode_call_answers_a_decode_pick_under_the_same_lease() {
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
 }
 
-/// Reusing an earlier term's marked lease ID leaves the current term without a step-down signal.
 #[tokio::test]
 async fn a_decode_call_on_a_lease_at_an_earlier_terms_mark_says_no_word() {
     let (mut bed, _, _) = later_bed();
@@ -223,19 +207,17 @@ async fn a_decode_call_on_a_lease_at_an_earlier_terms_mark_says_no_word() {
     let answer = bed.ask(call(3, id)).await;
     assert_eq!(answer.term, 2);
     assert_eq!(sides_of(&answer), [(id, proto::Side::Decode, 0)]);
-    // Wait for the same decider's next answer before checking for a term signal.
+    // The same decider's next answer gives the absence of a term signal its meaning.
     let next = bed.ask(pair_frame(4, false)).await;
     assert_eq!(sides_of(&next)[0].0, 2 << 32 | 1);
     assert!(words.try_recv().is_err(), "a call mints no id");
 }
 
-/// A decode continuation counts wire exclusions and truncated hashes like the initial pair frame.
 #[tokio::test]
 async fn a_decode_calls_frame_counts_the_decodes_its_wires_take_and_its_cut_hashes() {
     let (mut bed, _, _) = later_bed();
     let (id, [chosen, _], _) = held(&mut bed).await;
     assert_eq!((bed.counts.undialed(), bed.counts.hashes_cut()), (0, 0));
-    // Both decodes lack the advertised wire, so the count must include both exclusions.
     let mut wired = constrained(call(1, id), 0b010, None);
     let facts = wired.facts.as_mut().expect("the case's frame has facts");
     facts.block_hashes = vec![1, 2];
@@ -246,8 +228,6 @@ async fn a_decode_calls_frame_counts_the_decodes_its_wires_take_and_its_cut_hash
     assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
 }
 
-/// The call leaves the original decode available to the gateway. A standalone
-/// frame is a new request.
 #[tokio::test]
 async fn a_decode_calls_shed_counts_no_refusal_and_a_lone_decode_frames_counts() {
     let shed = declined(proto::ShedReason::NoEndpoints, "wires");
@@ -257,7 +237,6 @@ async fn a_decode_calls_shed_counts_no_refusal_and_a_lone_decode_frames_counts()
     assert_eq!(outcome(&answer), &shed);
     assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
     assert!(sheds(&bed.store).is_empty(), "the call refused no request");
-    // The preset uses a single plan, so its decode phase can stand alone.
     let mut bed = leading([]);
     let lone = phased(frame(1, 1), proto::Phase::Decode);
     let answer = bed.ask(constrained(lone, 0b010, None)).await;
@@ -282,7 +261,6 @@ async fn a_decode_call_whose_pick_is_no_member_of_the_store_issues_nothing() {
     assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
 }
 
-/// As for a single request, the final fence and budget checks precede the no-member refusal.
 #[tokio::test]
 async fn a_decode_calls_pick_of_no_member_leaves_under_a_lost_term_or_a_spent_budget() {
     let ends = [
@@ -305,18 +283,14 @@ async fn a_decode_calls_pick_of_no_member_leaves_under_a_lost_term_or_a_spent_bu
     }
 }
 
-/// Lease changes injected between a decode call's first lease check and issue.
 #[derive(Clone, Copy, Debug)]
 enum Moved {
-    /// Release prefill and remove the lease.
     Ended,
-    /// Dispatch the original decode choice.
     Sent(Instant),
 }
 
 type Armed = Arc<Mutex<Option<(Weak<MemoryStore>, LeaseId, Moved)>>>;
 
-/// Changes the armed lease once, when the decode decision opens the filter's scope.
 #[derive(Debug)]
 struct Moves(Armed);
 
@@ -361,13 +335,11 @@ async fn a_lease_that_ends_under_a_decode_calls_decision_refuses_its_issue_by_na
     a_lease_moves_under_a_decode_call(false, false).await;
 }
 
-/// A pick whose row vanished triggers the same lease recheck as an issue.
 #[tokio::test]
 async fn a_lease_that_ends_under_a_decode_call_refuses_it_ahead_of_a_pick_of_no_member() {
     a_lease_moves_under_a_decode_call(true, false).await;
 }
 
-/// The dispatch wins whether the call's pick is still a member or its row has been removed.
 #[tokio::test]
 async fn a_decode_sent_under_a_decode_calls_decision_refuses_its_issue_as_one_that_stands() {
     for orphan in [false, true] {
@@ -375,9 +347,6 @@ async fn a_decode_sent_under_a_decode_calls_decision_refuses_its_issue_as_one_th
     }
 }
 
-/// The lease moves while the call's stages run ([`Moves`]): its prefill ends, or with `sent`
-/// a dispatch names its chosen decode. `orphan` removes the eventual pick's row while its
-/// object remains ([`row_taken_out`]).
 async fn a_lease_moves_under_a_decode_call(orphan: bool, sent: bool) {
     let armed = Armed::default();
     let cell = Arc::clone(&armed);
@@ -433,8 +402,6 @@ async fn a_lease_moves_under_a_decode_call(orphan: bool, sent: bool) {
     assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 0);
 }
 
-/// Under a decode-pairing plan, an unleased frame returns reasonless `Busy` and
-/// counts under pair sides.
 #[tokio::test]
 async fn a_decode_frame_that_names_no_lease_has_no_decision_and_is_counted() {
     let (mut bed, told, prefill) = later_bed();
@@ -448,16 +415,12 @@ async fn a_decode_frame_that_names_no_lease_has_no_decision_and_is_counted() {
     assert_eq!(told.lock().len(), heard);
 }
 
-/// Each record names the binding its frame's facts resolve to. Two bindings of one model each have
-/// their own prefill profile and share the decode profile. `asks` sets the first binding's matcher.
-/// `states(..., true)` supplies matching facts.
 async fn each_pairs_two_records_name_its_binding(
     asks: impl FnOnce(&mut PolicySpec),
     states: impl Fn(proto::DecideRequest, bool) -> proto::DecideRequest,
 ) {
     use crate::service::controller::Controller;
 
-    // Profile IDs in these tests are positions in the spec's sorted profile names.
     let [long, side, decodes] = [0_u16, 1, 2];
     let (mut bed, told, _) = later_bed();
     let catalog = Controller::served_catalog(StageRegistry::builtin());
@@ -518,7 +481,6 @@ async fn a_matched_pairs_two_records_name_the_binding_its_request_resolved_to() 
     each_pairs_two_records_name_its_binding(asks, sized).await;
 }
 
-/// The controller resolves tenant identity for both pair frames as it does for a single request.
 #[tokio::test]
 async fn a_pairs_two_records_name_the_binding_its_frames_tenant_resolved_to() {
     use proto::identity::Form;
@@ -538,8 +500,6 @@ async fn a_pairs_two_records_name_the_binding_its_frames_tenant_resolved_to() {
     each_pairs_two_records_name_its_binding(asks, called).await;
 }
 
-/// With no canary in either binding, decode uses its frame's matched profile, as in
-/// the gateway process.
 #[tokio::test]
 async fn a_matched_pairs_decode_call_runs_the_decode_profile_of_the_binding_its_frame_finds() {
     use crate::{document::spec::Bounds, service::controller::Controller};
@@ -599,7 +559,6 @@ async fn a_matched_pairs_decode_call_runs_the_decode_profile_of_the_binding_its_
     assert_eq!(kept, records);
 }
 
-/// The decode call keeps the pair's canary choice even when its frame supplies a different seed.
 #[tokio::test]
 async fn a_matched_pairs_canary_decides_both_calls_under_the_binding_its_frames_found() {
     use crate::{document::spec::Bounds, service::controller::Controller};
@@ -673,14 +632,11 @@ async fn a_matched_pairs_canary_decides_both_calls_under_the_binding_its_frames_
         assert_eq!(under, both.map(Some), "pair {pair}");
         took[usize::from(short)] += u32::from(taken);
     }
-    // Check that each binding exercised both outcomes of its canary draw.
     for canary in took {
         assert!((1..16).contains(&canary), "{took:?} of 16 pairs each");
     }
 }
 
-/// An `epd` request's initial frame and itemless decode call each resolve a
-/// binding from prompt size.
 #[tokio::test]
 async fn a_served_encode_request_finds_its_binding_by_the_facts_its_frames_state() {
     use super::super::encode::{frame_of, member_of, ENCODED, PUSHING};
@@ -869,8 +825,6 @@ async fn a_decode_call_that_outlasts_its_budget_gives_its_issue_back() {
     assert_eq!(told.lock()[heard..], issue);
 }
 
-/// After `Busy`, the gateway dispatches the original decode under the pair's unkeyed lease, so the
-/// call's key must hold no pin.
 #[tokio::test]
 async fn a_decode_call_cut_for_its_budget_takes_its_keys_claim_back() {
     let short = Duration::from_secs(1);
@@ -887,7 +841,6 @@ async fn a_decode_call_cut_for_its_budget_takes_its_keys_claim_back() {
     facts.session_key = Some(proto::Identity {
         form: Some(proto::identity::Form::Hash(9)),
     });
-    // Extract the session as decoded from the call. A frame naming a lease reads as decode phase.
     let key = {
         let request = checked(call.clone());
         let mut lists = wire::Lists::default();
@@ -932,8 +885,6 @@ async fn a_repeat_of_the_call_frees_the_lost_issue_and_issues_the_side_anew() {
     assert_eq!(asked_again(&bed), [0, 1]);
 }
 
-/// A repeat rolls back the lost issue before deciding. On a shed, the gateway
-/// dispatches the first pick.
 #[tokio::test]
 async fn a_repeat_that_sheds_leaves_the_side_chosen_for_the_first_picks_dispatch() {
     let (mut bed, told, prefill) = later_bed();
@@ -947,7 +898,6 @@ async fn a_repeat_that_sheds_leaves_the_side_chosen_for_the_first_picks_dispatch
     let repeat = again(constrained(call(1, id), 0, Some(0)));
     let answer = bed.ask(repeat).await;
     assert!(matches!(outcome(&answer), Outcome::Shed(_)), "{answer:?}");
-    // The equality checks both the original targets and dispatch deadline.
     assert_eq!(store.sides(GATEWAY, lease), filed);
     assert_eq!(booked(&bed, [prefill, chosen, other]), [2, 1, 0]);
     let abandoned = Some(ReleaseReason::Abandoned);
@@ -991,7 +941,6 @@ async fn a_repeat_on_a_dispatched_side_is_refused_as_standing() {
     assert_eq!(asked_again(&bed), [1, 0]);
 }
 
-/// A repeat call under the same gateway and request ID as a waiting single leaves its lease intact.
 #[tokio::test]
 async fn a_decode_frame_runs_no_search_by_its_ids_fingerprint() {
     let (mut bed, _, _) = later_bed();
@@ -1005,7 +954,6 @@ async fn a_decode_frame_runs_no_search_by_its_ids_fingerprint() {
     assert_eq!(asked_again(&bed), [1, 0]);
 }
 
-/// Drive a rollback directly once the decider releases ownership of the lease file.
 async fn taken_back_by_hand(store: &MemoryStore, lease: LeaseId) {
     let abandoned = ReleaseReason::Abandoned;
     settled(|| store.take_back_decode(GATEWAY, lease, abandoned)).await;
@@ -1029,7 +977,6 @@ fn issued_by_hand(bed: &Bed, frame: proto::DecideRequest) -> DecodeIssue {
     }
 }
 
-/// Reverting the decode issue preserves the prefill booking on the shared lease.
 #[tokio::test]
 async fn a_decode_calls_answer_its_stream_does_not_take_gives_its_issue_back() {
     let (mut bed, told, prefill) = later_bed();
@@ -1072,7 +1019,6 @@ fn queued(lease: LeaseId, beside: wire::Beside, at: Instant) -> wire::Leased {
     }
 }
 
-/// Giving up a decode answer defers rollback and notification to the decider that owns the file.
 #[tokio::test]
 async fn an_answer_given_up_beside_a_decider_at_work_is_left_to_that_decider() {
     let (mut bed, told, prefill) = later_bed();
@@ -1083,8 +1029,6 @@ async fn an_answer_given_up_beside_a_decider_at_work_is_left_to_that_decider() {
     let issue = issued_by_hand(&bed, call(1, id));
     let answer = queued(lease, wire::Beside::Issue(issue), bed.script.taken);
     let heard = told.lock().len();
-    // Hold the next decision at its first clock read: its decider is then at work
-    // at the lease's file.
     let (reached, held) = std_mpsc::sync_channel(1);
     let (go, word) = std_mpsc::sync_channel(1);
     let hold = Step::Hold { reached, go: word };
@@ -1108,15 +1052,16 @@ async fn an_answer_given_up_beside_a_decider_at_work_is_left_to_that_decider() {
     store.hand_back(hand);
 }
 
-/// The repeat restores the original decode choice when the model it names has no workers.
 #[tokio::test]
 async fn a_decode_call_is_decided_by_its_leases_decider_whatever_model_it_names() {
     let (mut bed, _, prefill) = later_bed_of(4);
     let (id, [chosen, other], _) = held(&mut bed).await;
-    let home = format!("decide-{}", bed.deciders.of(MODEL));
+    let lease_file = bed.store.file_of(LeaseId(id));
+    let home = format!("decide-{lease_file}");
+    let deciders = bed.store.decision_slots() as u64;
     let elsewhere = (0..64)
         .map(|index| format!("model-{index}"))
-        .find(|model| bed.deciders.of(model) != bed.deciders.of(MODEL))
+        .find(|model| fingerprint(model.as_bytes()) % deciders != lease_file as u64)
         .expect("some model of sixty-four has another decider");
     let answer = bed.ask(call(1, id)).await;
     assert_eq!(sides_of(&answer), [(id, proto::Side::Decode, 0)]);
@@ -1136,7 +1081,6 @@ async fn a_decode_call_is_decided_by_its_leases_decider_whatever_model_it_names(
     assert_eq!(booked(&bed, [prefill, chosen, other]), [2, 1, 0]);
 }
 
-/// The issue counter prevents an abandoned answer from rolling back a later issue of the same side.
 #[tokio::test]
 async fn an_answer_given_up_takes_back_its_own_issue_or_releases_its_lease_whole() {
     let (mut bed, told, prefill) = later_bed();
@@ -1159,7 +1103,6 @@ async fn an_answer_given_up_takes_back_its_own_issue_or_releases_its_lease_whole
     assert_eq!(issued.1, [2, 1, 1]);
     first.given_up(&store, &hand, late);
     assert_eq!(file(&bed), issued);
-    // The hand applies the rollback immediately or leaves it for the file's decider.
     repeat.given_up(&store, &hand, late);
     settled(|| file(&bed) == (filed, [2, 1, 0])).await;
     assert_eq!(told.lock().last(), Some(&(Side::Decode, other, Some(late))));
@@ -1169,8 +1112,6 @@ async fn an_answer_given_up_takes_back_its_own_issue_or_releases_its_lease_whole
     assert_eq!(file(&bed), (None, [1, 1, 0]));
 }
 
-/// A late decode call is refused as standing after its chosen side is released, with or
-/// without a retry flag.
 #[tokio::test]
 async fn a_give_up_that_names_a_chosen_side_ends_it() {
     let (mut bed, _, prefill) = later_bed();
@@ -1203,7 +1144,6 @@ async fn a_decode_call_behind_a_reload_to_no_pair_plan_is_no_single() {
     assert_eq!(booked(&bed, [prefill, chosen, other]), [2, 1, 0]);
 }
 
-/// The lease belongs to the original generation, so the new stage never saw its initial issue.
 #[tokio::test]
 async fn a_decode_issued_and_taken_back_behind_a_reload_is_told_to_no_engine() {
     let (mut bed, told, prefill) = later_bed();
@@ -1257,8 +1197,6 @@ async fn a_decode_issued_and_taken_back_behind_a_reload_is_told_to_the_stage_it_
     assert_eq!((issued, released), (other, other));
 }
 
-/// The first pair establishes the pin, and the deferred decode follows it. Under `Untold` no stage
-/// hears its issue or dispatch; under the default `Told` a stage hears both.
 #[tokio::test]
 async fn a_decode_calls_side_its_rule_keeps_is_issued_to_no_stage() {
     use crate::{
@@ -1296,8 +1234,6 @@ async fn a_decode_calls_side_its_rule_keeps_is_issued_to_no_stage() {
         sent(&bed, id, proto::Side::Prefill);
         let (state, decode) = decode_on_file(&bed, id);
         assert_eq!(state, LeaseState::Chosen, "{kept:?}");
-        // Count the first pair's events and, under `Told`, the pinned prefill's
-        // events from the second.
         let ahead = if kept == RulePlaced::Told { 6 } else { 4 };
         settled(|| told.lock().len() >= ahead).await;
         let heard = mem::take(&mut *told.lock());

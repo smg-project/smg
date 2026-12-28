@@ -20,8 +20,6 @@ fn dispatch_arguments_keep_an_object_and_make_an_empty_one_of_anything_else() {
 
 #[test]
 fn dispatch_arguments_merge_the_requests_hosted_tool_config_and_user_into_a_coerced_payload() {
-    // The reason for the coercion: a scalar payload under a hosted format
-    // still takes the caller-declared config and the request's user.
     let request = ResponsesRequest {
         tools: Some(vec![responses::ResponseTool::WebSearchPreview(
             responses::WebSearchPreviewTool {

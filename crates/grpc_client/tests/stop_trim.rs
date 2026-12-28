@@ -1,7 +1,3 @@
-//! A request's `no_stop_trim` (keep the matched stop string in the output)
-//! reaches every engine's own field for it, on the plain and on the chat path,
-//! and stays unset when the request does not ask.
-
 use openai_protocol::{chat::ChatCompletionRequest, generate::GenerateRequest};
 use smg_grpc_client::{
     sglang_scheduler::{SglangGenerateRequestOptions, SglangSchedulerClient},

@@ -1,10 +1,6 @@
-//! What the decode of an output with logprobs, the decode of a step of plain
-//! outputs on every wire and the encode of an add-request allocate, pinned at
-//! today's counts, so the next change that adds a copy fails a test rather
-//! than moving a bench inside its noise. A separate executable, so it can
-//! declare the counting allocator the pin needs. The counted modes that read
-//! the instructions of the same decodes and encodes stand in
-//! `instruction_counts`, an executable without it.
+//! Pins the allocations of the decode of an output with logprobs, the decode of a step of plain
+//! outputs on every wire and the encode of an add-request, so a change that adds a copy fails a
+//! test.
 
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 #![expect(
@@ -31,21 +27,14 @@ use engine_zmq_client::protocol::{
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = calls();
     let out = work();
     (out, calls() - before)
 }
 
-/// Decoding one output whose logprobs ride inline: the outputs vector, the
-/// token ids, the boxed logprobs payload, the three arrays' shape vectors,
-/// the three decoded columns, the positions and the entries. The request id
-/// is a view of the frame, as are the arrays' raw views, and the arrays'
-/// dtypes are borrowed spellings, so none of those allocates (the frame's
-/// shared header is made by the first decode of a frame, here the warm one).
-/// The three field names a failed decode would name are formatted on the
-/// error path alone. Before the view, the request id was one more (thirteen).
+/// One output with inline logprobs allocates the outputs vector, the batch, token ids, the boxed
+/// logprobs payload, three shape vectors, three decoded columns, positions and entries.
 #[test]
 fn decoding_one_output_with_inline_logprobs_allocates_this_much() {
     let frames = one_token_five_candidates();
@@ -59,19 +48,12 @@ fn decoding_one_output_with_inline_logprobs_allocates_this_much() {
     assert_eq!(allocations, 12, "allocation calls per decode");
 }
 
-/// One warm decode, then the counted one: the batch and the allocation calls
-/// of one step's decode on wire `P`.
 fn decode_allocations<P: EngineProtocol>(frames: &[Bytes], layout: &P::Layout) -> (usize, usize) {
     P::decode_batch(frames, layout).expect("decode");
     let (decoded, allocations) = allocations_during(|| P::decode_batch(frames, layout));
     (decoded.expect("decode").outputs.len(), allocations)
 }
 
-/// Decoding a step of plain outputs allocates one block per output (its
-/// token ids) and two per step (the outputs vector and the batch): the
-/// request id of every output is a view of the message's frame, not a string
-/// of its own. One output reads three; thirty-two read thirty-four. Before
-/// the view, every output's id was one allocation more (four and sixty-six).
 #[test]
 fn decoding_a_step_of_plain_outputs_allocates_one_block_per_output() {
     let mut rows = Vec::new();
@@ -93,12 +75,6 @@ fn decoding_a_step_of_plain_outputs_allocates_one_block_per_output() {
     }
 }
 
-/// The slim batches of the other two wires carry their request ids as a
-/// column: a step of thirty-two plain outputs decodes its ids as views of the
-/// frame too, so the column's vector is the one block the ids cost; the rest
-/// is the batch's other columns (one vector each, a token vector per output).
-/// Before the view, every id was one allocation more (thirty-two more per
-/// step).
 #[test]
 fn decoding_a_slim_step_of_plain_outputs_allocates_no_string_per_id() {
     let outputs = 32;
@@ -116,10 +92,6 @@ fn decoding_a_slim_step_of_plain_outputs_allocates_no_string_per_id() {
     );
 }
 
-/// A slim step whose thirty-two outputs all finish costs each wire the finish
-/// reasons' strings on top of the plain step, and nothing for the finished
-/// list: its ids are the outputs' own, shared. Before, every finish copied
-/// its id once more (thirty-two more per step).
 #[test]
 fn decoding_a_slim_step_of_finished_outputs_copies_no_id() {
     let outputs = 32;
@@ -137,8 +109,6 @@ fn decoding_a_slim_step_of_finished_outputs_copies_no_id() {
     );
 }
 
-/// The allocation calls of one slim step's decode on each wire, the output
-/// count checked on both.
 fn slim_decode_allocations(outputs: usize, reason: &str) -> (usize, usize) {
     let (sglang, tokenspeed) = slim_steps(outputs, reason);
     let (decoded, sglang_allocations) =
@@ -150,24 +120,12 @@ fn slim_decode_allocations(outputs: usize, reason: &str) -> (usize, usize) {
     (sglang_allocations, tokenspeed_allocations)
 }
 
-/// What a slim step of thirty-two plain outputs costs on each wire with the
-/// ids as frame views: a token vector per output, one vector per filled
-/// column (ten on the first wire, eight on the second) and three blocks of
-/// the step's own. Before the view every id was one more (seventy-seven and
-/// seventy-five).
 const SGLANG_SLIM_STEP_ALLOCATIONS: usize = 45;
 const TOKENSPEED_SLIM_STEP_ALLOCATIONS: usize = 43;
 
-/// The same step with every output finished: the plain step plus one string
-/// per finish reason and the finished list's one vector (45 + 32 + 1 and
-/// 43 + 32 + 1). Before the shared ids, every finish copied its id into the
-/// finished list once more and the list grew by doubling to thirty-two
-/// (thirty-two and three calls more on each wire).
 const SGLANG_SLIM_FINISHED_STEP_ALLOCATIONS: usize = 78;
 const TOKENSPEED_SLIM_FINISHED_STEP_ALLOCATIONS: usize = 76;
 
-/// One warm encode, then the counted one: the payload, the allocation calls
-/// and the bytes requested by one add-request encode on wire `P`.
 fn encode_allocations<P: EngineProtocol>(
     request: &P::Request,
     layout: &P::Layout,
@@ -184,12 +142,6 @@ fn encode_allocations<P: EngineProtocol>(
     (payload, allocations, bytes)
 }
 
-/// Encoding one add-request of 8,192 token ids allocates its payload buffer
-/// once on every wire: the buffer is sized from the prompt before the write.
-/// A buffer grown from empty costs one allocation per doubling instead
-/// (twelve for this prompt) and asks the allocator for a third more bytes
-/// than the payload. The bytes on the wire are the request's plain msgpack
-/// encoding either way.
 #[test]
 fn encoding_an_add_request_allocates_once_on_every_wire() {
     let mut rows = Vec::new();
@@ -201,7 +153,10 @@ fn encoding_an_add_request_allocates_once_on_every_wire() {
 
     let request = sglang_add();
     for tensor_aux_frames in [true, false] {
-        let layout = SglangLayout { tensor_aux_frames };
+        let layout = SglangLayout {
+            tensor_aux_frames,
+            ..SglangLayout::default()
+        };
         let (payload, allocations, bytes) = encode_allocations::<SglangProtocol>(&request, &layout);
         assert_eq!(payload, rmp_serde::to_vec_named(&request).expect("encode"));
         let wire = if tensor_aux_frames {

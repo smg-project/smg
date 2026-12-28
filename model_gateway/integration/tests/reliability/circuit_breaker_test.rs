@@ -1,7 +1,3 @@
-//! Circuit breaker integration tests
-//!
-//! Tests for circuit breaker behavior: opening, half-open state, recovery, and isolation.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -17,12 +13,8 @@ use crate::common::{AppTestContext, TestRouterConfig, TestWorkerConfig};
 mod circuit_breaker_tests {
     use super::*;
 
-    /// One worker that fails every request, a breaker that trips at three failures and stays
-    /// open longer than the test runs, and one attempt per request, so that the sequence a
-    /// client sees is the breaker's own: the first three answers are the worker's 500, every
-    /// one after them the open breaker's 503, and the worker is never asked again. With the
-    /// default retries every request would retry its 500 and then the 503, and end as 503, so
-    /// the 500 the breaker counts would never reach the client.
+    /// One attempt per request so the client sees the breaker's own sequence: three worker 500s,
+    /// then the open breaker's 503; default retries would turn every answer into a 503.
     #[tokio::test]
     async fn test_circuit_breaker_opens_after_failures() {
         const THRESHOLD: u32 = 3;
@@ -86,7 +78,6 @@ mod circuit_breaker_tests {
         ctx.shutdown().await;
     }
 
-    /// Test circuit breaker with disabled flag
     #[tokio::test]
     async fn test_circuit_breaker_disabled() {
         let mut config = RouterConfig::builder()
@@ -113,7 +104,6 @@ mod circuit_breaker_tests {
 
         let app = ctx.create_app();
 
-        // With circuit breaker disabled, should always see 500 (never 503)
         for _ in 0..5 {
             let payload = json!({
                 "text": "Test disabled CB",
@@ -128,7 +118,6 @@ mod circuit_breaker_tests {
                 .unwrap();
 
             let resp = app.clone().oneshot(req).await.unwrap();
-            // With CB disabled, we expect 500 errors (not 503 from CB)
             assert_eq!(
                 resp.status(),
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -138,7 +127,6 @@ mod circuit_breaker_tests {
         ctx.shutdown().await;
     }
 
-    /// Test circuit breaker per-worker isolation
     #[tokio::test]
     async fn test_circuit_breaker_per_worker_isolation() {
         let config = TestRouterConfig::round_robin_with_circuit_breaker(
@@ -162,8 +150,6 @@ mod circuit_breaker_tests {
 
         let app = ctx.create_app();
 
-        // Send enough requests to trigger CB on the failing worker
-        // The healthy worker should continue to serve requests
         let mut success_count = 0;
         for _ in 0..20 {
             let payload = json!({
@@ -184,8 +170,6 @@ mod circuit_breaker_tests {
             }
         }
 
-        // After CB opens on failing worker, healthy worker should handle all requests
-        // We should see at least some successes
         assert!(
             success_count > 0,
             "Should have some successful requests from healthy worker"
@@ -194,7 +178,6 @@ mod circuit_breaker_tests {
         ctx.shutdown().await;
     }
 
-    /// Test circuit breaker with retries enabled
     #[tokio::test]
     async fn test_circuit_breaker_with_retries() {
         let mut config = RouterConfig::builder()
@@ -234,7 +217,6 @@ mod circuit_breaker_tests {
 
         let app = ctx.create_app();
 
-        // With retries, requests should succeed by retrying on healthy worker
         let payload = json!({
             "text": "Test with retries",
             "stream": false

@@ -1,72 +1,5 @@
-//! Consul worker discovery: the instances of one Consul service whose health
-//! checks all pass.
-//!
-//! The provider asks Consul's health API for them,
-//! `GET /v1/health/service/<service>?passing=true`, as a blocking query:
-//! Consul holds the request until the service's instances or their checks
-//! change, or for up to [`WAIT`], then answers with its full current list and
-//! an `X-Consul-Index` the next request waits past. A change is applied as
-//! soon as Consul reports it. The check interval reconciles the last good list
-//! again in between, retrying what an earlier pass left undone, such as an
-//! engine that was not yet listening when its instance first passed; it never
-//! interrupts a query in flight.
-//!
-//! An index that goes backwards (a Consul restored or rebuilt) is read afresh
-//! from index 0, and an index of 0 is waited past as 1, as Consul's
-//! documentation advises. A query that fails is retried after a delay that
-//! doubles up to [`RETRY_MAX`], from index 0 again so a restarted Consul is
-//! read at once, and leaves the last good list in place. Requests start at
-//! most once every [`MIN_GAP`], however fast the index moves.
-//!
-//! A worker listens at its service's address, or its node's when the service
-//! registers none, on the service's port. Its id is the datacenter, the node
-//! and the service ID, since a service ID is unique only on its node. The
-//! instance's service metadata configures it:
-//!
-//! | `Service.Meta` key | Setting |
-//! |---|---|
-//! | `smg_worker_type` | `regular`, `encode`, `prefill` or `decode`; required in disaggregated routing, `regular` otherwise |
-//! | `smg_bootstrap_port` | the bootstrap port of an encode or prefill worker |
-//! | `smg_model_id` | the model id, instead of the one the worker reports |
-//! | `smg_kv_connector`, `smg_kv_role`, `smg_kv_engine_id` | the KV-transfer settings |
-//!
-//! An empty value counts as unset. Any other `smg_` key is refused, so a
-//! misspelled one is seen rather than ignored; keys without the prefix are
-//! other tools' and ignored. Changing an instance's metadata updates its
-//! worker in place.
-//!
-//! Each instance stands or falls alone: one that cannot be a worker here (no
-//! address or port, metadata that does not parse or does not fit the routing
-//! mode) is left out and the rest of the answer applies. An address two
-//! instances claim stays with the one registered first (the lower
-//! `CreateIndex`), since only one server listens there, and is left out for
-//! the other. What an answer leaves out is counted on
-//! `smg_discovery_skipped_total` and logged when it first appears. A query
-//! that fails, or an answer that does not parse, applies nothing.
-//!
-//! Consul leaves out of an answer whatever the ACL token cannot read. An
-//! answer it marks as filtered (`X-Consul-Results-Filtered-By-ACLs`) is
-//! rejected rather than applied, since instances it holds are missing from
-//! it. One it does not mark is applied as it stands: a token that cannot read
-//! the service at all gets an empty answer, like a service with no instances.
-//! An empty answer from a Consul that denies by default, to a host with no
-//! token, is the likeliest case, and is warned about while it lasts; it is
-//! still applied, because the agent's default token may be what reads the
-//! service. The token needs `service:read` on the service and `node:read` on
-//! its nodes.
-//!
-//! Configuration follows Consul's own clients. The address is
-//! `--consul-address`, else `CONSUL_HTTP_ADDR`, else `127.0.0.1:8500`. It is
-//! spoken to over HTTP unless it names `https`, or `CONSUL_HTTP_SSL` is true:
-//! once that asks for TLS, an address that names `http` is spoken to over
-//! HTTPS too, as Consul's clients never fall back to plaintext.
-//! The token is read from the file `CONSUL_HTTP_TOKEN_FILE` names, else
-//! `CONSUL_HTTP_TOKEN`, and never taken as a flag. Over HTTPS, `CONSUL_CACERT`
-//! adds a CA bundle and `CONSUL_CLIENT_CERT` with `CONSUL_CLIENT_KEY` a client
-//! certificate. Settings this provider does not implement (`CONSUL_HTTP_AUTH`,
-//! `CONSUL_CAPATH`, `CONSUL_TLS_SERVER_NAME`, `CONSUL_NAMESPACE`,
-//! `CONSUL_PARTITION`, and `CONSUL_HTTP_SSL_VERIFY=false`) refuse to start
-//! rather than be ignored.
+//! Consul worker discovery by blocking health queries; an answer marked filtered by ACLs is
+//! rejected, an unmarked one is applied as it stands, even if empty.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -96,34 +29,25 @@ use super::{
     snapshot::{LastGood, Skip, SkipLog, SnapshotError},
 };
 
-/// How long Consul may hold a blocking query before answering anyway.
 const WAIT: Duration = Duration::from_secs(300);
 
 /// How long a request may take beyond the time Consul may hold it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The least time between the starts of two requests.
 const MIN_GAP: Duration = Duration::from_secs(1);
 
-/// The delay before the first retry of a failed query, which doubles with
-/// each failure in a row up to [`RETRY_MAX`].
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
-/// Consul's address when neither the flag nor `CONSUL_HTTP_ADDR` gives one.
-/// It names no scheme, so `CONSUL_HTTP_SSL` decides it, as it does for
-/// Consul's clients.
+/// It names no scheme, so `CONSUL_HTTP_SSL` decides it, as for Consul's clients.
 const DEFAULT_ADDRESS: &str = "127.0.0.1:8500";
 
-/// The prefix of the service metadata keys this provider reads.
 const METADATA_PREFIX: &str = "smg_";
 
-/// How much of an error answer's body an error repeats.
 const BODY_EXCERPT: usize = 200;
 
-/// Consul's environment variables whose meaning this provider does not
-/// implement: each would change what is read or how it is trusted, so one
-/// that is set refuses to start rather than be ignored.
+/// Consul environment variables this provider does not implement. Each would change what is
+/// read or how it is trusted, so one that is set refuses to start rather than be ignored.
 const UNSUPPORTED_ENV: [(&str, &str); 5] = [
     (
         "CONSUL_HTTP_AUTH",
@@ -149,23 +73,19 @@ const UNSUPPORTED_ENV: [(&str, &str); 5] = [
     ),
 ];
 
-/// Consul discovery as the running host needs it.
+/// Consul discovery's settings, resolved against the process environment.
 #[derive(Debug, Clone)]
 pub struct ConsulProviderConfig {
-    /// The service's health endpoint, `<address>/v1/health/service/<service>`.
     url: Url,
     service: String,
     datacenter: Option<String>,
     token: Option<Token>,
     tls: Tls,
     roles: Roles,
-    /// Interval between reconciles of the last good list.
     pub check_interval: Duration,
-    /// How long Consul may hold a query: [`WAIT`], shorter in tests.
     wait: Duration,
 }
 
-/// An ACL token, kept out of `Debug` output and errors.
 #[derive(Clone)]
 struct Token(String);
 
@@ -175,7 +95,6 @@ impl fmt::Debug for Token {
     }
 }
 
-/// What an HTTPS connection to Consul trusts and presents, as PEM.
 #[derive(Clone, Default)]
 struct Tls {
     ca_bundle: Option<Vec<u8>>,
@@ -193,9 +112,7 @@ impl fmt::Debug for Tls {
 }
 
 impl ConsulProviderConfig {
-    /// Resolve the configuration with the process environment. A mode with no
-    /// worker pools to fill is refused, as is a setting this provider cannot
-    /// honor.
+    /// Resolves `config` against the process environment, refusing a setting it cannot honour.
     pub fn new(
         config: &ConsulDiscoveryConfig,
         roles: Option<Roles>,
@@ -203,7 +120,6 @@ impl ConsulProviderConfig {
         Self::with_env(config, roles, |name| std::env::var(name).ok())
     }
 
-    /// [`Self::new`] with `env` as the environment.
     fn with_env(
         config: &ConsulDiscoveryConfig,
         roles: Option<Roles>,
@@ -249,7 +165,6 @@ impl ConsulProviderConfig {
             (None, Some(address)) => (address, "CONSUL_HTTP_ADDR"),
             (None, None) => (DEFAULT_ADDRESS.to_string(), "the default Consul address"),
         };
-        // An address with credentials is refused, and never repeated.
         let shown = if address.contains('@') {
             "(an address with credentials)".to_string()
         } else {
@@ -347,7 +262,6 @@ impl ConsulProviderConfig {
         )
     }
 
-    /// The HTTP client of every query.
     fn client(&self) -> Result<reqwest::Client, String> {
         let https = self.url.scheme() == "https";
         let ca_certificates = match &self.tls.ca_bundle {
@@ -388,8 +302,7 @@ impl ConsulProviderConfig {
         build_client(make_builder, https, "Consul discovery client")
     }
 
-    /// The health query of the service past `index`, which blocks unless it
-    /// is 0.
+    /// The query blocks unless `index` is 0.
     fn request(&self, client: &reqwest::Client, index: u64) -> reqwest::RequestBuilder {
         let mut url = self.url.clone();
         {
@@ -417,7 +330,6 @@ impl ConsulProviderConfig {
         }
     }
 
-    /// The service and its address, as logs name them.
     fn describe(&self) -> String {
         let mut address = self.url.clone();
         address.set_path("");
@@ -425,9 +337,6 @@ impl ConsulProviderConfig {
     }
 }
 
-/// An address as Consul's clients read it: a URL, or a `host:port` that HTTP
-/// is spoken to. With `https`, HTTPS is spoken to an `http` URL too, on the
-/// port it names. It names no path, query or credentials.
 fn parse_address(address: &str, https: bool) -> Result<Url, String> {
     if address.starts_with("unix://") {
         return Err("A Unix socket address is not supported; give an http or https URL".into());
@@ -464,8 +373,7 @@ fn parse_address(address: &str, https: bool) -> Result<Url, String> {
     Ok(url)
 }
 
-/// A boolean as Go's `strconv.ParseBool` reads one, which is how Consul's
-/// clients read their flags.
+/// A boolean as Go's `strconv.ParseBool` reads one, which is how Consul's clients read their flags.
 fn parse_bool(value: &str) -> Option<bool> {
     match value {
         "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
@@ -474,23 +382,14 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Consul's answer, and the workers it holds.
-// ---------------------------------------------------------------------------
-
-/// One answer of the health endpoint.
 #[derive(Debug)]
 struct Answer {
-    /// `X-Consul-Index`: the next query waits for a change past it.
     index: u64,
     entries: Vec<Entry>,
-    /// Consul left out what the token cannot read, and said so.
     filtered: bool,
-    /// Consul denies by default whatever no token allows.
     default_deny: bool,
 }
 
-/// An instance of the service: its node, and the service as registered there.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Entry {
@@ -534,7 +433,6 @@ impl Entry {
         )
     }
 
-    /// The worker this instance is, or why it cannot be one in `roles`.
     fn worker(&self, roles: Roles) -> Result<DiscoveredWorker, String> {
         let host = [&self.service.address, &self.node.address]
             .into_iter()
@@ -582,8 +480,7 @@ impl Entry {
             kv_connector: meta.kv_connector,
             kv_role: meta.kv_role,
             kv_engine_id: meta.kv_engine_id,
-            // Instance metadata carries no pairing protocol: only the one an
-            // engine reports about itself applies.
+            // Instance metadata carries no pairing protocol; only the engine's own applies.
             pairing_protocol: None,
             transport_tag: None,
             expected_pool_tls_digest: None,
@@ -592,7 +489,8 @@ impl Entry {
     }
 }
 
-/// The worker settings in an instance's `smg_` metadata.
+/// An empty value is unset; an unknown `smg_` key is refused so a misspelled one is seen, keys
+/// without the prefix are ignored.
 #[derive(Debug, Default)]
 struct Metadata {
     worker_type: Option<WorkerType>,
@@ -648,18 +546,14 @@ impl Metadata {
     }
 }
 
-/// What an answer applies: the workers to publish, and what it left out.
 #[derive(Debug, Default)]
 struct Outcome {
     workers: Vec<DiscoveredWorker>,
     skipped: Vec<Skip>,
 }
 
-/// The workers of an answer, or why the answer is not applied.
-///
-/// One instance that cannot be a worker is left out alone. An address two
-/// instances claim stays with the one registered first (the lower
-/// `CreateIndex`, then the lower id), and is left out for the others.
+/// An address two instances claim stays with the one registered first (lower `CreateIndex`, then
+/// lower id); the others are left out.
 fn read(answer: Answer, config: &ConsulProviderConfig) -> Result<Outcome, ConsulError> {
     if answer.filtered {
         return Err(ConsulError::Invalid {
@@ -682,8 +576,8 @@ fn read(answer: Answer, config: &ConsulProviderConfig) -> Result<Outcome, Consul
         }
     }
 
-    // Two instances at one address: only one server listens there, most
-    // likely the one registered first.
+    // Two instances at one address: only one server listens there, most likely the first
+    // registered.
     let mut holders: HashMap<EndpointKey, (u64, String)> = HashMap::new();
     for (created, worker) in &placed {
         let claim = (*created, worker.discovery_id.clone());
@@ -715,13 +609,10 @@ fn read(answer: Answer, config: &ConsulProviderConfig) -> Result<Outcome, Consul
     Ok(Outcome { workers, skipped })
 }
 
-/// Why an answer produced no snapshot.
 #[derive(Debug, thiserror::Error)]
 enum ConsulError {
-    /// The query failed, timed out or was refused.
     #[error("Consul query failed: {reason}")]
     Unreadable { reason: String },
-    /// Consul answered, but with what cannot be applied.
     #[error("Consul answer rejected: {reason}")]
     Invalid { reason: String },
 }
@@ -735,7 +626,6 @@ impl SnapshotError for ConsulError {
     }
 }
 
-/// An error with the causes `reqwest` keeps behind its top-level message.
 fn describe(error: &reqwest::Error) -> String {
     let mut description = error.to_string();
     let mut source = std::error::Error::source(error);
@@ -747,7 +637,6 @@ fn describe(error: &reqwest::Error) -> String {
     description
 }
 
-/// Send one query and read its answer.
 async fn query(request: reqwest::RequestBuilder) -> Result<Answer, ConsulError> {
     let unreadable = |reason: String| ConsulError::Unreadable { reason };
     let response = request
@@ -786,10 +675,7 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
-/// The index the next query waits past, after one answered at `answered`
-/// when the last waited past `last`. 0 would not block, so it counts as 1,
-/// before anything else: a Consul that keeps answering 0 is then waited on,
-/// not read afresh every time. One that went backwards is read afresh from 0.
+/// 0 would not block, so it counts as 1 first; an index that went backwards is read afresh from 0.
 fn next_index(last: u64, answered: u64) -> u64 {
     let answered = answered.max(1);
     if answered < last {
@@ -799,12 +685,6 @@ fn next_index(last: u64, answered: u64) -> u64 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The provider's loop.
-// ---------------------------------------------------------------------------
-
-/// Query Consul continuously, applying each answer as it comes, and reconcile
-/// the last good list on every answer and every tick.
 pub(super) fn start_consul_discovery(
     config: ConsulProviderConfig,
     host: Arc<dyn DiscoveryHost>,
@@ -833,7 +713,6 @@ pub(super) fn start_consul_discovery(
 
 type Query = Pin<Box<dyn Future<Output = Result<Answer, ConsulError>> + Send>>;
 
-/// The provider's loop and its state.
 struct ConsulDiscovery {
     config: ConsulProviderConfig,
     host: Arc<dyn DiscoveryHost>,
@@ -842,12 +721,8 @@ struct ConsulDiscovery {
     skipped: SkipLog,
     /// The index the next query waits past; 0 reads at once.
     index: u64,
-    /// The delay before the next retry, should the next query fail too.
     retry: Duration,
-    /// When the query in flight starts, or started.
     query_starts: time::Instant,
-    /// Whether the empty answers of a default-deny Consul to no token, which
-    /// may be hiding the instances, have been warned about.
     warned_tokenless: bool,
 }
 
@@ -902,8 +777,6 @@ impl ConsulDiscovery {
         })
     }
 
-    /// Take an answer into the last good list, and say how long to wait
-    /// before the next query.
     fn take(&mut self, answer: Result<Answer, ConsulError>) -> Duration {
         let read = answer.and_then(|answer| {
             let index = answer.index;
@@ -937,9 +810,8 @@ impl ConsulDiscovery {
                 (self.query_starts + MIN_GAP).saturating_duration_since(time::Instant::now())
             }
             Err(error) => {
-                // Read afresh next time: a Consul that restarted may answer
-                // with a lower index, which a query past the old one would
-                // wait out in full before seeing.
+                // Read afresh next time: a restarted Consul may answer with a lower index, which
+                // a query past the old one would wait out in full.
                 self.index = 0;
                 let delay = self.retry;
                 self.retry = (self.retry * 2).min(RETRY_MAX);

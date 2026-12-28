@@ -1,7 +1,3 @@
-//! Later turns reuse folded chat messages and fold only newly appended items. Reprocessing the
-//! whole input would copy every image's base64 text again. A separate binary uses the gateway's
-//! allocator to count bytes on the request thread.
-
 #![cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -31,23 +27,18 @@ smg::stock_allocator!();
 
 const MODEL: &str = "responses-tool-loop-pins-model";
 
-/// Base64 characters per image.
 const IMAGE_TEXT: usize = 1 << 20;
 const IMAGES: usize = 4;
 
 const TOOL_CALL: &str = r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"Rust release notes"}}</tool_call>"#;
 
-/// Markers keep image text out of the rendered prompt.
 const CHAT_TEMPLATE: &str = "{% for message in messages %}{% if message['content'] is string %}{{ message['content'] }}{% elif message['content'] %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }}{% else %}<image>{% endif %}{% endfor %}{% endif %}\n{% endfor %}";
 
-/// Mean byte limit per later turn with four images. The margin is under a third of one image's
-/// base64 text, so one extra copy per turn would exceed it.
+/// Its margin stays under a third of `IMAGE_TEXT`, so one extra copy of an image per turn fails.
 const PIN: u64 = 5_898_240;
 
-/// Byte limit for the whole text-only turn, averaged as for `PIN`.
 const TEXT_PIN: u64 = 458_752;
 
-/// Returns bytes allocated on this thread during the request and the hosted tool's call count.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -169,7 +160,6 @@ async fn loop_of(tool_results: usize, images: bool) -> (u64, usize) {
     (allocated, calls)
 }
 
-/// Estimate bytes per later turn from the difference between six turns and two.
 async fn a_later_turn(images: bool) -> (u64, u64, u64) {
     // What the process sets up once is paid by a loop that is not counted.
     loop_of(1, images).await;
@@ -193,7 +183,6 @@ async fn a_turn_of_the_tool_loop_copies_no_image_text_of_an_earlier_turn() {
     );
 }
 
-/// For text reuse, see `a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone`.
 #[tokio::test]
 async fn a_turn_of_a_tool_loop_without_an_image_allocates_under_its_pin() {
     let (a_turn, short, long) = a_later_turn(false).await;

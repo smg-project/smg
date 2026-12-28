@@ -1,0 +1,58 @@
+shows: While its controller is killed a gateway places every request itself and counts each under no-session, and once the restarted controller counts its gateway again the controller decides every request.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # Wait past the 5 ms default so a busy machine does not fall back to the
+  # gateway's own engine.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: before, count: 4 }
+  - kill: lead
+  - send: { as: alone, count: 4 }
+  - restart: lead
+  # A restarted controller answers Busy until its worker list is proven, five
+  # seconds behind the last change of a worker's status, and no series says
+  # so. It states its count of gateways ten seconds behind its take, which is
+  # later: the script waits for that count.
+  - until:
+      metric: { of: lead, name: smg_policy_hosts, is: 1 }
+      within_ms: 40000
+  - send: { as: back, count: 4 }
+
+expect:
+  - answers:
+      of: before
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - answers:
+      of: alone
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - answers:
+      of: back
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - received: { a: 6, b: 6 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 8
+  - metric:
+      name: smg_policy_placed_without_controller_total
+      labels: { reason: no-session }
+      is: 4
+  # The restarted controller counts from nothing: these are the asks of `back`.
+  - metric:
+      of: lead
+      name: smg_grand_central_decide_seconds_count
+      labels: { outcome: decision }
+      is: 4

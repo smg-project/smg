@@ -1,8 +1,3 @@
-//! For `pd-pair` and `epd`, each call matches its own request. A later decode may switch
-//! bindings. On a miss after prefill, it uses the model's first pair binding, if any.
-//! For a held pair, pass its canary verdict to avoid a second draw. Use the later binding's
-//! own decode profile unless the pair took a canary and this binding's canary specifies one.
-
 use super::*;
 #[cfg(feature = "in-process")]
 use crate::engine::framework::FollowsBy;
@@ -21,7 +16,6 @@ const PAIRS_BY_SIZE: &str = r#"
     {"match":{"model":"chat-*"},
      "plan":"pd-pair","profile":{"prefill":"second","decode":"third"}}"#;
 
-/// `rows` routable rows of one pair class.
 fn side(rows: u32) -> Vec<Candidate> {
     let row = |position| Candidate {
         position,
@@ -45,7 +39,6 @@ fn sized(model: &str, tokens: u32) -> RequestFacts<'_> {
     }
 }
 
-/// All prefill and decode combinations are compatible here.
 fn paired(engine: &Engine, facts: &RequestFacts<'_>) -> Decision {
     let (prefills, decodes) = (side(3), side(3));
     let pools = PairPools {
@@ -64,9 +57,8 @@ fn paired(engine: &Engine, facts: &RequestFacts<'_>) -> Decision {
     )
 }
 
-/// Reuse scratch across calls as a host thread does. A decision without a binding must clear
-/// the previous position. `sides_shadowed` must agree with `shadow_found` on whether a position
-/// was kept. The result gives that position and whether the shadows are per side.
+/// Reuse scratch across calls as a host thread does. A decision without a binding must clear the
+/// previous position.
 #[cfg(feature = "in-process")]
 fn kept_word(
     engine: &Engine,
@@ -85,7 +77,7 @@ fn kept_word(
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
     let facts = sized("m", tokens);
     let _decided = if again {
-        let held = prefills[0].id;
+        let held = (prefills[0].id, prefills[0].position);
         engine.decide_decode(&facts, &pool, pools, held, None, &cx, scratch)
     } else {
         engine.decide_pair(&facts, &pool, pools, &cx, &cx, scratch)
@@ -95,7 +87,6 @@ fn kept_word(
     word.map(|(at, rows)| (at, rows == ShadowRows::Sides))
 }
 
-/// A pair pick traces the prefill profile. A later decode pick traces the decode profile.
 #[test]
 fn a_pairs_first_decision_runs_under_the_binding_its_request_takes() {
     let engine = engine_of(PAIRS_BY_SIZE);
@@ -131,19 +122,19 @@ fn a_decode_decided_again_runs_the_one_decode_profile_whatever_its_call_states()
         let decided = engine.decide_pair(&facts, &pool, pools(), &cx, &cx, &mut scratch);
         let pick = decided.pick().expect("a pair");
         assert_eq!(pick.trace.profile, prefill, "{first} token ids");
-        let held = pick.targets.first().expect("a target").id;
+        let first_target = pick.targets.first().expect("a target");
+        let held = (first_target.id, first_target.position);
 
         let facts = sized("chat-1", again);
         let called = engine.decide_decode(&facts, &pool, pools(), held, None, &cx, &mut scratch);
         let pick = called.pick().expect("a decode");
         assert_eq!(pick.trace.profile, 2, "{first} then {again} token ids");
         let target = pick.targets.first().expect("a target");
-        assert_eq!(target.id, held, "{first} then {again} token ids");
+        assert_eq!(target.id, held.0, "{first} then {again} token ids");
         assert!(target.pair.is_some(), "{first} then {again} token ids");
     }
 }
 
-/// These requests lack `x-canary`, so the short prompts miss the header canary.
 const CANARY_BY_SIZE: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
      "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
@@ -152,7 +143,6 @@ const CANARY_BY_SIZE: &str = r#"
      "plan":"pd-pair","profile":{"prefill":"second","decode":"second"},
      "canary":{"profile":{"decode":"third"},"header":{"name":"x-canary"}}}"#;
 
-/// Same split as `CANARY_BY_SIZE`, with short prompts matched first.
 const CANARY_BEHIND: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"max":4095}},
      "plan":"pd-pair","profile":{"prefill":"second","decode":"second"},
@@ -177,7 +167,6 @@ fn canaried(bindings: &str) -> Engine {
     engine.expect("the document validates")
 }
 
-/// Within each fixture the effective canary decode profile is the same under either binding.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_held_pairs_later_decode_follows_its_pair_whatever_size_its_call_states() {
@@ -203,7 +192,7 @@ fn a_held_pairs_later_decode_follows_its_pair_whatever_size_its_call_states() {
             let target = pick.targets.first().expect("a target");
             let said = target.pair.expect("a pair's target").decode_placing;
             assert_eq!(said.under_canary(), under, "{first} token ids");
-            let held = (target.id, None, FollowsBy::Pair(under));
+            let held = ((target.id, target.position), None, FollowsBy::Pair(under));
 
             for again in [4096, 9] {
                 let facts = sized("chat-1", again);
@@ -270,7 +259,6 @@ const CANARIES_BESIDE_ANOTHER_MODEL: &str = r#"
      "plan":"pd-pair","profile":{"prefill":"second","decode":"second"},
      "canary":{"profile":{"decode":"third"},"percent":100}}"#;
 
-/// When canary decode profiles differ, use the original request's facts to recover its profile.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_fact_of_the_request_chooses_a_canarys_decode_profile() {
@@ -307,7 +295,7 @@ fn a_fact_of_the_request_chooses_a_canarys_decode_profile() {
             let target = pick.targets.first().expect("a target");
             let said = target.pair.expect("a pair's target").decode_placing;
             assert_eq!(said.under_canary(), under, "{bindings}: {first}");
-            let held = (target.id, None, FollowsBy::Pair(under));
+            let held = ((target.id, target.position), None, FollowsBy::Pair(under));
 
             for (again, canarys, plain) in [(4096, long, own), (9, short, 1)] {
                 let facts = sized("chat-1", again);
@@ -321,14 +309,11 @@ fn a_fact_of_the_request_chooses_a_canarys_decode_profile() {
             }
         }
     }
-    // The canary's decode matches the other binding's regular decode, so only the canary
-    // lookup has a single answer here.
     let behind = canaried(CANARY_OF_THE_FIRST_DECODE);
     assert_eq!(behind.canary_decode("chat-1"), Some(0));
     assert_eq!(behind.decode_profile_of("chat-1"), None);
 }
 
-/// Without a held pair, the percentage canary needs the first decision's seed or a key here.
 #[test]
 fn a_call_that_holds_no_pair_asks_the_canary_of_the_binding_its_request_finds() {
     for bindings in [CANARY_BY_SIZE, CANARY_BEHIND] {
@@ -344,7 +329,8 @@ fn a_call_that_holds_no_pair_asks_the_canary_of_the_binding_its_request_finds() 
         let facts = sized("chat-1", 4096);
         let decided = engine.decide_pair(&facts, &pool, pools(), &cx, &cx, &mut scratch);
         let pick = decided.pick().expect("a pair");
-        let held = pick.targets.first().expect("a target").id;
+        let target = pick.targets.first().expect("a target");
+        let held = (target.id, target.position);
         let seed = pick.trace.seed;
 
         for (again, profile) in [(4096, 2), (9, 1)] {
@@ -405,7 +391,8 @@ fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
         let decided = engine.decide_pair(&facts, &pool, pools(), &cx, &cx, &mut scratch);
         let pick = decided.pick().expect("a pair");
         assert_eq!(pick.trace.profile, 1, "{first} token ids");
-        let held = pick.targets.first().expect("a target").id;
+        let target = pick.targets.first().expect("a target");
+        let held = (target.id, target.position);
 
         let facts = sized("chat-1", again);
         let called = engine.decide_decode(&facts, &pool, pools(), held, None, &cx, &mut scratch);
@@ -420,7 +407,6 @@ fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
     }
 }
 
-/// Different decode profiles for `code-*` force a request lookup even for size-matched `chat-1`.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_models_decode_profile_is_its_first_bindings_where_no_request_chooses_one() {
@@ -445,7 +431,6 @@ fn a_models_decode_profile_is_its_first_bindings_where_no_request_chooses_one() 
     }
 }
 
-/// For each side, combine the inputs of reachable profiles and canaries with the matcher inputs.
 #[test]
 fn a_pairs_decode_side_is_answered_for_each_decode_profile_of_its_model() {
     let ahead = |long: &str, rest: &str| {
@@ -473,7 +458,6 @@ fn a_pairs_decode_side_is_answered_for_each_decode_profile_of_its_model() {
     }
 }
 
-/// One reachable plugin that sees decode rows requires writing them for every decode of that model.
 #[test]
 fn a_pairs_decode_side_shows_its_rows_where_one_decode_profile_of_its_model_does() {
     #[derive(Debug)]
@@ -528,7 +512,6 @@ fn a_pairs_decode_side_shows_its_rows_where_one_decode_profile_of_its_model_does
     }
 }
 
-/// Here the first reachable binding can answer for the shared plan and decode profile.
 #[test]
 fn a_question_of_a_pairs_model_alone_is_answered_by_its_first_binding() {
     let engine = engine_of(PAIRS_BY_SIZE);
@@ -575,7 +558,6 @@ fn a_models_reads_hold_what_each_pair_bindings_canary_reads() {
     assert!(later.needs_for("chat-1", Phase::Decode).loads);
 }
 
-/// Profile indices follow name order (`long`, `short`, `tail`).
 #[cfg(feature = "in-process")]
 fn drawing(bindings: &str) -> Engine {
     let two = r#"{"filter":["healthy","not-overloaded","not-tried"],
@@ -602,7 +584,6 @@ fn a_pair_under_a_match_is_asked_by_the_draws_of_its_requests_binding() {
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
     for (tokens, prefill) in [(4096, 0), (4095, 1)] {
         let facts = sized("chat-1", tokens);
-        // A pick of two's pair is asked where its records are read whole.
         let drawn = engine.pair_drawn_for::<false>(&facts, &pool, [8, 8], &cx);
         let drawn = drawn.expect("a pair asked by its draws");
         assert_eq!(drawn.profiles, [prefill, 2], "{tokens} token ids");
@@ -629,7 +610,6 @@ fn differs(path: &str, what: &'static str, other: usize) -> SpecError {
 const SIZED: &str = r#""match":{"model":"m","prompt_tokens":{"min":4096}}"#;
 const PAIR: &str = r#""plan":"pd-pair","profile":{"prefill":"second","decode":"third"}"#;
 
-/// Reachable pair bindings for the same model must agree on plan and overload settings.
 #[test]
 fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
     let stock = StageRegistry::builtin();
@@ -665,7 +645,6 @@ fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
             "{later}"
         );
     }
-    // A model-only pair binding can take the remaining requests before they reach the single plan.
     let behind = "a single plan behind a plan chosen by a fact of the request";
     assert_eq!(
         differs("bindings[1].plan", behind, 0).to_string(),
@@ -689,7 +668,6 @@ fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
         refusal(&between("other", "", ""), &stock),
         differs("bindings[2].plan", behind, 0)
     );
-    // The intervening pair binding must itself agree on overload for the shared model.
     let block = r#","overload":{"shed_when_all_vetoed":true}"#;
     let validated = document(&between("m", block, block)).validate();
     assert!(validated.is_ok(), "{:?}", validated.err());
@@ -718,7 +696,6 @@ fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
     );
 }
 
-/// Each decision applies its binding's mask to both sides. Unmatched models have no mask.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_models_pair_bindings_list_labels_of_their_own() {
@@ -749,7 +726,6 @@ fn a_models_pair_bindings_list_labels_of_their_own() {
     }
 }
 
-/// Canary shares and prefill profiles can also vary by binding.
 #[test]
 fn a_models_canaries_may_name_a_decode_profile_each() {
     let says = StageRegistry::builtin().following_first_decisions();
@@ -807,7 +783,6 @@ fn two_decode_profiles_stand_beside_a_canary() {
     }
 }
 
-/// An unconditional pair binding takes pair requests for its models. Single requests skip it.
 #[test]
 fn the_rule_holds_the_bindings_one_request_can_be_taken_by() {
     let stock = StageRegistry::builtin();
@@ -829,7 +804,6 @@ fn the_rule_holds_the_bindings_one_request_can_be_taken_by() {
     validates(&format!(
         r#"{{"match":{{"model":"m"}},{PAIR}}},{{{SIZED},"profile":"first"}}"#
     ));
-    // An intervening model pattern must cover the shared model to hide the later plan.
     let behind = |ahead: &str| {
         format!(
             r#"{{"match":{{"model":"chat-1","prompt_tokens":{{"min":1}}}},"profile":"first"}},
@@ -845,7 +819,6 @@ fn the_rule_holds_the_bindings_one_request_can_be_taken_by() {
     );
 }
 
-/// Check pairs without storing them. Finding coverage once per binding avoids a cubic scan.
 #[test]
 fn many_bindings_that_ask_are_held_to_the_rule_in_little_time() {
     const MANY: usize = 4_000;
@@ -1085,8 +1058,6 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
         let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR},{allowed}}}"#);
         assert!(document(&plain).validate_in(&naming, &[]).is_ok());
 
-        // When a request overrides the binding with a different profile, both sides use it and
-        // the override drops that binding's canary.
         let follows = StageRegistry::builtin()
             .naming_profiles()
             .following_first_decisions();
@@ -1105,17 +1076,22 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     }
 }
 
-fn ruled(bindings: &str) -> PolicySpec {
+fn ruled(bindings: &str, issues: bool) -> PolicySpec {
     let mut document = document(bindings);
     document.view.headers = vec!["x-tier".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-tier"}"#).expect("a sessions rule");
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-tier".to_owned()),
+        ..KeySourceSpec::default()
+    }]));
+    let rule = serde_json::from_str(&format!(r#"{{"issue_session_id":{issues}}}"#))
+        .expect("a sessions rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document
 }
 
-/// Placing calls can key by binding. Stock hosts require a common key for a model's pair bindings.
 #[test]
 fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding() {
+    #[cfg(feature = "in-process")]
     const ONE_KEY: &str = "a sessions key chosen by a fact of the request";
     const SESSIONS: &str = r#""sessions":"sticky""#;
     let stock = StageRegistry::builtin();
@@ -1125,39 +1101,48 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
         format!("{{{SIZED},{PAIR},{SESSIONS}}},{rest}"),
         format!(r#"{{{SIZED},{PAIR}}},{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#),
     ] {
-        let validated = ruled(&bindings).validate_in(&by_binding, &[]);
+        let validated = ruled(&bindings, false).validate_in(&stock, &[]);
         assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-        assert_eq!(
-            ruled(&bindings).validate_in(&stock, &[]).err(),
-            Some(differs("bindings[1].sessions", ONE_KEY, 0)),
-            "{bindings}"
-        );
+        let validated = ruled(&bindings, false).validate_in(&by_binding, &[]);
+        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         #[cfg(feature = "in-process")]
         {
-            let placing = StageRegistry::builtin().asking_by_placing_calls();
-            let validated = ruled(&bindings).validate_in(&placing, &[]);
+            let issuing = StageRegistry::builtin().issuing_session_ids();
+            let issuing_by_binding = StageRegistry::builtin()
+                .issuing_session_ids()
+                .keying_by_binding();
+            let validated = ruled(&bindings, true).validate_in(&issuing_by_binding, &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+            assert_eq!(
+                ruled(&bindings, true).validate_in(&issuing, &[]).err(),
+                Some(differs("bindings[1].sessions", ONE_KEY, 0)),
+                "{bindings}"
+            );
+            let placing = StageRegistry::builtin()
+                .asking_by_placing_calls()
+                .issuing_session_ids();
+            let validated = ruled(&bindings, true).validate_in(&placing, &[]);
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }
     }
     let both =
         format!(r#"{{{SIZED},{PAIR},{SESSIONS}}},{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#);
-    let validated = ruled(&both).validate_in(&stock, &[]);
+    let validated = ruled(&both, false).validate_in(&stock, &[]);
     assert!(validated.is_ok(), "{:?}", validated.err());
     let single = format!(
         r#"{{{SIZED},{PAIR}}},{rest},{{"match":{{"model":"other"}},"profile":"first",{SESSIONS}}}"#
     );
     for catalog in [&stock, &by_binding] {
-        let validated = ruled(&single).validate_in(catalog, &[]);
+        let validated = ruled(&single, false).validate_in(catalog, &[]);
         assert!(validated.is_ok(), "{:?}", validated.err());
     }
     let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#);
     for catalog in [&stock, &by_binding] {
-        let validated = ruled(&plain).validate_in(catalog, &[]);
+        let validated = ruled(&plain, false).validate_in(catalog, &[]);
         assert!(validated.is_ok(), "{:?}", validated.err());
     }
 }
 
-/// Here both bindings share a decode profile and overload policy and neither has a sessions rule.
 #[test]
 fn a_decode_decided_again_answers_alike_under_each_of_a_models_pair_bindings() {
     let (prefills, decodes) = (side(3), side(3));
@@ -1172,7 +1157,7 @@ fn a_decode_decided_again_answers_alike_under_each_of_a_models_pair_bindings() {
             seed: 11,
             ..sized("chat-1", tokens)
         };
-        let held = prefills[1].id;
+        let held = (prefills[1].id, prefills[1].position);
         let mut scratch = Scratch::new();
         let called = engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch);
         assert!(called.pick().is_some(), "{tokens} token ids");
@@ -1188,12 +1173,11 @@ fn a_decode_decided_again_answers_alike_under_each_of_a_models_pair_bindings() {
     assert_eq!(again(&long_alone, 4096), again(&long_alone, 9));
 }
 
-/// Only short prompts use the pin here. Long prompts with the same key still follow load.
 #[test]
 fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","profiles":{
         "loaded":{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
-        "sessions":{"sticky":{"sticky_header":"x-tier"}},
+        "sessions":{"sticky":{}},
         "bindings":[
         {"match":{"model":"m","prompt_tokens":{"min":4096}},"plan":"pd-pair",
          "profile":{"prefill":"loaded","decode":"loaded"}},
@@ -1202,6 +1186,10 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
          "sessions":"sticky"}]}"#;
     let mut document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     document.view.headers = vec!["x-tier".to_owned()];
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-tier".to_owned()),
+        ..KeySourceSpec::default()
+    }]));
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let engine = document.validate_in(&by_binding, &[]);
     let engine = engine.expect("the document validates");
@@ -1233,7 +1221,6 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
         let pair = target.pair.expect("a decode");
         let places = (target.position, pair.decode_position);
         assert_eq!(places, (0, 1), "{tokens} token ids");
-        // Commit each side under its own session. Dispatch pins the decode for the sticky binding.
         let sessions = [Phase::Prefill, Phase::Decode];
         let [prefill_session, decode_session] =
             sessions.map(|phase| RequestFacts { phase, ..facts }.session());
@@ -1265,7 +1252,7 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
             decodes: &decodes,
             ..PairPools::default()
         };
-        let held = prefills[0].id;
+        let held = (prefills[0].id, prefills[0].position);
         let again = engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch);
         let pair = again.pick().and_then(|pick| pick.targets.first()?.pair);
         let pair = pair.expect("a decode");
@@ -1274,7 +1261,6 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
     }
 }
 
-/// With request matching, side shadows cannot read holders or a hash ring.
 #[test]
 fn a_pair_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
     const HELD: &str = "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request";
@@ -1331,7 +1317,6 @@ fn a_pair_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
     }
 }
 
-/// Shadows use the saved position without a second lookup. Only bindings with side shadows keep it.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_pairs_shadow_word_is_its_requests_bindings() {
@@ -1353,7 +1338,6 @@ fn a_pairs_shadow_word_is_its_requests_bindings() {
         Some((0, true)),
         "the first binding's"
     );
-    // The other model's binding occupies the same position as the saved one.
     let stranger = format!(r#"{{"match":{{"model":"other"}},{PAIR},{SHADOW}}}"#);
     let stranger = engine_of(&stranger);
     assert_eq!(word(&stranger, 1_000, true), None, "a miss behind a hit");
@@ -1415,7 +1399,6 @@ fn all_stock_presets_stand_on_a_pairs_side_beside_a_match() {
     }
     assert_eq!(taken, PRESETS.len() * PRESETS.len() - 2);
 
-    // Duplicating `manual` preserves its binding's session key.
     let manual = PolicySpec::preset("manual").expect("a preset of this build");
     let mut spec = PolicySpec::pair_presets("manual", "manual").expect("two presets");
     spec.set_rule(0, manual.rule(0).cloned());

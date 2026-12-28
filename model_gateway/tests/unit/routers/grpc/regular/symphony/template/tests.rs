@@ -49,7 +49,6 @@ async fn a_table_is_compiled_once_per_tokenizer() {
     let templates = Templates::new(registry.clone());
     assert!(templates.format("m").is_ok());
     assert!(templates.format("m").is_ok());
-    // Another tokenizer under the model compiles again: the cache follows the tokenizer.
     registry.remove("m");
     register(&registry, "m", Arc::new(MockTokenizer::new())).await;
     assert_eq!(

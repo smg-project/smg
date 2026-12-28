@@ -1,0 +1,20 @@
+# Round robin under a label, with a sessions rule: the first request of a
+# key is placed among the workers that state 65536, and the key is pinned
+# to the worker that took it.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
+  labels: [max_model_len=65536]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  sticky: {}
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: rr
+    sessions: sticky

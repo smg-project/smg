@@ -1,0 +1,66 @@
+shows: Under a controller, two gateways share one budget of ten requests a minute (six via the first and four via the second) before both are refused with 429 policy_rate_limit_exceeded.
+
+controller: { replicas: [lead] }
+gateways: [g1, g2]
+
+gateway:
+  # Wait past the 5 ms default so a busy machine does not fall back to the
+  # gateway's own engine.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Six via g1 (more than half of ten) and four via g2 spend the whole budget
+  # well inside the 6-second refill interval.
+  - send: { as: first, via: g1, count: 6 }
+  - send: { as: second, via: g2, count: 4 }
+  - send: { as: over-g2, via: g2 }
+  - send: { as: over-g1, via: g1 }
+
+expect:
+  - answers:
+      of: first
+      status: 200
+      worker: { a: 3, b: 3 }
+      in_turn: true
+  - answers:
+      of: second
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - answers:
+      of: over-g2
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 5, max: 6 }
+  - answers:
+      of: over-g1
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 5, max: 6 }
+  - received: { a: 5, b: 5 }
+  - metric:
+      of: g1
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 6
+  - metric:
+      of: g2
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 4
+  - metric:
+      of: lead
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: ten, result: passed }
+      is: 10
+  - metric:
+      of: lead
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: ten, result: refused, amount: requests }
+      is: 2

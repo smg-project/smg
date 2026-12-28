@@ -71,6 +71,7 @@ def nothing_of_the_launchers_in_the_environment():
         vllm.MULTIPROC_METHOD_ENV,
         vllm_warmup.WARMUP_ENV,
         sglang_warmup.WARMUP_ENV,
+        sglang_warmup.PREFILL_STEP_ENV,
         tokenspeed_warmup.WARMUP_ENV,
         tokenspeed_warmup.REMAINDERS_ENV,
     )

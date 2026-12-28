@@ -1,7 +1,3 @@
-//! The policy registry holds Grand Central's [`LentTrees`] owner. [`EngineCaches`] combines
-//! its trees and placement maps with the cache-event monitor's indexes for the engine.
-//! The gateway handles logging and metrics for the owner.
-
 use std::time::{Duration, Instant};
 
 use kv_index::{ModelPlacements, ModelTrees};
@@ -19,7 +15,6 @@ pub(crate) type LentTrees = engine::LentTrees<Host>;
 
 pub(crate) type EngineCaches = engine::EngineCaches<KvEventMonitor, Host>;
 
-/// Classic eviction updates tree gauges. The classic sweep expires holders and updates map gauges.
 #[derive(Debug, Default)]
 pub(crate) struct Host;
 
@@ -43,7 +38,6 @@ impl TreeHost for Host {
                 Metrics::set_cache_tree_chars(model, 0);
                 Metrics::set_cache_tree_tenants(model, "string", 0);
             }
-            // The gateway keeps no gauges for unknown tree kinds.
             _ => {}
         }
     }
@@ -86,7 +80,6 @@ impl TreeHost for Host {
             TreeWord::Unheard { events, .. } => warn!(
                 "{events} events of the worker registry went unheard: the lent trees are emptied and the placement maps lose every holder touched before this purge, and cache_aware fills them again from the requests that follow"
             ),
-            // Log unrecognized variants in debug format so new events aren't silently lost.
             later => warn!(
                 word = ?later,
                 "The lent trees and placement maps say a word this gateway has no line of its own for"

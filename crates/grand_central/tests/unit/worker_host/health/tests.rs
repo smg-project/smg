@@ -70,9 +70,6 @@ impl Replica {
     }
 
     #[track_caller]
-    /// The two statuses where the case wrote the store around the holder: the
-    /// status the store holds for the member `id`, for the holder holds
-    /// another row or none.
     fn assert_statuses_around(&self, id: WorkerId, row: Option<RowStatus>, object: ObjectStatus) {
         assert_eq!(self.store.told().status(id), row);
         let stated = self.objects.registry().get(&self.id).map(|w| w.status());
@@ -102,9 +99,8 @@ impl Lead for TestLead {
     }
 }
 
-/// A lead whose term ends behind a count of its readings. The adapter
-/// reads it before it hands a verdict on. A told status reads it under
-/// the object's lock, and the store reads it under its own.
+/// The adapter checks the term before forwarding a verdict. For a status write, the next checks
+/// run under the object lock and then under the store lock.
 struct TurningLead {
     readings: Mutex<u32>,
     leads_for: u32,
@@ -151,11 +147,6 @@ fn a_probe_short_of_its_threshold_answers_the_status_that_stands() {
     );
     replica.assert_statuses(Some(RowStatus::Pending), ObjectStatus::Pending);
     assert_eq!(
-        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Ready),
-        ProbeAnswer::Stood(ObjectStatus::Pending)
-    );
-    replica.assert_statuses(Some(RowStatus::Pending), ObjectStatus::Pending);
-    assert_eq!(
         adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending),
         ProbeAnswer::Moved {
             old: ObjectStatus::Pending,
@@ -163,11 +154,35 @@ fn a_probe_short_of_its_threshold_answers_the_status_that_stands() {
         }
     );
     replica.assert_statuses(Some(RowStatus::Ready), ObjectStatus::Ready);
+    for _ in 0..2 {
+        assert_eq!(
+            adapter.probe_outcome(&replica.id, false, replica.revision, ObjectStatus::Ready),
+            ProbeAnswer::Stood(ObjectStatus::Ready)
+        );
+    }
+    assert_eq!(
+        adapter.probe_outcome(&replica.id, false, replica.revision, ObjectStatus::Ready),
+        ProbeAnswer::Moved {
+            old: ObjectStatus::Ready,
+            new: ObjectStatus::NotReady,
+        }
+    );
+    replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);
+    assert_eq!(
+        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Ready),
+        ProbeAnswer::Stood(ObjectStatus::NotReady)
+    );
+    replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);
+    assert_eq!(
+        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::NotReady),
+        ProbeAnswer::Moved {
+            old: ObjectStatus::NotReady,
+            new: ObjectStatus::Ready,
+        }
+    );
+    replica.assert_statuses(Some(RowStatus::Ready), ObjectStatus::Ready);
 }
 
-/// A probe's move is one status event of the registry and one told
-/// status of the store: the registry's state machine moves the object,
-/// and the row is told the status that stands.
 #[test]
 fn a_probes_move_is_one_status_event_and_one_told_status() {
     let replica = Replica::new(1, true).expect("a laid worker");
@@ -209,19 +224,12 @@ fn an_object_laid_for_a_rows_next_revision_carries_the_veto() {
         ..WorkerPatch::default()
     };
     assert!(replica.object().set_stall(Some(StallReason::Wedged)));
-    // The holder lays the row's next revision in the object's place.
-    // The replacement takes its running state, the veto with the rest.
     let (store, objects) = (&replica.store, &replica.objects);
     assert!(objects.patch(store, row.id, patch, row.revision).is_some());
     assert_ne!(replica.object().revision(), replica.revision);
     assert_eq!(replica.object().stall_reason(), Some(StallReason::Wedged));
 }
 
-/// The store has the term's last word at a told status. A probe's move
-/// and a connect signal pass the adapter's reading and the one under
-/// the object's lock, and wait at the store's lock through their
-/// term's end. They write nothing there: no status moves, the journal
-/// is told nothing, and the object takes the status its row holds.
 #[test]
 fn a_status_whose_term_ended_at_the_stores_lock_writes_nothing() {
     let replica = Replica::new(2, true).expect("a laid worker");
@@ -233,38 +241,43 @@ fn a_status_whose_term_ended_at_the_stores_lock_writes_nothing() {
             1,
         )
     };
-    let pass = |adapter: &HealthAdapter<Members>| {
-        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending)
-    };
-    // One pass of the two the policy asks, under a term that stands.
     let standing = replica.adapter();
-    assert_eq!(pass(&standing), ProbeAnswer::Stood(ObjectStatus::Pending));
+    assert_eq!(
+        standing.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending),
+        ProbeAnswer::Moved {
+            old: ObjectStatus::Pending,
+            new: ObjectStatus::Ready,
+        }
+    );
+    for _ in 0..3 {
+        let _ = standing.probe_outcome(&replica.id, false, replica.revision, ObjectStatus::Ready);
+    }
+    replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);
+    let pass = |adapter: &HealthAdapter<Members>| {
+        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::NotReady)
+    };
+    assert_eq!(pass(&standing), ProbeAnswer::Stood(ObjectStatus::NotReady));
     let epoch = replica.store.epoch();
-    // The second moves the object, and its term ends at the store's
-    // lock.
     assert_eq!(pass(&turning()), ProbeAnswer::Stale);
     assert_eq!(turning().connected(&replica.id, replica.revision), None);
-    replica.assert_statuses(Some(RowStatus::Pending), ObjectStatus::Pending);
+    replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);
     assert_eq!(
         replica.store.epoch(),
         epoch,
         "a refused status moved the store"
     );
-    // The move that was taken back owes its two passes again.
-    assert_eq!(pass(&standing), ProbeAnswer::Stood(ObjectStatus::Pending));
+    assert_eq!(pass(&standing), ProbeAnswer::Stood(ObjectStatus::NotReady));
     assert_eq!(
         pass(&standing),
         ProbeAnswer::Moved {
-            old: ObjectStatus::Pending,
+            old: ObjectStatus::NotReady,
             new: ObjectStatus::Ready,
         }
     );
     replica.assert_statuses(Some(RowStatus::Ready), ObjectStatus::Ready);
 }
 
-/// A lead that names its term at two readings: the adapter's, and the
-/// one under the object's lock. Behind the second it runs `then`, and
-/// its term is over.
+/// The callback runs under the object lock on the last check of term 1. The store sees term 2.
 struct LeadUntil<F>(Mutex<u32>, F);
 
 impl<F: Fn() + Send + Sync + 'static> Lead for LeadUntil<F> {
@@ -282,17 +295,10 @@ impl<F: Fn() + Send + Sync + 'static> Lead for LeadUntil<F> {
     }
 }
 
-/// A status that waits at the store's lock while a restore lays
-/// another leader's snapshot is not written onto the restored table.
-/// The row stands there under the same id and revision, so the
-/// revision's guard takes the status: the term's word refuses it. The
-/// object then takes the status the restored row holds, the new
-/// leader's word, not the one the probe saw it leave.
 #[test]
 fn a_status_that_waited_through_a_restore_is_not_written_on_the_restored_table() {
     let replica = Replica::new(1, true).expect("a laid worker");
     let stated = replica.objects.read_row_under(URL).expect("a row");
-    // Another leader's store: the same row, not ready there.
     let other = MemoryStore::new();
     let row = other.upsert(stated.facts).id();
     assert_eq!(row, stated.id, "the same row");
@@ -324,8 +330,6 @@ fn an_outcome_at_a_revision_the_object_left_is_stale() {
     let replica = Replica::new(1, true).expect("a laid worker");
     let adapter = replica.adapter();
     let row = replica.objects.read_row_under(URL).expect("a row");
-    // The store keeps its rows from here: the patch around the holder is
-    // decided over the row it kept, and the holder's pass reads it back.
     keep_rows(&replica.objects, &replica.store);
     let patch = WorkerPatch {
         priority: Some(1),
@@ -335,7 +339,6 @@ fn an_outcome_at_a_revision_the_object_left_is_stale() {
     let later = replica.store.by_key(URL).expect("a row");
     assert_ne!(later.revision, row.revision);
 
-    // The object still names the row's earlier revision.
     assert_eq!(
         adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending),
         ProbeAnswer::Stale
@@ -389,10 +392,6 @@ fn a_row_that_went_answers_stale() {
     replica.assert_statuses(None, ObjectStatus::Pending);
 }
 
-/// A URL's next life, numbered as a registration door numbers one, is
-/// another row under another id. An outcome of the earlier life's
-/// object, which the holder has not ended yet, finds no row under the id
-/// it names and writes nothing on the new one.
 #[test]
 fn an_outcome_of_a_urls_earlier_life_writes_nothing_on_its_next() {
     let replica = Replica::new(1, true).expect("a laid worker");
@@ -408,7 +407,6 @@ fn an_outcome_of_a_urls_earlier_life_writes_nothing_on_its_next() {
         .id();
     assert_ne!(next, earlier.id, "another life takes another id");
 
-    // The holder read neither write: its object is the earlier life's.
     assert_eq!(
         adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending),
         ProbeAnswer::Stale
@@ -438,9 +436,6 @@ fn a_connect_signal_on_a_ready_object_moves_nothing() {
     assert_eq!(replica.store.epoch(), epoch, "no status is told");
 }
 
-/// A replica that follows hands no probe to the registry's state
-/// machine: the object does not move and come back, so the registry's
-/// subscribers hear nothing.
 #[test]
 fn a_replica_that_follows_writes_nothing() {
     let replica = Replica::new(1, true).expect("a laid worker");
@@ -501,21 +496,10 @@ fn an_adapter_of_an_earlier_term_writes_nothing() {
     replica.assert_statuses(Some(RowStatus::Pending), ObjectStatus::Pending);
 }
 
-/// A probe that passes behind an engine id that moved writes the row
-/// again, ahead of the status it gives: the health loop reads the id of an
-/// engine that came back onto the object, and the adapter lays the id in
-/// force under the row's label. The registry hears the object laid with
-/// the id, then that object's move, and the row holds the id and the
-/// status. A probe behind an id that stands writes nothing. Neither does
-/// a replica that leads no term, nor an outcome of the object that stood
-/// before a write. An id that moves on a ready object writes the row
-/// alone, once.
 #[test]
 fn a_probe_behind_an_engine_id_that_moved_writes_the_row_again() {
     let replica = Replica::new(1, true).expect("a laid worker");
-    // The store keeps no row of a member its holder wrote. The id a row
-    // states is the one its object was built with, and the revision a
-    // write left is the one the member stands at.
+    // Check the id in the build spec because row readback can already show the new live id.
     let stated = replica.objects.read_row_under(URL).expect("a row");
     let id_label = || replica.object().metadata().spec.kv_engine_id.clone();
     let stands_at = |revision: u64| {
@@ -529,7 +513,6 @@ fn a_probe_behind_an_engine_id_that_moved_writes_the_row_again() {
     };
     let (pending, ready) = (ObjectStatus::Pending, ObjectStatus::Ready);
 
-    // The row states the id its registration read.
     let labels = [("kv_engine_id".to_string(), "engine-1".to_string())];
     let patch = WorkerPatch {
         labels: Some(labels.into_iter().collect()),
@@ -541,15 +524,12 @@ fn a_probe_behind_an_engine_id_that_moved_writes_the_row_again() {
     assert!(patched.is_some());
     assert_eq!(replica.object().kv_engine_id().as_deref(), Some("engine-1"));
 
-    // The engine came back as another process: the health loop's read
-    // behind a probe that passes leaves its id in force on the object.
     assert!(read("engine-2"));
     assert_eq!(id_label().as_deref(), Some("engine-1"));
     let before = replica.objects.read_row_under(URL).expect("a row").revision;
     let probed = replica.object().revision();
     assert!(stands_at(before));
 
-    // A replica that leads no term writes nothing.
     let follower = HealthAdapter::new(
         Arc::clone(&replica.objects),
         Arc::clone(&replica.store),
@@ -559,8 +539,6 @@ fn a_probe_behind_an_engine_id_that_moved_writes_the_row_again() {
     assert_eq!(pass(&follower, pending), ProbeAnswer::Stale);
     assert!(stands_at(before));
 
-    // The leader's probe writes the row, then tells the status. The
-    // registry hears the object laid with the id, then that object's move.
     let adapter = replica.adapter();
     let mut events = replica.objects.registry().subscribe_events();
     let moved = ProbeAnswer::Moved {
@@ -592,18 +570,14 @@ fn a_probe_behind_an_engine_id_that_moved_writes_the_row_again() {
     assert_eq!(laid.kv_engine_id().as_deref(), Some("engine-2"));
     replica.assert_statuses(Some(RowStatus::Ready), ready);
 
-    // The id stands: the probe behind it writes nothing more.
     assert_eq!(pass(&adapter, ready), ProbeAnswer::Stood(ready));
     assert!(stands_at(written));
 
-    // The id moves on the ready object. An outcome of the object that
-    // stood before the first write is stale, and writes nothing.
     assert!(read("engine-3"));
     let stale = adapter.probe_outcome(&replica.id, true, probed, ready);
     assert_eq!(stale, ProbeAnswer::Stale);
     assert!(stands_at(written));
 
-    // The standing object's probe writes the row alone, once.
     for _ in 0..2 {
         assert_eq!(pass(&adapter, ready), ProbeAnswer::Stood(ready));
         assert_eq!(id_label().as_deref(), Some("engine-3"));
@@ -612,11 +586,6 @@ fn a_probe_behind_an_engine_id_that_moved_writes_the_row_again() {
     replica.assert_statuses(Some(RowStatus::Ready), ready);
 }
 
-/// An object the holder did not lay has no row the adapter writes, as a
-/// host's own registered worker has none. A probe behind an engine id that
-/// moved on it answers stale, and the registry hears no move of it. Asked
-/// outright, the holder writes no row for it and lays no object built of a
-/// row in its place.
 #[test]
 fn a_probe_behind_an_engine_id_on_an_object_the_holder_did_not_lay_writes_nothing() {
     let replica = Replica::new(1, true).expect("a laid worker");
@@ -645,11 +614,8 @@ fn a_probe_behind_an_engine_id_on_an_object_the_holder_did_not_lay_writes_nothin
     replica.assert_statuses(Some(RowStatus::Pending), ObjectStatus::Pending);
 }
 
-/// A row at its bound of labels that holds no engine id label takes the
-/// adapter's write. The store measures no row at a holder's write, so the
-/// row passes its bound of labels by one, and the probe readies the
-/// worker: no worker stays unready for a label. A door holds a
-/// registration and a patch to the bound.
+/// Registration and patch enforce the label limit. A holder's engine id write can exceed it by
+/// one label so a full row can still become ready.
 #[test]
 fn a_probe_writes_the_engine_id_onto_a_row_at_its_bound_of_labels() {
     use crate::store::membership::FactPastBound;
@@ -669,7 +635,6 @@ fn a_probe_writes_the_engine_id_onto_a_row_at_its_bound_of_labels() {
     assert_eq!(at_bound.facts.labels.len(), WorkerFacts::LABELS);
     assert_eq!(at_bound.facts.bounded(&Registrant::Control), Ok(()));
 
-    // The engine reports an id: the health loop's read leaves it in force.
     assert!(replica
         .object()
         .refresh_kv_engine_id(Some("engine-1".to_string())));
@@ -694,4 +659,43 @@ fn a_probe_writes_the_engine_id_onto_a_row_at_its_bound_of_labels() {
         why: "a row holds at most 128 labels",
     };
     assert_eq!(written.facts.bounded(&Registrant::Control), Err(past));
+}
+
+#[test]
+fn http2_probe_client_returns_none_when_adapter_no_longer_leads() {
+    use smg_worker::connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings};
+
+    use crate::{store::HttpVersion, worker_host::DISCOVERY};
+
+    let store = Arc::new(MemoryStore::new());
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 30,
+        pool_idle_timeout_secs: 0,
+    }));
+    let objects = Arc::new(
+        Objects::new(Arc::new(WorkerRegistry::<Members>::new()))
+            .with_http_clients(Arc::clone(&clients)),
+    );
+    let facts = WorkerFacts {
+        key: URL.to_string(),
+        models: vec![MODEL.to_string()],
+        http_version: HttpVersion::Http2,
+        ..WorkerFacts::default()
+    };
+    let maker = Registrant::provider(DISCOVERY, URL).expect("discovery maker");
+    let row = objects
+        .upsert(&store, facts, maker)
+        .expect("discovered row written")
+        .id();
+    let id = objects.object(row).expect("object id");
+
+    let lead = Arc::new(TestLead(Mutex::new(Some(1))));
+    let adapter = HealthAdapter::new(Arc::clone(&objects), Arc::clone(&store), lead.clone(), 1);
+    assert!(adapter.http2_probe_client(&id).is_some());
+
+    *lead.0.lock() = Some(2);
+    assert!(adapter.http2_probe_client(&id).is_none());
 }

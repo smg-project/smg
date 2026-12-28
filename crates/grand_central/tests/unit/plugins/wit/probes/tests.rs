@@ -6,10 +6,6 @@ fn every_record_probe_matches_its_descriptor() {
     assert!(drift.is_empty(), "{}", drift.join("\n"));
 }
 
-/// The probe of a record tied to two structs reads the record's order
-/// from its `order` list, and a field of either struct that the list and
-/// `host` both leave out follows the list instead of vanishing: the
-/// descriptor's test then names the record.
 #[test]
 fn a_field_the_order_leaves_out_follows_it() {
     struct Row {

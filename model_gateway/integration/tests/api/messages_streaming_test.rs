@@ -1,24 +1,8 @@
-//! Unit tests for Messages API streaming & response format (Anthropic spec)
-//!
-//! Reference: https://docs.anthropic.com/en/api/messages
-//!
-//! Covers:
-//! - MessageStreamEvent serialization (all variants)
-//! - Non-streaming Message response golden tests
-//! - StopReason round-trip
-//! - SSE wire format: `event: {type}\ndata: {json}\n\n`
-//! - Complete streaming event sequence lifecycle (text + tool_use)
-//! - stream field defaults
-
 use openai_protocol::messages::{
     ContentBlock, ContentBlockDelta, CreateMessageRequest, ErrorResponse, Message, MessageDelta,
     MessageDeltaUsage, MessageStreamEvent, StopReason, ToolUseCaller, Usage,
 };
 use serde_json::{json, Value};
-
-// =============================================================================
-// Helper
-// =============================================================================
 
 #[expect(
     clippy::expect_used,
@@ -72,10 +56,6 @@ fn make_skeleton_message(id: &str) -> Message {
         container: None,
     }
 }
-
-// =============================================================================
-// 1. MessageStreamEvent serialization — all variants
-// =============================================================================
 
 #[test]
 fn test_message_start_event() {
@@ -214,7 +194,6 @@ fn test_message_delta_end_turn() {
 
 #[test]
 fn test_simple_events() {
-    // message_stop, ping, error — compact assertions
     let stop: Value = serde_json::to_value(&MessageStreamEvent::MessageStop).unwrap();
     assert_eq!(stop["type"], "message_stop");
 
@@ -229,10 +208,6 @@ fn test_simple_events() {
     assert_eq!(err["error"]["type"], "api_error");
     assert_eq!(err["error"]["message"], "fail");
 }
-
-// =============================================================================
-// 2. Non-streaming Message response (Anthropic golden tests)
-// =============================================================================
 
 #[test]
 fn test_non_streaming_text_response() {
@@ -256,7 +231,6 @@ fn test_non_streaming_text_response() {
         ContentBlock::Text { text, .. } => assert_eq!(text, "Hello! How can I assist you today?"),
         other => panic!("Expected Text, got {other:?}"),
     }
-    // Round-trip preserves structure
     let v: Value = serde_json::to_value(&msg).unwrap();
     assert_eq!(v["type"], "message");
     assert_eq!(v["stop_reason"], "end_turn");
@@ -319,10 +293,6 @@ fn test_non_streaming_thinking_response() {
     }
 }
 
-// =============================================================================
-// 3. StopReason round-trip
-// =============================================================================
-
 #[test]
 fn test_stop_reason_values() {
     for (reason, expected) in [
@@ -343,10 +313,6 @@ fn test_stop_reason_values() {
         assert_eq!(parsed, reason);
     }
 }
-
-// =============================================================================
-// 4. SSE wire format
-// =============================================================================
 
 #[test]
 fn test_sse_wire_format() {
@@ -385,10 +351,6 @@ fn test_sse_message_stop_is_minimal() {
     assert_eq!(events[0].1.as_object().unwrap().len(), 1); // only "type"
 }
 
-// =============================================================================
-// 5. Complete streaming lifecycle — text
-// =============================================================================
-
 #[test]
 fn test_text_streaming_sequence() {
     let events = [
@@ -409,13 +371,11 @@ fn test_text_streaming_sequence() {
         json!({"type": "message_stop"}),
     ];
 
-    // All deserialize
     for (i, ej) in events.iter().enumerate() {
         let _: MessageStreamEvent =
             serde_json::from_value(ej.clone()).unwrap_or_else(|e| panic!("Event {i} failed: {e}"));
     }
 
-    // First: skeleton message
     match serde_json::from_value::<MessageStreamEvent>(events[0].clone()).unwrap() {
         MessageStreamEvent::MessageStart { message } => {
             assert!(message.content.is_empty());
@@ -424,7 +384,6 @@ fn test_text_streaming_sequence() {
         _ => panic!("Expected MessageStart"),
     }
 
-    // Last meaningful: stop_reason
     match serde_json::from_value::<MessageStreamEvent>(events[5].clone()).unwrap() {
         MessageStreamEvent::MessageDelta { delta, usage } => {
             assert_eq!(delta.stop_reason, Some(StopReason::EndTurn));
@@ -433,10 +392,6 @@ fn test_text_streaming_sequence() {
         _ => panic!("Expected MessageDelta"),
     }
 }
-
-// =============================================================================
-// 6. Complete streaming lifecycle — tool use
-// =============================================================================
 
 #[test]
 fn test_tool_use_streaming_sequence() {
@@ -469,7 +424,6 @@ fn test_tool_use_streaming_sequence() {
             .unwrap_or_else(|e| panic!("Tool event {i} failed: {e}"));
     }
 
-    // Partial JSON concatenation => valid JSON
     let mut partial = String::new();
     for ej in &events[5..7] {
         if let MessageStreamEvent::ContentBlockDelta {
@@ -483,7 +437,6 @@ fn test_tool_use_streaming_sequence() {
     let args: Value = serde_json::from_str(&partial).expect("valid JSON");
     assert_eq!(args["location"], "San Francisco");
 
-    // stop_reason = tool_use
     match serde_json::from_value::<MessageStreamEvent>(events[8].clone()).unwrap() {
         MessageStreamEvent::MessageDelta { delta, .. } => {
             assert_eq!(delta.stop_reason, Some(StopReason::ToolUse));
@@ -492,13 +445,8 @@ fn test_tool_use_streaming_sequence() {
     }
 }
 
-// =============================================================================
-// 7. stream field defaults
-// =============================================================================
-
 #[test]
 fn test_stream_field_handling() {
-    // stream: false
     let r1: CreateMessageRequest = serde_json::from_value(json!({
         "model": "m", "max_tokens": 100,
         "messages": [{"role": "user", "content": "t"}], "stream": false
@@ -506,7 +454,6 @@ fn test_stream_field_handling() {
     .unwrap();
     assert!(!r1.is_stream());
 
-    // stream omitted => false
     let r2: CreateMessageRequest = serde_json::from_value(json!({
         "model": "m", "max_tokens": 100,
         "messages": [{"role": "user", "content": "t"}]
@@ -514,7 +461,6 @@ fn test_stream_field_handling() {
     .unwrap();
     assert!(!r2.is_stream());
 
-    // stream: true
     let r3: CreateMessageRequest = serde_json::from_value(json!({
         "model": "m", "max_tokens": 100,
         "messages": [{"role": "user", "content": "t"}], "stream": true
@@ -522,10 +468,6 @@ fn test_stream_field_handling() {
     .unwrap();
     assert!(r3.is_stream());
 }
-
-// =============================================================================
-// 8. message_delta stop_reason variants
-// =============================================================================
 
 #[test]
 fn test_message_delta_stop_sequence() {
@@ -549,7 +491,6 @@ fn test_message_delta_stop_sequence() {
     assert_eq!(v["delta"]["stop_reason"], "stop_sequence");
     assert_eq!(v["delta"]["stop_sequence"], "###END###");
 
-    // Round-trip
     let d: MessageStreamEvent = serde_json::from_value(v).unwrap();
     match d {
         MessageStreamEvent::MessageDelta { delta, .. } => {

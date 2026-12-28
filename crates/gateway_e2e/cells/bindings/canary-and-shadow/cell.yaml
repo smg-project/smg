@@ -5,11 +5,16 @@ workers:
   - name: b
 
 script:
-  # Either worker can register first. Eight waiting requests put b at the default overload threshold.
+  # Eight waiting requests put b at the binding's load limit.
   - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: b, waiting: 8 }
   - send: { as: chats, count: &requests 400 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: worker_load, model: mock-model, role: single, load_limit: "0" }
+        is: 0.5
 
 expect:
   - answers:

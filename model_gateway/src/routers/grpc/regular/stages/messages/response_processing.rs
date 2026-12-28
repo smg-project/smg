@@ -1,10 +1,3 @@
-//! Message response processing stage: streaming and non-streaming response processing
-//!
-//! - For streaming: Builds the reading of the engine's answer and returns the SSE response
-//!   whose body drives it (early exit)
-//! - For non-streaming: Collects the backend response, converts it to an Anthropic `Message`,
-//!   and stores it as FinalResponse::Messages.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -23,7 +16,6 @@ use crate::{
 
 const FUNCTION: &str = "MessageResponseProcessingStage::process";
 
-/// Message response processing stage
 pub(crate) struct MessageResponseProcessingStage {
     processor: processor::ResponseProcessor,
     streaming_processor: Arc<streaming::StreamingProcessor>,
@@ -66,7 +58,6 @@ impl ProcessStage for MessageResponseProcessingStage {
 
             let reservation = RateLimitCell::stream_reservation(ctx.rate_limit_cell.as_deref());
 
-            // Streaming: use StreamingProcessor and return SSE response
             let source = StreamSource::new(
                 ctx.workers.as_ref(),
                 &dispatch,
@@ -90,7 +81,6 @@ impl ProcessStage for MessageResponseProcessingStage {
             return Ok(Some(response));
         }
 
-        // Non-streaming: delegate to ResponseProcessor
         let stop_decoder = stage_output(ctx.response.stop_decoder.as_mut(), FUNCTION)?;
 
         let (response, counts) = self
@@ -103,7 +93,6 @@ impl ProcessStage for MessageResponseProcessingStage {
             )
             .await?;
 
-        // Store the final response, and the engine's counters for the settlement
         ctx.response.final_response = Some(FinalResponse::Messages(Box::new(response)));
         ctx.response.engine_counts = Some(counts);
 

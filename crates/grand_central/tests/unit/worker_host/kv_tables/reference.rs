@@ -1,13 +1,14 @@
-//! The sink's apply path held to a reference index over lossy streams, with
-//! an engine's cache and the wire that shape those streams.
-
 use super::*;
 
-/// One worker of the reference index, emptied by the lane's own admission
-/// and written by the cases' events.
-struct Reference<'a> {
+pub(super) struct Reference<'a> {
     index: &'a mut ReferenceIndexer,
     worker: u32,
+}
+
+impl<'a> Reference<'a> {
+    pub(super) fn new(index: &'a mut ReferenceIndexer, worker: u32) -> Self {
+        Self { index, worker }
+    }
 }
 
 impl Blocks for Reference<'_> {
@@ -34,7 +35,6 @@ impl Written for Reference<'_> {
     }
 }
 
-/// SplitMix64: a stream's only randomness, so a failing seed replays.
 struct Mix(u64);
 
 impl Mix {
@@ -56,8 +56,6 @@ const PROMPTS: usize = 8;
 const LENGTH: usize = 12;
 const STEPS: usize = 1_500;
 
-/// The prompts the engines serve: each starts from nothing or from the
-/// head of an earlier one, so the workers' chains share prefixes and fork.
 fn prompts(mix: &mut Mix) -> Vec<Vec<u64>> {
     let mut all: Vec<Vec<u64>> = Vec::with_capacity(PROMPTS);
     for _ in 0..PROMPTS {
@@ -75,8 +73,6 @@ fn prompts(mix: &mut Mix) -> Vec<Vec<u64>> {
     all
 }
 
-/// One engine's cache: the blocks it holds by name, each with its parent's
-/// name, and its publisher's counter.
 #[derive(Default)]
 struct Engine {
     held: BTreeMap<SequenceHash, (Option<SequenceHash>, ContentHash, usize)>,
@@ -84,8 +80,6 @@ struct Engine {
 }
 
 impl Engine {
-    /// Serve the first `upto` blocks of `prompt`: every block not held is
-    /// stored, each run of them under the block before it.
     fn serve(&mut self, prompt: &[u64], upto: usize) -> Vec<Event> {
         let blocks = chain(&prompt[..upto]);
         let mut events = Vec::new();
@@ -118,7 +112,6 @@ impl Engine {
         events
     }
 
-    /// Evict up to `count` blocks, wherever they sit in their chains.
     fn evict(&mut self, mix: &mut Mix, count: usize) -> Vec<Event> {
         let mut names = Vec::new();
         for _ in 0..count.min(self.held.len()) {
@@ -135,8 +128,6 @@ impl Engine {
         }
     }
 
-    /// The cache as a relay retells it: every block under its parent,
-    /// parents first, in two chunks.
     fn snapshot(&self) -> [Vec<Event>; 2] {
         let mut blocks: Vec<_> = self.held.iter().collect();
         blocks.sort_by_key(|(name, (_, _, depth))| (*depth, **name));
@@ -155,21 +146,13 @@ impl Engine {
     }
 }
 
-/// What the wire does with a worker's next batches.
 enum Wire {
     Live,
-    /// A batch held back: the next reveals the gap and the replay fills it.
     Held(BatchFacts, Vec<Event>),
-    /// A batch lost for good: the next reveals the gap and is lost with it.
     Lost,
-    /// The gap was revealed and no replay comes: the next is lost history.
     Revealed,
 }
 
-/// One batch on the reference index as a lane takes it: through the lane's
-/// own admission, which reads the batch's [`header`], and the events
-/// written where the cursor admits the batch. The stores that came under a
-/// parent the worker does not hold are added to `parentless`.
 fn refer(
     cursor: &mut RankCursor,
     blocks: &mut Reference<'_>,
@@ -186,10 +169,6 @@ fn refer(
     }
 }
 
-/// The tables' index answers every lookup as the reference index does when
-/// both are written by the lane's admission, batch for batch: the stream
-/// evicts in the middle of chains, clears, restarts its publisher, repeats,
-/// holds back and loses batches, and is retold by snapshots.
 #[test]
 fn the_sinks_apply_path_holds_the_index_to_the_reference_over_lossy_streams() {
     for seed in 1..=8u64 {
@@ -252,13 +231,10 @@ fn the_sinks_apply_path_holds_the_index_to_the_reference_over_lossy_streams() {
                     1 => wires[w] = Wire::Held(facts, events),
                     2 => wires[w] = Wire::Lost,
                     3 => {
-                        // A missed stretch too long to keep the state.
                         engine.sequence += 2_000;
                         wires[w] = Wire::Lost;
                     }
                     4 => {
-                        // The publisher starts over on a new connection,
-                        // its cache empty.
                         deliver(facts, &events);
                         engine.held.clear();
                         engine.sequence = 0;
@@ -266,8 +242,6 @@ fn the_sinks_apply_path_holds_the_index_to_the_reference_over_lossy_streams() {
                         cursors[w].reconnected();
                     }
                     5 => {
-                        // A relay retells the cache: the start is said to
-                        // the row, then each chunk adds.
                         store.resync(ids[w], None, ResyncReason::Snapshot);
                         cursors[w].reset();
                         let mut blocks = Reference {
@@ -287,8 +261,6 @@ fn the_sinks_apply_path_holds_the_index_to_the_reference_over_lossy_streams() {
                                 refer(&mut cursors[w], &mut blocks, facts, chunk, &mut parentless);
                             assert_eq!(outcome, expected, "seed {seed} step {step}");
                         }
-                        // The engine's own cache is the answer the reference
-                        // cannot give: a retelling leaves all of it, alone.
                         assert_eq!(
                             store.indexed_blocks(ids[w], 0),
                             engine.held.len(),
@@ -302,7 +274,6 @@ fn the_sinks_apply_path_holds_the_index_to_the_reference_over_lossy_streams() {
                 let prompt = &prompts[mix.below(PROMPTS)];
                 let mut request = prompt[..=mix.below(LENGTH)].to_vec();
                 if mix.below(5) == 0 {
-                    // A request that leaves the prompt at its last block.
                     if let Some(last) = request.last_mut() {
                         *last ^= 2;
                     }

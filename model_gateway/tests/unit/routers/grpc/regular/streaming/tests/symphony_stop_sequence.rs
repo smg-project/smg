@@ -1,12 +1,3 @@
-//! A stop sequence of the request's that matched inside a call reaches Symphony as another
-//! finish than the model's stop: it never completes the call. The model's own stop closes a call
-//! where the table says it does (a stop row, or the tagged syntax's close at the stop); the stop
-//! sequence leaves the call cut, its bytes as the model wrote them, on every driver. The client's
-//! finish reason is the same either way. Which word ends the call (`CallEnd`), which no client
-//! reads, is pinned by the reader's tests. A stop sequence inside the thought rests there where
-//! the response's span says (`StopRest`, which a streamed request alone takes): the client reads
-//! the whole thought and the answer cut at the stop.
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -57,11 +48,6 @@ use crate::routers::grpc::{
     },
 };
 
-/// A `lookup` call as a table writes it, ended by a stop: what the model wrote up to there
-/// (`prefix`), the text the request names as a stop sequence (`stop`), and what the model went
-/// on to write (`rest`). `closed` is the arguments a client reads when the model's own stop ends
-/// the output after `prefix`, `cut` when the stop sequence does; `closed_input` and `cut_input`
-/// are the whole Messages answer's `input` for each.
 struct StoppedCall {
     name: &'static str,
     format: fn() -> Format,
@@ -75,8 +61,6 @@ struct StoppedCall {
     cut_input: Value,
 }
 
-/// The `lookup` tool with its parameters declared, so that a tagged syntax writes a value as it
-/// arrives: `city` a string, `days` an integer.
 fn declared_tools() -> Arc<[Tool]> {
     serde_json::from_value::<Vec<Tool>>(json!([{
         "type": "function", "function": {
@@ -90,15 +74,13 @@ fn declared_tools() -> Arc<[Tool]> {
     .into()
 }
 
-/// MiniMax M3's template writes its separator before every tag.
 fn separated(text: &str) -> String {
     text.replace('<', &format!("{SEPARATOR}<"))
 }
 
 impl StoppedCall {
-    /// Muse Spark, whose stop row closes the call the model's stop finds open, the stop sequence
-    /// the next parameter's tag. The call is given as data, which closes its object at the end
-    /// of its text whatever ended it: the client reads the same arguments at either stop.
+    /// The call is given as data, which closes its object at the end of its text whatever ended it,
+    /// so the model's stop and the stop sequence give the same arguments.
     fn muse_spark() -> Self {
         Self {
             name: "muse_spark",
@@ -118,8 +100,6 @@ impl StoppedCall {
         }
     }
 
-    /// MiniMax M3, the stop sequence the next parameter's tag: the model's stop between two
-    /// parameters closes the object.
     fn minimax_m3_between_parameters() -> Self {
         Self {
             name: "minimax_m3 between parameters",
@@ -138,8 +118,6 @@ impl StoppedCall {
         }
     }
 
-    /// MiniMax M3, the stop sequence inside a parameter's value: the model's stop there closes
-    /// the string and the object, where the cut leaves no member whole.
     fn minimax_m3_inside_a_value() -> Self {
         Self {
             name: "minimax_m3 inside a value",
@@ -155,7 +133,6 @@ impl StoppedCall {
         }
     }
 
-    /// Every call the tests read.
     fn all() -> [Self; 3] {
         [
             Self::muse_spark(),
@@ -164,7 +141,6 @@ impl StoppedCall {
         ]
     }
 
-    /// The whole output the model wrote, the stop sequence in it.
     fn output(&self) -> String {
         format!("{}{}{}", self.prefix, self.stop, self.rest)
     }
@@ -182,28 +158,21 @@ impl StoppedCall {
     }
 }
 
-/// How the output ended.
 #[derive(Clone, Copy, Debug)]
 enum End {
-    /// The model's own stop after the prefix: the engine's `stop`, no stop sequence matched.
     ModelStop,
-    /// The gateway's stop decoder matched the request's stop sequence.
     DecoderMatched,
-    /// The engine matched the request's stop sequence and reports the string.
     EngineMatched,
-    /// The token limit cut the output after the prefix: the call a cut finds open.
     TokenLimit,
 }
 
 const ENDS: [End; 3] = [End::ModelStop, End::DecoderMatched, End::EngineMatched];
 
 impl End {
-    /// Whether a stop sequence ended the output.
     fn stop_sequence(self) -> bool {
         matches!(self, End::DecoderMatched | End::EngineMatched)
     }
 
-    /// The arguments a client reads for `call` ended this way.
     fn arguments(self, call: &StoppedCall) -> &'static str {
         match self {
             End::ModelStop => call.closed,
@@ -211,8 +180,6 @@ impl End {
         }
     }
 
-    /// The text the engine sends: the whole output where the gateway's decoder stops it, the
-    /// prefix where the model or the engine ended it there.
     fn engine_output(self, call: &StoppedCall) -> String {
         match self {
             End::DecoderMatched => call.output(),
@@ -220,12 +187,10 @@ impl End {
         }
     }
 
-    /// The stop sequence the request gives the gateway's decoder.
     fn decoder_stop(self, call: &StoppedCall) -> Option<&'static str> {
         matches!(self, End::DecoderMatched).then_some(call.stop)
     }
 
-    /// The matched stop the client is told.
     fn matched_stop(self, call: &StoppedCall) -> Value {
         match self {
             End::ModelStop | End::TokenLimit => Value::Null,
@@ -233,7 +198,6 @@ impl End {
         }
     }
 
-    /// The engine's finish reason.
     fn reason(self) -> &'static str {
         match self {
             End::TokenLimit => "length",
@@ -241,7 +205,6 @@ impl End {
         }
     }
 
-    /// The engine's Complete frame for this end.
     fn complete(self, call: &StoppedCall) -> proto::GenerateResponse {
         let mut frame = complete(0, self.reason());
         if let (End::EngineMatched, Some(proto::generate_response::Response::Complete(done))) =
@@ -252,7 +215,6 @@ impl End {
         frame
     }
 
-    /// What a stop of this kind does to the call, for an assertion's message.
     fn expected(self) -> &'static str {
         match self {
             End::ModelStop => "the model's stop closes the call",
@@ -262,8 +224,6 @@ impl End {
     }
 }
 
-/// The engine's frames for `call` ended as `end`: the prefix as one chunk, the rest (where the
-/// engine sends it) as another, then the engine's Complete when `completed`.
 fn frames(call: &StoppedCall, end: End, completed: bool) -> Vec<proto::GenerateResponse> {
     let output = end.engine_output(call);
     let (head, tail) = output.split_at(call.prefix.len());
@@ -277,7 +237,6 @@ fn frames(call: &StoppedCall, end: End, completed: bool) -> Vec<proto::GenerateR
     responses
 }
 
-/// The whole chat choice for `call` ended as `end`, read by the non-streaming driver.
 async fn whole_choice(call: &StoppedCall, end: End) -> ChatChoice {
     let output_ids: Vec<u32> = end.engine_output(call).chars().map(u32::from).collect();
     let complete = ProtoGenerateComplete::TokenSpeed(tokenspeed_proto::GenerateComplete {
@@ -309,7 +268,6 @@ async fn whole_choice(call: &StoppedCall, end: End) -> ChatChoice {
     choice
 }
 
-/// The chat stream's events for `call` ended as `end`.
 async fn streamed_chat(call: &StoppedCall, end: End) -> Vec<Value> {
     let (stream, server) = scripted_stream(frames(call, end, true), "0").await;
     let (tx, rx) = sse_channel();
@@ -338,8 +296,6 @@ async fn streamed_chat(call: &StoppedCall, end: End) -> Vec<Value> {
     events
 }
 
-/// The tool-call arguments of choice 0 as streamed, joined, the name of each call that started,
-/// and the finish chunk's reason and matched stop.
 fn streamed_call(events: &[Value]) -> (Vec<String>, String, String, Value) {
     let mut names = Vec::new();
     let mut arguments = String::new();
@@ -412,9 +368,8 @@ async fn a_whole_call_a_stop_sequence_ended_stays_cut_where_the_models_stop_clos
 async fn a_streamed_call_a_stop_sequence_ended_stays_cut_where_the_models_stop_closes_it() {
     for call in StoppedCall::all() {
         let name = call.name;
-        // What the client reads beside a call the token limit cut at the same place: a table may
-        // release text it held when a cut finds the call open (MiniMax M3's newline before the
-        // next tag, as a malformed run's text, which is content).
+        // A table may release text it held when a cut finds the call open, such as MiniMax M3's
+        // newline before the next tag.
         let beside_a_cut = chat_text(&streamed_chat(&call, End::TokenLimit).await, 0, "content");
         for end in ENDS {
             let events = streamed_chat(&call, end).await;
@@ -454,8 +409,6 @@ async fn a_streamed_call_a_stop_sequence_ended_stays_cut_where_the_models_stop_c
     }
 }
 
-/// A Messages stream's `tool_use` input as streamed, joined, and its stop reason and stop
-/// sequence.
 fn streamed_input(events: &[Value]) -> (String, Value, Value) {
     let input = events
         .iter()
@@ -473,9 +426,6 @@ fn streamed_input(events: &[Value]) -> (String, Value, Value) {
     )
 }
 
-/// The Messages stream ends at the engine's Complete or, where the gateway's decoder matched
-/// the stop sequence, also at the transport's end with no Complete: both ends read the stop as
-/// the stop it was.
 #[tokio::test]
 async fn a_streamed_message_call_a_stop_sequence_ended_stays_cut() {
     for call in StoppedCall::all() {
@@ -516,9 +466,6 @@ async fn a_streamed_message_call_a_stop_sequence_ended_stays_cut() {
     }
 }
 
-/// The whole Messages answer's `input` is the value the arguments' complete members make: a stop
-/// sequence between two parameters gives the members the model's stop does, one inside a value
-/// leaves that member out, where the model's stop closes the value.
 #[tokio::test]
 async fn a_whole_message_call_a_stop_sequence_ended_keeps_its_complete_members_alone() {
     for call in StoppedCall::all() {
@@ -592,8 +539,6 @@ const OPEN: u32 = 0x11_0000;
 const CLOSE: u32 = 0x11_0001;
 const MARKERS: [(&str, u32); 2] = [("<think>", OPEN), ("</think>", CLOSE)];
 
-/// The character tokenizer with the thought's two markers as one token each, so the thought's
-/// span stands in the output's ids, as it does for a model whose markers are one token each.
 #[derive(Default)]
 struct Marked {
     characters: CharacterTokenizer,
@@ -674,8 +619,6 @@ impl Tokenizer for Marked {
     }
 }
 
-/// A Qwen3 prompt that opened the thought, and an output whose thought holds the request's stop
-/// sequence, as does its answer.
 const OPENED: &str = "<|im_start|>assistant\n<think>\n";
 const STOP: &str = "STOP";
 const THOUGHT: &str = "weigh the STOP sign";
@@ -1084,7 +1027,6 @@ async fn each_chunks_score_list_scores_its_own_tokens_alone() {
             ..Default::default()
         }
     };
-    // A row goes out only on a token of its own chunk, through any stop.
     for (stop, chunks, expected) in [
         ("z", &[("a", "ab"), ("c", "c"), ("d", "d")][..], "acd"),
         (
@@ -1362,9 +1304,8 @@ async fn events_with_stop(
 async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
     use crate::rate_limit::{test_support::RecordingBackend, UsageSettlement};
 
-    // Rows with no second chunk count the prompt on the Complete alone. A
-    // Complete of 4 counts an end token trimmed past the stop, one of 2 lags
-    // the IDs. In the last three rows the stop's chunk reports one for its three.
+    // Rows with no second chunk count the prompt on the Complete alone. A Complete of 4 counts an
+    // end token trimmed past the stop, one of 2 lags the IDs.
     let frame = |text, completion_tokens, reasoning_tokens, prompt| sglang::GenerateResponse {
         response: Some(SchedulerEvent::Chunk(sglang::GenerateStreamChunk {
             token_ids: marked_ids(text),
@@ -1427,7 +1368,6 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
                 "chat={chat} {next:?} {complete}"
             );
             if chat {
-                // The role chunk shows the count the worker reported with it.
                 for event in &events[usize::from(reported != 3)..] {
                     let usage = &event["usage"];
                     assert_eq!(usage["completion_tokens"], 3, "{event}");
@@ -1436,7 +1376,6 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
                         "{event}"
                     );
                 }
-                // A Complete that counts no output past the stop settles the predictions too.
                 let [accepted, rejected] = if count <= 3 { [2, 1] } else { [0, 0] };
                 let details = &events.last().expect("usage")["usage"]["completion_tokens_details"];
                 assert_eq!(details["accepted_prediction_tokens"], accepted, "{next:?}");
@@ -1581,20 +1520,16 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
                 assert_eq!(row["top_logprobs"][0]["token"], expected);
             }
         };
-    // TokenSpeed's gRPC list, cut from a running list, counts only as the
-    // chunk's own run after the first chunk; every other wire scores its own
-    // chunk alone.
+    // TokenSpeed's gRPC list, cut from a running list, counts only as the chunk's own run after the
+    // first chunk; every other wire scores its own chunk alone.
     for (chunk, scored, running, own) in [
         ("cdef", "cdef", &[0, 1][..], &[0, 1][..]),
         ("cdef", "cdefg", &[0, 1], &[0, 1]),
         ("cdef", "def", &[], &[0]),
-        // The chunk's own run wins over a later row repeating one of its IDs.
         ("cdef", "cdefc", &[0, 1], &[0, 1]),
         ("cdef", "cf", &[], &[0]),
         ("cdef", "cbd", &[], &[2]),
         ("cdef", "cbe", &[], &[]),
-        // A last stop ID, the decoder's or the engine's alone, that no token of
-        // the chunk takes scored a stop the worker trimmed.
         ("cd", "dg", &[], &[0]),
         ("cd", "bdg", &[], &[1]),
         ("cd", "dh", &[], &[0]),
@@ -1885,7 +1820,6 @@ fn a_token_held_until_after_the_close_counts_at_the_token_that_releases_it() {
     }
 }
 
-/// A streamed Qwen3 message after `OPENED` with the one stop sequence.
 async fn marked_message(
     stop: &str,
     span: bool,

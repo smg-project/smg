@@ -1,7 +1,3 @@
-//! Outside the typed group, routes that read whole bodies must match the typed routes on stalls.
-//! For oversized bodies with no declared length, WebRTC returns the payload limit error
-//! while uploads keep the multipart form error. These tests use no workers or serving key.
-
 use std::{convert::Infallible, sync::OnceLock};
 
 use axum::{
@@ -62,7 +58,6 @@ fn context_of(router_config: RouterConfig) -> Arc<AppContext> {
     )
 }
 
-/// `gateway` selects the router for each request.
 fn app_of(context: Arc<AppContext>, gateway: Gateway) -> Router {
     let state = Arc::new(AppState {
         router: Arc::new(gateway),
@@ -87,7 +82,6 @@ fn app_of(context: Arc<AppContext>, gateway: Gateway) -> Router {
     .expect("the routes build")
 }
 
-/// The HTTP router reads the whole WebRTC setup body before choosing a worker.
 async fn app_with_http_router() -> Router {
     let context = context_of(
         RouterConfig::builder()
@@ -100,7 +94,6 @@ async fn app_with_http_router() -> Router {
     app_of(context, gateway)
 }
 
-/// The client stays connected without sending a byte.
 fn stopped(path: &str, content_type: &str) -> Request {
     http::Request::post(path)
         .header(CONTENT_TYPE, content_type)
@@ -110,7 +103,6 @@ fn stopped(path: &str, content_type: &str) -> Request {
         .expect("a request")
 }
 
-/// A form with one file and no `model` field, one piece every 500 ms for six seconds.
 fn moving_upload() -> Request {
     let head = Bytes::from_static(
         b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n",
@@ -128,7 +120,6 @@ fn moving_upload() -> Request {
         .expect("a request")
 }
 
-/// On the paused clock, allow well past the stall timeout for an answer.
 async fn answer_of(app: Router, request: Request) -> Response {
     tokio::time::timeout(Duration::from_secs(60), app.oneshot(request))
         .await
@@ -194,7 +185,6 @@ async fn a_chunked_webrtc_set_up_over_the_payload_limit_is_413_request_body_too_
     assert_eq!(error_code(response).await, REQUEST_BODY_TOO_LARGE);
 }
 
-/// Only the stall clock bounds this read. The missing `model` error proves it reached the end.
 #[tokio::test(start_paused = true)]
 async fn a_moving_upload_is_read_past_the_request_timeout() {
     let router_config = RouterConfig::builder()
@@ -204,6 +194,23 @@ async fn a_moving_upload_is_read_past_the_request_timeout() {
     let response = answer_of(app_with(router_config), moving_upload()).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(error_code(response).await, "missing_required_parameter");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_moving_upload_is_read_past_the_request_timeout_too() {
+    let router_config = RouterConfig::builder()
+        .stream_body_stall_timeout_secs(1)
+        .request_timeout_secs(2)
+        .build_unchecked();
+    let mut context = context_of(router_config);
+    let bucket = Arc::new(middleware::TokenBucket::new(1, 0));
+    bucket.try_acquire(1.0).expect("the only token");
+    Arc::get_mut(&mut context).expect("one owner").rate_limiter = Some(bucket);
+    let gateway = Gateway::new(context.worker_registry.clone());
+    let started = tokio::time::Instant::now();
+    let response = answer_of(app_of(context, gateway), moving_upload()).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(started.elapsed(), Duration::from_secs(6));
 }
 
 #[tokio::test(start_paused = true)]

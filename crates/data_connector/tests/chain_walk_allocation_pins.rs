@@ -1,8 +1,3 @@
-//! What a read of a response chain from the memory store allocates, pinned
-//! against the length of the chain, so the next change that copies something
-//! at every hop fails a test rather than moving a number nobody reads. A
-//! separate executable, so it can declare the counting allocator the pin needs.
-
 #![expect(
     clippy::expect_used,
     clippy::print_stderr,
@@ -21,10 +16,8 @@ use tokio::runtime::Runtime;
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The longest chain a scoped read answers: the depth limit of the store.
 const LONGEST_CHAIN: usize = 100;
 
-/// A store that holds one chain of `hops` responses, and the id of its newest.
 fn chain_of(runtime: &Runtime, hops: usize) -> (MemoryResponseStorage, ResponseId) {
     let store = MemoryResponseStorage::new();
     let mut newest = None;
@@ -37,12 +30,8 @@ fn chain_of(runtime: &Runtime, hops: usize) -> (MemoryResponseStorage, ResponseI
     (store, newest.expect("a chain holds at least one response"))
 }
 
-/// The allocation calls of one whole chain read and of one scoped chain read
-/// from the newest response of a chain of `hops`, without what the runtime
-/// asks for itself; printed for the Numbers table.
 fn calls_of_a_read(runtime: &Runtime, hops: usize) -> (usize, usize) {
     let (store, newest) = chain_of(runtime, hops);
-    // Warm: whatever a first read builds once is not the pin's.
     let warm = runtime
         .block_on(store.get_response_chain(&newest, Some(hops)))
         .expect("a chain read");
@@ -63,17 +52,11 @@ fn calls_of_a_read(runtime: &Runtime, hops: usize) -> (usize, usize) {
     (whole_calls, scoped_calls)
 }
 
-/// A chain read follows `previous_response_id` from record to record under one
-/// read lock and borrows each id from the record it has just read. What it
-/// allocates is the list it answers and its boxed future, so the calls of a
-/// read stay under its hops; a copy of the id at every hop asks one call a hop
-/// and more.
 #[test]
 fn a_chain_read_copies_no_id_at_a_hop() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a current-thread runtime");
-    // The short chains are read for the Numbers table alone.
     calls_of_a_read(&runtime, 1);
     calls_of_a_read(&runtime, 10);
 

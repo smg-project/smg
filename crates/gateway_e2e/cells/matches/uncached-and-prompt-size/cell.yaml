@@ -1,0 +1,34 @@
+shows: A match of a prompt size and an uncached size takes only the requests inside both ranges, and a request outside either falls to the next binding.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2, 4 and 8: a match that asked one range alone would move
+  # 2 or 4 to the first binding.
+  - send: { as: inside, count: 1, prompt_tokens: 300 }
+  # Too small a prompt, though its uncached tokens are within 500.
+  - send: { as: short, count: 2, prompt_tokens: 50 }
+  # Too many uncached tokens, though the prompt is over 100.
+  - send: { as: uncached, count: 4, prompt_tokens: 600 }
+  # The two edges at once: 100 and 500 are both taken.
+  - send: { as: lower-edge, count: 8, prompt_tokens: 100 }
+  - send: { as: upper-edge, count: 16, prompt_tokens: 500 }
+
+expect:
+  - answers: { of: inside, status: 200 }
+  - answers: { of: short, status: 200 }
+  - answers: { of: uncached, status: 200 }
+  - answers: { of: lower-edge, status: 200 }
+  - answers: { of: upper-edge, status: 200 }
+  # 1 + 8 + 16.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: both }
+      is: 25
+  # 2 + 4.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 6
+  - received: { a: 31 }

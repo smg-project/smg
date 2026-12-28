@@ -1,0 +1,31 @@
+shows: Thirty requests that arrive together under a budget of ten pass exactly ten, and refuse the other twenty with 429 policy_rate_limit_exceeded.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: burst, count: 30, at_once: true }
+
+expect:
+  # The limit's lock judges each request alone, so no two take the last
+  # room. The burst lasts well under 6 seconds, so no request refills.
+  - answers:
+      of: burst
+      status: { 200: 10, 429: 20 }
+      worker: { a: 10 }
+  - answers:
+      of: burst
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 5, max: 6 }
+  - received: { a: 10 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: ten, result: passed }
+      is: 10
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: ten, result: refused, amount: requests }
+      is: 20

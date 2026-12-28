@@ -1,28 +1,8 @@
-//! The recorder of the gateway's minimum-tokens rank: each row is one worker
-//! with its data-parallel ranks, a list of steps and the rank each request
-//! took. A step is what the rank cache is handed: a poll's answer
-//! (a row a rank), a poll that failed, the worker's loads dropped as it
-//! leaves the ready set, or a request, which asks the rank cache's select
-//! for a rank and books its estimated tokens on the rank it takes. The
-//! gateway's minimum-tokens policy forwards a request to that select and
-//! adds nothing. A request that finds no rank records `null`. The Grand
-//! Central crate replays the rows through the rank cache of the load
-//! monitor a host builds
-//! (`crates/grand_central/tests/classic/minimum_tokens.rs`).
-//!
-//! This file is an ignored test of the worker crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the sheet
-//! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
-//! recorded from. The sheets the Grand Central crate replays are in
-//! `crates/grand_central/tests/classic/sheets`; to record this one again:
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg-worker --all-features --lib load::monitor::classic_minimum_tokens_rows -- --ignored --nocapture
-//! ```
-//!
-//! Nothing in a row draws. The recorder runs each row twice, each time from
-//! a fresh monitor and a fresh worker, and stops if the two runs differ.
+//! Records the gateway's minimum-tokens rank rows; run ignored with CLASSIC_ROWS_OUT and
+//! CLASSIC_ROWS_COMMIT set, and Grand Central replays them from
+//! `crates/grand_central/tests/classic/sheets`. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg-worker --all-features --lib
+//! load::monitor::classic_minimum_tokens_rows -- --ignored --nocapture`.
 
 use std::{fs, path::PathBuf};
 
@@ -39,9 +19,6 @@ use crate::{
 const URL: &str = "http://w0:8000";
 const MODEL: &str = "m";
 
-/// One rank's row in a poll's answer: the tokens its cache uses, which is
-/// the count the rank cache reads, its token capacity, and the
-/// context tokens of the requests it holds where the rank reports them.
 #[derive(Clone, Copy, Serialize)]
 struct Figures {
     used: u32,
@@ -49,13 +26,10 @@ struct Figures {
     resident: Option<u32>,
 }
 
-/// A rank with token capacity whose requests hold every token it uses.
 const fn rank(used: u32) -> Option<Figures> {
     held(used, used)
 }
 
-/// A rank with token capacity that uses `used` tokens while its requests
-/// hold `resident` context tokens.
 #[expect(
     clippy::unnecessary_wraps,
     reason = "an entry of a poll's answer: `None` is a rank the answer omits"
@@ -68,7 +42,6 @@ const fn held(used: u32, resident: u32) -> Option<Figures> {
     })
 }
 
-/// A rank whose row carries no token capacity.
 #[expect(
     clippy::unnecessary_wraps,
     reason = "an entry of a poll's answer: `None` is a rank the answer omits"
@@ -81,7 +54,6 @@ const fn bare(used: u32) -> Option<Figures> {
     })
 }
 
-/// A rank with token capacity that reports no context tokens.
 #[expect(
     clippy::unnecessary_wraps,
     reason = "an entry of a poll's answer: `None` is a rank the answer omits"
@@ -97,14 +69,9 @@ const fn silent(used: u32) -> Option<Figures> {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// A poll's answer: a row a rank, in rank order, `null` where the answer
-    /// omits the rank.
     Poll(Vec<Option<Figures>>),
-    /// A poll that failed.
     Failed,
-    /// The worker leaves the ready set and its loads are dropped.
     Evict,
-    /// A request of `cost` estimated tokens asks for a rank.
     Pick { cost: u32 },
 }
 
@@ -112,7 +79,6 @@ const fn pick(cost: u32) -> Step {
     Step::Pick { cost }
 }
 
-/// The rank each request took, in order: `null` where it found none.
 #[derive(Serialize)]
 struct Outcome {
     sequence: Vec<Option<usize>>,
@@ -121,7 +87,6 @@ struct Outcome {
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
-    /// The worker's data-parallel ranks.
     ranks: usize,
     /// The worker's own rank where it stands for one rank of its engine;
     /// `null` where it stands for every rank.
@@ -141,7 +106,6 @@ fn count(n: u32) -> i32 {
     i32::try_from(n).expect("a row's count fits the report's field")
 }
 
-/// A poll's answer as an engine sends it: one entry for each rank it names.
 fn answer(ranks: usize, figures: &[Option<Figures>]) -> WorkerLoadResponse {
     WorkerLoadResponse {
         dp_rank_count: i32::try_from(ranks).expect("a row's ranks fit the report's field"),
@@ -162,14 +126,6 @@ fn answer(ranks: usize, figures: &[Option<Figures>]) -> WorkerLoadResponse {
     }
 }
 
-/// One run of a row from a fresh monitor and a fresh worker: the rank each
-/// request took. Each step reaches the rank cache as the monitor's poll loop
-/// hands it over, under the worker's own URL, which names its rank where it
-/// stands for one: an answer with no row drops the worker's ranks, or its own
-/// rank where the worker stands for one; an answer with absolute token data
-/// whose rows are ranks replaces the worker's ranks whole; any other answer
-/// drops them; a failed poll changes nothing; the eviction goes through the
-/// monitor's own; a request goes through the rank cache's select.
 fn run(ranks: usize, pinned: Option<usize>, steps: &[Step]) -> Vec<Option<usize>> {
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::new(

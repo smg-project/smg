@@ -1,0 +1,11 @@
+# Random over a cost of the queue each worker reports. The picker draws a
+# worker uniformly and reads no score.
+apiVersion: smg.policy/v1
+profiles:
+  draw:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.queued: 1 }
+          unreported: missing-as-zero
+    pick: random

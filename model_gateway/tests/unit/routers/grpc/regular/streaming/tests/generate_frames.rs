@@ -1,16 +1,3 @@
-//! The generate stream's frames, on the plain loop and on the loop that
-//! carries logprobs (the prefill-decode loop delegates to the second): the
-//! first token's frame reaches the connection before the reading runs on
-//! into a burst, with the one yield of its hand-off (the stream's first
-//! frame is the first token's, so the body's own yield after it makes the
-//! two); the chunks ready behind the first token share one frame; and a
-//! chunk the tokenizer cannot decode fails the stream after the chunks
-//! written ahead of it have left; and a burst past the flush bound leaves
-//! its full frame through the bound's flush and its remainder through the
-//! one poll's flush with the channel full, before the engine's next message
-//! is read. The events are the ones the loops wrote when every event had a
-//! frame of its own: `generate_bytes` pins their bytes.
-
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -41,11 +28,10 @@ fn ctx(return_logprob: bool) -> GenerateStreamContext {
         model: MODEL.to_string(),
         expected_choices: 1,
         dispatch_wait: None,
+        selection: None,
     }
 }
 
-/// A chunk of raw token ids: an id that is no character (a surrogate) is one
-/// the character tokenizer cannot decode.
 fn chunk_of_ids(index: u32, token_ids: Vec<u32>) -> proto::GenerateResponse {
     proto::GenerateResponse {
         response: Some(GenerationEvent::Chunk(proto::GenerateStreamChunk {
@@ -57,8 +43,6 @@ fn chunk_of_ids(index: u32, token_ids: Vec<u32>) -> proto::GenerateResponse {
     }
 }
 
-/// The `text` of each generate event in `frame`, in order: the choice's
-/// text so far, as a generate event carries it.
 fn texts_of(frame: &[u8]) -> Vec<String> {
     std::str::from_utf8(frame)
         .expect("UTF-8 SSE")
@@ -69,10 +53,6 @@ fn texts_of(frame: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The body of the generate loop (`with_logprobs`: the one that carries
-/// logprobs) reading `responses`, ready at once: the frames it hands out by
-/// polling the reading in place, as a response's body does; the flag turns
-/// true when the loop returned a failure.
 async fn driven_body(
     with_logprobs: bool,
     responses: Vec<proto::GenerateResponse>,
@@ -81,7 +61,6 @@ async fn driven_body(
     driven_body_of(with_logprobs, stream, server)
 }
 
-/// [`driven_body`] over `stream` (the mock server behind it in `server`).
 fn driven_body_of(
     with_logprobs: bool,
     stream: ProtoStream,
@@ -107,9 +86,6 @@ fn driven_body_of(
     (DrivenBody::new(Box::pin(reading), rx), failed, server)
 }
 
-/// The first token's frame leaves alone and is pending to the connection
-/// before the burst behind it is read; the burst shares one frame (the
-/// finish among it), in the events' order.
 #[tokio::test]
 async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is_read_on_the_generate_stream(
 ) {
@@ -135,16 +111,14 @@ async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is
             ["a"],
             "the body's first frame is the first token's, alone (logprobs {with_logprobs})"
         );
-        // The pull after it: pending (the body's own yield after its first
-        // frame), so the connection writes the first token's frame before
-        // the reading runs on.
+        // Pending (the body's own yield after its first frame): the connection writes the first
+        // token's frame before the reading runs on.
         let next = pull(&mut body).await;
         assert!(
             next.is_pending(),
             "the pull after the first token's frame is pending, not a frame (logprobs {with_logprobs}): {next:?}"
         );
-        // The pull after that: the burst's frame, the reading having yielded
-        // once at the hand-off. Pending here would be a second yield.
+        // The reading yielded once at the hand-off; a pending here would be a second yield.
         let next = pull(&mut body).await;
         let Poll::Ready(Some(Ok(burst))) = next else {
             panic!("the pull after the pending one is the burst's frame (logprobs {with_logprobs}): {next:?}");
@@ -167,10 +141,6 @@ async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is
     }
 }
 
-/// A chunk the tokenizer cannot decode after the first frame fails the
-/// stream, and the chunk written ahead of it reaches the client first: it was
-/// buffered behind the first token's frame because the failing chunk was
-/// ready in the same poll, and the loop flushes it before it returns.
 #[tokio::test]
 async fn a_chunk_that_cannot_be_decoded_fails_the_generate_stream_after_the_chunks_ahead_of_it_have_left(
 ) {
@@ -214,24 +184,14 @@ async fn a_chunk_that_cannot_be_decoded_fails_the_generate_stream_after_the_chun
     }
 }
 
-/// A burst past the flush bound behind the first token leaves its full frame
-/// in the channel's one slot through the bound's flush; the remainder behind
-/// it finds the slot still full when the engine goes quiet and leaves through
-/// the awaited send after the one poll (the full-channel hand-back of
-/// `flush_in_poll`), before the engine's next message is read; the frames
-/// joined are the events' bytes in order.
 #[tokio::test]
 async fn the_remainder_behind_a_full_frame_leaves_before_the_next_engine_message_on_the_generate_stream(
 ) {
     for with_logprobs in [false, true] {
-        // Every event carries the text so far, one character more per chunk:
-        // the burst's frames pass CHUNK_FLUSH_BYTES well before its end.
         let burst: Vec<_> = (0..200).map(|_| chunk(0, "a")).collect();
         let (open, gate) = oneshot::channel();
         let (stream, server) = gated_stream(burst, gate, vec![complete(0, "stop")], "0").await;
         let (mut body, failed, server) = driven_body_of(with_logprobs, stream, server);
-        // The frames until the body is pending twice in a row: the reading
-        // parked on the quiet engine, every frame it had written out.
         let mut frames: Vec<Bytes> = Vec::new();
         let mut pending_in_a_row = 0;
         while pending_in_a_row < 2 {
@@ -262,7 +222,6 @@ async fn the_remainder_behind_a_full_frame_leaves_before_the_next_engine_message
             "the remainder leaves as a partial frame before the engine's next message (logprobs {with_logprobs}): {} bytes",
             remainder.len()
         );
-        // The engine's next message: only now.
         open.send(()).expect("the gate");
         let rest: Vec<Vec<String>> = body
             .map(|frame| texts_of(&frame.expect("a write")))

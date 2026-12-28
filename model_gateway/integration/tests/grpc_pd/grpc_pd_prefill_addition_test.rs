@@ -1,10 +1,3 @@
-//! A prefill worker joins a PD deployment whose prefill policy partitions
-//! requests by size across the prefill workers (`bucket`). The registration
-//! step hands the bucket every prefill worker again; afterwards the sizes
-//! have to be shared among all of them as the first split shared them, the
-//! newcomer included. A re-split that pins every size to the first worker
-//! turns the partition into a single-worker queue.
-
 use std::{sync::Arc, time::Duration};
 
 use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
@@ -23,15 +16,11 @@ use super::prefill_worker_for;
 use crate::common;
 
 const MODEL: &str = "pd-prefill-addition-test-model";
-/// The bucket's first split hands 4096 size units out evenly: two prefill
-/// workers own [0, 2047] and [2048, ..), three own [0, 1364], [1365, 2729]
-/// and [2730, ..). The mock tokenizer turns every `test` of a prompt into
-/// one token, so a prompt's word count is the size the policy sees.
+/// The initial 4096 units split at 2048 for two workers and at 1365 and 2730 for three.
 const SMALL: usize = 100;
 const MID: usize = 2000;
 const LARGE: usize = 3000;
 
-/// Spawn a canned mock gRPC worker in-process.
 #[expect(
     clippy::expect_used,
     clippy::disallowed_methods,
@@ -69,8 +58,6 @@ async fn start_mock_grpc_worker() -> u16 {
     port
 }
 
-/// A worker of `worker_type` for the mock on `port`, as the rendezvous-room
-/// runtime the canned mock serves.
 fn worker(port: u16, worker_type: WorkerType) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
@@ -98,15 +85,8 @@ impl Bed {
         self.prefill_workers[index].url().to_string()
     }
 
-    /// Register one more prefill worker, then do what the registration
-    /// workflow's policy step does once it is in: hand the bucket policy
-    /// every prefill worker again. Returns the newcomer's URL.
-    ///
-    /// This mirrors `UpdatePoliciesStep` rather than running it: the bed
-    /// registers its mock workers directly, where the removal test drives the
-    /// removal job. Driving the registration job here, so that the step's
-    /// own listing is what the test exercises, is owed, together with the
-    /// helpers this file shares with the removal test.
+    /// Direct registration bypasses the job's worker listing. Give `bucket` the full prefill
+    /// list as `UpdatePoliciesStep` does. The removal test runs the removal job.
     #[expect(
         clippy::unwrap_used,
         reason = "test helper - panicking on failure is intentional"
@@ -125,8 +105,6 @@ impl Bed {
     }
 }
 
-/// A PD gRPC router with the bucket prefill policy over `prefill_ports` mock
-/// prefill workers and one mock decode worker.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -138,8 +116,6 @@ async fn build_bed(prefill_ports: &[u16], decode_port: u16) -> Bed {
             prefill_urls: vec![],
             decode_urls: vec![],
             prefill_policy: Some(PolicyConfig::Bucket {
-                // Selection follows the size partition alone: no load spill
-                // and no boundary adjustment within the test.
                 balance_abs_threshold: usize::MAX,
                 balance_rel_threshold: 1.0001,
                 bucket_adjust_interval_secs: 3600,
@@ -186,8 +162,6 @@ async fn build_bed(prefill_ports: &[u16], decode_port: u16) -> Bed {
     let router = RouterFactory::create_router(&app_context)
         .await
         .expect("PD gRPC router should build");
-    // What the registration workflow's policy step does once prefill workers
-    // are in: the bucket policy learns their URLs and splits the sizes.
     app_context
         .policy_registry
         .init_pd_bucket_policies(&prefill_workers);
@@ -202,8 +176,6 @@ fn tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("pd-prefill-addition-test-tenant"))
 }
 
-/// Which prefill worker took each of `rounds` requests of every size, as
-/// (size, worker) in request order.
 async fn placements(bed: &Bed, rounds: usize) -> Vec<(usize, String)> {
     let mut placements = Vec::new();
     for _ in 0..rounds {
@@ -217,10 +189,6 @@ async fn placements(bed: &Bed, rounds: usize) -> Vec<(usize, String)> {
     placements
 }
 
-/// Two prefill workers take requests of every size; a third joins while
-/// they flow. Afterwards the mid-size requests reach the second worker and
-/// the large ones the newcomer: the sizes are shared among three as the
-/// first split shared them among two, not all handed to the first.
 #[tokio::test]
 async fn a_prefill_worker_that_joins_during_traffic_takes_its_share_of_the_sizes() {
     let prefill = [

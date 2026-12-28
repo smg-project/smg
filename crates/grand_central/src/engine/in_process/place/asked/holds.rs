@@ -1,16 +1,14 @@
-//! Check controller targets best first against the host's current lists. The route must
-//! admit a ready single worker or both ready sides of a pair. See [`encoders_hold`] for
-//! encoders. Runtime checks apply to each side.
-//!
-//! A breaker veto excludes the worker for this host until the window or session ends or
-//! the host's follower lifts it. If only that worker could serve a request, either engine
-//! sheds it while the breaker refuses it. The controller can keep shedding it until the
-//! veto ends even if the breaker allows an earlier trial.
+//! A breaker veto excludes the worker for this host until the window or session ends or the
+//! follower lifts it, so the controller can keep shedding a request only that worker could serve
+//! even if the breaker allows an earlier trial.
 
-use std::{iter, ptr, sync::Arc, time::Duration};
+use std::{
+    iter, ptr,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use smg_worker::{
-    health::circuit_breaker::CircuitState,
     identity::basic::{BasicWorker, Worker},
     registry::Generation,
 };
@@ -36,10 +34,8 @@ use crate::{
     worker_host::Objects,
 };
 
-/// Index in the pick, host worker and optional decode.
 type Taken = (usize, Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 
-/// Match `sendable` on one routing-state read. Ask the route only about ready workers.
 pub(super) fn sends<G: Generation>(
     found: Found<'_, G>,
     request: &PlaceRequest<'_>,
@@ -49,7 +45,6 @@ pub(super) fn sends<G: Generation>(
     stands_ready(found, row, worker) && admitted(request, worker)
 }
 
-/// The list containing the target and the link that returned it, for [`says_refused`].
 pub(super) struct Found<'a, G> {
     pub(super) objects: &'a Objects<G>,
     pub(super) link: &'a Link,
@@ -64,8 +59,6 @@ impl<G> Clone for Found<'_, G> {
 
 impl<G> Copy for Found<'_, G> {}
 
-/// Only the host sees its breaker's refusal at send time. With vetoes enabled, report
-/// only a worker ready by status that the breaker refused, subject to [`says_refused`].
 fn stands_ready<G: Generation>(found: Found<'_, G>, row: WorkerId, worker: &dyn Worker) -> bool {
     let state = worker.routing_state();
     let ready = ready_by(state);
@@ -75,11 +68,8 @@ fn stands_ready<G: Generation>(found: Found<'_, G>, row: WorkerId, worker: &dyn 
     ready
 }
 
-/// Try to report the remaining open window, at most one frame per window per session.
-/// Without a window or standing session, skip the veto. Count alternatives for the gateway
-/// in that session's welcome. Under the write lock, `Link::veto_window` rechecks the session
-/// and vetoes on substitutes in `beside` so two vetoes cannot rely on each other's worker.
-/// Vetoing the last worker would force a shed and preclude another target or local fallback.
+/// Under the write lock, `Link::veto_window` rechecks the session; vetoing the last worker would
+/// force a shed and preclude another target or local fallback.
 #[cold]
 #[inline(never)]
 fn says_refused<G: Generation>(found: Found<'_, G>, row: WorkerId, worker: &dyn Worker) {
@@ -94,11 +84,6 @@ fn says_refused<G: Generation>(found: Found<'_, G>, row: WorkerId, worker: &dyn 
     }
 }
 
-/// Require a substitute in the request list and, for multiple models, in each same-role
-/// registry list containing this object. Include both served and registered models.
-/// The host must know both rows. Use the controller's `Reach::stands_in_for` rule for
-/// gateway access and coverage of all the refused worker's wires. The substitute must
-/// be healthy and free of link vetoes of any kind. Leave breakers unchanged.
 fn stands_beside<G: Generation>(
     found: Found<'_, G>,
     row: WorkerId,
@@ -114,8 +99,6 @@ fn stands_beside<G: Generation>(
     // Without a welcome subject, gateway zero admits only workers reachable by all gateways.
     let gateway = gateway.unwrap_or(GatewayId::LOCAL);
     let this = |held: &Arc<dyn Worker>| ptr::addr_eq(Arc::as_ptr(held), ptr::from_ref(worker));
-    // Subset hints, binding labels and demands apply to individual requests. Both engines
-    // check those separately against the remaining list.
     let stands = |other: &Arc<dyn Worker>| {
         let ready = !this(other) && other.is_healthy();
         let (record, reach) = ready.then(|| objects.reach_standing(other)).flatten()?;
@@ -155,21 +138,13 @@ fn stands_beside<G: Generation>(
 /// An expired window can still read open until the next routing read, but has no time left.
 fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
     let object = worker.as_any().downcast_ref::<BasicWorker>()?;
-    let breaker = object.circuit_breaker.load();
-    if !matches!(breaker.peek_state(), CircuitState::Open) {
-        return None;
-    }
-    let window = breaker.config().timeout_duration;
-    let left = window.checked_sub(breaker.time_since_last_state_change())?;
-    (!left.is_zero()).then_some(left)
+    object.circuit_breaker.load().open_window_left()
 }
 
-/// The holder writes the registry, so its record normally gives the listed object.
-/// If a borrowed list still contains the previous object, the registry may still name it
-/// by the id in the holder's entry. Skip this fallback while a row is leaving, including
-/// when a key's row is replaced. The holder writes the new entry first, so the registry
-/// can still list the old row's object under that id. Skip unknown rows and unlisted objects.
-pub(super) fn object_in<G: Generation>(
+/// The holder writes the new entry first, so the registry can still list the old row's object under
+/// that id; skip the registry fallback while a row is leaving, while still matching the same row's
+/// previous in-place object.
+fn object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
     row: WorkerId,
@@ -179,10 +154,44 @@ pub(super) fn object_in<G: Generation>(
     if let Some(at) = place(&own) {
         return Some((own, at));
     }
+    if let Some(prev) = objects.previous_object_of(row) {
+        if let Some(at) = place(&prev) {
+            return Some((prev, at));
+        }
+    }
     if objects.leaving() {
         return None;
     }
     let listed = objects.registry().get(&objects.object(row)?)?;
+    let at = place(&listed)?;
+    Some((listed, at))
+}
+
+/// Decode handles are verified by pointer identity after prefill, so require a registry-current
+/// handle in the lent list without accepting a stale or outgoing predecessor.
+pub(super) fn current_object_in<G: Generation>(
+    objects: &Objects<G>,
+    list: LentList<'_>,
+    row: WorkerId,
+) -> Option<(Arc<dyn Worker>, usize)> {
+    let place = |object: &Arc<dyn Worker>| list.cell.place_of(list.workers, object);
+    let own = objects.object_of(row)?;
+    let current_own = own
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|w| !w.superseded.load(Ordering::Acquire));
+    if current_own {
+        if let Some(at) = place(&own) {
+            return Some((own, at));
+        }
+    }
+    if objects.leaving() {
+        return None;
+    }
+    let listed = objects.registry().get(&objects.object(row)?)?;
+    if objects.is_outgoing_object_of(row, &listed) {
+        return None;
+    }
     let at = place(&listed)?;
     Some((listed, at))
 }
@@ -210,15 +219,12 @@ pub(super) fn holds<G: Generation>(
     })
 }
 
-/// Runtime zero imposes no runtime constraint on any side.
 pub(super) fn on_held_runtime(request: &PlaceRequest<'_>, role: Role, place: usize) -> bool {
     request.demands.runtime == 0 || states_runtime(request, role, place)
 }
 
-/// For a held runtime, a missing role list fails this check. A list without facts passes
-/// every worker here. Otherwise require a matching fact in the placement list, even if
-/// the ask used another list. A list with facts but no match passes nobody.
-/// Read the list here so unrestricted requests need no list fields for this check.
+/// A list without facts passes every worker; a list with facts but no match passes nobody, and a
+/// missing role list fails.
 #[cold]
 #[inline(never)]
 fn states_runtime(request: &PlaceRequest<'_>, role: Role, place: usize) -> bool {
@@ -243,8 +249,6 @@ fn states_runtime(request: &PlaceRequest<'_>, role: Role, place: usize) -> bool 
         .is_some_and(|facts| facts.demands.runtime == held)
 }
 
-/// Apply [`opens`] before asking the route about either side. Return the prefill's
-/// list position alongside the target so encoders can check handoff.
 pub(super) fn pair_holds<G: Generation>(
     objects: &Objects<G>,
     link: &Link,
@@ -261,7 +265,7 @@ pub(super) fn pair_holds<G: Generation>(
     pick.targets.iter().enumerate().find_map(|(index, target)| {
         let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
         let decode_row = target.pair?.decode_id;
-        let (decode, decode_at) = object_in(objects, lists.decode, decode_row)?;
+        let (decode, decode_at) = current_object_in(objects, lists.decode, decode_row)?;
         let both = opens(lists, at, decode_at, false)
             && sends(prefills, request, target.id, prefill.as_ref())
             && sends(decodes, request, decode_row, decode.as_ref())
@@ -271,7 +275,6 @@ pub(super) fn pair_holds<G: Generation>(
     })
 }
 
-/// Check encoders against the first pair that holds. With no items, use the pair alone.
 pub(super) fn encode_holds<G: Generation>(
     objects: &Objects<G>,
     link: &Link,
@@ -298,24 +301,14 @@ pub(super) fn taken(places: Option<&[u32]>, place: usize) -> bool {
     places.is_none_or(|places| among(places, place))
 }
 
-/// Only keyed items need one fact per encoder and one class per prefill. These are the
-/// host's two columns. A mismatch makes the local engine decline by column name before
-/// any profile runs. Skip the ask on mismatch. If placement finds a mismatch after the
-/// wait, discard the answer even for a shed or queue.
+/// On a column mismatch the local engine declines by column name before any profile runs, so
+/// discard the answer even for a shed or queue.
 pub(super) fn columns_fit(lists: &EncodeLists<'_>, items: Option<&EncodeItems<'_>>) -> bool {
     items.is_none_or(|items| items.keys.is_empty())
         || (lists.facts.len() == lists.encoders.workers.len()
             && lists.prefill_classes.len() == lists.pair.prefill.workers.len())
 }
 
-/// Check the answer against the restated items in key order. [`wire::placed`] requires
-/// one encoder when the answer says `one`, otherwise one per key or chunk. A single failure
-/// rules out the whole answer, as in local placement.
-///
-/// For keyed items [`columns_fit`] must hold.
-/// Encoders bypass the route rule but use the same breaker veto policy as pair workers.
-/// They must hand off to this prefill, handle references themselves when present, push
-/// items sent as one and pass prepared input for chunks.
 pub(super) fn encoders_hold<G: Generation>(
     objects: &Objects<G>,
     link: &Link,
@@ -362,5 +355,5 @@ pub(super) fn encoders_hold<G: Generation>(
     if workers.is_empty() {
         return Some(Encoders::default());
     }
-    Some(Encoders::named(workers, one))
+    Some(Encoders::named(workers, one, placed.overload_lifted()))
 }

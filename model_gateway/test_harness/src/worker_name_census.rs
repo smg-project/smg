@@ -1,22 +1,6 @@
-//! Every gateway test binary gives its mock workers ports of their own. Two
-//! tests of one binary that name the same port race for it: the loser fails on
-//! the bind, or on the live-name refusal, with the port's number and not the
-//! other test's name, and only when the two run close together. This census
-//! reads the binaries' sources instead and fails naming both tests, before any
-//! worker starts.
-//!
-//! A worker's port is read from the three forms the tests write: a
-//! `TestWorkerConfig` constructor with the port first, the range constructors
-//! with a start port and a count, and the `port:` field of a `MockWorkerConfig`
-//! literal. A port is attributed to the enclosing `fn` of its file, so one test
-//! naming its port twice is not a repeat, and two tests of one name in two
-//! files are two. Ports computed at run time are not read, and port 0, which
-//! asks the system for a free port, names no worker.
-//!
-//! A binary is a top-level file under `tests/` with the directories and files
-//! it declares through `mod` and `#[path]`, as Cargo builds it. A directory no
-//! root declares is reported, so a test file nothing compiles is not read as a
-//! binary of its own.
+//! Every gateway test binary gives its mock workers ports of their own; two tests of one binary
+//! naming the same port race for it, and the census fails naming both tests before any worker
+//! starts.
 
 use std::{
     collections::BTreeMap,
@@ -24,31 +8,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Where a binary's source names a worker port: the enclosing function (or the
-/// file scope), qualified by its file, and the file and line.
 #[derive(Debug, PartialEq, Eq)]
 struct Mention {
     scope: String,
     place: String,
 }
 
-/// The constructors whose first argument is one worker's port.
 const SINGLE_PORT_CONSTRUCTORS: [&str; 6] =
     ["healthy", "unhealthy", "slow", "flaky", "decode", "prefill"];
 
-/// The constructors whose first two arguments are a start port and a count.
 const RANGE_CONSTRUCTORS: [&str; 2] = ["healthy_workers", "slow_workers"];
 
 /// The directories under `tests/` no binary declares: shared modules taken by
 /// `#[path]` and the fixtures.
 const SHARED_DIRECTORIES: [&str; 2] = ["common", "fixtures"];
 
-/// The directory of the gateway's integration test binaries.
 fn tests_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../integration/tests")
 }
 
-/// The leading unsigned number of `text`, if it starts with one.
 fn leading_number(text: &str) -> Option<u16> {
     let digits: String = text
         .trim_start()
@@ -58,7 +36,6 @@ fn leading_number(text: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
-/// The ports one line gives through `TestWorkerConfig::<constructor>(`.
 fn constructor_ports(line: &str) -> Vec<u16> {
     let mut ports = Vec::new();
     for (index, _) in line.match_indices("TestWorkerConfig::") {
@@ -80,8 +57,6 @@ fn constructor_ports(line: &str) -> Vec<u16> {
     ports
 }
 
-/// The value of a `port:` field on `line`: the field itself, not the tail of
-/// `http_base_port:` or another field ending in the word.
 fn port_field(line: &str) -> Option<u16> {
     line.match_indices("port:").find_map(|(index, _)| {
         let preceded_by_identifier = line[..index]
@@ -94,8 +69,6 @@ fn port_field(line: &str) -> Option<u16> {
     })
 }
 
-/// The name a `fn` line declares, past its `pub`, `async`, `const` or
-/// `unsafe` words; `None` for every other line.
 fn declared_fn(line: &str) -> Option<&str> {
     let mut words = line.split_whitespace().skip_while(|word| {
         *word == "pub" || word.starts_with("pub(") || ["async", "const", "unsafe"].contains(word)
@@ -110,10 +83,8 @@ fn declared_fn(line: &str) -> Option<&str> {
     (end > 0).then(|| &name[..end])
 }
 
-/// Every worker port `source` names, by port: the enclosing `fn` of `file` and
-/// the line. A `MockWorkerConfig {` that opens a literal is tracked to its
-/// closing brace; a signature returning the type (`-> MockWorkerConfig {`)
-/// opens no literal.
+/// A `MockWorkerConfig {` that opens a literal is tracked to its closing brace; a signature
+/// returning the type (`-> MockWorkerConfig {`) opens no literal.
 fn mentions(source: &str, file: &str, found: &mut BTreeMap<u16, Vec<Mention>>) {
     let mut scope = format!("{file} (file scope)");
     let mut literal_depth = 0usize;
@@ -141,7 +112,6 @@ fn mentions(source: &str, file: &str, found: &mut BTreeMap<u16, Vec<Mention>>) {
     }
 }
 
-/// The ports two functions of one binary both name, each with its places.
 fn repeats(found: &BTreeMap<u16, Vec<Mention>>) -> Vec<(u16, &[Mention])> {
     found
         .iter()
@@ -154,7 +124,6 @@ fn repeats(found: &BTreeMap<u16, Vec<Mention>>) -> Vec<(u16, &[Mention])> {
         .collect()
 }
 
-/// The `.rs` files under `dir`, at any depth, sorted.
 fn sources_under(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -197,10 +166,6 @@ fn declared_modules(root: &str) -> (Vec<String>, Vec<String>) {
     (names, paths)
 }
 
-/// The test binaries under `tests`, each with its sources, and the directories
-/// no binary declares. A binary is a top-level `.rs` file (one Cargo target)
-/// with the directories and files its `mod` and `#[path]` declarations name,
-/// the root itself last. The shared directories are no binary's.
 fn binaries(tests: &Path) -> (BTreeMap<String, Vec<PathBuf>>, Vec<String>) {
     let mut binaries = BTreeMap::new();
     let mut claimed = Vec::new();

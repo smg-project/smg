@@ -1,0 +1,16 @@
+shows: A body of JSON null is refused with 400 invalid_type before the policy, and reaches no worker.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: null-body, count: 3, body: null }
+
+expect:
+  # A null is no object, so the chat request does not read from it: serde's
+  # "invalid type" is the code `invalid_type`.
+  - answers:
+      of: null-body
+      status: 400
+      code: invalid_type
+  - received: { a: 0 }

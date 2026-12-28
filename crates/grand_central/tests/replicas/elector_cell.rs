@@ -1,8 +1,3 @@
-//! Two processes share a lease file so locking and renaming cross process boundaries.
-//! A higher term may lead only after all lower fences close. Once the record moves,
-//! the old holder's next renewal must fail.
-//! Delays of a lease duration can cause repeated handovers. Check transitions and
-//! compare fences across both logs without assuming a fixed schedule.
 #![expect(
     clippy::expect_used,
     reason = "the cell's helpers run inside the test and its child processes; a failure there is the test's failure"
@@ -11,7 +6,7 @@
 use std::{
     env, fs,
     path::Path,
-    process::Command,
+    process::{Child, Command},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -23,8 +18,8 @@ use smg_grand_central::service::elector::{
 const ROLE: &str = "SMG_ELECTOR_CELL_ROLE";
 const LEASE: &str = "SMG_ELECTOR_CELL_LEASE";
 const TEST: &str = "two_processes_over_one_lease_file_hand_over_without_an_overlap";
+const CHILD_START_LIMIT: Duration = Duration::from_secs(120);
 
-/// Shorten the timings while preserving the order of period, deadline and duration.
 fn settings() -> ElectionSettings {
     let mut settings = ElectionSettings::default();
     settings.duration = Duration::from_millis(400);
@@ -52,9 +47,8 @@ fn word(tick: &TickOutcome) -> String {
     }
 }
 
-/// The fence deadline runs from `now`, sampled before the wall clock. If the fence
-/// is open at that instant, it closes by `before` plus the renew deadline in wall-clock
-/// microseconds, however long the tick takes.
+/// The fence deadline runs from `now`, sampled before the wall clock, so an open fence closes by
+/// `before` plus the renew deadline.
 fn step(elector: &mut Elector, lines: &mut Vec<String>) -> TickOutcome {
     let now = Instant::now();
     let before = wall_micros();
@@ -90,10 +84,9 @@ fn run_child(role: &str, path: &Path) -> Vec<String> {
                 step(&mut elector, &mut lines);
                 thread::sleep(period);
             }
-            // Suspend renewals until takeover, with a timeout so a failed handover cannot hang.
             let mut watch = FileLease::new(path);
             let stalled = Instant::now();
-            while stalled.elapsed() < Duration::from_secs(10) {
+            while stalled.elapsed() < CHILD_START_LIMIT {
                 let moved = watch
                     .read()
                     .expect("read")
@@ -122,6 +115,15 @@ fn run_child(role: &str, path: &Path) -> Vec<String> {
         }
     }
     lines
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
 }
 
 struct Line {
@@ -168,8 +170,6 @@ fn parse(log: &str) -> Vec<Line> {
         .collect()
 }
 
-/// Only a lease holder can have an open fence. Once open, the fence must be
-/// open at each subsequent renewal of that term.
 fn walk(lines: &[Line], told: &str) {
     for (at, line) in lines.iter().enumerate() {
         let prior = at.checked_sub(1).and_then(|before| lines.get(before));
@@ -210,31 +210,37 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("lease");
     let spawn = |role: &str| {
-        Command::new(env::current_exe().expect("this test binary"))
-            .args(["--exact", TEST, "--test-threads=1"])
-            .env(ROLE, role)
-            .env(LEASE, &path)
-            .spawn()
-            .expect("a child process")
+        ChildGuard(
+            Command::new(env::current_exe().expect("this test binary"))
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(ROLE, role)
+                .env(LEASE, &path)
+                .spawn()
+                .expect("a child process"),
+        )
     };
     let mut holder = spawn("holder");
     // Wait for the first write so the taker cannot race the initial acquisition.
     let started = Instant::now();
     while !path.exists() {
+        if let Some(status) = holder.0.try_wait().expect("the holder's state") {
+            panic!("the holder ended with {status} before it wrote the lease");
+        }
         assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the holder never wrote the lease"
+            started.elapsed() < CHILD_START_LIMIT,
+            "the holder wrote no lease in {CHILD_START_LIMIT:?}"
         );
         thread::sleep(Duration::from_millis(5));
     }
     let mut taker = spawn("taker");
+    // The taker first: a failed taker ends the run at once, not after the holder's stall.
     assert!(
-        holder.wait().expect("the holder").success(),
-        "the holder's run"
+        taker.0.wait().expect("the taker").success(),
+        "the taker's run"
     );
     assert!(
-        taker.wait().expect("the taker").success(),
-        "the taker's run"
+        holder.0.wait().expect("the holder").success(),
+        "the holder's run"
     );
 
     // After a scheduling delay, a takeover can lose the compare-and-swap to a renewal.
@@ -261,7 +267,6 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
     walk(&holder, &told);
     walk(&taker, &told);
 
-    // A delay can cost the holder its lease before the planned stall.
     let lost = holder_words
         .iter()
         .position(|w| w == "lost:1")
@@ -272,7 +277,6 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
             && holder_words[1..lost].iter().all(|w| w == "renewed:1"),
         "the holder's run: {told}"
     );
-    // The taker's five renewals can span terms if the holder retakes the lease.
     let took = taker_words
         .iter()
         .position(|w| w == "acquired:2")
@@ -325,9 +329,8 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
         "one take a term: {told}"
     );
 
-    // With no record, the holder must wait a renew deadline after the write to lead.
-    // Three periods suffice if it still holds the lease. Later takes lead immediately
-    // because the taker has observed an unchanged record for a full lease duration.
+    // With no record, the holder must wait a renew deadline after the write to lead. Later takes
+    // lead at once: the taking process saw the record unchanged for a lease duration.
     assert!(
         holder[0].closes.is_none(),
         "the take of an absent record opens no fence"

@@ -1,0 +1,22 @@
+# Two bindings name one admission: one budget of 3 requests a minute,
+# shared and enforced. The tenant `header:team` takes the first binding,
+# every other request the second.
+apiVersion: smg.policy/v1
+tenants:
+  "header:team": {}
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  pool:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 3
+        mode: enforce
+bindings:
+  - match: { model: "*", tenant: "header:team" }
+    profile: default
+    admission: pool
+  - match: { model: "*" }
+    profile: default
+    admission: pool

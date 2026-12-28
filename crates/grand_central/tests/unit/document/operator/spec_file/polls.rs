@@ -1,10 +1,5 @@
-//! A rejected spec, failed lookup or oversized file leaves the running generation in place.
-//! The leader reports each settled rejection once while the state and leadership stay unchanged.
-//! See `read_whole` for retries when reading an existing file fails.
-
 use super::*;
 
-/// Applying an edit requires matching file identities and byte digests at least one poll apart.
 #[test]
 fn a_changed_file_is_read_once_it_stood_still_for_one_poll() {
     let bed = bed(LEAST_LOAD.as_bytes());
@@ -27,7 +22,6 @@ fn a_changed_file_is_read_once_it_stood_still_for_one_poll() {
     assert_eq!(file.poll(), Look::Same);
 }
 
-/// If the file reverts before settling, the same edit must settle again when it returns.
 #[cfg(unix)]
 #[test]
 fn a_state_that_left_is_forgotten() {
@@ -59,7 +53,6 @@ fn a_state_that_left_is_forgotten() {
     assert_eq!(file.poll(), Look::Read(Ok(ApplyOutcome::Generation(2))));
 }
 
-/// A ConfigMap swaps `..data` by rename, changing the target even if size and timestamps match.
 #[cfg(unix)]
 #[test]
 fn a_swapped_link_is_the_next_generation() {
@@ -113,7 +106,6 @@ fn a_rejected_state_is_one_event_however_long_it_stands() {
     assert_eq!(bed.rejected(), 1);
 }
 
-/// A file already over the limit at lookup is rejected by size before reading its contents.
 #[test]
 fn a_file_that_is_gone_or_over_the_bound_is_a_rejected_state() {
     let bed = bed(LEAST_LOAD.as_bytes());
@@ -141,7 +133,6 @@ fn a_file_that_is_gone_or_over_the_bound_is_a_rejected_state() {
     assert_eq!(bed.rejected(), 2);
 }
 
-/// Reload checks `kind` even at the same digest and bounds YAML alias expansion as startup does.
 #[test]
 fn a_file_the_door_refuses_is_a_rejected_state_though_its_digest_stands() {
     let bed = bed(LEAST_LOAD.as_bytes());
@@ -187,7 +178,6 @@ fn a_file_whose_document_faults_is_a_rejected_state() {
     assert_eq!(bed.rejected(), 1);
 }
 
-/// The leader reports once on the fifth consecutive unsettled poll. Settling resets the count.
 #[test]
 fn a_file_that_never_rests_is_told_once() {
     let bed = bed(LEAST_LOAD.as_bytes());

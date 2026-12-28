@@ -1,0 +1,37 @@
+shows: Under a bare consistent-hash scorer twelve overlapping requests of one routing key land on one gRPC worker, and forty keys reach both.
+
+workers:
+  # Three passes of 100 ms a request: the twelve requests of the key overlap.
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    wire: grpc
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  - send:
+      as: one-key
+      count: 12
+      at_once: true
+      headers: { x-conv: alpha }
+      body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
+  - send:
+      as: spread
+      count: 40
+      headers: { x-conv: "key-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Least requests in flight would spread the key's twelve requests.
+  - answers: { of: one-key, status: 200, one_worker: true }
+  # A worker misses all forty keys with a chance near one in a trillion.
+  - answers:
+      of: spread
+      status: 200
+      worker: { a: { min: 1 }, b: { min: 1 } }
+  - received: { a: { min: 1 }, b: { min: 1 } }
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 52

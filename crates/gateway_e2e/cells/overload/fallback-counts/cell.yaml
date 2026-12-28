@@ -1,0 +1,43 @@
+shows: With shedding off, the fallback counter counts each request that found both workers overloaded, and nothing is shed.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One worker over: the other is left, so no request falls back.
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - send: { as: one-over, count: 4 }
+  # Both over: each request falls back to the profile's own turn.
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: b, waiting: 8 }
+  - send: { as: both-over, count: 6 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - until:
+      report_read: { worker: b, waiting: 0 }
+  - send: { as: none-over, count: 4 }
+
+expect:
+  - answers: { of: one-over, status: 200, worker: { b: 4 } }
+  - answers: { of: both-over, status: 200, worker: { a: 3, b: 3 } }
+  - answers: { of: none-over, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - received: { a: 5, b: 9 }
+  # Six of the both-over requests, no more: a request with a worker under
+  # the thresholds is no fallback.
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 6
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 0
+  - metric:
+      name: smg_worker_selection_total
+      is: 14

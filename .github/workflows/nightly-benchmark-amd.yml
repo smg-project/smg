@@ -232,8 +232,9 @@ jobs:
         model:
           - { id: meta-llama/Llama-3.1-8B-Instruct, slug: meta-llama-Llama-3.1-8B-Instruct, test_class: TestNightlyLlama8bSingle }
           - { id: Qwen/Qwen3-30B-A3B, slug: Qwen-Qwen3-30B-A3B, test_class: TestNightlyQwen30bSingle }
-        # Each engine in its ROCm image of the CI's pin (scripts/ci_install_sglang.sh,
-        # scripts/ci_install_vllm.sh). SGLang builds its ROCm images per GPU
+        # Each engine in its ROCm image: SGLang's follows scripts/ci_install_sglang.sh,
+        # vLLM's is held at v0.31.0 (the CUDA pin is in scripts/ci_install_vllm.sh).
+        # SGLang builds its ROCm images per GPU
         # architecture: mi30x for MI300X and MI325X, mi35x for MI355X.
         variant:
           - { id: sglang, runtime: sglang, image: "lmsysorg/sglang:v0.5.21-rocm10-mi30x@sha256:4420a7e492fce623285c635b9a6a7e09ccf77a3c812006494e4414655d46662d", setup: ci_setup_sglang_rocm_image.sh }

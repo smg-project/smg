@@ -1,7 +1,3 @@
-//! The cases of the log lines of an admission's load limits: a turn of
-//! a load limit is told once, by the restate that finds it, and a request tells
-//! nothing.
-
 use std::{
     io,
     sync::{atomic::Ordering::Relaxed, Arc},
@@ -11,7 +7,10 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    super::{over_bit, Admitted, BandEntries, Hold, LoadLimitRule, LoadLimits, UNCOUNTED},
+    super::{
+        over_bit, Admitted, BandEntries, DeferredPayloads, Hold, LoadLimitRule, LoadLimits,
+        UNCOUNTED, UNLISTED,
+    },
     Edge, Said,
 };
 use crate::{
@@ -20,8 +19,6 @@ use crate::{
 };
 
 const MODEL: &str = "model-a";
-/// The words of an admission under `count-only`: it issues no ticket, so it
-/// states no ticket's terms.
 const COUNT_ONLY: Hold = Hold {
     enforce: false,
     share: 1.0,
@@ -31,19 +28,14 @@ const COUNT_ONLY: Hold = Hold {
     entries: BandEntries::NONE,
 };
 
-/// One admission, `batch`, with its one load limit for one model. The load
-/// limit sums a queue depth, each worker holds 4, and a worker has room
-/// again at half of that.
 fn admitted() -> (Admitted, Arc<LoadLimits>) {
     admitted_over(0)
 }
 
-/// [`admitted`], with its one load limit on the pool `pool`.
 fn admitted_over(pool: usize) -> (Admitted, Arc<LoadLimits>) {
     admitted_holding(pool, COUNT_ONLY)
 }
 
-/// [`admitted_over`], under the words `hold` of its admission.
 fn admitted_holding(pool: usize, hold: Hold) -> (Admitted, Arc<LoadLimits>) {
     let rule = LoadLimitRule {
         role: ["single", "decode", "encode"][pool],
@@ -60,23 +52,20 @@ fn admitted_holding(pool: usize, hold: Hold) -> (Admitted, Arc<LoadLimits>) {
         left: None,
         signals: Box::default(),
         capacity: None,
+        request_terms: super::super::RequestTerms::default(),
     };
-    let mut admitted = Admitted::new(1, 15_000_000);
+    let mut admitted = Admitted::new(1);
     admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);
     let load_limits = admitted.load_limits(0, MODEL).expect("the admission is on");
     (admitted, load_limits)
 }
 
-/// Writes the word of the one worker of `pool` as a restate writes it: the
-/// load limit counts the worker from here, or counts it no more, and the
-/// pass's latch is set behind the write.
 fn counted(load_limits: &LoadLimits, pool: usize, counts: bool) {
     let word = |counts: bool| if counts { 0 } else { UNCOUNTED };
     load_limits.moved(pool, word(!counts), word(counts));
     load_limits.latched();
 }
 
-/// The turns `load_limits` tells since `said`.
 fn told(load_limits: &LoadLimits, said: &mut [Said]) -> Vec<(usize, Edge)> {
     let mut told = Vec::new();
     load_limits.edges(said, |rule, edge| told.push((rule.index, edge)));
@@ -97,6 +86,7 @@ fn a_load_limit_over_a_counted_pool_tells_nothing() {
 fn a_load_limit_that_counts_no_worker_is_told_once_and_so_is_its_return() {
     let (_, load_limits) = admitted();
     let mut said = [Said::default()];
+    load_limits.members[0].store(2, Relaxed);
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
     assert_eq!(told(&load_limits, &mut said), []);
@@ -127,7 +117,6 @@ fn an_encoders_line_with_no_list_is_told_in_its_own_word() {
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Idle)]);
     assert_eq!(told(&load_limits, &mut said), []);
-    // A list with one worker, which the load limit counts.
     load_limits.members[LoadLimits::ENCODERS].store(2, Relaxed);
     counted(&load_limits, LoadLimits::ENCODERS, true);
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Fresh)]);
@@ -148,7 +137,6 @@ fn an_encoders_list_that_counts_no_worker_is_told_as_any_pools() {
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Fresh)]);
 }
 
-/// The load limits a case's own subscriber wrote.
 #[derive(Clone, Default)]
 struct Logged(Arc<Mutex<Vec<u8>>>);
 
@@ -163,8 +151,6 @@ impl io::Write for Logged {
     }
 }
 
-/// What `run` writes to the log, read through a subscriber of the case's
-/// own. The cases of the step's close read their line by it too.
 pub(crate) fn logged(run: impl FnOnce()) -> String {
     let lines = Logged::default();
     let writer = lines.clone();
@@ -180,13 +166,10 @@ pub(crate) fn logged(run: impl FnOnce()) -> String {
     String::from_utf8(text).expect("the lines are text")
 }
 
-/// Every restate ends in the telling. Here the upkeep's pass finds the
-/// one load limit over a pool that counts no worker: it writes one warning,
-/// which names the admission, the model and the load limit, and its next pass
-/// writes nothing.
 #[test]
 fn the_upkeeps_pass_writes_one_line_for_a_turn_by_its_names() {
-    let (admitted, _lines) = admitted();
+    let (admitted, lines) = admitted();
+    lines.members[0].store(2, Relaxed);
     let text = logged(|| {
         let clock = DecisionClock::new();
         admitted.swept(&clock, Instant::now());
@@ -194,10 +177,12 @@ fn the_upkeeps_pass_writes_one_line_for_a_turn_by_its_names() {
     });
     assert_eq!(text.matches("counts no worker").count(), 1, "{text}");
     assert_eq!(text.lines().count(), 1, "{text}");
+    let room = format!("room={}", lines.number());
     for word in [
         "WARN",
         "admission=batch",
         "model=model-a",
+        room.as_str(),
         "role=single",
         "load_limit=0",
     ] {
@@ -209,51 +194,114 @@ fn the_upkeeps_pass_writes_one_line_for_a_turn_by_its_names() {
 fn each_turn_is_written_at_its_level_in_its_own_words() {
     let (_, lines) = admitted();
     let mut said = [Said::default()];
+    lines.members[0].store(2, Relaxed);
     let text = logged(|| {
+        let mut payloads = DeferredPayloads::default();
         lines.latched();
-        lines.say(&mut said, "batch", MODEL);
+        lines.say(&mut said, "batch", MODEL, &mut payloads);
         counted(&lines, 0, true);
-        lines.say(&mut said, "batch", MODEL);
+        lines.say(&mut said, "batch", MODEL, &mut payloads);
     });
     let wants = [
         (
             "WARN",
-            "an admission's load limit counts no worker: no worker has capacity under it",
+            "an admission's load limit counts no worker: it measures no capacity",
         ),
         ("INFO", "an admission's load limit counts a worker again"),
     ];
     assert_eq!(text.lines().count(), wants.len(), "{text}");
+    let room = format!("room={}", lines.number());
     for (line, (level, words)) in text.lines().zip(wants) {
-        let names = ["admission=batch", "model=model-a", "load_limit=0"];
+        let names = [
+            "admission=batch",
+            "model=model-a",
+            room.as_str(),
+            "load_limit=0",
+        ];
         for word in [level, words].into_iter().chain(names) {
             assert!(line.contains(word), "{word}: {line}");
         }
     }
 }
 
-/// A load limit of the encoders that closes nothing is written as a warning in
-/// its own words, once.
 #[test]
 fn an_encoders_line_that_closes_nothing_is_written_in_its_own_words() {
     let (_, lines) = admitted_over(LoadLimits::ENCODERS);
     let mut said = [Said::default()];
     let text = logged(|| {
+        let mut payloads = DeferredPayloads::default();
         for _ in 0..2 {
             lines.latched();
-            lines.say(&mut said, "batch", MODEL);
+            lines.say(&mut said, "batch", MODEL, &mut payloads);
         }
     });
     assert_eq!(text.lines().count(), 1, "{text}");
     let words =
         "an admission's load limit of the encoders has no list with a worker: it closes nothing";
+    let room = format!("room={}", lines.number());
     for word in [
         "WARN",
         words,
         "admission=batch",
         "model=model-a",
+        room.as_str(),
         "role=encode",
         "load_limit=0",
     ] {
         assert!(text.contains(word), "{word}: {text}");
     }
+}
+
+#[test]
+fn a_pool_with_no_listed_worker_skips_stale_without_clearing_prior_warning() {
+    let (_, load_limits) = admitted();
+    let mut said = [Said::default()];
+    for members in [0, UNLISTED, 1, 1 | UNLISTED] {
+        load_limits.members[0].store(members, Relaxed);
+        load_limits.latched();
+        assert_eq!(told(&load_limits, &mut said), []);
+        assert!(!said[0].is_stale());
+    }
+
+    load_limits.members[0].store(2, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
+    assert!(said[0].is_stale());
+
+    // An empty list or label cut after warning must not emit a spurious Fresh edge.
+    load_limits.members[0].store(1, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), []);
+    assert!(said[0].is_stale());
+
+    // A previously staffed pool losing its list retains `2` under `UNLISTED` and still warns.
+    let mut fresh = [Said::default()];
+    load_limits.members[0].store(2 | UNLISTED, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut fresh), [(0, Edge::Stale)]);
+}
+
+#[test]
+fn a_pool_that_counted_a_worker_warns_when_replaced_by_an_empty_list() {
+    let (_, load_limits) = admitted();
+    let mut said = [Said::default()];
+
+    load_limits.members[0].store(2, Relaxed);
+    load_limits.counted[0].store(1, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), []);
+    assert!(!said[0].is_stale());
+
+    load_limits.members[0].store(1, Relaxed);
+    load_limits.counted[0].store(0, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
+    assert!(said[0].is_stale());
+    assert_eq!(told(&load_limits, &mut said), []);
+
+    load_limits.members[0].store(2, Relaxed);
+    load_limits.counted[0].store(1, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Fresh)]);
+    assert!(!said[0].is_stale());
 }

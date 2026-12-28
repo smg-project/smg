@@ -11,9 +11,8 @@ use crate::{
     test_support::StubWorkers,
 };
 
-/// A request that links a prior interaction is answered 501 in either
-/// spelling of the key: the camelCase one fills the typed field this step
-/// reads, so it cannot ride past the step to the upstream.
+/// The camelCase spelling fills the typed field this step reads, so it cannot ride past the step to
+/// the upstream.
 #[tokio::test]
 async fn a_previous_interaction_in_either_spelling_is_not_implemented() {
     for key in ["previous_interaction_id", "previousInteractionId"] {

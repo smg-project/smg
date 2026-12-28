@@ -1,8 +1,3 @@
-//! A layer's future over the route's: the route's answer handed once to
-//! what the layer holds for the request (its duty), or the duty told that
-//! the route never answered when the future is dropped first. The request
-//! span and the HTTP metrics layers are the two futures of this shape.
-
 use std::{
     future::Future,
     pin::Pin,
@@ -12,16 +7,14 @@ use std::{
 use axum::response::Response;
 use pin_project_lite::pin_project;
 
-/// What a layer holds for one request between its arrival and the route's
-/// answer.
+/// What a layer holds for one request between its arrival and the route's answer.
 pub trait Duty {
-    /// The route answered: the layer's bookkeeping of the answer, which
-    /// passes through, wrapped or not.
+    /// Called with the route's answer: does the layer's bookkeeping and returns the answer, wrapped
+    /// or as it is.
     fn answered<E>(self, answer: Result<Response, E>) -> Result<Response, E>;
 
-    /// The route never answered: the request's future was dropped with the
-    /// duty still held (what the server does with a request whose client
-    /// closed the connection). Dropping the duty is the default.
+    /// Called instead of `answered` when the request's future is dropped before the route answers,
+    /// as when the client closes the connection.
     fn unanswered(self)
     where
         Self: Sized,
@@ -30,10 +23,8 @@ pub trait Duty {
 }
 
 pin_project! {
-    /// A layer's future: the route's future, then the layer's duty handed
-    /// the answer, taken at the answer. Dropped before the answer, the duty
-    /// is told so before the route's future is dropped: the layer's word
-    /// about the close comes before the route's own teardown.
+    /// Dropped before the answer, the duty is told so before the route's future is dropped, so the
+    /// layer's word about the close comes before the route's teardown.
     pub struct DutyFuture<F, D>
     where
         D: Duty,
@@ -48,7 +39,6 @@ pin_project! {
         D: Duty,
     {
         fn drop(this: Pin<&mut Self>) {
-            // Dropped with the duty still held: the route never answered.
             if let Some(duty) = this.project().duty.take() {
                 duty.unanswered();
             }
@@ -57,8 +47,6 @@ pin_project! {
 }
 
 impl<F, D: Duty> DutyFuture<F, D> {
-    /// The route's future with the layer's duty beside it: no box around
-    /// either, the layer's future is the route's own plus the duty.
     pub(super) fn new(inner: F, duty: D) -> Self {
         Self {
             inner,

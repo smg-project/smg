@@ -102,8 +102,8 @@ Five things follow, and they are the first work of section 16.
    Classic's key recipe and its ring lookup are functions that classic and the lender both call (`PrefixHashPolicy::ring_key` and `HashRing::walk_from` in `model_gateway/src/policies/`), and gateway tests place the policy's own requests through classic and through the engine, worker for worker (`model_gateway/tests/unit/routers/common/placement/tests.rs`) **[built]**.
    A gateway test that puts all 47 lines through both is not written **[planned]**.
 
-Hosted CI's first test line of the crate enables the feature `client`.
-It takes `controller`, which takes the feature the engine is behind, so that line runs the engine's own tests.
+Hosted CI's first test line of the crate enables `follower` and `controller`.
+`controller` takes the feature the engine is behind, so that line runs the engine's own tests.
 Decision 11 says how this was closed.
 
 ### 13.2 Speed

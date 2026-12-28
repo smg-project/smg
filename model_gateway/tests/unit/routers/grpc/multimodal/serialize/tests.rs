@@ -13,8 +13,6 @@ fn floats(shape: &[usize], values: Vec<f32>) -> PreprocessedEncoderInputs {
     )
 }
 
-/// Three 2-element channel blocks of pixel bytes with a normalization
-/// (`v / 2 - 1`) every byte maps through exactly in `f32`.
 fn pixel_bytes() -> PreprocessedEncoderInputs {
     PreprocessedEncoderInputs::new(
         EncoderInput::bytes(
@@ -35,8 +33,6 @@ fn le_bytes<T: IntoIterator<Item = u16>>(values: T) -> Vec<u8> {
     values.into_iter().flat_map(u16::to_le_bytes).collect()
 }
 
-/// A wire written for another dtype than the worker reads is the typed
-/// mismatch, on the owned path and on the per-item path alike.
 #[test]
 fn a_wire_dtype_mismatch_is_the_typed_error() {
     let norm = PixelNorm {
@@ -75,9 +71,6 @@ fn narrow_dtypes_round_like_the_scalar_conversion() {
     }
 }
 
-/// Every wire writes its encoder input through this one function, so the
-/// dtype it reports has to be the dtype it wrote: the receiver has
-/// nothing else to read the bytes by.
 #[test]
 fn serialized_bytes_and_reported_dtype_agree() {
     let preprocessed = floats(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
@@ -100,9 +93,6 @@ fn serialized_bytes_and_reported_dtype_agree() {
     }
 }
 
-/// Pixel bytes are the wire's `uint8` as they are, and are normalized on
-/// the way to a float dtype; TokenSpeed, which reads floats only, gets
-/// them normalized even when `uint8` is asked for.
 #[test]
 fn pixel_bytes_are_raw_for_uint8_and_normalized_for_floats() {
     let preprocessed = pixel_bytes();
@@ -140,8 +130,6 @@ fn pixel_bytes_are_raw_for_uint8_and_normalized_for_floats() {
     assert_eq!(tensor.shape, vec![1, 6]);
 }
 
-/// An item sliced out of a batch is written in logical (row-major) order
-/// whatever the batch's memory layout.
 #[test]
 fn item_slices_serialize_in_logical_order() {
     let c_order = floats(&[3, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
@@ -176,17 +164,14 @@ fn shm_min_bytes_threshold_gates_inline_vs_shm() {
 
     use crate::routers::grpc::proto_wrapper::TokenSpeedTensorStorage;
 
-    // float32 = 4 bytes/elem; threshold of 16 bytes falls at 4 elements.
     let below = floats(&[3], vec![1.0, 2.0, 3.0]);
     let at = floats(&[4], vec![1.0, 2.0, 3.0, 4.0]);
 
-    // Below the threshold: stays inline even with SHM enabled.
     let tensor =
         serialize_tokenspeed_encoder_input(&below.encoder_input.view(), "float32", true, 16)
             .unwrap();
     assert!(matches!(tensor.storage, TokenSpeedTensorStorage::Inline(_)));
 
-    // At/above the threshold: uses SHM (/dev/shm is writable on Linux CI).
     let tensor =
         serialize_tokenspeed_encoder_input(&at.encoder_input.view(), "float32", true, 16).unwrap();
     match tensor.storage {

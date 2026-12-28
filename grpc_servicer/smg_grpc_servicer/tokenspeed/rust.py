@@ -148,11 +148,19 @@ def read_remainders_setting(environ: Mapping[str, str] | None = None) -> str:
         raise ServicerConfigError(str(error)) from None
 
 
-def default_kv_events_json(endpoint: str) -> str:
+def default_kv_events_json(endpoint: str, replay_endpoint: str | None = None) -> str:
     """What a launcher without --kv-events-config gets under the Rust servicer,
     as TokenSpeed's server args carry it (JSON text): the ZMQ publisher at
-    ``endpoint``, with TokenSpeed's own defaults for the rest (the topic)."""
-    return json.dumps({"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": endpoint})
+    ``endpoint`` and optional replay ROUTER at ``replay_endpoint``, with
+    TokenSpeed's own defaults for the rest (the topic)."""
+    config: dict[str, Any] = {
+        "enable_kv_cache_events": True,
+        "publisher": "zmq",
+        "endpoint": endpoint,
+    }
+    if replay_endpoint:
+        config["replay_endpoint"] = replay_endpoint
+    return json.dumps(config)
 
 
 def add_servicer_impl_argument(parser: argparse.ArgumentParser) -> bool:
@@ -551,6 +559,7 @@ def default_kv_events_config(
         ranks=EngineConfigView(server_args).server_args.attention_dp_size or 1,
         unless=unless or (lambda: kv_events_unpublishable(server_args, model_config)),
         exclude=exclude,
+        replay=True,
     )
 
 

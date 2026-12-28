@@ -1,9 +1,3 @@
-//! `--admin-port` gives the control plane a listener of its own: the admin
-//! and worker-registry routes answer there, the data listener answers 404
-//! for them, the serving routes stay off the admin listener, and the probe
-//! routes answer on both; `--admin-host` without `--admin-port` is a
-//! configuration error named before anything binds. The gateway runs as a
-//! process on purpose: the listeners are the binary's.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -28,15 +22,12 @@ use gateway_launch::{
 
 use crate::gateway_launch;
 
-/// A running gateway, killed when dropped.
 struct Gateway {
     child: Child,
     log: PathBuf,
 }
 
 impl Gateway {
-    /// Starts the gateway with `args`, its output in `log`, and waits until
-    /// its health route answers on `addr`.
     fn start(args: &[String], addr: SocketAddr, log: &Path) -> Self {
         let file = File::create(log).expect("log file");
         let child = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
@@ -83,8 +74,6 @@ impl Drop for Gateway {
     }
 }
 
-/// The status code `GET path` gets on `addr`, over one connection that is
-/// closed with the response; `None` when nothing answered.
 fn status_of(addr: SocketAddr, path: &str) -> Option<u16> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
     stream
@@ -129,8 +118,6 @@ fn the_admin_listener_carries_the_control_plane_and_the_data_listener_answers_40
             "{path} on the data listener"
         );
     }
-    // The serving routes stay on the data listener (503 without a worker,
-    // the route's own answer, never the fallback's 404) and off the admin one.
     for path in ["/v1/models", "/get_server_info"] {
         let on_data = status_of(data, path);
         assert!(
@@ -163,10 +150,6 @@ fn the_admin_listener_carries_the_control_plane_and_the_data_listener_answers_40
     drop(gateway);
 }
 
-/// `--admin-max-connections` bounds the admin listener: with a bound of
-/// one, a second connection is closed at accept and answers nothing, the
-/// data listener answers throughout, and the admin listener answers again
-/// once the held connection closes.
 #[test]
 fn the_admin_listener_refuses_connections_beyond_its_bound_at_accept() {
     let _serial = serial();
@@ -192,10 +175,8 @@ fn the_admin_listener_refuses_connections_beyond_its_bound_at_accept() {
     }
     assert_eq!(status_of(admin, "/health"), Some(200), "under the bound");
 
-    // One served connection, kept open, holds the bound; the next is closed
-    // at accept. Its answer proves it holds the permit before the probe: a
-    // bare connect returns before the acceptor has admitted it, and the
-    // `/health` connection above may still hold the permit for a moment.
+    // The held connection's answer proves it holds the permit before the probe: a bare connect
+    // returns before the acceptor admits it, and the `/health` connection above may still hold it.
     let held = served_connection(admin, EXIT_TIMEOUT, &gateway.log);
     assert_eq!(
         status_of(admin, "/health"),
@@ -210,7 +191,6 @@ fn the_admin_listener_refuses_connections_beyond_its_bound_at_accept() {
     }
     assert_eq!(status_of(data, "/health"), Some(200), "the data listener");
 
-    // The permit goes with the held connection; the listener answers again.
     drop(held);
     let deadline = Instant::now() + EXIT_TIMEOUT;
     while status_of(admin, "/health") != Some(200) {
@@ -224,8 +204,6 @@ fn the_admin_listener_refuses_connections_beyond_its_bound_at_accept() {
     drop(gateway);
 }
 
-/// `--admin-host` without `--admin-port` is refused before anything binds,
-/// naming the field and the missing flag.
 #[test]
 fn an_admin_host_without_an_admin_port_refuses_to_start() {
     let dir = tempfile::tempdir().expect("a temp dir");

@@ -3,48 +3,29 @@ use crate::{
     types::TransparencyPolicy,
 };
 
-/// Domain tag for digests that mix media bytes with request parameters or
-/// with their modality.
-///
-/// Together with the length prefix this makes the `(bytes, params)` encoding
-/// injective, so no two distinct parameter sets share a digest. It separates
-/// parameterised digests from plain byte digests only because a plain digest's
-/// payload is a real image or video container, which never begins with this
-/// tag; the plain digests are deliberately left untagged so existing cache
-/// entries stay valid.
+/// Plain digests stay untagged so existing cache entries stay valid; a plain payload is a real
+/// image or video container, which never begins with this tag.
 const MEDIA_PARAM_DOMAIN: &[u8] = b"smg.media.params.v1";
 
-/// Absorb `bytes` behind its own length.
-///
-/// Without the length prefix the payload and the trailing parameters are just
-/// concatenated, so a clip carrying crafted trailing bytes hashes the same as a
-/// different clip with different parameters — and this digest keys both the
-/// gateway's pixel cache and the backend's `mm_hashes`. The prefix makes the
-/// `(bytes, params)` encoding unambiguous.
+/// Absorb `bytes` behind its own length so with the domain tag the `(bytes, params)` encoding is
+/// injective; this digest keys the pixel cache and the backend's `mm_hashes`.
 fn write_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
 
-/// Compute a blake3 hex-digest hash for a single image's raw bytes.
+/// Blake3 hex digest of an image's raw bytes.
 pub fn hash_image(raw_bytes: &[u8]) -> String {
     blake3::hash(raw_bytes).to_hex().to_string()
 }
 
-/// Compute a blake3 hex-digest hash for an image whose decoded pixels depend on
-/// a per-request resolution cap.
-///
-/// The hash identifies the *decoded* image, not the encoded payload: the same
-/// bytes under a different `max_long_side_pixel` preprocess to different
-/// pixels, and both the gateway's pixel cache and the `mm_hashes` handed to the
-/// backend key off this value. Folding the cap in keeps those caches from
-/// serving one resolution tier's tensors for another.
+/// The same bytes under another cap preprocess to different pixels; with no cap it is the plain
+/// [`hash_image`] value, so existing entries stay valid.
 pub fn hash_image_with_resolution_cap(
     raw_bytes: &[u8],
     max_long_side_pixel: Option<u32>,
 ) -> String {
     let Some(cap) = max_long_side_pixel else {
-        // No cap: keep the plain byte hash so existing entries stay valid.
         return hash_image(raw_bytes);
     };
     let mut hasher = blake3::Hasher::new();
@@ -54,12 +35,8 @@ pub fn hash_image_with_resolution_cap(
     hasher.finalize().to_hex().to_string()
 }
 
-/// The hash of an image whose decoded pixels depend on the resolution cap and
-/// on the [`TransparencyPolicy`] the frame decodes under. `KeepAlpha` keeps
-/// [`hash_image_with_resolution_cap`]'s value (the identity before policies
-/// existed, so cached entries stay valid); another policy folds its name in,
-/// so the gateway's pixel cache and the `mm_hashes` the backend keys its own
-/// caches on never serve one policy's tensors for another's.
+/// `KeepAlpha` keeps the cap-only value so existing cache entries stay valid; another policy folds
+/// its name in.
 pub fn hash_image_with_transparency(
     raw_bytes: &[u8],
     max_long_side_pixel: Option<u32>,
@@ -76,23 +53,14 @@ pub fn hash_image_with_transparency(
     hasher.finalize().to_hex().to_string()
 }
 
-/// TODO(yechan): Decide whether video hashes should cover the full encoded
-/// payload or a normalized representation of the sampled frames.
-/// Compute a blake3 hex-digest hash for a single video's raw bytes.
+/// TODO(yechan): Decide whether video hashes should cover the full encoded payload or a normalized
+/// representation of the sampled frames.
 pub fn hash_video(raw_bytes: &[u8]) -> String {
     blake3::hash(raw_bytes).to_hex().to_string()
 }
 
-/// Compute a blake3 hex-digest hash for a video whose decoded frames depend on
-/// per-request sampling parameters.
-///
-/// Like [`hash_image_with_resolution_cap`], this identifies the *decoded*
-/// frames rather than the encoded payload: the same clip sampled at a different
-/// fps, or capped to a different long side, yields different frames, and both
-/// the gateway's cache and the backend's `mm_hashes` key off this value.
-/// Default sampling keeps the plain byte hash so existing entries stay valid.
-/// The rate is absorbed as the 8 bytes of the double the picks are computed
-/// with, so two rates that pick differently never share a digest.
+/// The rate is absorbed as the 8 bytes of the `f64` the picks are computed with, so two rates that
+/// pick differently never share a digest.
 pub fn hash_video_with_sampling(
     raw_bytes: &[u8],
     sample_fps: f64,
@@ -110,11 +78,8 @@ pub fn hash_video_with_sampling(
     )
 }
 
-/// [`hash_video_with_sampling`] for the frames a clip decodes to under `cfg`:
-/// a rate stated for the engine's loader ([`VideoFetchConfig::loader_fps`])
-/// moves the picks of [`FrameSampling::UpTo`], so its 8 bytes join the digest
-/// there. With none stated, and under every other placement, the digest is
-/// the one [`hash_video_with_sampling`] gives.
+/// A loader rate moves the picks of [`FrameSampling::UpTo`], so its 8 bytes join the digest there
+/// only.
 pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -> String {
     const DEFAULT_SAMPLE_FPS: f64 = 2.0;
     let VideoFetchConfig {
@@ -146,7 +111,6 @@ pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -
         FrameSampling::UpTo { max_frames } => {
             hasher.update(&[2]);
             hasher.update(&(max_frames as u64).to_le_bytes());
-            // A rate stated for the loader moves this placement's picks.
             if let Some(rate) = loader_fps {
                 hasher.update(&rate.to_le_bytes());
             }
@@ -190,12 +154,8 @@ pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -
     hasher.finalize().to_hex().to_string()
 }
 
-/// Compute a blake3 hex-digest hash for a single audio payload's raw bytes.
-///
-/// The modality is folded in under `MEDIA_PARAM_DOMAIN`, so the digest is
-/// never the plain one an image or a video of the same bytes takes: the
-/// `mm_hashes` the backend keys its caches on hold one modality's item apart
-/// from another's.
+/// Blake3 hex digest of an audio payload's raw bytes, with the modality folded in under
+/// `MEDIA_PARAM_DOMAIN`.
 pub fn hash_audio(raw_bytes: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(MEDIA_PARAM_DOMAIN);
@@ -208,8 +168,6 @@ pub fn hash_audio(raw_bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// An audio payload's digest is apart from every image and video digest
-    /// of the same bytes, so no item of one modality takes another's identity.
     #[test]
     fn an_audio_digest_is_apart_from_every_image_and_video_digest_of_its_bytes() {
         let bytes = b"one-payload-read-as-two-modalities";
@@ -289,9 +247,6 @@ mod video_sampling_hash_tests {
         );
     }
 
-    /// A rate stated for the loader moves the picks of the budget sampler, so
-    /// it has a digest of its own there, also at the rate a clip is sampled by
-    /// when none is stated; no other placement reads it.
     #[test]
     fn a_loader_rate_is_part_of_the_hash_under_the_budget_sampler() {
         let under = |sampling, loader_fps| {
@@ -369,8 +324,7 @@ mod video_sampling_hash_tests {
         );
     }
 
-    /// Two rates binary32 cannot tell apart pick different frames, so they are
-    /// different clips to the caches.
+    /// Two rates binary32 cannot tell apart pick different frames.
     #[test]
     fn rates_binary32_cannot_tell_apart_hash_differently() {
         assert_ne!(
@@ -379,9 +333,6 @@ mod video_sampling_hash_tests {
         );
     }
 
-    /// The concatenation collision the review described: a clip carrying the
-    /// parameter suffix as trailing bytes must not alias a genuine
-    /// (clip, params) pair.
     #[test]
     fn crafted_trailing_bytes_do_not_collide() {
         let mut forged = CLIP.to_vec();
@@ -394,10 +345,6 @@ mod video_sampling_hash_tests {
         );
     }
 
-    /// The image-side counterpart, using the construction from the review:
-    /// `Y = X ‖ b"max_long_side_pixel=" ‖ le32(504)`. Under plain
-    /// concatenation `hash(X, Some(504))` and `hash(Y, None)` are the same
-    /// digest; the length prefix and domain tag separate them.
     #[test]
     fn crafted_image_trailing_bytes_do_not_collide() {
         let x = b"fake-encoded-image-bytes";
@@ -413,9 +360,6 @@ mod video_sampling_hash_tests {
 
     #[test]
     fn parameterised_digest_differs_from_the_plain_digest_of_the_same_payload() {
-        // Same payload both sides, so this exercises the domain tag rather
-        // than two different byte strings. It checks this one instance, not a
-        // universal: see the note on `MEDIA_PARAM_DOMAIN`.
         assert_ne!(
             hash_video_with_sampling(CLIP, 1.0, None, FrameSampling::Even),
             hash_video(CLIP)
@@ -428,15 +372,12 @@ mod video_sampling_hash_tests {
 
     #[test]
     fn absent_cap_is_distinct_from_any_real_cap() {
-        // "no cap" is encoded as 0, which is not a legal cap value.
         assert_ne!(
             hash_video_with_sampling(CLIP, 1.0, None, FrameSampling::Even),
             hash_video_with_sampling(CLIP, 1.0, Some(504), FrameSampling::Even)
         );
     }
 
-    /// The two modes can pick different frames from one clip, so one digest
-    /// must not stand for both.
     #[test]
     fn the_two_frame_choices_hash_differently() {
         assert_ne!(

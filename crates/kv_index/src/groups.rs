@@ -1,27 +1,5 @@
-//! The cache groups of a hybrid model beside the prefix index: which blocks each worker's
-//! sliding-window and state groups retain, and the engine's own rule for the prefix it can reuse
-//! across its groups.
-//!
-//! A hybrid model keeps its KV cache in groups: one holds the layers of main attention (full
-//! attention and its compressed forms), the others a sliding window or a recurrent state. The
-//! engine stores a block under one hash in every group that keeps it and publishes each group's
-//! stores and removals with the group's index, kind and window. Under its default retention a
-//! window group keeps only the window's tail ending at a request's replay boundary and a state
-//! group the one block ending there, and each group evicts on its own. The engine's hit for a new
-//! request is a fixed point over the groups: the main group's leading run of blocks, shrunk by
-//! every other group to what that group can serve, until nothing moves ([`WorkerGroups::cap`]).
-//! The prefix index holds the main group's chain alone, so the overlap it scores is an upper
-//! bound of that hit; a worker's view here bounds it the way the engine does.
-//!
-//! A view keys what a group retains by the block's prefix hash (the chain of content hashes up
-//! to it, [`chain_prefix_hash`]), the one name a request can compute for a position without
-//! asking the index. A worker's own block hashes are its own (an engine salts its chain per
-//! process), so the view translates them through the map it keeps of the worker's indexed main
-//! blocks, built from the same stores the index takes. A group's store may come ahead of the
-//! main store naming its blocks (the engines publish a window group's store first, and a relay
-//! snapshot replays the group lanes first): its blocks wait by the worker's hash and are placed
-//! when the main store comes. A worker of a plain full-attention model has no view and pays
-//! nothing; a model's registry answers "none" with one atomic load.
+//! The prefix index tracks main attention; its overlap is an upper bound for hybrid models because
+//! groups evict independently.
 
 use std::{
     collections::HashMap,
@@ -38,32 +16,23 @@ use crate::{
     keyed::KeyedHash,
 };
 
-/// The maps of the group view: each keyed by one word drawn where it is built.
 type KeyedMap<K, V> = HashMap<K, V, KeyedHash>;
 
-/// Groups a view can hold memberships for: one bit each in a block's mask. An engine's group
-/// indices are small (a handful per model); a group past the last bit is left out of the rule.
+/// One mask bit per engine group index.
 pub const MAX_GROUPS: u32 = 16;
 
-/// The most physical copies of one block counted per group, the prefix index's own cap: an
-/// engine that re-announces whole hit chains without removals would grow a count without bound.
+/// Matches `COPIES_CAP` in the worker crate's `kv_events/apply.rs`.
 const COPIES_CAP: u8 = 8;
 
-/// The most group blocks one view keeps waiting for their main block, by the worker's hash: a
-/// store a group published ahead of the main group's waits here until the main store names it or
-/// the group removes it. The bound keeps a producer naming blocks the index never takes (another
-/// rank's, entries below the block of record) from growing the view without end; a block past it
-/// is counted as dropped ([`WorkerGroups::dropped_blocks`]). A relay snapshot sends one group
-/// entry ahead of the main lane and the rest after it, so a resync keeps one block waiting.
+/// The index may never accept blocks from another rank or below the block of record.
 const PENDING_CAP: usize = 1 << 20;
 
-/// What a cache group is to the reuse rule, as the engine names it on its stores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupKind {
     /// Main attention: the group the prefix index is built from. Never retained here.
     Main,
-    /// A sliding window of this many tokens: a hit needs the window's blocks (`cdiv(window - 1,
-    /// block)` of them, contiguous) ending at the hit, or else the leading run from the start.
+    /// For a positive `window` in tokens, use the latest hit ending in contiguous group
+    /// blocks covering `window - 1` tokens (at least one block), else the leading run.
     SlidingWindow { window: u32 },
     /// A recurrent state checkpointed per block: a hit ends at the rightmost retained block at
     /// or below the candidate.
@@ -73,7 +42,6 @@ pub enum GroupKind {
 }
 
 impl GroupKind {
-    /// Whether the group holds the main attention KV.
     pub fn is_main(self) -> bool {
         matches!(self, Self::Main)
     }
@@ -82,26 +50,16 @@ impl GroupKind {
 /// One non-main group a worker publishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group {
-    /// The engine's index for the group: the bit its memberships set.
     pub index: u32,
     pub kind: GroupKind,
-    /// Tokens per block the group's placed stores name, 0 until one names a width. A group
-    /// block as wide as the main block is read as one; one spanning a whole multiple of it (a
-    /// state checkpoint over several) is read at the main block it ends on; any other width
-    /// leaves the group out of the rule.
+    /// Widest block in tokens reported for this group. Zero assumes one main block.
+    /// A whole multiple uses the last main block's prefix. Other widths exclude the group.
     pub width: u32,
-    /// Blocks of the group's stores the view could place (their main block was indexed), and
-    /// could not yet when the store came (they wait for the main store and are placed, and
-    /// counted here as placed, when it comes). A group that never placed a block is left out of
-    /// the rule: its stores name blocks the index does not know, so nothing can be said about
-    /// what it serves.
     pub placed: u64,
     pub unplaced: u64,
 }
 
 impl Group {
-    /// How many main blocks of `block_size` tokens one block of this group spans, when the rule
-    /// can read the group: a known kind, a width the main block divides, a block placed.
     fn span(&self, block_size: usize) -> Option<usize> {
         match self.kind {
             GroupKind::SlidingWindow { window } if window > 0 => {}
@@ -122,9 +80,7 @@ impl Group {
 /// What [`WorkerGroups::cap`] decided for one worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cap {
-    /// The overlap after the rule, in blocks.
     pub depth: u32,
-    /// The group whose retained blocks bound it, when one did.
     pub by: Option<u32>,
 }
 
@@ -137,33 +93,26 @@ pub struct GroupCap {
     pub group: u32,
 }
 
+#[derive(Clone, Copy)]
+struct Named {
+    prefix: SequenceHash,
+    mask: u16,
+}
+
 #[derive(Default)]
 struct Memberships {
-    /// The non-main groups seen, in the order they were learned.
     groups: Vec<Group>,
-    /// The worker's hash of every main block it holds -> the block's prefix hash: the same
-    /// blocks as the index's per-worker map, named the way a request names them.
-    by_engine: KeyedMap<SequenceHash, SequenceHash>,
-    /// Main blocks that left while a group still retained them, until the last group lets go.
-    lingering: KeyedMap<SequenceHash, SequenceHash>,
-    /// Prefix hash -> the groups retaining the block, one bit per group index.
+    by_engine: KeyedMap<SequenceHash, Named>,
+    lingering: KeyedMap<SequenceHash, Named>,
     retained: KeyedMap<SequenceHash, u16>,
-    /// The groups retaining blocks the view has no name for yet, by the worker's hash: placed
-    /// under the block's prefix hash when the main store comes.
     pending: KeyedMap<SequenceHash, u16>,
-    /// Blocks of group stores refused by the wait's bound, and main blocks the view could not
-    /// name because it did not know their parent (a view created after the parent was indexed).
     dropped: u64,
     unnamed: u64,
-    /// Whether every main block the index holds for the worker is named here. A view created
-    /// after the worker's first main stores were indexed is not, and neither is one that could
-    /// not name a block: a path through an unnamed block would read its retained tails as
-    /// absent, so the rule leaves the overlap standing until a clear names everything anew.
     incomplete: bool,
-    /// Physical copies beyond the first, per block and group: present only for a block a group
-    /// stored again before removing (the engines keep up to two copies and remove them one at
-    /// a time), so a worker that never duplicates pays nothing here.
+    /// Duplicate copies beyond the first per worker hash and group.
     extra_copies: KeyedMap<(SequenceHash, u8), u8>,
+    /// Extra worker hashes beyond the first retaining a group at the same prefix.
+    shared_holders: KeyedMap<(SequenceHash, u8), usize>,
 }
 
 impl Memberships {
@@ -181,16 +130,79 @@ impl Memberships {
         self.groups.len() - 1
     }
 
-    fn prefix_of(&self, hash: SequenceHash) -> Option<SequenceHash> {
-        self.by_engine
-            .get(&hash)
-            .or_else(|| self.lingering.get(&hash))
-            .copied()
+    fn add_prefix_bits(&mut self, prefix: SequenceHash, mask: u16) {
+        let held = self.retained.entry(prefix).or_insert(0);
+        let overlap = *held & mask;
+        *held |= mask;
+        for group in bits(overlap) {
+            *self
+                .shared_holders
+                .entry((prefix, group as u8))
+                .or_insert(0) += 1;
+        }
+    }
+
+    fn remove_prefix_bits(&mut self, prefix: SequenceHash, mask: u16) {
+        let mut gone = 0u16;
+        for group in bits(mask) {
+            if let Some(extra) = self.shared_holders.get_mut(&(prefix, group as u8)) {
+                *extra -= 1;
+                if *extra == 0 {
+                    self.shared_holders.remove(&(prefix, group as u8));
+                }
+            } else {
+                gone |= 1 << group;
+            }
+        }
+        if let Some(held) = self.retained.get_mut(&prefix) {
+            *held &= !gone;
+            if *held == 0 {
+                self.retained.remove(&prefix);
+            }
+        }
+    }
+
+    fn place_mask(&mut self, hash: SequenceHash, mask: u16) -> bool {
+        let Some(named) = self
+            .by_engine
+            .get_mut(&hash)
+            .or_else(|| self.lingering.get_mut(&hash))
+        else {
+            return false;
+        };
+        let prefix = named.prefix;
+        let again = named.mask & mask;
+        let fresh = mask & !named.mask;
+        named.mask |= mask;
+        self.add_prefix_bits(prefix, fresh);
+        for group in bits(again) {
+            let extra = self.extra_copies.entry((hash, group as u8)).or_insert(0);
+            *extra = extra.saturating_add(1).min(COPIES_CAP - 1);
+        }
+        true
     }
 }
 
-/// The non-main group memberships of one worker, written by the worker's event stream and read
-/// by the routing decision.
+fn take_copies(
+    extra_copies: &mut KeyedMap<(SequenceHash, u8), u8>,
+    hash: SequenceHash,
+    present: u16,
+) -> u16 {
+    let mut gone = 0u16;
+    for group in bits(present) {
+        if let Some(extra) = extra_copies.get_mut(&(hash, group as u8)) {
+            *extra -= 1;
+            if *extra == 0 {
+                extra_copies.remove(&(hash, group as u8));
+            }
+        } else {
+            gone |= 1 << group;
+        }
+    }
+    gone
+}
+
+/// One worker's non-main memberships, written by its event stream and read during routing.
 #[derive(Default)]
 pub struct WorkerGroups {
     inner: RwLock<Memberships>,
@@ -201,8 +213,7 @@ impl WorkerGroups {
         Self::default()
     }
 
-    /// A store of group `index`: the group is remembered, with its kind when the store names
-    /// one (a kind-less store leaves it) and the widest block its stores named.
+    /// A missing or unknown kind preserves a known kind.
     pub fn learn(&self, index: u32, kind: Option<GroupKind>, width: u32) {
         let inner = &mut *self.inner.write();
         let at = inner.group_at(index);
@@ -215,7 +226,6 @@ impl WorkerGroups {
         group.width = group.width.max(width);
     }
 
-    /// Whether `index` is a non-main group this worker has shown.
     pub fn knows(&self, index: u32) -> bool {
         self.inner
             .read()
@@ -224,16 +234,8 @@ impl WorkerGroups {
             .any(|group| group.index == index)
     }
 
-    /// The worker's main group stored `blocks` (its hash and the content hash of each) after
-    /// `parent`, as the index took them: a parent the view knows chains the prefixes on, any
-    /// other store starts at the first position (the index places it from the root too). A
-    /// block the worker already holds under another name moves to the store's place, as the
-    /// index keeps one place per hash, and its memberships move with it; a block a group
-    /// retained through the main copy's absence comes back under its name. A block whose group
-    /// stores came first takes their memberships now; returns how many did. A parent the index
-    /// knew and the view does not (the view came after the parent was indexed) names nothing:
-    /// the blocks are counted unnamed rather than chained from the first position under a wrong
-    /// name.
+    /// A parent missing from the view makes the whole store unnamed and the view incomplete;
+    /// starting at the root would give wrong prefixes.
     pub fn main_stored(
         &self,
         parent: Option<SequenceHash>,
@@ -241,8 +243,8 @@ impl WorkerGroups {
     ) -> usize {
         let inner = &mut *self.inner.write();
         let mut prev = match parent {
-            Some(parent) => match inner.by_engine.get(&parent).copied() {
-                Some(prefix) => Some(prefix),
+            Some(parent) => match inner.by_engine.get(&parent) {
+                Some(named) => Some(named.prefix),
                 None => {
                     inner.unnamed += blocks.len() as u64;
                     inner.incomplete = true;
@@ -261,15 +263,20 @@ impl WorkerGroups {
                 .lingering
                 .remove(&hash)
                 .or_else(|| inner.by_engine.get(&hash).copied());
-            if let Some(old) = old.filter(|&old| old != prefix) {
-                if let Some(mask) = inner.retained.remove(&old) {
-                    *inner.retained.entry(prefix).or_insert(0) |= mask;
+            let mask = match old {
+                Some(old) => {
+                    if old.prefix != prefix && old.mask != 0 {
+                        inner.remove_prefix_bits(old.prefix, old.mask);
+                        inner.add_prefix_bits(prefix, old.mask);
+                    }
+                    old.mask
                 }
-            }
-            inner.by_engine.insert(hash, prefix);
-            if let Some(mask) = inner.pending.remove(&hash) {
-                *inner.retained.entry(prefix).or_insert(0) |= mask;
-                for group in bits(mask) {
+                None => 0,
+            };
+            inner.by_engine.insert(hash, Named { prefix, mask });
+            if let Some(pending) = inner.pending.remove(&hash) {
+                inner.place_mask(hash, pending);
+                for group in bits(pending) {
                     let at = inner.group_at(group);
                     inner.groups[at].placed += 1;
                 }
@@ -280,36 +287,29 @@ impl WorkerGroups {
         placed
     }
 
-    /// The worker's main copies of `hashes` left: a block some group still retains keeps its
-    /// name until the last group lets go.
+    /// Keep the prefix for a removed main block until its last retaining group lets go.
     pub fn main_removed(&self, hashes: &[SequenceHash]) {
         let inner = &mut *self.inner.write();
         for &hash in hashes {
-            if let Some(prefix) = inner.by_engine.remove(&hash) {
-                if inner.retained.contains_key(&prefix) {
-                    inner.lingering.insert(hash, prefix);
+            if let Some(named) = inner.by_engine.remove(&hash) {
+                if named.mask != 0 {
+                    inner.lingering.insert(hash, named);
                 }
             }
         }
     }
 
-    /// Group `index` retains `hashes`: [`Self::stored`] with the group's bit.
+    /// Single-group form of [`Self::stored`].
     pub fn group_stored(&self, index: u32, hashes: &[SequenceHash]) -> (usize, usize) {
         self.stored(mask_of(index), hashes)
     }
 
-    /// Group `index` no longer retains `hashes`: [`Self::removed`] with the group's bit.
+    /// Single-group form of [`Self::removed`].
     pub fn group_removed(&self, index: u32, hashes: &[SequenceHash]) {
         self.removed(mask_of(index), hashes);
     }
 
-    /// The groups in `mask` (one bit per group index) retain `hashes`: each block the view can
-    /// place through the worker's main blocks gets the bits (a second copy counted per group),
-    /// one it cannot name yet waits for the main store ([`Self::main_stored`]; a copy stored
-    /// while waiting is not counted);
-    /// the rest are counted against the groups. A producer that publishes one store per group
-    /// sets one bit; one that publishes a boundary's hashes once with the groups that keep them
-    /// sets several in one apply. Returns how many blocks were placed and how many were not.
+    /// Return `(placed, unplaced)` block counts per store and add both to each selected group.
     pub fn stored(&self, mask: u16, hashes: &[SequenceHash]) -> (usize, usize) {
         let inner = &mut *self.inner.write();
         let (mut placed, mut unplaced) = (0usize, 0usize);
@@ -318,22 +318,15 @@ impl WorkerGroups {
                 unplaced += 1;
                 continue;
             }
-            let Some(prefix) = inner.prefix_of(hash) else {
+            if inner.place_mask(hash, mask) {
+                placed += 1;
+            } else {
                 unplaced += 1;
                 if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
                     *inner.pending.entry(hash).or_insert(0) |= mask;
                 } else {
                     inner.dropped += 1;
                 }
-                continue;
-            };
-            placed += 1;
-            let held = inner.retained.entry(prefix).or_insert(0);
-            let again = *held & mask;
-            *held |= mask;
-            for group in bits(again) {
-                let extra = inner.extra_copies.entry((prefix, group as u8)).or_insert(0);
-                *extra = extra.saturating_add(1).min(COPIES_CAP - 1);
             }
         }
         for group in bits(mask) {
@@ -344,15 +337,26 @@ impl WorkerGroups {
         (placed, unplaced)
     }
 
-    /// The groups in `mask` no longer retain `hashes`: one copy each; a group's bit goes with
-    /// its last copy and the entry with its last bit.
+    /// Remove one copy per selected group.
     pub fn removed(&self, mask: u16, hashes: &[SequenceHash]) {
         if mask == 0 {
             return;
         }
         let inner = &mut *self.inner.write();
         for &hash in hashes {
-            let Some(prefix) = inner.prefix_of(hash) else {
+            let (prefix, gone) = if let Some(named) = inner.by_engine.get_mut(&hash) {
+                let gone = take_copies(&mut inner.extra_copies, hash, named.mask & mask);
+                named.mask &= !gone;
+                (named.prefix, gone)
+            } else if let Some(named) = inner.lingering.get_mut(&hash) {
+                let gone = take_copies(&mut inner.extra_copies, hash, named.mask & mask);
+                named.mask &= !gone;
+                let prefix = named.prefix;
+                if named.mask == 0 {
+                    inner.lingering.remove(&hash);
+                }
+                (prefix, gone)
+            } else {
                 if let Some(waiting) = inner.pending.get_mut(&hash) {
                     *waiting &= !mask;
                     if *waiting == 0 {
@@ -361,30 +365,11 @@ impl WorkerGroups {
                 }
                 continue;
             };
-            let mut gone = 0u16;
-            for group in bits(mask) {
-                if let Some(extra) = inner.extra_copies.get_mut(&(prefix, group as u8)) {
-                    *extra -= 1;
-                    if *extra == 0 {
-                        inner.extra_copies.remove(&(prefix, group as u8));
-                    }
-                } else {
-                    gone |= 1 << group;
-                }
-            }
-            if let Some(held) = inner.retained.get_mut(&prefix) {
-                *held &= !gone;
-                if *held == 0 {
-                    inner.retained.remove(&prefix);
-                    inner.lingering.remove(&hash);
-                }
-            }
+            inner.remove_prefix_bits(prefix, gone);
         }
     }
 
-    /// The worker's cache is empty: every block goes, the groups stay (they describe the
-    /// model, not the cache), and the view is complete again (every block from here on is named
-    /// as it is indexed).
+    /// An empty cache restores completeness.
     pub fn clear(&self) {
         let inner = &mut *self.inner.write();
         inner.by_engine.clear();
@@ -392,38 +377,29 @@ impl WorkerGroups {
         inner.retained.clear();
         inner.pending.clear();
         inner.extra_copies.clear();
+        inner.shared_holders.clear();
         inner.incomplete = false;
     }
 
-    /// The worker's index restarted while the engine's cache stands (a main group showed on a
-    /// worker whose window group had been its main signal): the names go, the memberships stay.
-    /// Every retained block goes back to waiting under the worker's hash, beside the blocks
-    /// waiting already, for the main group's stores to name it anew ([`Self::main_stored`]
-    /// places it then); the extra copies go with the names, as a copy stored while waiting is
-    /// not counted; and the view is complete again. The blocks the index held, the signal
-    /// group's own, come through [`Self::waiting`].
+    /// Pending bits cannot represent extra copies, so those counts are discarded.
     pub fn restarted(&self) {
         let inner = &mut *self.inner.write();
-        let named: Vec<(SequenceHash, SequenceHash)> = inner
-            .by_engine
-            .drain()
-            .chain(inner.lingering.drain())
-            .collect();
-        for (hash, prefix) in named {
-            if let Some(mask) = inner.retained.remove(&prefix) {
-                *inner.pending.entry(hash).or_insert(0) |= mask;
+        for (hash, named) in inner.by_engine.drain().chain(inner.lingering.drain()) {
+            if named.mask != 0 {
+                if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
+                    *inner.pending.entry(hash).or_insert(0) |= named.mask;
+                } else {
+                    inner.dropped += 1;
+                }
             }
         }
         inner.retained.clear();
         inner.extra_copies.clear();
+        inner.shared_holders.clear();
         inner.incomplete = false;
     }
 
-    /// The groups in `mask` retain `hashes` the view has no name for: they wait under the
-    /// worker's hash for the main group's stores to name them, as a group store ahead of its
-    /// main store does ([`Self::main_stored`] places them then). A worker whose main signal was
-    /// a window group restarts so: every block its index held was the signal group's. Returns
-    /// how many wait; beyond the waiting bound the rest are counted dropped.
+    /// For a nonzero mask, queue worker hashes for [`Self::main_stored`].
     pub fn waiting(&self, mask: u16, hashes: &[SequenceHash]) -> usize {
         if mask == 0 {
             return 0;
@@ -441,39 +417,33 @@ impl WorkerGroups {
         waiting
     }
 
-    /// The view was created while the index already held `blocks` of the worker's main blocks,
-    /// none of them named here: with any, the rule leaves the worker's overlap standing until a
-    /// clear ([`Self::is_complete`]).
+    /// Pass the number of main blocks already indexed when the view was created.
     pub fn created_over(&self, blocks: usize) {
         if blocks > 0 {
             self.inner.write().incomplete = true;
         }
     }
 
-    /// Whether the rule reads this view: every main block the index holds for the worker is
-    /// named here.
+    /// A complete view names every indexed main block.
     pub fn is_complete(&self) -> bool {
         !self.inner.read().incomplete
     }
 
-    /// Blocks some non-main group retains.
     pub fn retained_blocks(&self) -> usize {
         self.inner.read().retained.len()
     }
 
-    /// Main blocks the view names (the worker's indexed blocks).
+    /// Includes names kept after main removal while a group still retains the block.
     pub fn named_blocks(&self) -> usize {
         let inner = self.inner.read();
         inner.by_engine.len() + inner.lingering.len()
     }
 
-    /// Blocks of group stores waiting for the main store that names them.
     pub fn pending_blocks(&self) -> usize {
         self.inner.read().pending.len()
     }
 
-    /// Blocks of group stores the wait's bound refused: they are never placed, so a group that
-    /// retains them reads as not retaining them.
+    /// Blocks refused at the pending limit.
     pub fn dropped_blocks(&self) -> u64 {
         self.inner.read().dropped
     }
@@ -483,20 +453,13 @@ impl WorkerGroups {
         self.inner.read().unnamed
     }
 
-    /// The non-main groups learned so far.
+    /// Non-main groups in the order learned.
     pub fn groups(&self) -> Vec<Group> {
         self.inner.read().groups.clone()
     }
 
-    /// The engine's reuse rule over this worker's groups: `depth` leading blocks of a request
-    /// whose positions carry the prefix hashes `prefixes` (the main group holds them all),
-    /// shrunk to the fixed point every readable group agrees on. A sliding-window group needs
-    /// `cdiv(window - 1, block)` contiguous retained blocks ending at the hit, else the leading
-    /// run of retained blocks from the first; a state group needs the rightmost retained block
-    /// at or below the hit; every group only shrinks, and the rule repeats until nothing moves.
-    /// A group the rule cannot read (an unknown kind, a width the main block does not divide, no
-    /// block ever placed) is left out, so a shape the consumer does not understand leaves the
-    /// overlap standing instead of taking it away.
+    /// An incomplete view leaves `depth` unchanged; a group that never placed a block gives no
+    /// reliable bound on reuse.
     pub fn cap(&self, prefixes: &[SequenceHash], depth: u32, block_size: usize) -> Cap {
         let block_size = block_size.max(1);
         let inner = self.inner.read();
@@ -517,7 +480,6 @@ impl WorkerGroups {
                 let Some(bit) = bit_of(group.index) else {
                     continue;
                 };
-                // Group block `j` ends on main block `(j + 1) * span - 1`, whose prefix names it.
                 let retained = |j: usize| {
                     inner
                         .retained
@@ -541,7 +503,6 @@ impl WorkerGroups {
                                 run = 0;
                             }
                         }
-                        // No full tail: the run that reached the first block, if one did.
                         found.unwrap_or(run * span)
                     }
                     GroupKind::State => (0..whole)
@@ -569,42 +530,31 @@ impl WorkerGroups {
     }
 }
 
-/// The mask bit of a group index, when it has one.
 fn bit_of(index: u32) -> Option<u16> {
     (index < MAX_GROUPS).then(|| 1u16 << index)
 }
 
-/// The mask of one group index: empty past the last bit.
 fn mask_of(index: u32) -> u16 {
     bit_of(index).unwrap_or(0)
 }
 
-/// The group indices set in `mask`, ascending.
 fn bits(mask: u16) -> impl Iterator<Item = u32> {
     (0..MAX_GROUPS).filter(move |group| mask & (1 << group) != 0)
 }
 
-/// One model's views, by worker id: the registry the routing decision reads. A worker's view
-/// appears at its first non-main group event and goes with the worker, so a plain
-/// full-attention fleet pays one atomic load per decision. The views sit in a table under the
-/// worker's interned id, the index's own shape for its per-worker counters, and a decision reads
-/// the table once under one lock: a holder's view is one index into it, with no hash and no
-/// reference count moved per holder.
+/// One model's views by interned worker ID.
 #[derive(Default)]
 pub struct GroupViews {
     count: AtomicUsize,
     views: RwLock<Vec<Option<Arc<WorkerGroups>>>>,
 }
 
-/// One model's views held for one decision: every holder's view is one index into the table
-/// while the guard lives. A worker's view is created or removed only by its own event stream,
-/// which waits for the decision's read to end.
+/// Only the worker's event stream creates or removes its view and must wait for this guard.
 pub struct GroupViewsRead<'a> {
     views: RwLockReadGuard<'a, Vec<Option<Arc<WorkerGroups>>>>,
 }
 
 impl GroupViewsRead<'_> {
-    /// `worker`'s view, if it has one.
     #[inline]
     pub fn view(&self, worker: u32) -> Option<&WorkerGroups> {
         self.views
@@ -618,18 +568,15 @@ impl GroupViews {
         Self::default()
     }
 
-    /// Whether no worker of the model has a view: the decision's fast path.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.count.load(Ordering::Relaxed) == 0
     }
 
-    /// Workers with a view.
     pub fn len(&self) -> usize {
         self.count.load(Ordering::Relaxed)
     }
 
-    /// The table for one decision: one read lock for every holder it caps.
     #[inline]
     pub fn read(&self) -> GroupViewsRead<'_> {
         GroupViewsRead {
@@ -637,7 +584,6 @@ impl GroupViews {
         }
     }
 
-    /// `worker`'s view, if it has one.
     pub fn get(&self, worker: u32) -> Option<Arc<WorkerGroups>> {
         self.views
             .read()
@@ -645,10 +591,8 @@ impl GroupViews {
             .and_then(|slot| slot.clone())
     }
 
-    /// `worker`'s view, created at its first non-main group event. Created once: the read lock
-    /// is tried first and the write lock taken on a miss, where `get_or_insert_with` fills the
-    /// slot, so of two creators racing for one id the second finds the slot filled, and the view
-    /// is made once and counted once.
+    /// After a read miss, check the slot again under the write lock so racing creators
+    /// allocate and count one view per worker.
     pub fn get_or_create(&self, worker: u32) -> Arc<WorkerGroups> {
         if let Some(view) = self.get(worker) {
             return view;
@@ -664,7 +608,6 @@ impl GroupViews {
         }))
     }
 
-    /// The worker left: its view goes.
     pub fn remove(&self, worker: u32) {
         let taken = self
             .views

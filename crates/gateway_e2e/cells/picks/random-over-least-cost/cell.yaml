@@ -1,0 +1,26 @@
+shows: Under random over least-cost each request goes to a worker drawn uniformly, so the worker that reports the long queue still serves about half.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: b, load: { num_waiting_reqs: 5 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - until:
+      report_read: { worker: b, waiting: 5 }
+  - send: { as: draws, count: 400 }
+
+expect:
+  # Half of 400 is 200; 160 lies four standard deviations below it. A
+  # picker that took the better score would send `b` none.
+  - answers:
+      of: draws
+      status: 200
+      worker: { a: { min: 160 }, b: { min: 160 } }
+  - received: { a: { min: 160 }, b: { min: 160 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: draw }
+      is: 400

@@ -1,0 +1,37 @@
+shows: Under a least-requests profile a burst goes whole to the gRPC worker with no request in flight, though its load reports state more running and waiting.
+
+workers:
+  # Four decode passes of 3 seconds: a request stays in flight for the cell's length.
+  - name: a
+    wire: grpc
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "3000", --decode-per-req-ms, "0"]
+  - name: b
+    wire: grpc
+    args: [--context-length, "32768"]
+
+script:
+  # `b` states five running and five waiting prompts of 16,000 tokens. A
+  # scorer of the engine's running count or of its load would send the
+  # burst to `a`, which runs two.
+  - state_load: { worker: b, load: { num_running_reqs: 5, num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
+  - until:
+      report_read: { worker: b, running: 5, waiting: 5 }
+  - send:
+      as: backlog
+      count: 2
+      open: true
+      headers: { x-pin: a }
+      prompt_tokens: 2000
+  - until:
+      report_read: { worker: a, running: 2 }
+  # Each request finds two in flight on `a` and none on `b`.
+  - send: { as: burst, count: 6 }
+  # The backlog is still in flight once the burst is answered, so every
+  # request of the burst found it.
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 2 }
+
+expect:
+  # Round robin would give each worker three.
+  - answers: { of: burst, status: 200, worker: { b: 6 } }
+  - received: { a: 2, b: 6 }

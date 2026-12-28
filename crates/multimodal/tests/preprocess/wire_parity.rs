@@ -1,15 +1,10 @@
-//! The one-pass wire write against the two-pass path over the crate's image
-//! fixtures: the same bytes, byte for byte, for every image, pixel-byte
-//! processor and wire dtype. `--nocapture` prints each wire's digest, for a
-//! comparison across builds.
-
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
 use llm_multimodal::{
-    encoder_inputs::{EncoderDtype, EncoderInput},
+    encoder_inputs::{f32_to_f16_bits, EncoderDtype, EncoderInput},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processors::{
@@ -36,7 +31,6 @@ fn image_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every decodable image under the fixtures, by its path there.
 fn fixture_images() -> Vec<(String, DynamicImage)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
     let mut paths = Vec::new();
@@ -51,16 +45,12 @@ fn fixture_images() -> Vec<(String, DynamicImage)> {
         .collect()
 }
 
-/// Images above this many pixels are left to the full-corpus run: at the
-/// debug build's optimization level the scalar loops over a twelve-megapixel
-/// image take tens of seconds and hold three wires of it at once.
 const DEFAULT_RUN_MAX_PIXELS: u64 = 2_000_000;
 
 fn pixels(image: &DynamicImage) -> u64 {
     u64::from(image.width()) * u64::from(image.height())
 }
 
-/// The images of the default run: the fixtures up to [`DEFAULT_RUN_MAX_PIXELS`].
 #[test]
 fn the_one_pass_wire_of_every_small_fixture_image_equals_the_two_pass_bytes() {
     let images: Vec<_> = fixture_images()
@@ -70,8 +60,6 @@ fn the_one_pass_wire_of_every_small_fixture_image_equals_the_two_pass_bytes() {
     compare_the_one_pass_wire_with_the_two_pass_bytes(&images);
 }
 
-/// The whole corpus, the large images included: minutes and hundreds of
-/// megabytes at the debug build's optimization level, so by request only.
 #[test]
 #[ignore = "the whole corpus incl. the large images: minutes and hundreds of megabytes in a debug build"]
 fn the_one_pass_wire_of_every_fixture_image_equals_the_two_pass_bytes() {
@@ -84,10 +72,6 @@ fn gradient(width: u32, height: u32) -> DynamicImage {
     }))
 }
 
-/// The processors whose `preprocess` lays a float tensor (`phi3_vision`
-/// also writes a wire in one pass, which its own tests hold): asked as
-/// `float32`, the tensor leaves as the wire, and the wire and its payload
-/// hold byte for byte what the copying write writes.
 #[test]
 #[expect(
     clippy::print_stdout,
@@ -138,9 +122,6 @@ fn the_float32_wire_of_every_float_tensor_processor_equals_the_written_bytes() {
     }
 }
 
-/// A grey image and its RGB copy give the same encoder input, for the
-/// processors that make a non-RGB image RGB on their own path (a tall image,
-/// so that the transposing path of one of them runs as well).
 #[test]
 fn a_grey_image_and_its_rgb_copy_give_the_same_encoder_input() {
     let grey = DynamicImage::ImageLuma8(GrayImage::from_fn(48, 80, |x, y| {
@@ -201,7 +182,6 @@ fn compare_the_one_pass_wire_with_the_two_pass_bytes(images: &[(String, DynamicI
             let two_pass = match processor.preprocess(&batch) {
                 Ok(two_pass) => two_pass,
                 Err(error) => {
-                    // A size the rule refuses is refused on both paths.
                     let one_pass = processor
                         .preprocess_wire(&batch, EncoderDtype::BFloat16)
                         .expect("the pixel-byte processors write wires");
@@ -223,7 +203,21 @@ fn compare_the_one_pass_wire_with_the_two_pass_bytes(images: &[(String, DynamicI
                     two_pass.encoder_input.shape(),
                     "{processor_name} {file} {dtype}"
                 );
-                let expected = two_pass.encoder_input.write_as(dtype);
+                let expected = if dtype == EncoderDtype::Float16 {
+                    let oracle: Vec<u8> = two_pass
+                        .encoder_input
+                        .as_f32()
+                        .iter()
+                        .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+                        .collect();
+                    assert!(
+                        two_pass.encoder_input.write_as(dtype) == oracle,
+                        "{processor_name} {file} {dtype}: two-pass write_as differs from scalar oracle"
+                    );
+                    oracle
+                } else {
+                    two_pass.encoder_input.write_as(dtype)
+                };
                 let wire = one_pass.encoder_input.into_bytes_as(dtype).unwrap();
                 assert!(
                     wire == expected,

@@ -1,0 +1,33 @@
+shows: Under a controller every repeat of a long prompt returns to the worker that took it first.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself when the controller's answer
+  # takes longer than this wait (5 ms unwritten): the cell waits the most
+  # the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+# Mock workers send no cache events: prefix affinity reads the record of
+# the prompts the controller placed.
+script:
+  # One after the other: each repeat finds the first one's record.
+  - send:
+      as: same
+      count: 8
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light rain in the morning and sun after noon, with a fresh wind from the west. The tide is low at eleven and high at five. The path above the bay is closed for repairs between two and four. Each walker carries water, lunch and a coat. The leader carries a map, a first aid kit and the bus times. Plan the day hour by hour, say where the group should rest, and say what to do if the two new walkers tire before the bay." }]
+
+expect:
+  - answers: { of: same, status: 200, one_worker: true }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 8

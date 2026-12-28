@@ -1,9 +1,5 @@
-//! With autoload enabled (the default), the CLI checks local paths before the runtime starts
-//! or any listener binds. It checks `--tokenizer-path` or, if omitted, `--model-path`.
-//! A missing local source is allowed if a gRPC worker may register. The first such worker
-//! can supply the tokenizer. IGW allows late registration. Without IGW or discovery here,
-//! worker URLs select the mode and HTTP alone offers no fallback. Even with IGW, validation
-//! rejects unrecognized tokenizer layouts and missing or empty chat template files.
+//! With autoload enabled (the default), the CLI checks local paths before the runtime starts or any
+//! listener binds. A missing local source is allowed if a gRPC worker may register.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
 use std::{
@@ -21,13 +17,11 @@ const IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Launch {
-    /// `None` if the harness tried to kill the child after a connection or timeout.
     status: Option<ExitStatus>,
     listened: bool,
     log: String,
 }
 
-/// Bypass proxies so a lazy hub fetch fails locally on loopback port 9, assumed unused.
 fn launch(args: &[&str], log_path: &Path) -> Launch {
     // Another test in this binary could take a picked port and make the connect succeed.
     let _serial = serial();
@@ -71,7 +65,6 @@ fn launch(args: &[&str], log_path: &Path) -> Launch {
     }
 }
 
-/// Layout validation checks for `tokenizer.json` by name. Parsing runs in the background.
 fn tokenizer_dir(dir: &Path) -> String {
     let tok = dir.join("tok");
     fs::create_dir(&tok).expect("the tokenizer directory");

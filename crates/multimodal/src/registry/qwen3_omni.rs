@@ -15,11 +15,7 @@ use crate::{
     vision::{PreProcessorConfig, Qwen3OmniVisionProcessor, VisionPreProcessor},
 };
 
-/// The video placeholder: the spelling the spec answers when the tokenizer
-/// cannot name the thinker config's `video_token_id`.
 const VIDEO_PAD_TOKEN: &str = "<|video_pad|>";
-/// The audio placeholder, answered the same way for `audio_token_id`;
-/// Qwen3-ASR (`super::qwen3_asr`) reads it.
 pub(super) const AUDIO_PAD_TOKEN: &str = "<|audio_pad|>";
 
 pub(super) struct Qwen3OmniSpec;
@@ -71,9 +67,8 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
         "qwen3_omni"
     }
 
-    /// `<|image_pad|>`, `<|video_pad|>` and `<|audio_pad|>` (the thinker
-    /// config's token ids) are the single-token targets the serving engine's
-    /// prompt updates expand, so a worker can expand them itself.
+    /// The image, video and audio pads are the single-token targets the serving engine's prompt
+    /// updates expand, so a worker can expand them itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(
             modality,
@@ -124,28 +119,8 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
         }
     }
 
-    /// The family sets no per-request media count of its own for any of its
-    /// three modalities: its serving engines read all three as unlimited (the
-    /// family's processing info declares `audio: None`, `image: None`,
-    /// `video: None`), the checkpoint's processor config bounds an image's
-    /// pixels, a clip's frames and a recording's length, not how many of
-    /// each, and the context length is the practical bound. The three stay
-    /// declared (an undeclared modality is refused as unsupported) without a
-    /// bound of the spec's, so the effective limit per modality is the
-    /// engine's advertised one, else the deployment's
-    /// `--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`,
-    /// `SMG_VIDEO_MAX_COUNT` or `SMG_AUDIO_MAX_COUNT`.
-    ///
-    /// What still bounds such a request, and where it lives. Before any
-    /// fetch: the per-request limit the model's workers advertise for their
-    /// engine, which caps the router's own limit in the gateway's limit
-    /// resolution, and the deployment's `SMG_IMAGE_MAX_COUNT` /
-    /// `SMG_VIDEO_MAX_COUNT` / `SMG_AUDIO_MAX_COUNT` (and
-    /// `--mm-per-request-image-limit` for images), read in the same
-    /// resolution. At or after the fetch: the gateway's cap on media bytes
-    /// in flight (`multimodal_max_inflight_bytes`), the engine's advertised
-    /// encoder budget and the context length. A number of the spec's own
-    /// would be a declared default again, not a bound of the family's.
+    /// Serving engines read all three modalities as unlimited; they stay declared because an
+    /// undeclared modality is refused as unsupported.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
@@ -180,9 +155,8 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
         }
     }
 
-    /// The family's processor pads every clip with zeros to a whole hop ahead
-    /// of its one feature call and holds the prompt to the frames of the
-    /// padded clip: 16001 samples read 101 frames and 14 tokens.
+    /// Pads every clip with zeros to a whole hop before its one feature call: 16001 samples read
+    /// 101 frames and 14 tokens.
     fn audio_processor(
         &self,
         model_config: &Value,
@@ -194,10 +168,7 @@ impl ModelProcessorSpec for Qwen3OmniSpec {
         )))
     }
 
-    /// The family's video loader is the Qwen2-VL line's: a clip is sampled
-    /// before its processor sees it, `total / fps x 2` frames in whole
-    /// temporal groups of two, at most 768 ([`FrameSampling::SteppedGroups`]),
-    /// so a 5-frame clip at 1 fps is four frames, two temporal groups,
+    /// Frames are sampled as the Qwen2-VL loader does, in temporal groups of two, at most 768,
     /// whatever the processor config states.
     fn video_frame_sampling(&self) -> FrameSampling {
         loader_frame_sampling()
@@ -343,11 +314,6 @@ mod tests {
         }
     }
 
-    /// The family bounds its media by context, not by count: the spec
-    /// declares its three modalities without a limit of its own (the ten, one
-    /// and ten it carried were declared defaults, never counts of the
-    /// family's), so a deployment knob or the engine's advertised limit is the
-    /// only router-side bound for each.
     #[test]
     fn omni_declares_its_media_without_a_count_of_its_own() {
         let tokenizer = omni_tokenizer();
@@ -374,10 +340,6 @@ mod tests {
                 (Modality::Audio, usize::MAX),
             ])
         );
-        // Above the old declared defaults each modality passes the spec's
-        // own validation; a deployment's cap (the flag or the environment
-        // override, or the engine's advertised limit the gateway passes in)
-        // still binds.
         for (modality, cap) in [
             (Modality::Image, 10),
             (Modality::Video, 1),
@@ -400,9 +362,6 @@ mod tests {
         }
     }
 
-    /// Every modality's anchor is the one token the serving engine expands,
-    /// so images, video and audio may all be forwarded to a worker that
-    /// processes media itself.
     #[test]
     fn omni_media_can_be_expanded_by_a_worker() {
         for modality in [Modality::Image, Modality::Video, Modality::Audio] {
@@ -411,12 +370,6 @@ mod tests {
         assert!(!Qwen3OmniSpec.worker_expandable(Modality::ImageEmbeds));
     }
 
-    /// A clip is sampled the way the family's own video loader samples it:
-    /// a 5-frame clip at 1 fps is its first four frames (two temporal groups),
-    /// not ten frames at the nominal 2 fps with every frame doubled; the
-    /// temporal group is the loader's own, not the processor config's; a
-    /// one-frame clip, shorter than one temporal group, gets no frame, as on
-    /// the engine's own server.
     #[test]
     fn omni_video_frames_follow_the_qwen2_vl_loader_rule() {
         use crate::media::{sampled_frame_indices, VideoFetchConfig};
@@ -526,10 +479,6 @@ mod tests {
         assert_eq!(result.encoder_input.shape(), &[1, 16, 5]);
     }
 
-    /// The family's processor pads each clip with zeros to a whole hop ahead
-    /// of its feature call: a clip whose length is no whole number of hops
-    /// reads one frame more than the feature extractor alone gives it, and
-    /// for some lengths one token more.
     #[test]
     fn omni_audio_pads_each_clip_to_a_whole_hop() {
         use std::sync::Arc;

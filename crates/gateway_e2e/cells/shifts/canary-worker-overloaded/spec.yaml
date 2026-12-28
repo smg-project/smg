@@ -1,0 +1,25 @@
+# The binding's own profile, stable, takes the workers in turn and reads no
+# overload. The canary, next, takes them in turn behind not-overloaded, for
+# the requests whose x-canary header is on.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  stable:
+    filter: [healthy]
+    pick: round-robin
+  next:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    admission: worker_load
+    canary:
+      profile: next
+      header: { name: x-canary, values: ["on"] }

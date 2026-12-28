@@ -1,11 +1,3 @@
-//! Cache-aware routing under cache namespaces.
-//!
-//! Engines partition their prefix caches by `cache_salt` / `extra_key` /
-//! the LoRA adapter. Requests that differ in any of those can never share
-//! engine cache, so the router must not assert prefix affinity between them,
-//! while requests inside one partition keep full affinity and unpartitioned
-//! requests behave exactly as before.
-
 use std::sync::Arc;
 
 use openai_protocol::{common::CachePartition, worker::HealthCheckConfig};
@@ -82,7 +74,6 @@ fn route_tokens(
     )
 }
 
-/// HTTP path (string tree): a shared prompt under two salts is two affinities.
 #[test]
 fn salted_prompts_do_not_share_affinity_on_the_string_tree() {
     let policy = policy();
@@ -90,14 +81,12 @@ fn salted_prompts_do_not_share_affinity_on_the_string_tree() {
     policy.init_workers(&workers);
     let prompt = "You are a helpful assistant. Summarize the quarterly report.";
 
-    // w1 is busier, so tenant A's first request misses onto w2.
     workers[0].increment_load();
     assert_eq!(
         route_text(&policy, &workers, prompt, salted("tenant-a")),
         Some(1)
     );
 
-    // Tenant A keeps its affinity once w2 is the busier worker...
     workers[1].increment_load();
     workers[1].increment_load();
     assert_eq!(
@@ -105,18 +94,14 @@ fn salted_prompts_do_not_share_affinity_on_the_string_tree() {
         Some(1)
     );
 
-    // ...but tenant B shares only the prompt bytes, never the engine cache:
-    // its request is a miss and goes to the least-loaded worker.
     assert_eq!(
         route_text(&policy, &workers, prompt, salted("tenant-b")),
         Some(0)
     );
 
-    // An unpartitioned request does not see tenant entries either.
     assert_eq!(route_text(&policy, &workers, prompt, None), Some(0));
 }
 
-/// gRPC path (token tree): same contract on token ids.
 #[test]
 fn salted_prompts_do_not_share_affinity_on_the_token_tree() {
     let policy = policy();
@@ -144,8 +129,6 @@ fn salted_prompts_do_not_share_affinity_on_the_token_tree() {
     assert_eq!(route_tokens(&policy, &workers, &prompt, None), Some(0));
 }
 
-/// The namespace marker never counts toward the match ratio: a prompt that
-/// shares nothing but the marker with a tenant's entries is a miss.
 #[test]
 fn the_namespace_marker_alone_is_not_a_prefix_hit() {
     let policy = policy();
@@ -182,7 +165,6 @@ fn the_namespace_marker_alone_is_not_a_prefix_hit() {
     );
 }
 
-/// Unpartitioned requests behave exactly as before the namespace existed.
 #[test]
 fn unpartitioned_requests_keep_plain_affinity() {
     let policy = policy();

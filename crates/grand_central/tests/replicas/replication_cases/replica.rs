@@ -1,5 +1,3 @@
-//! Two controllers in one process share a lease through standby sync and promotion.
-
 #[path = "../../common/loopback_alias.rs"]
 mod loopback_alias;
 
@@ -54,8 +52,6 @@ struct Replica {
 }
 
 impl Replica {
-    /// Port zero delegates to `bind_drawn`. To follow, bind the leader's replication
-    /// port on the standby's own address.
     async fn serve(id: &str, ip: IpAddr, port: u16, place: LeasePlace) -> Self {
         Self::polling(id, ip, port, place, Config::DEFAULT_LOAD_POLL_INTERVAL).await
     }
@@ -140,7 +136,6 @@ impl Replica {
         );
     }
 
-    /// The planned stop, which releases the lease, and its drain.
     async fn stop(mut self) {
         self.stop.send(()).expect("the serve still runs");
         let drained = tokio::time::timeout(Duration::from_secs(30), self.served.join_next()).await;
@@ -338,7 +333,6 @@ async fn a_standby_that_joins_late_is_restored_whole_from_a_snapshot_past_one_me
     for round in 0..4_300 {
         turn(&leader, id, round);
     }
-    // Wide keys force the snapshot past one transport message.
     let wide = "k".repeat(2_000);
     for row in 0..1_500 {
         lays(&leader, facts(&format!("http://{wide}-{row}:8000"), 1, 0));
@@ -358,7 +352,6 @@ async fn a_standby_that_joins_late_is_restored_whole_from_a_snapshot_past_one_me
     leader.stop().await;
 }
 
-/// A standby restored from a snapshot would have to ask this empty reader to resync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_promoted_standby_feeds_a_reader_that_holds_nothing_from_its_leaders_first_write() {
     if !loopback_alias::answers_or_skip(
@@ -389,7 +382,6 @@ async fn a_promoted_standby_feeds_a_reader_that_holds_nothing_from_its_leaders_f
     }
     let apart = twin.apart(&Twin::of(&served));
     assert!(apart.is_empty(), "{apart:?}");
-    // The two term starts bracket the first leader's writes.
     let starts: Vec<_> = fed
         .iter()
         .enumerate()
@@ -400,7 +392,6 @@ async fn a_promoted_standby_feeds_a_reader_that_holds_nothing_from_its_leaders_f
     standby.stop().await;
 }
 
-/// The listener's overall word: the health service's answer for no name.
 async fn overall(addr: SocketAddr) -> ServingStatus {
     let channel = Channel::from_shared(format!("http://{addr}"))
         .expect("a uri")
@@ -417,7 +408,6 @@ async fn overall(addr: SocketAddr) -> ServingStatus {
         .status()
 }
 
-/// The series must have no labels.
 async fn sample(admin: SocketAddr, series: &str) -> String {
     let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
     assert_eq!(status, 200);
@@ -493,8 +483,6 @@ async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
     leader.leads().await;
     let port = leader.replication.port();
 
-    // The standby uses its own port at the leader's address. No replication listener
-    // answers there in this case, though the standby still serves its own listeners.
     let mut apart = Replica::serve("replication-1", FOLLOWER, 0, shared(&dir)).await;
     assert_ne!(apart.replication.port(), port);
     apart.reads(State::Syncing).await;
@@ -514,7 +502,6 @@ async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
     );
     apart.stop().await;
 
-    // A frame that brings the standby to the leader's head lets it pass its probes.
     let mut standby = Replica::serve("replication-1", FOLLOWER, port, shared(&dir)).await;
     standby.reads(State::Follower).await;
     let series = "smg_grand_central_settings_mismatches";
@@ -544,7 +531,6 @@ async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
     leader.stop().await;
 }
 
-/// While following, the standby must publish the join without another write on either replica.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_followed_row_reaches_the_published_world_of_a_standby() {
     if !loopback_alias::answers_or_skip(
@@ -561,7 +547,6 @@ async fn a_followed_row_reaches_the_published_world_of_a_standby() {
     standby.reads(State::Follower).await;
     let before = standby.store.publications();
     let published = |replica: &Replica| {
-        // The worker lookup and the store checkpoint must agree on both id and key.
         let row = replica.workers.read_row_under("http://a:8000");
         let cut = replica.workers.checkpoint(&replica.store).rows;
         let held = row.is_some_and(|row| {

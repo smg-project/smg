@@ -1,18 +1,12 @@
 // Ported from the Apache-2.0 reference `vllm-engine-core-client`
 // (vllm-project/vllm): protocol/lora.rs.
 
-//! The LoRA adapter request a generate request names, in the engine's field order.
-
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 
 use crate::codec::OpaqueValue;
 
-/// Request for a LoRA adapter. Mirrors Python `vllm.lora.request.LoRARequest`,
-/// a msgspec `array_like=True` struct — keep the field order aligned with Python.
-///
-/// These are the seven positions of vLLM 0.31. From 0.32 on the engine reads
-/// six (it has no `tensorizer_config_dict`), so a filled request must not be
-/// sent to such a release as it stands.
+/// Mirrors vLLM 0.31's seven-field `array_like` `LoRARequest`; from 0.32 the engine reads six, so a
+/// filled request must not be sent to such a release.
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple)]
 pub struct LoraRequest {
     pub lora_name: String,

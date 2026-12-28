@@ -1,22 +1,11 @@
 //! FunctionGemma: each call between `<start_function_call>` and `<end_function_call>` in Gemma's
-//! spelling with the template's own tokens, `call:NAME{key:<escape>text<escape>,…}`, a null as
-//! `None` ([`Spelling::FUNCTION_GEMMA`]); the calls one after another with nothing between them,
-//! content before them, no thought: the generation prompt is `<start_of_turn>model\n` whatever
-//! the request says, and the template renders no `reasoning_content`. Recorded as
-//! `functiongemma-270m-it` (google/functiongemma-270m-it):
-//!
-//! ```text
-//! <start_function_call>call:get_weather{city:<escape>Paris<escape>}<end_function_call>
-//! ```
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! spelling, `call:NAME{key:<escape>text<escape>,…}`, with no thought.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     gemma::Spelling,
 };
 
-/// The FunctionGemma table.
 pub fn function_gemma() -> Format {
     Format::new("function_gemma")
         .terminal("call_open", "<start_function_call>")
@@ -40,7 +29,6 @@ mod tests {
         Declared,
     };
 
-    /// The generation prompt's tail: the model's turn opened, and nothing more.
     const PROMPT: &str = "<start_of_turn>model\n";
 
     fn run(prompt: &str, output: &str) -> Vec<Event<'static>> {
@@ -66,7 +54,6 @@ mod tests {
 
     #[test]
     fn a_call_as_the_template_writes_it_and_two_one_after_another() {
-        // functiongemma-270m-it/parse/call-single-thinking-off, calls-parallel-two
         let events = run(
             PROMPT,
             "<start_function_call>call:get_weather{city:<escape>Paris<escape>}<end_function_call>",
@@ -113,7 +100,6 @@ mod tests {
 
     #[test]
     fn content_before_the_call_and_empty_arguments() {
-        // call-with-content, call-empty-arguments
         let events = run(
             PROMPT,
             "Let me check.<start_function_call>call:get_weather{city:<escape>Paris<escape>,\
@@ -139,8 +125,6 @@ mod tests {
 
     #[test]
     fn nested_arguments_in_the_templates_spelling_come_back_as_json() {
-        // call-nested-arguments: the keys sorted by the template, `None` for the null, the
-        // string's newline, quotes and backslash as they are between the tokens.
         let events = run(
             PROMPT,
             "<start_function_call>call:save_note{body:<escape>Line one\nLine two with \"quotes\" \
@@ -161,8 +145,6 @@ mod tests {
 
     #[test]
     fn content_without_calls_keeps_the_fence_as_text() {
-        // content-thinking-off, content-with-marker-in-code-fence: `<tool_call>` is not this
-        // table's marker, so the fence stays content.
         let events = run(PROMPT, "Hello!");
         assert_eq!(content(&events), "Hello!");
         assert_eq!(finish(&events), (FinishReason::Stop, 0));
@@ -176,8 +158,6 @@ mod tests {
 
     #[test]
     fn the_prompt_replays_from_the_last_model_turn() {
-        // A previous turn's call stands before the last `<start_of_turn>model`, so the replay
-        // never sees it and the output starts in content.
         let prompt = "<start_of_turn>user\nWeather in Paris?<end_of_turn>\n<start_of_turn>model\n\
                       <start_function_call>call:get_weather{city:<escape>Paris<escape>}\
                       <end_function_call><end_of_turn>\n<start_of_turn>user\nAnd Rome?\

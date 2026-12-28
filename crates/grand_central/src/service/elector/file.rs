@@ -1,10 +1,5 @@
-//! One JSON line on a local filesystem. Network filesystems may ignore advisory locks
-//! between hosts. Hold the exclusive `<path>.lock` from comparison through directory sync.
-//! Dropping the lock file handle releases it on every exit. Renaming a synced `<path>.tmp`
-//! lets unlocked readers see the old or new record whole, even after a host crash.
-//! Controllers save the term and last renewal in `<path>.term` so a restore cannot reuse
-//! an ID or hide a renewal from a standby that saw the restored record earlier.
-//! Deleting or emptying a file seen held counts as record loss (see `TickOutcome`).
+//! Network filesystems may ignore advisory locks between hosts. Hold the exclusive `<path>.lock`
+//! from comparison through directory sync.
 
 use std::{
     ffi::OsStr,
@@ -24,7 +19,7 @@ pub struct FileLease {
 }
 
 impl FileLease {
-    /// The directory must exist. Construction opens no files.
+    /// A lease kept in the file at `path`, whose directory must exist.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let lock = with_suffix(&path, ".lock");
@@ -51,7 +46,14 @@ impl FileLease {
     fn read_record(&self, empty_is_free: bool) -> Result<Option<LeaseRecord>, ElectError> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                #[cfg(test)]
+                tests::before_missing_dir_check();
+                match self.read_missing(err)? {
+                    Some(bytes) => bytes,
+                    None => return Ok(None),
+                }
+            }
             Err(err) => return Err(self.io(err)),
         };
         // An empty lease is free. An empty term file has lost the bound we need.
@@ -64,6 +66,61 @@ impl FileLease {
                 place: self.place(),
                 detail: err.to_string(),
             })
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(feature = "operator", feature = "wasm")
+    ))]
+    fn read_missing(&self, original: io::Error) -> Result<Option<Vec<u8>>, ElectError> {
+        use io::Read;
+        use rustix::fs::{Mode, OFlags};
+
+        let Some(name) = self.path.file_name() else {
+            return Err(self.io(original));
+        };
+        #[cfg(target_os = "linux")]
+        let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        #[cfg(target_os = "macos")]
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let dir = rustix::io::retry_on_intr(|| {
+            rustix::fs::open(directory_of(&self.path), dir_flags, Mode::empty())
+        })
+        .map_err(|err| self.io(err.into()))?;
+        let opened = match rustix::io::retry_on_intr(|| {
+            rustix::fs::openat(&dir, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+        }) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let err: io::Error = err.into();
+                return if err.kind() == io::ErrorKind::NotFound {
+                    Ok(None)
+                } else {
+                    Err(self.io(err))
+                };
+            }
+        };
+        let mut bytes = Vec::new();
+        File::from(opened)
+            .read_to_end(&mut bytes)
+            .map_err(|err| self.io(err))?;
+        Ok(Some(bytes))
+    }
+
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(feature = "operator", feature = "wasm")
+    )))]
+    fn read_missing(&self, original: io::Error) -> Result<Option<Vec<u8>>, ElectError> {
+        match fs::metadata(directory_of(&self.path)) {
+            Ok(meta) if meta.is_dir() => match fs::read(&self.path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(self.io(err)),
+            },
+            Ok(_) => Err(self.io(original)),
+            Err(dir_err) => Err(self.io(dir_err)),
+        }
     }
 
     pub(super) fn read_term(&self) -> Result<LeaseRecord, ElectError> {

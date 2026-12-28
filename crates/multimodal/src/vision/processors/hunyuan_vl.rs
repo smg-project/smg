@@ -1,23 +1,5 @@
-//! The image processor of the `hunyuan_vl` family.
-//!
-//! An image takes the smart resize of the Qwen-VL processors, to multiples
-//! of the patch times the merge size within the config's pixel bounds, then a
-//! bicubic resize with antialias on its bytes whatever filter the config
-//! names (the reference resizes bicubic alone). With `do_resize` off it keeps
-//! its own size and bytes, and a side that is no multiple of the patch times
-//! the merge size is refused, as the reference's patch layout refuses it.
-//! Then come the rescale and normalization the config's flags turn on, and
-//! patches laid row-major over the patch grid, not in the merge-block order
-//! of the Qwen-VL processors. A patch holds its channels in turn, each
-//! channel's rows repeated over the temporal patch.
-//! A destination whose wire dtype is known before preprocessing takes the
-//! patches written once in that dtype from the bytes, through the crate's
-//! writer of the same normalization, with no float tensor between.
-//! `image_grid_thw` holds each image's grid and `num_image_patches` its patch
-//! count, the name the model of the family reads the count by. An image
-//! takes `(rows / merge) * (columns / merge + 1) + 2` tokens: a token for
-//! each merged patch, one more at the end of each merged row, and two around
-//! them.
+//! The `hunyuan_vl` image processor: Qwen-VL smart resize, then bicubic antialias resize whatever
+//! filter the config names, and patches row-major, not in Qwen-VL merge-block order.
 
 use std::borrow::Cow;
 
@@ -48,15 +30,9 @@ const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 1;
 const DEFAULT_MIN_PIXELS: usize = 512 * 512;
 const DEFAULT_MAX_PIXELS: usize = 2048 * 2048;
 
-/// The model-specific key of each image's grid, one row of `[1, rows,
-/// columns]` an image.
 pub(crate) const IMAGE_GRID_THW: &str = "image_grid_thw";
-/// The model-specific key of each image's patch count, the count the model
-/// slices the pixel rows by.
 pub(crate) const NUM_IMAGE_PATCHES: &str = "num_image_patches";
 
-/// The `hunyuan_vl` image processor: the Qwen-VL smart resize for the grid,
-/// its own resize filter, normalization and patch order.
 pub(crate) struct HunyuanVlProcessor {
     geometry: QwenVLProcessorBase,
     patch: usize,
@@ -76,9 +52,6 @@ fn three(values: Option<&[f64]>, default: [f64; 3]) -> [f64; 3] {
 }
 
 impl HunyuanVlProcessor {
-    /// The processor of `config`: the pixel bounds are `min_pixels` /
-    /// `max_pixels`, else the `size` edges, else the family's defaults;
-    /// `do_resize` is on unless the config turns it off.
     pub(crate) fn from_config(config: &PreProcessorConfig) -> Result<Self, String> {
         let patch = config.get_patch_size(DEFAULT_PATCH_SIZE);
         let merge = config.merge_size.unwrap_or(DEFAULT_MERGE_SIZE);
@@ -91,9 +64,8 @@ impl HunyuanVlProcessor {
                  be positive"
             ));
         }
-        // One patch's features, in the widest element a path writes, fit
-        // `usize`: a size the paths compute can then overflow only through
-        // its patch count, which each path checks.
+        // One patch's features in the widest element fit `usize`, so a size the paths compute can
+        // overflow only through its patch count, which each path checks.
         let patch_bytes = 3_usize
             .checked_mul(temporal)
             .and_then(|values| values.checked_mul(patch))
@@ -141,8 +113,6 @@ impl HunyuanVlProcessor {
         })
     }
 
-    /// The patch grid, rows then columns, of an image of `width` x `height`
-    /// after its smart resize, or as it stands with `do_resize` off.
     fn grid(&self, width: u32, height: u32) -> Result<(usize, usize), TransformError> {
         let (height, width) = if self.do_resize {
             self.geometry
@@ -165,8 +135,6 @@ impl HunyuanVlProcessor {
         (rows / self.merge) * (columns / self.merge + 1) + 2
     }
 
-    /// Append the patches of one resized image (`rows` x `columns` patches of
-    /// interleaved RGB bytes) to `values`, row-major.
     fn push_patches(
         &self,
         rgb: &[u8],
@@ -195,8 +163,6 @@ impl HunyuanVlProcessor {
         }
     }
 
-    /// The patch grid of every image of the batch, refused as a whole where
-    /// one image's is.
     fn grids(&self, images: &[&DynamicImage]) -> Result<Vec<(usize, usize)>, TransformError> {
         if images.is_empty() {
             return Err(TransformError::EmptyBatch);
@@ -210,8 +176,6 @@ impl HunyuanVlProcessor {
             .collect()
     }
 
-    /// The bytes of `image` at its patch grid's size: resized, or as they
-    /// stand with `do_resize` off.
     fn patch_pixels<'a>(
         &self,
         image: &'a DynamicImage,
@@ -228,9 +192,6 @@ impl HunyuanVlProcessor {
         }
     }
 
-    /// The batch's outputs around its pixel values, the same for both forms
-    /// of the encoder input: every image's grid, patch count, token count and
-    /// size.
     fn with_grids(
         &self,
         images: &[&DynamicImage],
@@ -261,9 +222,6 @@ impl HunyuanVlProcessor {
             )
     }
 
-    /// [`VisionPreProcessor::preprocess`] written once in `dtype` through
-    /// `writer`: the patches of every image straight into the wire, in the
-    /// order [`Self::push_patches`] lays them.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
@@ -277,9 +235,8 @@ impl HunyuanVlProcessor {
                 "cannot reserve {patches} hunyuan_vl patches: {reason}"
             ))
         };
-        // `from_config` refuses a patch whose bytes overflow `usize`, so only
-        // the patch count can overflow here. Every product stays checked: a
-        // wrapped size would take a buffer shorter than the patches written.
+        // Every product stays checked: a wrapped size would take a buffer shorter than the patches
+        // written.
         let overflows = || refused("their size overflows usize".to_string());
         let features = 3_usize
             .checked_mul(self.temporal)
@@ -306,10 +263,6 @@ impl HunyuanVlProcessor {
         Ok(self.with_grids(images, &grids, encoder_input))
     }
 
-    /// The patches of one image's bytes (`rows` x `columns` patches of
-    /// interleaved RGB bytes) as `band`, through the vector formula where
-    /// `writer` holds one for a grid of patches of one frame, else through
-    /// its tables.
     fn write_patches(
         &self,
         rgb: &[u8],
@@ -328,10 +281,6 @@ impl HunyuanVlProcessor {
         self.write_patches_through_tables(rgb, (rows, columns), writer, band);
     }
 
-    /// [`Self::write_patches`] through `writer`'s tables, a patch row at a
-    /// time, each channel's rows repeated over the temporal patch: the road
-    /// of every dtype, core and temporal patch the vector formula does not
-    /// serve. Out of line, as its twin in the DeepSeek V4.1 processor.
     #[inline(never)]
     fn write_patches_through_tables(
         &self,
@@ -401,10 +350,7 @@ impl VisionPreProcessor for HunyuanVlProcessor {
         Ok(self.with_grids(images, &grids, pixel_values.into()))
     }
 
-    /// The batch written once in `dtype` through the crate's writer of the
-    /// processor's normalization: every word is the float path's value
-    /// narrowed, or its four bytes in `float32`, and no float tensor is
-    /// made. `None` for `uint8` (the processor emits floats).
+    /// `None` for `uint8` (the processor emits floats).
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
@@ -441,13 +387,10 @@ mod tests {
     #[test]
     fn an_image_takes_the_reference_grid_and_tokens_at_each_pixel_bound() {
         let processor = processor();
-        // Raised to the pixel floor: 120 x 90 resizes to 608 x 448.
         assert_eq!(processor.grid(120, 90).unwrap(), (28, 38));
         assert_eq!(processor.calculate_num_tokens(120, 90).unwrap(), 282);
-        // Inside the bounds: 1000 x 600 rounds to 992 x 608.
         assert_eq!(processor.grid(1000, 600).unwrap(), (38, 62));
         assert_eq!(processor.calculate_num_tokens(1000, 600).unwrap(), 610);
-        // Brought under the pixel cap: 4000 x 3000 resizes to 2336 x 1760.
         assert_eq!(processor.grid(4000, 3000).unwrap(), (110, 146));
         assert_eq!(processor.calculate_num_tokens(4000, 3000).unwrap(), 4072);
     }
@@ -455,8 +398,6 @@ mod tests {
     #[test]
     fn the_patches_lie_row_major_not_in_merge_blocks() {
         let processor = processor();
-        // 512 x 512 keeps its size: a grid of 32 x 32 patches, each painted
-        // with a level of its own.
         let level = |row: u32, column: u32| ((row * 32 + column) % 251) as u8;
         let image = RgbImage::from_fn(512, 512, |x, y| {
             let value = level(y / 16, x / 16);
@@ -468,11 +409,7 @@ mod tests {
         let pixels = out.encoder_input.as_f32();
         assert_eq!(pixels.shape(), &[1024, 768]);
         let table = transforms::to_tensor_and_normalize_table(&CLIP_MEAN, &CLIP_STD);
-        // The centre of each channel block of a patch: line 8, column 8.
         let centre = |patch: usize, channel: usize| pixels[[patch, channel * 256 + 8 * 16 + 8]];
-        // Row-major, the third patch is the third of the first row and patch
-        // 32 opens the second row; in merge blocks they would be the first
-        // and second patch of the second row.
         for (patch, row, column) in [(0, 0, 0), (1, 0, 1), (2, 0, 2), (32, 1, 0), (33, 1, 1)] {
             let value = level(row, column);
             assert_eq!(centre(patch, 0), table[0][usize::from(value)]);
@@ -484,7 +421,6 @@ mod tests {
 
     #[test]
     fn the_rescale_and_normalize_flags_of_the_config_hold() {
-        // 512 x 512 keeps its size, so each value is a byte of the one colour.
         let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, Rgb([10, 20, 30])));
         let first_of_each_channel = |config: PreProcessorConfig| {
             let out = HunyuanVlProcessor::from_config(&config)
@@ -517,8 +453,6 @@ mod tests {
             })
             .unwrap()
         };
-        // On, as when the config names no flag: 256 x 192 is raised to the
-        // pixel floor, 608 x 448.
         assert_eq!(with(true).grid(256, 192).unwrap(), (28, 38));
         let processor = with(false);
         assert_eq!(processor.grid(256, 192).unwrap(), (12, 16));
@@ -531,8 +465,6 @@ mod tests {
         assert_eq!(pixels.shape(), &[192, 768]);
         assert_eq!(out.feature_token_counts, vec![6 * 9 + 2]);
         let table = transforms::to_tensor_and_normalize_table(&CLIP_MEAN, &CLIP_STD);
-        // Patch 17, the second of the second patch row, holds the bytes of
-        // columns 16 to 31 and rows 16 to 31 as they are.
         for line in 0..16 {
             for column in 0..16 {
                 let at = line * 16 + column;
@@ -541,8 +473,6 @@ mod tests {
                 assert_eq!(pixels[[17, 512 + at]], table[2][32 + line + column]);
             }
         }
-        // A side that is no multiple of the patch times the merge size, 32,
-        // here 240 and 200, cannot be laid in patches.
         assert!(processor.calculate_num_tokens(240, 192).is_err());
         assert!(processor.calculate_num_tokens(256, 200).is_err());
     }
@@ -575,12 +505,8 @@ mod tests {
             })
             .unwrap()
         };
-        // A floor of 1024 x 1024 pixels raises 120 x 90 to 1184 x 896, not to
-        // the 608 x 448 of the default floor.
         let floor = with_edge("shortest_edge");
         assert_eq!(floor.grid(120, 90).unwrap(), (56, 74));
-        // A cap of 1024 x 1024 pixels brings 4000 x 3000 to 1152 x 864, not
-        // to the 2336 x 1760 of the default cap.
         let cap = with_edge("longest_edge");
         assert_eq!(cap.grid(4000, 3000).unwrap(), (54, 72));
     }
@@ -624,8 +550,6 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        // With the resize off, 64 x 32 lays 2 rows of 4 patches and 32 x 96
-        // lays 6 rows of 2.
         let wide = DynamicImage::ImageRgb8(RgbImage::new(64, 32));
         let tall = DynamicImage::ImageRgb8(RgbImage::new(32, 96));
         let out = processor.preprocess(&[&wide, &tall]).unwrap();
@@ -642,15 +566,11 @@ mod tests {
         assert_eq!(data, &[8, 12]);
     }
 
-    /// An image of `width` x `height` of seeded bytes, every level present.
     fn seeded(width: u32, height: u32, seed: u32) -> RgbImage {
         let bytes = lcg_bytes(width as usize * height as usize * 3, seed);
         RgbImage::from_raw(width, height, bytes).expect("the bytes of the size")
     }
 
-    /// Writes `batch` once through `preprocess_wire` and twice through
-    /// `preprocess` and the write, in every float dtype, and holds the two to
-    /// the same bytes and the same outputs around them.
     fn assert_the_one_pass_wire_is_the_written_tensor(
         processor: &HunyuanVlProcessor,
         batch: &[&DynamicImage],
@@ -706,13 +626,6 @@ mod tests {
         }
     }
 
-    /// The one-pass wire against the float path written out, byte for byte,
-    /// in `bfloat16` (the vector formula over the patch grid where the core
-    /// has it), `float16` and `float32` (the tables): odd sizes raised to the
-    /// pixel floor or kept inside the bounds, one brought under the cap, a
-    /// gray and a translucent image, a batch of two sizes, the resize off, a
-    /// patch of 14, a temporal patch of two (the tables in every dtype), and
-    /// the config's own mean, std and flags.
     #[test]
     fn the_one_pass_wire_is_the_float_tensor_written_in_every_dtype() {
         let image = |width, height, seed| DynamicImage::ImageRgb8(seeded(width, height, seed));
@@ -781,7 +694,6 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        // 240 is no multiple of 32: no patch grid on either path.
         let image = DynamicImage::ImageRgb8(seeded(240, 192, 9));
         assert!(kept.preprocess(&[&image]).is_err());
         assert!(kept
@@ -797,11 +709,6 @@ mod tests {
             .is_none());
     }
 
-    /// A config whose patch, in the widest element, has more bytes than
-    /// `usize` holds is refused when the processor is made. The largest
-    /// temporal patch that is accepted then has every path refuse the four
-    /// patches of an image: their size overflows, and a wrapped size would
-    /// take a buffer too short for the patches written.
     #[test]
     fn sizes_that_overflow_are_refused_on_every_path() {
         let config = |temporal| PreProcessorConfig {
@@ -809,10 +716,8 @@ mod tests {
             temporal_patch_size: Some(temporal),
             ..Default::default()
         };
-        // 3 x temporal x 16 x 16 features of four bytes each.
         let most = usize::MAX / (3 * 16 * 16 * size_of::<f32>());
         assert!(HunyuanVlProcessor::from_config(&config(most + 1)).is_err());
-        // Features that fit `usize` and two bytes each that do not.
         assert!(
             HunyuanVlProcessor::from_config(&config(usize::MAX / (3 * 16 * 16 * 2) + 1)).is_err()
         );
@@ -823,9 +728,6 @@ mod tests {
             processor.preprocess(&[&image]),
             Err(TransformError::ReserveRefused(_))
         ));
-        // Four patches of that size still count within `usize`, and the
-        // reserve refuses them. Eight do not: the float path's own check
-        // refuses their count before it reserves.
         let wide = DynamicImage::ImageRgb8(seeded(64, 32, 12));
         let refused = processor.preprocess(&[&wide]).err();
         assert!(
@@ -863,8 +765,6 @@ mod tests {
             .preprocess(&[&DynamicImage::ImageRgb8(image)])
             .unwrap();
         let pixels = out.encoder_input.as_f32();
-        // Four patches, each of 3 channels x 2 frames x 16 x 16 values, and
-        // the second frame of each channel repeats the first.
         assert_eq!(pixels.shape(), &[4, 1536]);
         for patch in pixels.rows() {
             for channel in patch.as_slice().unwrap().as_chunks::<512>().0 {
@@ -887,7 +787,6 @@ mod tests {
                 .encoder_input
                 .as_f32()
                 .len();
-            // The storage a sent request gives back to the pool.
             let given = scratch::take_f32_cap(len);
             let storage = given.as_ptr();
             scratch::give_f32(given);

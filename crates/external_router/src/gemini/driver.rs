@@ -1,8 +1,3 @@
-//! Single state machine driver for the Gemini Interactions router.
-//!
-//! One function, one loop, one match. Dispatches the appropriate step
-//! based on `ctx.state` and handles the result.
-
 use axum::response::Response;
 
 use super::{
@@ -11,14 +6,6 @@ use super::{
     steps,
 };
 
-/// Execute the state machine to completion and return the final `Response`.
-///
-/// For **non-streaming** requests the `ResponseProcessing` step produces the
-/// HTTP response via `StepResult::Response`.
-///
-/// For **streaming** requests the SSE response is built by the router before
-/// spawning this function; the streaming steps send events through
-/// `ctx.streaming.sse_tx` and return `StepResult::Response` when done.
 pub(crate) async fn execute(ctx: &mut RequestContext) -> Response {
     loop {
         let result = match ctx.state {

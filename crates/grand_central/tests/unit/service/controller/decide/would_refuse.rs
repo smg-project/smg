@@ -1,15 +1,8 @@
-//! The case of the amount that a rate limit under `count-only` had no room
-//! for, on a gateway's `Decide` stream.
-
 use super::*;
 use crate::service::controller::decision_slots::tests::would_refuse::{
     counting_singles, of_tenant, stated,
 };
 
-/// A stream sends the amount beside its request's decision
-/// (`Decision.would_refuse`). The request's decider handed it over with
-/// the decision, and the stream builds the frame that states it. A request
-/// that the limit has room for is sent with none.
 #[tokio::test]
 async fn a_stream_sends_the_amount_a_counted_limit_lacked_beside_the_decision() {
     let bed = bed_with((1, 8), None, []).await;

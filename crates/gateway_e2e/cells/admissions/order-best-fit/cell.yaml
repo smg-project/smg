@@ -1,0 +1,99 @@
+shows: Under a best-fit queue a larger fitting ticket that leaves less remaining token room goes ahead of a smaller ticket held before it.
+
+workers:
+  # One decode pass every 250 ms: a request of 20 output tokens runs 5 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # State num_resident_tokens: 0 so HTTP load reports include the field.
+  - state_load: { worker: a, load: { num_resident_tokens: 0 } }
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk, x-smg-routing-tokens: "1" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        # One worker counted on each of the two load_limits rows; the harness sums the rows.
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Keep 4 resident tokens on `a` (leaving 16 tokens of room) and fill the
+  # running slot with `ahead` for 5 seconds.
+  - state_load: { worker: a, load: { num_resident_tokens: 4 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.2
+  - send:
+      as: ahead
+      open: true
+      headers: { x-smg-routing-tokens: "1" }
+      body: { model: mock-model, max_tokens: 20, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Hold `small` (4 tokens, leaves 12) first, then `big` (14 tokens, leaves 2).
+  - send:
+      as: small
+      open: true
+      held: true
+      headers: { x-cell-request: small, x-smg-routing-tokens: "1,2,3,4" }
+      body: { model: mock-model, max_tokens: 20, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 1
+  - send:
+      as: big
+      open: true
+      held: true
+      headers: { x-cell-request: big, x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14" }
+      body: { model: mock-model, max_tokens: 20, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 2
+  # `ahead` ends: best-fit picks `big` (leaves 2 tokens) ahead of `small` (leaves 12).
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: big }
+        is: 1
+      within_ms: 2000
+  # `big` ends: turn 2 goes to `small`.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 2
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: small }
+        is: 1
+      within_ms: 2000
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
+
+expect:
+  - answers:
+      of: prime
+      status: 200

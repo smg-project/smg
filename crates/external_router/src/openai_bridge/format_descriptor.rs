@@ -1,9 +1,3 @@
-//! Per-format dispatch table — one row per `ResponseFormat`.
-//!
-//! Routers read fields off [`FormatDescriptor`] instead of matching on the
-//! enum directly, so adding a new format is one row here and zero edits in
-//! router code.
-
 use openai_protocol::event_types::{
     CodeInterpreterCallEvent, FileSearchCallEvent, ImageGenerationCallEvent, ItemType, McpEvent,
     WebSearchCallEvent,
@@ -14,23 +8,15 @@ use super::ResponseFormat;
 #[derive(Debug, Clone, Copy)]
 pub struct FormatDescriptor {
     pub type_str: &'static str,
-    /// Item-id kind without trailing `_` (e.g. `"ws"`, `"mcp"`). Joined to a
-    /// suffix at construction sites: `format!("{kind}_{rest}")`. Stored
-    /// without the underscore so callers that just need the discriminator
-    /// (allocator prefix, log labels) don't have to trim.
+    /// Item-id kind without trailing `_` (e.g. `"ws"`), joined as `format!("{kind}_{rest}")`.
     pub id_prefix: &'static str,
     pub in_progress_event: &'static str,
-    /// `None` for formats with no intermediate phase (e.g. Passthrough).
     pub searching_event: Option<&'static str>,
     pub completed_event: &'static str,
     pub streams_arguments: bool,
 }
 
-/// Reverse lookup for routers that have already received an item-type
-/// string (`mcp_call`, `web_search_call`, …) from the upstream wire and
-/// need to recover the matching `ResponseFormat` to consult the
-/// descriptor. Returns `None` for non-format item types like
-/// `function_call` or `message`.
+/// Returns `None` for non-format item types like `function_call` or `message`.
 pub fn format_from_type_str(type_str: &str) -> Option<ResponseFormat> {
     match type_str {
         ItemType::MCP_CALL => Some(ResponseFormat::Passthrough),
@@ -42,7 +28,8 @@ pub fn format_from_type_str(type_str: &str) -> Option<ResponseFormat> {
     }
 }
 
-/// True iff `item_type` maps to a non-Passthrough `ResponseFormat`.
+/// Whether `item_type` is the output item type of a hosted tool call (web search, code
+/// interpreter, file search, image generation).
 pub fn is_hosted_tool_call_item_type(item_type: &str) -> bool {
     format_from_type_str(item_type).is_some_and(|f| f.to_builtin_tool_type().is_some())
 }

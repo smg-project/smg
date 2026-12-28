@@ -1,7 +1,3 @@
-//! The example controller started as a user starts it: the built binary
-//! names the stages it holds, binds its listeners, elects itself and reads
-//! ready on its admin listener.
-
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
@@ -24,23 +20,15 @@ use tonic::{metadata::AsciiMetadataValue, transport::Channel, Request};
 
 const BIN: &str = env!("CARGO_BIN_EXE_grand-central-example");
 
-/// The example's document on disk, as `--spec-file` names it.
 const POLICY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/policy.yaml");
 
-/// How long a start, a line of its log or an answer may take.
 const BOUND: Duration = Duration::from_secs(20);
 
-/// The controller under test, killed when the case ends, whatever its
-/// verdict.
 struct Started {
     child: Child,
-    /// Where its admin listener is bound.
     admin: String,
-    /// Where its control listener is bound.
     control: String,
-    /// Where its gateway listener is bound.
     gateway: String,
-    /// The line of its log that names the stages it holds.
     stages: String,
 }
 
@@ -51,9 +39,6 @@ impl Drop for Started {
     }
 }
 
-/// Starts the binary on loopback at ports the system picks and reads the
-/// admin listener's address from its log, or says what the start lacked.
-/// `flags` follow the listeners' own.
 fn start(flags: &[&str]) -> Result<Started, String> {
     let mut child = Command::new(BIN)
         .args(["--controller-id", "example-0", "--log-level", "info"])
@@ -105,7 +90,6 @@ fn start(flags: &[&str]) -> Result<Started, String> {
     Ok(started)
 }
 
-/// The address a listener's line of the log names.
 fn address_of(line: &str) -> Result<String, String> {
     line.split_whitespace()
         .find_map(|field| field.strip_prefix("addr="))
@@ -113,7 +97,6 @@ fn address_of(line: &str) -> Result<String, String> {
         .ok_or_else(|| format!("the line names no address: {line}"))
 }
 
-/// One `GET` on the admin listener: the status and the body.
 fn get(admin: &str, path: &str) -> std::io::Result<(u16, String)> {
     let mut stream = TcpStream::connect(admin)?;
     stream.set_read_timeout(Some(BOUND))?;
@@ -135,8 +118,6 @@ fn get(admin: &str, path: &str) -> std::io::Result<(u16, String)> {
     Ok((status, body))
 }
 
-/// The body of the first answer of `path` with the status 200, within the
-/// bound.
 fn ok_body(admin: &str, path: &str) -> Result<String, String> {
     let deadline = Instant::now() + BOUND;
     loop {
@@ -156,7 +137,6 @@ fn the_built_binary_binds_leads_and_reads_ready() {
     let ready = ok_body(&started.admin, "/readiness").expect("it reads ready");
     assert!(ready.contains(r#""status":"ready""#), "{ready}");
     assert!(ready.contains(r#""role":"leader""#), "{ready}");
-    // The contract it speaks is the crate's.
     let version = ok_body(&started.admin, "/version").expect("it answers its version");
     assert!(
         version.contains(r#""protocol":"smg.policy.v1""#),
@@ -167,15 +147,9 @@ fn the_built_binary_binds_leads_and_reads_ready() {
 #[test]
 fn the_built_binary_holds_the_stages_of_this_build() {
     let started = start(&["--spec-file", POLICY]).expect("the example controller starts");
-    // The stock build's line names no `pack`.
     assert!(started.stages.contains(r#""pack""#), "{}", started.stages);
 }
 
-/// The example runs on the allocator the stock controller's binary
-/// registers, with its settings. The allocator is asked for its statistics
-/// at the process's end, an ask the system allocator does not hear, and the
-/// statistics name the settings it runs on, and on Linux aarch64 the page
-/// size it was built for.
 #[cfg(all(
     not(target_env = "msvc"),
     not(target_env = "musl"),
@@ -200,9 +174,7 @@ fn the_built_binary_runs_on_the_stock_binarys_allocator() {
         "opt.muzzy_decay_ms: 0 (",
         "opt.narenas: 16\n",
         "opt.oversize_threshold: 33554432\n",
-        // The cargo configuration builds the allocator of an aarch64 binary
-        // for 64 KiB pages: the workspace's here, and the line
-        // `own-repository.sh` writes in a repository of your own.
+        // The cargo configuration builds the allocator of an aarch64 binary for 64 KiB pages.
         #[cfg(all(target_arch = "aarch64", target_env = "gnu"))]
         "Page size: 65536\n",
     ] {
@@ -216,7 +188,6 @@ fn the_built_binary_runs_on_the_stock_binarys_allocator() {
 #[test]
 fn the_built_binary_runs_its_document_from_a_spec_file() {
     let started = start(&["--spec-file", POLICY]).expect("the example controller starts on it");
-    // The gauge names the generation the controller runs: the file's.
     let metrics = ok_body(&started.admin, "/metrics").expect("it renders its metrics");
     assert!(
         metrics
@@ -233,8 +204,6 @@ fn counter(scrape: &str, name: &str) -> Option<u64> {
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
 }
 
-/// A mock engine of one rank, served in the case's process until the
-/// returned sender drops, or what its start lacked.
 async fn engine() -> Result<(SocketAddr, oneshot::Sender<()>), String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -264,14 +233,10 @@ async fn engine() -> Result<(SocketAddr, oneshot::Sender<()>), String> {
     Ok((addr, stop))
 }
 
-/// The name the cases state on the control listener.
 const OPERATOR: &str = "operator-a";
 
-/// The one model the cases' workers serve.
 const MODEL: &str = "a-model";
 
-/// `message` as a call that states `name`: a listener its operator named
-/// takes the name a call states.
 fn stating<T>(name: &'static str, message: T) -> Request<T> {
     let mut call = Request::new(message);
     call.metadata_mut()
@@ -279,11 +244,6 @@ fn stating<T>(name: &'static str, message: T) -> Request<T> {
     call
 }
 
-/// Registers the engine at `engine` through the door as a worker of the
-/// model and returns the worker's id, or says what the door answered. Its
-/// checks are off, so it is ready from its registration: its registrant
-/// says "do not check". The door opens once the election's steps are told,
-/// so a refusal is asked again within the bound.
 async fn through_the_door(
     door: &mut GrandCentralClient<Channel>,
     engine: SocketAddr,
@@ -365,12 +325,8 @@ async fn the_started_binary_takes_a_worker_through_its_door_and_polls_its_engine
     }
 }
 
-/// The tokens a held request asks for: it outlasts the case.
 const HELD_TOKENS: u32 = 1 << 20;
 
-/// Holds `count` requests in flight on the engine at `engine`, over the
-/// engine's own wire, so its load reports say so by themselves. A held
-/// stream is never read, and dropping it ends its request.
 async fn hold(engine: SocketAddr, count: usize) -> Result<Vec<AbortOnDropStream>, String> {
     let client = VllmEngineClient::connect(&format!("http://{engine}"))
         .await
@@ -400,16 +356,10 @@ async fn hold(engine: SocketAddr, count: usize) -> Result<Vec<AbortOnDropStream>
     Ok(held)
 }
 
-/// The name the case's gateway states and says Hello under.
 const GATEWAY: &str = "gateway-a";
 
-/// How many decisions the case asks for.
 const ASKS: u8 = 8;
 
-/// The started example decides by its document over the fleet its door was
-/// handed. Of two workers of one model it names the one whose engine
-/// reports requests running: `pack` fills a worker before it opens the
-/// next, where the stock scorers open the idle one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_started_binary_decides_by_its_document_over_the_fleet_its_door_was_handed() {
     // The gateway and control listeners are ones their operator named, and
@@ -453,12 +403,9 @@ async fn the_started_binary_decides_by_its_document_over_the_fleet_its_door_was_
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // The gateway's side is the crate's reference client: it says Hello on
-    // a session and asks on a decide stream, one ask at a time.
     let mut gateway = Client::connect(&format!("http://{}", started.gateway), GATEWAY)
         .await
         .expect("the gateway's session opens");
-    // Every answer names the filled worker first, whatever its seed.
     for ask in 0..ASKS {
         let answer = gateway
             .decide({

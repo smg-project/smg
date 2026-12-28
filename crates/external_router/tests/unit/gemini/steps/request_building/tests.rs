@@ -10,8 +10,6 @@ use crate::{
     test_support::StubWorkers,
 };
 
-/// The step's upstream payload for a request with this body, routed to
-/// `gemini-routed`.
 async fn payload_of(body: serde_json::Value) -> serde_json::Value {
     let request: InteractionsRequest = serde_json::from_value(body).expect("a request");
     let components = SharedComponents {
@@ -29,10 +27,6 @@ async fn payload_of(body: serde_json::Value) -> serde_json::Value {
     ctx.processing.payload.expect("a payload")
 }
 
-/// The upstream payload carries the request's fields the gateway does not
-/// model as the client wrote them, and the gateway's own overrides still
-/// apply: the model the route names, and `store: false` for a model
-/// request.
 #[tokio::test]
 async fn the_payload_keeps_the_fields_the_gateway_does_not_model() {
     let payload = payload_of(json!({
@@ -49,8 +43,6 @@ async fn the_payload_keeps_the_fields_the_gateway_does_not_model() {
     assert_eq!(payload["store"], false);
 }
 
-/// A generation or agent config written in camelCase, keys and all,
-/// reaches the upstream with each of its values, in snake_case.
 #[tokio::test]
 async fn a_camel_case_config_reaches_the_payload_with_its_values() {
     let payload = payload_of(json!({

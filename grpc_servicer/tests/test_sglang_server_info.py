@@ -385,3 +385,42 @@ def test_an_older_release_drops_what_a_later_release_declares_secret(servicer_mo
     for server_args in (reported, launched):
         assert not declared & set(server_args.keys())
         assert server_args["model_path"] == "org/model"
+
+
+class _SealedKvServerArgs(msgspec.Struct, dict=True):
+    """Server arguments sealed after resolution with raw kv_events_config left None."""
+
+    model_path: str = "org/model"
+    skip_tokenizer_init: bool = True
+    language_only: bool = False
+    kv_events_config: str | None = None
+
+
+def test_python_servicer_reads_resolved_kv_events_config_on_sealed_args(servicer_mod, monkeypatch):
+    """Python servicer init and GetServerInfo read kv_events_config from the resolved view."""
+    declared = '{"publisher": "zmq", "endpoint": "tcp://*:24557"}'
+    args = _SealedKvServerArgs()
+    monkeypatch.setattr(
+        servicer_mod,
+        "resolved_server_args",
+        lambda sa: SimpleNamespace(kv_events_config=declared) if sa is args else sa,
+    )
+    monkeypatch.setattr(
+        servicer_mod,
+        "KVEventsConfig",
+        SimpleNamespace(from_cli=lambda raw: SimpleNamespace(**json.loads(raw))),
+    )
+    request_manager = SimpleNamespace(
+        auto_create_handle_loop=lambda: None,
+        get_server_info=lambda: {"active_requests": 0, "paused": False, "last_receive_time": 0.0},
+    )
+    servicer = servicer_mod.SGLangSchedulerServicer(
+        request_manager=request_manager,
+        server_args=args,
+        model_config=SimpleNamespace(dtype="torch.bfloat16"),
+        model_info={},
+        scheduler_info={},
+    )
+    assert servicer._kv_events_config is not None
+    assert servicer._kv_events_config.endpoint == "tcp://*:24557"
+    assert _info(servicer).server_args["kv_events_config"] == declared

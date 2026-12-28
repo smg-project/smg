@@ -2,10 +2,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{transport::Transport, SmgError};
 
-/// A model object returned by `/v1/models`.
-///
-/// Accepts both OpenAI format (`object`, `created`, `owned_by`) and
-/// Anthropic format (`display_name`, `created_at`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelObject {
     pub id: String,
@@ -17,7 +13,6 @@ pub struct ModelObject {
     pub owned_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
-    /// Display name (Anthropic format).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// ISO 8601 creation timestamp (Anthropic format).
@@ -30,21 +25,15 @@ fn default_model_object() -> String {
 }
 
 /// Response from `GET /v1/models`.
-///
-/// Accepts both OpenAI format (`object: "list"`) and Anthropic format
-/// (`has_more`, `first_id`, `last_id` pagination fields).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelList {
     #[serde(default = "default_list_object")]
     pub object: String,
     pub data: Vec<ModelObject>,
-    /// Whether more results are available (Anthropic pagination).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_more: Option<bool>,
-    /// ID of the first model in the list (Anthropic pagination).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_id: Option<String>,
-    /// ID of the last model in the list (Anthropic pagination).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_id: Option<String>,
 }

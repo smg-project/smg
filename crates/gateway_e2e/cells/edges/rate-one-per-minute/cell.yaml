@@ -1,0 +1,27 @@
+shows: A budget of one request a minute passes the first request and refuses the next ones at once, each with a Retry-After of the minute's rest.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: first }
+  - send: { as: next, count: 2 }
+
+expect:
+  - answers:
+      of: first
+      status: 200
+      worker: { a: 1 }
+  # The next request is a whole minute of refill away, less the moments
+  # the script took: a budget read as two or more would pass one of these.
+  - answers:
+      of: next
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 59, max: 60 }
+  - received: { a: 1 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: one, result: refused, amount: requests }
+      is: 2

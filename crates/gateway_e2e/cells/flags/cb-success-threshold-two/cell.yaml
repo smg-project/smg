@@ -1,0 +1,56 @@
+shows: With a success threshold of 2, one good trial after the breaker's timeout leaves it half-open, and the second closes it.
+
+# One trip opens the breaker, which turns half-open two seconds later.
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "1", --cb-timeout-duration-secs, "2", --cb-success-threshold, "2", --retry-max-retries, "1"]
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  - name: w
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # Thirty passes take three seconds, past the one the gateway waits.
+  - send:
+      as: trip
+      body: { model: mock-model, max_tokens: 30, messages: [{ role: user, content: hello }] }
+  - wait: { ms: 2500 }
+  # One pass: served well inside the request timeout.
+  - send:
+      as: first-trial
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # The success is counted once its record is done, so the state read next is
+  # the one that record left.
+  - until:
+      metric:
+        name: smg_worker_cb_outcomes_total
+        labels: { worker: "${w}", outcome: success }
+        is: 1
+  # Half-open: one success of the two the threshold asks for.
+  - until:
+      metric:
+        name: smg_worker_cb_state
+        labels: { worker: "${w}" }
+        is: 2
+  - send:
+      as: second-trial
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: trip, status: 504, code: call_upstream_timeout }
+  - answers: { of: first-trial, status: 200, worker: { w: 1 } }
+  - answers: { of: second-trial, status: 200, worker: { w: 1 } }
+  - received: { w: 3 }
+  - metric:
+      name: smg_worker_cb_transitions_total
+      labels: { worker: "${w}", from: open, to: half_open }
+      is: 1
+  # The second success closes the trial: a threshold of 3 would leave it open.
+  - metric:
+      name: smg_worker_cb_transitions_total
+      labels: { worker: "${w}", from: half_open, to: closed }
+      is: 1
+  - metric:
+      name: smg_worker_cb_state
+      labels: { worker: "${w}" }
+      is: 0

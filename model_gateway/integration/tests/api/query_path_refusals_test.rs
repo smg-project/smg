@@ -1,8 +1,4 @@
 #![allow(clippy::unwrap_used)]
-//! The Query and Path rejections answer in the envelopes: the data plane's
-//! (`error.code`, `error.param`) on the public routes and the control plane's
-//! (`{"error", "code"}`) on the management routes, where the framework
-//! answered text/plain.
 
 use axum::{
     body::Body,
@@ -25,9 +21,6 @@ fn worker(port: u16) -> MockWorkerConfig {
     }
 }
 
-/// The status, the content type and the body of a `method` request to
-/// `uri`; a body
-/// that is not JSON is kept under `not_json`, so an assertion names it.
 async fn send(
     app: &axum::Router,
     method: &str,
@@ -54,9 +47,6 @@ async fn send(
     (status, content_type, body)
 }
 
-/// A path segment that is not UTF-8 on the models and Conversations routes,
-/// and a query string the Conversations list route does not take, are a
-/// 400 in the public envelope: `invalid_value`, `param` the segment's name.
 #[tokio::test]
 async fn the_public_routes_refuse_a_bad_path_segment_or_query_string_in_the_envelope() {
     let ctx = AppTestContext::new(vec![worker(18132)]).await;
@@ -94,8 +84,6 @@ async fn the_public_routes_refuse_a_bad_path_segment_or_query_string_in_the_enve
     ctx.shutdown().await;
 }
 
-/// A query string the worker list does not take and a worker path that is
-/// not UTF-8 are a 400 in the control plane's envelope.
 #[tokio::test]
 async fn the_management_routes_refuse_a_bad_path_segment_or_query_string_in_the_envelope() {
     let ctx = AppTestContext::new(vec![worker(18133)]).await;
@@ -114,7 +102,6 @@ async fn the_management_routes_refuse_a_bad_path_segment_or_query_string_in_the_
         assert_eq!(body["code"], "BAD_REQUEST", "{uri}: {body}");
         assert!(body["error"].is_string(), "{uri}: {body}");
     }
-    // the WASM module route, the one control-plane path site beside the worker routes
     let (status, content_type, body) = send(&app, "DELETE", "/wasm/%ff").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(

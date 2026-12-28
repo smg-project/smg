@@ -1,34 +1,16 @@
-//! Non-cumulative gauge histogram for Grafana heatmap visualization.
-//!
-//! Unlike Prometheus Histogram which uses cumulative `le` buckets, this emits
-//! non-cumulative bucket counts with `(gt, le]` ranges suitable for heatmaps.
-//!
-//! Gauge handles are pre-registered per label combination at startup so the hot
-//! path (`set_counts`) is N+1 atomic `gauge.set()` calls with no allocation.
+//! Emit non-cumulative counts for Grafana heatmaps. Prometheus histogram `le` buckets are
+//! cumulative. Labels describe `(gt, le]` except that the first bucket also counts zero.
 
 use metrics::{gauge, Label};
 
-// =============================================================================
-// BUCKET BOUNDS
-// =============================================================================
-
-/// Static bucket boundary configuration.
-///
-/// Uses const generics to define bucket bounds at compile time with validation.
-/// The bounds define `N` upper limits, creating `N + 1` buckets:
-/// `(0, b[0]], (b[0], b[1]], ..., (b[N-1], +Inf]`.
+/// `N` inclusive upper bounds define `N + 1` buckets, ending in `+Inf`.
 #[derive(Debug)]
 pub struct BucketBounds<const N: usize> {
     bounds: [u64; N],
 }
 
 impl<const N: usize> BucketBounds<N> {
-    /// Create new bucket bounds from a sorted array of upper limits.
-    ///
-    /// # Panics
-    ///
-    /// Panics at compile time (in const context) or runtime if bounds are not
-    /// strictly ascending.
+    /// Panics: at compile time or runtime if bounds are not strictly ascending.
     #[must_use]
     pub const fn new(bounds: [u64; N]) -> Self {
         let mut i = 1;
@@ -42,7 +24,6 @@ impl<const N: usize> BucketBounds<N> {
         Self { bounds }
     }
 
-    /// Returns the number of buckets (one more than the number of bounds).
     #[inline]
     #[must_use]
     #[expect(
@@ -53,7 +34,6 @@ impl<const N: usize> BucketBounds<N> {
         N + 1
     }
 
-    /// Returns the number of bounds.
     #[inline]
     #[must_use]
     #[expect(
@@ -64,14 +44,13 @@ impl<const N: usize> BucketBounds<N> {
         N
     }
 
-    /// Get the bounds array.
     #[inline]
     #[must_use]
     pub const fn bounds(&self) -> &[u64; N] {
         &self.bounds
     }
 
-    /// Find the bucket index for a value. O(log N).
+    /// The first bucket whose upper bound is at least `value`; a larger value falls in `+Inf`.
     #[inline]
     #[must_use]
     pub fn bucket_index(&self, value: u64) -> usize {
@@ -89,7 +68,7 @@ impl<const N: usize> BucketBounds<N> {
         }
     }
 
-    /// Get the lower bound for a bucket index (0 for the first bucket).
+    /// The exclusive lower bound of bucket `idx` (0 for the first bucket).
     #[inline]
     #[must_use]
     pub const fn lower_bound(&self, idx: usize) -> u64 {
@@ -100,10 +79,6 @@ impl<const N: usize> BucketBounds<N> {
         }
     }
 
-    /// Compute bucket counts into a pre-allocated buffer. **Zero allocation.**
-    ///
-    /// # Panics
-    ///
     /// Panics if `counts.len() < bucket_count()`.
     #[inline]
     pub fn compute_counts_into(&self, counts: &mut [usize], observations: &[u64]) {
@@ -118,9 +93,7 @@ impl<const N: usize> BucketBounds<N> {
         }
     }
 
-    /// Compute bucket counts, allocating a new Vec.
-    ///
-    /// Prefer `compute_counts_into` in hot paths to avoid allocation.
+    /// Count `observations` per bucket into a new vector; [`Self::compute_counts_into`] reuses one.
     #[must_use]
     pub fn compute_counts(&self, observations: &[u64]) -> Vec<usize> {
         let mut counts = vec![0usize; self.bucket_count()];
@@ -136,9 +109,7 @@ pub struct GaugeHistogramHandle {
 }
 
 impl GaugeHistogramHandle {
-    /// Set bucket counts. **TRUE zero allocation.**
-    ///
-    /// Just N+1 atomic `gauge.set()` calls - no key lookup, no allocation.
+    /// Set each bucket's gauge to its count; `counts` must hold one count per bucket.
     #[inline]
     pub fn set_counts(&self, counts: &[usize]) {
         debug_assert_eq!(
@@ -151,16 +122,14 @@ impl GaugeHistogramHandle {
         }
     }
 
-    /// Number of buckets.
     #[inline]
     pub fn bucket_count(&self) -> usize {
         self.gauges.len()
     }
 }
 
-/// Factory for creating pre-registered histogram handles.
-///
-/// Define as a static constant, then call `register()` for each label combination.
+/// A histogram published as one gauge per bucket; keep it in a static and call [`Self::register`]
+/// for each label combination.
 #[derive(Debug)]
 pub struct GaugeHistogramVec<const N: usize> {
     name: &'static str,
@@ -168,9 +137,7 @@ pub struct GaugeHistogramVec<const N: usize> {
 }
 
 impl<const N: usize> GaugeHistogramVec<N> {
-    /// Create a new gauge histogram factory.
-    ///
-    /// This just stores the name and bounds - no allocation or registration yet.
+    /// Stores the name and bounds without allocating or registering gauges.
     #[must_use]
     pub const fn new(name: &'static str, bounds: &'static BucketBounds<N>) -> Self {
         Self { name, bounds }
@@ -186,20 +153,7 @@ impl<const N: usize> GaugeHistogramVec<N> {
         self.bounds
     }
 
-    /// Register gauges for a specific label combination.
-    ///
-    /// Call this once per unique label combination (at startup or when first seen).
-    /// The returned handle can be cloned cheaply (just Arc clones internally).
-    ///
-    /// # Arguments
-    ///
-    /// - `labels`: Static key-value label pairs for this histogram instance
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let handle = HISTOGRAM.register(&[("router", "round_robin"), ("model", "llama")]);
-    /// ```
+    /// Register once per label combination at startup or first use.
     pub fn register(&self, labels: &[(&'static str, &str)]) -> GaugeHistogramHandle {
         let bucket_count = self.bounds.bucket_count();
         let mut gauges = Vec::with_capacity(bucket_count);
@@ -211,7 +165,6 @@ impl<const N: usize> GaugeHistogramVec<N> {
                 .upper_bound(i)
                 .map_or_else(|| "+Inf".to_string(), |bound| bound.to_string());
 
-            // Build complete label set
             let mut all_labels: Vec<Label> = Vec::with_capacity(labels.len() + 2);
             for &(k, v) in labels {
                 all_labels.push(Label::new(k, v.to_string()));
@@ -219,7 +172,6 @@ impl<const N: usize> GaugeHistogramVec<N> {
             all_labels.push(Label::new("gt", gt_str));
             all_labels.push(Label::new("le", le_str));
 
-            // Register and store the gauge handle
             let g = gauge!(self.name, all_labels);
             gauges.push(g);
         }
@@ -233,17 +185,8 @@ impl<const N: usize> GaugeHistogramVec<N> {
     }
 }
 
-// =============================================================================
-// CONVENIENCE CONSTANTS
-// =============================================================================
-
-/// Common bucket bounds for request counts.
 pub static REQUEST_COUNT_BOUNDS: BucketBounds<10> =
     BucketBounds::new([1, 2, 3, 5, 7, 10, 20, 50, 100, 200]);
-
-// =============================================================================
-// TESTS
-// =============================================================================
 
 #[cfg(test)]
 #[path = "../../tests/unit/observability/gauge_histogram/tests.rs"]

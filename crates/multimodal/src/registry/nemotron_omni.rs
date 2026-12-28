@@ -1,38 +1,4 @@
-//! Nemotron VL / Omni prompt contract.
-//!
-//! Mirrors the serving engine's Nemotron-Omni processor. The chat template renders one
-//! `<image>` per image, one `<so_embedding>` per audio and the literal text
-//! `<video>` per video. An image's anchor becomes `<img>`, one `<image>` per
-//! embedding of its patch grid after the 2x2 pixel shuffle, and `</img>`; an
-//! audio's becomes `<so_start>`, one `<so_embedding>` per encoder position
-//! over its 30-second clips, and `<so_end>`. A video becomes, per tubelet of
-//! two frames, a separator naming the frames and their timestamps followed
-//! by the tubelet's `<img>`, `<image>` run and `</img>`; the separator is
-//! tokenized on its own, as the engine does. `<video>` is several tokens, so the
-//! gateway rewrites it to a reserved, otherwise unused token as the anchor.
-//! Only the `<image>` and `<so_embedding>` runs are feature positions.
-//!
-//! Frames are sampled as the engine's default loader samples them: every frame of
-//! a clip with at most 32, else 32 spread evenly across the clip. A clip whose
-//! decoder reported no frame rate or indices cannot be stamped and is refused.
-//!
-//! The processors hard-code this checkpoint's geometry; a config that
-//! differs is refused rather than served with the wrong grids.
-//!
-//! That is the `Packed` instance (`nemotron_omni`): Nemotron 3 Nano Omni as
-//! packed patch rows and mel frames. The `Reference` (`nemotron_vl`) and
-//! `ReferenceTiled` (`nemotron_vl_tiled`) instances serve the family's
-//! architectures (`ARCHITECTURES`) from their config in the engine's own
-//! tensors, without audio: `pixel_values_flat` (dynamic-resolution
-//! `(patches, 3 * p * p)` rows or tiled `(tiles, 3, S, S)` pixels with
-//! `image_num_patches`, dynamic-resolution images additionally carrying
-//! `imgs_sizes` and `num_tokens_per_image`; the two resize their images
-//! differently, so each takes an instance) and `pixel_values_flat_video` with
-//! `video_num_patches`,
-//! `frames_indices` and `frame_duration_ms`. Their tubelets hold
-//! `video_temporal_patch_size` frames, and the engine embeds a video's whole
-//! replacement (it embeds the separators itself), so the whole replacement
-//! is the feature range.
+//! Nemotron VL / Omni prompt contract, mirroring the serving engine's Nemotron-Omni processor.
 
 use std::collections::HashMap;
 
@@ -58,7 +24,6 @@ use crate::{
     },
 };
 
-/// Nemotron 3 Nano Omni, the checkpoint the `Packed` instance serves.
 const MODEL_TYPE: &str = "NemotronH_Nano_Omni_Reasoning_V3";
 /// The engine's architectures for this processor.
 const ARCHITECTURES: [&str; 4] = [
@@ -75,19 +40,13 @@ const VIDEO_MARKER: &str = "<video>";
 const VIDEO_ANCHOR: &str = "<SPECIAL_30>";
 /// The engine's default video loader keeps at most this many frames of a clip.
 const MAX_SAMPLED_FRAMES: usize = 32;
-/// A Reference video's tensors beside its frames, one entry per video, as
-/// the engine declares them. `frames_indices` is as long as its clip, so
-/// clips of different lengths stay separate batches.
+/// `frames_indices` is as long as its clip, so clips of different lengths stay separate batches.
 const VIDEO_SIDE_TENSORS: [&str; 3] = ["video_num_patches", "frames_indices", "frame_duration_ms"];
 
-/// The family's spec, one instance per tensor layout (see the module docs).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NemotronOmniSpec {
-    /// Nemotron 3 Nano Omni as packed patch rows, with audio.
     Packed,
-    /// The engine's tensors for checkpoints whose images are sized dynamically.
     Reference,
-    /// The engine's tensors for checkpoints whose images are tiled.
     ReferenceTiled,
 }
 
@@ -96,8 +55,6 @@ impl NemotronOmniSpec {
         ModelRegistryError::unsupported(self.name(), modality)
     }
 
-    /// The anchor token, the feature token id and the wrapping begin/end ids.
-    /// Video frames fill `<image>` positions.
     fn tokens(
         self,
         metadata: &ModelMetadata,
@@ -122,7 +79,6 @@ impl NemotronOmniSpec {
         ))
     }
 
-    /// The checkpoint's geometry, as the Reference processor reads it.
     fn geometry(config: &Value) -> RegistryResult<NemotronGeometry> {
         NemotronGeometry::from_model_config(config).map_err(Self::geometry_error)
     }
@@ -152,7 +108,6 @@ impl NemotronOmniSpec {
         }
     }
 
-    /// `(frames, rows, cols)` per video, as the Packed processor emits them.
     fn video_grids(preprocessed: &PreprocessedEncoderInputs) -> RegistryResult<Vec<[usize; 3]>> {
         let invalid = || ModelRegistryError::InvalidPreprocessedField {
             field: "video_grid_thw".to_string(),
@@ -175,9 +130,7 @@ impl NemotronOmniSpec {
             .collect()
     }
 
-    /// The separator before tubelet `tubelet` of `size` frames: its frames
-    /// and their timestamps (`seconds`, one per frame of the clip, printed as
-    /// Python's `:.2f` prints them).
+    /// Timestamps are printed as Python's `:.2f` prints them.
     fn tubelet_separator(tubelet: usize, size: usize, seconds: &[f64]) -> String {
         let first = tubelet * size;
         let parts: Vec<String> = (first..(first + size).min(seconds.len()))
@@ -198,10 +151,7 @@ impl NemotronOmniSpec {
         }
     }
 
-    /// Each video's stamped tubelets. A frame's timestamp is its source index
-    /// times `int(1000 / fps)` milliseconds: Packed takes the indices and the
-    /// rate from the decoder's report in `media`, Reference from the tensors
-    /// its processor emits.
+    /// A frame's timestamp is its source index times `int(1000 / fps)` milliseconds.
     fn video_replacements(
         self,
         metadata: &ModelMetadata,
@@ -212,8 +162,6 @@ impl NemotronOmniSpec {
         let invalid = |field: &str| ModelRegistryError::InvalidPreprocessedField {
             field: field.to_string(),
         };
-        // One video, from its frames per tubelet, its tokens per tubelet and
-        // its frames' timestamps.
         let replacement = |size: usize, per_tubelet: usize, seconds: Vec<f64>| {
             let mut tokens = Vec::new();
             let mut ranges = Vec::new();
@@ -297,9 +245,6 @@ impl NemotronOmniSpec {
             .collect()
     }
 
-    /// A Reference modality's tensors: the engine's name for its pixels, its
-    /// side tensors (one entry per item, kept on the CPU), and the one of
-    /// them its pixels are cut by when they are not batched.
     fn reference_tensors(
         self,
         modality: Modality,
@@ -328,7 +273,6 @@ impl NemotronOmniSpec {
         config.get("sound_config").is_some_and(|c| !c.is_null())
     }
 
-    /// Refuses a checkpoint whose geometry differs from what the processors implement.
     fn check_config(config: &Value) -> RegistryResult<()> {
         if let Some(field) = NemotronOmniProcessor::mismatched_config_field(config) {
             return Err(ModelRegistryError::UnsupportedModel(format!(
@@ -343,8 +287,6 @@ impl NemotronOmniSpec {
             .map_err(Self::audio_config_error)
     }
 
-    /// The registry's reading of a `sound_config` the audio port refused:
-    /// a field it needs is missing, or set to a value it does not implement.
     fn audio_config_error(error: ParakeetConfigError) -> ModelRegistryError {
         match error {
             ParakeetConfigError::Missing(field) => ModelRegistryError::MissingConfigField {
@@ -413,8 +355,6 @@ impl ModelProcessorSpec for NemotronOmniSpec {
         Ok(self.tokens(metadata, modality)?.1)
     }
 
-    /// The Packed processors emit packed patch rows and mel frames, not the
-    /// engine's `pixel_values_flat` / `pixel_values_flat_video` inputs.
     fn encoder_input_format(&self) -> EncoderInputFormat {
         match self {
             Self::Packed => EncoderInputFormat::Packed,
@@ -432,29 +372,6 @@ impl ModelProcessorSpec for NemotronOmniSpec {
         }
     }
 
-    /// The family sets no per-request media count of its own for any of its
-    /// three modalities: its serving engines read all three as unlimited (the
-    /// family's processing info declares `image: None`, and `video: None` and
-    /// `audio: None` for a checkpoint that carries them), the checkpoint's
-    /// config bounds an image's patches and a clip's frames and parameterizes
-    /// the sound encoder, never how many items of each, and the context
-    /// length is the practical bound. The modalities the checkpoint carries
-    /// stay declared (an undeclared modality is refused as unsupported)
-    /// without a bound of the spec's, so the effective limit per modality is
-    /// the engine's advertised one, else the deployment's
-    /// `--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`,
-    /// `SMG_VIDEO_MAX_COUNT` or `SMG_AUDIO_MAX_COUNT`.
-    ///
-    /// What still bounds such a request, and where it lives. Before any
-    /// fetch: the per-request limit the model's workers advertise for their
-    /// engine, which caps the router's own limit in the gateway's limit
-    /// resolution, and the deployment's `SMG_IMAGE_MAX_COUNT` /
-    /// `SMG_VIDEO_MAX_COUNT` / `SMG_AUDIO_MAX_COUNT` (and
-    /// `--mm-per-request-image-limit` for images), read in the same
-    /// resolution. At or after the fetch: the gateway's cap on media bytes
-    /// in flight (`multimodal_max_inflight_bytes`), the engine's advertised
-    /// encoder budget and the context length. A number of the spec's own
-    /// would be a declared default again, not a bound of the family's.
     fn modality_limits(
         &self,
         metadata: &ModelMetadata,
@@ -462,7 +379,6 @@ impl ModelProcessorSpec for NemotronOmniSpec {
         let mut limits =
             HashMap::from([(Modality::Image, usize::MAX), (Modality::Video, usize::MAX)]);
         if *self != Self::Packed {
-            // The Reference instances serve no audio.
             Self::geometry(metadata.config)?;
             return Ok(limits);
         }
@@ -508,9 +424,8 @@ impl ModelProcessorSpec for NemotronOmniSpec {
         model_config: &Value,
         _preprocessor_config: &PreProcessorConfig,
     ) -> RegistryResult<Option<Box<dyn AudioPreProcessor>>> {
-        // No `sound_config` is a model without audio; a `sound_config` the
-        // port cannot serve is the configuration error `check_config` reports,
-        // not a missing processor. The Reference instances serve no audio.
+        // A `sound_config` the port cannot serve is the configuration error `check_config` reports,
+        // not a missing processor.
         if *self != Self::Packed || !Self::has_audio(model_config) {
             return Ok(None);
         }
@@ -640,7 +555,6 @@ mod tests {
         ])
     }
 
-    /// The checkpoint config fields the spec reads.
     fn checkpoint_config() -> Value {
         json!({
             "model_type": MODEL_TYPE,
@@ -696,13 +610,11 @@ mod tests {
             })
         };
         assert!(limits(&checkpoint_config()).is_ok());
-        // Numbers are compared by value, whatever their JSON type.
         let mut retyped = checkpoint_config();
         retyped["patch_size"] = json!(16.0);
         retyped["sound_config"]["padding_value"] = json!(0);
         retyped["sound_config"]["subsampling_conv_stride"] = json!(2.0);
         assert!(limits(&retyped).is_ok());
-        // A checkpoint without the sound encoder serves images and video only.
         let mut vision_only = checkpoint_config();
         vision_only["sound_config"] = Value::Null;
         let vision_limits = limits(&vision_only).expect("no sound_config to check");
@@ -743,11 +655,6 @@ mod tests {
         );
     }
 
-    /// The family bounds its media by context, not by count: the spec
-    /// declares its three modalities without a limit of its own (the 16
-    /// images, 2 clips and 4 recordings it carried were declared defaults,
-    /// never counts of the family's), so a deployment knob or the engine's
-    /// advertised limit is the only router-side bound for each.
     #[test]
     fn nemotron_omni_declares_its_media_without_a_count_of_its_own() {
         let tokenizer = tokenizer();
@@ -776,8 +683,6 @@ mod tests {
                 spec.validate_media_request(&metadata, &[(modality, count)])
                     .unwrap_or_else(|error| panic!("{count} {modality} items: {error}"));
             }
-            // A deployment's own cap (the flag or the environment override, or
-            // the engine's advertised limit the gateway passes in) still binds.
             let capped = HashMap::from([(modality, cap)]);
             assert_eq!(
                 spec.validate_media_request_with_limits(&metadata, &[(modality, cap + 1)], &capped),
@@ -843,7 +748,6 @@ mod tests {
         assert_eq!(spec.rendered_marker_for(Modality::Video), Some("<video>"));
         assert_eq!(spec.rendered_marker_for(Modality::Image), None);
 
-        // Three frames of a 4x4 patch grid: a full tubelet, then a lone last frame.
         let mut preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(64, 64)], &[8]);
         preprocessed.model_specific.insert(
             "video_grid_thw".to_string(),
@@ -864,6 +768,7 @@ mod tests {
                     source_fps,
                     frame_indices,
                 }),
+                ..MediaItemInfo::default()
             }]
         };
         let replace = |media: &[MediaItemInfo]| {
@@ -875,7 +780,6 @@ mod tests {
                 &PreProcessorConfig::default(),
             )
         };
-        // A clip the decoder could not report frame times for cannot be stamped.
         assert!(replace(&[]).is_err());
         assert!(replace(&sampled(0.0, vec![0, 1, 2])).is_err());
         for (media, first, second) in [
@@ -908,7 +812,6 @@ mod tests {
         }
     }
 
-    /// [`checkpoint_config`] with the fields only the Reference layout reads.
     fn omni_config() -> Value {
         let mut config = checkpoint_config();
         config["architectures"] = json!([MODEL_TYPE]);
@@ -916,7 +819,6 @@ mod tests {
         config
     }
 
-    /// The Nemotron Nano V2 VL config: tiles, frames one at a time.
     fn v2_config() -> Value {
         let mut config = omni_config();
         config["architectures"] = json!(["NemotronH_Nano_VL_V2"]);
@@ -942,7 +844,6 @@ mod tests {
         let dynamic = NemotronOmniSpec::Reference;
         let omni = omni_config();
         let v2 = v2_config();
-        // NemotronH_Omni_Reasoning_V3: its own model_type, the architecture names it.
         let mut super_vl = omni_config();
         super_vl["model_type"] = json!("nemotron_h_omni");
         super_vl["architectures"] = json!(["NemotronH_Omni_Reasoning_V3"]);
@@ -951,7 +852,6 @@ mod tests {
             let metadata = metadata(&tokenizer, config);
             assert_eq!(dynamic.matches(&metadata), is_dynamic);
             assert_eq!(tiled.matches(&metadata), !is_dynamic);
-            // Images and video; the Omni checkpoint's audio is not served.
             let limits = if is_dynamic { &dynamic } else { &tiled }
                 .modality_limits(&metadata)
                 .unwrap();
@@ -1002,8 +902,6 @@ mod tests {
         assert!(serves(&reference, "qwen3_vl") && !serves(&packed, "qwen3_vl"));
     }
 
-    /// The processor config's fault is reported as its own, not as the
-    /// model config's.
     #[test]
     fn reports_a_processor_config_the_engine_refuses() {
         let processor_config = PreProcessorConfig::from_value(json!({"max_num_tiles": 0})).unwrap();
@@ -1136,7 +1034,6 @@ mod tests {
             let expected = [text(first), tubelet.clone(), text(second), tubelet.clone()].concat();
             assert_eq!(replacements[0].tokens, expected);
             assert_eq!(replacements[0].placeholder_token, "<SPECIAL_30>");
-            // The engine embeds the whole replacement.
             let ranges: Vec<_> = replacements[0].feature_ranges.iter().flatten().collect();
             assert_eq!(
                 ranges,
@@ -1147,7 +1044,6 @@ mod tests {
             );
         }
 
-        // V2 stamps every frame on its own.
         let v2 = v2_config();
         let replacements = spec
             .prompt_replacements_for(

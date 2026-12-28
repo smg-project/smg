@@ -19,7 +19,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-wfaas = "1.0"
+wfaas = "2.0"
 ```
 
 ## Quick Start

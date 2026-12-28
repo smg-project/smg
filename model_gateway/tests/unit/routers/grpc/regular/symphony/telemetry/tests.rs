@@ -99,8 +99,6 @@ fn a_tally_counts_the_runs_their_bytes_and_where_the_first_one_starts() {
 
 #[test]
 fn a_run_counts_once_however_the_stream_cut_the_output() {
-    // One output a reason that arrives in pieces, each through its own table: a run of free
-    // text is an event a word when it comes whole, an event a character by character.
     let tally_of = |table: &str, prompt: &str, pieces: &[&str]| {
         let table = Table::named(table).expect("a table of that name");
         let mut engine = Engine::new(table.format(), Declared::default());
@@ -179,8 +177,6 @@ fn a_run_counts_once_however_the_stream_cut_the_output() {
 
 #[test]
 fn refused_bytes_size_the_run_that_announced_them() {
-    // The refuse order: the event of no bytes, then the bytes it refuses; a second refused
-    // run's bytes count, but are not the first run's.
     let refused = |text: &str| Event::Dropped {
         text: Text::uncounted(text.to_owned()),
         why: DropReason::MalformedCall,
@@ -207,8 +203,6 @@ fn refused_bytes_size_the_run_that_announced_them() {
             bytes: 18,
         })
     );
-    // The cut order: the bytes held at the cut, then the word before the call's end: the
-    // bytes count, and the run keeps the size its event carried.
     let mut tally = Tally::default();
     for event in [
         refused("<"),
@@ -232,7 +226,6 @@ fn refused_bytes_size_the_run_that_announced_them() {
             bytes: 0,
         })
     );
-    // The template's wrapping after a run is not the run's.
     let mut tally = Tally::default();
     for event in [
         malformed("x", MalformedReason::CallWithoutName),
@@ -250,9 +243,6 @@ fn refused_bytes_size_the_run_that_announced_them() {
 
 #[test]
 fn a_botched_keyed_block_is_sized_by_its_refused_bytes() {
-    // Through the keyed table itself: a call whose key tag never opened. The assembler refuses
-    // the tags and the value behind events of no bytes; the tally counts the runs and sizes
-    // them by the refused bytes, the first by the bytes right after it.
     let output = "</think>At once:<tool_call>f</arg_key><arg_value>1975</arg_value></tool_call>";
     let mut engine = Engine::new(Table::Glm.format(), Declared::default());
     let mut out = Events::new();
@@ -319,10 +309,6 @@ fn the_first_run_of_a_syntax_reason_carries_its_own_label_and_sentence() {
 
 #[test]
 fn every_reason_the_crate_names_has_a_label_of_its_own_spelled_as_the_crate_spells_it() {
-    // The crate's own list of its reasons (`MalformedReason::ALL`, written with the enum by
-    // one macro list) drives this: the label is the crate's serde spelling of the reason, so a
-    // line, a trace and the counter agree on the name; no two reasons share a label, none
-    // lands on `other`, and a reason added to the crate fails this test until it has a label.
     let mut labels = std::collections::HashSet::new();
     for (index, why) in MalformedReason::ALL.iter().copied().enumerate() {
         let label = reason_label(why);
@@ -367,13 +353,6 @@ fn a_clean_tally_allocates_no_counters_and_a_botched_one_counts_each_reason_by_n
 
 #[test]
 fn a_kind_said_again_inside_an_answer_counts_the_output_as_clean() {
-    // Through the table whose messages say their kind after their opener, as a request
-    // without tools reads it: a JSON answer whose text marker the model wrote twice, one
-    // with a second thought opened inside the answer's message, as an engine that starts the
-    // grammar after its own reasoning parser lets the model write them, and one whose text
-    // marker the model wrote inside its thought. The markers are framing, the thoughts are
-    // reasoning, the JSON is the content, and the tally sees no malformed run: the output
-    // counts as clean, under no reason.
     let json = "{\"city\": \"Oslo\"}";
     for output in [
         format!(
@@ -434,8 +413,6 @@ fn a_kind_said_again_inside_an_answer_counts_the_output_as_clean() {
 
 #[test]
 fn a_marker_out_of_place_has_a_label_of_its_own_and_counts_the_output_as_malformed() {
-    // The crate says so with an event of no bytes before the marker's text: the run counts,
-    // the first run stands where the marker does, and its bytes are none.
     let mut tally = Tally::default();
     tally.see(&Event::Content(Text::uncounted("<|text|>")), false);
     tally.see(&malformed("", MalformedReason::MarkerOutOfPlace), false);
@@ -462,9 +439,6 @@ fn a_marker_out_of_place_has_a_label_of_its_own_and_counts_the_output_as_malform
 fn a_marker_in_an_output_run_past_the_models_end_is_no_run_and_writes_a_debug_line() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
-    // The request ran the output past the model's own end: the two closes the tail wrote
-    // are kept as text like any marker out of place, counted apart from the runs, and the
-    // output is clean. One line says so, at debug.
     let scrape = rendered(|| {
         let mut tally = Tally::new(true);
         tally.see(&Event::Content(Text::uncounted("OK")), false);
@@ -529,8 +503,6 @@ fn a_marker_in_an_output_run_past_the_models_end_is_no_run_and_writes_a_debug_li
 #[tracing_test::traced_test]
 #[test]
 fn a_refused_run_in_an_output_run_past_the_models_end_still_counts_and_warns() {
-    // The tail's marker is counted apart; the region the table gave up on is a run as in
-    // any output: the output is malformed under its reason alone, and the warning stands.
     let scrape = rendered(|| {
         let mut tally = Tally::new(true);
         tally.see(&Event::Content(Text::uncounted("Hello ")), false);
@@ -612,14 +584,11 @@ fn calls_after_the_first_count_as_suppressed_only_when_the_reader_drops_them() {
     }
     assert_eq!(dropping.suppressed_calls, 2);
     assert_eq!(keeping.suppressed_calls, 0);
-    // The count the client gets: one call where the reader drops the rest.
     assert_eq!(dropping.tool_calls, 1);
     assert_eq!(keeping.tool_calls, 3);
     assert_eq!(dropping.at, 33);
 }
 
-/// The span object of the last line `work` wrote: the access log's last line of the request,
-/// written under the request span after the output ended, as the JSON layer renders it.
 fn last_span_of(work: impl FnOnce(&Span)) -> Value {
     let mut lines = json_lines(|| {
         let span = request_span();
@@ -716,9 +685,6 @@ fn a_failed_and_a_panicked_reading_leave_the_outcome_and_the_table() {
 
 #[test]
 fn one_reading_per_request_stands_on_the_span_the_first_that_was_not_clean() {
-    // Three choices and a failure after them: the clean reading marks nothing, the malformed
-    // one marks, and the empty reading and the failure leave the mark, so the span shows one
-    // reading's fields and never a mix.
     let span = last_span_of(|span| {
         let marked = AtomicBool::new(false);
         let mut clean = Tally::default();
@@ -753,10 +719,6 @@ fn one_reading_per_request_stands_on_the_span_the_first_that_was_not_clean() {
 
 #[test]
 fn a_streamed_reading_marks_the_trace_and_its_line_after_the_access_line_went_out() {
-    // A streamed response's access-log line is written when the head goes out, before the
-    // body drives the reading, so it carries no field of the reading; the reading then marks
-    // the span and writes its sampled line inside it, as the reader does, so that line carries
-    // the request's span and the fields just marked.
     let lines = json_lines(|| {
         let span = request_span();
         span.in_scope(|| tracing::info!(target: "smg::response", "finished processing request"));
@@ -795,8 +757,6 @@ fn a_streamed_reading_marks_the_trace_and_its_line_after_the_access_line_went_ou
 
 #[test]
 fn a_span_without_the_fields_and_no_span_take_nothing() {
-    // Another span's fields are its own: a mark on it records nothing and nothing panics;
-    // the span of no subscriber takes nothing either.
     let lines = json_lines(|| {
         let other = tracing::info_span!("grpc_execute", request_type = "chat");
         let _entered = other.enter();
@@ -813,9 +773,6 @@ fn a_span_without_the_fields_and_no_span_take_nothing() {
 fn malformed_lines_take_from_a_bucket_per_reason() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
-    // Forty outputs whose first run is an unterminated region drain that reason's bucket on
-    // the table; an output whose first run is of another reason still writes its line, and
-    // counts none of the forty's suppressed lines as its own.
     let unterminated: u32 = 40;
     rendered(|| {
         for choice in 0..unterminated {
@@ -1019,9 +976,6 @@ fn suppressed_calls_are_counted_on_an_otherwise_clean_output() {
     assert!(suppressed.ends_with(" 1"), "{suppressed}");
 }
 
-/// A forbidden call's bytes are dropped, not shown: the text around it decides the outcome,
-/// the call is counted as forbidden and never as suppressed, begun or undeclared, and the
-/// finish is the `stop` the client gets.
 #[test]
 fn forbidden_calls_are_counted_and_their_bytes_are_dropped_not_shown() {
     let mut seen = None;
@@ -1082,8 +1036,6 @@ fn forbidden_calls_are_counted_and_their_bytes_are_dropped_not_shown() {
     );
 }
 
-/// An output of forbidden calls alone is an empty one for the client, counted as such, and
-/// the forbidden counter still says why.
 #[test]
 fn an_output_of_forbidden_calls_alone_is_empty_and_still_counts_them() {
     let scrape = rendered(|| {
@@ -1157,7 +1109,6 @@ fn a_malformed_output_writes_one_line_with_the_first_run() {
     assert!(logs.contain("reason=\"invalid_arguments\""));
     assert!(logs.contain("at=6"));
     assert!(logs.contain("choice=1"));
-    // The run's text is model output: no line at any level carries it.
     assert!(!logs.contain("not a call"));
     assert!(!logs.contain("excerpt"));
 }
@@ -1278,9 +1229,6 @@ fn an_output_of_no_bytes_is_empty_with_the_engines_finish() {
     assert!(logs_contain("bytes=0"));
 }
 
-/// The reader takes a stop sequence as another finish spelled `stop`, so that it closes no call;
-/// the line spells it as the API does, and any other finish the crate does not interpret as
-/// `other`.
 #[test]
 fn a_stop_sequences_finish_is_spelled_stop_on_the_line() {
     assert_eq!(finish_label(&FinishReason::Stop), "stop");
@@ -1291,8 +1239,6 @@ fn a_stop_sequences_finish_is_spelled_stop_on_the_line() {
     );
 }
 
-/// The empty lines have a bucket of their own: a flow of empty outputs past the burst
-/// suppresses no malformed line, whose `suppressed_lines` keeps counting malformed lines alone.
 #[test]
 fn empty_lines_take_from_a_bucket_of_their_own() {
     use crate::observability::logging::test_support::every_line;
@@ -1390,8 +1336,6 @@ fn whitespace_before_text_or_a_call_is_not_an_empty_output() {
     assert!(!logs.contain("req-call"));
 }
 
-/// The events of a call to `name`, as the engine gives them for a function the request did
-/// not declare: its event of no bytes, then the call's start.
 fn undeclared_call(index: u32, name: &str) -> [Event<'static>; 2] {
     [
         malformed("", MalformedReason::UnknownTool),
@@ -1658,9 +1602,6 @@ fn unknown_tool_lines_take_from_a_bucket_of_their_own() {
 fn a_scrape_takes_its_lines_from_series_of_its_own() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
-    // One scrape drains a table's bucket for a reason; the next scrape's first line of that
-    // reason, on the same table, is written and counts no suppressed line: the series are
-    // the scrape's own, not the binary's, so a flow in one test starves no other.
     let flow: u32 = 40;
     rendered(|| {
         for choice in 0..flow {
@@ -1721,8 +1662,6 @@ fn a_scrape_takes_its_lines_from_series_of_its_own() {
 
 #[test]
 fn the_own_series_fold_an_unregistered_name_as_the_shared_ones_do() {
-    // Under the guard a name that is no table's reads the own series of the rest, labelled
-    // as the shared path labels it: a test sees the label production writes.
     let _own = own_series();
     let rest = series(OTHER_TABLE);
     assert!(std::ptr::eq(series("markers"), rest));
@@ -1735,9 +1674,6 @@ fn the_own_series_fold_an_unregistered_name_as_the_shared_ones_do() {
 
 #[test]
 fn json_lines_take_their_lines_from_series_of_their_own() {
-    // The isolation `a_scrape_takes_its_lines_from_series_of_its_own` pins, through the
-    // log-line helper: a flow in one call's closure drains a table's bucket, the next call's
-    // one line is written and counts no suppressed line.
     let flow: u32 = 40;
     let drained = json_lines(|| {
         for choice in 0..flow {
@@ -1784,9 +1720,6 @@ fn json_lines_take_their_lines_from_series_of_their_own() {
     assert_eq!(line["suppressed_lines"], 0, "{line}");
 }
 
-/// A table's failure classes exist at zero from the moment the table is published, so an
-/// alert on `failed` or `malformed` reads 0 and not "no data" until the first such output,
-/// and the first output counts on the published series.
 #[test]
 fn a_published_table_has_every_failure_class_at_zero_and_counts_on_it() {
     let scrape = rendered(|| {
@@ -1826,18 +1759,13 @@ fn a_published_table_has_every_failure_class_at_zero_and_counts_on_it() {
         zero(REFUSED, &["table=\"qwen3\"", "reason=\"tool_use_input\""]),
         "{scrape}"
     );
-    // The histogram family is published with an empty distribution.
     assert!(
         zero(&format!("{MALFORMED_BYTES}_count"), &["table=\"qwen3\""]),
         "{scrape}"
     );
-    // Nothing of another table.
     assert!(!scrape.contains("table=\"mistral\""), "{scrape}");
 }
 
-/// Records through kept handles reach the recorder's series: two failed outputs and one
-/// refused response under one table render with their counts (an unknown table name would
-/// fold into `other`, so the test takes a registered one).
 #[test]
 fn kept_counter_handles_update_the_recorders_series() {
     let table = Table::ALL[0].name();

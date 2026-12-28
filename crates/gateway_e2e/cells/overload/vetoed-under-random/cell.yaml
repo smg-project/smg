@@ -1,0 +1,22 @@
+shows: Under random the overloaded worker takes none of one hundred requests, which the two other workers share.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - send: { as: draws, count: 100 }
+
+expect:
+  # Drawn among three, `a` would take a third. Each of the two others
+  # takes half of the hundred, give or take.
+  - answers: { of: draws, status: 200, worker: { b: { min: 25 }, c: { min: 25 } } }
+  - received: { a: 0, b: { min: 25 }, c: { min: 25 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: draw }
+      is: 100

@@ -1,0 +1,42 @@
+shows: Under a controller a binding that matches a header with values takes only the requests whose header equals one of them, and the others fall to the next binding.
+
+not_under:
+  - file: not-under-other-values.yaml
+    why: The first binding then takes the bronze requests, and leaves gold and silver to the second.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself when the controller's answer
+  # takes longer than this wait (5 ms unwritten): the cell waits the most
+  # the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # The context length is the label `max_model_len` each binding names.
+  - name: listed
+    args: [--context-length, "65536"]
+  - name: rest
+    args: [--context-length, "32768"]
+
+script:
+  # Counts of 1, 2, 4 and 8: a value list that took the wrong values would
+  # move a total.
+  - send: { as: gold, count: 1, headers: { x-tier: gold } }
+  - send: { as: silver, count: 2, headers: { x-tier: silver } }
+  # A value not listed, and no header at all: both pass over the first
+  # binding.
+  - send: { as: bronze, count: 4, headers: { x-tier: bronze } }
+  - send: { as: bare, count: 8 }
+
+expect:
+  - answers: { of: gold, status: 200, worker: { listed: 1 } }
+  - answers: { of: silver, status: 200, worker: { listed: 2 } }
+  - answers: { of: bronze, status: 200, worker: { rest: 4 } }
+  - answers: { of: bare, status: 200, worker: { rest: 8 } }
+  - received: { listed: 3, rest: 12 }
+  # Every placement is the controller's answer.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 15

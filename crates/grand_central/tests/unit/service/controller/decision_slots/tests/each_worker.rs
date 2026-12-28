@@ -1,5 +1,3 @@
-//! The per-worker cases through the controller’s decision thread and lease frames.
-
 use serde_json::{json, Value};
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
 use tokio::task::JoinHandle;
@@ -10,7 +8,6 @@ use crate::{
     service::controller::lifecycle::tests::{a_dispatched, a_released},
 };
 
-/// A distinct load on this model distinguishes publications with identical worker counts.
 const OTHER_MODEL: &str = "model-b";
 
 fn limit(capacity: u64, metrics: &[&str]) -> Value {
@@ -18,34 +15,26 @@ fn limit(capacity: u64, metrics: &[&str]) -> Value {
     json!({ "limit": capacity, "metrics": metrics, "reopen_at_percent": 100 })
 }
 
-/// The limit of most cases: 8 requests a worker, queued or sent since its
-/// report.
 fn queued_limit() -> Value {
     limit(8, &["load.queued", "sent.requests"])
 }
 
-/// A report of that many queued and running requests.
 fn requests(queued: i32, running: i32) -> WorkerLoadResponse {
     let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
     report.loads[0].num_running_reqs = running;
     report
 }
 
-/// A report of `count` queued requests, and none running.
 fn queued(count: i32) -> WorkerLoadResponse {
     requests(count, 0)
 }
 
-/// A report of that many resident tokens, and no request.
 fn resident(tokens: i64) -> WorkerLoadResponse {
     let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
     report.loads[0].num_resident_tokens = Some(tokens);
     report
 }
 
-/// The load reports of a case: the serve's task that tells them to the
-/// engine, and the worker of another model whose report numbers each
-/// publication.
 struct Reports {
     other: WorkerId,
     publication: i32,
@@ -53,14 +42,9 @@ struct Reports {
     task: JoinHandle<()>,
 }
 
-/// A controller over `workers` ready workers of the model, two or four,
-/// under an admission that holds every priority under zero with `limits`,
-/// and its load reports.
 async fn reporting(workers: usize, limits: &[Value]) -> (Bed, Reports) {
-    let mut document = PolicySpec::preset("round_robin").expect("the round_robin preset");
-    document.view.max_report_age_ms = Some(60_000);
     let spec = holding_with(
-        document,
+        PolicySpec::preset("round_robin").expect("the round_robin preset"),
         json!({ "single": limits }),
         StageRegistry::builtin(),
     );
@@ -106,6 +90,7 @@ async fn reporting(workers: usize, limits: &[Value]) -> (Bed, Reports) {
     )]
     let task = tokio::spawn(frame_loads::tell_engine(
         Arc::clone(&bed.store),
+        Arc::clone(&bed.reads.objects),
         bed.reads.loads.clone(),
         stopped,
     ));
@@ -153,7 +138,6 @@ impl Reports {
         .await;
     }
 
-    /// Ends the task that tells the reports.
     async fn stop(self) {
         self.stop.send_replace(true);
         timeout(PATIENCE, self.task)
@@ -163,8 +147,6 @@ impl Reports {
     }
 }
 
-/// The ask of a gateway that holds its requests, for a request of a queued
-/// priority with `tokens` prompt tokens.
 fn held_frame(id: u8, tokens: u32) -> proto::DecideRequest {
     let mut request = frame(id, u64::from(id));
     let facts = request.facts.as_mut().expect("the frame's request facts");
@@ -175,7 +157,6 @@ fn held_frame(id: u8, tokens: u32) -> proto::DecideRequest {
     request
 }
 
-/// The ticket of an answer that has its request wait.
 fn ticket(answer: &proto::DecideAnswer) -> u64 {
     let Outcome::Queue(queue) = outcome(answer) else {
         panic!("a queue answer with a ticket: {answer:?}");
@@ -184,8 +165,6 @@ fn ticket(answer: &proto::DecideAnswer) -> u64 {
     queue.ticket
 }
 
-/// Asks for each request of `ids`, each of which must wait, and states
-/// each one's ticket in its ask for the next time.
 async fn waiting<const N: usize>(
     bed: &mut Bed,
     ids: [u8; N],
@@ -202,25 +181,20 @@ async fn waiting<const N: usize>(
     requests
 }
 
-/// Asks again for a waiting request: it waits on, under its own ticket.
 async fn still_waiting(bed: &mut Bed, request: proto::DecideRequest) {
     let number = request.ticket.expect("the waiting ticket");
     assert_eq!(ticket(&bed.ask(request).await), number);
 }
 
-/// The turns that the controller tells the gateway.
 fn turns(bed: &Bed) -> Arc<Turned> {
     bed.store.deciding(|world| world.front().turned_of(GATEWAY))
 }
 
-/// The turns told to the gateway since the last read are those of
-/// `requests`, in their order.
 fn assert_turns<const N: usize>(turns: &Turned, requests: [&proto::DecideRequest; N]) {
     let expected = requests.map(|request| request.ticket.expect("the queued ticket"));
     assert_eq!(turns.take(), expected, "the turns told to the gateway");
 }
 
-/// The gateway says that it sent the request of `answer`.
 async fn dispatch(bed: &Bed, answer: &proto::DecideAnswer) {
     let id = LeaseId(lease_of(answer).id);
     let frame = a_dispatched(id.0);
@@ -234,7 +208,6 @@ async fn dispatch(bed: &Bed, answer: &proto::DecideAnswer) {
     .await;
 }
 
-/// The gateway gives the request of `answer` up ahead of its send.
 async fn release(bed: &Bed, answer: &proto::DecideAnswer) {
     let id = LeaseId(lease_of(answer).id);
     let frame = a_released(id.0);

@@ -1,47 +1,26 @@
-//! A parser for JSON that may stop anywhere.
+//! A parser for JSON that may stop anywhere. In prefix mode (the default) an open object or array
+//! closes where the input ends and a value not yet started is `null`; the byte count returned is
+//! always on a character boundary, so the caller can slice the input by it.
 //!
-//! [`PartialJson::parse`] reads as much of a JSON value as the input contains and returns the value
-//! it determines so far together with the number of bytes it consumed. In prefix mode (the default)
-//! an input cut at any point parses: an open object or array closes where the input ends, a value
-//! that has not started yet is `null`, and an unfinished string is returned as written or, when the
-//! caller asks for complete strings only, left out together with its key. The byte count is always
-//! on a character boundary, so the caller can slice the input by it.
-//!
-//! Ported from the partial JSON reader at SMG commit `897ef9a9`. What
-//! changed in form: an error type of its own, the cursor's literal parsing shared by `true`,
-//! `false` and `null`, names and documentation (the original's `is_complete` has no caller here,
-//! since the prefix judge decides whole arguments itself, `Prefix::whole`). What changed in
-//! behaviour, twice. A word of letters that is no literal never advances the cursor: the
-//! original looked ahead over at most the longest literal of the kind (five bytes for either
-//! boolean, four for `null`), so `truex` was rejected unseen but `false` or `null` followed by
-//! letters passed the look-ahead, was consumed, and was rejected only then (`[1, falsex` consumed
-//! ten bytes there and `[1, nullx` nine, both consume four here). And a surrogate pair written as
-//! two `\u` escapes is one character: the original could not read one and stopped at its first
-//! half, so an object holding such a string came back without it and with the parse ending there;
-//! here the pair decodes, a cut inside it is an unfinished escape, and a surrogate without its
-//! other half is invalid, as before. Everything else behaves as before, since the ported streaming
-//! parser must reproduce the old one until bellwether's fixtures judge otherwise; the choices worth
-//! a second look are named here so that the parity review finds them: an unknown escape keeps the
-//! escaped character, an unfinished `\u` escape becomes U+FFFD, a number that cannot be read
-//! becomes `0`, a prefix of `true`, `false` or `null` counts as the literal, and a trailing comma
-//! before a closing bracket is accepted.
+//! The streaming parser must reproduce the reader this was ported from (SMG `897ef9a9`) until
+//! bellwether's fixtures judge otherwise, so these stay: an unknown escape keeps the escaped
+//! character, a number that cannot be read is `0`, a trailing comma before a close is accepted,
+//! and in prefix mode an unfinished `\u` escape is U+FFFD and a prefix of a literal is the literal.
 
 use serde_json::{Map, Number, Value};
 
 /// Why a parse stopped with an error rather than a value.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PartialJsonError {
-    /// The value nests deeper than the parser allows.
     #[error("JSON nests deeper than {0} levels")]
     TooDeep(usize),
-    /// The input is not JSON, and the parser was not asked to accept a prefix.
     #[error("not JSON: {0}")]
     Invalid(&'static str),
 }
 
 type Parsed<T> = Result<T, PartialJsonError>;
 
-/// Parses JSON prefixes. Cheap to construct and stateless between calls.
+/// Parses JSON text, or with `allow_incomplete` any prefix of it, into a value.
 #[derive(Clone, Copy, Debug)]
 pub struct PartialJson {
     max_depth: usize,
@@ -61,11 +40,8 @@ impl PartialJson {
         }
     }
 
-    /// Parse `input` and return the value determined so far and the bytes consumed.
-    ///
-    /// With `allow_partial_strings` an unfinished string is returned as written; without it the
-    /// parse stops before the string, and an object leaves out the key whose value it was, which
-    /// is how an argument stream avoids emitting a string fragment that may still grow.
+    /// Without `allow_partial_strings` the parse stops before an unfinished string and an object
+    /// leaves out its key, so an argument stream emits no string fragment that may still grow.
     pub fn parse(&self, input: &str, allow_partial_strings: bool) -> Parsed<(Value, usize)> {
         let mut cursor = Cursor {
             chars: input.chars().peekable(),
@@ -78,7 +54,6 @@ impl PartialJson {
         Ok((value, cursor.position))
     }
 
-    /// The nesting depth this parser allows.
     pub fn max_depth(&self) -> usize {
         self.max_depth
     }
@@ -90,7 +65,6 @@ impl Default for PartialJson {
     }
 }
 
-/// One pass over the input.
 struct Cursor<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     position: usize,
@@ -165,8 +139,6 @@ impl Cursor<'_> {
             let value = match self.value(depth) {
                 Ok(value) => value,
                 Err(_) if self.allow_incomplete => {
-                    // The value is unfinished. With partial strings allowed it stands as `null`;
-                    // without them the key is left out, so the caller sees nothing that may grow.
                     if self.allow_partial_strings {
                         object.insert(key, Value::Null);
                     }
@@ -276,11 +248,8 @@ impl Cursor<'_> {
         }
     }
 
-    /// The character after `\u`: four hex digits, or a surrogate pair written as two `\u` escapes.
-    ///
-    /// Fewer than four digits, or a pair cut after its first half, is an unfinished escape: U+FFFD
-    /// in prefix mode, where the string is still arriving, and an error otherwise. A surrogate
-    /// without its other half is invalid in both modes.
+    /// Fewer than four digits, or a pair cut after its first half, is U+FFFD in prefix mode and an
+    /// error otherwise; a lone surrogate is invalid in both modes.
     fn unicode_escape(&mut self) -> Parsed<char> {
         let Some(high) = self.hex_unit() else {
             return self.unfinished_escape();
@@ -374,15 +343,8 @@ impl Cursor<'_> {
         }
     }
 
-    /// `true`, `false` or `null` (`expected`), or in prefix mode a prefix of it.
-    ///
     /// The whole run of letters is looked at before anything is consumed, so a word that is no
-    /// literal leaves the position where it was and the enclosing value closes before it:
-    /// `[1, truex`, `[1, falsex` and `[1, nullx` all give `[1]` after four bytes. The original
-    /// looked ahead over at most the longest literal of the kind (five bytes for either boolean,
-    /// four for `null`), which let `false` or `null` followed by letters advance the cursor before
-    /// the word was rejected; that is one of the two behaviours this port changes, and the module
-    /// doc names both.
+    /// literal leaves the position where it was and the enclosing value closes before it.
     fn literal(&mut self, expected: &'static str, value: Value) -> Parsed<Value> {
         let word: String = self
             .chars
@@ -551,9 +513,6 @@ mod tests {
 
     #[test]
     fn a_word_that_is_no_literal_is_left_unconsumed_and_closes_the_enclosing_value() {
-        // The whole word is checked before anything is consumed, so the array closes before it.
-        // The original agreed for `truex` and `trué` but consumed `falsex` (ten bytes) because its
-        // look-ahead stopped at the literal's length; this port treats every word alike.
         assert_eq!(prefix("[1, truex"), (json!([1]), 4));
         assert_eq!(prefix("[1, trué"), (json!([1]), 4));
         assert_eq!(prefix("[1, truex]"), (json!([1]), 4));

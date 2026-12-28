@@ -1,0 +1,37 @@
+shows: Each refusal's Retry-After is the time left to the next request's refill, rounded up, so it falls by the seconds waited.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: within, count: 6 }
+  - send: { as: early, count: 2 }
+  - wait: { ms: 3000 }
+  - send: { as: late, count: 2 }
+
+expect:
+  - answers:
+      of: within
+      status: 200
+      worker: { a: 6 }
+  # The bucket is empty: the next request is 10 seconds of refill away,
+  # less the moments the script took.
+  - answers:
+      of: early
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 9, max: 10 }
+  # Three seconds later, 7 are left: a hint that did not fall would read
+  # 10 again.
+  - answers:
+      of: late
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 6, max: 7 }
+  - received: { a: 6 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: six, result: refused, amount: requests }
+      is: 4

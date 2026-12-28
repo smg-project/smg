@@ -1,0 +1,42 @@
+shows: A queue cost beside bare least-requests sends the second of six requests held open to b, and the other five to a.
+
+workers:
+  # Each answers a request after a minute: every request stays in flight
+  # for the cell's whole length.
+  - name: a
+    args: [--gen-ms, "60000"]
+  - name: b
+    args: [--gen-ms, "60000"]
+  - name: c
+    args: [--gen-ms, "60000"]
+
+script:
+  # Queues of 0, 2 and 7 score 3, about 2.14 and 0 at weight 3.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 2 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 7 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 2 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 7 }
+  # One at a time, so each decision reads the counts the last one left.
+  # None in flight: `a`, 4 to 3.14.
+  - send: { as: first, open: true }
+  # One on `a`: `b` scores 1 more and passes `a`, 3.14 to 3.
+  - send: { as: second, open: true }
+  # One on `a` and `b`: `a`, 3 to 2.14. Then `a` keeps the lead, as `b`'s
+  # count credit stays under 0.86.
+  - send: { as: third, open: true }
+  - send: { as: fourth, open: true }
+  - send: { as: fifth, open: true }
+  - send: { as: sixth, open: true }
+
+expect:
+  # The queue alone sends all six to `a`; the counts alone two to each.
+  - received: { a: 5, b: 1, c: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 6

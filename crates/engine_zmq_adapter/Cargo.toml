@@ -1,10 +1,14 @@
 [package]
 name = "engine-zmq-adapter"
-version = "0.4.0"
+version = "0.7.0"
 edition = "2021"
 description = "Each engine's own gRPC-proto surface over the same-host ZMQ engine wire"
 license = "Apache-2.0"
 repository = "https://github.com/smg-project/smg"
+
+[features]
+default = []
+test-util = ["engine-zmq-client/test-util"]
 
 [dependencies]
 prost.workspace = true
@@ -14,11 +18,13 @@ smg-grpc-client.workspace = true
 llm-tokenizer.workspace = true
 openai-protocol.workspace = true
 
+base64 = "0.23"
 bytes.workspace = true
 half.workspace = true
 lru.workspace = true
 rustix = { version = "1", features = ["fs", "process"] }
 futures.workspace = true
+regex = "1.12"
 serde_json.workspace = true
 sha2 = "0.11"
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time", "net", "macros"] }
@@ -26,7 +32,7 @@ tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-engine-zmq-client = { workspace = true, features = ["mock-engine"] }
+engine-zmq-client = { workspace = true, features = ["mock-engine", "test-util"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 zeromq.workspace = true

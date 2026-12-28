@@ -324,7 +324,6 @@ mod request_format_tests {
         let payload = json!({});
 
         let result = ctx.make_request("/generate", payload).await;
-        // Mock worker accepts empty body
         assert!(result.is_ok());
 
         ctx.shutdown().await;

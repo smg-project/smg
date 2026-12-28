@@ -1,0 +1,91 @@
+shows: Under prefix-affinity with temperature above zero, prompts with unequal KV-cache depths draw between the deeper and shallower holders instead of always picking one.
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--context-length, "65536", --engine, realistic]
+  - name: b
+    wire: grpc
+    args: [--context-length, "49152", --engine, realistic]
+
+script:
+  # Prime 40 independent prefixes (4 groups x 10): `a` holds 2 blocks (32 tokens)
+  # and `b` holds 1 block (16 tokens) of each, so every draw compares unequal depths.
+  - send:
+      as: warm-a-0
+      count: 10
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &p0 "w100 w10${n} w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115" }] }
+  - send:
+      as: warm-a-1
+      count: 10
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &p1 "w101 w10${n} w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115" }] }
+  - send:
+      as: warm-a-2
+      count: 10
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &p2 "w102 w10${n} w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115" }] }
+  - send:
+      as: warm-a-3
+      count: 10
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &p3 "w103 w10${n} w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 80 }
+  - send:
+      as: warm-b-0
+      count: 10
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w100 w10${n} w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113" }] }
+  - send:
+      as: warm-b-1
+      count: 10
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w101 w10${n} w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113" }] }
+  - send:
+      as: warm-b-2
+      count: 10
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w102 w10${n} w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113" }] }
+  - send:
+      as: warm-b-3
+      count: 10
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w103 w10${n} w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${b}", op: stored }, min: 40 }
+  # Draw each of the 40 prefixes once. At temperature 0 all 40 go to `a`;
+  # at temperature 10.0 `b` draws with weight exp(-0.1) ~= 0.905 relative to `a`.
+  - send:
+      as: draw-0
+      count: 10
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *p0 }] }
+  - send:
+      as: draw-1
+      count: 10
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *p1 }] }
+  - send:
+      as: draw-2
+      count: 10
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *p2 }] }
+  - send:
+      as: draw-3
+      count: 10
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *p3 }] }
+
+expect:
+  - answers: { of: warm-a-0, status: 200, worker: { a: 10 } }
+  - answers: { of: warm-a-1, status: 200, worker: { a: 10 } }
+  - answers: { of: warm-a-2, status: 200, worker: { a: 10 } }
+  - answers: { of: warm-a-3, status: 200, worker: { a: 10 } }
+  - answers: { of: warm-b-0, status: 200, worker: { b: 10 } }
+  - answers: { of: warm-b-1, status: 200, worker: { b: 10 } }
+  - answers: { of: warm-b-2, status: 200, worker: { b: 10 } }
+  - answers: { of: warm-b-3, status: 200, worker: { b: 10 } }
+  - answers: { of: draw-0, status: 200 }
+  - answers: { of: draw-1, status: 200 }
+  - answers: { of: draw-2, status: 200 }
+  - answers: { of: draw-3, status: 200 }
+  # 40 warm requests per worker plus at least 5 of the 40 draws each.
+  - received: { a: { min: 45 }, b: { min: 45 } }

@@ -1,11 +1,3 @@
-//! What the generate path allocates per token on a streamed request without
-//! fan-out, what an idle subscription to the load records costs per second,
-//! both over the crate's mock engine, and what the KV relay's engine-hash
-//! check allocates per verified block, pinned at today's counts so the next
-//! change that adds a copy fails a test rather than moving a bench inside its
-//! noise. A separate executable, so it can declare the counting allocator the
-//! pins need; the beds are the ones `benches/generate_path.rs` and
-//! `benches/engine_hash.rs` time.
 #![expect(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -30,7 +22,10 @@ use engine_servicer::{
     VllmServicerConfig, VllmServicerServer,
 };
 use engine_zmq_client::{
-    mock_engine::{connect_to_frontend, default_ready_response, EngineInbound, MockEngine},
+    mock_engine::{
+        connect_to_frontend, default_ready_response, sglang_ready_response, EngineInbound,
+        MockEngine,
+    },
     protocol::{
         handshake::EngineCoreReadyResponse,
         vllm::output::{
@@ -50,12 +45,8 @@ use tonic::{transport::Channel, Streaming};
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The tokens of the long request; the short one has one, so the difference
-/// is the per-token cost alone.
 const LONG: u32 = 256;
 
-/// The mock engine's side of the wire: every add is answered with as many
-/// single-token chunks as its `max_tokens` asks for and a `length` finish.
 async fn answer_adds(engine: MockEngine) {
     let (mut input, mut output) = engine.split();
     while let Ok(inbound) = input.recv().await {
@@ -97,8 +88,6 @@ struct Bed {
 }
 
 impl Bed {
-    /// A servicer over `ranks` data-parallel ranks, each a handshaken mock
-    /// engine answering adds.
     async fn start(ranks: u32) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let handshake = format!("ipc://{}", dir.path().join("handshake").display());
@@ -120,7 +109,7 @@ impl Bed {
             media_processor: None,
         })
         .expect("the servicer starts");
-        let engines = handshaken_mocks(&handshake, ranks).await;
+        let engines = handshaken_mocks(&handshake, ranks, default_ready_response()).await;
         while !server.engine_ready() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -139,7 +128,6 @@ impl Bed {
         }
     }
 
-    /// One streamed request of `tokens` tokens, read to its end.
     async fn request(&mut self, tokens: u32) {
         self.sent += 1;
         let request = vllm::GenerateRequest {
@@ -179,9 +167,6 @@ impl Bed {
 /// so a bed starting beside a measured window would be counted with it.
 static ONE_PIN_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// The allocation calls one request of `tokens` tokens makes on every
-/// thread: the servicer serves on its own runtime thread, the client and the
-/// mock engine on the test's; nothing else runs.
 fn counted(runtime: &tokio::runtime::Runtime, bed: &mut Bed, tokens: u32) -> usize {
     let before = counting_alloc::total_calls();
     runtime.block_on(bed.request(tokens));
@@ -211,6 +196,8 @@ fn a_streamed_request_without_fan_out_allocates_this_much_per_token() {
         "allocation calls per request: {short} and {short_again} for 1 token, {long} and \
          {long_again} for {LONG} tokens: {per_token:.2} per token"
     );
+    // Close the client connections before blocking on graceful server shutdown.
+    drop(runtime);
     bed.server.stop(Duration::from_secs(5)).unwrap();
     assert!(
         per_token <= 20.5,
@@ -221,15 +208,8 @@ fn a_streamed_request_without_fan_out_allocates_this_much_per_token() {
     );
 }
 
-/// The seconds an idle subscription is watched; the heartbeats fall inside.
 const IDLE_SECONDS: u64 = 2;
 
-/// What an idle subscription to the load records alone allocates per second
-/// at one and at two ranks: with nothing written, the servicer reads every
-/// rank's record at its heartbeats alone (a second, then five), and the
-/// heartbeat goes out. The per-rank build is the relay's own read of the
-/// servicer's figures, on the servicer's thread; the client's receipt of the
-/// heartbeats is counted with it.
 #[test]
 fn an_idle_loads_only_subscription_allocates_this_much_per_second() {
     let _one_at_a_time = ONE_PIN_AT_A_TIME
@@ -260,6 +240,7 @@ fn an_idle_loads_only_subscription_allocates_this_much_per_second() {
              {rate:.0}"
         );
         per_second.push(rate);
+        drop(runtime);
         bed.server.stop(Duration::from_secs(5)).unwrap();
     }
     assert!(
@@ -270,10 +251,6 @@ fn an_idle_loads_only_subscription_allocates_this_much_per_second() {
     );
 }
 
-/// The allocation calls an idle loads-only subscription makes over `stream`
-/// during [`IDLE_SECONDS`], once the records before the window (one per
-/// rank) are taken: every thread's calls, the servicer's reads and heartbeats
-/// and the client's receipt of them.
 async fn idle_calls_per_second(
     stream: &mut Streaming<common_proto::KvEventBatch>,
     ranks: u32,
@@ -299,7 +276,6 @@ async fn idle_calls_per_second(
     counting_alloc::total_calls() - before
 }
 
-/// A servicer configuration over `ranks` engines handshaking at `handshake`.
 fn servicer_config(dir: &std::path::Path, handshake: &str, ranks: u32) -> ServicerConfig {
     ServicerConfig {
         engine_startup_timeout: Duration::from_secs(30),
@@ -313,16 +289,25 @@ fn servicer_config(dir: &std::path::Path, handshake: &str, ranks: u32) -> Servic
     }
 }
 
-/// `ranks` mock engines handshaken at `handshake`, each its own
-/// data-parallel rank.
-async fn handshaken_mocks(handshake: &str, ranks: u32) -> Vec<MockEngine> {
+async fn handshaken_mocks(
+    handshake: &str,
+    ranks: u32,
+    ready: EngineCoreReadyResponse,
+) -> Vec<MockEngine> {
     join_all((0..ranks).map(|index| {
         connect_to_frontend(
             handshake,
             EngineId::from_engine_index(index),
             EngineCoreReadyResponse {
                 data_parallel_rank: index,
-                ..default_ready_response()
+                // A release before the stop-id cap: the shell's `VLLM_MAX_STOP_TOKEN_IDS` is not
+                // read.
+                vllm_version: if ready.vllm_version == default_ready_response().vllm_version {
+                    "0.33.0".to_string()
+                } else {
+                    ready.vllm_version.clone()
+                },
+                ..ready.clone()
             },
         )
     }))
@@ -332,7 +317,6 @@ async fn handshaken_mocks(handshake: &str, ranks: u32) -> Vec<MockEngine> {
     .collect()
 }
 
-/// A gRPC channel to the servicer at `address`.
 async fn channel(address: impl std::fmt::Display) -> Channel {
     Channel::from_shared(format!("http://{address}"))
         .unwrap()
@@ -341,9 +325,6 @@ async fn channel(address: impl std::fmt::Display) -> Channel {
         .expect("the gRPC channel connects")
 }
 
-/// What an idle subscription to the load records alone allocates per second
-/// at one and at two ranks on the SGLang wire: the same bed shape as the
-/// vLLM pin above, the mock engines handshaken and idle.
 #[test]
 fn an_idle_loads_only_subscription_on_the_sglang_wire_allocates_this_much_per_second() {
     let _one_at_a_time = ONE_PIN_AT_A_TIME
@@ -375,7 +356,7 @@ fn an_idle_loads_only_subscription_on_the_sglang_wire_allocates_this_much_per_se
                 media_processor: None,
             })
             .expect("the servicer starts");
-            let _engines = handshaken_mocks(&handshake, ranks).await;
+            let _engines = handshaken_mocks(&handshake, ranks, sglang_ready_response()).await;
             while !server.engine_ready() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -397,6 +378,7 @@ fn an_idle_loads_only_subscription_on_the_sglang_wire_allocates_this_much_per_se
              {ranks} rank(s): {rate:.0}"
         );
         per_second.push(rate);
+        drop(runtime);
         server.stop(Duration::from_secs(5)).unwrap();
     }
     assert!(
@@ -406,9 +388,6 @@ fn an_idle_loads_only_subscription_on_the_sglang_wire_allocates_this_much_per_se
     );
 }
 
-/// What an idle subscription to the load records alone allocates per second
-/// at one and at two ranks on the TokenSpeed wire: the same bed shape as
-/// the vLLM pin above, the mock engines handshaken and idle.
 #[test]
 fn an_idle_loads_only_subscription_on_the_tokenspeed_wire_allocates_this_much_per_second() {
     let _one_at_a_time = ONE_PIN_AT_A_TIME
@@ -437,7 +416,7 @@ fn an_idle_loads_only_subscription_on_the_tokenspeed_wire_allocates_this_much_pe
                 },
             })
             .expect("the servicer starts");
-            let _engines = handshaken_mocks(&handshake, ranks).await;
+            let _engines = handshaken_mocks(&handshake, ranks, default_ready_response()).await;
             while !server.engine_ready() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -459,6 +438,7 @@ fn an_idle_loads_only_subscription_on_the_tokenspeed_wire_allocates_this_much_pe
              at {ranks} rank(s): {rate:.0}"
         );
         per_second.push(rate);
+        drop(runtime);
         server.stop(Duration::from_secs(5)).unwrap();
     }
     assert!(
@@ -468,17 +448,9 @@ fn an_idle_loads_only_subscription_on_the_tokenspeed_wire_allocates_this_much_pe
     );
 }
 
-// ---------------------------------------------------------------------------
-// The KV relay's engine-hash check
-// ---------------------------------------------------------------------------
-
-/// The blocks of the long store; the short one has one block, so the
-/// difference is the per-block cost alone.
 const CHECKED_BLOCKS: usize = 64;
 const CHECKED_BLOCK_SIZE: usize = 16;
 
-/// One admitted store of `blocks` full blocks: a fresh chain whose tokens
-/// start at `first`, published with the hashes the engine would have sent.
 fn stored_chain(blocks: usize, first: u32) -> WireBatch {
     let tokens: Vec<u32> = (0..(blocks * CHECKED_BLOCK_SIZE) as u32)
         .map(|i| first + i)
@@ -500,17 +472,15 @@ fn stored_chain(blocks: usize, first: u32) -> WireBatch {
             cache_salt: None,
             extra_keys: None,
             tail: EventTail {
-                medium: Some("GPU".to_string()),
+                medium: Some("GPU".into()),
                 group_idx: Some(0),
-                kv_cache_spec_kind: Some("full_attention".to_string()),
+                kv_cache_spec_kind: Some("full_attention".into()),
                 ..EventTail::default()
             },
         })],
     }
 }
 
-/// The allocation calls one store makes through `normalizer`; the batch is
-/// built before the window and dropped after it.
 fn store_calls(normalizer: &mut Normalizer, blocks: usize, first: u32) -> usize {
     let batch = stored_chain(blocks, first);
     let mut event_id = 0;
@@ -521,9 +491,6 @@ fn store_calls(normalizer: &mut Normalizer, blocks: usize, first: u32) -> usize 
     calls
 }
 
-/// The relay's opt-in engine-hash check rehashes every stored block; its own
-/// cost per block is the difference between a checked and an unchecked
-/// normalizer over the same stores (the record keeping is the same on both).
 #[test]
 fn a_verified_block_under_the_engine_hash_check_allocates_this_much() {
     let _one_at_a_time = ONE_PIN_AT_A_TIME
@@ -531,7 +498,6 @@ fn a_verified_block_under_the_engine_hash_check_allocates_this_much() {
         .unwrap_or_else(PoisonError::into_inner);
     let mut plain = Normalizer::new();
     let mut checked = Normalizer::with_hash_check(EngineHash::VllmSha256Cbor);
-    // The rank's state and the block records' first growth are paid first.
     store_calls(&mut plain, CHECKED_BLOCKS, 0);
     store_calls(&mut checked, CHECKED_BLOCKS, 0);
     let next = (CHECKED_BLOCKS * CHECKED_BLOCK_SIZE) as u32;

@@ -1,7 +1,5 @@
-//! OpenAI Responses API bridge.
-//!
-//! Conversion logic between MCP protocol types and OpenAI Responses API
-//! shapes. Gateway-internal — `smg-mcp` does not depend on OpenAI vocabulary.
+//! Conversion between MCP types and OpenAI Responses API shapes; `smg-mcp` does not depend on
+//! OpenAI vocabulary.
 
 pub mod connect;
 pub mod format_descriptor;

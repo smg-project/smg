@@ -43,8 +43,7 @@ fn record() {
     }
 }
 
-/// The gauges are published where this jemalloc serves the process's Rust
-/// allocations, and nowhere else.
+/// The gauges are published only where this jemalloc serves the process's Rust allocations.
 pub(crate) fn start_reporting() {
     if !jemalloc_is_global() {
         return;

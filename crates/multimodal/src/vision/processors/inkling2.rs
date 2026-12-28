@@ -1,11 +1,4 @@
 //! Inkling2 native still-image preprocessing, without training-only virtual resizing.
-//!
-//! Features retain separate F32 divide/subtract/divide normalization; a
-//! float wire whose dtype is known before preprocessing takes each level of
-//! it from the processor's own per-byte table (narrowed for bfloat16 and
-//! float16), any other destination in the common wire conversion. Grid
-//! cells are pixel-major RGB patches with two identical temporal slices; every
-//! cell produces one language-model token.
 
 use std::collections::{HashMap, TryReserveError};
 
@@ -40,9 +33,6 @@ impl Inkling2ImageProcessor {
         Self
     }
 
-    /// The processor for `config`, which must be one of the checkpoint's
-    /// two forms of the fixed policy (see [`Self::validate_config`]); any
-    /// other config is refused here, before a request.
     pub(crate) fn from_preprocessor_config(
         config: &PreProcessorConfig,
     ) -> Result<Self, TransformError> {
@@ -50,18 +40,9 @@ impl Inkling2ImageProcessor {
         Ok(Self)
     }
 
-    /// Require the checkpoint's fixed preprocessing policy, in either form:
-    ///
-    /// - the native `image_preprocessing.json`;
-    /// - the `Inkling2ImageProcessor` section of the released
-    ///   `processor_config.json` (Transformers): 40x40 patches, RGB
-    ///   conversion, `1/255` rescale and mean/std 0.5. A field it leaves out
-    ///   takes the Transformers class default, which is the same value.
-    ///
-    /// Both forms describe the same images. The processor sends the wire
-    /// format the engine expects in either case. Missing fields, training
-    /// virtual-size controls, and other normalization or resize settings fail
-    /// rather than change the image semantics.
+    /// Require the checkpoint's fixed preprocessing policy: the native `image_preprocessing.json`
+    /// or the released Transformers `Inkling2ImageProcessor` section, whose omitted fields take
+    /// equal class defaults.
     pub fn validate_config(config: &PreProcessorConfig) -> Result<(), TransformError> {
         if Self::is_native_policy(config) || Self::is_transformers_policy(config) {
             return Ok(());
@@ -71,7 +52,6 @@ impl Inkling2ImageProcessor {
         ))
     }
 
-    /// Whether a generic field that neither policy form sets is present.
     fn has_generic_override(config: &PreProcessorConfig) -> bool {
         config.do_pad.is_some()
             || config.do_resize.is_some()
@@ -146,14 +126,12 @@ impl Inkling2ImageProcessor {
             && !Self::has_generic_override(config)
     }
 
+    /// The reference's three separate f32 steps, which a fused form could round differently.
     fn normalized(raw: f32, channel: usize) -> f32 {
         let scaled = raw / 255.0_f32;
         (scaled - MEAN[channel]) / STD[channel]
     }
 
-    /// The pipeline of both outputs, the float tensor and the wire: `take`
-    /// gives the storage of the batch's elements, `level` the elements a raw
-    /// value of a channel is written as, `finish` the encoder input.
     fn batch<E: Copy, const N: usize>(
         images: &[&DynamicImage],
         take: impl FnOnce(usize) -> Result<Vec<E>, TransformError>,
@@ -194,8 +172,6 @@ impl Inkling2ImageProcessor {
         });
         for image in images {
             if let Some(rgba) = image.as_rgba8() {
-                // An RGBA image is read where it stands, by a walk of its own:
-                // the walk below keeps its shape for an RGB image.
                 let rgba = rgba.as_raw().as_chunks::<4>().0;
                 let (width, height) = (image.width() as usize, image.height() as usize);
                 let mut block = [[[0u8; 4]; PATCH_SIZE]; PATCH_SIZE];
@@ -213,7 +189,6 @@ impl Inkling2ImageProcessor {
                             let copied = if y < height { columns.len() } else { 0 };
                             let row = &block[y - patch_y * PATCH_SIZE][..copied];
                             for (x, &[red, green, blue, alpha]) in columns.clone().zip(row) {
-                                // An opaque pixel composites to itself.
                                 let [red, green, blue] = if alpha == u8::MAX {
                                     [red, green, blue]
                                 } else {
@@ -259,12 +234,9 @@ impl Inkling2ImageProcessor {
             for patch_y in 0..height.div_ceil(PATCH_SIZE) {
                 for patch_x in 0..width.div_ceil(PATCH_SIZE) {
                     let start = output.len();
-                    // The patch's columns that lie on the image: a run of its
-                    // pixels, then padding to the patch's width.
                     let columns = patch_x * PATCH_SIZE..((patch_x + 1) * PATCH_SIZE).min(width);
-                    // The patch's pixels are copied out first: a decoder may
-                    // leave the frame out of the cache, and these short copies
-                    // let its misses overlap.
+                    // The patch's pixels are copied out first: a decoder may leave the frame out of
+                    // the cache, and these short copies let its misses overlap.
                     if let Some(rgb) = rgb {
                         let rows = patch_y * PATCH_SIZE..((patch_y + 1) * PATCH_SIZE).min(height);
                         for (row, y) in block.iter_mut().zip(rows) {
@@ -296,7 +268,6 @@ impl Inkling2ImageProcessor {
                             &[]
                         };
                         for (x, &[red, green, blue, alpha]) in columns.clone().zip(with_alpha) {
-                            // An opaque pixel composites to itself.
                             let [red, green, blue] = if alpha == u8::MAX {
                                 [red, green, blue]
                             } else {
@@ -343,7 +314,6 @@ impl Inkling2ImageProcessor {
     }
 }
 
-/// A refused reserve of the batch's storage, reported alike by both outputs.
 fn refused(error: TryReserveError) -> TransformError {
     TransformError::ReserveRefused(format!("Inkling2 patch allocation failed: {error}"))
 }
@@ -369,8 +339,6 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         Self::batch(
             images,
-            // From the thread's float pool, where the tensor a sent request
-            // wrote out went back.
             |elements| scratch::try_take_f32_cap(elements).map_err(refused),
             |raw, channel| [Self::normalized(raw, channel)],
             |output, total| {
@@ -381,19 +349,14 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
         )
     }
 
-    /// The float dtypes are written in one pass into a buffer of the pool: a
-    /// byte maps to the bytes of its level on the wire, so neither the float
-    /// tensor nor the pass that writes it out is made. A `float32` wire holds
-    /// the levels of the float tensor themselves, each as its four bytes.
     /// `None` for a byte wire (the pipeline emits floats).
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        // Mean and std in byte units: a byte's level is this norm's in both
-        // narrow dtypes, and not in float32, where the norm approximates the
-        // levels the wire holds.
+        // A byte's level is this norm's in both narrow dtypes, and not in float32, where the norm
+        // only approximates the levels the wire holds.
         let norm = PixelNorm {
             scale: 1.0,
             offset: MEAN.map(|mean| mean * 255.0),
@@ -602,9 +565,8 @@ mod tests {
 
     #[test]
     fn inkling2_rgba_walk_agrees_with_the_rgb_walk_and_the_converted_copy() {
-        // Three patch rows with ragged edges. One pixel past the first patch
-        // row is partly transparent, where the checkerboard phase by the
-        // image's row and by the row inside the patch differ.
+        // One pixel past the first patch row is partly transparent, where the checkerboard phase by
+        // the image's row and by the row inside the patch differ.
         let rgb = pixels(81, 81, false);
         let mut rgba = rgb.to_rgba8();
         rgba.get_pixel_mut(9, 48).0[3] = 128;
@@ -665,7 +627,6 @@ mod tests {
         assert!(Inkling2ImageProcessor::validate_config(&wrong).is_err());
     }
 
-    /// The `image_processor` section of the released `processor_config.json`.
     fn released_section() -> Value {
         json!({
             "do_convert_rgb": true,
@@ -683,8 +644,6 @@ mod tests {
     fn inkling2_accepts_the_released_transformers_section() {
         let section = PreProcessorConfig::from_value(released_section()).expect("section");
         Inkling2ImageProcessor::from_preprocessor_config(&section).unwrap();
-        // Transformers fills a field the section leaves out from the class
-        // defaults, which are the same values.
         let minimal = PreProcessorConfig::from_value(
             json!({"image_processor_type": "Inkling2ImageProcessor"}),
         )
@@ -746,7 +705,6 @@ mod tests {
         assert!(processor.keeps_alpha());
     }
 
-    /// A generic field refuses both policies by being set at all, each field by itself.
     #[test]
     fn inkling2_rejects_each_generic_override_by_itself() {
         type Set = fn(&mut PreProcessorConfig);
@@ -826,7 +784,6 @@ mod tests {
                 integers(&two_pass, "vision_grid_thw")
             );
             assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
-            // The norm the wire names gives every byte its level.
             let levels = wire.encoder_input.pixel_norm().unwrap().table_f32();
             for (channel, levels) in levels.iter().enumerate() {
                 for (value, &level) in levels.iter().enumerate() {
@@ -851,7 +808,6 @@ mod tests {
     #[test]
     fn inkling2_float32_wire_is_the_float_tensor_written_out() {
         let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
-        // Both walks (RGB and RGBA), each image with padded cells.
         let images = [&pixels(83, 121, false), &pixels(57, 80, true)];
         let two_pass = processor.preprocess(&images).unwrap();
         let wire = processor
@@ -864,7 +820,6 @@ mod tests {
             integers(&two_pass, "vision_grid_thw")
         );
         assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
-        // A wire, so no float tensor was made on the way.
         assert!(matches!(
             wire.encoder_input,
             EncoderInput::Wire {

@@ -1,12 +1,3 @@
-//! A tokenizer the gateway removes (an unload, a re-registration, a reload)
-//! must take its per-thread caches with it: the threads that encoded with it
-//! are the runtime's and the blocking pool's, and they live as long as the
-//! process. The `tokenizers` BPE model keeps the words it merged in a
-//! thread-local the crate never clears, so every thread kept its words for
-//! every tokenizer ever dropped. For a byte-level BPE of the common shape the
-//! wrapper's own piece cache, owned by the encoder and freed with it, answers
-//! in front of the model, and the model's cache stays empty.
-
 #![expect(clippy::expect_used, reason = "a test that stops on a broken setup")]
 #![expect(
     clippy::print_stdout,
@@ -27,31 +18,15 @@ use tokenizers::Tokenizer;
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// Threads that encode with every tokenizer they are handed, as the
-/// gateway's runtime and blocking threads do for each tokenizer registered
-/// while they live.
 const THREADS: usize = 4;
-/// Distinct words each thread encodes with one tokenizer: more than the
-/// model's per-thread word cache holds, so a thread that keeps that cache
-/// keeps it full. Every other word is long (above the 64 bytes the encoder
-/// caches by count), so the long pieces the encoder caches by their bytes
-/// go with it too.
 const WORDS: usize = 2_000;
-/// Tokenizers loaded, encoded with and dropped in turn while the threads
-/// live on: a reload each.
 const CYCLES: usize = 5;
-/// What the threads together may keep of one dropped tokenizer.
 const LEFT_BEHIND_MAX: usize = THREADS * 8 * 1024;
 
-/// A byte-level BPE of the common shape with no merges: every word is one
-/// piece and one symbol per byte, and each distinct word a thread encodes
-/// is one entry of the model's per-thread word cache.
 fn byte_level_bpe() -> Tokenizer {
     common::byte_level_bpe(&[], &["<|endoftext|>"])
 }
 
-/// The `i`-th of the words, all distinct: twelve letters, or eight times
-/// that for every other `i`.
 fn word(i: usize) -> String {
     let mut word = String::with_capacity(12);
     let mut rest = i;
@@ -65,15 +40,10 @@ fn word(i: usize) -> String {
     word
 }
 
-/// The tests of this binary read one allocator count, so they run one at a
-/// time, setup and all: a tokenizer one test builds while the other counts
-/// reads as bytes the counting test's threads kept.
+/// Serializes the tests, setup included: they read one allocator count, and a tokenizer another
+/// test builds meanwhile would read as bytes the counting test's threads kept.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// Loads, encodes with and drops `CYCLES` tokenizers from `load` in turn on
-/// `THREADS` long-lived threads, and checks what the threads keep. It borrows
-/// the caller's [`ONE_AT_A_TIME`] guard: no test counts without the lock, and
-/// the guard still outlives everything the test made.
 fn leaves_nothing_behind(
     _one_at_a_time: &MutexGuard<'_, ()>,
     load: impl Fn() -> HuggingFaceTokenizer,
@@ -137,8 +107,6 @@ fn a_dropped_tokenizer_leaves_nothing_on_the_threads_that_encoded_with_it() {
     });
 }
 
-/// The file loader bounds the model it reads in place (no copy of it): the
-/// same holds for the tokenizer read from its `tokenizer.json`.
 #[test]
 fn a_dropped_tokenizer_read_from_a_file_leaves_nothing_on_the_threads_either() {
     let one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);

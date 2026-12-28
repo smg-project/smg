@@ -37,9 +37,15 @@ permissions:
   contents: read
 
 jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+
   benchmark:
     name: Policy Store (journal)
-    if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
     runs-on: ubuntu-latest
     env:
       # Both bench binaries of this job place every function on a 64-byte

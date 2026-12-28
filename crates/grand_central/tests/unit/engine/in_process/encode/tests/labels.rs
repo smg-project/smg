@@ -1,11 +1,3 @@
-//! Binding labels restrict the host's places before demands apply. If labels empty a required
-//! list, `binding-labels` sheds in prefill, decode, then encoder order. An encoder label shed
-//! names no side. With no items, only the pair needs a match.
-//!
-//! Decode numbers start at zero among the host's places that meet demand and any image
-//! requirement. Labels do not renumber them. At lookup, a decode excluded by labels gives
-//! the same `target-worker` miss as a number past the end.
-
 use std::collections::BTreeSet;
 
 use super::*;
@@ -14,7 +6,6 @@ const MODEL: &str = "model-a";
 
 const NONE_CARRIES: Option<&str> = Some("binding-labels");
 
-/// Only `model` requires `tier=gold`. Other models use the unrestricted binding.
 fn gold(model: &str) -> AppliedSpec {
     let preset = "round_robin";
     let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
@@ -52,7 +43,6 @@ fn carrying(spec: AppliedSpec, carries: [&[bool]; 3]) -> Host {
     host
 }
 
-/// One class lets every encoder hand off to every prefill.
 fn one_class(encoders: usize, prefills: usize) -> (Vec<EncoderFacts>, Vec<u32>) {
     (vec![of(1); encoders], vec![1; prefills])
 }
@@ -75,7 +65,6 @@ fn taken(host: &mut Host, keys: &[Identity<'_>]) -> [BTreeSet<usize>; 3] {
 
 type Refusal = Option<(ShedReason, &'static str, Option<PairSide>)>;
 
-/// Returns the refusal, if any, and the number of encoders left placed.
 fn refused(host: &Host, hint: Option<u32>, number: Option<u32>) -> (Refusal, usize) {
     let (decision, encoders) = decided(host, hint, number, false);
     let refusal = match &decision {
@@ -221,7 +210,6 @@ fn a_labelled_encode_requests_demand_is_judged_among_the_workers_that_carry_its_
     assert_eq!(refused(&host, None, None), (Some(wires), 0));
 }
 
-/// An empty decode list, a subset hint or a number without host places preempts the label shed.
 #[test]
 fn what_stands_ahead_of_an_encode_requests_labels_shed_reads_as_under_any_binding() {
     let none: &[bool] = &[false, false];
@@ -345,8 +333,6 @@ fn a_labelled_encode_requests_number_stands_behind_the_labels_shed_and_its_deman
         assert_eq!(numbered([some, some, none], number), encoders, "{number}");
     }
 
-    // With host places, if demand empties a pair side, the pass gets no decode number.
-    // Even an out-of-range number cannot preempt the demand failure.
     let theirs = (ShedReason::NoEndpoints, "encoders", None);
     for (model, lacking) in [(MODEL, 0), ("model-b", 0), (MODEL, 1), ("model-b", 1)] {
         let side = [PairSide::Prefill, PairSide::Decode][lacking];
@@ -365,22 +351,18 @@ fn a_labelled_encode_requests_number_stands_behind_the_labels_shed_and_its_deman
             let answer = refused(&host, None, number);
             assert_eq!(answer, (Some(wires), 0), "{model}, {side:?}: {number:?}");
         }
-        // If no encoder matches the runtime, the encoder failure takes precedence.
         host.says(2, |_| on(8));
         for number in [None, Some(0)] {
             let answer = refused(&host, None, number);
             assert_eq!(answer, (Some(theirs), 0), "{model}, {side:?}: {number:?}");
         }
         host.says(2, |_| on(7));
-        // Without host places the pass gets the number and declines it before the demand failure.
         host.places = [None, None];
         let declined = (ShedReason::PolicyDeclined, "target-worker", None);
         let answer = refused(&host, None, Some(0));
         assert_eq!(answer, (Some(declined), 0), "{model}, {side:?}: no places");
     }
 
-    // An empty pair list takes precedence over demand on the other side. With a number,
-    // the pass declines it unless the encoders fail first.
     for model in [MODEL, "model-b"] {
         let mut host = carrying(gold(model), [&[], &[true, true], &[true]]);
         host.says(1, |_| on(8));
@@ -403,7 +385,6 @@ fn a_labelled_encode_requests_number_stands_behind_the_labels_shed_and_its_deman
     }
 }
 
-/// Places created by filtering for demand cannot substitute for places lent by the host.
 #[test]
 fn a_labelled_encode_requests_number_beside_no_places_is_declined() {
     let all: &[bool] = &[true, true];

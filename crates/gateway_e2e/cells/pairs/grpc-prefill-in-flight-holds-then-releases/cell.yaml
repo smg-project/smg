@@ -1,0 +1,52 @@
+shows: Over gRPC, a pair that finds its prefill worker at a limit of one request in flight is held once in the spec's queue while that prefill runs, whatever the worker reports, and is placed when it ends.
+
+workers:
+  - name: p1
+    wire: grpc
+    role: prefill
+    # A prompt of 1,200 tokens prefills for six seconds.
+    args: [--engine, realistic, --prefill-engine, "true", --timing, linear, --prefill-tps, "200"]
+  - name: d1
+    wire: grpc
+    role: decode
+
+script:
+  # Until the load limit counts its worker: see the README (#11676).
+  - send: { as: prime, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - send: { as: ahead, open: true, prompt_tokens: 1200 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send: { as: held, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # Past the engine's one-second sweep of held requests, and ten load reports of the worker.
+  - wait: { ms: 1500 }
+  # The pair still takes the queue's one place, so this request finds it full.
+  - send: { as: refused }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 20000
+  # Until the held pair, the last of the three pairs served, is answered.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 3
+      within_ms: 20000
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - answers: { of: refused, status: 429, code: policy_hold_full }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1

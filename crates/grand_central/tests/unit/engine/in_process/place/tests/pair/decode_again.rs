@@ -1,6 +1,3 @@
-//! The cases of a pair's decode decided again on its placement
-//! ([`Placement::decode_again`]).
-
 use super::*;
 use crate::{
     engine::{
@@ -11,7 +8,6 @@ use crate::{
     tracking::lease::TransportClass,
 };
 
-/// A pair's request whose caller asks its decode again.
 fn later(pair: PairLists<'_>) -> PlaceRequest<'_> {
     PlaceRequest {
         decode_again: true,
@@ -19,8 +15,6 @@ fn later(pair: PairLists<'_>) -> PlaceRequest<'_> {
     }
 }
 
-/// The end of a side that was served, as its caller says it: the placement
-/// writes the side and the worker.
 const SERVED: Outcome = Outcome {
     side: Side::Single,
     served: WorkerId(0),
@@ -33,21 +27,14 @@ const SERVED: Outcome = Outcome {
     tokens_cached: 0,
 };
 
-/// One word a stage heard of a lease, as [`InOrder`] writes it.
 fn word(heard: &str, worker: WorkerId) -> (String, WorkerId) {
     (heard.to_owned(), worker)
 }
 
-/// The stock pair document with [`InOrder`] for both sides' pick, picking
-/// a pair's decode after its prefill, and what each picker heard.
 fn asked_again() -> (&'static InProcess, HeardBy) {
     paired_picking(false, DecodePick::AfterPrefill)
 }
 
-/// A decode call that takes no decode, answered. What its caller reads of
-/// the placement is read ahead of the call and behind it, and stands: its
-/// two workers, their ids, whether an event is owed, whether its decode
-/// stands chosen, and all the placement shows of the decision it holds.
 fn untaken(lists: &Lists, placement: &mut Placement<'_>, request: &PlaceRequest<'_>) -> Unplaced {
     let read = |placement: &Placement<'_>| {
         let ids = (placement.id(), placement.decode_id());
@@ -61,9 +48,8 @@ fn untaken(lists: &Lists, placement: &mut Placement<'_>, request: &PlaceRequest<
     answer.expect_err("no decode is taken")
 }
 
-/// A picker that names every worker the filters keep, in the list's order,
-/// and keeps what each issue and each release of a lease states, as its
-/// reader takes it from the lease: a size, or a side with its session.
+/// As the decode picker, `Stated` records issue and release for both sides. Omitting `healthy`
+/// lets an unready decode reach issue so the walk can reject it and expose its release data.
 #[derive(Debug)]
 struct Stated<T>(Arc<Mutex<Vec<(&'static str, T)>>>, fn(&Lease) -> T);
 
@@ -99,16 +85,6 @@ impl<T: fmt::Debug + Send> Picker for Stated<T> {
     }
 }
 
-/// A decode decided again is picked on the records of its own call: under
-/// a decode side that reads load, the decode that holds the fewest
-/// requests then, whatever the first decision named. The placement names
-/// it by its worker and by its id, and the prefill that was sent stays.
-///
-/// The classic router's sequential dispatch sends a pair's decode once the
-/// prefill's answer is on its request, to the decode worker its one
-/// selection named ahead of the prefill
-/// (`model_gateway/src/routers/grpc/sequential_pd.rs:948-957`): it picks no
-/// decode again.
 #[test]
 fn a_decode_decided_again_is_picked_on_the_records_of_its_own_call() {
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
@@ -119,8 +95,6 @@ fn a_decode_decided_again_is_picked_on_the_records_of_its_own_call() {
     let classes = lists.every();
     let request = later(lists.under(&classes, &Open));
     for first in [0, 1] {
-        // At the first call the other decode holds a request. Behind the
-        // prefill's send the two change places.
         let (named, other) = (&lists.decodes[first], &lists.decodes[1 - first]);
         other.increment_load();
         let mut placement = engine.place(&request).expect("a placement");
@@ -137,11 +111,6 @@ fn a_decode_decided_again_is_picked_on_the_records_of_its_own_call() {
     }
 }
 
-/// The decodes a second decision names are asked best first, and the first
-/// that can be sent to is taken: one that is not ready, or that its
-/// circuit breaker holds back, is passed over. The stages hear the side's
-/// issue at the call, on the decision's first decode, and its dispatch on
-/// the decode taken.
 #[test]
 fn a_decode_decided_again_passes_over_a_decode_that_cannot_be_sent_to() {
     for by_breaker in [false, true] {
@@ -184,12 +153,6 @@ fn a_decode_decided_again_passes_over_a_decode_that_cannot_be_sent_to() {
     }
 }
 
-/// A second decision none of whose decodes can be sent to answers that the
-/// request has no worker. The side the call issued is given up by name,
-/// once, and the placement stands as it stood: on the first decision's
-/// decode, still chosen. Each way on is then open to its caller: it asks
-/// again and a decode is taken, it sends the first decision's decode, or
-/// it says the prefill's end and lets the decode go.
 #[test]
 fn a_decode_call_none_of_whose_decodes_holds_gives_its_side_up_and_may_be_asked_again() {
     let (engine, heard) = asked_again();
@@ -197,8 +160,6 @@ fn a_decode_call_none_of_whose_decodes_holds_gives_its_side_up_and_may_be_asked_
     let classes = lists.every();
     let request = later(lists.under(&classes, &Open));
     let (prefill, lead, chosen) = (lists.prefill_id(0), lists.decode_id(0), lists.decode_id(1));
-    // A placement on the second decode, whose decode call found nobody to
-    // send to, and the words the stages heard of it from its first ask.
     let missed = || {
         let from = said(&heard).len();
         lists.decodes[0].set_status(WorkerStatus::NotReady);
@@ -221,7 +182,6 @@ fn a_decode_call_none_of_whose_decodes_holds_gives_its_side_up_and_may_be_asked_
         placement
     };
 
-    // Asked again, once a decode can be sent to: the call is not refused.
     let mut asked = missed();
     lists.decodes[0].set_status(WorkerStatus::Ready);
     let from = said(&heard).len();
@@ -234,7 +194,6 @@ fn a_decode_call_none_of_whose_decodes_holds_gives_its_side_up_and_may_be_asked_
     );
     drop(asked);
 
-    // The first decision's decode, sent: it is issued at its send.
     let mut sent = missed();
     lists.decodes[1].set_status(WorkerStatus::Ready);
     let from = said(&heard).len();
@@ -246,8 +205,6 @@ fn a_decode_call_none_of_whose_decodes_holds_gives_its_side_up_and_may_be_asked_
     );
     drop(sent);
 
-    // The prefill's end, said: the chosen decode leaves with it, and
-    // nothing is said of a decode that was booked nowhere.
     let mut ended = missed();
     let from = said(&heard).len();
     ended.ended(Side::Prefill, SERVED);
@@ -257,10 +214,6 @@ fn a_decode_call_none_of_whose_decodes_holds_gives_its_side_up_and_may_be_asked_
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A decode call that takes no decode puts back the size the pair's words
-/// state. The call issues its side under the size its own request states,
-/// and gives it up under that size. The first decision's decode, sent
-/// behind it, is issued under the first call's size again.
 #[test]
 fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_size_stated() {
     let sizes = Arc::new(Mutex::new(Vec::new()));
@@ -272,8 +225,6 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_size_stated() {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-    // A decode that is not ready stays a candidate of the decision. The
-    // decode side's picker hears every word of the pair's lease.
     for (name, profile) in &mut document.profiles {
         let healthy = FilterSpec::Name("healthy".to_owned());
         profile.filter.retain(|filter| *filter != healthy);
@@ -311,12 +262,6 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_size_stated() {
     );
 }
 
-/// A decode call that takes no decode puts back the session the decode
-/// side's words state, as it puts back their size. A request's own id is
-/// its routing value here, so the call issues its side under the session
-/// its own request states, and gives it up under that session. The first
-/// decision's decode, sent behind it, is issued under the first call's
-/// session again.
 #[test]
 fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
     let sessions = Arc::new(Mutex::new(Vec::new()));
@@ -338,8 +283,6 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
         sources: vec![rid],
         strip_lineage: false,
     });
-    // A decode that is not ready stays a candidate of the decision. The
-    // decode side's picker hears every word of the pair's lease.
     for (name, profile) in &mut document.profiles {
         let healthy = FilterSpec::Name("healthy".to_owned());
         profile.filter.retain(|filter| *filter != healthy);
@@ -356,7 +299,6 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
         request_id: Some(id),
         ..later(lists.under(&classes, &Open))
     };
-    // The decode side's words among the ones heard from `from` on.
     let of_the_decode = |from: usize| -> Vec<(&'static str, Session)> {
         let heard = sessions.lock();
         let decode = heard[from..]
@@ -366,8 +308,6 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
             .map(|&(word, (_, session))| (word, session))
             .collect()
     };
-    // The session a request's decode side states where its first
-    // decision's decode is sent with no decode call.
     let stated = |id: &'static str| {
         let from = sessions.lock().len();
         let mut placement = engine.place(&keyed(id)).expect("a placement");
@@ -397,26 +337,8 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
     );
 }
 
-/// What a decode call names of the key it read
-/// ([`Placement::decode_again_keyed`]), row by row. The document's one pair
-/// binding reads a request's key from the header `x-hid`, which its view
-/// does not list, and then from the request's own id:
-///
-/// - the first call's key: none;
-/// - another key that leaves in the clear: that key, as the very text of
-///   the request the call is handed;
-/// - a key where the first call read none: that key;
-/// - another key that does not leave in the clear, the header's: none.
-///
-/// [`Placement::decode_again`] is that call with the key dropped. On each
-/// row's order it answers as the keyed call does, and the placement names
-/// the same decode behind both: the one that holds the fewest requests at
-/// the call. Ahead of the prefill's send both are refused alike, and the
-/// placement stands.
 #[test]
 fn a_decode_call_names_its_key_row_by_row_and_places_as_the_call_that_names_none() {
-    /// The first call's id, the later call's id, and whether the later
-    /// call states the header.
     type Row = (Option<&'static str>, Option<&'static str>, bool);
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = 1;
@@ -434,17 +356,11 @@ fn a_decode_call_names_its_key_row_by_row_and_places_as_the_call_that_names_none
         strip_lineage: false,
     });
     let hid = [("x-hid", "h-2")];
-    // One row's order under an engine of its own, by the keyed call or by
-    // the other: the call's answer, with the key it named, and the places
-    // the placement names behind it. `sent` says the prefill's send ahead
-    // of the call: without it the call is out of turn.
     let order = |(first, again, by_header): Row, keyed: bool, sent: bool| {
         let engine = hosted(engine_of(&document));
         let lists = Lists::of(1, 2);
         let classes = lists.every();
         let (held, other) = (&lists.decodes[0], &lists.decodes[1]);
-        // At the first call the second decode holds a request. Behind the
-        // prefill's send the two change places.
         other.increment_load();
         let asked = PlaceRequest {
             request_id: first,
@@ -493,13 +409,6 @@ fn a_decode_call_names_its_key_row_by_row_and_places_as_the_call_that_names_none
     }
 }
 
-/// A route's rule that panics as a decode decided again asks it of a
-/// decode passes its panic to the call's caller, and the side the call
-/// issued is given up by name as the panic passes, once. The placement
-/// stands as it stood before the call, on the first decision's decode,
-/// still chosen. Asked again under a rule that holds, it takes a decode.
-/// Dropped behind the panic, it says its prefill's end and nothing of a
-/// decode that was booked nowhere.
 #[test]
 fn a_rule_that_panics_inside_a_decode_decided_again_loses_no_lease() {
     let (engine, heard) = asked_again();
@@ -515,8 +424,6 @@ fn a_rule_that_panics_inside_a_decode_decided_again_loses_no_lease() {
         ..later(lists.under(&classes, &Open))
     };
     let (prefill, decode) = (lists.prefill_id(0), lists.decode_id(0));
-    // A placement whose decode call met the rule's panic. What its caller
-    // reads of it is read ahead of the call and behind it, and stands.
     let met = || {
         let from = said(&heard).len();
         let mut placement = engine.place(&request).expect("a placement");
@@ -546,7 +453,6 @@ fn a_rule_that_panics_inside_a_decode_decided_again_loses_no_lease() {
         placement
     };
 
-    // Asked again under a rule that holds: the call is not refused.
     let mut asked = met();
     let from = said(&heard).len();
     assert_eq!(asked.decode_again(&request), Ok(()));
@@ -565,8 +471,6 @@ fn a_rule_that_panics_inside_a_decode_decided_again_loses_no_lease() {
     );
     drop(asked);
 
-    // Dropped behind the panic: the prefill's end as cancelled, and
-    // nothing of a decode that stands chosen.
     let dropped = met();
     let from = said(&heard).len();
     drop(dropped);
@@ -574,10 +478,6 @@ fn a_rule_that_panics_inside_a_decode_decided_again_loses_no_lease() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A decode's decision that panics does not reach the call's caller: the
-/// engine holds the panic, counts it and refuses the call. Nothing was
-/// issued for it, so the stages hear nothing, and the first decision's
-/// decode still stands chosen.
 #[test]
 fn a_decode_decision_that_panics_is_refused_and_leaves_the_first_decode_chosen() {
     let (engine, heard) = asked_again();
@@ -603,15 +503,6 @@ fn a_decode_decision_that_panics_is_refused_and_leaves_the_first_decode_chosen()
     );
 }
 
-/// A second decision that sheds is answered its shed by name: the reason,
-/// and the stage of the decode's own decision that left nobody. Nothing
-/// was issued for it, so the stages hear nothing. The first decision's
-/// decode still stands chosen, and its caller sends it ahead of the
-/// prefill's end.
-///
-/// The call refuses no request, so its shed counts nothing among the
-/// refusals on the engine's page. A request of its own that the same lists
-/// shed is refused, and counts.
 #[test]
 fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chosen() {
     let (engine, heard) = asked_again();
@@ -626,8 +517,6 @@ fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chos
         word("dispatched at 0", prefill),
     ];
 
-    // At the second call the caller's classes pair the prefill with no
-    // decode: the call reads the lists of its own request.
     let alone = PartnerClasses::number(1, [&[0_u32; 0][..]]);
     let again = later(lists.under(&alone, &Open));
     let answer = untaken(&lists, &mut placement, &again);
@@ -657,15 +546,12 @@ fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chos
         ]
     );
 
-    // A request that the same lists shed is refused, and counts once: its
-    // prefill has no partner, which the pair's own stage says.
     let refused = engine.place(&again).map(|_| ());
     assert!(matches!(refused, Err(Unplaced::Shed { .. })), "{refused:?}");
     let shed = r#"smg_policy_sheds_total{reason="no-endpoints",name="partnered"} 1"#;
     assert_eq!(shed_rows(engine), [shed]);
 }
 
-/// A ready prefill at `url`, built as [`Lists::of`] builds its own.
 fn prefill_at(url: &str) -> Arc<dyn Worker> {
     let worker = <BasicWorkerBuilder>::from_spec(WorkerSpec {
         worker_type: WorkerType::Prefill,
@@ -677,9 +563,6 @@ fn prefill_at(url: &str) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// The lists of `first` as their caller holds them at a later call, over
-/// other `prefills`: each list published anew, the decodes the objects
-/// they were.
 fn relisted(first: &Lists, prefills: Vec<Arc<dyn Worker>>) -> Lists {
     let prefills: Arc<[Arc<dyn Worker>]> = prefills.into();
     let decodes = Arc::clone(&first.decodes);
@@ -691,14 +574,10 @@ fn relisted(first: &Lists, prefills: Vec<Arc<dyn Worker>>) -> Lists {
     }
 }
 
-/// The lists of `first`, whose one prefill was registered again at its
-/// address: another worker object stands there.
 fn registered_again(first: &Lists) -> Lists {
     relisted(first, vec![prefill_at(first.prefills[0].url())])
 }
 
-/// Whether `answer` is the shed of a decode call whose held prefill left
-/// its list: no endpoint, under `prefill-gone`, of the prefill side.
 fn prefill_gone(answer: Unplaced) -> bool {
     matches!(
         answer,
@@ -711,17 +590,6 @@ fn prefill_gone(answer: Unplaced) -> bool {
     )
 }
 
-/// A decode call is held to the worker object its pair's first pick placed
-/// the prefill on. A prefill registered again at its address is another
-/// object there, with pairing facts of its own: here its class pairs it
-/// with the other decode, and in a second run with the same decode. The
-/// call takes no worker either way. It is shed under `prefill-gone`, of
-/// the prefill side, and no stage hears a word of it. The placement stands
-/// on the first decision's decode, still chosen, and its send books it.
-///
-/// The classic router picks no decode again: its sequential dispatch
-/// sends the decode its one selection named ahead of the prefill
-/// (`model_gateway/src/routers/grpc/sequential_pd.rs:948-957`).
 #[test]
 fn a_decode_call_behind_a_prefill_registered_again_takes_no_worker() {
     for partner in [1_u32, 0] {
@@ -738,9 +606,6 @@ fn a_decode_call_behind_a_prefill_registered_again_takes_no_worker() {
             word("dispatched at 0", prefill),
         ];
 
-        // The prefill is registered again behind its send. The caller's
-        // list holds another object at its address, and its classes pair
-        // that one with the decode `partner`.
         let again = registered_again(&lists);
         assert_eq!(again.prefill_id(0), prefill, "one address, one id");
         let classes = PartnerClasses::number(2, [&[partner][..]]);
@@ -759,9 +624,6 @@ fn a_decode_call_behind_a_prefill_registered_again_takes_no_worker() {
     }
 }
 
-/// The held prefill is its object, wherever its list holds it. A list that
-/// grew ahead of the prefill lends the same object a place later, and the
-/// call picks among its decodes as before.
 #[test]
 fn a_decode_call_finds_its_prefills_object_at_another_place() {
     let (engine, _) = asked_again();
@@ -773,7 +635,6 @@ fn a_decode_call_finds_its_prefills_object_at_another_place() {
     placement.sent(Side::Prefill);
     lists.decodes[0].set_status(WorkerStatus::NotReady);
 
-    // One more prefill was registered ahead of the pair's own.
     let ahead = prefill_at("grpc://prefill-ahead:9000");
     let grown = relisted(&lists, vec![ahead, Arc::clone(&lists.prefills[0])]);
     let both = grown.every();
@@ -782,9 +643,6 @@ fn a_decode_call_finds_its_prefills_object_at_another_place() {
     assert_eq!(lists.places(&placement), (0, 1));
 }
 
-/// A prefill that left its list is named by the decode's own decision, as
-/// before: no worker stands under its id, and the call is shed under
-/// `prefill-gone`, of the prefill side.
 #[test]
 fn a_decode_call_behind_a_prefill_that_left_its_list_names_it_gone() {
     let (engine, _) = asked_again();
@@ -800,13 +658,6 @@ fn a_decode_call_behind_a_prefill_that_left_its_list_names_it_gone() {
     assert!(prefill_gone(answer), "{answer:?}");
 }
 
-/// A list that holds an id twice names no id's place, and the decode's
-/// decision then reads the held prefill at the first row that carries its
-/// id. The call's test reads that row too. Here another prefill is listed
-/// twice. Beside it, a prefill registered again is another object under
-/// the held id, and the call is shed as over any other list. Behind it,
-/// the placement's own object is the row, and the call picks among its
-/// decodes.
 #[test]
 fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_reads() {
     let (engine, _) = asked_again();
@@ -820,6 +671,7 @@ fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_r
 
     let other = prefill_at("grpc://prefill-other:9000");
     let again = prefill_at(lists.prefills[0].url());
+    // Duplicating an unrelated ID disables unique-ID indexing for the whole list.
     let doubled = relisted(&lists, vec![again, Arc::clone(&other), Arc::clone(&other)]);
     let all = doubled.every();
     let call = later(doubled.under(&all, &Open));
@@ -834,11 +686,37 @@ fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_r
     assert_eq!(lists.places(&placement), (0, 1));
 }
 
-/// Every decode call of a placement is held alike: the call that answers
-/// the key it read, a call over an encode request's three lists, and the
-/// call of the pair's decode side behind a split. The call's turn is read
-/// first: ahead of its prefill's send it is refused by the turn's name,
-/// over such a list as over any.
+#[test]
+fn a_decode_call_sheds_when_a_replacement_takes_the_held_prefills_slot_while_the_original_moves() {
+    let (engine, _) = asked_again();
+    let lists = Lists::of(2, 3);
+    let initial = PartnerClasses::number(3, [&[][..], &[0u32, 1][..]]);
+    let request = later(lists.under(&initial, &Open));
+    let mut placement = engine.place(&request).expect("a placement");
+    assert_eq!(lists.places(&placement), (1, 0));
+    placement.sent(Side::Prefill);
+
+    let original = Arc::clone(&lists.prefills[1]);
+    let replacement = prefill_at(original.url());
+    assert!(!Arc::ptr_eq(&original, &replacement));
+    // `[P0, P0']` puts `P0` at slot 0 and its replacement at held slot 1 with disjoint partners.
+    let shifted = relisted(
+        &lists,
+        vec![Arc::clone(&original), Arc::clone(&replacement)],
+    );
+    let disjoint = PartnerClasses::number(3, [&[0u32][..], &[2u32][..]]);
+    let call = later(shifted.under(&disjoint, &Open));
+    let answer = untaken(&lists, &mut placement, &call);
+    assert!(prefill_gone(answer), "{answer:?}");
+
+    lists.decodes[0].set_status(WorkerStatus::NotReady);
+    let ahead = relisted(&lists, vec![replacement, original]);
+    let mirror = PartnerClasses::number(3, [&[2u32][..], &[0u32, 1][..]]);
+    let call = later(ahead.under(&mirror, &Open));
+    assert_eq!(placement.decode_again(&call), Ok(()));
+    assert_eq!(lists.places(&placement), (1, 1));
+}
+
 #[test]
 fn every_decode_call_of_a_placement_is_held_to_its_prefills_object() {
     let (engine, _) = asked_again();
@@ -867,6 +745,7 @@ fn every_decode_call_of_a_placement_is_held_to_its_prefills_object() {
         encoders_held: &[],
         facts: &[],
         prefill_classes: &[],
+        prepared_input: false,
     };
     let encode = PlaceRequest {
         decode_again: true,
@@ -887,14 +766,6 @@ fn every_decode_call_of_a_placement_is_held_to_its_prefills_object() {
     assert!(prefill_gone(answer), "the decode side's call: {answer:?}");
 }
 
-/// A decode call out of turn is refused by name, with no decision made and
-/// nothing said: ahead of the prefill's send, behind a call that took a
-/// decode, behind that decode's end beside a prefill still owed, behind the
-/// end of both sides, behind the send of the first decision's decode, and
-/// behind a prefill's end said with the decode still chosen. The placement
-/// says its decode stands chosen ([`Placement::decode_chosen`]) ahead of
-/// the first of them alone, where the call waits for the prefill's send: a
-/// host that asks it first makes none of the others.
 #[test]
 fn a_decode_call_out_of_turn_is_refused_by_name_and_says_nothing() {
     let (engine, heard) = asked_again();
@@ -935,17 +806,6 @@ fn a_decode_call_out_of_turn_is_refused_by_name_and_says_nothing() {
     refused(&mut ended, DecodeRefused::NoLease);
 }
 
-/// The order a caller keeps behind a decode its call took: the call, then
-/// the prefill's end when the prefill answers, then the decode's send at
-/// its own later instant, then the decode's end. The stages hear each word
-/// at its call: the decode's issue at the decode call, the prefill's end
-/// ahead of the decode's dispatch, and the decode's end on the decode
-/// taken.
-///
-/// A placement dropped between its prefill's send and its decode call
-/// says the prefill's end as cancelled, and nothing of a decode that was
-/// never issued. Dropped behind a decode call it gives the issued decode
-/// up as well.
 #[test]
 fn the_stages_hear_a_decode_decided_again_at_its_call_its_send_and_its_end() {
     let (engine, heard) = asked_again();
@@ -977,8 +837,6 @@ fn the_stages_hear_a_decode_decided_again_at_its_call_its_send_and_its_end() {
     ]);
     assert_eq!(said(&heard), expected);
 
-    // The first decode stops being ready behind the prefill's send, so
-    // the call takes the second.
     let mut placement = engine.place(&request).expect("a placement");
     placement.sent(Side::Prefill);
     lists.decodes[0].set_status(WorkerStatus::NotReady);
@@ -1007,12 +865,6 @@ fn the_stages_hear_a_decode_decided_again_at_its_call_its_send_and_its_end() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A decode that never stood chosen takes no decode call: a pair whose
-/// first call asked no decode again, a pair under a document that picks
-/// both sides at once, and a single request, placed under a lease or under
-/// none. Each is refused as not chosen, and the decode the first decision
-/// booked is sent as it stands. The placement says of each that its decode
-/// does not stand chosen, so a host that asks it first makes no such call.
 #[test]
 fn a_decode_that_never_stood_chosen_takes_no_decode_call() {
     let not_chosen = Unplaced::Refused(DecisionRefused::Decode(DecodeRefused::NotChosen));
@@ -1068,10 +920,6 @@ fn a_decode_that_never_stood_chosen_takes_no_decode_call() {
     }
 }
 
-/// The workers a second request states as tried are read by its decision:
-/// its soft filter keeps the pick to the decodes the request has not tried
-/// while one is left. With nothing stated the decode the first decision
-/// named leads again.
 #[test]
 fn a_decode_decided_again_reads_what_its_request_tried() {
     for tries in [false, true] {
@@ -1093,9 +941,6 @@ fn a_decode_decided_again_reads_what_its_request_tried() {
     }
 }
 
-/// An encode request's three lists are its pair's two for a decode decided
-/// again: the call reads the decode list among them, as the engine's decode
-/// entry does, and takes the first of its decodes that can be sent to.
 #[test]
 fn a_decode_decided_again_over_an_encode_requests_lists_reads_its_pairs_decodes() {
     let (engine, _) = asked_again();
@@ -1115,6 +960,7 @@ fn a_decode_decided_again_over_an_encode_requests_lists_reads_its_pairs_decodes(
         encoders_held: &[],
         facts: &[],
         prefill_classes: &[],
+        prepared_input: false,
     };
     let again = PlaceRequest {
         decode_again: true,
@@ -1124,9 +970,6 @@ fn a_decode_decided_again_over_an_encode_requests_lists_reads_its_pairs_decodes(
     assert_eq!(lists.places(&placement), (0, 1));
 }
 
-/// A caller that says the prefill's end with the decode still chosen lets
-/// the decode go with it: the send of that decode behind the end is out of
-/// order, and a debug build stops on it by the order's name.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "sent behind the end of both its sides")]
@@ -1141,10 +984,6 @@ fn a_chosen_decode_sent_behind_its_prefills_end_stops_a_debug_build() {
     placement.sent(Side::Decode);
 }
 
-/// A decode's send said a second time says nothing, as its guard says a
-/// word once. Behind the end of both sides it stops no debug build where
-/// the pair's decode was booked with its prefill: no chosen decode was lost
-/// there.
 #[test]
 fn a_decode_send_said_again_behind_both_ends_of_a_pair_booked_whole_says_nothing() {
     for (pick, asks) in [
@@ -1171,9 +1010,7 @@ fn a_decode_send_said_again_behind_both_ends_of_a_pair_booked_whole_says_nothing
     }
 }
 
-/// A caller of `place` states no worker id of its own, at a decode call as
-/// at its first call: a decode list whose records name its workers
-/// otherwise is told so in a debug build, at the decode the call reads.
+/// Callers must leave worker IDs to `place` on both calls.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "the decode stands at the target's position")]
@@ -1195,13 +1032,6 @@ fn a_decode_list_that_states_worker_ids_is_told_at_its_decode_call_in_a_debug_bu
     let _ = placement.decode_again(&again);
 }
 
-/// A decode decided again keeps its prompt for the decode the request is
-/// sent to. Where the route's rule refuses the decode the first decision
-/// chose, the walk takes a later decode. Over the lists without the decode
-/// first chosen, the prompt's next requests go to the decode it was sent
-/// to, ahead of one that was sent less of it. A rule that panics where the
-/// decode's decision asks it passes its panic to the call's caller, and
-/// the placement stands on the decode first chosen.
 #[test]
 fn a_prompt_whose_decode_was_decided_past_a_refused_decode_goes_to_it_again() {
     let mut document = PolicySpec::pair_presets("cache_aware", "cache_aware").expect("presets");
@@ -1225,7 +1055,6 @@ fn a_prompt_whose_decode_was_decided_past_a_refused_decode_goes_to_it_again() {
     let mut placement = engine.place(&first).expect("a placement");
     let chosen = lists.places(&placement);
     placement.sent(Side::Prefill);
-    // The rule refuses the decode the first decision chose.
     let refused = lists.decodes[chosen.1].url().to_owned();
     let rule = |worker: &dyn Worker| worker.url() != refused;
     let again = PlaceRequest {
@@ -1241,9 +1070,7 @@ fn a_prompt_whose_decode_was_decided_past_a_refused_decode_goes_to_it_again() {
     placement.ended(Side::Prefill, SERVED);
     placement.ended(Side::Decode, SERVED);
     drop(placement);
-    // The decode first chosen keeps the entry its first decision wrote, so
-    // the lists go on without it: among their decodes a read of the record
-    // names the one sent most of the prompt.
+    // Exclude the first choice because it retains the entry from the initial decision.
     let sent = Arc::clone(&lists.decodes[to.1]);
     let stays = |decode: &&Arc<dyn Worker>| decode.url() != refused;
     let decodes: Arc<[Arc<dyn Worker>]> = lists.decodes.iter().filter(stays).cloned().collect();
@@ -1254,7 +1081,6 @@ fn a_prompt_whose_decode_was_decided_past_a_refused_decode_goes_to_it_again() {
     };
     let partners = rest.every();
     let two = rest.under(&partners, &Open);
-    // The other decode is sent the prompt's leading three quarters.
     let other = |worker: &dyn Worker| worker.url() != sent.url();
     let leading = PlaceRequest {
         prompt: Prompt {
@@ -1265,7 +1091,6 @@ fn a_prompt_whose_decode_was_decided_past_a_refused_decode_goes_to_it_again() {
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(two))
     };
     drop(engine.place(&leading).expect("a placement"));
-    // The prompt goes back to the decode it was sent to.
     let stated = PlaceRequest {
         prompt,
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(two))
@@ -1276,8 +1101,6 @@ fn a_prompt_whose_decode_was_decided_past_a_refused_decode_goes_to_it_again() {
     let to = (0, usize::from(!Arc::ptr_eq(&rest.decodes[0], &sent)));
     assert_eq!(went, [to; 16], "the decode the prompt was sent to");
 
-    // A rule that panics at its first question alone, inside the decode's
-    // decision: asked again, it would admit.
     let mut placement = engine.place(&first).expect("a placement");
     let stood = lists.places(&placement);
     placement.sent(Side::Prefill);

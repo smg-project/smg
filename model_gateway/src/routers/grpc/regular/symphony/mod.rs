@@ -17,22 +17,15 @@ use crate::routers::grpc::utils::StreamFailure;
 /// rendering a tool input on the Messages surface.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum SymphonyError {
-    /// A parser name the flags or a worker's labels set is none the gateway reads with, or binds
-    /// the other name wrongly (a startup or registration failure).
     #[error("{0}")]
     Name(String),
-    /// The names ask for the model's response template and the model has none that compiles.
     #[error("{0}")]
     Template(String),
-    /// The table cannot constrain what the request asks (a 400).
     #[error("{0}")]
     Constraint(String),
-    /// The output could not be read: the stop decoder or the engine refused it.
     #[error("{0}")]
     Read(String),
-    /// The output was read, and a `tool_use` block's `input` cannot carry the arguments the model
-    /// wrote (JSON that no input value holds; the Messages fold names the call): the output's own
-    /// doing, not the gateway's, so it is logged as a warning under its own code.
+    /// The output's own doing, not the gateway's, so it is logged as a warning under its own code.
     #[error("{0}")]
     InputRefused(String),
 }

@@ -8,16 +8,11 @@ use futures::StreamExt;
 
 use super::*;
 
-/// A source of `ranks` ranks whose records are set by the test, each set
-/// told to the stream's signal as the servicer's writes are.
 struct Ranks {
     count: AtomicUsize,
     records: Mutex<Vec<Option<common::EngineLoad>>>,
     signal: LoadSignal,
-    /// Records read, sent or not: what the stream's reads cost.
     reads: AtomicUsize,
-    /// When rank 0's engine went silent: its record's `engine_silence_ms`
-    /// grows with the clock from there, with no write.
     silent_since: Mutex<Option<Instant>>,
 }
 
@@ -44,14 +39,11 @@ impl Ranks {
         })
     }
 
-    /// Rank `rank`'s record is `record` now, and the signal says so.
     fn set(&self, rank: usize, record: Option<common::EngineLoad>) {
         self.set_quietly(rank, record);
         self.signal.bump();
     }
 
-    /// Rank `rank`'s record is `record` now, with no write told: a figure
-    /// that moved with time alone.
     fn set_quietly(&self, rank: usize, record: Option<common::EngineLoad>) {
         self.records.lock().unwrap_or_else(PoisonError::into_inner)[rank] = record;
     }
@@ -60,7 +52,6 @@ impl Ranks {
         self.reads.load(Ordering::Relaxed)
     }
 
-    /// The records-only stream over these ranks at `cadence`.
     fn stream(self: &Arc<Self>, cadence: Cadence) -> BoxStream<common::KvEventBatch> {
         load_records(
             Arc::clone(self) as Arc<dyn RankedLoads>,
@@ -71,8 +62,10 @@ impl Ranks {
 }
 
 impl RankedLoads for Ranks {
-    fn rank_count(&self) -> usize {
-        self.count.load(Ordering::Relaxed)
+    fn rank_ids(&self, ranks: &mut Vec<i32>) {
+        ranks.extend(crate::load_report::rank_ids(
+            self.count.load(Ordering::Relaxed),
+        ));
     }
 
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
@@ -96,8 +89,6 @@ impl RankedLoads for Ranks {
     }
 }
 
-/// The cadence of the tests written against the 100 ms tick, scaled down:
-/// a read at most every 10 ms, the tick's old period.
 fn cadence() -> Cadence {
     Cadence {
         min_gap: Duration::from_millis(10),
@@ -107,7 +98,6 @@ fn cadence() -> Cadence {
     }
 }
 
-/// A rank at rest: no throughput in its window, no engine silence.
 fn idle(running: u32) -> common::EngineLoad {
     common::EngineLoad {
         gen_throughput: 0.0,
@@ -123,7 +113,6 @@ async fn read(stream: &mut BoxStream<common::KvEventBatch>) -> common::KvEventBa
         .expect("a batch")
 }
 
-/// Reads until `within` passes: what the stream sent in that window.
 async fn read_for(
     stream: &mut BoxStream<common::KvEventBatch>,
     within: Duration,
@@ -152,8 +141,6 @@ async fn every_rank_reports_at_once_then_on_change_and_heartbeat() {
     ]);
     let mut stream = ranks.stream(cadence());
 
-    // The first tick: one batch per rank, numbered 0, load_only, with the
-    // telemetry, samples counted per stream.
     let mut first = Vec::new();
     for _ in 0..3 {
         first.push(read(&mut stream).await);
@@ -179,8 +166,6 @@ async fn every_rank_reports_at_once_then_on_change_and_heartbeat() {
         );
     }
 
-    // One rank moves: only its record goes out before the heartbeat
-    // (time is paused: the windows below are exact).
     ranks.set(1, Some(record(2, 5)));
     let change = read(&mut stream).await;
     assert_eq!(rank_of(&change), 1);
@@ -188,10 +173,6 @@ async fn every_rank_reports_at_once_then_on_change_and_heartbeat() {
     let quiet = read_for(&mut stream, Duration::from_millis(40)).await;
     assert!(quiet.is_empty(), "nothing else changed: {quiet:?}");
 
-    // Nothing changes: every rank heartbeats at the interval on its own
-    // clock (ranks 0 and 2 at 100 and 200 ms after their first record,
-    // rank 1 at 110 and 210 ms, after its change), then, after two
-    // unchanged heartbeats, at the backoff (300 ms later).
     let beats = read_for(&mut stream, Duration::from_millis(210)).await;
     let mut per_rank = [0_usize; 3];
     for beat in &beats {
@@ -220,7 +201,6 @@ async fn a_rank_without_a_record_is_skipped_and_the_count_may_grow() {
     let quiet = read_for(&mut stream, Duration::from_millis(40)).await;
     assert!(quiet.is_empty(), "rank 1 has nothing to report: {quiet:?}");
 
-    // The engine of rank 1 comes up: its record joins at the next tick.
     ranks.set(1, Some(record(0, 0)));
     let joined = read(&mut stream).await;
     assert_eq!(rank_of(&joined), 1);
@@ -277,8 +257,6 @@ fn the_default_cadence_is_the_relays() {
     assert_eq!(cadence.heartbeat_backoff, DEFAULT_HEARTBEAT_BACKOFF);
 }
 
-/// The production cadence: a read at most every 20 ms, a throughput re-read
-/// every 100 ms, heartbeats at 1 s backing off to 5 s.
 fn production() -> Cadence {
     Cadence::default()
 }
@@ -289,8 +267,6 @@ async fn a_change_goes_out_when_it_is_written_not_at_a_tick() {
     let mut stream = ranks.stream(production());
     read(&mut stream).await;
     read(&mut stream).await;
-    // Idle for a while, then rank 1 moves at an instant no tick of 100 ms
-    // would have read at (time is paused: instants are exact).
     let quiet = read_for(&mut stream, Duration::from_millis(437)).await;
     assert!(quiet.is_empty(), "nothing moved: {quiet:?}");
     let written_at = Instant::now();
@@ -311,8 +287,6 @@ async fn a_burst_of_writes_is_one_read_per_gap_and_its_last_figures_go_out() {
     let mut stream = ranks.stream(production());
     read(&mut stream).await;
     let reads_before = ranks.reads();
-    // A busy rank: a write every millisecond for 100 ms (a token per
-    // request per step, many requests), each moving the record.
     let writer = {
         let ranks = Arc::clone(&ranks);
         #[expect(
@@ -365,8 +339,6 @@ async fn an_idle_rank_heartbeats_on_the_same_cadence_and_is_read_only_then() {
     let start = Instant::now();
     read(&mut stream).await;
     let reads_before = ranks.reads();
-    // Nothing writes for a minute: heartbeats at 1 s and 2 s, then every
-    // 5 s after two unchanged ones, each read at the instant it is due.
     let mut beats = Vec::new();
     while start.elapsed() < Duration::from_secs(60) {
         let beat = read(&mut stream).await;
@@ -389,7 +361,6 @@ async fn an_idle_rank_heartbeats_on_the_same_cadence_and_is_read_only_then() {
 #[tokio::test(start_paused = true)]
 async fn a_growing_engine_silence_goes_out_at_each_whole_second_with_no_write() {
     let ranks = Ranks::new(vec![Some(idle(1))]);
-    // Heartbeats far off, so what goes out is the silence alone.
     let cadence = Cadence {
         heartbeat_interval: Duration::from_secs(30),
         heartbeat_backoff: Duration::from_secs(30),
@@ -399,8 +370,6 @@ async fn a_growing_engine_silence_goes_out_at_each_whole_second_with_no_write() 
     read(&mut stream).await;
     let quiet = read_for(&mut stream, Duration::from_millis(500)).await;
     assert!(quiet.is_empty(), "nothing moved: {quiet:?}");
-    // A request went in and the engine said nothing since: the dispatch is a
-    // write, the silence that follows is time alone.
     let silent_from = Instant::now();
     *ranks
         .silent_since
@@ -437,8 +406,6 @@ async fn a_growing_engine_silence_goes_out_at_each_whole_second_with_no_write() 
 
 #[tokio::test(start_paused = true)]
 async fn a_throughput_in_its_window_is_read_again_every_load_tick() {
-    // A rank that just streamed: its generation throughput decays as the
-    // window slides, with no write.
     let ranks = Ranks::new(vec![Some(record(0, 0))]);
     let mut stream = ranks.stream(production());
     read(&mut stream).await;
@@ -456,8 +423,6 @@ async fn a_throughput_in_its_window_is_read_again_every_load_tick() {
         400.0
     );
     assert_eq!(start.elapsed(), production().load_tick, "read at the tick");
-    // Once the window is empty, the rank is at rest: its next read is its
-    // heartbeat, a second after its last record.
     ranks.set_quietly(0, Some(idle(0)));
     let emptied = read(&mut stream).await;
     assert_eq!(emptied.load.as_ref().expect("a record").gen_throughput, 0.0);
@@ -472,4 +437,361 @@ async fn a_throughput_in_its_window_is_read_again_every_load_tick() {
         1,
         "nothing in motion: the heartbeat is the only read"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_records_include_queue_wait_in_age_ms() {
+    let mut r0 = record(1, 0);
+    r0.age_ms = 10;
+    let mut r1 = record(2, 0);
+    r1.age_ms = 25;
+    let ranks = Ranks::new(vec![Some(r0), Some(r1)]);
+    let mut stream = ranks.stream(cadence());
+
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    assert_eq!(first.load.as_ref().expect("rank 0 load").age_ms, 10);
+
+    tokio::time::advance(Duration::from_millis(150)).await;
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    assert_eq!(
+        second.load.as_ref().expect("rank 1 load").age_ms,
+        175,
+        "queued rank 1 record must include 150ms queue wait"
+    );
+}
+
+#[tokio::test]
+async fn buffered_rank_age_excludes_earlier_rank_read_time() {
+    struct SlowRank0;
+    impl RankedLoads for SlowRank0 {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.extend_from_slice(&[0, 1]);
+        }
+
+        fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+            if rank == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let mut load = record(u32::try_from(rank).ok()? + 1, 0);
+            load.age_ms = if rank == 0 { 10 } else { 25 };
+            Some(load)
+        }
+    }
+
+    let mut stream = load_records(Arc::new(SlowRank0), None, cadence());
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = first.load.as_ref().expect("rank 0 load").age_ms;
+    assert!(
+        (10..50).contains(&first_age),
+        "rank 0 age should stay near 10ms (got {first_age})"
+    );
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let age_ms = second.load.as_ref().expect("rank 1 load").age_ms;
+    assert!(
+        age_ms < 75,
+        "rank 1 age_ms must not include rank 0's 100ms read delay (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn first_record_includes_post_measurement_delay_in_age_ms() {
+    struct SlowRank1;
+    impl RankedLoads for SlowRank1 {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.extend_from_slice(&[0, 1]);
+        }
+
+        fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+            if rank == 1 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            let mut load = record(u32::try_from(rank).ok()? + 1, 0);
+            load.age_ms = if rank == 0 { 10 } else { 25 };
+            Some(load)
+        }
+    }
+
+    let mut stream = load_records(Arc::new(SlowRank1), None, cadence());
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let age_ms = first.load.as_ref().expect("rank 0 load").age_ms;
+    assert!(
+        age_ms >= 110,
+        "rank 0 first record must include delay after its measurement (got {age_ms})"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn record_construction_delay_after_measurement_is_included_in_age_ms() {
+    struct MeasuredEarlier;
+    impl RankedLoads for MeasuredEarlier {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.extend_from_slice(&[0, 1, 2]);
+        }
+
+        fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+            let mut load = record(u32::try_from(rank).ok()?, 0);
+            load.age_ms = match rank {
+                0 => 10,
+                1 => 25,
+                _ => 0,
+            };
+            Some(load)
+        }
+
+        fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
+            let measured_at = (rank != 2).then(|| Instant::now() - Duration::from_millis(120));
+            self.rank_record(rank).map(|record| LoadSample {
+                record,
+                sampled_at: None,
+                measured_at,
+            })
+        }
+    }
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let mut stream = load_records(Arc::new(MeasuredEarlier), None, cadence());
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    assert_eq!(
+        first.load.as_ref().expect("rank 0 load").age_ms,
+        130,
+        "first record must include 120ms construction delay after measurement"
+    );
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    assert_eq!(
+        second.load.as_ref().expect("rank 1 load").age_ms,
+        195,
+        "buffered record must include 120ms construction delay plus 50ms queue wait"
+    );
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let placeholder = read(&mut stream).await;
+    assert_eq!(placeholder.dp_rank, Some(2));
+    assert_eq!(
+        placeholder
+            .load
+            .as_ref()
+            .expect("rank 2 placeholder")
+            .age_ms,
+        0,
+        "unreported placeholder without measured_at stays at age_ms=0"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tonic_encode_body_flushes_one_load_batch_per_frame_under_backpressure() {
+    use std::{future::poll_fn, pin::Pin};
+
+    use bytes::{Buf as _, Bytes};
+    use prost::Message as _;
+    use tonic::{
+        codec::{EncodeBody, EncodeBuf, Encoder, SingleMessageCompressionOverride},
+        codegen::Body as _,
+    };
+
+    struct BatchEncoder;
+    impl Encoder for BatchEncoder {
+        type Item = common::KvEventBatch;
+        type Error = Status;
+
+        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+            item.encode(dst)
+                .map_err(|err| Status::internal(err.to_string()))
+        }
+    }
+
+    fn decode_frame(mut frame: Bytes) -> Vec<common::KvEventBatch> {
+        let mut batches = Vec::new();
+        while frame.has_remaining() {
+            assert_eq!(frame.get_u8(), 0);
+            let len = usize::try_from(frame.get_u32()).expect("len fits usize");
+            batches.push(common::KvEventBatch::decode(frame.split_to(len)).expect("valid batch"));
+        }
+        batches
+    }
+
+    let mut r0 = record(1, 0);
+    r0.age_ms = 10;
+    let mut r1 = record(2, 0);
+    r1.age_ms = 25;
+    let ranks = Ranks::new(vec![Some(r0), Some(r1)]);
+    let mut body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
+        Box::pin(EncodeBody::new_server(
+            BatchEncoder,
+            ranks.stream(cadence()),
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        ));
+
+    let first_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
+        .await
+        .expect("stream open")
+        .expect("first frame")
+        .into_data()
+        .expect("data frame");
+    let first = decode_frame(first_frame);
+    assert_eq!(
+        first.len(),
+        1,
+        "tonic must flush rank 0 without pre-encoding queued rank 1 into the same buffer"
+    );
+    assert_eq!(first[0].dp_rank, Some(0));
+    assert_eq!(first[0].load.as_ref().expect("rank 0 load").age_ms, 10);
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let second_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
+        .await
+        .expect("stream open")
+        .expect("second frame")
+        .into_data()
+        .expect("data frame");
+    let second = decode_frame(second_frame);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].dp_rank, Some(1));
+    assert_eq!(
+        second[0].load.as_ref().expect("rank 1 load").age_ms,
+        225,
+        "rank 1 must be stamped lazily after the 200ms transport backpressure wait"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_engine_disconnect_ends_load_stream_immediately_without_heartbeats() {
+    use std::sync::atomic::AtomicBool;
+
+    use tonic::Code;
+
+    struct LiveRanks {
+        inner: Arc<Ranks>,
+        alive: AtomicBool,
+        closed_tx: watch::Sender<bool>,
+    }
+
+    impl RankedLoads for LiveRanks {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            self.inner.rank_ids(ranks);
+        }
+
+        fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+            self.alive
+                .load(Ordering::Acquire)
+                .then(|| self.inner.rank_record(rank))
+                .flatten()
+        }
+
+        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+            Some(self.closed_tx.subscribe())
+        }
+    }
+
+    let (closed_tx, _) = watch::channel(false);
+    let source = Arc::new(LiveRanks {
+        inner: Ranks::new(vec![Some(idle(1)), Some(idle(2))]),
+        alive: AtomicBool::new(true),
+        closed_tx,
+    });
+    let mut queued = load_records(
+        Arc::clone(&source) as Arc<dyn RankedLoads>,
+        Some(source.inner.signal.clone()),
+        production(),
+    );
+    let first = read(&mut queued).await;
+    assert_eq!(rank_of(&first), 0);
+
+    let (parked_tx, _) = watch::channel(false);
+    let parked_source = Arc::new(LiveRanks {
+        inner: Ranks::new(vec![Some(idle(3))]),
+        alive: AtomicBool::new(true),
+        closed_tx: parked_tx,
+    });
+    let mut parked = load_records(
+        Arc::clone(&parked_source) as Arc<dyn RankedLoads>,
+        Some(parked_source.inner.signal.clone()),
+        production(),
+    );
+    let _ = read(&mut parked).await;
+
+    source.alive.store(false, Ordering::Release);
+    source.closed_tx.send_replace(true);
+    let queued_err = queued
+        .next()
+        .await
+        .expect("error item")
+        .expect_err("buffered rank 1 must be discarded on terminal disconnect");
+    assert_eq!(queued_err.code(), Code::Unavailable);
+    assert_eq!(queued_err.message(), "engine is not alive");
+    assert!(queued.next().await.is_none());
+
+    let (min_gap_tx, _) = watch::channel(false);
+    let min_gap_source = Arc::new(LiveRanks {
+        inner: Ranks::new(vec![Some(idle(4))]),
+        alive: AtomicBool::new(true),
+        closed_tx: min_gap_tx,
+    });
+    let mut min_gap_parked = load_records(
+        Arc::clone(&min_gap_source) as Arc<dyn RankedLoads>,
+        Some(min_gap_source.inner.signal.clone()),
+        production(),
+    );
+    let _ = read(&mut min_gap_parked).await;
+    {
+        let min_gap_next = min_gap_parked.next();
+        tokio::pin!(min_gap_next);
+        assert!(
+            futures::poll!(min_gap_next.as_mut()).is_pending(),
+            "stream must yield once before entering min_gap wait"
+        );
+        assert!(
+            futures::poll!(min_gap_next.as_mut()).is_pending(),
+            "stream must enter its min_gap wait before disconnect"
+        );
+        let dead_at = Instant::now();
+        min_gap_source.alive.store(false, Ordering::Release);
+        min_gap_source.closed_tx.send_replace(true);
+        let err = tokio::time::timeout(Duration::from_secs(1), min_gap_next)
+            .await
+            .expect("min_gap stream resolves immediately")
+            .expect("error item")
+            .expect_err("min_gap stream ends with Unavailable");
+        assert_eq!(err.code(), Code::Unavailable);
+        assert_eq!(err.message(), "engine is not alive");
+        assert_eq!(dead_at.elapsed(), Duration::ZERO);
+    }
+    assert!(min_gap_parked.next().await.is_none());
+
+    tokio::time::advance(production().min_gap).await;
+    {
+        let parked_next = parked.next();
+        tokio::pin!(parked_next);
+        assert!(
+            futures::poll!(parked_next.as_mut()).is_pending(),
+            "parked stream must yield once before entering its wait"
+        );
+        assert!(
+            futures::poll!(parked_next.as_mut()).is_pending(),
+            "parked stream must enter its wait before disconnect"
+        );
+        let dead_at = Instant::now();
+        parked_source.alive.store(false, Ordering::Release);
+        parked_source.closed_tx.send_replace(true);
+        let parked_err = tokio::time::timeout(Duration::from_secs(1), parked_next)
+            .await
+            .expect("parked stream resolves immediately")
+            .expect("error item")
+            .expect_err("parked stream ends with Unavailable");
+        assert_eq!(parked_err.code(), Code::Unavailable);
+        assert_eq!(parked_err.message(), "engine is not alive");
+        assert_eq!(dead_at.elapsed(), Duration::ZERO);
+    }
+    assert!(parked.next().await.is_none());
 }

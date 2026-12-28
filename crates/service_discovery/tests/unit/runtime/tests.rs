@@ -87,8 +87,6 @@ fn without_roles_kubernetes_checks_settings_that_apply_to_any_roles() {
 #[cfg(any(feature = "consul", feature = "file", feature = "slurm"))]
 #[test]
 fn file_slurm_and_consul_need_worker_roles() {
-    // One call a provider, not a table: a build with one of the three
-    // would loop over a single row.
     fn needs_roles(config: &DiscoveryConfig, expected: &str) {
         let result = RuntimeDiscoveryConfig::from_config(config, None);
         assert!(
@@ -129,9 +127,6 @@ fn without_roles_slurm_checks_job_names_before_resolving_settings() {
     );
 }
 
-/// Every Kubernetes setting reaches the runtime, the KV annotation names
-/// included: those once flowed through only one of two hand-written
-/// conversions.
 #[cfg(feature = "kubernetes")]
 #[test]
 fn kubernetes_settings_reach_the_runtime() {
@@ -264,8 +259,6 @@ fn consul_settings_reach_the_runtime() {
     assert_eq!(runtime.check_interval.as_secs(), 10);
 }
 
-/// What a build says of settings for a provider it does not hold: the
-/// provider's name and the feature that builds it.
 #[cfg(not(all(
     feature = "consul",
     feature = "file",

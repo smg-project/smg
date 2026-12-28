@@ -1,7 +1,5 @@
 use super::*;
 
-/// Deterministic replica id `00…00NN` so tie-break tests are reproducible
-/// (higher `n` => higher `ReplicaId`).
 fn replica(n: u8) -> ReplicaId {
     ReplicaId::from_string(&format!("00000000-0000-0000-0000-0000000000{n:02x}")).unwrap()
 }
@@ -35,9 +33,6 @@ fn allows_only_strictly_newer_versions() {
 
 #[test]
 fn same_timestamp_higher_replica_is_a_newer_winner() {
-    // The replica tie-break: at equal timestamps LWW orders by replica_id,
-    // so a same-timestamp, higher-replica write is a newer winner and must
-    // be sent — a timestamp-only watermark would wrongly drop it.
     let wm = CrdtWatermark::from_ops(&[op_r("k", 5, 1)]);
     assert!(!wm.allows(&op_r("k", 5, 1)), "same op-id already acked");
     assert!(

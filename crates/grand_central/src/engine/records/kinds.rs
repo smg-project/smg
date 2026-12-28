@@ -1,34 +1,23 @@
-//! Workers registered alike share the facts used to check hard demands. Grouping the fixed
-//! records once per list lets [`Kinds::meeting`] judge each represented kind once.
-
 use super::HeldPlaces;
 use crate::engine::demands::{DemandFacts, Demands, UnmetDemand};
 
 /// One bit per kind. Lists with more kinds fall back to judging individual rows.
 const MOST: usize = u64::BITS as usize;
 
-/// The row's vision bit and the demand facts supplied alongside it.
 pub(super) type Stated = (bool, DemandFacts);
 
-/// Workers with equal [`Stated`] values form one kind, numbered by first appearance.
 #[derive(Debug)]
 pub(super) struct Kinds {
     stated: Box<[Stated]>,
-    /// Each row's kind, by its place in the list.
     of_row: Box<[u8]>,
-    /// The places of each kind's rows, ascending, one kind behind another.
     places: Box<[u32]>,
-    /// Where each kind's places end in `places`.
     ends: Box<[u32]>,
     keys: Box<[u64]>,
 }
 
 impl Kinds {
-    /// `stated_at` supplies each place's fixed facts. Called once per kind, `key_of` must
-    /// match the rotation key a pass computes over those rows in the supplied order.
-    ///
-    /// Empty and single-kind lists return `None` without allocating. Lists with more than
-    /// `MOST` kinds also return `None`.
+    /// `key_of` must match the rotation key a pass computes over those rows in the supplied order.
+    /// Empty, single-kind and over-`MOST`-kind lists return `None`.
     pub(super) fn of(
         rows: usize,
         stated_at: impl Fn(usize) -> Stated,
@@ -89,12 +78,9 @@ impl Kinds {
         Some(kinds)
     }
 
-    /// Append matching places to `kept`. Order and failure must agree with the row walk in
-    /// [`PoolRecords::meeting`](super::PoolRecords::meeting). Return the last in [`UnmetDemand`]
-    /// order among the first failures of the kinds judged, or `None` if none failed.
-    ///
-    /// With `among`, preserve its order, skip unknown places and judge a kind only at its
-    /// first valid occurrence. Otherwise use list order and judge every kind.
+    /// Order and failure must agree with the row walk in
+    /// [`PoolRecords::meeting`](super::PoolRecords::meeting); returns the last in [`UnmetDemand`]
+    /// order among first failures.
     pub(super) fn meeting(
         &self,
         demands: Demands,
@@ -135,9 +121,6 @@ impl Kinds {
         unmet
     }
 
-    /// As [`Self::meeting`] over the whole list. A sole matching kind lends its slice without
-    /// allocation, copies or writes. For several matches the caller owns a buffer sized for
-    /// the list. If no kind matches, the places are `None`.
     pub(super) fn held_to(
         &self,
         demands: Demands,
@@ -156,7 +139,6 @@ impl Kinds {
         (unmet, Some(HeldPlaces::Own(kept)))
     }
 
-    /// The bit for each matching kind and the failure from [`Self::meeting`] over all kinds.
     #[inline(always)]
     fn judged(&self, demands: Demands) -> (u64, Option<UnmetDemand>) {
         let mut meet = 0u64;
@@ -177,10 +159,8 @@ impl Kinds {
         kept.extend(met.map(|(place, _)| place));
     }
 
-    /// Return the cached rotation key only for all rows of exactly one kind in list order.
-    /// A slice lent by [`Self::held_to`] needs no element comparison. Other slices must match
-    /// in full, even when their lengths agree. Look up the key at rotation time to keep it
-    /// out of demand checks that do not need it.
+    /// Returns the key only for all rows of exactly one kind in list order; other slices must match
+    /// in full even when their lengths agree.
     #[inline]
     pub(super) fn key_at(&self, places: &[u32]) -> Option<u64> {
         let kind = usize::from(*self.of_row.get(*places.first()? as usize)?);
@@ -191,7 +171,6 @@ impl Kinds {
         self.keys.get(kind).copied()
     }
 
-    /// An unknown kind yields an empty slice.
     fn places_of(&self, kind: usize) -> &[u32] {
         let before = kind.checked_sub(1).and_then(|before| self.ends.get(before));
         let start = before.copied().unwrap_or(0) as usize;

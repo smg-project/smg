@@ -1,12 +1,5 @@
 //! On sequential PD requests, prefill, gateway relay and decode must sum to `smg_pd_ttft_seconds`.
-//! Each worker's delay belongs to its own phase. Parallel dispatch sends both sides together,
-//! so decode covers the whole TTFT and there are no separate prefill or relay observations.
-//!
-//! Route TTFT and generation start at prefill dispatch. A stamped request records one wait from
-//! entry to that dispatch, with the route's TTFT labels for a stream or generation labels for a
-//! collected answer, which has no first token to time.
-//!
-//! `render_after` keeps the request on the thread with the local Prometheus recorder.
+//! Parallel dispatch sends both sides together, so decode covers the whole TTFT.
 
 use std::{sync::Arc, time::Duration};
 
@@ -28,7 +21,6 @@ use smg_test_harness as common;
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
 
 const MODEL: &str = "pd-ttft-phases-test-model";
-/// Tokens every mock answers with; ids 1..=3 are in the mock tokenizer's vocabulary.
 const OUTPUT_TOKENS: u32 = 3;
 const PREFILL_DELAY: Duration = Duration::from_millis(200);
 const DECODE_DELAY: Duration = Duration::from_millis(400);
@@ -40,13 +32,10 @@ const SLACK: Duration = Duration::from_millis(250);
 const ENTRY_LEAD: Duration = Duration::from_millis(100);
 const DISPATCH_WAIT: &str = "smg_router_dispatch_wait_seconds";
 
-/// `holding` waits before returning the stream. `eager` returns it at once and waits inside it.
-/// Both delays belong to the worker's phase.
 async fn start_mock_engine(engine: HeldHeadersEngine) -> u16 {
     serve_engine(engine.into_server()).await
 }
 
-/// The canned worker waits once before sending its tokens.
 async fn start_mock_grpc_worker(delay: Duration) -> u16 {
     serve_canned_worker(Canned {
         model: MODEL,
@@ -56,7 +45,6 @@ async fn start_mock_grpc_worker(delay: Duration) -> u16 {
     .await
 }
 
-/// The registered runtime selects sequential or parallel dispatch.
 async fn build_pd_router(
     prefill_port: u16,
     decode_port: u16,
@@ -144,7 +132,6 @@ async fn one_streaming_request(router: &dyn RouterTrait, route: Route) -> String
     streaming_request(router, route, None).await
 }
 
-/// As at the edge, scope any entry stamp to the handler. The connection reads the body outside it.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -155,6 +142,7 @@ async fn streaming_request(
     entered: Option<RequestStarted>,
 ) -> String {
     let handler = route_streaming(router, route);
+    // As at the edge, the stamp covers the handler only; the body is read outside it.
     let response = match entered {
         Some(entered) => entered.scope(handler).await,
         None => handler.await,
@@ -173,7 +161,6 @@ async fn streaming_request(
     body
 }
 
-/// Each `data:` line except the terminator must contain one JSON chunk.
 #[expect(
     clippy::expect_used,
     reason = "test helper - a chunk that is not JSON fails the test"
@@ -208,7 +195,6 @@ fn sample(rendered: &str, family: &str, field: &str, runtime: &str) -> Option<f6
     metrics_capture::sample(rendered, family, field, &[runtime.as_str()])
 }
 
-/// The four PD TTFT families of one request, in seconds.
 struct Phases {
     prefill: Option<f64>,
     relay: Option<f64>,
@@ -239,7 +225,6 @@ impl Phases {
         }
     }
 
-    /// Share of the TTFT the prefill and relay families alone explain, in percent.
     fn explained_without_decode(&self) -> f64 {
         let (Some(ttft), Some(prefill)) = (self.ttft, self.prefill) else {
             return 0.0;
@@ -266,7 +251,6 @@ fn count_labels<'a>(rendered: &'a str, family: &str, endpoint: &str) -> Option<&
         .and_then(|rest| rest.split('}').next())
 }
 
-/// Returns the stamped request's dispatch wait in seconds.
 #[expect(
     clippy::panic,
     reason = "test helper - panicking on failure is intentional"
@@ -376,7 +360,6 @@ fn a_held_header_decode_side_stays_in_the_decode_phase() {
         (ttft - (prefill + relay + decode)).abs() < 1e-6,
         "ttft {ttft} != prefill {prefill} + relay {relay} + decode {decode}"
     );
-    // Without an entry stamp, the route has a TTFT but no starting point for dispatch wait.
     let labels = ["endpoint=\"chat\""];
     assert_eq!(
         metrics_capture::sample(&rendered, "smg_router_ttft_seconds", "count", &labels),
@@ -415,7 +398,6 @@ fn parallel_dispatch_reports_the_decode_phase_as_the_whole_ttft() {
     assert_dispatch_wait(&rendered, Route::Chat.endpoint());
 }
 
-/// Starting at the stream would miss prefill and, with held decode headers, the RPC wait too.
 #[expect(
     clippy::panic,
     reason = "test helper - panicking on failure is intentional"
@@ -521,8 +503,6 @@ fn the_completions_route_anchors_at_the_prefill_dispatch_under_held_headers() {
     route_anchors_at_the_prefill_dispatch(Route::Completions, true);
 }
 
-/// The sequential path drains prefill before reading the generation anchor. Starting the clock
-/// there would lose prefill, while extending dispatch wait to decode would count prefill twice.
 #[test]
 fn a_collected_chat_answer_anchors_its_generation_at_the_prefill_dispatch() {
     let mut since_entry = Duration::ZERO;

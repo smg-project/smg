@@ -1,13 +1,5 @@
-//! One runtime field covers both sides of a pair and, only for keyed items, the encoders. A later
-//! decode checks only its own list.
-//! If all checked lists lack facts, send the original demand. Otherwise every list must supply the
-//! same controller number for the held workers. A mismatch or missing number skips the ask without
-//! an unavailable cause.
-
 use super::*;
 
-/// Supply [`held_host`] triples for `sides` prefills, then `sides` decodes, then encoders. The
-/// lists use the host's runtime numbers.
 pub(super) fn held_pair(
     engine: InProcess,
     peer: &Peer,
@@ -44,7 +36,6 @@ fn held(to: u32) -> Demands {
     }
 }
 
-/// Use a one-byte `id` and the host's runtime number for `to`.
 pub(super) fn pair_held<'a>(id: &'a str, lists: PairLists<'a>, to: u32) -> PlaceRequest<'a> {
     PlaceRequest {
         demands: held(to),
@@ -52,7 +43,6 @@ pub(super) fn pair_held<'a>(id: &'a str, lists: PairLists<'a>, to: u32) -> Place
     }
 }
 
-/// As for [`pair_held`], use a one-byte `id` and the host's runtime number.
 fn encode_held<'a>(
     id: &'a str,
     lists: EncodeLists<'a>,
@@ -172,8 +162,6 @@ async fn a_held_pair_its_controller_reads_by_no_one_number_is_not_asked() {
     assert_eq!(demanded(sent), TOLD);
 }
 
-/// Both workers must match the host's runtime demand. Dispatch keeps the chosen target's original
-/// index. If none match, release the whole answer and place locally under the same demand.
 #[tokio::test(start_paused = true)]
 async fn a_pairs_target_off_the_requests_hold_on_either_side_is_passed_over() {
     let mut peer = Peer::speaking(3, 3);
@@ -214,7 +202,6 @@ async fn a_pairs_target_off_the_requests_hold_on_either_side_is_passed_over() {
     assert_eq!((sent.lease_id, sent.target_index), (LEASE, 2));
 }
 
-/// A mismatched encoder invalidates even a pair that satisfies the hold.
 #[tokio::test(start_paused = true)]
 async fn an_encode_requests_encoder_off_its_hold_holds_for_nothing() {
     let mut peer = Peer::speaking(3, 3);
@@ -250,7 +237,6 @@ async fn an_encode_requests_encoder_off_its_hold_holds_for_nothing() {
     assert!(Arc::ptr_eq(&encoders[0], pair.encoder(0).1));
 }
 
-/// Use the first matching decode in the answer, even when the prefill list omits facts.
 #[tokio::test(start_paused = true)]
 async fn a_held_pairs_decode_call_states_its_number_and_holds_its_answer_to_it() {
     let mut peer = Peer::speaking(2, 3);

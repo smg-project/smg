@@ -1,15 +1,5 @@
-//! The engine's own per-request media limits, advertised by the workers as
-//! the `mm_item_limits` label and held to by the router's media pipeline.
-//!
-//! An engine's front end refuses a prompt above its per-request media limits
-//! (vLLM's `--limit-mm-per-prompt`, SGLang's `--limit-mm-data-per-request`)
-//! but never sees the precomputed inputs the router sends, so the router holds
-//! a request to them itself: the effective per-modality limit is the router's
-//! own (`--mm-per-request-image-limit`, else `SMG_*_MAX_COUNT`, else the model
-//! spec's), never above the smallest limit the model's workers advertise. The
-//! check runs in preparation, before any fetch and before worker selection, so
-//! a model whose workers advertise different limits gets the smallest and a
-//! request never depends on which worker is picked.
+//! The engine's front end refuses prompts above its media limits but never sees the router's
+//! precomputed inputs, so the router enforces the smallest limit a model's workers advertise.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -19,22 +9,16 @@ use smg_worker::identity::basic::{RuntimeType, Worker};
 use super::{capability::media_facts, plan::MediaPlan};
 use crate::routers::common::snapshot::WorkerRegistry;
 
-/// Worker label carrying the engine's per-request media limits as
-/// `<modality>=<count>` pairs (`image=8,video=2`): vLLM's
-/// `GetServerInfo.mm_item_limits`, the `mm_item_limits` key of SGLang's and
-/// TokenSpeed's `server_args`.
+/// vLLM's `GetServerInfo.mm_item_limits`, the `mm_item_limits` key of SGLang's and TokenSpeed's
+/// `server_args`, as `image=8,video=2` pairs.
 const MM_ITEM_LIMITS_LABEL: &str = "mm_item_limits";
 
-/// The smallest limit a model's workers advertise for one modality, and the
-/// runtime of the worker that set it (which names the engine's knob).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EngineItemLimit {
     pub(crate) limit: usize,
     pub(crate) runtime: RuntimeType,
 }
 
-/// Parse one worker's label; a pair that is not `<modality>=<positive count>`
-/// of a modality the pipeline counts is skipped.
 fn parse_item_limits(label: &str) -> HashMap<Modality, usize> {
     label
         .split(',')
@@ -52,7 +36,6 @@ fn parse_item_limits(label: &str) -> HashMap<Modality, usize> {
         .collect()
 }
 
-/// The limits `worker` advertises; empty without the label.
 fn worker_item_limits(worker: &dyn Worker) -> HashMap<Modality, usize> {
     worker
         .metadata()
@@ -63,10 +46,7 @@ fn worker_item_limits(worker: &dyn Worker) -> HashMap<Modality, usize> {
         .unwrap_or_default()
 }
 
-/// Per modality, the smallest limit any registered worker of `model_id`
-/// advertises (healthy or not: a health flap must not move a model's limit
-/// request to request). Empty when none advertises one. The model's
-/// membership snapshot keeps the answer ([`media_facts`]).
+/// Health is ignored so a health flap does not move a model's limit request to request.
 pub(crate) fn engine_item_limits(
     registry: &WorkerRegistry,
     model_id: &str,
@@ -74,7 +54,6 @@ pub(crate) fn engine_item_limits(
     media_facts(registry, model_id, |facts| facts.item_limits.clone())
 }
 
-/// The rule of [`engine_item_limits`] over the members of one snapshot.
 pub(super) fn item_limits_over(workers: &[Arc<dyn Worker>]) -> HashMap<Modality, EngineItemLimit> {
     let mut limits: HashMap<Modality, EngineItemLimit> = HashMap::new();
     for worker in workers {
@@ -94,16 +73,11 @@ pub(super) fn item_limits_over(workers: &[Arc<dyn Worker>]) -> HashMap<Modality,
     limits
 }
 
-/// What set a modality's effective per-request item limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ItemLimitSource {
-    /// The smallest limit the model's workers advertise for their engine.
     Engine(RuntimeType),
-    /// The router's `--mm-per-request-image-limit`.
     Flag,
-    /// `SMG_<MODALITY>_MAX_COUNT` in the router's environment.
     Env,
-    /// The model spec's declared limit.
     Spec,
 }
 
@@ -125,19 +99,14 @@ impl ItemLimitSource {
     }
 }
 
-/// A modality's effective per-request item limit and what set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ItemLimit {
     pub(super) limit: usize,
     pub(super) source: ItemLimitSource,
 }
 
-/// The per-request item limit of every modality the spec declares: the
-/// router's own limit (the flag's override, else the `SMG_*_MAX_COUNT`
-/// environment override, else the spec's), never above the smallest limit the
-/// model's workers advertise for their engine. The engine sizes its encoder
-/// budget by its limit and its own server refuses above it, so the router must
-/// not send it more.
+/// The engine sizes its encoder budget by its limit and its own server refuses above it, so the
+/// router must not send it more.
 pub(super) fn effective_item_limits(
     spec_limits: &HashMap<Modality, usize>,
     engine_limits: &HashMap<Modality, EngineItemLimit>,
@@ -173,7 +142,6 @@ pub(super) fn effective_item_limits(
         .collect()
 }
 
-/// The effective numbers alone, for the spec's own validation of the plan.
 pub(super) fn limit_numbers(limits: &HashMap<Modality, ItemLimit>) -> HashMap<Modality, usize> {
     limits
         .iter()
@@ -181,9 +149,6 @@ pub(super) fn limit_numbers(limits: &HashMap<Modality, ItemLimit>) -> HashMap<Mo
         .collect()
 }
 
-/// Refuse a plan carrying more items of a modality than its limit allows,
-/// naming the count, the limit and what set it; a modality without a limit
-/// here is left to the spec's own validation.
 pub(super) fn check_item_counts(
     plan: &MediaPlan,
     limits: &HashMap<Modality, ItemLimit>,

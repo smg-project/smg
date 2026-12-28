@@ -1,0 +1,17 @@
+# A round-robin profile with a sessions rule: a key follows its pin while
+# the pinned worker is on the gateway's list.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  sticky: {}
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky

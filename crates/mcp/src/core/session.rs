@@ -1,11 +1,3 @@
-//! MCP Tool Session — bundles all MCP execution state for a single request.
-//!
-//! Instead of threading `orchestrator`, `request_ctx`, `mcp_servers`,
-//! and `mcp_tools` through every function, callers create one `McpToolSession` and
-//! pass `&session` everywhere. When an MCP parameter changes (e.g. `mcp_servers`
-//! representation), only this struct and its constructor need updating — not every
-//! router function signature.
-
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
@@ -32,88 +24,57 @@ use crate::{
 /// Default user-facing label for MCP servers when no explicit label is provided.
 pub const DEFAULT_SERVER_LABEL: &str = "mcp";
 
-/// Named pair of `(label, server_key)` for a connected MCP server.
-///
-/// Replaces the opaque `(String, String)` tuple that was threaded through
-/// ~20 call sites, improving readability and preventing field-swap bugs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerBinding {
-    /// User-facing label (e.g. the `server_label` from the request).
     pub label: String,
-    /// Internal key used to look up the server in the orchestrator.
     pub server_key: String,
-    /// Optional per-server tool allowlist.
-    ///
-    /// When `Some`, only the listed tool names are exposed for this server.
-    /// When `None`, all tools from the server are exposed.
+    /// `None` allows all tools for this binding. Otherwise, a tool or its alias target must
+    /// match a name in the list after trimming list entries and dropping empty ones.
     pub allowed_tools: Option<Vec<String>>,
-    /// Why the request cannot read the server's tools; `None` when it can.
-    /// The connect sets its listing's failure; a session sets `Server not
-    /// found` for a listed binding whose key the pool holds no more when the
-    /// session is built.
+    /// Listing failure at connect, or `Server not found` if a listed binding's pool key is
+    /// gone at session creation. `None` means no listing error.
     pub list_error: Option<String>,
-    /// The pool key a dynamic server was connected with; `None` for a
-    /// configured server. A tool call of the binding on the key's own
-    /// address uses the connection pooled under that key and no other.
+    /// The dynamic connection's key, or `None` for configured servers. Calls on this binding
+    /// targeting the key's address may use only the connection pooled under that key.
     pub pool_key: Option<PoolKey>,
 }
 
 #[derive(Debug, Clone)]
 struct ExposedToolBinding {
-    // INVARIANT:
-    // - server_key: execution/runtime key used to invoke the tool.
-    // - associated_server_key: classification/authorization key for alias mapping and privacy checks.
-    // For alias entries these intentionally diverge. Privacy/classification logic MUST use
-    // associated_server_key and MUST NOT reuse server_key.
+    // Aliases separate execution (`server_key`) from classification, authorization and
+    // privacy checks, which must use `associated_server_key`, not `server_key`.
     server_key: String,
     associated_server_key: String,
     server_label: String,
-    /// The binding the tool is attributed to, by its place in the session's
-    /// bindings: the label is its label, a call takes its pool key.
     binding_index: Option<usize>,
     resolved_tool_name: String,
-    /// The alias target the session listed the tool with; `None` for a
-    /// server's own tool. A call runs an entry that still holds it.
+    /// Target at listing time, or `None` for a server's own tool.
     alias_target: Option<QualifiedToolName>,
     is_builtin_routed: bool,
     approval_mode: ApprovalMode,
 }
 
-/// Bundles all MCP execution state for a single request.
-///
-/// Created once per request, then passed by reference to every function
-/// that needs MCP infrastructure. This eliminates repeated parameter
-/// threading of `orchestrator`, `request_ctx`, `mcp_servers`,
-/// and `mcp_tools`.
+/// The MCP servers and tools one request may use, and the names the model sees them under.
 pub struct McpToolSession<'a> {
     orchestrator: &'a McpOrchestrator,
     request_id: String,
     tenant_ctx: TenantContext,
     forwarded_headers: HashMap<String, String>,
-    /// All MCP servers in this session (including builtin).
     all_mcp_servers: Vec<McpServerBinding>,
-    /// Non-builtin MCP servers only — used for `mcp_list_tools` output.
     mcp_servers: Vec<McpServerBinding>,
     mcp_tools: Vec<ToolEntry>,
     exposed_name_map: HashMap<String, ExposedToolBinding>,
     exposed_name_by_qualified: HashMap<QualifiedToolName, String>,
-    /// Internal server keys for this request snapshot.
     internal_server_keys: HashSet<String>,
-    /// Builtin-routed server keys for this request snapshot.
     builtin_server_keys: HashSet<String>,
-    /// Internal, non-builtin server labels for this request snapshot.
     internal_non_builtin_server_labels: HashSet<String>,
 }
 
-/// A binding with its allowlist as a set (`None` for an open binding), built
-/// once per pass over the session's tools.
 type LabelledAllowlist<'b> = (&'b McpServerBinding, Option<HashSet<&'b str>>);
 
 impl<'a> McpToolSession<'a> {
-    /// Create a new session by performing the setup every path currently repeats:
-    /// 1. Create request context with default tenant and policy-only approval
-    /// 2. List tools for the selected servers
-    /// 3. Apply per-server allowed_tools filtering from bindings
+    /// Uses the default tenant and policy-only approval, with each server's tools filtered by its
+    /// bindings' allowlists.
     pub fn new(
         orchestrator: &'a McpOrchestrator,
         mcp_servers: Vec<McpServerBinding>,
@@ -122,8 +83,7 @@ impl<'a> McpToolSession<'a> {
         Self::new_with_headers(orchestrator, mcp_servers, request_id, HashMap::new())
     }
 
-    /// Create a new session with forwarded request headers preserved in the
-    /// request context for downstream execution paths.
+    /// Like [`Self::new`], preserving forwarded headers in the execution context.
     pub fn new_with_headers(
         orchestrator: &'a McpOrchestrator,
         mut mcp_servers: Vec<McpServerBinding>,
@@ -135,10 +95,7 @@ impl<'a> McpToolSession<'a> {
         let server_keys: Vec<String> = mcp_servers.iter().map(|b| b.server_key.clone()).collect();
         let (mut mcp_tools, listed_by) =
             Self::collect_visible_mcp_tools(orchestrator, &mcp_servers, &server_keys);
-        // A request's own server whose key the pool holds no more: its calls
-        // find no server, and its listing says so, where it read as a listing
-        // of no tools. Asked after the tools are read: a connection that
-        // leaves between the two is told as well.
+        // Check after reading tools to catch keys lost during setup.
         for binding in &mut mcp_servers {
             if binding.list_error.is_none()
                 && binding
@@ -153,9 +110,6 @@ impl<'a> McpToolSession<'a> {
             }
         }
 
-        // The model's view of a server is the union of its bindings' allowlists
-        // (a server bound under several labels lists each label's own set,
-        // `list_tools_for_binding`); a binding without one leaves the server open.
         let mut open_server_keys: HashSet<&str> = HashSet::new();
         let mut allowed_tools_by_server_key: HashMap<&str, HashSet<&str>> = HashMap::new();
         for b in &mcp_servers {
@@ -179,9 +133,6 @@ impl<'a> McpToolSession<'a> {
                 }
             });
         }
-        // The orchestrator is asked about the bound servers by name: a walk of
-        // its server map takes one lock round and one allocation per shard,
-        // and the shards grow with the host's cores.
         let internal_server_keys: HashSet<String> = mcp_servers
             .iter()
             .filter(|binding| orchestrator.is_internal_server(&binding.server_key))
@@ -192,10 +143,8 @@ impl<'a> McpToolSession<'a> {
             .filter(|binding| orchestrator.is_builtin_server(&binding.server_key))
             .map(|binding| binding.server_key.clone())
             .collect();
-        // A builtin binding names a tool of a builtin server, and a tool of
-        // this session is a tool of a bound server, an alias by its target:
-        // only an alias whose target's server is not bound can match without
-        // a builtin server among the bindings.
+        // Without a bound built-in server, only an alias targeting an unbound server
+        // can match a built-in tool.
         let may_route_builtin = !builtin_server_keys.is_empty()
             || mcp_tools.iter().any(|entry| {
                 entry.alias_target.as_ref().is_some_and(|alias| {
@@ -223,7 +172,6 @@ impl<'a> McpToolSession<'a> {
             })
             .map(|binding| binding.label.clone())
             .collect();
-        // Filter out servers configured with builtin_type from the visible list.
         let visible_mcp_servers: Vec<McpServerBinding> = mcp_servers
             .iter()
             .filter(|b| !builtin_server_keys.contains(&b.server_key))
@@ -246,8 +194,6 @@ impl<'a> McpToolSession<'a> {
         }
     }
 
-    // --- Accessors ---
-
     pub fn orchestrator(&self) -> &McpOrchestrator {
         self.orchestrator
     }
@@ -256,7 +202,7 @@ impl<'a> McpToolSession<'a> {
         &self.request_id
     }
 
-    /// Returns only non-builtin MCP servers
+    /// Non-builtin bindings for `mcp_list_tools` output.
     pub fn mcp_servers(&self) -> &[McpServerBinding] {
         &self.mcp_servers
     }
@@ -275,18 +221,12 @@ impl<'a> McpToolSession<'a> {
         self.exposed_name_map.contains_key(tool_name)
     }
 
-    /// Returns the session's qualified-name -> exposed-name mapping.
-    ///
-    /// Router adapters should use this with response bridge builders.
+    /// Maps each tool's qualified name to the name the model sees; pass it to response bridges.
     pub fn exposed_name_by_qualified(&self) -> &HashMap<QualifiedToolName, String> {
         &self.exposed_name_by_qualified
     }
 
-    // --- Delegation methods ---
-
-    /// Execute multiple tools concurrently using this session's exposed-name mapping.
-    ///
-    /// Uses `buffered()` to cap in-flight requests while preserving input ordering.
+    /// Like [`Self::execute_tool_results`], reporting a call that needs approval as an error.
     pub async fn execute_tools(&self, inputs: Vec<ToolExecutionInput>) -> Vec<ToolExecutionOutput> {
         self.execute_tool_results(inputs)
             .await
@@ -295,7 +235,7 @@ impl<'a> McpToolSession<'a> {
             .collect()
     }
 
-    /// Execute multiple tools concurrently while preserving pending approval state.
+    /// Runs up to eight calls concurrently, preserving input order and pending approvals.
     pub async fn execute_tool_results(
         &self,
         inputs: Vec<ToolExecutionInput>,
@@ -308,7 +248,7 @@ impl<'a> McpToolSession<'a> {
             .await
     }
 
-    /// Execute a single tool using this session's exposed-name mapping.
+    /// Runs one tool by its exposed name, reporting a call that needs approval as an error.
     pub async fn execute_tool(&self, input: ToolExecutionInput) -> ToolExecutionOutput {
         self.execute_tool_result(input).await.into_output()
     }
@@ -317,20 +257,16 @@ impl<'a> McpToolSession<'a> {
     pub async fn execute_tool_result(&self, input: ToolExecutionInput) -> ToolExecutionResult {
         let invoked_name = input.tool_name.clone();
         let exposed = self.exposed_name_map.get(&invoked_name);
-        // A session calls what it listed: the entry read here is the one the
-        // call runs, and an entry whose alias target is not the listed one is
-        // not this session's tool. A tool that a binding with a pool key
-        // listed runs the entry its own connection listed, as the session
-        // holds it; an alias reads the inventory, so one registered again
-        // with another target is refused.
+        // Run only the entry checked here. Its alias target must match the session's,
+        // so registering an alias again with a different target cannot redirect the call.
         let entry = exposed.and_then(|binding| {
             let pooled = binding.alias_target.is_none()
                 && binding
                     .binding_index
                     .and_then(|index| self.all_mcp_servers.get(index))
                     .is_some_and(|b| b.pool_key.is_some());
-            // While the inventory still has the name: a call whose connection
-            // left the pool with the address's last key reads it gone.
+            // For a pooled server's own tool, use the session's copy only while the inventory still
+            // holds the name; evicting the last key for the address clears its tools.
             if pooled {
                 self.orchestrator
                     .tool_inventory()
@@ -359,8 +295,6 @@ impl<'a> McpToolSession<'a> {
         if let Some(binding) = admitted {
             let resolved_tool_name = binding.resolved_tool_name.clone();
             let mut request_ctx = self.request_ctx_for(binding.approval_mode);
-            // The call carries the pool key of the binding its tool is
-            // attributed to.
             request_ctx.pool_key = binding
                 .binding_index
                 .and_then(|index| self.all_mcp_servers.get(index))
@@ -391,7 +325,6 @@ impl<'a> McpToolSession<'a> {
 
             result
         } else {
-            // A tool the session listed is refused under its own binding.
             let (server_key, server_label) = match exposed {
                 Some(binding) => (binding.server_key.as_str(), binding.server_label.as_str()),
                 None => (
@@ -416,11 +349,8 @@ impl<'a> McpToolSession<'a> {
         }
     }
 
-    /// Resolve the user-facing server label for a tool.
-    ///
-    /// Uses the orchestrator inventory to find the tool's server key, then maps
-    /// it to the request's MCP server label. Falls back to the first server
-    /// label (or [`DEFAULT_SERVER_LABEL`]).
+    /// The label of the server exposing `tool_name`, else the first server's label, else
+    /// [`DEFAULT_SERVER_LABEL`].
     pub fn resolve_tool_server_label(&self, tool_name: &str) -> String {
         let fallback_label = self
             .all_mcp_servers
@@ -434,11 +364,8 @@ impl<'a> McpToolSession<'a> {
             .unwrap_or_else(|| fallback_label.to_string())
     }
 
-    /// Set the approval mode of every tool that a binding labelled
-    /// `server_label` admits, optionally narrowed by a second allowlist of
-    /// tool names. A server bound under several labels attributes each tool
-    /// to one of them, and every label that admits a tool still gates it: the
-    /// stricter mode stays.
+    /// When several labels bind a server, each can require approval for tools it admits; the
+    /// stricter mode wins.
     pub fn set_approval_mode(
         &mut self,
         server_label: &str,
@@ -480,44 +407,36 @@ impl<'a> McpToolSession<'a> {
         }
     }
 
-    /// Returns true if the bound server label belongs to an internal server.
     pub fn is_internal_server_label(&self, server_label: &str) -> bool {
         self.all_mcp_servers.iter().any(|binding| {
             binding.label == server_label && self.is_internal_server_key(&binding.server_key)
         })
     }
 
-    /// Returns true if the bound server label is internal and not builtin-routed.
-    ///
-    /// Use this helper in redaction paths so internal filtering behavior stays
-    /// consistent across response assembly code paths.
+    /// Use it across response redaction paths so internal filtering stays consistent.
     pub fn is_internal_non_builtin_server_label(&self, server_label: &str) -> bool {
         self.internal_non_builtin_server_labels
             .contains(server_label)
     }
 
-    /// Returns true if the given tool resolves to an internal server.
     pub fn is_internal_tool(&self, tool_name: &str) -> bool {
         self.exposed_name_map
             .get(tool_name)
             .is_some_and(|binding| self.is_internal_server_key(&binding.associated_server_key))
     }
 
-    /// Returns true if the bound server label belongs to a builtin-routed server.
     pub fn is_builtin_server_label(&self, server_label: &str) -> bool {
         self.all_mcp_servers.iter().any(|binding| {
             binding.label == server_label && self.builtin_server_keys.contains(&binding.server_key)
         })
     }
 
-    /// Returns true if the given tool resolves to a builtin-routed server.
     pub fn is_builtin_tool(&self, tool_name: &str) -> bool {
         self.exposed_name_map
             .get(tool_name)
             .is_some_and(|binding| binding.is_builtin_routed)
     }
 
-    /// Returns true if the given tool resolves to an internal, non-builtin server.
     pub fn is_internal_non_builtin_tool(&self, tool_name: &str) -> bool {
         self.is_internal_tool(tool_name) && !self.is_builtin_tool(tool_name)
     }
@@ -526,10 +445,9 @@ impl<'a> McpToolSession<'a> {
         self.internal_server_keys.contains(server_key)
     }
 
-    /// List tools for a single server key: every label's, as the model sees
-    /// them (`list_tools_for_binding` for one label's own).
+    /// The session filters the server's collected tools by the union of its allowlists for
+    /// the model. One open binding skips this filter. See [`Self::list_tools_for_binding`].
     pub fn list_tools_for_server(&self, server_key: &str) -> Vec<ToolEntry> {
-        // Use the session's pre-filtered tool snapshot for consistency.
         self.mcp_tools
             .iter()
             .filter(|entry| Self::associated_server_key(entry) == server_key)
@@ -537,10 +455,7 @@ impl<'a> McpToolSession<'a> {
             .collect()
     }
 
-    /// Why this request cannot read the tools of `server_label` (bound to
-    /// `server_key`), for its `mcp_list_tools` item's `error`: the failure of
-    /// the listing made at its connect, or `Server not found` when its key
-    /// left the pool before the session was built; `None` otherwise.
+    /// The binding's [`McpServerBinding::list_error`] for the `mcp_list_tools` item.
     pub fn list_error_for_binding(&self, server_label: &str, server_key: &str) -> Option<String> {
         self.all_mcp_servers
             .iter()
@@ -548,9 +463,7 @@ impl<'a> McpToolSession<'a> {
             .and_then(|binding| binding.list_error.clone())
     }
 
-    /// The tools a binding lists: its server's visible tools narrowed to the
-    /// binding's own allowlist (a server bound under several labels lists
-    /// each label's own set; the model sees their union).
+    /// Narrow [`Self::list_tools_for_server`] to this binding's own allowlist.
     pub fn list_tools_for_binding(&self, binding: &McpServerBinding) -> Vec<ToolEntry> {
         let allowed = binding.allowed_tools.as_deref().map(Self::allowlist);
         self.list_tools_for_server(&binding.server_key)
@@ -563,8 +476,8 @@ impl<'a> McpToolSession<'a> {
             .collect()
     }
 
-    /// The tools listed under `server_label` for `server_key`: the binding's
-    /// own set when that label is bound, the server's tools otherwise.
+    /// The tools listed under `server_label` for `server_key`: the binding's own set when that
+    /// label is bound, the server's tools otherwise.
     pub fn list_tools_for_label(&self, server_label: &str, server_key: &str) -> Vec<ToolEntry> {
         match self
             .all_mcp_servers
@@ -576,7 +489,6 @@ impl<'a> McpToolSession<'a> {
         }
     }
 
-    /// Resolve an exposed tool name (post-alias) to its `QualifiedToolName`.
     pub fn qualified_name_for_exposed(&self, tool_name: &str) -> Option<QualifiedToolName> {
         let binding = self.exposed_name_map.get(tool_name)?;
         Some(QualifiedToolName::new(
@@ -585,9 +497,7 @@ impl<'a> McpToolSession<'a> {
         ))
     }
 
-    /// True when a tool name should be hidden because the underlying server
-    /// is internal-non-builtin and the user didn't explicitly declare it as a
-    /// function tool.
+    /// True when `name` is an internal tool that the user did not declare as a function.
     pub fn should_hide_function_call_like(
         &self,
         name: &str,
@@ -596,8 +506,8 @@ impl<'a> McpToolSession<'a> {
         self.is_internal_tool(name) && !user_function_names.contains(name)
     }
 
-    /// True when an `mcp_call`/`mcp_approval_request` item should be hidden.
-    /// `name` is the tool name; `server_label` is the user-facing label.
+    /// True when an `mcp_call`/`mcp_approval_request` item names an internal, non-builtin tool, or
+    /// for a tool not exposed, an internal, non-builtin server label.
     pub fn should_hide_mcp_call_like_by_label(&self, name: &str, server_label: &str) -> bool {
         let matches_internal_server = self.is_internal_non_builtin_server_label(server_label);
         if self.has_exposed_tool(name) {
@@ -607,9 +517,8 @@ impl<'a> McpToolSession<'a> {
         }
     }
 
-    /// Variant of `should_hide_mcp_call_like_by_label` that takes the
-    /// pre-resolved internal-server flag, used by JSON-shape filters that
-    /// already inspected the `server_label` field.
+    /// Like [`Self::should_hide_mcp_call_like_by_label`] for JSON filters that already checked
+    /// whether the label belongs to an internal, non-builtin server.
     pub fn should_hide_mcp_call_like_by_server_flag(
         &self,
         name: &str,
@@ -622,8 +531,6 @@ impl<'a> McpToolSession<'a> {
         }
     }
 
-    /// `listed_by` names the binding whose own connection listed a tool of
-    /// an address bound under several labels; the tool goes with it.
     fn build_exposed_function_tools(
         tools: &[ToolEntry],
         mcp_servers: &[McpServerBinding],
@@ -644,7 +551,6 @@ impl<'a> McpToolSession<'a> {
             HashMap::with_capacity(tools.len());
         let mut exposed_name_by_qualified: HashMap<QualifiedToolName, String> =
             HashMap::with_capacity(tools.len());
-        // Each binding's allowlist built once; the attribution reads it per tool.
         let bindings: Vec<LabelledAllowlist<'_>> = mcp_servers
             .iter()
             .map(|b| (b, b.allowed_tools.as_deref().map(Self::allowlist)))
@@ -707,22 +613,13 @@ impl<'a> McpToolSession<'a> {
         (exposed_name_map, exposed_name_by_qualified)
     }
 
-    /// `server_keys` are the bindings' keys, in the bindings' order. Answers
-    /// the tools and, for an address bound under several labels, the binding
-    /// whose own connection listed each tool, by its place in `bindings`.
+    /// `server_keys` must match `bindings` in order. Pooled bindings use only their connection's
+    /// listing for their credentials and tenant.
     fn collect_visible_mcp_tools(
         orchestrator: &McpOrchestrator,
         bindings: &[McpServerBinding],
         server_keys: &[String],
     ) -> (Vec<ToolEntry>, HashMap<QualifiedToolName, usize>) {
-        // The tools in the order of the bindings: a binding with a pool key
-        // reads the tools its own connection listed, never a listing made
-        // with other credentials or for another tenant; any other binding
-        // reads the server's entries, once a server. Of an address bound
-        // under several labels, a binding with a pool key takes the names its
-        // own allowlist admits that no binding before it took, and they go
-        // with it; a binding without one adds the server's names not taken.
-        // A lone binding repeats nothing: it builds no set.
         let bound_again: HashSet<&str> = if bindings.len() > 1 {
             let mut bound = HashSet::with_capacity(bindings.len());
             bindings
@@ -752,7 +649,6 @@ impl<'a> McpToolSession<'a> {
                 }
             };
             if !bound_again.contains(binding.server_key.as_str()) {
-                // The first listing moves in whole.
                 if direct_tools.is_empty() {
                     direct_tools = entries;
                 } else {
@@ -833,11 +729,6 @@ impl<'a> McpToolSession<'a> {
             .unwrap_or_else(|| entry.server_key())
     }
 
-    /// The binding a tool is attributed to, by its place in `bindings`: the
-    /// first binding of its server whose allowlist admits it (a server bound
-    /// under several labels lists each label's own tools); failing that, the
-    /// server's first binding. `bindings` pairs each binding with its
-    /// allowlist, built once.
     fn binding_for_entry(entry: &ToolEntry, bindings: &[LabelledAllowlist<'_>]) -> Option<usize> {
         let key = Self::associated_server_key(entry);
         let mut of_server = bindings
@@ -856,7 +747,6 @@ impl<'a> McpToolSession<'a> {
             .or(first)
     }
 
-    /// A binding's allowlist as a set: the names trimmed, the empty dropped.
     fn allowlist(tools: &[String]) -> HashSet<&str> {
         tools
             .iter()
@@ -922,9 +812,6 @@ fn sanitize_tool_token(input: &str) -> String {
     }
 }
 
-/// Append each of `entries` whose name `held` does not hold yet, and hold
-/// it: one lookup an entry, so the first entry of a name stays and the order
-/// of the rest is kept.
 fn append_new_names<T, K: Eq + Hash>(
     tools: &mut Vec<T>,
     held: &mut HashSet<K>,

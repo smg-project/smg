@@ -57,7 +57,6 @@ fn drain_emitted_even_when_peer_unknown() {
         vec![("td:abc", b"hello".as_slice())],
         vec![("peer1", "tree:req:a", b"req-a".as_slice())],
     );
-    // Empty peer_id -> targeted entries excluded, drain still emitted.
     let batches = build_peer_stream_batches(&rb, "");
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].entries.len(), 1);
@@ -66,10 +65,8 @@ fn drain_emitted_even_when_peer_unknown() {
 
 #[test]
 fn empty_peer_id_skips_target_with_empty_string() {
-    // Defensive: a targeted entry whose `target` is the empty
-    // string MUST NOT match the "peer unknown" sentinel
-    // (`peer_id = ""`). Without the explicit `is_empty` guard the
-    // `target == peer_id` comparison would let it through.
+    // A targeted entry with an empty `target` must not match the empty peer_id sentinel; the
+    // explicit `is_empty` guard prevents it.
     let rb = round_batch_with(vec![], vec![("", "tree:req:bad", b"oops".as_slice())]);
     let batches = build_peer_stream_batches(&rb, "");
     assert!(batches.is_empty(), "empty peer_id must skip all targeted");

@@ -19,10 +19,10 @@ fn dispatch() -> DispatchMetadata {
         model: "stream-failure-test".to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     }
 }
 
-/// A worker whose breaker opens on the first failure.
 fn worker() -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new("grpc://engine-under-test:8000")
@@ -43,15 +43,12 @@ fn cut() -> StreamFailure {
     )
 }
 
-/// The rendered sample line of `family` with all of `labels`, if any.
 fn sample<'a>(rendered: &'a str, family: &str, labels: &[&str]) -> Option<&'a str> {
     rendered.lines().find(|line| {
         line.starts_with(&format!("{family}{{")) && labels.iter().all(|label| line.contains(label))
     })
 }
 
-/// `status` ends a chat stream read from a fresh worker whose breaker
-/// opens on the first failure: the worker, and what was counted.
 fn account_on_a_fresh_worker(status: tonic::Status) -> (Arc<dyn Worker>, PrometheusHandle) {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -66,8 +63,6 @@ fn account_on_a_fresh_worker(status: tonic::Status) -> (Arc<dyn Worker>, Prometh
     (worker, handle)
 }
 
-/// The `error_type` of the one `smg_worker_errors_total` sample of the
-/// regular worker, when the failure was counted against it.
 fn worker_error_type(rendered: &str) -> Option<&str> {
     let line = sample(
         rendered,
@@ -78,8 +73,6 @@ fn worker_error_type(rendered: &str) -> Option<&str> {
     Some(label(line, "error_type"))
 }
 
-/// The `error_type` of the one `smg_router_request_errors_total` sample
-/// of the chat endpoint.
 fn router_error_type(rendered: &str) -> &str {
     let line = sample(
         rendered,
@@ -96,8 +89,6 @@ fn router_error_type(rendered: &str) -> &str {
     label(line, "error_type")
 }
 
-/// The `reason` of the one `smg_router_request_errors_total` sample of
-/// the chat endpoint.
 fn router_error_reason(rendered: &str) -> &str {
     let line = sample(
         rendered,
@@ -108,7 +99,6 @@ fn router_error_reason(rendered: &str) -> &str {
     label(line, "reason")
 }
 
-/// The value of the label `name` on a rendered sample line.
 fn label<'a>(line: &'a str, name: &str) -> &'a str {
     let key = format!("{name}=\"");
     let start = line
@@ -178,9 +168,6 @@ fn a_status_after_the_first_chunk_is_classed_as_a_failed_dispatch_of_it() {
         assert!(class.is_worker_failure());
         assert_eq!(class.client_type("stream_error"), "stream_error");
     }
-    // Capacity pushback is not the worker's failure (and the breaker
-    // takes no sample of a 429 either way); it counts as the rate-limit
-    // error the client reads, not as an internal error of the router.
     let capacity = class(tonic::Status::resource_exhausted("full"));
     assert_eq!(
         (capacity.http, capacity.error_type, capacity.breaker_sample),
@@ -210,11 +197,8 @@ fn a_cancelled_stream_is_a_cut_by_the_engines_server() {
     assert_eq!(router_error_reason(&rendered), "transport_disconnect");
 }
 
-/// A stream that ended with an HTTP/2 fault (the connection to the
-/// worker went away under it) is the worker's backend error, a stream
-/// error to the client and a breaker sample, whatever code tonic picked
-/// from the frame's reason: never the rate-limit class a GOAWAY
-/// ENHANCE_YOUR_CALM would read as.
+/// An HTTP/2 fault is the worker's backend error whatever code tonic picked from the frame's
+/// reason, never the rate-limit class a GOAWAY ENHANCE_YOUR_CALM would read as.
 #[test]
 fn a_stream_cut_by_an_http2_fault_is_the_workers_backend_error() {
     let status = tonic::Status::from_error(Box::new(smg_grpc_client::h2::Error::from(
@@ -233,13 +217,8 @@ fn a_stream_cut_by_an_http2_fault_is_the_workers_backend_error() {
 
 #[test]
 fn a_failure_of_the_requests_media_takes_no_breaker_sample() {
-    // A worker that predates the media-fault trailer reports the media
-    // host's failure on UNAVAILABLE, in the connector's words. The client
-    // is answered for the host (a 502, so it knows to retry), but the
-    // router counts it as the request's error (the reference is the
-    // request's input), not the worker's: no breaker sample, no
-    // worker-failure class, and the router-error family keeps the
-    // request's label.
+    // A worker that predates the media-fault trailer reports a media host failure as UNAVAILABLE;
+    // the client gets a 502, but it counts as the request's error with no breaker sample.
     let status = tonic::Status::unavailable(
         "media fetch of https://media.example/a.png timed out after 10s",
     );
@@ -277,8 +256,29 @@ fn a_request_the_engine_rejects_after_its_first_chunk_is_a_validation_error() {
     assert_eq!(router_error_reason(&rendered), "invalid_request");
 }
 
-/// The gateway's own request timeout names itself in the event as its
-/// 504 does; a deadline the engine reports has no code of its own.
+#[test]
+fn a_constraint_refusal_on_the_stream_carries_the_refusals_code() {
+    let why = "Invalid structured outputs: the grammar failed to compile: Invalid range";
+    let refusal = smg_grpc_client::constraint_refused_status(why);
+    for failure in [
+        StreamFailure::upstream(refusal.clone(), 0),
+        StreamFailure::prefill(refusal.clone()),
+    ] {
+        assert_eq!(failure.code(), Some("unsupported_constraint"));
+        assert_eq!(failure.to_string(), why);
+    }
+    let plain = tonic::Status::invalid_argument(why);
+    assert_eq!(StreamFailure::upstream(plain.clone(), 0).code(), None);
+    assert_eq!(
+        StreamFailure::upstream(plain.clone(), 0).to_string(),
+        format!("Stream error: {why}")
+    );
+    assert_eq!(
+        StreamFailure::prefill(plain).to_string(),
+        format!("Prefill stream error: {why}")
+    );
+}
+
 #[test]
 fn a_stream_cut_by_the_request_timeout_carries_the_timeouts_code() {
     let bound = smg_grpc_client::RequestDeadline::after(std::time::Duration::from_secs(5)).status();
@@ -325,8 +325,6 @@ fn an_unavailable_or_internal_status_after_the_first_chunk_is_a_backend_error() 
         assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
         let rendered = handle.render();
         assert_eq!(worker_error_type(&rendered), Some("backend_error"));
-        // One class; the reason tells the worker's own UNAVAILABLE from
-        // its INTERNAL.
         assert_eq!(router_error_type(&rendered), "backend_error");
         assert_eq!(router_error_reason(&rendered), reason);
     }
@@ -343,8 +341,6 @@ fn capacity_pushback_after_the_first_chunk_is_not_the_workers_failure() {
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
     let rendered = handle.render();
     assert_eq!(worker_error_type(&rendered), None);
-    // The router counts the rate-limit error the client read, not an
-    // internal error.
     assert_eq!(router_error_type(&rendered), "rate_limit_error");
     assert_eq!(router_error_reason(&rendered), "overloaded");
 }
@@ -412,10 +408,6 @@ fn a_disaggregated_stream_is_charged_to_its_decode_side() {
     .is_some());
 }
 
-/// The decode side of a disaggregated pair the engine retired at its
-/// handshake is counted under the rendezvous family; the prefill side's
-/// stream is counted where it is drained, and the same status from a
-/// regular worker is not a rendezvous failure.
 #[test]
 fn a_decode_side_retired_at_its_handshake_is_counted_as_a_rendezvous_failure() {
     let status = tonic::Status::internal(
@@ -444,7 +436,6 @@ fn a_decode_side_retired_at_its_handshake_is_counted_as_a_rendezvous_failure() {
     .unwrap_or_else(|| panic!("the handshake failure is counted:\n{rendered}"));
     assert!(line.ends_with(" 1"), "{line}");
 
-    // The prefill side's stream is counted where it is drained, not here.
     let recorder = PrometheusBuilder::new().build_recorder();
     metrics::with_local_recorder(&recorder, || {
         source.account(&StreamFailure::prefill(status.clone()));
@@ -468,8 +459,6 @@ fn a_decode_side_retired_at_its_handshake_is_counted_as_a_rendezvous_failure() {
     );
 }
 
-/// A prefill side on the loopback host whose partners are handed `port`,
-/// its breaker opening on the first failure like [`worker`]'s.
 fn prefill_on(port: u16) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:30000")
@@ -481,8 +470,6 @@ fn prefill_on(port: u16) -> Arc<dyn Worker> {
     )
 }
 
-/// The source of a disaggregated chat answer whose prefill side is
-/// `prefill`, with the decode side it is read from.
 fn pd_source_with(prefill: Arc<dyn Worker>) -> (StreamSource, Arc<dyn Worker>) {
     let decode = worker();
     let selection = WorkerSelection::Disaggregated {
@@ -496,18 +483,10 @@ fn pd_source_with(prefill: Arc<dyn Worker>) -> (StreamSource, Arc<dyn Worker>) {
     (source, decode)
 }
 
-/// The engine's own report, before the first token.
 fn reasonless_before_the_first_token() -> StreamFailure {
     StreamFailure::upstream(tonic::Status::internal(ENGINE_ERROR_MESSAGE), 0)
 }
 
-/// A decode side the engine failed before its first token, with no reason
-/// of its own, behind a prefill side whose bootstrap port nothing listens
-/// on: the failure is explained by the dead port, the client's message
-/// names it after the engine's report, the class stays the engine's
-/// error (the decode worker's breaker and error family, the router
-/// family), and the rendezvous family counts it under the request phase
-/// on the prefill side.
 #[tokio::test]
 async fn a_decode_leg_failed_before_its_first_token_is_explained_by_the_dead_bootstrap_port() {
     let refused = RefusedAddress::reserve();
@@ -574,11 +553,6 @@ async fn a_decode_leg_failed_before_its_first_token_is_explained_by_the_dead_boo
     );
 }
 
-/// Nothing explains a failure that is not a reasonless report of the
-/// decode side before its first token: a port that accepts, a side past
-/// its first token, the prefill side's own failure, a status with the
-/// engine's words, a single worker. Each keeps its message, and the
-/// rendezvous family counts no request phase.
 #[tokio::test]
 async fn any_other_failure_is_left_as_it_is() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -758,11 +732,6 @@ fn a_failure_of_the_gateway_leaves_the_worker_alone() {
     );
 }
 
-/// One classifier serves both sides of the first chunk: a cancelled
-/// dispatch (the worker's side ending the call, its connection closed
-/// under the side's start) is the same cut by the engine's server as a
-/// cancelled stream, a bad gateway the worker is charged for, never the
-/// request's fault.
 #[test]
 fn a_dispatch_status_is_classed_as_the_same_status_after_the_first_chunk() {
     let cancelled = UpstreamClass::of(&tonic::Status::cancelled("operation was canceled"));
@@ -791,8 +760,6 @@ fn a_failed_dispatch_counts_against_the_worker_only_when_it_is_the_workers_failu
             tonic::Status::invalid_argument("bad"),
             tonic::Status::not_found("no such model"),
             tonic::Status::cancelled("gone away"),
-            // The request's own media failed at the worker (a 400 to the
-            // client, nothing for the breaker): not the worker's failure.
             tonic::Status::unavailable("HTTP error while fetching media: 503 from the origin"),
         ] {
             UpstreamClass::account_dispatch_failure(
@@ -815,12 +782,9 @@ fn a_failed_dispatch_counts_against_the_worker_only_when_it_is_the_workers_failu
         )
         .map(|line| line.rsplit(' ').next().expect("a value").to_owned())
     };
-    // The worker's failures, each under its class (the cancelled call
-    // among the backend errors)...
     assert_eq!(count("backend_error").as_deref(), Some("3"), "{rendered}");
     assert_eq!(count("timeout").as_deref(), Some("1"), "{rendered}");
     assert_eq!(count("engine_error").as_deref(), Some("1"), "{rendered}");
-    // ...and nothing for the request's fault or capacity pushback.
     for error_type in [
         "rate_limit_error",
         "validation_error",
@@ -847,8 +811,6 @@ fn a_collected_stream_failure_counts_against_the_worker_it_came_from() {
         );
     });
     let rendered = handle.render();
-    // Under the worker's own labels (a gRPC worker): the engine's report
-    // only, capacity pushback is not its failure.
     let line = sample(
         &rendered,
         "smg_worker_errors_total",
@@ -859,9 +821,6 @@ fn a_collected_stream_failure_counts_against_the_worker_it_came_from() {
     assert!(line.ends_with(" 1"), "{line}");
 }
 
-/// A reading that panicked is the gateway's own failure: an
-/// `internal_error` event under `reader_panicked`, the worker uncharged,
-/// the output counted under the table that read it.
 #[test]
 fn a_reading_that_panicked_is_an_internal_error_under_its_code_and_charges_no_worker() {
     let panicked: Result<(), _> =
@@ -873,13 +832,11 @@ fn a_reading_that_panicked_is_an_internal_error_under_its_code_and_charges_no_wo
     assert_eq!(failure.error_type(), INTERNAL_ERROR_TYPE);
     assert_eq!(failure.messages_error_type(), MESSAGES_API_ERROR_TYPE);
     assert_eq!(failure.code(), Some(READER_PANICKED_CODE));
-    // The client's text names the failure; the message is the log line's.
     assert_eq!(
         failure.to_string(),
         "the gateway's reader of the response panicked"
     );
     assert!(failure.class().is_none());
-    // Accounted: the table's outcome, nothing of the worker's record.
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let worker = worker();

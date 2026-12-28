@@ -1,21 +1,10 @@
-//! Only a binding with `issue_session_id` tries the issued source, and only
-//! when no earlier session source yielded a key. The synthetic name combines
-//! `ISSUED_SESSION` and the return header. It appears as `KeySource::Header`
-//! on the placement. The sessions rule pins the issued key like a supplied key.
-
 use std::cell::OnceCell;
 
 use super::HeaderRead;
 use crate::document::spec::routing_key::ISSUED_BYTES;
 
-/// To issue ids, enable `StageRegistry::issuing_session_ids` for spec validation
-/// and lend each request a value via `PlaceRequest::issued_session`. A keyless
-/// request needs a nonempty host request id to receive a session id. Return it
-/// for the client to send back under the header named by `KeySources::issues`.
-/// `Placed::issuing` takes both the id and header from here.
-///
-/// The same host request id yields the same session id across requests, retries,
-/// later decodes and controller waits. Neither id is secret. See [`Self::over`].
+/// The session id the engine may issue a request: enable `StageRegistry::issuing_session_ids` and
+/// lend each request one via `PlaceRequest::issued_session`.
 pub struct IssuedSession<'h> {
     headers: &'h dyn HeaderRead,
     own: &'h str,
@@ -40,26 +29,18 @@ impl<'h> IssuedSession<'h> {
         }
     }
 
-    /// The issued id in 32 lowercase hex digits. Returns `None` before lookup, when
-    /// the request supplied a key, when the binding issues none or when the host's
-    /// request id is missing or empty.
-    ///
-    /// An unplaced request may have an id if refused after lookup. It has no pin.
-    /// The host may return or discard the id. A request bringing it back is placed
-    /// like the first request of a session.
+    /// The issued id in 32 lowercase hex digits, or `None` where none was issued.
     #[must_use]
     pub fn id(&self) -> Option<&str> {
         let (id, _) = self.issued()?;
         std::str::from_utf8(id).ok()
     }
 
-    /// The bytes of [`Self::id`] and the header the binding reads them back under.
     pub(crate) fn issued(&self) -> Option<(&[u8; ISSUED_BYTES], &str)> {
         let issued = self.issued.get()?.as_ref()?;
         Some((&issued.id, &issued.under))
     }
 
-    /// `under` names the return header. Derive the id on demand from the host's request id.
     pub(crate) fn asked(&self, under: &str) -> Option<&[u8]> {
         let issued = self.issued.get_or_init(|| {
             let own = self.headers.header(self.own)?;
@@ -72,13 +53,9 @@ impl<'h> IssuedSession<'h> {
     }
 }
 
-/// The two seeds of an id's two words: the offset basis of FNV-1a, and its
-/// two halves the other way round.
 const SEEDS: [u64; 2] = [0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4];
 
 /// Two seeded FNV-1a words, high digit first, stable across processes and builds.
-/// The final mix carries the last bytes into the high bits. Each step is reversible
-/// for a fixed byte, so changing only the last byte cannot give the same id.
 fn derived(own: &[u8]) -> [u8; ISSUED_BYTES] {
     let mut id = [0; ISSUED_BYTES];
     for (digits, seed) in id.as_chunks_mut::<16>().0.iter_mut().zip(SEEDS) {

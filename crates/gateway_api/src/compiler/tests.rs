@@ -115,8 +115,6 @@ fn accepted_chain_routes_to_a_native_pool() {
         "True",
         reasons::ACCEPTED,
     );
-    // Default config has `config_maps_watched = false`, so frontend client
-    // cert validation is not advertised until ConfigMap watching is enabled.
     let features: Vec<&str> = class
         .supported_features
         .iter()
@@ -124,8 +122,6 @@ fn accepted_chain_routes_to_a_native_pool() {
         .collect();
     assert_eq!(features, vec!["Gateway", "HTTPRoute", "ReferenceGrant"]);
 
-    // Watching only ConfigMaps advertises frontend client-cert validation
-    // without claiming BackendTLSPolicy support.
     let mut cm_only = Fixture::new();
     cm_only.config.config_maps_watched = true;
     cm_only.config.backend_tls_policies_watched = false;
@@ -144,7 +140,6 @@ fn accepted_chain_routes_to_a_native_pool() {
         ]
     );
 
-    // Watching both ConfigMaps and BackendTLSPolicies advertises both features.
     let mut watched = Fixture::new();
     watched.config.config_maps_watched = true;
     watched.config.backend_tls_policies_watched = true;
@@ -255,8 +250,6 @@ fn classes_of_other_controllers_are_ignored() {
     assert!(state.status.http_routes.is_empty());
     assert!(state.status.inference_pools.is_empty());
     assert!(state.routes.listeners().is_empty());
-    // The pool is valid, but no Gateway of ours routes to it, so it is not
-    // served: it may belong to another implementation.
     assert!(state.inference_pools.is_empty());
 }
 
@@ -297,8 +290,6 @@ spec:
         "False",
         reasons::INVALID_PARAMETERS,
     );
-    // The class's Gateways are reported as rejected, their routes receive
-    // Accepted=False (replacing any stale Accepted=True), and nothing is served.
     let gw = &state.status.gateways[&ObjectKey::new("ml", "gw")];
     assert_cond(
         gw.conditions.as_deref().unwrap(),
@@ -459,8 +450,7 @@ spec:
         reasons::REF_NOT_PERMITTED,
     );
     assert_eq!(state.gateways[0].backend_client_certificate, None);
-    // The refusal is kept, so backend TLS cannot mistake it for no client
-    // certificate configured.
+    // The refusal is kept, so backend TLS cannot mistake it for no client certificate configured.
     assert!(state.gateways[0]
         .backend_client_certificate_error
         .as_deref()
@@ -498,8 +488,6 @@ fn frontend_client_validation_resolves_ca_and_fails_closed() {
     let (ca1_pem, _) = test_cert_pair("ca1.example.com");
     let (ca2_pem, _) = test_cert_pair("ca2.example.com");
 
-    // 1. ConfigMaps not watched -> fails closed with InvalidCACertificateRef & Programmed=False,
-    //    while cleartext HTTP listeners are unaffected.
     let mut f = Fixture::new();
     f.config.config_maps_watched = false;
     f.inputs.gateways = vec![obj("
@@ -549,7 +537,6 @@ spec:
         .collect();
     assert_eq!(programmed, vec!["http"]);
 
-    // 2. Missing ConfigMap with watch enabled -> InvalidCACertificateRef, Programmed=False.
     f.config.config_maps_watched = true;
     let state = f.compile();
     let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
@@ -578,7 +565,6 @@ spec:
         reasons::INVALID,
     );
 
-    // 3. Empty ca.crt and malformed PEM both fail closed with InvalidCACertificateRef.
     for bad_cm in [
         make_cm("ml", "client-ca", None),
         make_cm("ml", "client-ca", Some("")),
@@ -611,7 +597,6 @@ spec:
         assert_eq!(state.routes.listeners().len(), 1);
     }
 
-    // 4. Valid ConfigMap with default AllowValidOnly -> Programmed=True and CompiledClientValidation populated.
     f.inputs.config_maps = vec![make_cm("ml", "client-ca", Some(&ca1_pem))];
     let state = f.compile();
     let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
@@ -651,7 +636,6 @@ spec:
         .unwrap();
     assert_eq!(validation.ca_pems, vec![ca1_pem.as_bytes().to_vec()]);
 
-    // 5. Digest is deterministic and order-independent over multiple caCertificateRefs.
     f.inputs.config_maps = vec![
         make_cm("ml", "ca-a", Some(&ca1_pem)),
         make_cm("ml", "ca-b", Some(&ca2_pem)),
@@ -708,7 +692,6 @@ spec:
         .digest;
     assert_eq!(digest_ab, digest_ba);
 
-    // Duplicate caCertificateRefs canonicalize to the same digest and single PEM.
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
 spec:
@@ -738,7 +721,6 @@ spec:
     assert_eq!(deduped_val.digest, digest_ab);
     assert_eq!(deduped_val.ca_pems.len(), 2);
 
-    // Combined PEM bundle [CA_A + CA_B] equals separate [CA_A, CA_B] by parsed DER set.
     let combined_pem = format!("{ca1_pem}\n{ca2_pem}");
     let combined_val = CompiledClientValidation::new(vec![combined_pem.into_bytes()]);
     let split_val = CompiledClientValidation::new(vec![
@@ -748,8 +730,6 @@ spec:
     assert_eq!(combined_val.digest, split_val.digest);
     assert_eq!(combined_val, split_val);
 
-    // 5b. Partial CA failure (>=1 valid ref + >=1 invalid ref): Accepted=True,
-    //     ResolvedRefs=False, Programmed=False (fail closed).
     f.inputs.config_maps = vec![make_cm("ml", "ca-a", Some(&ca1_pem))];
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
@@ -793,7 +773,6 @@ spec:
     );
     assert!(partial_state.routes.listeners().is_empty());
 
-    // 6. Wrong kind (Secret) -> InvalidCACertificateKind, Programmed=False.
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
 spec:
@@ -833,7 +812,6 @@ spec:
     );
     assert!(state.routes.listeners().is_empty());
 
-    // 7. Cross-namespace ConfigMap ref requires a matching ReferenceGrant.
     f.inputs.config_maps = vec![make_cm("certs", "shared-ca", Some(&ca1_pem))];
     f.inputs.gateways = vec![obj(
         "
@@ -876,7 +854,6 @@ spec:
     );
     assert!(state.routes.listeners().is_empty());
 
-    // Adding a ReferenceGrant in `certs` permits Gateway -> ConfigMap.
     f.inputs.reference_grants = vec![obj("
 metadata: {name: allow-ca, namespace: certs}
 spec:
@@ -912,7 +889,6 @@ spec:
         vec![ca1_pem.as_bytes().to_vec()]
     );
 
-    // 8. AllowInsecureFallback fails closed with Accepted=False / UnsupportedValue.
     f.inputs.reference_grants.clear();
     f.inputs.config_maps = vec![make_cm("ml", "client-ca", Some(&ca1_pem))];
     f.inputs.gateways = vec![obj("
@@ -949,7 +925,6 @@ spec:
     );
     assert!(state.routes.listeners().is_empty());
 
-    // 9. perPort overrides default (different CA on 8443, validation disabled on 9443).
     f.inputs.config_maps = vec![
         make_cm("ml", "default-ca", Some(&ca1_pem)),
         make_cm("ml", "port-ca", Some(&ca2_pem)),
@@ -1008,7 +983,6 @@ spec:
     );
     assert_eq!(by_name("https-open"), None);
 
-    // 10. An empty `frontend` asks for nothing.
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
 spec:
@@ -1030,8 +1004,6 @@ spec:
         None
     );
 
-    // 11. Empty caCertificateRefs fails closed with Accepted=False/NoValidCACertificate
-    //     and ResolvedRefs=False/InvalidCACertificateRef.
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
 spec:
@@ -1071,7 +1043,6 @@ spec:
     );
     assert!(state.routes.listeners().is_empty());
 
-    // 12. Duplicate perPort entries for the same port fail closed.
     f.inputs.config_maps = vec![make_cm("ml", "default-ca", Some(&ca1_pem))];
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
@@ -1110,8 +1081,6 @@ spec:
     );
     assert!(state.routes.listeners().is_empty());
 
-    // 13. Cross-Gateway HTTPS listeners sharing a port with different
-    //     client_validation conflict with ProtocolConflict (older Gateway wins).
     f.inputs.config_maps = vec![
         make_cm("ml", "ca-a", Some(&ca1_pem)),
         make_cm("ml", "ca-b", Some(&ca2_pem)),
@@ -1204,8 +1173,6 @@ spec:
     let old = "2024-01-01T00:00:00Z";
     let new = "2025-01-01T00:00:00Z";
 
-    // Another protocol on the same port: the newer Gateway loses, whatever
-    // its name.
     f.inputs.gateways = vec![
         gateway("a", new, "{name: l, port: 443, protocol: HTTP}"),
         gateway(
@@ -1235,8 +1202,6 @@ spec:
     );
     assert_eq!(programmed(&state), vec!["b"]);
 
-    // The same or an overlapping hostname: a newer Gateway can neither
-    // shadow an older one nor take a more specific hostname from it.
     for (old_host, new_host) in [
         ("", ""),
         ("hostname: '*.example.com'", "hostname: api.example.com"),
@@ -1271,7 +1236,6 @@ spec:
         assert_eq!(programmed(&state), vec!["a"], "{old_host} / {new_host}");
     }
 
-    // Disjoint hostnames, or another port, share the data plane.
     f.inputs.gateways = vec![
         gateway(
             "a",
@@ -1316,7 +1280,6 @@ spec:
         port: Some(8080),
     });
 
-    // Omitted: the gateway picks.
     f.inputs.inference_pools = vec![pool("")];
     let state = f.compile();
     assert_eq!(
@@ -1325,8 +1288,6 @@ spec:
     );
     assert_eq!(select(&state, "/v1").as_deref(), Some("ml/llama"));
 
-    // Naming the gateway's own Service (pools written against GAIE through
-    // v1.5, where the field is required): the gateway picks.
     f.inputs.inference_pools = vec![pool("endpointPickerRef: {name: smg, port: {number: 8080}}")];
     let state = f.compile();
     assert!(state
@@ -1334,7 +1295,6 @@ spec:
         .contains_key(&ObjectKey::new("ml", "llama")));
     assert_eq!(select(&state, "/v1").as_deref(), Some("ml/llama"));
 
-    // Anything else is refused, fail closed.
     for picker in [
         "endpointPickerRef: {name: llama-epp, port: {number: 9002}}",
         "endpointPickerRef: {name: smg, port: {number: 9002}}",
@@ -1370,7 +1330,6 @@ spec:
         );
     }
 
-    // Without a configured self reference every picker is external.
     f.config.self_endpoint_picker = None;
     f.inputs.inference_pools = vec![pool("endpointPickerRef: {name: smg}")];
     assert!(f.compile().inference_pools.is_empty());
@@ -1610,11 +1569,9 @@ spec:
         "False",
         reasons::UNSUPPORTED_ADDRESS,
     );
-    // Unprogrammed Gateways do not report bound addresses.
     assert_eq!(gw.addresses, None);
     assert!(state.routes.listeners().is_empty());
 
-    // A served Gateway continues to report the configured addresses.
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
 spec:
@@ -1704,7 +1661,6 @@ spec:
     backend:
       clientCertificateRef: {name: client-cert, namespace: certs}")];
 
-    // A grant in the wrong (source) namespace or naming a different secret fails closed.
     f.inputs.reference_grants = vec![
         obj("
 metadata: {name: wrong-ns, namespace: ml}
@@ -1735,7 +1691,6 @@ spec:
     assert!(state.routes.listeners().is_empty());
     assert_eq!(state.gateways[0].backend_client_certificate, None);
 
-    // Specific-name grant for listener cert + wildcard-name grant for client cert.
     f.inputs.reference_grants = vec![obj("
 metadata: {name: allow-gw, namespace: certs}
 spec:
@@ -1750,10 +1705,8 @@ spec:
             .certificate_refs,
         vec![ObjectKey::new("certs", "shared-cert")]
     );
-    // client-cert still denied because the grant only named shared-cert.
     assert_eq!(state.gateways[0].backend_client_certificate, None);
 
-    // Wildcard Secret grant permits both listener cert and backend client cert.
     f.inputs.reference_grants = vec![obj("
 metadata: {name: allow-all-secrets, namespace: certs}
 spec:
@@ -1793,7 +1746,6 @@ spec:
   - matches: [{path: {value: /svc}}]
     backendRefs: [{name: api, namespace: shared, port: 8080}]")];
 
-    // Each grant gets exactly one referrer or target field wrong.
     f.inputs.reference_grants = vec![
         obj("
 metadata: {name: wrong-from-kind, namespace: certs}
@@ -1841,8 +1793,6 @@ spec:
     );
     assert!(state.routes.listeners().is_empty());
 
-    // With the listener authorized the route attaches, and its backend
-    // is still refused.
     f.inputs.reference_grants.push(obj("
 metadata: {name: allow-gw, namespace: certs}
 spec:
@@ -1878,7 +1828,6 @@ spec:
     backendRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama-shared, namespace: shared}]",
     )];
 
-    // Grant permitting only Service (not InferencePool) authorizes /svc but denies /pool.
     f.inputs.reference_grants = vec![obj("
 metadata: {name: allow-svc, namespace: shared}
 spec:
@@ -1894,7 +1843,6 @@ spec:
         reasons::REF_NOT_PERMITTED,
     );
 
-    // Grant permitting InferencePool too resolves both and records Gateway parent status on the pool.
     f.inputs.reference_grants.push(obj("
 metadata: {name: allow-pool, namespace: shared}
 spec:
@@ -1923,8 +1871,6 @@ spec:
     );
 }
 
-/// Generate an ephemeral self-signed certificate and private key PEM pair for
-/// TLS compilation tests (avoids checking static private keys into the repo).
 fn test_cert_pair(cn: &str) -> (String, String) {
     let certified =
         rcgen::generate_simple_self_signed(vec![cn.to_owned()]).expect("generate test certificate");
@@ -1968,7 +1914,6 @@ spec:
     backend:
       clientCertificateRef: {name: client-tls}")];
 
-    // Missing Secrets fail closed when require_secret_objects is true.
     let state = f.compile();
     let gw = &state.status.gateways[&ObjectKey::new("ml", "gw")];
     assert_cond(
@@ -1985,7 +1930,6 @@ spec:
     );
     assert!(state.routes.listeners().is_empty());
 
-    // Malformed Secret (missing tls.key) fails closed even if require_secret_objects is false.
     f.config.require_secret_objects = false;
     f.inputs.secrets = vec![make_secret("ml", "server-tls", Some(&test_cert_1), None)];
     let state = f.compile();
@@ -2000,7 +1944,6 @@ spec:
         reasons::INVALID_CERTIFICATE_REF,
     );
 
-    // Valid Secrets resolve PEMs and produce stable BLAKE3 digests that rotate on cert change.
     f.config.require_secret_objects = true;
     f.inputs.secrets = vec![
         make_secret("ml", "server-tls", Some(&test_cert_1), Some(&test_key_1)),
@@ -2022,7 +1965,6 @@ spec:
         .unwrap();
     assert_ne!(cert1.digest, cert2.digest);
 
-    // Mismatched certificate and private key pair is rejected and leaves the listener unprogrammed.
     f.inputs.secrets[0] = make_secret("ml", "server-tls", Some(&test_cert_2), Some(&test_key_1));
     let mismatched = f.compile();
     assert!(mismatched
@@ -2040,7 +1982,6 @@ spec:
         reasons::INVALID_CERTIFICATE_REF,
     );
 
-    // Non-X.509 base64 bytes inside valid PEM markers are rejected.
     let fake_pem_cert = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----";
     f.inputs.secrets[0] = make_secret("ml", "server-tls", Some(fake_pem_cert), Some(&test_key_2));
     let bogus_der = f.compile();
@@ -2049,7 +1990,6 @@ spec:
         .is_none());
     assert!(bogus_der.routes.listeners().is_empty());
 
-    // Rotating to a malformed private key revokes the certificate and unprograms the listener.
     f.inputs.secrets[0] = make_secret(
         "ml",
         "server-tls",
@@ -2154,14 +2094,12 @@ spec:
     );
     assert!(base.client_certificate.is_none());
 
-    // Unconfigured target returns Plaintext.
     let other_target = BackendTlsTargetKey::service("ml", "plaintext-svc", None);
     assert_eq!(
         state.backend_tls_for(&ObjectKey::new("ml", "gw"), &other_target),
         BackendTlsResolution::Plaintext
     );
 
-    // `backend_tls_for` falls back from section_name to target-wide policy and attaches GEP-3155 client cert.
     let with_section = BackendTlsTargetKey::inference_pool("ml", "llama", Some("grpc".to_owned()));
     let BackendTlsResolution::Configured(effective) =
         state.backend_tls_for(&ObjectKey::new("ml", "gw"), &with_section)
@@ -2171,7 +2109,6 @@ spec:
     assert!(effective.client_certificate.is_some());
     assert_ne!(effective.digest, base.digest);
     assert!(!format!("{effective:?}").contains(&client_key));
-    // The merged policy is built once per snapshot and shared by lookups.
     let BackendTlsResolution::Configured(again) =
         state.backend_tls_for(&ObjectKey::new("ml", "gw"), &target)
     else {
@@ -2179,9 +2116,6 @@ spec:
     };
     assert!(Arc::ptr_eq(&effective, &again));
 
-    // Mutating a certificate's key bytes before passing to `CompiledBackendTls::new`
-    // or `with_client_certificate` recomputes both the embedded cert digest and
-    // top-level policy digest.
     let mut mutated = effective.client_certificate.clone().unwrap();
     let old_cert_digest = mutated.digest;
     let (_, other_key) = test_cert_pair("other.example.com");
@@ -2255,12 +2189,9 @@ spec:
         other => panic!("expected Configured backend TLS for {name}, got {other:?}"),
     };
 
-    // Routed targets of one policy share one merge.
     let (a, b) = (configured("svc-a"), configured("svc-b"));
     assert!(a.client_certificate.is_some());
     assert!(Arc::ptr_eq(&a, &b));
-    // A target no route of the Gateway uses is not precomputed, but a lookup
-    // still merges the client certificate on demand.
     let cached = &state.backend_tls_with_client[&gw];
     assert_eq!(cached.len(), 2);
     assert!(!cached.contains_key(&BackendTlsTargetKey::service("ml", "unrouted", None)));
@@ -2275,8 +2206,6 @@ fn backend_tls_policy_validation_and_conflict_resolution() {
     let gw_key = ObjectKey::new("ml", "gw");
     let target = BackendTlsTargetKey::inference_pool("ml", "llama", None);
 
-    // Missing CA ConfigMap fails closed with InvalidCACertificateRef / NoValidCACertificate
-    // AND backend_tls_for returns Invalid (never Plaintext!).
     f.config.config_maps_watched = true;
     f.inputs.backend_tls_policies = vec![obj("
 metadata: {name: missing-ca, namespace: ml}
@@ -2308,7 +2237,6 @@ spec:
         .message
         .contains("ConfigMap ml/nope not found"));
 
-    // Without the ConfigMap watch the message names the disabled watch.
     f.config.config_maps_watched = false;
     let state = f.compile();
     let conds =
@@ -2321,7 +2249,6 @@ spec:
         BackendTlsResolution::Invalid(_)
     ));
 
-    // Unsupported CA ref kind fails closed with InvalidKind.
     f.inputs.backend_tls_policies = vec![obj("
 metadata: {name: bad-kind, namespace: ml}
 spec:
@@ -2337,7 +2264,6 @@ spec:
     let conds = &state.status.backend_tls_policies[&ObjectKey::new("ml", "bad-kind")][0].conditions;
     assert_cond(conds, types::RESOLVED_REFS, "False", reasons::INVALID_KIND);
 
-    // Both caCertificateRefs and wellKnownCACertificates set -> Invalid (fails closed).
     f.inputs.backend_tls_policies = vec![obj("
 metadata: {name: both-ca, namespace: ml}
 spec:
@@ -2354,7 +2280,6 @@ spec:
     let conds = &state.status.backend_tls_policies[&ObjectKey::new("ml", "both-ca")][0].conditions;
     assert_cond(conds, types::ACCEPTED, "False", reasons::INVALID);
 
-    // Invalid section-specific policy fails closed rather than falling back to target-wide policy.
     f.inputs.backend_tls_policies = vec![
         obj("
 metadata: {name: whole-ok, namespace: ml}
@@ -2383,7 +2308,6 @@ spec:
         BackendTlsResolution::Configured(ref c) if c.hostname == "whole.local"
     ));
 
-    // Conflict resolution: oldest creationTimestamp wins; newer policy gets Accepted: False / Conflicted.
     f.inputs.backend_tls_policies = vec![
         obj("
 metadata: {name: newer, namespace: ml, creationTimestamp: '2025-02-01T00:00:00Z'}
@@ -2534,7 +2458,6 @@ spec:
   targetRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
   validation: {wellKnownCACertificates: System, hostname: llama.local}");
 
-    // 1. Cross-namespace clientCertificateRef without ReferenceGrant -> Invalid (no downgrade to one-way TLS).
     let mut f = Fixture::new();
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
@@ -2552,7 +2475,6 @@ spec:
         BackendTlsResolution::Invalid(_)
     ));
 
-    // 2. Same-namespace clientCertificateRef whose Secret is not loaded (even with require_secret_objects = false) -> Invalid.
     let mut f = Fixture::new();
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
@@ -2595,7 +2517,6 @@ spec:
     backendRefs: [{group: inference.networking.k8s.io, kind: InferencePool, name: llama}]
     retry: {codes: [502, 503], backoff: 100ms, attempts: 2}")];
 
-    // Without ReferenceGrant in `analytics`, remote mirror fails closed (RefNotPermitted) and is omitted.
     let state = f.compile();
     assert_cond(
         &route_conditions(&state, "chat"),
@@ -2637,7 +2558,6 @@ spec:
     assert_eq!(retry.backoff, Some(Duration::from_millis(100)));
     assert_eq!(retry.attempts, Some(2));
 
-    // With matching ReferenceGrant in `analytics`, both mirrors compile and ResolvedRefs is True.
     f.inputs.reference_grants = vec![obj("
 metadata: {name: allow-mirror, namespace: analytics}
 spec:
@@ -2674,7 +2594,6 @@ spec:
         }
     );
 
-    // Invalid mirror ratio or invalid retry code rejects the route fail-closed.
     f.inputs.http_routes = vec![obj("
 metadata: {name: bad-mirror, namespace: ml}
 spec:
@@ -2690,8 +2609,6 @@ spec:
         "UnsupportedValue",
     );
 
-    // A missing mirror target is reported even when the rule fails for an
-    // unrelated reason (here, an invalid mirror ratio on the same rule).
     f.inputs.http_routes = vec![obj("
 metadata: {name: bad-mirror, namespace: ml}
 spec:
@@ -2823,7 +2740,6 @@ spec:
         assert!(state.routes.listeners().is_empty(), "{expr}");
     }
 
-    // Valid NotIn with non-empty values still matches a namespace lacking the label key.
     let mut f = Fixture::new();
     f.inputs
         .namespace_labels
@@ -2961,8 +2877,6 @@ spec:
     let gw = &state.status.gateways[&ObjectKey::new("ml", "gw")];
     let listeners = gw.listeners.as_deref().unwrap();
 
-    // Mixed kinds on HTTP: ResolvedRefs=False/InvalidRouteKinds, supportedKinds=[HTTPRoute],
-    // Programmed=True, and HTTPRoute traffic still matches.
     assert_cond(
         &listeners[0].conditions,
         types::RESOLVED_REFS,
@@ -2980,7 +2894,6 @@ spec:
     assert_eq!(listeners[0].attached_routes, 1);
     assert_eq!(select(&state, "/").as_deref(), Some("ml/svc"));
 
-    // Mixed kinds on HTTPS without a certificate still blocks programming.
     assert_cond(
         &listeners[1].conditions,
         types::RESOLVED_REFS,
@@ -3041,7 +2954,6 @@ spec:
         assert!(state.routes.listeners().is_empty(), "selector {selector}");
     }
 
-    // Valid prefixed key with DoesNotExist still matches namespaces lacking the key.
     let mut f = Fixture::new();
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
@@ -3125,7 +3037,6 @@ fn non_empty_backend_tls_options_and_empty_subject_alt_names_fail_closed() {
     let gw = ObjectKey::new("ml", "gw");
     let target = BackendTlsTargetKey::inference_pool("ml", "llama", None);
 
-    // Non-empty options fails closed.
     let mut f = Fixture::new();
     f.inputs.backend_tls_policies = vec![obj("
 metadata: {name: with-opts, namespace: ml}
@@ -3142,7 +3053,6 @@ spec:
         BackendTlsResolution::Invalid(_)
     ));
 
-    // Empty options map stays valid.
     f.inputs.backend_tls_policies = vec![obj("
 metadata: {name: empty-opts, namespace: ml}
 spec:
@@ -3155,7 +3065,6 @@ spec:
         BackendTlsResolution::Configured(_)
     ));
 
-    // Explicitly empty subjectAltNames: [] fails closed.
     f.inputs.backend_tls_policies = vec![obj("
 metadata: {name: empty-sans, namespace: ml}
 spec:
@@ -3230,8 +3139,6 @@ spec:
         "True",
         reasons::RESOLVED_REFS,
     );
-    // Older owner still serves its target, while the unclaimed target on the
-    // failing newer policy fails closed rather than falling back to plaintext.
     let BackendTlsResolution::Configured(tls) = state.backend_tls_for(
         &ObjectKey::new("ml", "gw"),
         &BackendTlsTargetKey::inference_pool("ml", "llama", None),
@@ -3251,9 +3158,6 @@ spec:
 #[test]
 fn backend_tls_policy_ancestors_beyond_16_are_rejected_fail_closed() {
     let mut f = Fixture::new();
-    // Create 16 older Gateways (`gw-00`..`gw-15`) plus two newer ones including
-    // an alphabetically earlier name (`aaa-newest`) to verify oldest-first
-    // ordering prevents a new Gateway from displacing an older serving Gateway.
     let mut gateways: Vec<Arc<Gateway>> = (0..16)
         .map(|i| {
             obj(&format!(
@@ -3313,7 +3217,6 @@ spec:
         .all(|a| a.ancestor_ref.name != "aaa-newest"));
 
     let target = BackendTlsTargetKey::inference_pool("ml", "llama", None);
-    // First 16 (oldest) Gateways are admitted and configured.
     assert!(matches!(
         state.backend_tls_for(&ObjectKey::new("ml", "gw-00"), &target),
         BackendTlsResolution::Configured(_)
@@ -3341,7 +3244,6 @@ spec:
             reasons::INVALID,
         );
     }
-    // Admitted Gateways keep ResolvedRefs=True on the route.
     let route_parents = &state.status.http_routes[&ObjectKey::new("ml", "chat")];
     let gw0 = route_parents
         .iter()
@@ -3354,8 +3256,6 @@ spec:
         reasons::RESOLVED_REFS,
     );
 
-    // Invalid-CA policies that still own the target also signal overflow on the
-    // 17th+ Gateway's HTTPRoute parent status.
     f.config.config_maps_watched = true;
     f.inputs.backend_tls_policies = vec![obj("
 metadata: {name: pool-tls, namespace: ml}
@@ -3397,7 +3297,6 @@ spec:
     let (test_cert_1, test_key_1) = test_cert_pair("old.example.com");
     let (test_cert_2, test_key_2) = test_cert_pair("new.example.com");
 
-    // Both `data` (old pair 1) and `stringData` (rotated pair 2): `stringData` wins.
     let mut s = Secret::default();
     s.metadata.namespace = Some("ml".to_owned());
     s.metadata.name = Some("server-tls".to_owned());
@@ -3439,7 +3338,6 @@ spec:
 #[test]
 fn rejected_inference_pool_does_not_consume_backend_tls_ancestor_slots() {
     let mut f = Fixture::new();
-    // External endpoint picker causes pool `llama` to be rejected.
     f.inputs.inference_pools = vec![obj("
 metadata: {name: llama, namespace: ml}
 spec:
@@ -3453,8 +3351,6 @@ spec:
   validation: {wellKnownCACertificates: System, hostname: llama.local}")];
 
     let state = f.compile();
-    // Rejected pool still receives diagnostic pool status, but does not consume
-    // BackendTLSPolicy ancestor slots.
     assert!(state
         .status
         .inference_pools

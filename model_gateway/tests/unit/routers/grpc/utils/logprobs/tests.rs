@@ -9,8 +9,6 @@ use smg_grpc_client::{trtllm_proto as trtllm, vllm_proto as vllm};
 use super::*;
 use crate::routers::grpc::utils::DECODE_CHUNK_TOKENS;
 
-/// Two tokens; the engine reports the chosen token and one runner-up as
-/// alternatives for each, whether or not alternatives were requested.
 fn proto() -> vllm::OutputLogProbs {
     vllm::OutputLogProbs {
         token_logprobs: vec![-0.1, -0.2],
@@ -28,7 +26,6 @@ fn proto() -> vllm::OutputLogProbs {
     }
 }
 
-/// The same two tokens on the wire that keeps one record per position.
 fn records() -> Vec<trtllm::TokenLogprob> {
     let candidate = |token_id, logprob| trtllm::TopLogprob { token_id, logprob };
     vec![
@@ -72,9 +69,6 @@ fn the_record_layout_reads_as_the_columns_do() {
     );
 }
 
-/// Two positions with twenty candidates each on the wire; what the
-/// conversion decodes is the chosen token and the requested candidates,
-/// not the engine's list.
 #[test]
 fn only_the_requested_candidates_are_decoded() {
     use std::cell::Cell;
@@ -137,9 +131,6 @@ fn only_the_requested_candidates_are_decoded() {
     );
 }
 
-/// The chat converter hands the request's `top_logprobs` to the one rule:
-/// the candidates per position are the request's count, none when it
-/// named none, and the engine's surplus stays behind.
 #[test]
 fn the_chat_converter_keeps_the_requested_candidates_per_position() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
@@ -177,9 +168,8 @@ fn the_chat_converter_keeps_the_requested_candidates_per_position() {
 
 #[test]
 fn the_chat_candidate_list_is_sized_from_the_kept_candidates() {
-    // A list collected from the candidates would start at four entries for
-    // one to three of them; one and two keep exactly their room, and three
-    // keep the room of four.
+    // A list collected from the candidates would start at four entries for one to three of them;
+    // one and two keep exactly their room, and three keep the room of four.
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
     let four_per_position = vllm::OutputLogProbs {
         token_logprobs: vec![-0.1, -0.2],
@@ -285,10 +275,6 @@ fn pairs(entries: &[(&str, f32)]) -> HashMap<String, f32> {
         .collect()
 }
 
-/// The legacy shape of the same two tokens: one entry per position in
-/// each of the four lists, the candidates keyed by text, the offsets
-/// counting the tokens' characters from where the count stood, and the
-/// count moved past them for the next chunk.
 #[test]
 fn completion_logprobs_list_tokens_candidates_and_offsets() {
     let proto = proto();
@@ -320,9 +306,8 @@ fn completion_logprobs_list_tokens_candidates_and_offsets() {
     );
 }
 
-/// `logprobs: k` keeps up to `k + 1` candidates per position: the sampled
-/// token's entry beside the `k` the request asked for, never more than
-/// the engine ranked.
+/// `logprobs: k` keeps up to `k + 1` candidates per position: the sampled token's entry beside the
+/// `k` requested, never more than the engine ranked.
 #[test]
 fn completion_candidates_are_capped_at_one_more_than_requested() {
     let candidates = |top_logprobs: u32| -> Vec<Vec<String>> {
@@ -347,9 +332,8 @@ fn completion_candidates_are_capped_at_one_more_than_requested() {
     assert_eq!(candidates(5), vec![vec!["t1", "t3"], vec!["t2", "t4"]]);
 }
 
-/// A row that repeats the sampled token's id fills no second slot with
-/// it, and two ids that decode to one text share the entry, the later
-/// value standing, as the engine's own server keys its map.
+/// Two ids that decode to one text share the entry, the later value standing, as the engine's own
+/// server keys its map.
 #[test]
 fn completion_candidates_hold_one_entry_per_id_and_per_text() {
     let proto = vllm::OutputLogProbs {
@@ -373,9 +357,6 @@ fn completion_candidates_hold_one_entry_per_id_and_per_text() {
     );
 }
 
-/// The sampled token's entry is always there, as the public API returns
-/// it: a row that does not rank it, or no row at all (`logprobs: 0` on a
-/// wire that sends none), still yields it, and it counts toward the cap.
 #[test]
 fn completion_candidates_always_hold_the_sampled_token() {
     let proto = vllm::OutputLogProbs {
@@ -411,8 +392,6 @@ fn completion_candidates_always_hold_the_sampled_token() {
     );
 }
 
-/// `count` scored positions on the column layout, three candidates each, the
-/// sampled token the first of them.
 fn long_proto(count: u16) -> vllm::OutputLogProbs {
     let ids = || (0..count).map(u32::from);
     vllm::OutputLogProbs {
@@ -427,13 +406,8 @@ fn long_proto(count: u16) -> vllm::OutputLogProbs {
     }
 }
 
-/// Four chunks of positions and one more.
 const LONG: u16 = 4 * DECODE_CHUNK_TOKENS as u16 + 1;
 
-/// A whole answer's rows built a chunk at a time are the rows one call
-/// builds: the tokens, their logprobs, each position's candidates and the
-/// offsets, as fields and as the answer's JSON, and the offset ends where
-/// the one call leaves it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_whole_answers_rows_in_chunks_are_the_rows_of_one_call() {
     let proto = long_proto(LONG);
@@ -463,8 +437,6 @@ async fn a_whole_answers_rows_in_chunks_are_the_rows_of_one_call() {
     assert!(json.is_some() && json == serde_json::to_value(&one).ok());
 }
 
-/// Another task of the runtime that counts its own turns until the case
-/// aborts it.
 fn counted_turns() -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let turns = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&turns);
@@ -481,16 +453,10 @@ fn counted_turns() -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     (turns, other)
 }
 
-/// On a runtime of one thread another task has a turn between two chunks of
-/// a whole answer's rows: at most a chunk of rows is built between two
-/// yields, none before the first, and an answer of one chunk never yields.
-/// Built in one call, all the rows fall in one stretch.
 #[tokio::test(flavor = "current_thread")]
 async fn at_most_a_chunk_of_rows_is_built_between_two_yields() {
     let (turns, other) = counted_turns();
     let proto = long_proto(LONG);
-    // `logprobs: 0` decodes the sampled token alone: one decode a row, each
-    // noted with the other task's turns so far.
     let rows = RefCell::new(Vec::new());
     let decode = |id: u32| {
         rows.borrow_mut().push(turns.load(Ordering::Relaxed));
@@ -506,7 +472,6 @@ async fn at_most_a_chunk_of_rows_is_built_between_two_yields() {
     assert_eq!(built, expected, "the rows built between two yields");
     assert_eq!(rows[0], 0, "nothing awaits before the first chunk");
 
-    // An answer of one chunk never yields: no turn of the other task in it.
     let before = turns.load(Ordering::Relaxed);
     let short = long_proto(DECODE_CHUNK_TOKENS as u16);
     let view = ProtoOutputLogProbs::Vllm(&short);
@@ -518,8 +483,6 @@ async fn at_most_a_chunk_of_rows_is_built_between_two_yields() {
     other.abort();
 }
 
-/// A whole chat answer's rows built a chunk at a time are the rows one call
-/// builds, one a position, as the answer's JSON.
 #[tokio::test(flavor = "current_thread")]
 async fn a_whole_chat_answers_rows_in_chunks_are_the_rows_of_one_call() {
     let proto = long_proto(LONG);
@@ -539,15 +502,10 @@ async fn a_whole_chat_answers_rows_in_chunks_are_the_rows_of_one_call() {
     assert!(json.is_some() && json == one);
 }
 
-/// The same turns for a whole chat answer's rows: at most a chunk of them is
-/// built between two yields, none before the first, and an answer of one
-/// chunk never yields. Built in one call, all the rows fall in one stretch.
 #[tokio::test(flavor = "current_thread")]
 async fn at_most_a_chunk_of_chat_rows_is_built_between_two_yields() {
     let (turns, other) = counted_turns();
     let proto = long_proto(LONG);
-    // No candidate is asked for: one decode a row, each noted with the other
-    // task's turns so far.
     let rows = RefCell::new(Vec::new());
     let decode = |id: u32| {
         rows.borrow_mut().push(turns.load(Ordering::Relaxed));
@@ -562,7 +520,6 @@ async fn at_most_a_chunk_of_chat_rows_is_built_between_two_yields() {
     assert_eq!(built, expected, "the chat rows built between two yields");
     assert_eq!(rows[0], 0, "nothing awaits before the first chunk");
 
-    // An answer of one chunk never yields: no turn of the other task in it.
     let before = turns.load(Ordering::Relaxed);
     let short = long_proto(DECODE_CHUNK_TOKENS as u16);
     let view = ProtoOutputLogProbs::Vllm(&short);

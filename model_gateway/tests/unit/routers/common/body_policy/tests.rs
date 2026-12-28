@@ -94,8 +94,6 @@ fn hard_buffer_reasons_apply_in_first_match_order() {
     }
 }
 
-/// A message-thread turn buffers under every retry setting and at any
-/// size: the thread layer reads the body before the route.
 #[test]
 fn a_message_thread_turn_buffers_whatever_the_retry_setting() {
     for retries_enabled in [true, false] {

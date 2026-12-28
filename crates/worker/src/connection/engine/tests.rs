@@ -1,14 +1,8 @@
-//! The two calls the port derives: the health verdict from the whole
-//! answer, and the KV transfer engine id from the server's labels.
-
 use super::*;
 use crate::test_support::ScriptedAnswers;
 
-/// A server's labels as a case writes them.
 type Labels<'a> = &'a [(&'a str, &'a str)];
 
-/// The verdict is the whole answer's, whatever the engine says beside it,
-/// and a call the engine did not answer stays an error.
 #[tokio::test]
 async fn the_health_verdict_is_the_whole_answers() {
     for healthy in [true, false] {
@@ -26,9 +20,6 @@ async fn the_health_verdict_is_the_whole_answers() {
     );
 }
 
-/// The id is the server's label of that name. An empty one is no id, as is
-/// a server that reports none, and a refused read of the labels refuses the
-/// id too.
 #[tokio::test]
 async fn the_kv_engine_id_is_read_from_the_servers_labels() {
     let cases: [(Labels<'_>, Option<&str>); 3] = [
@@ -53,4 +44,32 @@ async fn the_kv_engine_id_is_read_from_the_servers_labels() {
         refused.kv_engine_id().await.map_err(|status| status.code()),
         Err(tonic::Code::Unimplemented)
     );
+}
+
+#[test]
+fn engine_connector_defaults_to_no_tls() {
+    #[derive(Debug)]
+    struct Plain;
+
+    #[async_trait]
+    impl EngineConnector for Plain {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+    }
+
+    assert!(!Plain.supports_tls());
+    assert!(!Plain.is_key_independent_connect_failure("no connection to 127.0.0.1:9000 within 10s"));
 }

@@ -1,6 +1,3 @@
-//! The rate-limit reserve stage and the settlement of its reservation, on every request shape the
-//! pipeline serves.
-
 use bytes::Bytes;
 use llm_multimodal::registry::transcription::FAMILIES;
 use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
@@ -48,11 +45,8 @@ async fn test_components() -> Arc<SharedComponents> {
     })
 }
 
-/// Real `RateLimitManager` backed by a tiny in-memory budget --
-/// `RateLimitManager::new` is private to the `rate_limit` module, so
-/// `from_config` (with a temp YAML) is the only way to build one from
-/// here. The YAML is read synchronously inside `from_config`, before the
-/// tempdir is dropped at the end of this function, so no leak is needed.
+/// `LocalRateLimitBackend` is private to the `rate_limit` module, so `from_config` with a temp YAML
+/// is the only way to build a manager over it here.
 fn manager_with_tokens_per_minute(tpm: u32) -> Arc<RateLimitManager> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rate_limit.yaml");
@@ -87,7 +81,6 @@ fn ctx_with_tokens(components: Arc<SharedComponents>, num_tokens: usize) -> Requ
 
 #[tokio::test]
 async fn reserve_is_admitted_once_and_cached_on_the_cell() {
-    // Admits one 5-token reservation but not two (5 + 5 > 6).
     let manager = manager_with_tokens_per_minute(6);
     let components = test_components().await;
     let mut ctx = ctx_with_tokens(components, 5);
@@ -96,8 +89,7 @@ async fn reserve_is_admitted_once_and_cached_on_the_cell() {
     let stage = RateLimitReserveStage::new(Some(manager));
 
     assert!(stage.execute(&mut ctx).await.is_ok());
-    // A second pass (defensive; ingress runs once) sees the cached
-    // Admitted outcome and does not reserve again.
+    // A budget of 6 takes one 5-token charge, so this pass was admitted without a second one.
     assert!(stage.execute(&mut ctx).await.is_ok());
 
     assert!(matches!(
@@ -108,7 +100,6 @@ async fn reserve_is_admitted_once_and_cached_on_the_cell() {
 
 #[tokio::test]
 async fn denial_is_cached_on_the_cell() {
-    // Too small for even one 5-token reservation.
     let manager = manager_with_tokens_per_minute(3);
     let components = test_components().await;
     let mut ctx = ctx_with_tokens(components, 5);
@@ -138,7 +129,6 @@ async fn disabled_manager_is_a_no_op() {
 
 #[tokio::test]
 async fn endpoint_without_a_cell_is_a_no_op() {
-    // The Responses iterations set no rate_limit_cell.
     let manager = manager_with_tokens_per_minute(6);
     let components = test_components().await;
     let mut ctx = ctx_with_tokens(components, 5);
@@ -149,12 +139,6 @@ async fn endpoint_without_a_cell_is_a_no_op() {
 
 #[tokio::test]
 async fn settle_reservation_with_zero_usage_refunds_the_full_estimate() {
-    // Budget 6; reserve 5 leaves 1. A response without usage settles
-    // with all zeros (see `recorded_settlement`, `completion_settlement`
-    // and `generate_settlement`) -- that must refund the full 5-token
-    // debit back to the tenant, not silently keep it (nothing was
-    // actually consumed) and not leave the reservation stuck open
-    // (which would leak budget forever).
     let manager = manager_with_tokens_per_minute(6);
     let components = test_components().await;
     let mut ctx = ctx_with_tokens(components, 5);
@@ -169,9 +153,6 @@ async fn settle_reservation_with_zero_usage_refunds_the_full_estimate() {
     )
     .await;
 
-    // The full 6-token budget must be available again -- would be
-    // denied if settle had kept the original 5-token debit instead of
-    // truing it up to the real (zero) usage.
     let check = ReserveRequest {
         request_charge_id: uuid::Uuid::now_v7(),
         tenant_key: TenantKey::new("test-tenant"),
@@ -184,8 +165,6 @@ async fn settle_reservation_with_zero_usage_refunds_the_full_estimate() {
     ));
 }
 
-/// The cached and reasoning split of a settlement is carried for the
-/// consumers that price or report it; the true-up charges the counts.
 #[tokio::test]
 async fn settle_reservation_charges_the_counts_and_not_their_split() {
     let manager = manager_with_tokens_per_minute(100);
@@ -207,7 +186,6 @@ async fn settle_reservation_charges_the_counts_and_not_their_split() {
     )
     .await;
 
-    // 100 - 15 = 85 remain: the split neither charges twice nor refunds.
     let check = |tokens: u32| ReserveRequest {
         request_charge_id: uuid::Uuid::now_v7(),
         tenant_key: TenantKey::new("test-tenant"),
@@ -224,8 +202,6 @@ async fn settle_reservation_charges_the_counts_and_not_their_split() {
     ));
 }
 
-/// The non-streamed completion settles from its usage object: the
-/// engine's counters, their details included; zeros without one.
 #[test]
 fn completion_settlement_carries_the_usage_details() {
     let usage = Usage::from_counts(7, 5)
@@ -255,15 +231,13 @@ fn completion_settlement_carries_the_usage_details() {
     );
 }
 
-/// The non-streamed generate answer settles its shared prompt and cache
-/// hit once, the greatest any choice reports, and sums each choice's
-/// completion and reasoning counts; an empty answer settles zeros.
 #[test]
 fn generate_settlement_takes_the_shared_prompt_once_and_sums_the_choices() {
     let choice = |completion_tokens: u32, reasoning_tokens: Option<u32>, cached_tokens: u32| {
         GenerateResponse {
             text: String::new(),
             output_ids: Vec::new(),
+            prompt_token_ids: None,
             meta_info: GenerateMetaInfo {
                 id: "gen".to_string(),
                 finish_reason: GenerateFinishReason::Stop {
@@ -290,8 +264,6 @@ fn generate_settlement_takes_the_shared_prompt_once_and_sums_the_choices() {
             reasoning_tokens: 1,
         }
     );
-    // The choices report different cache hits: the settlement takes the
-    // greatest, as the streamed answer settles.
     assert_eq!(
         RequestPipeline::generate_settlement(&[choice(3, Some(1), 2), choice(5, None, 6)])
             .cached_input_tokens,
@@ -303,8 +275,6 @@ fn generate_settlement_takes_the_shared_prompt_once_and_sums_the_choices() {
     );
 }
 
-/// A decision batch settles its input tokens and the cache and reasoning
-/// counters its usage carries, no completion; a count past `u32` saturates.
 #[test]
 fn decisions_settlement_carries_the_usage_counters() {
     let usage = DecisionUsage {
@@ -344,7 +314,6 @@ fn with_tenant_and_cell(mut ctx: RequestContext) -> RequestContext {
     ctx
 }
 
-/// An embeddings request after its preparation: `num_tokens` input tokens.
 fn embedding_ctx(components: Arc<SharedComponents>, num_tokens: usize) -> RequestContext {
     let request: EmbeddingRequest =
         serde_json::from_value(json!({"model": MODEL, "input": "Hello"})).unwrap();
@@ -359,8 +328,6 @@ fn embedding_ctx(components: Arc<SharedComponents>, num_tokens: usize) -> Reques
     with_tenant_and_cell(ctx)
 }
 
-/// A classification request after its preparation, which it shares with
-/// embeddings: `num_tokens` input tokens.
 fn classify_ctx(components: Arc<SharedComponents>, num_tokens: usize) -> RequestContext {
     let request: ClassifyRequest =
         serde_json::from_value(json!({"model": MODEL, "input": "Hello"})).unwrap();
@@ -375,8 +342,6 @@ fn classify_ctx(components: Arc<SharedComponents>, num_tokens: usize) -> Request
     with_tenant_and_cell(ctx)
 }
 
-/// A transcription request after its preparation: the chat-shaped
-/// request the family's convention made, rendered to `num_tokens` tokens.
 fn transcription_ctx(components: Arc<SharedComponents>, num_tokens: usize) -> RequestContext {
     let request = TranscriptionRequest {
         model: MODEL.to_string(),
@@ -414,17 +379,12 @@ fn transcription_ctx(components: Arc<SharedComponents>, num_tokens: usize) -> Re
     with_tenant_and_cell(ctx)
 }
 
-/// The reservation of `endpoint`, as the chat endpoint takes it: the
-/// estimate is the preparation's input token count; a budget that cannot
-/// hold it refuses with the chat endpoint's 429, a budget that holds it
-/// once admits the first request and refuses the second.
 async fn assert_reserves_like_chat(
     endpoint: &str,
     make: fn(Arc<SharedComponents>, usize) -> RequestContext,
 ) {
     let components = test_components().await;
 
-    // Too small for one 5-token reservation.
     let stage = RateLimitReserveStage::new(Some(manager_with_tokens_per_minute(3)));
     let mut ctx = make(components.clone(), 5);
     let response = stage.execute(&mut ctx).await.expect_err(endpoint);
@@ -441,7 +401,6 @@ async fn assert_reserves_like_chat(
         "{endpoint}: the denial is cached on the cell"
     );
 
-    // Room for one 5-token reservation, not two (5 + 5 > 6).
     let stage = RateLimitReserveStage::new(Some(manager_with_tokens_per_minute(6)));
     let mut first = make(components.clone(), 5);
     assert!(stage.execute(&mut first).await.is_ok(), "{endpoint}");
@@ -476,8 +435,6 @@ async fn a_transcription_request_reserves_its_prompt_tokens_like_a_chat_request(
     assert_reserves_like_chat("transcription", transcription_ctx).await;
 }
 
-/// Embeddings and classification settle the prompt tokens the engine
-/// counted and nothing else.
 #[test]
 fn prompt_only_settlement_charges_the_prompt_alone() {
     assert_eq!(

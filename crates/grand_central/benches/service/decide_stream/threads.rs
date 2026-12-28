@@ -9,10 +9,8 @@ use super::{each, kernel, Shape};
 pub(super) const RUNTIME: &str = "runtime";
 const SERVING: &str = "controller";
 pub(super) const SESSION: &str = "session";
-/// Read affinity once at startup for measured runs. Tests leave it unset and pin no threads.
 pub(super) static GIVEN: OnceLock<Vec<usize>> = OnceLock::new();
 
-/// Cumulative CPU nanoseconds, user and system ticks, and voluntary context switches.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Spent {
     nanos: u64,
@@ -22,7 +20,6 @@ pub(super) struct Spent {
 }
 
 impl Spent {
-    /// Use `thread-self` for the caller. Unavailable readings give `None`.
     pub(super) fn of(task: &str) -> Option<Self> {
         let read = |file: &str| fs::read_to_string(format!("/proc/{task}/{file}")).ok();
         let nanos = read("schedstat")?.split_whitespace().next()?.parse().ok()?;
@@ -62,8 +59,6 @@ impl Spent {
         }
     }
 
-    /// Split CPU microseconds per decision by the user and system tick ratio.
-    /// With zero total ticks the split is unavailable.
     pub(super) fn apart(self, decisions: u64) -> String {
         let micros = self.nanos / 1_000;
         match (micros * self.user).checked_div(self.user + self.system) {
@@ -77,7 +72,6 @@ impl Spent {
     }
 }
 
-/// Readable threads in ID order. An unreadable task directory yields an empty list.
 fn threads() -> Vec<(i32, String)> {
     let Ok(tasks) = fs::read_dir("/proc/self/task") else {
         return Vec::new();
@@ -93,8 +87,6 @@ fn threads() -> Vec<(i32, String)> {
     threads
 }
 
-/// Totals by name for deciders and runtime threads. An empty list or unreadable
-/// counters for a selected thread give `None`.
 pub(super) fn controller_spent() -> Option<(Spent, Spent)> {
     let (mut deciders, mut runtime) = (Spent::default(), Spent::default());
     let threads = threads();
@@ -114,20 +106,16 @@ pub(super) fn controller_spent() -> Option<(Spent, Spent)> {
     Some((deciders, runtime))
 }
 
-/// The cores a row's busy threads sit on, each alone.
 pub(super) struct Cores {
     deciders: Vec<usize>,
     runtime: Vec<usize>,
     pub(super) clients: Vec<usize>,
     pub(super) session: usize,
     serving: usize,
-    /// The allocator's background thread and the election's share one.
     rest: usize,
 }
 
 impl Cores {
-    /// Allocate in affinity order, matching `print`. Skip pinning if affinity is unavailable
-    /// or too few cores are available (10 for a one-decider bar, 27 for eight).
     pub(super) fn of(shape: Shape) -> Option<Self> {
         let mut cores = GIVEN.get()?.iter().copied();
         let mut take = |count: usize| {
@@ -148,9 +136,6 @@ impl Cores {
         })
     }
 
-    /// Match deciders by number and runtime threads by thread ID order. Missing deciders
-    /// or runtime threads invalidate the run. When pinning, clients and the session
-    /// pin themselves at startup.
     pub(super) fn controller(&self) {
         let mut runtime = self.runtime.iter();
         let (mut deciders, mut workers) = (0, 0);
@@ -211,14 +196,12 @@ fn runs(cores: &[usize]) -> String {
     runs.join(",")
 }
 
-/// The cycles and the instructions of one thread of a row, in user space.
 pub(super) struct Counters {
     cycles: kernel::Counter,
     instructions: kernel::Counter,
 }
 
 impl Counters {
-    /// Start counting on the first decider if the kernel provides and permits both counters.
     pub(super) fn open() -> Option<Self> {
         let (decider, _) = threads().into_iter().find(|(_, name)| name == "decide-0")?;
         Self::over(decider)

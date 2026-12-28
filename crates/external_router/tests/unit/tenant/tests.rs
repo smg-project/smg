@@ -1,8 +1,5 @@
 use super::*;
 
-/// The copies of a request's meta share one set of stamps: a clone copies
-/// nothing, and a stamp written on one copy after the clone is that
-/// copy's own, as it was when every clone was a copy of the map.
 #[test]
 fn a_cloned_meta_shares_its_stamps_until_one_copy_writes() {
     let meta = RouteRequestMeta::new(TenantKey::new("t")).with_extension(7u32);
@@ -16,8 +13,6 @@ fn a_cloned_meta_shares_its_stamps_until_one_copy_writes() {
     assert!(!Arc::ptr_eq(&meta.extensions, &later.extensions));
 }
 
-/// A write on the only copy (the admission re-stamp, before any clone
-/// exists) does not copy the map.
 #[test]
 fn a_write_on_the_only_copy_keeps_its_map() {
     let mut meta = RouteRequestMeta::new(TenantKey::new("t")).with_extension(7u32);

@@ -1,0 +1,701 @@
+{
+  "oracle": "mistral_common==2.0.0rc1",
+  "tekken_version": "v15",
+  "tekken_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+  "cases": [
+    {
+      "name": "effort_none_defaults_to_high",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": null,
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello![/INST]"
+    },
+    {
+      "name": "effort_low",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "low",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hello![/INST]"
+    },
+    {
+      "name": "effort_high",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "high",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello![/INST]"
+    },
+    {
+      "name": "effort_max",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "max",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hello![/INST]"
+    },
+    {
+      "name": "json_schema_sorted_settings_preserves_nested_order",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Return a user record."
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "low",
+      "response_format": {
+        "type": "json_schema",
+        "json_schema": {
+          "name": "user_record",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "zeta": {
+                "type": "string"
+              },
+              "alpha": {
+                "type": "integer"
+              },
+              "nested": {
+                "type": "object",
+                "properties": {
+                  "second": {
+                    "type": "boolean"
+                  },
+                  "first": {
+                    "type": "number"
+                  }
+                }
+              }
+            },
+            "required": [
+              "zeta",
+              "alpha"
+            ]
+          },
+          "strict": false
+        }
+      },
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"zeta\": {\"type\": \"string\"}, \"alpha\": {\"type\": \"integer\"}, \"nested\": {\"type\": \"object\", \"properties\": {\"second\": {\"type\": \"boolean\"}, \"first\": {\"type\": \"number\"}}}}, \"required\": [\"zeta\", \"alpha\"]}, \"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Return a user record.[/INST]"
+    },
+    {
+      "name": "response_format_json_object",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Give JSON."
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": null,
+      "response_format": {
+        "type": "json_object"
+      },
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Give JSON.[/INST]"
+    },
+    {
+      "name": "response_format_text_omits_json_schema",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Give plain text."
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "max",
+      "response_format": {
+        "type": "text"
+      },
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Give plain text.[/INST]"
+    },
+    {
+      "name": "system_prompt_single",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a concise assistant."
+        },
+        {
+          "role": "user",
+          "content": "What is 2 + 2?"
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "high",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[SYSTEM_PROMPT]You are a concise assistant.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 2 + 2?[/INST]"
+    },
+    {
+      "name": "system_and_developer_prompts_and_text_chunks",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "Part one. "
+            },
+            {
+              "type": "text",
+              "text": "Part two."
+            }
+          ]
+        },
+        {
+          "role": "developer",
+          "content": "Follow safety guidelines."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Hello "
+            },
+            {
+              "type": "text",
+              "text": "world"
+            }
+          ]
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "low",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[SYSTEM_PROMPT]Part one. Part two.[/SYSTEM_PROMPT][SYSTEM_PROMPT]Follow safety guidelines.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hello world[/INST]"
+    },
+    {
+      "name": "tools_with_system_and_settings",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Use tools when helpful."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather in a city",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "strict": true
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "ping"
+          }
+        }
+      ],
+      "reasoning_effort": "high",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[SYSTEM_PROMPT]Use tools when helpful.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is the weather in Paris?[/INST]"
+    },
+    {
+      "name": "tool_call_and_result_with_thinking",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Use tools when helpful."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "I should call get_weather for Paris.",
+          "tool_calls": [
+            {
+              "id": "call_001",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\":\"Paris\",\"unit\":\"celsius\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_001",
+          "content": "{\"temperature\": 18, \"condition\": \"Sunny\"}"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather in a city",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "strict": true
+          }
+        }
+      ],
+      "reasoning_effort": "high",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[SYSTEM_PROMPT]Use tools when helpful.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is the weather in Paris?[/INST][THINK]I should call get_weather for Paris.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\", \"unit\": \"celsius\"}</s>[TOOL_RESULTS]{\"temperature\": 18, \"condition\": \"Sunny\"}[/TOOL_RESULTS]"
+    },
+    {
+      "name": "parallel_tool_calls_reordered_results_and_edge_args",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Check Paris, Tokyo, and ping."
+        },
+        {
+          "role": "assistant",
+          "content": "Checking now.",
+          "tool_calls": [
+            {
+              "id": "c_paris",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Paris\"}"
+              }
+            },
+            {
+              "id": "c_tokyo",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"東京\"}"
+              }
+            },
+            {
+              "id": "c_ping",
+              "type": "function",
+              "function": {
+                "name": "ping",
+                "arguments": ""
+              }
+            },
+            {
+              "id": "c_raw",
+              "type": "function",
+              "function": {
+                "name": "ping",
+                "arguments": "not valid json"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c_raw",
+          "content": "raw-ack"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c_tokyo",
+          "content": "Rainy 15C"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c_ping",
+          "content": "pong"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c_paris",
+          "content": "Sunny 20C"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather in a city",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                }
+              },
+              "required": [
+                "city"
+              ]
+            },
+            "strict": true
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "ping"
+          }
+        }
+      ],
+      "reasoning_effort": "low",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather in a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Check Paris, Tokyo, and ping.[/INST]Checking now.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"東京\"}[TOOL_CALLS]ping[ARGS]{}[TOOL_CALLS]ping[ARGS]\"not valid json\"</s>[TOOL_RESULTS]Sunny 20C[/TOOL_RESULTS][TOOL_RESULTS]Rainy 15C[/TOOL_RESULTS][TOOL_RESULTS]pong[/TOOL_RESULTS][TOOL_RESULTS]raw-ack[/TOOL_RESULTS]"
+    },
+    {
+      "name": "multi_turn_with_thinking_in_history",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief."
+        },
+        {
+          "role": "user",
+          "content": "What is 6 * 7?"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "6 times 7 is 42.",
+          "content": "42"
+        },
+        {
+          "role": "user",
+          "content": "And plus 8?"
+        },
+        {
+          "role": "assistant",
+          "reasoning": "42 plus 8 is 50.",
+          "content": "50"
+        },
+        {
+          "role": "user",
+          "content": "Thanks!"
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "high",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 6 * 7?[/INST][THINK]6 times 7 is 42.[/THINK]42</s>[INST]And plus 8?[/INST][THINK]42 plus 8 is 50.[/THINK]50</s>[INST]Thanks![/INST]"
+    },
+    {
+      "name": "consecutive_user_messages_merged",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "First line."
+        },
+        {
+          "role": "user",
+          "content": "Second line."
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "high",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]First line.\n\nSecond line.[/INST]"
+    },
+    {
+      "name": "continue_final_message_plain_strips_trailing_spaces",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Count to three."
+        },
+        {
+          "role": "assistant",
+          "content": "One, two,   "
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "low",
+      "response_format": null,
+      "continue_final_message": true,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Count to three.[/INST]One, two,"
+    },
+    {
+      "name": "continue_final_message_with_thinking_keeps_trailing_space",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Count to three."
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "Simple counting. ",
+          "content": "One, "
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "low",
+      "response_format": null,
+      "continue_final_message": true,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Count to three.[/INST][THINK]Simple counting. [/THINK]One, "
+    },
+    {
+      "name": "continue_final_message_unclosed_think_chunk",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Solve x^2 = 9."
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "thinking",
+              "thinking": "Taking square roots gives ",
+              "closed": false
+            }
+          ]
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "max",
+      "response_format": null,
+      "continue_final_message": true,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Solve x^2 = 9.[/INST][THINK]Taking square roots gives "
+    },
+    {
+      "name": "unicode_multilingual_emoji_combining",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Répondez en français, 日本語, العربية, Русский, 한국어."
+        },
+        {
+          "role": "user",
+          "content": "Café naïve résumé — 東京タワー🗼 é 🚀🎉 مرحبا بالعالم Привет мир!"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "多言語テスト 🌍",
+          "content": "Bonjour! こんにちは! 👍"
+        },
+        {
+          "role": "user",
+          "content": "Emoji sequence: 👨‍👩‍👧‍👦 and math: ∑∫√∞."
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "high",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[SYSTEM_PROMPT]Répondez en français, 日本語, العربية, Русский, 한국어.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Café naïve résumé — 東京タワー🗼 é 🚀🎉 مرحبا بالعالم Привет мир![/INST][THINK]多言語テスト 🌍[/THINK]Bonjour! こんにちは! 👍</s>[INST]Emoji sequence: 👨‍👩‍👧‍👦 and math: ∑∫√∞.[/INST]"
+    },
+    {
+      "name": "long_digit_runs_and_unicode_numerals",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "1 12 123 1234 12345 123456 1234567 9876543210 123456789012345678901234567890 0000000000000000000000000000000000000000 pi=3.141592653589793238462643383279 arabic=٣٤٥٦٧٨٩ superscript=12²34 fraction=½9876"
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "high",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]1 12 123 1234 12345 123456 1234567 9876543210 123456789012345678901234567890 0000000000000000000000000000000000000000 pi=3.141592653589793238462643383279 arabic=٣٤٥٦٧٨٩ superscript=12²34 fraction=½9876[/INST]"
+    },
+    {
+      "name": "control_token_literals_stay_plain_text",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Literal tokens: <s> </s> [INST] [/INST] [THINK] [/THINK] [MODEL_SETTINGS] [/MODEL_SETTINGS] [TOOL_CALLS] [ARGS] [TOOL_RESULTS] [/TOOL_RESULTS] [IMG] [SYSTEM_PROMPT]"
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "low",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Literal tokens: <s> </s> [INST] [/INST] [THINK] [/THINK] [MODEL_SETTINGS] [/MODEL_SETTINGS] [TOOL_CALLS] [ARGS] [TOOL_RESULTS] [/TOOL_RESULTS] [IMG] [SYSTEM_PROMPT][/INST]"
+    },
+    {
+      "name": "image_before_text",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "https://example.com/image.png"
+              }
+            },
+            {
+              "type": "text",
+              "text": "Describe this image."
+            }
+          ]
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "high",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]Describe this image.[/INST]"
+    },
+    {
+      "name": "image_after_text_reordered_first",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Describe this image."
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "https://example.com/image.png"
+              }
+            }
+          ]
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "high",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]Describe this image.[/INST]"
+    },
+    {
+      "name": "two_images_interleaved_with_text",
+      "oracle": "mistral_common==2.0.0rc1",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Compare "
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "https://example.com/image.png"
+              }
+            },
+            {
+              "type": "text",
+              "text": " with "
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "https://example.com/image.png"
+              }
+            },
+            {
+              "type": "text",
+              "text": " carefully."
+            }
+          ]
+        }
+      ],
+      "tools": null,
+      "reasoning_effort": "low",
+      "response_format": null,
+      "continue_final_message": false,
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Compare [IMG] with [IMG] carefully.[/INST]"
+    }
+  ]
+}

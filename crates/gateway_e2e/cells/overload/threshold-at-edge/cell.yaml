@@ -1,0 +1,44 @@
+shows: A worker is vetoed at exactly eight waiting requests or a KV usage of 0.8 and above, and takes its turn one below either.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # The spec's limits: eight waiting requests and a KV usage of 0.8,
+  # each compared at or above. Seven is one under.
+  - state_load: { worker: a, load: { num_waiting_reqs: 7 } }
+  - until:
+      report_read: { worker: a, waiting: 7 }
+  - send: { as: waiting-under, count: 4 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - send: { as: waiting-at, count: 4 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 9 } }
+  - until:
+      report_read: { worker: a, waiting: 9 }
+  - send: { as: waiting-over, count: 4 }
+  # The waiting count stays under its threshold from here: only the KV usage
+  # moves. Each statement's own waiting count tells its report apart.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, token_usage: 0.79 } }
+  - until:
+      report_read: { worker: a, waiting: 1 }
+  - send: { as: usage-under, count: 4 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 2, token_usage: 0.8 } }
+  - until:
+      report_read: { worker: a, waiting: 2 }
+  - send: { as: usage-at, count: 4 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 3, token_usage: 0.81 } }
+  - until:
+      report_read: { worker: a, waiting: 3 }
+  - send: { as: usage-over, count: 4 }
+
+expect:
+  - answers: { of: waiting-under, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: waiting-at, status: 200, worker: { b: 4 } }
+  - answers: { of: waiting-over, status: 200, worker: { b: 4 } }
+  - answers: { of: usage-under, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: usage-at, status: 200, worker: { b: 4 } }
+  - answers: { of: usage-over, status: 200, worker: { b: 4 } }
+  - received: { a: 4, b: 20 }

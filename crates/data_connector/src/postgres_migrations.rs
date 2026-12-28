@@ -1,9 +1,3 @@
-//! Postgres-specific schema migrations.
-//!
-//! Each migration is a function that generates Postgres DDL from [`SchemaConfig`],
-//! so it respects custom table/column names. `IF NOT EXISTS` / `IF EXISTS`
-//! clauses ensure idempotency.
-
 use crate::{schema::SchemaConfig, versioning::Migration};
 
 const POSTGRES_V1: Migration = Migration {
@@ -27,8 +21,6 @@ const POSTGRES_V4: Migration = Migration {
     up: pg_v4_up,
 };
 
-/// Core history-backend migrations required by the SQL response/conversation
-/// storage path during normal gateway startup.
 pub(crate) static POSTGRES_HISTORY_MIGRATIONS: [Migration; 4] =
     [POSTGRES_V1, POSTGRES_V2, POSTGRES_V3, POSTGRES_V4];
 
@@ -61,14 +53,10 @@ fn pg_v2_up(schema: &SchemaConfig) -> Vec<String> {
     vec![format!("ALTER TABLE {table} DROP COLUMN IF EXISTS user_id")]
 }
 
-/// Drop the four redundant columns (output, metadata, instructions, tool_calls)
-/// that are now fully covered by `raw_response`.
 fn pg_v3_up(schema: &SchemaConfig) -> Vec<String> {
     let s = &schema.responses;
     let table = s.qualified_table(schema.owner.as_deref());
 
-    // Resolve each redundant field to its physical column name, then drop it.
-    // Skip if another field maps to the same physical name or it's an extra column.
     let redundant = ["output", "metadata", "instructions", "tool_calls"];
 
     let cols_to_drop: Vec<_> = redundant
@@ -96,9 +84,7 @@ fn pg_v3_up(schema: &SchemaConfig) -> Vec<String> {
     vec![format!("ALTER TABLE {table} {}", cols_to_drop.join(", "))]
 }
 
-/// The nullable `tenant` column of responses, conversations and conversation
-/// items: the tenant a record is scoped to. Rows from before the column stay
-/// NULL and are served to every caller, as they were.
+/// Rows from before the column stay NULL and are served to every caller.
 fn pg_v4_up(schema: &SchemaConfig) -> Vec<String> {
     [
         &schema.responses,
@@ -114,8 +100,6 @@ fn pg_v4_up(schema: &SchemaConfig) -> Vec<String> {
     })
     .collect()
 }
-
-// ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "../tests/unit/postgres_migrations/tests.rs"]

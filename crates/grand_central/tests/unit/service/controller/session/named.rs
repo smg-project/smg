@@ -1,10 +1,5 @@
-//! The leases named for a session's gateway, which an arrival put out:
-//! who tells them, and who tells none.
-
 use super::*;
 
-/// The lease a `Preempt` frame of `frame` names, with the frame's term and
-/// the reason it states.
 fn named_of(frame: proto::ControllerFrame) -> (u64, u64, String) {
     match frame.frame {
         Some(controller_frame::Frame::Preempt(named)) => (frame.term, named.lease_id, named.reason),
@@ -12,11 +7,6 @@ fn named_of(frame: proto::ControllerFrame) -> (u64, u64, String) {
     }
 }
 
-/// The leases the engine names for a session's gateway are told on the
-/// session as `Preempt`: one frame a lease, in the order they were named,
-/// under the session's term and with no reason. A lease named while no
-/// session stood is told where one starts. Turns listed with them are told
-/// first. Each frame written counts as a try sent, in the engine's counts.
 #[tokio::test]
 async fn a_session_tells_the_leases_named_for_its_gateway() {
     let mut bed = bed(PATIENT).await;
@@ -44,9 +34,6 @@ async fn a_session_tells_the_leases_named_for_its_gateway() {
     assert_eq!(tries, [3, 0, 0], "three frames left");
 }
 
-/// A session that speaks a version older than the first that takes
-/// tickets is told no lease: a build of that age reads no such frame. What
-/// the engine named for its gateway stays listed.
 #[tokio::test]
 async fn a_session_of_an_older_version_is_told_no_named_lease() {
     let mut bed = bed(PATIENT).await;
@@ -67,9 +54,6 @@ async fn a_session_of_an_older_version_is_told_no_named_lease() {
     assert_eq!(turns.take_named(), [41], "it stays listed");
 }
 
-/// A replica that leads no more tells no lease. A lease named behind a
-/// fence that closed ends the session as a frame would: the `NotLeader`
-/// goes first, and the lease stays listed.
 #[tokio::test]
 async fn a_lease_named_under_a_closed_fence_is_not_told() {
     let mut bed = bed(PATIENT).await;
@@ -87,10 +71,6 @@ async fn a_lease_named_under_a_closed_fence_is_not_told() {
     assert_eq!(turns.take_named(), [41], "it stays listed");
 }
 
-/// A gateway's list takes 1,024 named leases at the most while no session
-/// takes them. A lease named past them is told to nobody, and the list
-/// says so: its engine counts such a name as one that no frame carried.
-/// The list takes leases again behind a session's take.
 #[test]
 fn a_gateways_list_takes_a_bound_of_named_leases() {
     let turns = Turned::default();

@@ -16,7 +16,6 @@ fn worker(url: &str, runtime: RuntimeType, labels: &[(&str, &str)]) -> Arc<dyn W
     Arc::new(builder.build())
 }
 
-/// The dtype `workers` agree on, the one fold over a slice.
 fn shared_image_wire_dtype(
     workers: &[Arc<dyn Worker>],
     overrides: &DtypeOverrides,
@@ -26,7 +25,6 @@ fn shared_image_wire_dtype(
     agreed
 }
 
-/// Pool planning agrees with assembly, including SGLang worker labels.
 #[test]
 fn a_worker_image_wire_dtype_is_what_its_assembly_writes() {
     let plain = DtypeOverrides::default();
@@ -145,7 +143,6 @@ fn the_shared_image_wire_dtype_needs_every_worker_to_agree() {
     );
 }
 
-/// Disagreeing SGLang workers must defer the wire write until selection.
 #[test]
 fn sglang_mixed_precision_fleet_defers_the_wire_write() {
     let narrow = worker(
@@ -162,13 +159,10 @@ fn sglang_mixed_precision_fleet_defers_the_wire_write() {
     assert_eq!(shared_image_wire_dtype(&[narrow, legacy], &policy), None);
 }
 
-/// A real ZMQ handshake supplies SGLang's dtype without an explicit label;
-/// overrides win and old or disagreeing schedulers retain float32. Before the handshake,
-/// the one-pass planner must not freeze a layout in the legacy precision.
 #[tokio::test]
 async fn sglang_zmq_dtype_comes_from_the_handshake_unless_overridden() {
     use engine_zmq_client::{
-        mock_engine::{connect_to_frontend, default_ready_response},
+        mock_engine::{connect_to_frontend, sglang_ready_response},
         protocol::handshake::EngineCoreReadyResponse,
         EngineId,
     };
@@ -219,7 +213,7 @@ async fn sglang_zmq_dtype_comes_from_the_handshake_unless_overridden() {
                 EngineId::from_engine_index(rank as u32),
                 EngineCoreReadyResponse {
                     multimodal_encoder_dtype: dtype.map(str::to_string),
-                    ..default_ready_response()
+                    ..sglang_ready_response()
                 },
             )
         });
@@ -261,14 +255,6 @@ async fn sglang_zmq_dtype_comes_from_the_handshake_unless_overridden() {
     }
 }
 
-/// The stages see the fleet's wire dtype by default: the one-pass wire
-/// write is on unless its switch turns it off, and then they get no
-/// dtype whatever the fleet agrees on (every request takes the two-pass
-/// path) while the resolution itself still answers. The default is read
-/// off the settings' built-in values; the wrapper is checked against the
-/// process's own setting, so the test holds whether or not the
-/// environment it runs in switches the write off. The switch's spellings
-/// are the settings module's tests.
 #[test]
 fn the_one_pass_wire_write_is_the_default_and_its_switch_turns_it_off() {
     use smg_worker::identity::basic::ConnectionMode;
@@ -321,9 +307,6 @@ fn the_one_pass_wire_write_is_the_default_and_its_switch_turns_it_off() {
     );
 }
 
-/// The up-front pixel bound holds only where every worker the selection
-/// can pick takes the tensors inline in the gateway's gRPC message: one
-/// worker on the SHM transport, a TRT-LLM pool or a ZMQ wire drops it.
 #[test]
 fn the_image_wire_cap_holds_only_for_an_inline_grpc_fleet() {
     use openai_protocol::worker::WorkerSpec;
@@ -440,13 +423,6 @@ fn the_image_wire_cap_holds_only_for_an_inline_grpc_fleet() {
     assert_eq!(fleet(vec![], &|| false), None, "no candidate, no bound");
 }
 
-/// A build without the lane (the default build: the exporter constructs but
-/// exports nothing, so every byte rides inline) never reads the lane as
-/// staging, whatever the lane's switches and listener say, and so keeps
-/// the bound for TokenSpeed; the build is asked before any exporter is
-/// built. The build's own answer is pinned at compile time (a const
-/// block, as clippy asks of an assertion on a constant), the reading's
-/// at run time.
 #[cfg(not(feature = "mm-rdma"))]
 #[test]
 fn a_build_without_the_rdma_lane_keeps_the_bound() {
@@ -462,11 +438,6 @@ fn a_build_without_the_rdma_lane_keeps_the_bound() {
     );
 }
 
-/// The dtype is resolved over the pools a mode's request can reach:
-/// the regular workers for the regular pipeline, the prefill and decode
-/// pools for a disaggregated one. A fleet whose pools read another width
-/// than its regular workers keeps the per-destination write (`None`)
-/// over the union, never a wire for the wrong pool.
 #[test]
 fn the_wire_dtype_is_resolved_over_the_pools_a_modes_pixels_can_reach() {
     use smg_worker::identity::basic::ConnectionMode;
@@ -486,8 +457,6 @@ fn the_wire_dtype_is_resolved_over_the_pools_a_modes_pixels_can_reach() {
                 .build(),
         )
     };
-    // Regular workers reading bfloat16 (the TokenSpeed default) next to
-    // prefill and decode workers pinned to float32 (SGLang).
     for worker in [
         worker(
             "grpc://regular-1:8000",
@@ -564,8 +533,6 @@ fn modality_dtype_precedes_global_then_worker_with_bfloat16_fallback() {
     );
 }
 
-/// An assembly keeps the process's own names borrowed and a worker's
-/// label as its one copy.
 #[test]
 fn an_assembly_keeps_a_workers_label_as_its_one_copy() {
     assert!(matches!(
@@ -578,10 +545,6 @@ fn an_assembly_keeps_a_workers_label_as_its_one_copy() {
     ));
 }
 
-/// The vLLM wire starts from the widest dtype and narrows only when asked,
-/// the opposite of the TokenSpeed default above. A worker reads the bytes at
-/// whatever width it knows, so guessing a narrower one turns every media
-/// request against an older worker into a failure or worse.
 #[test]
 fn vllm_dtype_stays_float32_until_something_asks_for_narrower() {
     assert_eq!(
@@ -598,10 +561,6 @@ fn vllm_dtype_stays_float32_until_something_asks_for_narrower() {
     );
 }
 
-/// The derived slot TTL must strictly exceed the worker's max hold, so the
-/// reaper can never reclaim a slot the worker could still be reading (a late
-/// READ against a recycled slot cross-wires images). The crate's `SlotPool`
-/// tests cover the mechanics; this pins the gateway's TTL-derivation policy.
 #[test]
 fn derived_rdma_slot_ttl_exceeds_worker_max_hold() {
     assert!(
@@ -612,26 +571,18 @@ fn derived_rdma_slot_ttl_exceeds_worker_max_hold() {
     );
 }
 
-/// The `SMG_RDMA_SLOT_TTL_S` override is honored only when it exceeds the worker
-/// hold; a too-small (or absent) value falls back to the derived `hold + slack`,
-/// so an operator can never silently reintroduce the recycled-under-READ bug.
 #[test]
 fn slot_ttl_override_must_exceed_hold() {
     let hold = Duration::from_secs(180);
-    // Override above the hold is honored verbatim.
     assert_eq!(resolve_slot_ttl(Some(600), hold), Duration::from_secs(600));
-    // Override at or below the hold is rejected -> derived hold + slack.
     assert_eq!(
         resolve_slot_ttl(Some(180), hold),
         hold + RDMA_SLOT_TTL_SLACK
     );
     assert_eq!(resolve_slot_ttl(Some(10), hold), hold + RDMA_SLOT_TTL_SLACK);
-    // No override -> derived.
     assert_eq!(resolve_slot_ttl(None, hold), hold + RDMA_SLOT_TTL_SLACK);
 }
 
-/// A slot count that would blow past the arena cap is reduced to fit (>= 1),
-/// while a normal request passes through untouched.
 #[test]
 fn pool_slots_capped_to_arena_max() {
     let slot_bytes = 1024 * 1024 * 1024; // 1 GiB
@@ -644,9 +595,6 @@ fn pool_slots_capped_to_arena_max() {
 #[test]
 #[cfg(target_os = "linux")]
 fn local_shm_namespace_id_resolves_on_linux() {
-    // /proc/.../boot_id and /dev/shm both exist on the Linux CI/runtime
-    // image, so the token must resolve to `<boot_id>:<st_dev>`. If it ever
-    // returned None, `auto` would silently never enable SHM.
     let id = local_shm_namespace_id().expect("shm namespace id should resolve on Linux");
     assert!(
         id.contains(':'),
@@ -659,10 +607,6 @@ fn local_shm_namespace_id_resolves_on_linux() {
     );
 }
 
-/// One walk serves the three answers and each reads the pool to its own end:
-/// the transparency rule ends at the second worker of a fleet that mixes
-/// runtimes, while the dtype and the byte bound still read the worker after
-/// it, which takes its pixels as files.
 #[test]
 fn each_wire_answer_reads_the_pools_to_its_own_end() {
     use openai_protocol::worker::WorkerSpec;
@@ -707,9 +651,6 @@ fn each_wire_answer_reads_the_pools_to_its_own_end() {
     );
 }
 
-/// The runtime the router's pipeline lays its configs for is the one every
-/// worker of the pools runs: SGLang pools answer SGLang, vLLM pools vLLM, and
-/// a pair that mixes the two answers none.
 #[test]
 fn the_pools_answer_the_one_runtime_their_workers_run() {
     use openai_protocol::worker::WorkerSpec;

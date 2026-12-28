@@ -1,0 +1,46 @@
+shows: A key on the canary side and a key on the stable side each stay on one worker and on their own side, while requests with no key take the workers in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send:
+      as: canary-key
+      count: 4
+      headers: { x-canary: "on", x-session-id: talk-1 }
+  # The canary key's four decisions are the canary profile's, before any other.
+  - until:
+      metric: { name: smg_worker_selection_total, labels: { policy: next }, is: 4 }
+  - send:
+      as: stable-key
+      count: 4
+      headers: { x-session-id: talk-2 }
+  - send: { as: no-key, count: 4 }
+
+expect:
+  - answers:
+      of: canary-key
+      status: 200
+      one_worker: true
+  - answers:
+      of: stable-key
+      status: 200
+      one_worker: true
+  - answers:
+      of: no-key
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  # Each key's decisions are counted under its own side's profile.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 4
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 8
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 2

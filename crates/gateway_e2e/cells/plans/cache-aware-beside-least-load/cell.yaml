@@ -114,7 +114,7 @@ script:
         messages: [*beta-head, *question, *answer, *second, *answer, *third]
 
   # `a` holds the alpha conversations and is filled: a long queue and most
-  # of its KV cache in use, under the overload thresholds. `kv-pressure` is
+  # of its KV cache in use. `kv-pressure` is
   # off at its defaults, as the preset writes it, so a new conversation,
   # which no worker holds, goes to the idle `b` and `c` by load alone.
   - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 6, num_waiting_uncached_tokens: 200000, token_usage: 0.7 } }

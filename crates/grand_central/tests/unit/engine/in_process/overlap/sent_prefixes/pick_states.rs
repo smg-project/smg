@@ -1,11 +1,5 @@
-//! When a pick reports overlap, it uses the first target. An unnamed target reports a miss in
-//! whole request blocks. `Overlap::NONE` means no report. Tree hits use the classic ratio's
-//! matched and total counts in tokens or UTF-8 bytes.
-
 use super::*;
 
-/// With this nonempty event index, a miss records no prefix. Without the index the predictor
-/// learns from the miss's pick.
 #[test]
 fn a_pick_states_its_workers_entry_of_the_rows_the_engine_named() {
     let (affinity, _, index) = hosted(true);
@@ -57,15 +51,12 @@ fn a_pick_made_inside_a_hosts_token_tree_states_the_matchs_tokens() {
     let longer = tokens(1_000, 6);
     let shared = holds(64, 96, OverlapSource::Tree);
     assert_eq!(stated_in_tree(&bed, &longer, 1), shared);
-    // With neither a token entry nor an event index, this tree-mode request reports a block miss.
     let hashes = hashed(&asked);
     assert_eq!(bed.states(&request(&hashes, 7, NOW), 1), miss);
     let named = bed.decide(&request(&hashes, 7, NOW), None);
     assert_eq!(named.expect("rows named").tree, None);
 }
 
-/// Text lengths must agree with the holder's UTF-8 windows and `TEXT_BYTES_PER_TOKEN`.
-/// A pick outside the matching holders still reports a miss.
 #[test]
 fn a_pick_made_inside_a_hosts_string_tree_states_the_matchs_bytes() {
     let (affinity, _tree) = lending_text(false);
@@ -97,8 +88,6 @@ fn a_pick_made_inside_a_hosts_string_tree_states_the_matchs_bytes() {
     assert_eq!(bed.states(&request(&hashes, 7, NOW), 1), miss);
 }
 
-/// By default the session rule's `Told` pick reports overlap as the profile's own pick would.
-/// `Untold` bypasses the profile like a gateway sticky placement, even with a host-filled column.
 #[test]
 fn a_pick_its_rule_keeps_from_the_profile_states_nothing() {
     let (affinity, _, index) = hosted(true);
@@ -126,8 +115,6 @@ fn a_pick_its_rule_keeps_from_the_profile_states_nothing() {
     }
 }
 
-/// A shadow can require a column, but only the live profile's affinity use counts for reporting.
-/// Classic observes the ratio only inside the cache-aware policy.
 #[test]
 fn a_shadow_that_reads_affinity_states_nothing_of_the_live_pick() {
     let bound = |live: &str, shadow: &str| {

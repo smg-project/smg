@@ -6,7 +6,6 @@
 
 # Python bindings
 /bindings/python @CatherineSue @key4ng @gongwei-130 @slin1237 @smg-project-bot
-/bindings/golang @slin1237 @smg-project-bot
 
 # E2E tests
 /e2e_test @CatherineSue @key4ng @XinyueZhang369 @slin1237 @smg-project-bot

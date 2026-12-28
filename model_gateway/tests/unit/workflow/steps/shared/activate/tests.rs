@@ -34,8 +34,6 @@ fn already_ready_worker_needs_no_transition() {
 
 #[test]
 fn zmq_worker_is_left_pending_for_the_connect_signal() {
-    // The whole point of PR B: a ZMQ worker must NOT be optimistically
-    // activated — it is promoted only when its handshake lands.
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("ipc:///tmp/w.ipc")
             .connection_mode(ConnectionMode::Zmq)
@@ -53,12 +51,8 @@ fn test_app_context() -> Arc<AppContext> {
     app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()))
 }
 
-/// The activation is a registry transition, published as a
-/// `StatusChanged` event: the capacity tracker recomputes the backend
-/// capacity on it, as every other subscriber reacts to it. A direct
-/// status flip left the capacity at whatever the `Registered` event's
-/// recompute had seen, which raced the activation (a second worker's
-/// slots were often never added).
+/// A direct status flip left the capacity at whatever the `Registered` event's recompute had seen,
+/// which raced the activation.
 #[tokio::test]
 async fn activating_a_registered_worker_publishes_its_status_transition() {
     let app_context = test_app_context();
@@ -71,7 +65,6 @@ async fn activating_a_registered_worker_publishes_its_status_transition() {
             .build(),
     );
     registry.register(Arc::clone(&worker)).expect("registered");
-    // The registration's own event is not the one under test.
     while let Ok(event) = events.try_recv() {
         assert!(matches!(event, WorkerEvent::Registered { .. }));
     }
@@ -105,10 +98,6 @@ async fn activating_a_registered_worker_publishes_its_status_transition() {
     );
 }
 
-/// A registration's late activation writes the worker it registered or a
-/// successor of it, and no other. Once a removal took that worker, a worker
-/// registered under the URL is another registration's: it keeps the status
-/// it reads and nothing is published.
 #[tokio::test]
 async fn a_late_activation_leaves_a_worker_registered_under_its_url_since_a_removal() {
     let app_context = test_app_context();

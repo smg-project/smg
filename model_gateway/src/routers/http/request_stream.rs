@@ -1,6 +1,3 @@
-//! Streamed request-body pass-through: byte accounting for the ingress
-//! payload cap and client-wait tracking for the stall watchdog.
-
 use std::{
     io,
     pin::Pin,
@@ -16,20 +13,12 @@ use bytes::Bytes;
 use futures_util::Stream;
 use tokio::{sync::Notify, time::Instant};
 
-/// Sentinel for `waiting_since_ms`: no client wait is in progress.
 const NOT_WAITING: u64 = u64::MAX;
 
-/// Shared view of a streamed request body: client-wait state for the stall
-/// watchdog, plus the terminal payload-limit flag the dispatcher maps to 413.
-///
-/// The stall clock runs only while the upstream sender is actively waiting on
-/// the client — an inbound poll returned `Pending`. While the worker applies
-/// backpressure the body is not polled, no wait is recorded, and the watchdog
-/// stays disarmed: a slow worker read must never be blamed on the client.
+/// Worker backpressure leaves the body unpolled and must not count as a client stall.
 pub(crate) struct StreamProgress {
     started: Instant,
-    /// Milliseconds after `started` at which the current client wait began,
-    /// or [`NOT_WAITING`].
+    /// Wait start in milliseconds since `started`, or `NOT_WAITING` when no wait is active.
     waiting_since_ms: AtomicU64,
     wait_started: Notify,
     body_complete: AtomicBool,
@@ -49,8 +38,6 @@ impl StreamProgress {
         }
     }
 
-    /// An inbound poll returned `Pending`: the sender wants bytes the client
-    /// has not produced. Starts the wait clock unless one is already running.
     fn client_pending(&self) {
         if self.waiting_since_ms.load(Ordering::Relaxed) != NOT_WAITING {
             return;
@@ -62,24 +49,31 @@ impl StreamProgress {
         self.wait_started.notify_one();
     }
 
-    /// The inbound stream yielded (bytes, error, or end): stop the wait clock.
     fn client_progress(&self) {
         self.waiting_since_ms.store(NOT_WAITING, Ordering::Relaxed);
+    }
+
+    fn over_limit(&self) {
+        self.limit_exceeded.store(true, Ordering::Relaxed);
+    }
+
+    fn inbound_failed(&self) {
+        self.inbound_error.store(true, Ordering::Relaxed);
+    }
+
+    fn body_completed(&self) {
+        self.body_complete.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn limit_exceeded(&self) -> bool {
         self.limit_exceeded.load(Ordering::Relaxed)
     }
 
-    /// True when the inbound body stream itself failed (client disconnect or
-    /// reset mid-upload) — a client-caused abort, never worker-attributed.
+    /// Treat non-limit inbound stream errors as client aborts, never as worker failures.
     pub(crate) fn inbound_error(&self) -> bool {
         self.inbound_error.load(Ordering::Relaxed)
     }
 
-    /// Resolves once a single client wait has lasted `idle`. Never resolves
-    /// while no wait is in progress (worker backpressure), after the body is
-    /// fully forwarded, or when `idle` is `None` (watchdog disabled).
     pub(crate) async fn stalled(&self, idle: Option<Duration>) {
         let Some(idle) = idle else {
             return std::future::pending().await;
@@ -90,8 +84,7 @@ impl StreamProgress {
             }
             let seen = self.waiting_since_ms.load(Ordering::Relaxed);
             if seen == NOT_WAITING {
-                // notify_one stores a permit, so a wait that starts between
-                // the load above and this await is not missed.
+                // `notify_one` saves a permit if a wait starts between the load and this await.
                 self.wait_started.notified().await;
                 continue;
             }
@@ -99,8 +92,6 @@ impl StreamProgress {
                 .checked_add(idle)
                 .and_then(|window| self.started.checked_add(window))
             {
-                // An unrepresentable deadline can never pass: park like a
-                // disabled watchdog.
                 None => std::future::pending::<()>().await,
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
             }
@@ -114,11 +105,7 @@ impl StreamProgress {
     }
 }
 
-/// Counts request-body bytes against `limit` as they stream to the worker,
-/// reporting client-wait transitions to [`StreamProgress`]. An over-limit
-/// body — caught by this counter or surfaced as an ingress `LengthLimitError`
-/// from the inner stream — flags the shared limit marker and terminates with
-/// an error, which aborts the upstream send.
+/// The dispatcher maps a failed send with the limit flag set to 413.
 pub(crate) struct CappedBodyStream<S> {
     inner: S,
     progress: Arc<StreamProgress>,
@@ -157,7 +144,7 @@ where
                 this.forwarded = this.forwarded.saturating_add(chunk.len());
                 if this.forwarded > this.limit {
                     this.done = true;
-                    this.progress.limit_exceeded.store(true, Ordering::Relaxed);
+                    this.progress.over_limit();
                     return Poll::Ready(Some(Err(io::Error::other(
                         "request body exceeded the payload limit",
                     ))));
@@ -168,16 +155,16 @@ where
                 this.done = true;
                 this.progress.client_progress();
                 if is_length_limit_error(&e) {
-                    this.progress.limit_exceeded.store(true, Ordering::Relaxed);
+                    this.progress.over_limit();
                 } else {
-                    this.progress.inbound_error.store(true, Ordering::Relaxed);
+                    this.progress.inbound_failed();
                 }
                 Poll::Ready(Some(Err(io::Error::other(e))))
             }
             Poll::Ready(None) => {
                 this.done = true;
                 this.progress.client_progress();
-                this.progress.body_complete.store(true, Ordering::Relaxed);
+                this.progress.body_completed();
                 Poll::Ready(None)
             }
             Poll::Pending => {
@@ -188,7 +175,6 @@ where
     }
 }
 
-/// True when `err`'s source chain contains the ingress body-limit error.
 fn is_length_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(err) = current {

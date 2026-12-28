@@ -1,0 +1,22 @@
+# `turns` reads no hash ring; `ring` places each request by its `x-conv`
+# routing key on the gateway's BLAKE3 ring, carried to the controller in
+# `DecideRequest.canary_ring_positions`.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+  routing_key:
+    sources: [{ header: x-conv }]
+profiles:
+  turns:
+    filter: [healthy]
+    pick: round-robin
+  ring:
+    filter: [healthy]
+    score: [consistent-hash]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: turns
+    canary:
+      profile: ring
+      header: { name: x-canary, values: ["on"] }

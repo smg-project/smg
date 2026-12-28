@@ -1,0 +1,28 @@
+shows: A share written auto on one gateway passes eight of ten requests under a budget of eight, as a share of one does, and refuses two with 429 policy_rate_limit_exceeded.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: burst, count: 10, at_once: true }
+
+expect:
+  # A share of one half would pass 4 here, and the whole share passes 8.
+  - answers:
+      of: burst
+      status: { 200: 8, 429: 2 }
+      worker: { a: 8 }
+  - answers:
+      of: burst
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+  - received: { a: 8 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 8
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 2

@@ -1,8 +1,3 @@
-//! What taking a request's string stops allocates, pinned at today's count,
-//! so the next change that copies the list on the way to the engine fails a
-//! test rather than moving a bench inside its noise. A separate executable,
-//! so it can declare the counting allocator the pin needs.
-
 #![expect(
     clippy::print_stderr,
     reason = "the count a pin reads is printed for the Numbers table"
@@ -23,7 +18,6 @@ use llm_tokenizer::{traits::Tokenizer, MockTokenizer};
 use smg_grpc_client::vllm_proto::SamplingParams;
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -51,18 +45,14 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// The two single-token string stops of the pinned request, as a chat
-/// request with `stop: ["Hello", "world"]` reaches the dispatch stage.
 const TWO_STOPS: [&str; 2] = ["Hello", "world"];
 
-/// A request's sampling params with the two stops and no stop ids yet.
 fn params_with_two_stops() -> SamplingParams {
     SamplingParams {
         stop: Vec::from(TWO_STOPS.map(String::from)),
@@ -70,17 +60,11 @@ fn params_with_two_stops() -> SamplingParams {
     }
 }
 
-/// Allocation calls of taking two single-token stops off a request beyond
-/// the tokenizer's own two encodes: the first push into `stop_token_ids`,
-/// and nothing for the strings themselves, which the caller keeps and the
-/// encoder borrows. The tokenizer's share is measured beside the call, so
-/// an allocation added to the mock's `encode` moves nothing here.
 const TAKE_TWO_STOPS_OWN_CALLS: usize = 1;
 
 #[test]
 fn taking_two_single_token_stops_allocates_this_much() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
-    // A warm-up call pays whatever the tokenizer sets up on its first encode.
     let mut warm = params_with_two_stops();
     let _ = take_vllm_string_stops(&mut warm, Some(&tokenizer));
     let ((), encoder_calls) = allocations_during(|| {

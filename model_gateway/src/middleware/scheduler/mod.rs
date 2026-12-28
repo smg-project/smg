@@ -1,5 +1,3 @@
-//! Priority-aware admission scheduler.
-
 pub mod admission;
 pub mod class;
 pub mod config;

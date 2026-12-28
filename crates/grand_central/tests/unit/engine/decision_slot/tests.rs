@@ -43,8 +43,6 @@ fn a_guard_dropped_while_a_later_one_lives_leaves_the_later_name() {
     assert_eq!(DecisionSlot::acting(), None, "no guard is left");
 }
 
-/// A drop that leaves two guards: the thread acts as the newer of the
-/// two, whichever of three went.
 #[test]
 fn a_drop_that_leaves_two_guards_leaves_the_newer_name() {
     for gone in 0..3 {
@@ -63,8 +61,6 @@ fn a_drop_that_leaves_two_guards_leaves_the_newer_name() {
     }
 }
 
-/// A guard kept in a field and renewed by assignment: the new guard
-/// enters before the old one drops, and the name holds at each renewal.
 #[test]
 fn a_guard_renewed_by_assignment_keeps_its_name() {
     let mut held = DecisionSlot::new(4).enter();
@@ -76,16 +72,10 @@ fn a_guard_renewed_by_assignment_keeps_its_name() {
     assert_eq!(DecisionSlot::acting(), None);
 }
 
-/// A guard's number is one more than the newest live guard's, so it
-/// grows by one a renewal while any guard lives, and no two live guards
-/// share one. Here a guard has outlived the renewals a `u32` counts: the
-/// next renewal takes a number of its own, and the old guard's drop
-/// leaves the renewed name acting.
 #[test]
 fn a_guard_that_outlives_the_renewals_a_u32_counts_shares_no_number() {
     let old = DecisionSlot::new(1).enter();
     let mut renewed = DecisionSlot::new(2).enter();
-    // What that many renewals leave: the renewed guard's number.
     renewed.number = u32::MAX.into();
     LIVE.with_borrow_mut(|live| live.last_mut().expect("two guards live").0 = renewed.number);
     let next = DecisionSlot::new(2).enter();
@@ -100,16 +90,11 @@ fn a_guard_that_outlives_the_renewals_a_u32_counts_shares_no_number() {
     assert_eq!(DecisionSlot::acting(), None, "no guard is left");
 }
 
-/// The name acting once the kept guard dropped, then the names acting
-/// under and after a guard entered there: `None` where the entry
-/// panicked.
 type AtEndReport = (
     Option<DecisionSlot>,
     Option<(Option<DecisionSlot>, Option<DecisionSlot>)>,
 );
 
-/// A value a thread keeps to its end: it drops the guard it kept, then
-/// enters and drops another, and reports what the thread acted as.
 struct AtEnd {
     kept: Option<DecisionSlotGuard>,
     report: mpsc::Sender<AtEndReport>,
@@ -133,15 +118,11 @@ thread_local! {
     static AT_END: RefCell<Option<AtEnd>> = const { RefCell::new(None) };
 }
 
-/// At a thread's end its thread-locals go one after another, and one
-/// first used ahead of the thread's first guard outlives the thread's
-/// list of guards. A guard it kept drops there and leaves no name
-/// acting, and a guard entered there names the thread until it drops.
 #[test]
 fn a_guard_kept_or_entered_past_its_threads_list_names_the_thread_while_it_lives() {
     let (report, reported) = mpsc::channel();
     std::thread::spawn(move || {
-        // Used first: the thread's list is gone when this value goes.
+        // Used first, so the thread's guard list is gone when `AT_END` drops.
         AT_END.with_borrow_mut(|at_end| *at_end = Some(AtEnd { kept: None, report }));
         let kept = DecisionSlot::new(4).enter();
         AT_END.with_borrow_mut(|at_end| {

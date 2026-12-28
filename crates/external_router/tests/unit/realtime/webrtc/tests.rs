@@ -27,7 +27,6 @@ fn validate_sdp_rejects_empty() {
     assert!(validate_sdp(b"").is_err());
 }
 
-/// An audio offer of a session at a loopback candidate.
 fn audio_offer() -> String {
     let mut rtc = RtcConfig::new().build(Instant::now());
     let addr: SocketAddr = "127.0.0.1:50000".parse().unwrap();
@@ -38,9 +37,6 @@ fn audio_offer() -> String {
     offer.to_sdp_string()
 }
 
-/// An offer is taken only where it names a sha-256 fingerprint, the hash
-/// name in any case; one that names sha-1 alone is refused before any
-/// upstream work.
 #[test]
 fn validate_sdp_takes_an_offer_only_with_a_sha256_fingerprint() {
     let offer = audio_offer();
@@ -58,10 +54,8 @@ fn validate_sdp_takes_an_offer_only_with_a_sha256_fingerprint() {
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
 }
 
-/// Where the session level and the transport level of an offer name
-/// different hashes, the offer is handed on with its sha-256 line alone:
-/// the parser reads the transport level first, and no other digest is left
-/// for it to take.
+/// Only the sha-256 line is handed on: the parser reads the transport level first, and no other
+/// digest may be left for it to take.
 #[test]
 fn validate_sdp_hands_on_the_sha256_fingerprint_lines_alone() {
     let offer = audio_offer();
@@ -93,18 +87,10 @@ fn validate_sdp_hands_on_the_sha256_fingerprint_lines_alone() {
 
 #[test]
 fn parse_sdp_requires_model() {
-    // Empty/whitespace query model is rejected before SDP validation.
     let body = Bytes::from_static(b"v=0\r\n");
     assert!(parse_sdp(&body, "   ").is_err());
 }
 
-/// The bridge set-up line names the worker masked: a worker registered
-/// with credentials at a port nobody listens on cannot take the upstream
-/// offer, and neither the set-up line nor the failure line carries the
-/// credentials. The model rides as its own field, so the query the
-/// upstream URL carries it in is not missed when the address is cut at
-/// its path. The offer names a sha-256 fingerprint, so the setup gets as
-/// far as the upstream request.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn the_bridge_set_up_line_names_the_worker_masked() {

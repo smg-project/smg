@@ -1,20 +1,12 @@
-//! The table that finds a rank's credit: `RankTable`, and its slots as a
-//! decision's row loop takes them.
-
 use std::{hash::BuildHasher, sync::Arc};
 
 use rustc_hash::FxBuildHasher;
 
 use super::{RankCredit, RankKey};
 
-/// A slot of a [`RankTable`]: a rank beside its entry, or free.
 type RankSlot = Option<(RankKey, Arc<RankCredit>)>;
 
-/// A tally's entries by rank, as a decision's row loop reads them. Each slot
-/// holds a rank beside its entry: a read starts at the slot the pair's hash
-/// names and walks to the rank or to a free slot, where a general map's
-/// probe of a group of slots cost a least-load decision about 3 % at 72
-/// rows. At most half of the slots are held, so a walk ends.
+/// At most half of the slots are held, so a walk to the rank or a free slot ends.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RankTable {
     /// A power of two of slots, or none.
@@ -22,10 +14,8 @@ pub(crate) struct RankTable {
     held: usize,
 }
 
-/// A [`RankTable`]'s slots, taken once ahead of a decision's row loop. The
-/// loop finds each row's entry among them and loads the table's own words
-/// at no row. A read through the table loads them anew at every row: the
-/// loop calls a release, which may write memory for all the compiler knows.
+/// Taken once ahead of a decision's row loop: a read through the table reloads its words at every
+/// row, since the loop calls a release the compiler assumes may write memory.
 #[derive(Clone, Copy)]
 pub(crate) struct RankRows<'a> {
     slots: &'a [RankSlot],
@@ -34,7 +24,6 @@ pub(crate) struct RankRows<'a> {
 impl<'a> RankRows<'a> {
     #[inline(always)]
     pub(crate) fn get(&self, rank: &RankKey) -> Option<&'a Arc<RankCredit>> {
-        // A count nothing was sent under answers before it hashes.
         if self.slots.is_empty() {
             return None;
         }
@@ -51,9 +40,6 @@ impl<'a> RankRows<'a> {
 }
 
 impl RankTable {
-    /// The slot a walk for `rank` starts at, before the table's mask: the
-    /// hash a map takes of the pair, so ids a program states in a pattern
-    /// start apart.
     #[inline(always)]
     pub(super) fn start(rank: &RankKey) -> usize {
         FxBuildHasher.hash_one(rank) as usize
@@ -64,7 +50,6 @@ impl RankTable {
         self.rows().get(rank)
     }
 
-    /// The table's slots as a row loop takes them, once ahead of its rows.
     #[inline(always)]
     pub(crate) fn rows(&self) -> RankRows<'_> {
         RankRows { slots: &self.slots }
@@ -106,9 +91,7 @@ impl RankTable {
         self.held += 1;
     }
 
-    /// The table of the entries `stays` keeps, laid anew in as many slots,
-    /// and in none where no entry stays: a walk stops at a free slot, so
-    /// none is freed in place.
+    /// A walk stops at a free slot, so no slot is freed in place; the table is laid anew.
     pub(super) fn retained(
         &self,
         mut stays: impl FnMut(&RankKey, &Arc<RankCredit>) -> bool,

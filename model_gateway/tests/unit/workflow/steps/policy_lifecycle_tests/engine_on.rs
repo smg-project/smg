@@ -1,13 +1,3 @@
-//! The lifecycle's cases with Grand Central on.
-//!
-//! Each case of the parent runs here once more, on a context whose engine
-//! decides under the spec the routing settings mean. A worker's `policy`
-//! label then builds no policy object. The model's first registration
-//! decides the policy by it, and the spec that names it is put in force on
-//! the running engine. So what a case reads as the model's policy is the
-//! policy of the profile that places the model's single requests there,
-//! and `None` once the settings' own profile places them again.
-
 use smg_grand_central::document::PRESETS;
 
 use super::*;
@@ -17,15 +7,10 @@ use crate::{
 };
 
 thread_local! {
-    /// The contexts this thread's case made with the engine on: a case
-    /// that made none ran under the classic policies and proves nothing
-    /// here ([`with_the_engine_on`]).
+    /// A case that made no context here ran under the classic policies and proves nothing.
     static STARTED: Cell<u32> = const { Cell::new(0) };
 }
 
-/// An app context over `config` with Grand Central on, started as a
-/// test's context starts it: over the stock stages, with the maker of the
-/// specs a label builds.
 pub(super) fn app_context(mut config: RouterConfig) -> Arc<AppContext> {
     STARTED.set(STARTED.get() + 1);
     config.grand_central = true;
@@ -52,10 +37,6 @@ pub(super) fn app_context(mut config: RouterConfig) -> Arc<AppContext> {
     Arc::new(context)
 }
 
-/// The policy a label gave `model`: the preset whose profile for the
-/// model, named by the crate's rule, places the model's single requests.
-/// `None` where the settings' own profile places them, as before the
-/// model's first label and behind its last worker.
 pub(super) fn policy_of(app_context: &AppContext, model: &str) -> Option<&'static str> {
     let policies = &app_context.policy_registry;
     assert_eq!(policies.classic_made_or_asked(), 0, "no policy object");
@@ -64,9 +45,8 @@ pub(super) fn policy_of(app_context: &AppContext, model: &str) -> Option<&'stati
     PRESETS.into_iter().find(|name| placing == own(name))
 }
 
-/// Runs `case`, a case of the parent, with the engine on. The case must
-/// make its context here: one that makes it on another thread would run
-/// under the classic policies.
+/// The case must make its context on this thread: one made on another thread would run under the
+/// classic policies.
 fn with_the_engine_on(case: fn()) {
     ENGINE_ON.set(true);
     case();

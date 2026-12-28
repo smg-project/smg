@@ -66,9 +66,6 @@ metric_b_total{source="w1"} 10
 
 #[test]
 fn test_colons_in_names_and_label_values_are_preserved() {
-    // Engines export `sglang:`/`vllm:`-prefixed metrics; colons must survive
-    // aggregation so the same queries work against an engine's /metrics and
-    // the gateway's /engine_metrics.
     let pack = |addr: &str, value: u32| MetricPack {
         labels: vec![("worker_addr".to_string(), addr.to_string())],
         metrics_text: format!(
@@ -95,9 +92,6 @@ sglang:num_running_reqs{model_name="org/model:v1",worker_addr="http://10.0.0.2:8
 
 #[test]
 fn test_colon_and_underscore_twins_stay_distinct() {
-    // `a:b` and `a_b` are different Prometheus metrics; replacing colons with
-    // underscores merged them into one family. Leading and doubled colons are
-    // valid metric-name characters too.
     let pack = MetricPack {
         labels: vec![("worker_addr".to_string(), "w1".to_string())],
         metrics_text: "
@@ -176,7 +170,6 @@ valid_metric{source="worker2"} 123
 fn test_real() {
     let pack1 = MetricPack {
         labels: vec![("source".to_string(), "worker1".to_string())],
-        // https://docs.sglang.io/references/production_metrics.html
         metrics_text: r#"# HELP sglang:prompt_tokens_total Number of prefill tokens processed.
 # TYPE sglang:prompt_tokens_total counter
 sglang:prompt_tokens_total{model_name="meta-llama/Llama-3.1-8B-Instruct"} 8.128902e+06
@@ -342,14 +335,11 @@ sglang:gen_throughput{model_name="meta-llama/Llama-3.1-8B-Instruct",source="work
 # TYPE sglang:prompt_tokens_total counter
 sglang:prompt_tokens_total{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 8128902
 sglang:prompt_tokens_total{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 8128902"#;
-    // result output intentionally omitted for clippy compliance
     assert_eq_sorted(&result, expected);
 }
 
 #[test]
 fn test_mismatched_labels_pd_mode() {
-    // Simulates PD disaggregation: prefill worker has no dp_rank label,
-    // decode worker has dp_rank. Previously this caused a 500 error.
     let prefill = MetricPack {
         labels: vec![("worker_addr".to_string(), "prefill:8000".to_string())],
         metrics_text: r#"
@@ -369,18 +359,14 @@ sglang_num_running_reqs{dp_rank="0",engine_type="decode",model_name="kimi",tp_ra
         .to_string(),
     };
 
-    // Should succeed — not return an error
     let result = aggregate_metrics(vec![prefill, decode]).unwrap();
 
-    // Both workers should appear in the output
     assert!(result.contains("prefill:8000"), "prefill worker missing");
     assert!(result.contains("decode:8000"), "decode worker missing");
-    // Prefill sample should get dp_rank="" (padded)
     assert!(
         result.contains(r#"dp_rank="""#),
         "prefill should have empty dp_rank label"
     );
-    // Decode sample should keep dp_rank="0"
     assert!(
         result.contains(r#"dp_rank="0""#),
         "decode should keep dp_rank=0"
@@ -388,7 +374,6 @@ sglang_num_running_reqs{dp_rank="0",engine_type="decode",model_name="kimi",tp_ra
 }
 
 fn assert_eq_sorted(result: &str, expected: &str) {
-    // Split into lines and sort to handle BTreeMap ordering issues between test environments
     let mut result_lines: Vec<_> = result.trim().lines().map(|l| l.trim()).collect();
     let mut expected_lines: Vec<_> = expected.trim().lines().map(|l| l.trim()).collect();
     result_lines.sort_unstable();

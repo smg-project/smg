@@ -128,7 +128,6 @@ fn sni_precedence_exact_beats_longest_wildcard_beats_default() {
     };
     let resolver = DynamicSniResolver::from_config(&cfg).unwrap();
 
-    // Exact beats wildcard, case-insensitive and ignoring trailing dot.
     assert_eq!(
         resolver
             .resolve_hostname(Some("api.example.com"))
@@ -146,7 +145,6 @@ fn sni_precedence_exact_beats_longest_wildcard_beats_default() {
         leaf_der(&exact_cert).as_slice()
     );
 
-    // More specific wildcard beats broader wildcard.
     assert_eq!(
         resolver
             .resolve_hostname(Some("a.sub.example.com"))
@@ -156,7 +154,6 @@ fn sni_precedence_exact_beats_longest_wildcard_beats_default() {
         leaf_der(&sub_wild).as_slice()
     );
 
-    // Broader wildcard matches sibling subdomain.
     assert_eq!(
         resolver
             .resolve_hostname(Some("other.example.com"))
@@ -166,7 +163,6 @@ fn sni_precedence_exact_beats_longest_wildcard_beats_default() {
         leaf_der(&root_wild).as_slice()
     );
 
-    // Wildcard *.example.com does NOT match bare apex example.com -> falls back to default.
     assert_eq!(
         resolver.resolve_hostname(Some("example.com")).unwrap().cert[0].as_ref(),
         leaf_der(&default_cert).as_slice()
@@ -176,7 +172,6 @@ fn sni_precedence_exact_beats_longest_wildcard_beats_default() {
         leaf_der(&default_cert).as_slice()
     );
 
-    // Without a default certificate, unknown SNI returns None (fail closed).
     let no_default = DynamicSniResolver::from_config(&SniTableConfig {
         certificates: BTreeMap::from([("*.example.com".to_owned(), root_wild)]),
         default: None,
@@ -193,7 +188,6 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
     let good = generate_self_signed("api.example.com", &["api.example.com"], 10);
     let other = generate_self_signed("api.example.com", &["api.example.com"], 11);
 
-    // Debug output redacts private key bytes.
     let debug_str = format!("{good:?}");
     assert!(debug_str.contains("<redacted>"));
     assert!(!debug_str.contains("PRIVATE KEY"));
@@ -205,7 +199,6 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
     })
     .unwrap();
 
-    // 1. Corrupt certificate PEM.
     let bad_cert = SniTableConfig {
         certificates: BTreeMap::from([(
             "api.example.com".to_owned(),
@@ -222,7 +215,6 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
         Err(ListenerError::EmptyCertificateChain | ListenerError::InvalidCertificatePem(_))
     ));
 
-    // 2. Corrupt private key PEM.
     let bad_key = SniTableConfig {
         certificates: BTreeMap::from([(
             "api.example.com".to_owned(),
@@ -239,7 +231,6 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
         Err(ListenerError::InvalidPrivateKey(_))
     ));
 
-    // 3. Mismatched cert and private key.
     let mismatched = SniTableConfig {
         certificates: BTreeMap::from([(
             "api.example.com".to_owned(),
@@ -256,7 +247,6 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
         Err(ListenerError::KeyMismatch(_))
     ));
 
-    // 4. Malformed wildcard pattern.
     let bad_host = SniTableConfig {
         certificates: BTreeMap::from([("foo.*.example.com".to_owned(), good.clone())]),
         default: None,
@@ -267,7 +257,6 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
         Err(ListenerError::InvalidHostname(_))
     ));
 
-    // Active certificate must remain intact after all rejected updates.
     assert_eq!(
         resolver
             .resolve_hostname(Some("api.example.com"))
@@ -292,8 +281,6 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
     })
     .unwrap();
 
-    // Rotating api.example.com to a valid keypair signed for other.example.com fails closed
-    // and keeps serving the previous valid certificate.
     let err = resolver
         .update(&SniTableConfig {
             certificates: BTreeMap::from([("api.example.com".to_owned(), other_cert)]),
@@ -314,7 +301,6 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
         leaf_der(&api_cert).as_slice()
     );
 
-    // Certificate with no SAN extension at all is rejected even when CN matches.
     let err = resolver
         .update(&SniTableConfig {
             certificates: BTreeMap::from([("api.example.com".to_owned(), no_san_cert)]),
@@ -324,7 +310,6 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
         .unwrap_err();
     assert!(matches!(err, ListenerError::CertificateHostnameMismatch(_)));
 
-    // Wildcard SAN *.example.com covers single-label exact pattern api.example.com and *.example.com.
     resolver
         .update(&SniTableConfig {
             certificates: BTreeMap::from([
@@ -344,7 +329,6 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
         leaf_der(&wild_cert).as_slice()
     );
 
-    // Wildcard SAN *.example.com must NOT cover bare apex example.com or multi-level a.b.example.com.
     for uncovered in ["example.com", "a.b.example.com", "*.sub.example.com"] {
         let err = DynamicSniResolver::from_config(&SniTableConfig {
             certificates: BTreeMap::from([(uncovered.to_owned(), wild_cert.clone())]),
@@ -358,7 +342,6 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
         );
     }
 
-    // Exact SAN api.example.com must NOT cover wildcard pattern *.example.com.
     let err = DynamicSniResolver::from_config(&SniTableConfig {
         certificates: BTreeMap::from([("*.example.com".to_owned(), api_cert)]),
         default: None,
@@ -432,7 +415,6 @@ fn strict_rfc1123_hostname_validation_and_normalized_duplicates() {
         );
     }
 
-    // Keys colliding only after normalization must fail with DuplicateHostname.
     let api_cert = generate_self_signed("api.example.com", &["api.example.com"], 40);
     let err = DynamicSniResolver::from_config(&SniTableConfig {
         certificates: BTreeMap::from([
@@ -491,7 +473,6 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
     };
     let manager = ListenerManager::new(router, cfg);
 
-    // 1. Bind HTTPS listener on ephemeral port 0 with v1 cert + wildcard cert.
     manager
         .reconcile(vec![ListenerBinding {
             port: 0,
@@ -509,7 +490,6 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
     let addr = manager.active_addr(0).await.unwrap();
     assert_ne!(addr.port(), 0);
 
-    // Client trusting v1 succeeds; client trusting v2 fails verification.
     let resp = tls_client_trusting(&cert_v1, "api.example.com", addr)
         .get(format!("https://api.example.com:{}/ping", addr.port()))
         .send()
@@ -524,7 +504,6 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
         .await
         .is_err());
 
-    // Wildcard SNI matches *.wild.example.
     let resp = tls_client_trusting(&wild_cert, "svc.wild.example", addr)
         .get(format!("https://svc.wild.example:{}/ping", addr.port()))
         .send()
@@ -532,7 +511,6 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    // 2. Live zero-downtime cert swap to v2 on the SAME socket (no rebind!).
     manager
         .reconcile(vec![ListenerBinding {
             port: 0,
@@ -546,7 +524,6 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
         .unwrap();
     assert_eq!(manager.active_addr(0).await, Some(addr));
 
-    // Next TLS handshake observes cert v2; v1 is no longer served.
     let resp = tls_client_trusting(&cert_v2, "api.example.com", addr)
         .get(format!("https://api.example.com:{}/ping", addr.port()))
         .send()
@@ -559,7 +536,6 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
         .await
         .is_err());
 
-    // 2b. Reconcile with invalid PEM fails closed without disrupting the live cert v2 listener.
     let bad_reconcile = manager
         .reconcile(vec![ListenerBinding {
             port: 0,
@@ -587,7 +563,6 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    // 3. Reconciling empty bindings drains and closes the listener cleanly.
     manager.reconcile(vec![]).await.unwrap();
     assert!(manager.active_addr(0).await.is_none());
     assert!(tls_client_trusting(&cert_v2, "api.example.com", addr)
@@ -596,7 +571,6 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
         .await
         .is_err());
 
-    // 4. Plain HTTP listener bind and shutdown_all on ephemeral port 0.
     manager
         .reconcile(vec![ListenerBinding {
             port: 0,
@@ -638,7 +612,6 @@ async fn reconcile_applies_sni_swap_and_healthy_binds_despite_occupied_port() {
     let blocker = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let occupied_port = blocker.local_addr().unwrap().port();
 
-    // Bind initial HTTPS listener on an explicit port with cert_v1.
     let ports = pick_distinct_unused_ports(2);
     let https_port = ports[0];
     let new_http_port = ports[1];
@@ -656,8 +629,7 @@ async fn reconcile_applies_sni_swap_and_healthy_binds_despite_occupied_port() {
         .unwrap();
     let https_addr = manager.active_addr(https_port).await.unwrap();
 
-    // Reconcile rotates cert_v1 -> cert_v2 on https_port, tries to bind occupied_port
-    // (listed BEFORE the healthy new port), and adds new_http_port.
+    // The occupied port first: its failed bind must not stop the bindings listed after it.
     let err = manager
         .reconcile(vec![
             ListenerBinding {
@@ -691,10 +663,8 @@ async fn reconcile_applies_sni_swap_and_healthy_binds_despite_occupied_port() {
         other => panic!("expected BindErrors, got {other:?}"),
     }
 
-    // Occupied port was not added to active set.
     assert!(manager.active_addr(occupied_port).await.is_none());
 
-    // Existing HTTPS listener MUST serve the new rotated cert_v2 (and no longer cert_v1).
     assert_eq!(manager.active_addr(https_port).await, Some(https_addr));
     let resp = tls_client_trusting(&cert_v2, "api.example.com", https_addr)
         .get(format!("https://api.example.com:{https_port}/ping"))
@@ -708,7 +678,6 @@ async fn reconcile_applies_sni_swap_and_healthy_binds_despite_occupied_port() {
         .await
         .is_err());
 
-    // Healthy brand-new HTTP port MUST still be bound and serving.
     let new_http_addr = manager.active_addr(new_http_port).await.unwrap();
     let resp = http_client_builder()
         .timeout(Duration::from_secs(3))
@@ -827,7 +796,6 @@ async fn concurrent_drain_signals_all_ports_simultaneously_and_avoids_serial_wai
         probe_elapsed < grace * 3 / 4,
         "expected immediate refusal on ports 2 & 3, took {probe_elapsed:?}"
     );
-    // Total drain across 3 ports must be ~1x grace (2s), far below sequential 3x (6s).
     assert!(
         drain_elapsed < grace * 2,
         "expected concurrent ~1x grace drain across 3 ports, took {drain_elapsed:?}"
@@ -937,7 +905,6 @@ async fn reconcile_concurrently_drains_removed_ports_without_holding_lock() {
     );
     let _ = (r1, r2);
 
-    // Inside one grace; the drain sits between one grace and the sequential 2x (4s).
     assert!(
         probe_elapsed < grace * 3 / 4,
         "expected immediate refusal and unlocked map during reconcile drain, took {probe_elapsed:?}"
@@ -971,7 +938,6 @@ async fn reconcile_live_protocol_change_https_to_http_on_same_port() {
 
     let port = pick_distinct_unused_ports(1)[0];
 
-    // 1. Start HTTPS on port.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -994,7 +960,6 @@ async fn reconcile_live_protocol_change_https_to_http_on_same_port() {
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "pong");
 
-    // 2. Directly switch HTTPS -> HTTP on the same port with NO intermediate empty reconcile.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -1053,7 +1018,6 @@ async fn reconcile_rejects_duplicate_port_without_mutating_active_listeners() {
         .unwrap_err();
     assert!(matches!(err, ListenerError::DuplicatePort(p) if p == port));
 
-    // Existing listener remains live and serving.
     assert_eq!(manager.active_addr(port).await, Some(addr));
     let resp = http_client_builder()
         .timeout(Duration::from_secs(3))
@@ -1117,7 +1081,6 @@ async fn shutdown_during_protocol_change_drain_leaves_port_closed() {
                 .expect("request did not reach /hold handler")
                 .expect("entered channel closed");
             tokio::join!(
-                // The held request keeps the old HTTP listener draining.
                 manager.reconcile(vec![ListenerBinding {
                     port,
                     protocol: ListenerProtocol::Https(SniTableConfig {
@@ -1253,8 +1216,6 @@ async fn shutdown_signals_untouched_ports_immediately_during_reconcile_drain() {
     );
     reconcile_res.unwrap();
 
-    // Inside one grace; the shutdown sits between one grace and the 2x a drain
-    // awaited behind the reconcile drain would take.
     assert!(
         probe_elapsed < grace * 3 / 4,
         "expected immediate refusal on untouched port, took {probe_elapsed:?}"
@@ -1355,7 +1316,6 @@ async fn cancelled_shutdown_during_reconcile_drain_allows_rebind() {
                         );
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                    // Cancel shutdown_all while it awaits `lifecycle`.
                     let timed_out =
                         tokio::time::timeout(Duration::from_millis(50), manager.shutdown_all())
                             .await;
@@ -1370,7 +1330,6 @@ async fn cancelled_shutdown_during_reconcile_drain_allows_rebind() {
     );
     reconcile_res.0.unwrap();
 
-    // Verify `change_port` completed its HTTPS rebind before the next reconcile removes it.
     assert_eq!(manager.active_addr(change_port).await, Some(change_addr));
     let tls_client = tls_client_trusting(&cert, "api.example.com", change_addr);
     let tls_resp = tls_client
@@ -1381,8 +1340,6 @@ async fn cancelled_shutdown_during_reconcile_drain_allows_rebind() {
     assert_eq!(tls_resp.status(), 200);
     assert_eq!(tls_resp.text().await.unwrap(), "pong");
 
-    // A subsequent same-protocol reconcile must reopen `keep_port` instead of
-    // treating the drained/cancelled listener as still active.
     manager
         .reconcile(vec![ListenerBinding {
             port: keep_port,
@@ -1414,7 +1371,6 @@ fn wildcard_entry_does_not_shadow_default_for_multi_label_subdomain() {
     })
     .unwrap();
 
-    // Single-label subdomain matches `*.example.com`.
     assert_eq!(
         resolver
             .resolve_hostname(Some("b.example.com"))
@@ -1423,8 +1379,6 @@ fn wildcard_entry_does_not_shadow_default_for_multi_label_subdomain() {
             .as_ref(),
         leaf_der(&wildcard).as_slice()
     );
-    // Multi-label subdomain is NOT covered by `*.example.com` and must fall
-    // through to the default certificate.
     assert_eq!(
         resolver
             .resolve_hostname(Some("a.b.example.com"))
@@ -1469,7 +1423,6 @@ fn trailing_dot_dns_san_and_malformed_intermediate_der_are_rejected() {
         valid_leaf.as_slice()
     );
 
-    // Valid leaf + valid second certificate succeeds.
     let mut valid_chain = valid.clone();
     valid_chain.cert_pem.extend_from_slice(&valid.cert_pem);
     resolver
@@ -1488,8 +1441,6 @@ fn trailing_dot_dns_san_and_malformed_intermediate_der_are_rejected() {
         .collect();
     assert_eq!(expected_chain.len(), 2);
 
-    // Valid leaf + corrupted intermediate DER PEM block must fail eagerly at
-    // update time and keep the previous full certificate chain active.
     let mut bad_chain = valid;
     bad_chain
         .cert_pem
@@ -1558,9 +1509,6 @@ async fn cancelling_shutdown_all_preserves_graceful_drain_of_inflight_request() 
             .await
             .expect("request did not enter /hold")
             .expect("channel closed");
-        // Cancel shutdown_all before the in-flight request completes; the
-        // listener must keep draining gracefully instead of aborting on drop,
-        // and a subsequent shutdown_all must still wait on that pending drain.
         let timed_out =
             tokio::time::timeout(Duration::from_millis(50), manager.shutdown_all()).await;
         assert!(timed_out.is_err());
@@ -1575,7 +1523,6 @@ async fn cancelling_shutdown_all_preserves_graceful_drain_of_inflight_request() 
     let resp = resp_res.expect("in-flight request should finish during graceful drain");
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "drained-ok");
-    // Once the in-flight request finishes, shutdown_all completes cleanly.
     tokio::time::timeout(Duration::from_secs(3), manager.shutdown_all())
         .await
         .expect("shutdown_all should finish once pending drain exits");
@@ -1596,8 +1543,6 @@ fn leading_dot_sni_and_single_label_wildcard_san_are_excluded() {
     })
     .unwrap();
 
-    // Leading-dot SNI must skip named/wildcard lookup and fall back to default
-    // even when a matching wildcard exists.
     for leading_dot in [".example.com", ".api.example.com"] {
         assert_eq!(
             resolver.resolve_hostname(Some(leading_dot)).unwrap().cert[0].as_ref(),
@@ -1606,8 +1551,6 @@ fn leading_dot_sni_and_single_label_wildcard_san_are_excluded() {
         );
     }
 
-    // Single-label wildcard SAN (`*.com`) must fail closed for both exact
-    // pattern `api.com` and wildcard pattern `*.com`.
     let single_label_wildcard = generate_self_signed("*.com", &["*.com"], 703);
     for pattern in ["api.com", "*.com"] {
         let err = DynamicSniResolver::from_config(&SniTableConfig {
@@ -1641,8 +1584,6 @@ async fn reconcile_reclaiming_retiring_ephemeral_port_drains_then_binds() {
         .unwrap();
     let ephemeral_port = manager.active_addr(0).await.unwrap().port();
 
-    // Retire port 0 and immediately claim its OS-assigned port explicitly in
-    // the same reconcile.
     manager
         .reconcile(vec![ListenerBinding {
             port: ephemeral_port,
@@ -1714,13 +1655,10 @@ async fn reconcile_waits_for_pending_drain_before_rebinding_same_port() {
                 .await
                 .expect("request did not reach /hold")
                 .expect("channel closed");
-            // Cancel a removing reconcile while the listener is still draining.
             let timed_out =
                 tokio::time::timeout(Duration::from_millis(50), manager.reconcile(vec![])).await;
             assert!(timed_out.is_err());
 
-            // Retry binding the same port while the old listener is still
-            // draining, then release the held request so the drain finishes.
             let (rebind, ()) = tokio::join!(
                 manager.reconcile(vec![ListenerBinding {
                     port,
@@ -1934,7 +1872,6 @@ fn client_cert_identity_extracts_subject_sans_and_sha256() {
     );
     assert_eq!(identity.sha256_hex().len(), 64);
 
-    // Trailing bytes after DER fail closed.
     let mut trailing = der;
     trailing.push(0x00);
     assert!(ClientCertIdentity::from_der(&trailing).is_err());
@@ -1992,7 +1929,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
     let manager = ListenerManager::new(router, cfg);
     let port = pick_distinct_unused_ports(1)[0];
 
-    // 1. Bind HTTPS listener requiring client certs signed by ca_v1.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2007,7 +1943,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
     let initial_addr = manager.active_addr(port).await.unwrap();
     let initial_gen = manager.bind_generation(port).await.unwrap();
 
-    // 2. Client with NO certificate -> TLS handshake fails.
     let no_cert_client = mtls_client(&server_v1, None, "mtls.example.com", initial_addr);
     assert!(
         no_cert_client
@@ -2018,7 +1953,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         "unauthenticated client must fail handshake under AllowValidOnly"
     );
 
-    // 3. Client with certificate from untrusted CA (ca_v2) -> TLS handshake fails.
     let untrusted_client = mtls_client(
         &server_v1,
         Some(&client_v2),
@@ -2034,7 +1968,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         "client signed by untrusted CA must fail handshake"
     );
 
-    // 4. Client with valid certificate signed by ca_v1 -> 200 and ClientCertIdentity visible.
     let ok_v1 = mtls_client(
         &server_v1,
         Some(&client_v1),
@@ -2055,7 +1988,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
     );
     assert!(body.ends_with(&expected_v1_sha), "body={body}");
 
-    // 5. Hot CA rotation: switch client CA to ca_v2 without rebinding.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2078,7 +2010,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         "CA rotation must retain the existing listening socket"
     );
 
-    // Old client cert (ca_v1) is now rejected on a fresh connection.
     let stale_v1 = mtls_client(
         &server_v1,
         Some(&client_v1),
@@ -2094,7 +2025,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         "old CA client cert must be rejected after hot CA rotation"
     );
 
-    // New client cert (ca_v2) is now accepted.
     let ok_v2 = mtls_client(
         &server_v1,
         Some(&client_v2),
@@ -2115,8 +2045,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
     );
     assert!(body.ends_with(&expected_v2_sha), "body={body}");
 
-    // 6. SNI server-cert rotation STILL works with client validation active
-    //    (DynamicSniResolver Arc was preserved across reload_from_config).
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2131,8 +2059,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
     assert_eq!(manager.active_addr(port).await, Some(initial_addr));
     assert_eq!(manager.bind_generation(port).await, Some(initial_gen));
 
-    // Client trusting only server_v1 now fails server verification, while
-    // client trusting server_v2 with client_v2 succeeds.
     let old_server_client = mtls_client(
         &server_v1,
         Some(&client_v2),
@@ -2157,7 +2083,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    // 7. Invalid client CA PEM fails closed without disrupting the active listener.
     let bad_err = manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2186,7 +2111,6 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         200
     );
 
-    // 8. Disabling client validation hot-reloads without rebinding and clears ClientCertIdentity.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2283,7 +2207,6 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
             .unwrap()
     };
 
-    // (a) Start without mTLS and warm an unauthenticated HTTP/1.1 keep-alive connection.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2307,7 +2230,6 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
     assert_eq!(r1.status(), StatusCode::OK);
     assert!(r1.text().await.unwrap().ends_with("|none"));
 
-    // Enable mTLS with ca_v1 in-place (same bind_generation).
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2321,7 +2243,6 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
         .unwrap();
     assert_eq!(manager.bind_generation(port).await, Some(gen0));
 
-    // Reusing the pre-existing unauthenticated keep-alive connection MUST fail closed with 421.
     let r2 = unauth_keepalive
         .get(format!("https://mtls.example.com:{port}/whoami"))
         .send()
@@ -2333,7 +2254,6 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
         Some("close")
     );
 
-    // (b) Warm an authenticated HTTP/1.1 keep-alive connection under ca_v1.
     let v1_keepalive = build_keepalive_h1(Some(&client_v1), addr);
     let r3 = v1_keepalive
         .get(format!("https://mtls.example.com:{port}/whoami"))
@@ -2345,8 +2265,6 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
     let (peer_before, subject_before) = body3.split_once('|').unwrap();
     assert!(subject_before.contains("CN=keepalive-v1"), "body={body3}");
 
-    // Add-only CA rotation ([ca_v1] -> [ca_v1, ca_v2]) keeps the existing
-    // keep-alive connection working without interruption.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2381,8 +2299,6 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
     );
     assert!(subject_after.contains("CN=keepalive-v1"), "body={body3b}");
 
-    // Removing ca_v1 ([ca_v1, ca_v2] -> [ca_v2]) rejects the existing
-    // keep-alive connection with 421 + Connection: close.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2396,7 +2312,6 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
         .unwrap();
     assert_eq!(manager.bind_generation(port).await, Some(gen0));
 
-    // Reusing the pre-rotation ca_v1 keep-alive connection MUST fail closed with 421.
     let r4 = v1_keepalive
         .get(format!("https://mtls.example.com:{port}/whoami"))
         .send()
@@ -2413,8 +2328,6 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
 
 #[tokio::test]
 async fn stale_close_stream_requires_post_arm_flush_and_enforces_deadline() {
-    // 1. A pre-arm unrelated write+flush must NOT mark the stream closed; only
-    //    a post-arm flush that satisfies the write target triggers EOF.
     let (mut client, server_io) = tokio::io::duplex(128);
     let handle = Arc::new(StaleCloseHandle::default());
     let mut server =
@@ -2435,13 +2348,10 @@ async fn stale_close_stream_requires_post_arm_flush_and_enforces_deadline() {
     let n = server.read(&mut buf).await.unwrap();
     assert_eq!(&buf[..n], b"ping");
 
-    // Once h2 performs its post-arm flush, the stream closes on the next read.
     server.flush().await.unwrap();
     assert!(handle.is_closed());
     assert_eq!(server.read(&mut buf).await.unwrap(), 0);
 
-    // 2. If the peer withholds HTTP/2 DATA flow-control credit so the 421 body
-    //    never drops, the bounded fallback deadline still closes the stream.
     let (_client2, server_io2) = tokio::io::duplex(128);
     let handle2 = Arc::new(StaleCloseHandle::default());
     let mut server2 = CloseOnStaleStream::with_deadline(
@@ -2559,7 +2469,6 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
             .unwrap()
     };
 
-    // Start without mTLS and warm an unauthenticated HTTP/2 connection.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2584,7 +2493,6 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
     assert_eq!(r0.status(), StatusCode::OK);
     assert!(r0.text().await.unwrap().ends_with("|none"));
 
-    // Enable mTLS with ca_v1 in-place.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2598,9 +2506,8 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         .unwrap();
     assert_eq!(manager.bind_generation(port).await, Some(gen0));
 
-    // Existing unauthenticated H2 connection receives 421 (no Connection: close
-    // header per RFC 9113) and is closed after flush so the next request redials
-    // and fails TLS client-cert auth instead of looping 421 forever.
+    // HTTP/2 gets 421 without a `Connection: close` header (RFC 9113) and is closed after flush, so
+    // the next request redials and fails TLS client-cert auth instead of looping 421.
     let r1 = unauth_h2
         .get(format!("https://mtls.example.com:{port}/whoami"))
         .send()
@@ -2614,8 +2521,6 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
     );
     let _ = r1.text().await;
 
-    // Poll briefly until hyper/h2 observes EOF and drops the closed H2 pool entry,
-    // confirming the next request fails TLS handshake (not a second 421).
     let mut redial_failed = false;
     for _ in 0..10 {
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -2634,7 +2539,6 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         "stale HTTP/2 connection must close after 421 so pooled client redials"
     );
 
-    // Warm an authenticated H2 connection under ca_v1.
     let v1_h2 = build_h2_client(Some(&client_v1), addr);
     let r2 = v1_h2
         .get(format!("https://mtls.example.com:{port}/whoami"))
@@ -2647,7 +2551,6 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
     let (h2_peer_before, h2_subject_before) = body2.split_once('|').unwrap();
     assert!(h2_subject_before.contains("CN=h2-v1"), "body={body2}");
 
-    // Add-only rotation [ca_v1] -> [ca_v1, ca_v2] keeps the H2 connection alive.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2679,8 +2582,6 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
     );
     assert!(h2_subject_after.contains("CN=h2-v1"), "body={body3}");
 
-    // Start an actively streaming second H2 stream on the SAME connection before
-    // removing ca_v1 so concurrent DATA frames are in flight while 421 fires.
     let mut active_stream = v1_h2
         .get(format!("https://mtls.example.com:{port}/stream"))
         .send()
@@ -2693,8 +2594,6 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         "concurrent H2 stream must be actively delivering chunks"
     );
 
-    // Removal rotation [ca_v1, ca_v2] -> [ca_v2] rejects new requests on the
-    // busy H2 connection with full 421 status + body, then closes the H2 conn.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2742,10 +2641,6 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
         "revoked-CA HTTP/2 connection must close after 421 so pooled client redials"
     );
 
-    // Zero-window H2 peer withholding DATA credit (holding the 421 Response
-    // unread so hyper never receives credit to send the 421 body): the bounded
-    // fallback deadline must still close the stale connection so a subsequent
-    // request redials and fails TLS auth instead of looping 421 indefinitely.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2791,7 +2686,6 @@ async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_conne
     assert_eq!(z0.version(), Version::HTTP_2);
     assert_eq!(z0.status(), StatusCode::NO_CONTENT);
 
-    // Revoke ca_v1 -> ca_v2 while the zero-window H2 connection stays open.
     manager
         .reconcile(vec![ListenerBinding {
             port,

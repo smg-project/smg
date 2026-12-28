@@ -1,12 +1,8 @@
-//! The stage registry's cases of a filter added in code: its factory, and
-//! the parameters a document writes under its name.
-
 use super::*;
 
 const FREE_PATH: &str = "profiles.default.filter[1].min-free";
 const FREE_FIELD: &str = "profiles.default.filter[1].min-free.slots";
 
-/// Keeps the workers with `slots` of their eight request slots free.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MinFree {
@@ -93,11 +89,6 @@ fn a_bare_filter_name_builds_from_an_empty_map() {
     }
 }
 
-/// A filter's factory reads its parameters in the one order a scorer's
-/// does, whatever order the document wrote their keys in, at every
-/// depth: two files that are one document by their digest hand the
-/// factory the same map. A filter has no weight, so the map is handed
-/// whole.
 #[test]
 fn a_filters_factory_reads_its_whole_map_in_key_order() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -130,8 +121,6 @@ fn a_filters_factory_reads_its_whole_map_in_key_order() {
 
 #[test]
 fn whatever_stands_under_a_filter_that_takes_no_parameter_is_refused_by_its_name() {
-    // `odd-ids` is registered with no parameter, and the stock's
-    // filters take none.
     let catalog = catalog();
     let refused = |filter: &str| {
         filter_document(filter)
@@ -170,7 +159,6 @@ fn whatever_stands_under_a_filter_that_takes_no_parameter_is_refused_by_its_name
         refused("[{ odd-ids: { slots: 2 } }]").to_string(),
         r#"profiles.default.filter[0].odd-ids = {"slots":2} is not left out: this filter takes no parameter, write its bare name"#
     );
-    // A name no catalog holds is unknown, whatever stands under it.
     assert_eq!(
         refused("[{ absent: { slots: 2 } }]"),
         SpecError::UnknownFilter {
@@ -180,10 +168,6 @@ fn whatever_stands_under_a_filter_that_takes_no_parameter_is_refused_by_its_name
     );
 }
 
-/// A built-in's parameters are its struct's. An entry that carries
-/// `has-room` as a filter added in code, which only a document built in
-/// code can, is refused at the entry by what it is. The catalog holds
-/// the name for its bare form, and the refusal names no bare form.
 #[test]
 fn a_built_in_rules_name_under_an_added_entry_is_refused_by_what_it_is() {
     let mut built_in_code = filter_document("[healthy]");
@@ -225,8 +209,6 @@ fn a_filters_factory_refuses_a_value_at_its_field() {
         format!("{FREE_FIELD} = 0 is not above zero")
     );
     assert_eq!(error.field_path(), FREE_FIELD);
-    // What the factory's type does not read is refused at the entry in
-    // the type's own words. A bare name supplies an empty map.
     for (filter, message) in [
         (
             "[healthy, { min-free: { slots: 2, spare: 17 } }]",
@@ -241,7 +223,6 @@ fn a_filters_factory_refuses_a_value_at_its_field() {
         assert_eq!(path, FREE_PATH);
         assert!(reason.contains(message), "{reason}");
     }
-    // What stands under the name is a map.
     for (filter, value) in [
         ("[healthy, { min-free: [17] }]", "[17]"),
         ("[healthy, { min-free: null }]", "null"),
@@ -305,5 +286,123 @@ fn a_filters_factory_runs_once_an_entry_and_never_under_a_held_name() {
     for expected in [2, 4] {
         named.validate_in(&catalog, &[]).expect("validates");
         assert_eq!(called.load(Ordering::Relaxed), expected);
+    }
+}
+
+#[test]
+fn stage_params_refuses_a_list_for_a_nested_struct_and_keeps_tuples_and_variants() {
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Inner {
+        limit: u32,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Pair(u32, u32);
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(transparent)]
+    struct TransparentInner(Inner);
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct NewtypeInner(Inner);
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    enum Choice {
+        Empty,
+        Pair(u32, u32),
+        Wrapped(Inner),
+        Items(Inner, u32),
+        Named { inner: Inner },
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Shaped {
+        nested: Inner,
+        pair: (u32, u32),
+        tuple_struct: Pair,
+        transparent: TransparentInner,
+        newtype: NewtypeInner,
+        optional: Option<Inner>,
+        tags: Vec<String>,
+        choice: Choice,
+    }
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .filter_with("odd-ids", |build| {
+            let _: Shaped = build.params()?;
+            Ok(Box::new(OddIds))
+        })
+        .expect("a free name");
+
+    for choice in [
+        "empty",
+        "{ pair: [3, 4] }",
+        "{ wrapped: { limit: 5 } }",
+        "{ items: [{ limit: 5 }, 6] }",
+        "{ named: { inner: { limit: 5 } } }",
+    ] {
+        let doc = format!(
+            "[{{ odd-ids: {{ nested: {{ limit: 7 }}, pair: [1, 2], tuple_struct: [8, 9], \
+             transparent: {{ limit: 1 }}, newtype: {{ limit: 3 }}, optional: {{ limit: 2 }}, \
+             tags: [a, b], choice: {choice} }} }}]"
+        );
+        filter_document(&doc)
+            .validate_in(&catalog, &[])
+            .unwrap_or_else(|err| panic!("{choice}: {err}"));
+    }
+
+    for (label, params, expected) in [
+        (
+            "nested struct",
+            "nested: [7], pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: null, tags: [], choice: empty",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "transparent struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: [1], newtype: { limit: 3 }, optional: null, tags: [], choice: empty",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "newtype struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: [3], optional: null, tags: [], choice: empty",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "optional struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: [2], tags: [], choice: empty",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "newtype variant struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: null, tags: [], choice: { wrapped: [5] }",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "tuple variant struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: null, tags: [], choice: { items: [[5], 6] }",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "struct variant struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: null, tags: [], choice: { named: { inner: [5] } }",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "struct variant itself",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: null, tags: [], choice: { named: [{ limit: 5 }] }",
+            "invalid type: sequence, expected struct variant",
+        ),
+    ] {
+        let err = filter_document(&format!("[{{ odd-ids: {{ {params} }} }}]"))
+            .validate_in(&catalog, &[])
+            .expect_err(label);
+        assert!(
+            matches!(err, SpecError::BadStage { ref reason, .. } if reason.contains(expected)),
+            "{label}: {err}"
+        );
     }
 }

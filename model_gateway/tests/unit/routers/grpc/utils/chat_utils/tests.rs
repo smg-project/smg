@@ -2,7 +2,7 @@ use std::{future::Future, sync::mpsc};
 
 use llm_tokenizer::{
     chat_template::{ChatTemplateContentFormat, ThinkingKeyName},
-    traits::RendererCapabilities,
+    traits::{RendererCapabilities, ToolCallArgumentsPolicies},
 };
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
@@ -16,6 +16,15 @@ use serde_json::json;
 
 use super::*;
 use crate::observability::logging::test_support::TestSubscriber;
+
+/// The door as these tests ask it: under the profile the request's own model name selects.
+fn validate_chat_template_content_parts(
+    request: &ChatCompletionRequest,
+    media: MediaListing,
+) -> Result<(), String> {
+    let provider = ProviderProfile::for_model(&request.model);
+    super::validate_chat_template_content_parts(request, provider, media)
+}
 
 /// The error frame is `data: {"error":{"message":..,"type":..}}` with
 /// the message escaped as JSON, whatever it carries.
@@ -1627,6 +1636,140 @@ fn a_named_tool_choice_renders_every_tool() {
     );
 }
 
+/// A DeepSeek V4 or V4.1 prompt lists only the tools the choice lets the
+/// model call, as DeepSeek's API renders it (`ProviderProfile::prompt_tools`):
+/// a named choice renders its tool alone and `none` renders no tool, while
+/// `auto` and `required` render every tool and the constraint still reads the
+/// named tool. DeepSeek V3.2, outside the DeepSeek profile, and any other
+/// model render every tool as before.
+#[test]
+fn a_deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
+    let request = |model: &str, tool_choice: Value| -> ChatCompletionRequest {
+        serde_json::from_value(json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "q"}],
+                "tools": [
+                    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}},
+                    {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
+                ],
+                "tool_choice": tool_choice,
+            }))
+            .expect("chat request")
+    };
+    let names = |request: &ChatCompletionRequest| -> Vec<String> {
+        request
+            .tools
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(|tool| tool.function.name.clone())
+            .collect()
+    };
+    let named = || json!({"type": "function", "function": {"name": "get_time"}});
+
+    for model in [
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+        "deepseek-ai/DeepSeek-V4-Flash",
+    ] {
+        assert_eq!(
+            names(&request_as_rendered(&request(model, named()))),
+            ["get_time"],
+            "{model}"
+        );
+        assert!(
+            names(&request_as_rendered(&request(model, json!("none")))).is_empty(),
+            "{model}"
+        );
+        for choice in [json!("auto"), json!("required")] {
+            assert_eq!(
+                names(&request_as_rendered(&request(model, choice.clone()))),
+                ["get_weather", "get_time"],
+                "{model} {choice}"
+            );
+        }
+        let callable: Vec<String> = request(model, named())
+            .callable_tools()
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .collect();
+        assert_eq!(callable, ["get_time"], "{model}");
+    }
+    for model in ["deepseek-ai/DeepSeek-V3.2", "m"] {
+        for choice in [named(), json!("none")] {
+            assert_eq!(
+                names(&request_as_rendered(&request(model, choice.clone()))),
+                ["get_weather", "get_time"],
+                "{model} {choice}"
+            );
+        }
+    }
+}
+
+/// Through the DeepSeek V4 encoder, a DeepSeek prompt under `none` is the
+/// prompt of the same request without tools, and under a named choice the
+/// prompt of the request that declares that tool alone: the pairs DeepSeek's
+/// API counts the same prompt tokens for.
+#[test]
+fn a_deepseek_v4_prompt_under_none_or_a_named_choice_drops_the_other_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let weather = json!({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}});
+    let time = json!({"type": "function", "function": {"name": "get_time",
+        "parameters": {"type": "object", "properties": {"timezone": {"type": "string"}}}}});
+    let render = |tools: Option<Value>, tool_choice: Option<Value>| -> String {
+        let mut body = json!({
+            "model": "deepseek-v4-pro",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        });
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
+        if let Some(tool_choice) = tool_choice {
+            body["tool_choice"] = tool_choice;
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        process_chat_messages(&request_as_rendered(&request), &tokenizer, None)
+            .unwrap_or_else(|e| panic!("{request:?}: {e}"))
+            .text
+    };
+    let both = json!([weather, time]);
+
+    let under_auto = render(Some(both.clone()), Some(json!("auto")));
+    assert!(
+        under_auto.contains("get_weather") && under_auto.contains("get_time"),
+        "{under_auto:?}"
+    );
+    assert_eq!(
+        render(Some(both.clone()), Some(json!("none"))),
+        render(None, None)
+    );
+    assert_eq!(
+        render(
+            Some(both),
+            Some(json!({"type": "function", "function": {"name": "get_time"}}))
+        ),
+        render(Some(json!([time])), Some(json!("auto")))
+    );
+}
+
 fn tool_choice_none_request() -> ChatCompletionRequest {
     serde_json::from_value(json!({
             "model": "m",
@@ -2351,8 +2494,12 @@ fn render_with(capabilities: RendererCapabilities, request: &ChatCompletionReque
 const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
     media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
     enable_thinking_alias: false,
+    thinking_mode_words: false,
     native_assistant_continuation: true,
     raw_tool_call_arguments: false,
+    tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
+        ToolCallArgumentsPolicy::StrictJson,
+    ),
     leading_system_only: false,
     json_requires_separate_reasoning: false,
     json_requires_empty_assistant_prefix: false,
@@ -2360,8 +2507,12 @@ const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
 const RAW_ARGUMENTS: RendererCapabilities = RendererCapabilities {
     media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
     enable_thinking_alias: false,
+    thinking_mode_words: false,
     native_assistant_continuation: false,
     raw_tool_call_arguments: true,
+    tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
+        ToolCallArgumentsPolicy::StrictJson,
+    ),
     leading_system_only: false,
     json_requires_separate_reasoning: false,
     json_requires_empty_assistant_prefix: false,
@@ -2759,7 +2910,7 @@ fn arguments_text_in_history_reaches_the_template_as_the_engines_hand_it() {
                 "function": {"name": "apply_patch", "arguments": arguments}
             }]
         })];
-        process_tool_call_arguments(&mut messages);
+        process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::StrictJson);
         messages[0]["tool_calls"][0]["function"]["arguments"].take()
     };
     let parsed = rendered(json!("{\"patch\": \"x\", \"at\": 1}"));
@@ -4072,8 +4223,10 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             None,
             MediaPartOrder::MediaFirst,
             &key,
+            None,
         )
         .expect("the message as a template value")
+        .0
         .remove(0)
     };
     let thought = "I will look it up.";
@@ -4121,7 +4274,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             ..CallTurns::default()
         }
     };
-    let values = process_content_format_keyed(
+    let (values, _) = process_content_format_keyed(
         &[
             turn(Value::Null, Some(thought), true),
             turn(Value::Null, Some(thought), true),
@@ -4130,6 +4283,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
         None,
         MediaPartOrder::MediaFirst,
         &key,
+        None,
     )
     .expect("the messages as template values");
     assert!(
@@ -4162,8 +4316,16 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
                 one_call_a_message,
             }
         };
-        process_content_format_keyed(messages, format, None, MediaPartOrder::MediaFirst, &table)
-            .expect("the messages as template values")
+        process_content_format_keyed(
+            messages,
+            format,
+            None,
+            MediaPartOrder::MediaFirst,
+            &table,
+            None,
+        )
+        .expect("the messages as template values")
+        .0
     };
     // A message in short: its role, its thought, the ids of its calls, the id a result names.
     let read = |values: &[Value]| -> Vec<String> {
@@ -4296,8 +4458,10 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
             None,
             MediaPartOrder::MediaFirst,
             &table,
+            None,
         )
         .expect("the messages as template values")
+        .0
     };
 
     // One id named by two calls and by two results.
@@ -4342,6 +4506,42 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
     }
 }
 
+#[test]
+fn one_call_a_message_mapped_carries_index_map_across_splits_and_reordered_results() {
+    let call = |id: &str| {
+        json!({
+            "id": id,
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"}
+        })
+    };
+    let values = vec![
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]}),
+        json!({"role": "tool", "tool_call_id": "x", "content": "unmatched"}),
+        json!({"role": "tool", "tool_call_id": "b", "content": "res_b"}),
+        json!({"role": "tool", "tool_call_id": "a", "content": "res_a"}),
+        json!({"role": "user", "content": "next"}),
+    ];
+    let orig_map = [Some(0), Some(1), Some(3), Some(4), Some(5), Some(6)];
+    let (split, mapped) =
+        one_call_a_message_mapped(values, ChatTemplateContentFormat::String, Some(&orig_map));
+    let mapped = mapped.expect("split index map");
+    assert_eq!(split.len(), mapped.len());
+    assert_eq!(
+        mapped,
+        vec![
+            Some(0),
+            Some(1),
+            Some(5),
+            Some(1),
+            Some(4),
+            Some(3),
+            Some(6)
+        ]
+    );
+}
+
 /// The arguments of an assistant turn's tool calls are parsed wherever the
 /// turn's fields stand, and nothing else is touched: a turn of another role
 /// that carries calls, a turn whose calls are no list and a value that is no
@@ -4369,7 +4569,7 @@ fn tool_call_arguments_are_parsed_in_any_field_order_and_of_an_assistant_alone()
         json!({"role": "assistant", "tool_calls": [call]}),
     ];
     messages.extend(untouched.iter().cloned());
-    process_tool_call_arguments(&mut messages);
+    process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::StrictJson);
     for turn in &messages[..2] {
         assert_eq!(
             turn["tool_calls"][0]["function"]["arguments"],
@@ -4516,6 +4716,47 @@ fn a_tool_reference_is_judged_alike_scanned_and_gathered() {
             );
         }
     }
+}
+
+#[test]
+fn resolved_chat_tool_references_follow_worker_card_aliases() {
+    const OPAQUE_PROD: &str = "chat-utils-card/prod";
+    const SHADOWED_PROD: &str = "chat-utils-shadowed/prod";
+    ProviderProfile::register_model_aliases([(SHADOWED_PROD, "chat-utils-shadowed/glm-5.4")]);
+    let tools = vec![function_tool("search"), function_tool("weather")];
+    let content = vec![Value::Array(vec![tool_reference("weather")])];
+
+    let mut glm54_card = tool_reference_request(tools.clone(), content.clone());
+    glm54_card.model = "glm-5.4".to_string();
+    let provider = ProviderProfile::for_resolved_model("glm-5.4", Some(OPAQUE_PROD));
+    assert_eq!(provider, ProviderProfile::Zai);
+    provider
+        .prepare_resolved_chat(&mut glm54_card, "glm-5.4", Some(OPAQUE_PROD))
+        .expect("resolved glm-5.4");
+    glm54_card.model = OPAQUE_PROD.to_string();
+    assert_eq!(
+        super::validate_chat_template_content_parts(
+            &glm54_card,
+            provider,
+            MediaListing::AsRendered
+        ),
+        Ok(())
+    );
+
+    let mut glm52_card = tool_reference_request(tools, content);
+    glm52_card.model = "glm-5.2".to_string();
+    let provider = ProviderProfile::for_resolved_model("glm-5.2", Some(SHADOWED_PROD));
+    assert_eq!(provider, ProviderProfile::Zai);
+    provider
+        .prepare_resolved_chat(&mut glm52_card, "glm-5.2", Some(SHADOWED_PROD))
+        .expect("resolved glm-5.2");
+    glm52_card.model = SHADOWED_PROD.to_string();
+    assert!(super::validate_chat_template_content_parts(
+        &glm52_card,
+        provider,
+        MediaListing::AsRendered
+    )
+    .is_err());
 }
 
 /// A tokenizer with a chat template that records the thread of every render
@@ -4694,6 +4935,7 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -4756,6 +4998,7 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             None,
             MediaPartOrder::MediaFirst,
             provider,
+            None,
             &CallTurns::default,
             &|| false,
             &|| false,
@@ -4828,6 +5071,7 @@ fn a_render_that_panics_unwinds_in_place_and_answers_an_error_on_the_pool() {
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -4896,6 +5140,7 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -4969,6 +5214,7 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5122,6 +5368,7 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -5215,7 +5462,7 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
 /// two cases that take many at once can wait for each other with no end, and
 /// a render of another case takes a permit the moment one comes back, which
 /// hides a permit that came back too early from the case that counts them.
-static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(crate) static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// A render on the blocking pool holds one of the [`encode_permits`] for as
 /// long as it runs: with all but one of them taken, the render reads none
@@ -5246,6 +5493,7 @@ fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5286,6 +5534,7 @@ fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5331,6 +5580,7 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5417,6 +5667,7 @@ fn a_request_dropped_while_its_render_waits_for_a_pool_thread_renders_nothing() 
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -5558,6 +5809,7 @@ fn rendered_with_told_askers(
             None,
             MediaPartOrder::MediaFirst,
             ProviderProfile::for_model("m"),
+            None,
             &|| {
                 tell(&told, "borrowed call turns");
                 turns()
@@ -5669,5 +5921,129 @@ fn the_need_of_tool_descriptions_reaches_a_render_on_the_pool_by_the_owned_asker
     the_need_of_descriptions_reaches_a_render_of(
         RENDER_OFFLOAD_MIN_BYTES,
         &[("made", true), ("owned descriptions", false)],
+    );
+}
+
+/// A DeepSeek V4 checkpoint whose chat template walks a message's content
+/// parts renders with the V4 encoder under `auto`, which reads one string
+/// per message: a user message sent as text parts keeps its text in the
+/// prompt.
+#[test]
+fn a_v4_checkpoint_with_a_parts_template_keeps_a_text_part_messages_text() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"chat_template":
+            "{%- for m in messages -%}{%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endfor -%}"})
+        .to_string(),
+    )
+    .unwrap();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Hello"},
+            {"type": "text", "text": "there"}
+        ]}]
+    }))
+    .unwrap();
+    let text = process_chat_messages(&request, tok.as_ref(), None)
+        .unwrap()
+        .text;
+    assert!(
+        text.contains("<\u{FF5C}User\u{FF5C}>Hello\nthere<\u{FF5C}Assistant\u{FF5C}>"),
+        "{text:?}"
+    );
+}
+
+/// The chat template `HuggingFaceTB/nanowhale-100m-base` ships beside its
+/// DeepSeek V4 architecture: DeepSeek-V3's turns.
+const NANOWHALE_TEMPLATE: &str = r"{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}{% endif %}{% set ns = namespace(is_first=false, is_tool=false, is_output_first=true, system_prompt='', is_first_sp=true) %}{%- for message in messages %}{%- if message['role'] == 'system' %}{%- if ns.is_first_sp %}{% set ns.system_prompt = ns.system_prompt + message['content'] %}{% set ns.is_first_sp = false %}{%- else %}{% set ns.system_prompt = ns.system_prompt + '
+
+' + message['content'] %}{%- endif %}{%- endif %}{%- endfor %}{{bos_token}}{{ns.system_prompt}}{%- for message in messages %}{%- if message['role'] == 'user' %}{%- set ns.is_tool = false -%}{{'<｜User｜>' + message['content']}}{%- endif %}{%- if message['role'] == 'assistant' and message['content'] is not none %}{%- if ns.is_tool %}{{'<｜tool▁outputs▁end｜>' + message['content'] + '<｜end▁of▁sentence｜>'}}{%- set ns.is_tool = false -%}{%- else %}{{'<｜Assistant｜>' + message['content'] + '<｜end▁of▁sentence｜>'}}{%- endif %}{%- endif %}{%- endfor -%}{% if add_generation_prompt %}{{'<｜Assistant｜>'}}{% endif %}";
+
+/// A DeepSeek V4-architecture checkpoint that ships DeepSeek-V3's turns as
+/// its chat template (nanowhale-100m-base, the bellwether's one such
+/// checkpoint): the V4 encoder renders the shapes of its render sets (a
+/// system prompt, a multi-turn chat, a tool call and its result beside
+/// declared tools) without error.
+#[test]
+fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"bos_token": "<｜begin▁of▁sentence｜>", "eos_token": "<｜end▁of▁sentence｜>"})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("chat_template.jinja"), NANOWHALE_TEMPLATE).unwrap();
+    let encoder = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let requests = [
+        json!({"model": "m", "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"}
+        ]}),
+        json!({"model": "m", "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello."},
+            {"role": "user", "content": "Bye"}
+        ]}),
+        json!({"model": "m",
+        "tools": [{"type": "function", "function": {"name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+        "messages": [
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "18C"}
+        ]}),
+    ];
+    let render = |tokenizer: &llm_tokenizer::HuggingFaceTokenizer, request: &Value| {
+        let request: ChatCompletionRequest = serde_json::from_value(request.clone()).unwrap();
+        process_chat_messages(&request, tokenizer, None)
+            .unwrap_or_else(|e| panic!("{request:?}: {e}"))
+            .text
+    };
+
+    for request in &requests {
+        let text = render(&encoder, request);
+        assert!(
+            text.starts_with("<｜begin▁of▁sentence｜>") && text.ends_with("<｜Assistant｜><think>"),
+            "{text:?}"
+        );
+    }
+    let tool_turn = render(&encoder, &requests[2]);
+    assert!(
+        tool_turn.contains("<tool_result>18C</tool_result>"),
+        "{tool_turn:?}"
     );
 }

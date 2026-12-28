@@ -1,20 +1,12 @@
-//! Writes the registry's checkpoint groups as Rust.
-//!
-//! `src/formats/groups.json` is the one place a group is spelled: the primary's id, its other
-//! checkpoints, the table that reads the group by name, the group's own turn opener and what its
-//! template writes after the thought's close where that is not the table's, one group per line in
-//! bellwether's slug order. This script reads the file and writes the constant
-//! `formats::registry` includes, so the compiled tables are the literals they were when they were
-//! written by hand, and a tool that records a group writes a line of data, not Rust.
+//! Writes the registry's checkpoint groups as Rust from `src/formats/groups.json`, the one place a
+//! group is spelled, one group per line in bellwether's slug order.
 
 use std::{env, error::Error, fmt::Write as _, fs, path::Path};
 
 use serde::Deserialize;
 
-/// The data file, relative to the crate.
 const GROUPS: &str = "src/formats/groups.json";
 
-/// One group as the file spells it; a field the registry does not know fails the build.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Group {

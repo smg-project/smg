@@ -125,14 +125,10 @@ fn a_trace_for_a_position_past_the_profiles_names_the_plan_alone() {
         plan,
         ..DecisionNames::default()
     };
-    // Index 4, one past the end of four profiles: the binding does not
-    // name it.
     let engine = naming_engine(7);
     let names = record(7, Some(2), 4).names(&engine);
     assert_eq!(names, Some(plan_alone("epd")));
 
-    // Index 1, one past the end of one profile, and the binding names it:
-    // an engine built by hand, its profile with a stage of each kind.
     let mut only = Profile::of("only".to_owned(), Box::new(Best));
     only.filters.push(Box::new(Healthy));
     only.scorers
@@ -167,8 +163,6 @@ fn a_queue_ticket_does_not_count_toward_a_sample() {
     assert!(count.keeps(0, &engine, &shed));
 }
 
-/// The next push to a full ring drops its oldest record.
-/// The second and last request ids still find their records.
 #[test]
 fn the_ring_loses_its_oldest_record_when_it_wraps() {
     let mut engine = naming_engine(7);
@@ -192,8 +186,6 @@ fn the_ring_loses_its_oldest_record_when_it_wraps() {
     }
 }
 
-/// The old generation stops one shed short of a sample.
-/// The new generation skips its first shed and keeps its second.
 #[test]
 fn the_count_starts_over_under_a_new_generation() {
     let mut document = PolicySpec::preset("random").expect("a preset");
@@ -219,8 +211,6 @@ fn the_count_starts_over_under_a_new_generation() {
     }
 }
 
-/// Each count keeps every third shed, and interleaving two counts does
-/// not shift either.
 #[test]
 fn each_decider_keeps_every_nth_answer_by_its_own_count() {
     let mut document = PolicySpec::preset("random").expect("a preset");

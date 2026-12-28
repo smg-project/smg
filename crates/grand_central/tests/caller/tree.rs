@@ -1,13 +1,3 @@
-//! At startup the program lends a store of token trees for single requests, one tree per
-//! model on demand. A tokenized request supplies both token IDs and a tree entry.
-//! When the spec reads sent prefixes, the engine decides inside the match and records the
-//! prompt for the chosen worker in the same descent. Without a sent-prefix reader, the
-//! engine asks for no tree and the store stays empty.
-//!
-//! The program owns removal and size limits. The gateway's `CacheAwarePolicy` removes a
-//! departing worker from every tree and runs eviction on a timer.
-//! The gateway's `select_worker_with_tokens` uses a tree match above `cache_threshold`.
-
 use kv_index::TenantId;
 use smg_grand_central::document::PolicySettings;
 
@@ -20,12 +10,10 @@ use crate::{
 /// Tokens per page must match the block size from the gateway settings.
 const PAGE: u32 = 16;
 
-/// Use the gateway defaults for the policy name alone.
 fn cache_aware() -> PolicySettings {
     PolicySettings::of_label("cache_aware").expect("a policy of that name")
 }
 
-/// Space starting IDs far enough apart that conversations share no pages.
 fn begun(from: u32, pages: u32) -> Vec<u32> {
     (from..from + pages * PAGE).collect()
 }
@@ -39,7 +27,6 @@ fn turn(program: &Program, said: &[u32]) -> String {
     answer.sent.into_iter().next().expect("one send")
 }
 
-/// Only full matches count. A missing tree and a partial match both yield no holders.
 fn holders(program: &Program, said: &[u32]) -> Vec<String> {
     let Some(tree) = program.tree(MODEL) else {
         return Vec::new();
@@ -54,7 +41,6 @@ fn holders(program: &Program, said: &[u32]) -> Vec<String> {
     holders
 }
 
-/// Without the lent tree, a tree index with no cache-event block would name no holder.
 #[test]
 fn a_conversation_goes_back_to_the_worker_it_was_sent_to() {
     let fleet = workers(8);
@@ -79,8 +65,6 @@ fn the_tree_holds_a_prompt_for_the_worker_it_was_sent_to() {
     }
 }
 
-/// The registry accepts a bare address. Purge by the full URL used to record prompts.
-/// Size limits alone would leave them for a replacement at that address.
 #[test]
 fn a_worker_that_left_holds_nothing_in_the_tree() {
     let fleet = workers(2);
@@ -122,7 +106,6 @@ fn a_document_that_reads_no_sent_prefix_asks_for_no_tree() {
     assert!(program.tree(MODEL).is_none());
 }
 
-/// The gateway lends a separate tree for each side's phase. The example lends neither.
 #[test]
 fn a_pairs_request_is_lent_no_tree() {
     let fleet = fleet(2, 2);

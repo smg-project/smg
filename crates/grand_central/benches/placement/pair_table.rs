@@ -1,16 +1,3 @@
-//! A pair decision checks for partners before running the profiles. Fleets vary class
-//! compatibility over the same 128 prefill and 384 decode rows. Each decode occurs once.
-//!
-//! - `number` and `number_apart` pair by number, with one and 128 classes per side.
-//!   Compare `one` and `apart` for the same pairings through a table.
-//! - In `four`, each prefill class has two decode classes and shares one with a neighbour.
-//! - `overlap` adds a common class of 256 decodes to each prefill's own partner class.
-//! - `widest` maximizes the table here. Each prefill lists all but one of 384 decode classes.
-//!
-//! All prefills are routable. In `open`, most decodes are routable. In `last`, only the
-//! last decode is routable. With a table, each search stops at its class or the list end.
-//! In `closed`, no decode is routable. The decision sheds and uses the routable prefills'
-//! pairings to name the decode stage.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"

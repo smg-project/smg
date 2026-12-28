@@ -1,12 +1,4 @@
 //! Chat Completions: parser events as stream choices or as one message.
-//!
-//! [`delta`] maps one [`Event`] to at most one [`ChatStreamChoice`]; [`message`] folds a whole
-//! event sequence into one [`ChatChoice`]. Both are pure: call ids ride on the events, the finish
-//! reason is decided from the `Finish` event alone, and nothing is remembered between calls. The
-//! driver wraps the choices in the response envelope (request id, model, timestamp, usage) and sets
-//! `matched_stop`, and `logprobs` where it has them, since the events carry neither.
-//!
-//! Notes on what this module decides, and on what it leaves open: `docs/adapters.md`.
 
 use openai_protocol::{
     chat::{
@@ -19,9 +11,7 @@ use openai_protocol::{
 use super::fold::fold;
 use crate::event::{Event, FinishReason};
 
-/// The stream choice one event produces for the choice at `choice`, if it produces one. The
-/// choice carries a copy of the text it takes from the event; [`into_delta`] takes the event and
-/// its text.
+/// The stream choice one event produces for the choice at `choice`, if it produces one.
 pub fn delta(choice: u32, event: &Event<'_>) -> Option<ChatStreamChoice> {
     delta_without_role(choice, event).map(with_role)
 }
@@ -47,8 +37,8 @@ pub fn delta_without_role(choice: u32, event: &Event<'_>) -> Option<ChatStreamCh
     }
 }
 
-/// [`delta`] over an event the caller gives up: the choice takes the event's text in place of a
-/// copy, which a stream that renders every delta once need not make.
+/// [`delta`] over an event the caller gives up, so the choice takes the event's text without
+/// copying it.
 pub fn into_delta(choice: u32, event: Event<'_>) -> Option<ChatStreamChoice> {
     into_delta_without_role(choice, event).map(with_role)
 }
@@ -75,10 +65,8 @@ pub fn into_delta_without_role(choice: u32, event: Event<'_>) -> Option<ChatStre
     }
 }
 
-/// [`into_delta_without_role`] with the choice borrowing the event's text where the event borrows
-/// it (a [`ChatStreamChoiceRef`], the same bytes on the wire): a stream that writes each delta once
-/// makes no copy of its text. A tool call's start, its arguments and the finish are owned either
-/// way and come through [`into_delta_without_role`].
+/// The choice takes the event's text without a copy; a tool call's start, its arguments and the
+/// finish are owned either way and come through [`into_delta_without_role`].
 pub fn into_delta_ref(choice: u32, event: Event<'_>) -> Option<ChatStreamChoiceRef<'_>> {
     match event {
         Event::Content(text) | Event::Malformed { text, .. } => {
@@ -111,7 +99,6 @@ pub fn into_delta_ref(choice: u32, event: Event<'_>) -> Option<ChatStreamChoiceR
     }
 }
 
-/// A content delta; none for text that is empty.
 fn content(choice: u32, text: String) -> Option<ChatStreamChoice> {
     (!text.is_empty()).then(|| {
         unfinished(
@@ -124,7 +111,6 @@ fn content(choice: u32, text: String) -> Option<ChatStreamChoice> {
     })
 }
 
-/// A reasoning delta; none for text that is empty.
 fn reasoning(choice: u32, text: String) -> Option<ChatStreamChoice> {
     (!text.is_empty()).then(|| {
         unfinished(
@@ -137,7 +123,6 @@ fn reasoning(choice: u32, text: String) -> Option<ChatStreamChoice> {
     })
 }
 
-/// The delta that starts the call at `index`: its id and name.
 fn call_start(choice: u32, index: u32, id: String, name: String) -> ChatStreamChoice {
     unfinished(
         choice,
@@ -156,7 +141,6 @@ fn call_start(choice: u32, index: u32, id: String, name: String) -> ChatStreamCh
     )
 }
 
-/// A delta of the call's arguments; none for an empty fragment.
 fn arguments(choice: u32, index: u32, json: String) -> Option<ChatStreamChoice> {
     (!json.is_empty()).then(|| {
         unfinished(
@@ -177,7 +161,6 @@ fn arguments(choice: u32, index: u32, json: String) -> Option<ChatStreamChoice> 
     })
 }
 
-/// The finishing choice: an empty delta without a role, and the finish reason.
 fn finish(choice: u32, reason: &FinishReason, tool_calls: u32) -> ChatStreamChoice {
     ChatStreamChoice {
         index: choice,
@@ -193,7 +176,6 @@ fn finish(choice: u32, reason: &FinishReason, tool_calls: u32) -> ChatStreamChoi
     }
 }
 
-/// The choice at `choice` carrying `delta`, not finished.
 fn unfinished(choice: u32, delta: ChatMessageDelta) -> ChatStreamChoice {
     ChatStreamChoice {
         index: choice,
@@ -215,14 +197,8 @@ pub fn deltas<'a, 'd: 'a>(
         .collect()
 }
 
-/// One message for the choice at `choice`, folded from a whole event sequence.
-///
-/// `content` is every content and malformed text in order, absent when it is only whitespace;
-/// `reasoning_content` is every reasoning text, absent when there was none; `tool_calls` lists the
-/// calls in the order they started, absent when there was none; `finish_reason` is set by the
-/// `Finish` event, so a sequence without one gives a message that is not finished. Argument
-/// fragments for a call that never started cannot occur under the `Event` contract; should one
-/// arrive, its text joins the content so that no byte is lost.
+/// `content` is absent when it is only whitespace; orphan argument fragments, impossible under the
+/// `Event` contract, join the content.
 pub fn message<'a, 'd: 'a>(
     choice: u32,
     events: impl IntoIterator<Item = &'a Event<'d>>,
@@ -259,9 +235,8 @@ pub fn message<'a, 'd: 'a>(
     }
 }
 
-/// The `finish_reason` string for the engine's reason: `stop` after a tool call is `tool_calls`,
-/// the model's stop and another finish spelled `stop` alike (a stop sequence of the request's,
-/// which a driver hands over as `EngineFinish::Other` so that it closes no call).
+/// `stop` after a tool call is `tool_calls`; a request's stop sequence comes as
+/// `EngineFinish::Other` spelled `stop` and is treated alike.
 fn finish_reason(reason: &FinishReason, tool_calls: u32) -> String {
     let reason = match reason {
         FinishReason::Stop => "stop",
@@ -278,10 +253,6 @@ fn finish_reason(reason: &FinishReason, tool_calls: u32) -> String {
     .to_string()
 }
 
-/// A delta with nothing in it yet and no role: the role goes on with
-/// [`with_role`] where a caller wants it on every delta, and stays off where
-/// the stream's opening chunk carried it (one allocation per delta saved,
-/// measured 2026-10-21: 128 per 128-delta stream).
 fn bare() -> ChatMessageDelta {
     ChatMessageDelta {
         role: None,
@@ -291,8 +262,6 @@ fn bare() -> ChatMessageDelta {
     }
 }
 
-/// `choice` with the assistant role on its delta, as the deltas always had it;
-/// the finishing choice keeps its empty delta.
 fn with_role(mut choice: ChatStreamChoice) -> ChatStreamChoice {
     if choice.finish_reason.is_none() {
         choice.delta.role = Some("assistant".to_string());
@@ -317,7 +286,6 @@ mod tests {
         serde_json::to_value(choice.expect("a choice")).expect("serializable")
     }
 
-    /// One event of every kind, with text where the kind carries it.
     fn one_of_each() -> Vec<Event<'static>> {
         vec![
             Event::Content(Text::uncounted("Hello")),
@@ -373,9 +341,6 @@ mod tests {
         }
     }
 
-    /// The `_without_role` forms are the forms with the role, minus the role: for every event the
-    /// same choice or none, the role on the delta exactly where the forms with it put one (every
-    /// delta but the finishing choice's, which keeps its empty delta).
     #[test]
     fn a_delta_without_the_role_is_the_delta_minus_its_role() {
         let json = |choice: &ChatStreamChoice| serde_json::to_value(choice).expect("wire");
@@ -693,7 +658,6 @@ mod tests {
             message(0, &[call(0, "f"), finish(reason, tool_calls)]).finish_reason
         };
         assert_eq!(reason(FinishReason::Stop, 1).as_deref(), Some("tool_calls"));
-        // A stop sequence, handed over as another finish spelled `stop`, reads as the stop does.
         assert_eq!(
             reason(FinishReason::Other("stop".into()), 1).as_deref(),
             Some("tool_calls")
@@ -760,8 +724,6 @@ mod tests {
         assert_eq!(choices[3].finish_reason.as_deref(), Some("tool_calls"));
     }
 
-    /// The events of `output` read by the Qwen3 table through an engine of its own, as the gateway
-    /// reads each request.
     fn parsed(output: &str) -> Vec<Event<'static>> {
         let mut engine = Engine::new(qwen3(CallSyntax::Json), Declared::default());
         let mut out = Events::new();
@@ -786,7 +748,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// Two calls of Qwen3's syntax in one output.
     const TWO_CALLS: &str = concat!(
         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n",
         "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"zone\": \"CET\"}}\n</tool_call>"
@@ -794,9 +755,6 @@ mod tests {
 
     #[test]
     fn two_turns_of_two_calls_carry_four_distinct_ids_the_deltas_and_the_message_agree_on() {
-        // A client pairs its tool results with its calls by id across the conversation: no id
-        // of one turn may come back in the next, and the stream must name the call as the
-        // message does.
         let mut seen: Vec<String> = Vec::new();
         for turn in 0..2 {
             let events = parsed(TWO_CALLS);

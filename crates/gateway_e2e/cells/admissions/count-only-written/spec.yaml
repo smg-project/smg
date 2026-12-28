@@ -1,0 +1,16 @@
+# A budget of two requests a minute, its mode written: count-only judges
+# and counts, and refuses nothing.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 2
+        mode: count-only
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm

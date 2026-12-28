@@ -1,18 +1,9 @@
-//! The cases of a send's end on a controller's load limit. A load limit
-//! counts a request from its send on, and lets it go where the lease it was
-//! sent under ends: at its gateway's `Completed` frame, or at a release
-//! that finds the lease dispatched. Each case files its leases as a
-//! deciding thread does ([`filed`]), tells their words through the file,
-//! and reads the load limit behind the engine's upkeep ([`swept`]): an end
-//! restates nothing by itself.
-
 use super::*;
 use crate::service::controller::hello_pages::{
     release_held, release_unlisted,
     tests::{counted, page, single},
 };
 
-/// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
 fn two_sends_per_worker() -> Bed {
@@ -23,8 +14,6 @@ fn two_sends_per_worker() -> Bed {
     bed_of(holding_with(document, limits, StageRegistry::builtin()))
 }
 
-/// The lease of request `id`, filed and then dispatched by its gateway's
-/// frame: a request in flight.
 fn in_flight(bed: &Bed, hand: &Hand, id: u8) -> Lease {
     let filed = filed(bed, id, 1).expect("the store files the lease");
     let lease = filed.expect("a pick");
@@ -33,17 +22,12 @@ fn in_flight(bed: &Bed, hand: &Hand, id: u8) -> Lease {
     lease
 }
 
-/// What the load limit reads behind the engine's upkeep, which a controller's
-/// tick runs: it restates each worker's part.
+/// An ordinary end alone leaves sums unchanged. The controller tick refreshes them here.
 fn swept(store: &MemoryStore) -> (Vec<f64>, usize) {
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
     booked_on(store)
 }
 
-/// A send leaves a controller's load limit at its lease's end. The load
-/// limit counts the request from its `Dispatched` frame. Its `Completed`
-/// frame restates nothing, and the upkeep behind it reads the load limit
-/// less that send.
 #[test]
 fn a_send_leaves_the_load_limit_at_its_leases_end() {
     let bed = holding();
@@ -57,10 +41,6 @@ fn a_send_leaves_the_load_limit_at_its_leases_end() {
     assert_eq!(swept(store), (vec![0.0], 0), "the upkeep reads the end");
 }
 
-/// A held request passes at the end of the request ahead, with no report
-/// between. Two requests fill the load limit and are sent. A third takes a
-/// ticket, which waits on behind an upkeep. The first lease's `Completed`
-/// frame and one upkeep later, the same ticket is answered a pick.
 #[test]
 fn a_held_request_passes_at_the_end_of_the_request_ahead() {
     let bed = holding();
@@ -79,10 +59,6 @@ fn a_held_request_passes_at_the_end_of_the_request_ahead() {
     assert!(turned.pick().is_some(), "its turn came: {turned:?}");
 }
 
-/// A gateway that is let go past its grace ends the sends of its leases.
-/// The controller releases each of its leases as expired, by its own
-/// word. One it finds dispatched was counted as a send, and no
-/// `Completed` frame will follow: the release ends that send.
 #[test]
 fn a_gateway_that_is_let_go_ends_the_sends_of_its_dispatched_leases() {
     let bed = holding();
@@ -97,10 +73,342 @@ fn a_gateway_that_is_let_go_ends_the_sends_of_its_dispatched_leases() {
     assert_eq!(swept(store), (vec![0.0], 0), "and both sends the line");
 }
 
-/// A release ends a send only where it finds its lease dispatched. A
-/// gateway's `Released` frame behind its own `Dispatched` ends the send.
-/// One said in the place of a dispatch ends none: no count took a send of
-/// its request, and the send another request holds on its worker stays.
+#[test]
+fn a_single_under_a_load_limit_is_counted_at_its_dispatch_and_not_at_its_issue() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let filed = filed(&bed, 1, 1).expect("the store files the lease");
+    let lease = filed.expect("a pick");
+    let record = store.get(GATEWAY, lease.id).expect("the lease is on file");
+    assert!(
+        !record.picked.issue_counted(),
+        "the record says no issue was counted"
+    );
+    assert_eq!(booked_on(store), (vec![1.0], 1), "booked, and not sent");
+
+    let frame = a_dispatched(lease.id.0);
+    lifecycle::dispatched(store, &hand, &frame, Instant::now()).expect("the frame reads");
+    assert_eq!(swept(store), (vec![1.0], 0), "sent at its dispatch");
+}
+
+#[test]
+fn a_report_only_load_limit_counts_a_single_at_its_dispatch_and_leaves_no_credit_behind_a_release()
+{
+    let mut first = PolicySpec::preset("least_load").expect("a preset");
+    first.generation = 1;
+    let admission = serde_json::json!({
+        "share": 1.0,
+        "load_limits": { "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }] }] }
+    });
+    first.admissions.insert(
+        "batch".to_owned(),
+        serde_json::from_value(admission).expect("a well-formed admission"),
+    );
+    first.bindings[0].admission = Some("batch".to_owned());
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let bed = bed_of(staged(&first, &catalog));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+
+    let lease = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    let record = store.get(GATEWAY, lease.id).expect("the lease is on file");
+    let sent_at_issue = store.deciding(|world| {
+        let count = &world.spec().engine().sent_credits[0];
+        let row = Candidate {
+            id: lease.booked,
+            ..Candidate::default()
+        };
+        count.read(&RequestFacts::default(), &row).requests
+    });
+    lifecycle::released(store, &hand, &a_released(lease.id.0)).expect("the frame reads");
+
+    let mut next = PolicySpec::preset("least_load").expect("a preset");
+    next.generation = 2;
+    let sends =
+        serde_json::json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    store
+        .apply(holding_with(next, sends, StageRegistry::builtin()))
+        .expect("generation 2 applies");
+    // One request on generation 2 registers the pool with the new load limit; releasing it unsent
+    // leaves zero live sends unless generation 1's released single leaked an un-ended credit.
+    let probe = filed(&bed, 2, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    lifecycle::released(store, &hand, &a_released(probe.id.0)).expect("the frame reads");
+    let after_push = swept(store);
+    assert_eq!(
+        (record.picked.issue_counted(), sent_at_issue, after_push),
+        (false, 0, (vec![0.0], 0)),
+        "a report-only load limit counts at dispatch and leaves no credit behind a release"
+    );
+}
+
+#[test]
+fn a_rate_limit_only_admission_still_counts_a_single_at_its_issue() {
+    let mut document = PolicySpec::preset("least_load").expect("a preset");
+    document.generation = 1;
+    let admission = serde_json::json!({
+        "share": 1.0,
+        "rate_limits": [{ "by": "admission", "requests_per_minute": 60, "mode": "enforce" }]
+    });
+    document.admissions.insert(
+        "batch".to_owned(),
+        serde_json::from_value(admission).expect("a well-formed admission"),
+    );
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let bed = bed_of(staged(&document, &catalog));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+
+    let lease = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    let record = store.get(GATEWAY, lease.id).expect("the lease is on file");
+    assert!(
+        record.picked.issue_counted(),
+        "rate-limit-only admission still counts singles at issue"
+    );
+    let sent_on = |worker| {
+        store.deciding(|world| {
+            let count = &world.spec().engine().sent_credits[0];
+            let row = Candidate {
+                id: worker,
+                ..Candidate::default()
+            };
+            count.read(&RequestFacts::default(), &row).requests
+        })
+    };
+    assert_eq!(sent_on(lease.booked), 1, "counted at issue");
+    lifecycle::dispatched(store, &hand, &a_dispatched(lease.id.0), Instant::now())
+        .expect("the frame reads");
+    assert_eq!(sent_on(lease.booked), 1, "dispatch adds nothing");
+}
+
+#[test]
+fn a_superseded_single_decided_before_a_load_limit_reload_defers_counting_to_dispatch() {
+    let mut first = PolicySpec::preset("least_load").expect("a preset");
+    first.generation = 1;
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let bed = bed_of(staged(&first, &catalog));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+
+    let loads = Arc::new(LoadSnapshot::default());
+    let now = Instant::now();
+    let req_unsent = Checked::new(frame_of(1, None)).expect("a frame");
+    let req_sent = Checked::new(frame_of(2, None)).expect("a frame");
+    let taken_unsent = taken_at(&req_unsent, GATEWAY, (now, now), None);
+    let taken_sent = taken_at(&req_sent, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+
+    let (unsent, sent) = store.deciding(|world| {
+        let first_pick = decide(
+            store,
+            world,
+            objects,
+            &taken_unsent,
+            &mut frames,
+            &loads,
+            &own,
+        )
+        .expect("generation 1 decides");
+        let second_pick = decide(
+            store,
+            world,
+            objects,
+            &taken_sent,
+            &mut frames,
+            &loads,
+            &own,
+        )
+        .expect("generation 1 decides");
+
+        let mut next = PolicySpec::preset("least_load").expect("a preset");
+        next.generation = 2;
+        let sends = serde_json::json!({
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+        });
+        store
+            .apply(holding_with(next, sends, StageRegistry::builtin()))
+            .expect("generation 2 applies");
+
+        let unsent = issue(
+            store,
+            world,
+            objects,
+            &taken_unsent,
+            1,
+            &first_pick.0,
+            first_pick.1,
+        )
+        .expect("the store files the lease")
+        .expect("a pick");
+        let sent = issue(
+            store,
+            world,
+            objects,
+            &taken_sent,
+            1,
+            &second_pick.0,
+            second_pick.1,
+        )
+        .expect("the store files the lease")
+        .expect("a pick");
+        (unsent, sent)
+    });
+
+    let unsent_record = store.get(GATEWAY, unsent.id).expect("on file");
+    let sent_record = store.get(GATEWAY, sent.id).expect("on file");
+    lifecycle::released(store, &hand, &a_released(unsent.id.0)).expect("the frame reads");
+    lifecycle::dispatched(store, &hand, &a_dispatched(sent.id.0), Instant::now())
+        .expect("the frame reads");
+
+    let probe = filed(&bed, 3, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    lifecycle::released(store, &hand, &a_released(probe.id.0)).expect("the frame reads");
+    let after_push = swept(store);
+    let sent_on = |worker| {
+        store.deciding(|world| {
+            let count = &world.spec().engine().sent_credits[0];
+            let row = Candidate {
+                id: worker,
+                ..Candidate::default()
+            };
+            count.read(&RequestFacts::default(), &row).requests
+        })
+    };
+    assert_eq!(
+        (
+            unsent_record.picked.issue_counted(),
+            sent_record.picked.issue_counted(),
+            after_push,
+            sent_on(sent.booked),
+        ),
+        (false, false, (vec![0.0], 0), 1),
+        "a superseded decision defers counting to dispatch and leaves no live slot behind a reload"
+    );
+}
+
+#[test]
+fn a_superseded_single_behind_a_timed_load_limit_reload_leaves_no_issue_credit() {
+    let mut first = PolicySpec::preset("least_load").expect("a preset");
+    first.generation = 1;
+    for profile in first.profiles.values_mut() {
+        profile.sent_ttl_ms = Some(60_000);
+    }
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let bed = bed_of(staged(&first, &catalog));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+
+    let loads = Arc::new(LoadSnapshot::default());
+    let now = Instant::now();
+    let req = Checked::new(frame_of(1, None)).expect("a frame");
+    let taken = taken_at(&req, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+
+    let unsent = store.deciding(|world| {
+        let (decision, booked) =
+            decide(store, world, objects, &taken, &mut frames, &loads, &own).expect("gen 1");
+        let mut next = PolicySpec::preset("least_load").expect("a preset");
+        next.generation = 2;
+        for profile in next.profiles.values_mut() {
+            profile.sent_ttl_ms = Some(60_000);
+        }
+        let sends = serde_json::json!({
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+        });
+        store
+            .apply(holding_with(next, sends, StageRegistry::builtin()))
+            .expect("generation 2 applies");
+        issue(store, world, objects, &taken, 1, &decision, booked)
+            .expect("the store files the lease")
+            .expect("a pick")
+    });
+    let record = store.get(GATEWAY, unsent.id).expect("on file");
+    lifecycle::released(store, &hand, &a_released(unsent.id.0)).expect("the frame reads");
+
+    let probe = filed(&bed, 2, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    lifecycle::released(store, &hand, &a_released(probe.id.0)).expect("the frame reads");
+    assert_eq!(
+        (record.picked.issue_counted(), swept(store)),
+        (false, (vec![0.0], 0)),
+        "a timed count takes no issue credit from a superseded decision"
+    );
+}
+
+#[test]
+fn a_late_single_issued_call_behind_a_load_limit_sweep_records_born_ended() {
+    let mut first = PolicySpec::preset("least_load").expect("a preset");
+    first.generation = 1;
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let bed = bed_of(staged(&first, &catalog));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+
+    let seeded = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    let fresh = member(store, objects, 2);
+    let old_world = store.snapshot();
+
+    let mut next = PolicySpec::preset("least_load").expect("a preset");
+    next.generation = 2;
+    let sends = serde_json::json!({
+        "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+    });
+    store
+        .apply(holding_with(next, sends, StageRegistry::builtin()))
+        .expect("generation 2 applies");
+
+    let issued_micros = old_world.micros(Instant::now());
+    for worker in [seeded.booked, fresh] {
+        let lease = Lease {
+            generation: 1,
+            issued_micros,
+            tokens: 64,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: worker,
+            ..Target::default()
+        };
+        old_world.spec().engine().single_issued(
+            &lease,
+            &target,
+            || objects.lists_rank(worker, 0),
+            || 0,
+        );
+    }
+
+    let probe = filed(&bed, 2, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    lifecycle::released(store, &hand, &a_released(probe.id.0)).expect("the frame reads");
+    let sent_on = |worker| {
+        store.deciding(|world| {
+            let count = &world.spec().engine().sent_credits[0];
+            let row = Candidate {
+                id: worker,
+                ..Candidate::default()
+            };
+            count.read(&RequestFacts::default(), &row).requests
+        })
+    };
+    assert_eq!(
+        (swept(store), sent_on(seeded.booked), sent_on(fresh)),
+        ((vec![0.0], 0), 2, 1),
+        "a late single_issued call behind a load-limit sweep counts for the scorer and born ended for the limit"
+    );
+}
+
 #[test]
 fn a_release_ends_a_send_only_behind_its_dispatch() {
     let bed = two_sends_per_worker();
@@ -114,8 +422,6 @@ fn a_release_ends_a_send_only_behind_its_dispatch() {
     release(&first);
     assert_eq!(swept(store), (vec![1.0], 0), "the first request's send");
 
-    // One request is given up ahead of its send on each worker: on the
-    // one that holds the second request's send too.
     let mut stood = Vec::new();
     for id in 3..=4 {
         let waiting = filed(&bed, id, 1).expect("the store files the lease");
@@ -128,10 +434,6 @@ fn a_release_ends_a_send_only_behind_its_dispatch() {
     assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
 }
 
-/// A release ends no send behind a dispatch that named no target of its
-/// pick. The file marks such a lease dispatched, and tells nothing of
-/// that dispatch: no count took a send of the request. So its release
-/// ends none, and the send another request holds on its worker stays.
 #[test]
 fn a_release_behind_a_dispatch_that_named_no_target_ends_no_send() {
     let bed = two_sends_per_worker();
@@ -141,9 +443,6 @@ fn a_release_behind_a_dispatch_that_named_no_target_ends_no_send() {
     lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
     assert_eq!(swept(store), (vec![1.0], 0), "the second request's send");
 
-    // One request on each worker is sent under an index its pick holds no
-    // target at, and then released: on the worker that holds the second
-    // request's send too.
     let mut stood = Vec::new();
     for id in 3..=4 {
         let unnamed = filed(&bed, id, 1).expect("the store files the lease");
@@ -164,11 +463,6 @@ fn a_release_behind_a_dispatch_that_named_no_target_ends_no_send() {
     assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
 }
 
-/// Neither does a completion end a send behind such a dispatch. The
-/// file lends that end with the lease's own target, and the lease stands
-/// dispatched: its teller answers the rule that no count took the send
-/// of the request. So the send another request holds on its worker
-/// stays.
 #[test]
 fn an_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
     let bed = two_sends_per_worker();
@@ -178,9 +472,6 @@ fn an_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
     lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
     assert_eq!(swept(store), (vec![1.0], 0), "the second request's send");
 
-    // One request on each worker is sent under an index its pick holds no
-    // target at, and then ends: on the worker that holds the second
-    // request's send too.
     let mut stood = Vec::new();
     for id in 3..=4 {
         let unnamed = filed(&bed, id, 1).expect("the store files the lease");
@@ -197,11 +488,6 @@ fn an_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
     assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
 }
 
-/// A gateway that says `Hello` again lists the leases it holds. A lease
-/// on file that stands dispatched and that its pages do not list is
-/// released by the controller: its gateway holds the request no more, and
-/// its send leaves the load limit with it. The send of a lease the pages list
-/// stays.
 #[test]
 fn a_hello_that_lists_no_such_lease_ends_its_send() {
     let bed = holding();
@@ -225,10 +511,7 @@ fn a_hello_that_lists_no_such_lease_ends_its_send() {
     assert_eq!(swept(store), (vec![1.0], 0), "the listed lease's send");
 }
 
-/// A frame under a gateway's own id names no lease on file: the gateway
-/// placed that request itself, and told its controller no send of it. A
-/// `Completed` or a `Released` under such an id moves no load limit, though the
-/// id reads as a filed lease's beside its own bit.
+/// `OWN` marks a local placement. The gateway reported no send for it to the controller.
 #[test]
 fn an_end_under_a_gateways_own_id_moves_no_load_limit() {
     let bed = holding();
@@ -243,9 +526,6 @@ fn an_end_under_a_gateways_own_id_moves_no_load_limit() {
     assert_eq!(swept(store), (vec![1.0], 0), "and its send on the line");
 }
 
-/// Two requests of [`GATEWAY`] in flight on a load limit they fill, two
-/// more of its requests on tickets, and a request of [`OTHER`] on a ticket
-/// behind those two: the gateway's two tickets, then that last one.
 fn behind_two_held(bed: &Bed, hand: &Hand) -> ([u64; 2], u64) {
     in_flight(bed, hand, 1);
     in_flight(bed, hand, 2);
@@ -276,10 +556,6 @@ fn a_gateway_that_starts_again_leaves_no_ticket_ahead_of_anothers() {
     assert_eq!(booked_on(store), (vec![1.0], 1), "one part on the pick");
 }
 
-/// A session that a newer one replaced lets nothing go, whatever its
-/// `Hello` said: the newer session's requests may hold what the file
-/// holds. Both sends stand, and so do the gateway's two tickets, each in
-/// its place: the other gateway's request waits on behind them.
 #[test]
 fn a_replaced_sessions_hello_drops_no_ticket() {
     let bed = holding();
@@ -297,4 +573,97 @@ fn a_replaced_sessions_hello_drops_no_ticket() {
         again(5, OTHER, theirs),
     ];
     assert_eq!(waits, [own[0], own[1], theirs], "each ticket waits on");
+}
+
+/// An empty `Hello` drops the ticket as `client` ahead of `Expired`; a future fix turns this.
+#[test]
+fn a_wait_that_ran_out_reads_client_where_the_hello_ahead_of_its_release_holds_nothing() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    in_flight(&bed, &hand, 1);
+    in_flight(&bed, &hand, 2);
+    let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+
+    release_held(store, &hand, || false);
+    let expired = proto::Released {
+        what: Some(What::Ticket(ticket)),
+        reason: Reason::Expired.into(),
+        side: proto::Side::Unspecified.into(),
+    };
+    lifecycle::released(store, &hand, &expired).expect("the frame reads");
+    let counted = ["waited", "client"].map(|end| ended_as(store, end));
+    assert_eq!(counted, [0, 1], "(waited, client)");
+}
+
+#[test]
+fn a_ticket_filed_under_an_unbooked_dispatches_late_mark_has_its_turn_behind_that_dispatch() {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 1;
+    let limits = serde_json::json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ]
+    });
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(holding_with(document, limits, StageRegistry::builtin()))
+        .expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let bed: &'static Bed = Box::leak(Box::new((store, objects)));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+
+    let first = filed(bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("first pick");
+    assert!(
+        store.get(GATEWAY, first.id).expect("filed").picked.booked(),
+        "first request is booked"
+    );
+
+    let mut unheld_frame = frame_of(2, None);
+    unheld_frame.facts.as_mut().expect("facts").priority = 0;
+    let unheld_req = Checked::new(unheld_frame).expect("frame");
+    let now = Instant::now();
+    let taken = taken_at(&unheld_req, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let unbooked = store
+        .deciding(|world| {
+            let (decision, booked) =
+                decide(store, world, objects, &taken, &mut frames, &loads, &own).expect("decides");
+            issue(store, world, objects, &taken, 1, &decision, booked)
+        })
+        .expect("files")
+        .expect("pick");
+    assert!(
+        !store
+            .get(GATEWAY, unbooked.id)
+            .expect("filed")
+            .picked
+            .booked(),
+        "unheld band lease booked nothing"
+    );
+
+    let ticket = late_mark(bed, 0, move || {
+        match asked(bed, (3, GATEWAY), None, false) {
+            Decision::Queue(queue) => Some(queue.ticket),
+            _ => None,
+        }
+    });
+    let frame = a_dispatched(unbooked.id.0);
+    lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+
+    let ticket = ticket.take().expect("the mark stood: request 3 was held");
+    assert_eq!(
+        put_out::turned(store, GATEWAY),
+        [ticket],
+        "the ticket has its turn behind the unbooked dispatch"
+    );
+    let placed = asked(bed, (3, GATEWAY), Some(ticket), false);
+    assert!(placed.pick().is_some(), "its turn came: {placed:?}");
 }

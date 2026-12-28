@@ -1,6 +1,5 @@
 use metrics_exporter_prometheus::PrometheusHandle;
 
-/// The recorder's rendered line of `metric` carrying `model`, if any.
 pub(crate) fn series_line(handle: &PrometheusHandle, metric: &str, model: &str) -> Option<String> {
     let rendered = handle.render();
     let model = format!("model=\"{model}\"");
@@ -10,8 +9,6 @@ pub(crate) fn series_line(handle: &PrometheusHandle, metric: &str, model: &str) 
         .map(str::to_string)
 }
 
-/// The error series the failed request is counted under for `model`, as
-/// `(error_type, reason, count)`, with the number of duration samples.
 pub(crate) fn counted_failure(
     handle: &PrometheusHandle,
     model: &str,

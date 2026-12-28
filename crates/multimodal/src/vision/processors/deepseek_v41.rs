@@ -27,7 +27,6 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
-        scratch,
         transforms::{
             buffer_over_decoder_limit, pad_to_size_pil_rgb, resize_bicubic_pil_rgb, rgb_bytes,
             TransformError, TENSOR_PIXEL_BYTES,
@@ -200,7 +199,9 @@ impl DeepseekV41Processor {
                 .unwrap_or(DEFAULT_MAX_NUM_TOKENS)
                 .max(MIN_MAX_NUM_TOKENS),
             min_pixels: config.min_pixels.unwrap_or(DEFAULT_MIN_PIXELS),
-            max_wh_ratio: config.get_extra("max_wh_ratio"),
+            max_wh_ratio: config
+                .get_extra::<f64>("max_wh_ratio")
+                .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
         }
     }
 
@@ -263,19 +264,11 @@ impl DeepseekV41Processor {
         }
     }
 
-    /// Normalize (`/ 255`, then `(x - 0.5) / 0.5`) fused with patchification,
-    /// appended to `out`: patch `(i, j)` in row-major order holds `[c, dy, dx]`
-    /// elements, matching the reference
-    /// `reshape(3, n_vit_h, p, n_vit_w, p).permute(1, 3, 0, 2, 4)`. `table`
-    /// is [`value_table`]: the normalized value of every byte, so the pass is
-    /// a lookup per element, written once in patch order.
-    fn patchify_into(
-        &self,
-        image: &RgbImage,
-        plan: &GridPlan,
-        table: &[f32; 256],
-        out: &mut Vec<f32>,
-    ) {
+    /// The image's pixel bytes in patch order, appended to `out`: patch
+    /// `(i, j)` in row-major order holds `[c, dy, dx]` elements, matching the
+    /// reference `reshape(3, n_vit_h, p, n_vit_w, p).permute(1, 3, 0, 2, 4)`
+    /// before it normalizes them (`/ 255`, then `(x - 0.5) / 0.5`).
+    fn patchify_into(&self, image: &RgbImage, plan: &GridPlan, out: &mut Vec<u8>) {
         let p = self.patch_size;
         let raw = image.as_raw();
         let row_stride = plan.best_width * 3;
@@ -284,12 +277,7 @@ impl DeepseekV41Processor {
                 for c in 0..3 {
                     for dy in 0..p {
                         let row = &raw[(i * p + dy) * row_stride + j * p * 3..][..p * 3];
-                        out.extend(
-                            row.as_chunks::<3>()
-                                .0
-                                .iter()
-                                .map(|pixel| table[usize::from(pixel[c])]),
-                        );
+                        out.extend(row.as_chunks::<3>().0.iter().map(|pixel| pixel[c]));
                     }
                 }
             }
@@ -359,6 +347,12 @@ impl DeepseekV41Processor {
     /// every image.
     fn checked_plan(&self, width: u32, height: u32) -> Result<GridPlan, TransformError> {
         let plan = self.plan_image_grid(width, height);
+        if plan.n_vit_h == 0 || plan.n_vit_w == 0 {
+            return Err(TransformError::ShapeError(format!(
+                "a {width}x{height} image plans an empty {}x{} patch grid",
+                plan.n_vit_h, plan.n_vit_w
+            )));
+        }
         if let Some((bytes, limit)) = buffer_over_decoder_limit(
             plan.best_width as u64,
             plan.best_height as u64,
@@ -513,12 +507,25 @@ fn with_spans(
 }
 
 impl VisionPreProcessor for DeepseekV41Processor {
+    /// An image's resize plan, padding and patches depend on that image and the config only.
+    fn supports_per_image_preprocessing(&self) -> bool {
+        true
+    }
+
     fn default_mean(&self) -> [f64; 3] {
         [0.5, 0.5, 0.5]
     }
 
     fn default_std(&self) -> [f64; 3] {
         [0.5, 0.5, 0.5]
+    }
+
+    /// The patches are the image's own bytes, as an engine that normalizes on
+    /// device takes them. Others get the wire when the caller names a dtype,
+    /// else `wire_norm`'s values: the reference's bits in `bfloat16` and
+    /// `float16`, and within 2^-24 of them in `float32`.
+    fn emits_pixel_bytes(&self) -> bool {
+        true
     }
 
     #[expect(
@@ -535,31 +542,30 @@ impl VisionPreProcessor for DeepseekV41Processor {
         let total_patches: usize = plans.iter().map(|plan| plan.n_vit_h * plan.n_vit_w).sum();
         let p = self.patch_size;
         // Every image's patches land in the one buffer the engine reads, in
-        // order; no per-image copy. The buffer comes from the thread's float
-        // pool, where the tensor a sent request wrote out went back.
+        // order; no per-image copy. The buffer comes from the byte pool, where
+        // the tensor a sent request wrote out went back.
         let mut encoder_input =
-            scratch::try_take_f32_cap(output_len(&[total_patches, 3, p, p])?).map_err(refused)?;
-        let table = value_table();
+            buffer_pool::take_empty(output_len(&[total_patches, 3, p, p])?).map_err(refused)?;
         for (image, plan) in images.iter().zip(&plans) {
             let transformed = self.transform(image, plan)?;
-            self.patchify_into(&transformed, plan, &table, &mut encoder_input);
+            self.patchify_into(&transformed, plan, &mut encoder_input);
         }
 
         // The engine consumes patches as `(np, 3, p, p)` (see its
         // `DeepseekV4VLImagePixelInputs`).
         let encoder_input = Array4::from_shape_vec((total_patches, 3, p, p), encoder_input)
             .expect("the patch buffer matches its shape by construction");
-        Ok(with_spans(images, &plans, encoder_input.into()))
+        let encoder_input = EncoderInput::bytes(encoder_input, wire_norm(p));
+        Ok(with_spans(images, &plans, encoder_input))
     }
 
     /// The batch written once in `dtype` through the crate's writer. For
     /// `bfloat16` and `float16` the writer is that of the normalization the
-    /// wire carries: every byte's value there is the float path's value
+    /// wire carries: every byte's value there is the reference's value
     /// narrowed. In `float32` the values of that normalization are not the
     /// reference's, so the writer is that of `value_table` itself: every
-    /// element is the four bytes of the float path's value, and neither the
-    /// float tensor nor its copy into bytes is made. `None` for `uint8` (the
-    /// processor emits floats).
+    /// element is the four bytes of the reference's value. `None` for
+    /// `uint8`: `preprocess` gives the bytes.
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
@@ -579,6 +585,19 @@ impl VisionPreProcessor for DeepseekV41Processor {
         Ok(self.checked_plan(width, height)?.num_image_tokens())
     }
 
+    fn image_input_elements(&self, width: u32, height: u32) -> Option<usize> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let plan = self.checked_plan(width, height).ok()?;
+        let p = self.patch_size;
+        output_len(&[plan.n_vit_h, plan.n_vit_w, 3, p, p]).ok()
+    }
+
+    fn patch_downsample_geometry(&self) -> Option<(usize, usize)> {
+        Some((self.patch_size, self.downsample_ratio))
+    }
+
     fn model_name(&self) -> &'static str {
         "deepseek_v41"
     }
@@ -590,6 +609,7 @@ mod tests {
     use crate::{
         encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits},
         vision::transforms::RGB_PIXEL_BYTES,
+        FieldLayout,
     };
 
     fn plan(width: u32, height: u32) -> GridPlan {
@@ -829,6 +849,13 @@ mod tests {
         assert_eq!(types.first(), Some(&IMAGE_START));
         assert_eq!(types.last(), Some(&IMAGE_END));
 
+        assert!(processor.emits_pixel_bytes());
+        let EncoderInput::U8 { patches, norm } = &out.encoder_input else {
+            panic!("the patches are the image's bytes");
+        };
+        assert_eq!(*norm, wire_norm(p));
+        assert_eq!(patches[[0, 0, 0, 0]], 127);
+
         // The image is contain-fit into a slightly taller canvas, so the
         // top-left pixel is the gray pad color ...
         let pad_value = (127.0f32 / 255.0 - 0.5) / 0.5;
@@ -856,7 +883,7 @@ mod tests {
     /// sizes, resized and padded (640x480, 1920x1080, 96x48) and at the
     /// plan's own size (546x546), in the three dtypes the wire is written
     /// in: the two narrow ones and `float32`, whose wire holds the four
-    /// bytes of every value of the float tensor. The outputs beside the
+    /// bytes of the reference's value of every byte. The outputs beside the
     /// patches are the two-pass path's.
     #[test]
     fn the_wire_equals_the_two_pass_bytes() {
@@ -869,6 +896,7 @@ mod tests {
         ];
         let own_size = processor.plan_image_grid(546, 546);
         assert_eq!((own_size.best_width, own_size.best_height), (546, 546));
+        let reference = value_table();
         for dtype in [
             EncoderDtype::BFloat16,
             EncoderDtype::Float16,
@@ -889,11 +917,39 @@ mod tests {
                 };
                 assert_eq!(*own, dtype);
                 assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
+                let EncoderInput::U8 { patches, .. } = &two_pass.encoder_input else {
+                    panic!("the two-pass form is the pixel bytes");
+                };
+                let expected = if dtype == EncoderDtype::Float32 {
+                    patches
+                        .iter()
+                        .flat_map(|&byte| reference[usize::from(byte)].to_le_bytes())
+                        .collect()
+                } else {
+                    two_pass.encoder_input.write_as(dtype)
+                };
                 assert!(
-                    wire.encoder_input.write_as(dtype) == two_pass.encoder_input.write_as(dtype),
+                    wire.encoder_input.write_as(dtype) == expected,
                     "{dtype}, {} images: the one-pass wire differs from the two-pass bytes",
                     refs.len()
                 );
+                if dtype == EncoderDtype::Float32 {
+                    // `wire_norm` rounds once where the wire's reference rounds twice.
+                    let floats = |bytes: &[u8]| -> Vec<f32> {
+                        let (words, _) = bytes.as_chunks::<4>();
+                        words.iter().map(|word| f32::from_le_bytes(*word)).collect()
+                    };
+                    let written = floats(&two_pass.encoder_input.write_as(dtype));
+                    let expected = floats(&expected);
+                    assert_eq!(written.len(), expected.len());
+                    for (two_pass, wire) in written.iter().zip(&expected) {
+                        assert!(
+                            (two_pass - wire).abs() <= f32::EPSILON / 2.0,
+                            "{} images: the two-pass float32 value {two_pass} is not within 2^-24 of {wire}",
+                            refs.len()
+                        );
+                    }
+                }
                 assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
                 assert_eq!(wire.item_sizes, two_pass.item_sizes);
                 assert_eq!(wire.model_specific.len(), two_pass.model_specific.len());
@@ -905,6 +961,48 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// What the pixel cache relies on: images prepared one by one and joined equal the batch.
+    #[test]
+    fn images_prepared_one_by_one_and_joined_equal_the_batch() {
+        let processor = DeepseekV41Processor::new();
+        assert!(processor.supports_per_image_preprocessing());
+        let layouts = std::collections::HashMap::from([
+            ("vit_grid".to_string(), FieldLayout::Batched),
+            ("llm_grid".to_string(), FieldLayout::Batched),
+            ("types".to_string(), FieldLayout::flat("types_per_image")),
+            ("patches_per_image".to_string(), FieldLayout::Batched),
+            ("types_per_image".to_string(), FieldLayout::Batched),
+        ]);
+        let images = [
+            gradient(640, 480, 3),
+            gradient(1920, 1080, 5),
+            gradient(96, 48, 9),
+        ];
+        let refs = [&images[0], &images[1], &images[2], &images[0]];
+        let batch = processor.preprocess(&refs).unwrap();
+        let parts: Vec<_> = refs
+            .iter()
+            .map(|image| processor.preprocess(&[*image]).unwrap())
+            .collect();
+        let joined =
+            PreprocessedEncoderInputs::concat_refs(&parts.iter().collect::<Vec<_>>(), &layouts)
+                .unwrap();
+        assert_eq!(joined.encoder_input.shape(), batch.encoder_input.shape());
+        assert!(
+            joined.encoder_input.write_as(EncoderDtype::Uint8)
+                == batch.encoder_input.write_as(EncoderDtype::Uint8)
+        );
+        assert_eq!(joined.feature_token_counts, batch.feature_token_counts);
+        assert_eq!(joined.item_sizes, batch.item_sizes);
+        for (key, value) in &batch.model_specific {
+            assert_eq!(
+                format!("{:?}", joined.model_specific[key]),
+                format!("{value:?}"),
+                "{key}"
+            );
         }
     }
 
@@ -931,13 +1029,13 @@ mod tests {
         }
     }
 
-    /// Why the `float32` wire is written with the float path's own table.
+    /// Why the `float32` wire is written with the reference's own table.
     /// Narrowed to `bfloat16` or `float16`, the writer's value of every byte
-    /// is the float path's value narrowed. In `float32` the normalization a
+    /// is the reference's value narrowed. In `float32` the normalization a
     /// wire carries rounds once where the reference rounds twice, and half
-    /// of the bytes differ: the writer of that dtype is the one of the float
-    /// path's table, which writes the four bytes of its every value. `uint8`
-    /// is not offered (the processor emits floats). The empty batch answers
+    /// of the bytes differ: the writer of that dtype is the one of the
+    /// reference's table, which writes the four bytes of its every value.
+    /// `uint8` is not offered (`preprocess` gives the bytes). The empty batch answers
     /// as `preprocess` does.
     #[test]
     fn the_wire_is_written_only_where_its_values_are_the_float_paths() {
@@ -1073,5 +1171,72 @@ mod tests {
         assert!(width * width * TENSOR_PIXEL_BYTES <= limit);
         assert!(width * height * TENSOR_PIXEL_BYTES > limit);
         assert!(processor.calculate_num_tokens(300, 900).is_err());
+    }
+
+    #[test]
+    fn image_input_elements_matches_preprocessed_patch_tensors() {
+        let default_proc = DeepseekV41Processor::new();
+        for (w, h) in [(100, 100), (640, 480), (1920, 1080), (546, 546)] {
+            let image = gradient(w, h, 3);
+            let out = default_proc.preprocess(&[&image]).unwrap();
+            assert_eq!(
+                default_proc.image_input_elements(w, h),
+                Some(out.encoder_input.view().len()),
+                "{w}x{h}"
+            );
+            let wire = default_proc
+                .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+                .expect("bf16 wire")
+                .unwrap();
+            assert_eq!(
+                default_proc.image_input_elements(w, h),
+                Some(wire.encoder_input.view().len()),
+                "{w}x{h} wire"
+            );
+        }
+
+        let custom_cfg: PreProcessorConfig =
+            serde_json::from_value(serde_json::json!({"patch_size": 16, "downsample_ratio": 2}))
+                .unwrap();
+        let custom_proc = DeepseekV41Processor::from_preprocessor_config(&custom_cfg);
+        let image = gradient(640, 480, 5);
+        let out = custom_proc.preprocess(&[&image]).unwrap();
+        assert_eq!(
+            custom_proc.image_input_elements(640, 480),
+            Some(out.encoder_input.view().len())
+        );
+    }
+
+    #[test]
+    fn image_input_elements_rejects_zero_and_over_limit_dimensions() {
+        let processor = DeepseekV41Processor::new();
+        for (w, h) in [(0, 0), (0, 100), (100, 0)] {
+            assert_eq!(processor.image_input_elements(w, h), None, "{w}x{h}");
+        }
+        let huge_plan_cfg = PreProcessorConfig::from_json(
+            r#"{"min_pixels":67108864,"max_image_tokens":1099511627776}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            DeepseekV41Processor::from_preprocessor_config(&huge_plan_cfg)
+                .image_input_elements(640, 480),
+            None
+        );
+        let oversized_patch = DeepseekV41Processor {
+            patch_size: 1 << 30,
+            ..DeepseekV41Processor::new()
+        };
+        assert_eq!(oversized_patch.image_input_elements(1, 1), None);
+        let degenerate_grid = DeepseekV41Processor {
+            downsample_ratio: 1,
+            max_n_token: 5,
+            min_pixels: 0,
+            ..DeepseekV41Processor::new()
+        };
+        assert_eq!(degenerate_grid.image_input_elements(199, 100), None);
+        assert!(matches!(
+            degenerate_grid.calculate_num_tokens(199, 100),
+            Err(TransformError::ShapeError(_))
+        ));
     }
 }

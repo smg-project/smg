@@ -1,0 +1,8 @@
+# The catch-all binding takes every model, a model no worker serves too.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: rr

@@ -300,8 +300,14 @@ async def test_encoder_shutdown_drains_and_exits_on_stuck_active(monkeypatch):
             events.append("stop")
 
     class FakeProc:
+        def __init__(self):
+            self.alive = True
+
         def is_alive(self):
-            return False
+            return self.alive
+
+        def terminate(self):
+            self.alive = False
 
         def join(self, timeout=None):
             pass
@@ -325,6 +331,7 @@ async def test_encoder_shutdown_drains_and_exits_on_stuck_active(monkeypatch):
     monkeypatch.setattr(epd_encoder, "launch_runtime", lambda args, max_active: backend)
 
     async def fake_serve_native(cfg, b, reserve_cpu):
+        events.append("serve_native")
         signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
         await asyncio.Future()
 
@@ -345,6 +352,7 @@ async def test_encoder_shutdown_drains_and_exits_on_stuck_active(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         await epd_launcher.serve(config, args)
     assert exc.value.code == 1
+    assert "serve_native" in events
     assert "drain" in events
     assert "stop" not in events
 
@@ -811,6 +819,128 @@ def test_prefill_receiver_owner_deterministic_release_and_chunked_safety():
     assert boot_released == ["bootstrap_fail"] and not boot_fin.alive
 
 
+def test_prefill_hooks_apply_cleanly_and_release_pool_owner_on_real_sglang(monkeypatch, caplog):
+    """Prefill hooks apply with zero errors against real SGLang and release owners once."""
+    import gc
+    import logging
+    import pkgutil
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("sglang")
+    from sglang.srt.plugins.hook_registry import HookRegistry
+
+    try:
+        from sglang.srt.managers.req_types import (
+            MultimodalDataItem,
+            MultimodalInputs,
+            MultimodalProcessorOutput,
+        )
+    except ImportError:
+        from sglang.srt.managers.schedule_batch import (
+            MultimodalDataItem,
+            MultimodalInputs,
+            MultimodalProcessorOutput,
+        )
+    try:
+        from sglang.srt.multimodal.modality import Modality
+    except ImportError:
+        from sglang.srt.managers.schedule_batch import Modality
+
+    class _FakePoolLease:
+        pass
+
+    HookRegistry.reset()
+    monkeypatch.setattr(plugin, "_registered_role", None)
+    monkeypatch.setenv(plugin.ROLE_ENV, "prefill")
+    req = None
+    try:
+        plugin.register()
+        expected_targets = set(HookRegistry._hooks)
+        expected_release_target = f"{MultimodalInputs.__module__}.MultimodalInputs.release_features"
+        assert expected_release_target in expected_targets
+
+        # Snapshot every patched attribute so monkeypatch restores real SGLang classes.
+        for target in expected_targets:
+            owner_path, attr_name = target.rsplit(".", 1)
+            owner = pkgutil.resolve_name(owner_path)
+            raw_attr = (
+                owner.__dict__[attr_name]
+                if isinstance(owner, type) and attr_name in owner.__dict__
+                else getattr(owner, attr_name)
+            )
+            monkeypatch.setattr(owner, attr_name, raw_attr)
+
+        original_release = MultimodalInputs.release_features
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger="sglang.srt.plugins.hook_registry"):
+            HookRegistry.apply_hooks()
+
+        hook_errors = [
+            record
+            for record in caplog.records
+            if record.name == "sglang.srt.plugins.hook_registry" and record.levelno >= logging.ERROR
+        ]
+        assert not hook_errors, f"unexpected hook errors: {[r.message for r in hook_errors]}"
+        assert expected_targets.issubset(HookRegistry._patched)
+        assert getattr(MultimodalInputs.release_features, "__wrapped__", None) is original_release
+
+        legacy_released = []
+        lease_released = []
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 4)],
+            precomputed_embeddings=torch.zeros((4, 8)),
+        )
+        item.set_pad_value()
+        received = MultimodalProcessorOutput(
+            mm_items=[item],
+            input_ids=[1, 151655, 151655, 151655, 151655, 2],
+            im_token_id=151655,
+        )
+        legacy_fin = weakref.finalize(received, legacy_released.append, "legacy")
+
+        has_item_lease = hasattr(item, "set_embedding_pool_lease")
+        lease_fin = None
+        if has_item_lease:
+            lease = _FakePoolLease()
+            lease_fin = weakref.finalize(lease, lease_released.append, "lease")
+            received.__dict__["_embedding_pool_lease"] = lease
+            item.set_embedding_pool_lease(lease)
+            del lease
+
+        prepared = plugin.retain_receiver_owner(
+            lambda _sched, raw: MultimodalInputs.from_processor_output(raw),
+            object(),
+            received,
+        )
+        req = SimpleNamespace(rid="real-sglang-release", multimodal_inputs=prepared)
+        req._cycle = req
+        del received
+        gc.collect()
+
+        assert legacy_fin.alive and not legacy_released
+        if has_item_lease:
+            assert lease_fin is not None and lease_fin.alive and not lease_released
+
+        # Real hooked MultimodalInputs.release_features() drops owner immediately.
+        prepared.release_features()
+        assert legacy_released == ["legacy"] and not legacy_fin.alive
+        if has_item_lease:
+            assert lease_released == ["lease"] and not lease_fin.alive
+
+        # Repeat release_features() and later release_inflight_owners() stay idempotent.
+        prepared.release_features()
+        assert plugin.release_inflight_owners([req], object()) is None
+        assert legacy_released == ["legacy"]
+        if has_item_lease:
+            assert lease_released == ["lease"]
+    finally:
+        if req is not None:
+            req._cycle = None
+        HookRegistry.reset()
+
+
 def test_managed_launcher_launch_wires_bootstrap_and_scheduler_metrics(monkeypatch):
     """ManagedLauncher.launch delegates to SglangLauncher.launch so bootstrap + metrics both run."""
     import smg_grpc_servicer.sglang.epd_launcher as epd_launcher
@@ -878,8 +1008,25 @@ def test_advertise_preserves_ready_response_struct_and_wire_payload(monkeypatch,
     assert advertised.data_parallel_size == 4
     assert advertised.data_parallel_rank == 2
     assert advertised.max_model_len == 8192
-    expected_managed = {"version": 1, "role": role, "layout": plugin.native.LAYOUT}
+    expected_managed = {
+        "version": 1,
+        "role": role,
+        "layout": plugin.native.LAYOUT,
+        "envelope": "b64",
+    }
+    if plugin.native.supports_compact_layout():
+        expected_managed["layouts"] = [plugin.native.LAYOUT, plugin.native.LAYOUT_COMPACT]
     assert advertised.sglang_managed == expected_managed
+
+    # When smg-grpc-proto predates compact v2 fields, advertise() omits layouts cleanly.
+    monkeypatch.setattr(plugin.native, "supports_compact_layout", lambda: False)
+    legacy_adv = plugin.advertise(original, scheduler)
+    assert legacy_adv.sglang_managed == {
+        "version": 1,
+        "role": role,
+        "layout": plugin.native.LAYOUT,
+        "envelope": "b64",
+    }
 
     decoded = msgspec.msgpack.decode(wire.encode(advertised))
     assert decoded["sglang_managed"] == expected_managed
@@ -973,11 +1120,15 @@ def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, r
             assert reg_identity == identity
             assert registration["max_model_len"] == 4096
             assert registration["data_parallel_size"] == 4
-            assert registration["sglang_managed"] == {
+            expected_reg = {
                 "version": 1,
                 "role": role,
                 "layout": plugin.native.LAYOUT,
+                "envelope": "b64",
             }
+            if plugin.native.supports_compact_layout():
+                expected_reg["layouts"] = [plugin.native.LAYOUT, plugin.native.LAYOUT_COMPACT]
+            assert registration["sglang_managed"] == expected_reg
 
             thread.join(timeout=10)
             assert not thread.is_alive(), "connect_msgpack_engine thread hung"
@@ -1018,6 +1169,7 @@ def test_managed_launcher_inherits_warmup_env_and_plans_text_only_stand_in(monke
         lambda *_args, **_kwargs: pytest.fail("managed P/D must not plan a media warmup step"),
     )
 
+    monkeypatch.setattr("smg_grpc_servicer.sglang.warmup.standin_kv_freed", lambda: False)
     managed = epd_launcher.launcher({"role": role})
     assert managed.warmup_env == WARMUP_ENV
 
@@ -1054,18 +1206,75 @@ def test_managed_launcher_inherits_warmup_env_and_plans_text_only_stand_in(monke
     if role == "prefill":
         assert len(plan.steps) == 1
         assert [req.data_parallel_rank for req in plan.steps[0].requests] == [0, 1]
-        # Opting into SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP adds the admission-step shape.
+        # Opting into SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP runs the full prefill
+        # ladder, multi-sequence prefill batches, logprob step, and second pass
+        # (still skipping the decode staircase and keeping media_leg off).
         monkeypatch.setattr(rust, "prepare_model_metadata", lambda _args: None)
         monkeypatch.setenv(rust.PREFILL_STEP_ENV, "on")
         managed.prepare(args)
         opted_inputs = managed.warmup_inputs(args, facts)
         assert opted_inputs.prefill_only_step is True
+        assert opted_inputs.media_leg is False
         opted_plan = plan_warmup(opted_inputs, level="fast", nonce="abcd1234")
-        assert [s.name for s in opted_plan.steps] == ["prefill 8 tokens", "prefill 2048 tokens"]
-        assert all([r.data_parallel_rank for r in s.requests] == [0, 1] for s in opted_plan.steps)
+        assert not any(s.kind == "decode" for s in opted_plan.steps)
+        assert not any(s.kind == "media" for s in opted_plan.steps)
+        names = [s.name for s in opted_plan.steps]
+        assert "prefill 65 tokens" in names and "prefill 2048 tokens" in names
+        assert "prefill batch 4x64 tokens" in names and "prefill batch 4x65 tokens" in names
+        assert "prefill 8 tokens (logprob)" in names
+        assert all({r.data_parallel_rank for r in s.requests} == {0, 1} for s in opted_plan.steps)
     else:
         assert any(step.kind == "decode" for step in plan.steps)
         assert any(step.kind == "prefill" for step in plan.steps)
+
+
+def test_managed_launcher_resolves_server_args_for_warmup_after_kv_events_default(monkeypatch):
+    """ManagedLauncher.warmup_inputs resolves unresolved server_args so resolved
+    chunked_prefill_size reaches the warm-up planner without sealing args before
+    kv_events_default."""
+    from smg_grpc_servicer.sglang import epd_launcher
+    from smg_grpc_servicer.sglang import warmup as sglang_warmup
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.mode", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.utils",
+        SimpleNamespace(DisaggregationMode=object, FAKE_BOOTSTRAP_HOST="2.2.2.2"),
+    )
+    monkeypatch.setattr(
+        sglang_warmup, "resolved_server_args", lambda args: getattr(args, "resolved", args)
+    )
+
+    class SealingArgs(SimpleNamespace):
+        def resolve_once(self):
+            assert self.kv_events_config is not None
+            self.resolved = SimpleNamespace(
+                disaggregation_mode="prefill", attn_dp_size=2, chunked_prefill_size=4096
+            )
+            self._resolution_finished = True
+
+    args = SealingArgs(
+        disaggregation_mode="prefill",
+        language_only=True,
+        dp_size=2,
+        enable_dp_attention=True,
+        chunked_prefill_size=8192,
+        kv_events_config=None,
+        port=30011,
+    )
+    facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 32000}
+
+    managed = epd_launcher.launcher({"role": "prefill"})
+    monkeypatch.delenv(managed.kv_events_env, raising=False)
+    # kv_events_default mutates kv_events_config while args are still unsealed.
+    assert managed.kv_events_default(args) is not None
+    assert args.kv_events_config is not None
+    assert not hasattr(args, "resolved")
+
+    inputs = managed.warmup_inputs(args, facts)
+    assert inputs is not None
+    assert inputs.max_num_batched_tokens == 4096
+    assert inputs.data_parallel_size == 2
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
@@ -1289,3 +1498,871 @@ def test_managed_plugin_hooks_pass_stand_in_bootstrap_warmup_without_epd_transfe
         assert plugin.release_inflight_owners([req], object()) is None
         assert plugin.release_aborted_prefill_owner(True, object(), req) is None
         assert plugin.release_bootstrap_failure_owner(None, object(), req) is None
+
+
+@pytest.mark.parametrize(
+    ("vision_n_layers", "should_pass"),
+    [(32, True), (1, True), (0, False), (None, False), (True, False)],
+)
+def test_verify_contract_accepts_flattened_deepseek_v41_vision_only_when_layers_positive(
+    monkeypatch, vision_n_layers, should_pass
+):
+    """DeepSeek-V4.1 flattens vision_config onto hf_config; accept vision_n_layers > 0 only."""
+    native = plugin.native
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.req_types",
+        SimpleNamespace(
+            MultimodalDataItem=SimpleNamespace(__struct_fields__=native._ITEM_FIELDS),
+            MultimodalProcessorOutput=SimpleNamespace(__struct_fields__=native._OUTPUT_FIELDS),
+        ),
+    )
+
+    class _V41Scheduler:
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v41",
+                vision_config=None,
+                vision_n_layers=vision_n_layers,
+            )
+        )
+
+        def _add_request_to_queue(self, req):
+            pass
+
+        def handle_generate_request(self, recv_req, *, mm_input_error=None):
+            pass
+
+        _get_multimodal_inputs = _maybe_compute_mrope_positions = _add_request_to_queue
+
+    if should_pass:
+        native.verify_contract(_V41Scheduler())
+    else:
+        with pytest.raises(ValueError, match="requires a vision model"):
+            native.verify_contract(_V41Scheduler())
+
+
+def test_deepseek_v41_export_and_decode_omit_grid_and_mrope_and_reject_invalid_metadata(
+    monkeypatch,
+):
+    """DeepSeek-V4.1 P->D roundtrip validates n_vit_h/n_vit_w without fabricating image_grid_thw."""
+    torch = pytest.importorskip("torch")
+    from smg_grpc_servicer.sglang import prepared_input as native
+
+    class _FakeModality:
+        IMAGE = SimpleNamespace(name="IMAGE")
+        VIDEO = SimpleNamespace(name="VIDEO")
+
+    class _FakeItem(SimpleNamespace):
+        __struct_fields__ = native._ITEM_FIELDS | {
+            "identity",
+            "pad_values",
+            "processor_fingerprint",
+        }
+
+        def __init__(self, **kw):
+            kw.setdefault("feature", None)
+            kw.setdefault("precomputed_embeddings", None)
+            kw.setdefault("keep_device_embedding", False)
+            kw["model_specific_data"] = dict(kw.get("model_specific_data") or {})
+            super().__init__(**kw)
+
+    class _FakeOutput(SimpleNamespace):
+        __struct_fields__ = native._OUTPUT_FIELDS
+
+        def __init__(self, **kw):
+            kw.setdefault("mrope_positions", None)
+            kw.setdefault("mrope_position_delta", None)
+            kw.setdefault("token_type_ids", None)
+            super().__init__(**kw)
+
+    monkeypatch.setattr(
+        native,
+        "_import_mm_types",
+        lambda: (_FakeItem, _FakeOutput, _FakeModality, lambda v: SimpleNamespace(value=v)),
+    )
+    monkeypatch.setattr(native, "_import_mm_item_types", lambda: (_FakeItem, _FakeOutput))
+
+    pb = native._proto()
+    binding = pb.InputBinding(
+        prefill_rid="v41-p",
+        decode_rid="v41-d",
+        layout_contract=native.LAYOUT,
+        model_revision="rev1",
+        processor_contract="smg-image-grid-v1",
+        bootstrap=pb.Bootstrap(host="127.0.0.1", port=8998, room=7),
+    )
+
+    def _make_req(model_specific_data, modality=_FakeModality.IMAGE):
+        item = _FakeItem(
+            modality=modality,
+            hash=42,
+            pad_value=1_000_001,
+            offsets=[(1, 4)],
+            format=SimpleNamespace(value=1),
+            identity=b"\x07" * 32,
+            pad_values=(1_000_001,),
+            model_specific_data=model_specific_data,
+        )
+        mm = SimpleNamespace(
+            mm_items=[item],
+            im_token_id=129264,
+            im_start_id=None,
+            im_end_id=None,
+            video_token_id=None,
+            mrope_positions=None,
+            mrope_position_delta=None,
+            token_type_ids=None,
+        )
+        return SimpleNamespace(
+            multimodal_inputs=mm,
+            to_finish=None,
+            rid="v41-p",
+            origin_input_ids_unpadded=[1, 129264, 129264, 129264, 129264, 2],
+            origin_input_ids=[1, 1_000_001, 1_000_001, 1_000_001, 1_000_001, 2],
+        )
+
+    for valid_meta in (
+        {"n_vit_h": 39, "n_vit_w": 39},
+        {
+            "n_vit_h": torch.tensor(39, dtype=torch.int64),
+            "n_vit_w": torch.tensor(45, dtype=torch.int64),
+        },
+        {},
+    ):
+        manifest = native.export_layout(_make_req(valid_meta), binding, require_mrope=False)
+        assert manifest.image_token_id == 129264
+        assert manifest.image_start_id == 0
+        assert manifest.image_end_id == 0
+        assert not manifest.HasField("mrope_positions")
+        assert list(manifest.images[0].grid_thw) == []
+
+        decoded = native.decode_input(manifest, require_mrope=False)
+        assert decoded.im_token_id == 129264
+        assert decoded.im_start_id is None
+        assert decoded.im_end_id is None
+        assert decoded.mrope_positions is None
+        assert decoded.mm_items[0].model_specific_data == {}
+        assert decoded.mm_items[0].feature is None
+        assert decoded.mm_items[0].precomputed_embeddings is None
+
+    for bad_meta in (
+        {"n_vit_h": 39},
+        {"n_vit_h": 39, "n_vit_w": 39, "image_grid_thw": [[1, 39, 39]]},
+        {"n_vit_h": True, "n_vit_w": 39},
+        {"n_vit_h": 0, "n_vit_w": 39},
+        {"n_vit_h": -1, "n_vit_w": 39},
+        {"n_vit_h": torch.tensor([39], dtype=torch.int64), "n_vit_w": 39},
+        {"n_vit_h": torch.tensor(39.0, dtype=torch.float32), "n_vit_w": 39},
+        {"n_vit_h": torch.tensor(True), "n_vit_w": 39},
+    ):
+        with pytest.raises(ValueError):
+            native.export_layout(_make_req(bad_meta), binding, require_mrope=False)
+
+    # n_vit_h/n_vit_w on VIDEO is rejected.
+    with pytest.raises(ValueError, match="unsupported managed media metadata"):
+        native.export_layout(
+            _make_req({"n_vit_h": 39, "n_vit_w": 39}, modality=_FakeModality.VIDEO),
+            binding,
+            require_mrope=False,
+        )
+
+
+def test_decode_envelope_bytes_accepts_b64_and_legacy_hex_with_bounds(monkeypatch):
+    """Envelope decoder accepts b64: and legacy hex strings under strict byte bounds."""
+    import base64
+
+    for payload in (b"", b"\x00", b"\x01\x02", b"\x01\x02\x03", b"\x00\xff\xfe\x80\x7f"):
+        b64_value = "b64:" + base64.b64encode(payload).decode("ascii")
+        assert plugin._decode_envelope_bytes(b64_value, "manifest") == payload
+        assert plugin._decode_envelope_bytes(payload.hex(), "manifest") == payload
+
+    monkeypatch.setattr(plugin.native, "MAX_MANIFEST_BYTES", 5)
+
+    assert (
+        plugin._decode_envelope_bytes(
+            "b64:" + base64.b64encode(b"12345").decode("ascii"), "manifest"
+        )
+        == b"12345"
+    )
+    assert plugin._decode_envelope_bytes(b"12345".hex(), "manifest") == b"12345"
+
+    # Base64 string exceeding pre-decode char cap (max_b64_len = 4 + 8 = 12 for 5 bytes).
+    with pytest.raises(ValueError, match="exceeds byte bound"):
+        plugin._decode_envelope_bytes("b64:" + "!" * 13, "manifest")
+
+    # Base64 string within pre-decode char cap (12 chars) whose decoded length is 6 > 5 bytes.
+    six_byte_b64 = "b64:" + base64.b64encode(b"123456").decode("ascii")
+    assert len(six_byte_b64) == 12
+    with pytest.raises(ValueError, match="exceeds byte bound"):
+        plugin._decode_envelope_bytes(six_byte_b64, "manifest")
+
+    # Legacy hex string exceeding 2x MAX_MANIFEST_BYTES.
+    with pytest.raises(ValueError, match="exceeds byte bound"):
+        plugin._decode_envelope_bytes(b"123456".hex(), "manifest")
+
+    # Invalid base64 syntax, misaligned length, excess/leading/discontinuous padding, whitespace,
+    # non-ASCII, and unsupported non-string value types.
+    for bad_b64 in (
+        "b64:not!",
+        "b64:abc",
+        "b64:TWFu=",
+        "b64:TWFu====",
+        "b64:\u00e9===",
+        "b64:====",
+        "b64: AA==",
+        "b64:AAAA    ",
+        "b64:AAAA!!!!",
+        "b64:AA=A",
+    ):
+        with pytest.raises(ValueError, match="invalid base64"):
+            plugin._decode_envelope_bytes(bad_b64, "binding")
+
+    # Exercise Python 3.10 decoder selection without mutating the shared stdlib binascii module.
+    real_b64decode = base64.b64decode
+    fallback_calls = []
+
+    def _legacy_a2b_base64(_data, **_kwargs):
+        raise TypeError("a2b_base64() got an unexpected keyword argument 'strict_mode'")
+
+    def _recording_b64decode(payload, validate=False):
+        fallback_calls.append(validate)
+        return real_b64decode(payload, validate=validate)
+
+    monkeypatch.setattr(plugin, "binascii", SimpleNamespace(a2b_base64=_legacy_a2b_base64))
+    monkeypatch.setattr(plugin, "base64", SimpleNamespace(b64decode=_recording_b64decode))
+    monkeypatch.setattr(plugin, "_B64_DECODE_STRICT", plugin._select_b64_decoder())
+    assert (
+        plugin._decode_envelope_bytes(
+            "b64:" + base64.b64encode(b"12345").decode("ascii"), "manifest"
+        )
+        == b"12345"
+    )
+    assert fallback_calls == [True]
+    with pytest.raises(ValueError, match="invalid base64"):
+        plugin._decode_envelope_bytes("b64:not!", "binding")
+
+    for bad_type in (None, 123, b"12345", bytearray(b"12345"), memoryview(b"12345"), ["aa"]):
+        with pytest.raises(ValueError, match="must be str"):
+            plugin._decode_envelope_bytes(bad_type, "binding")
+
+
+@pytest.mark.parametrize("encoding", ["b64", "hex"])
+def test_prepare_request_roundtrips_b64_and_legacy_hex_envelopes(monkeypatch, encoding):
+    """Decode prepare_request decodes binding and manifest across b64: and legacy hex."""
+    import base64
+
+    binding_raw = b"\x08\x01\x12\x07binding"
+    manifest_raw = b"\x08\x01\x12\x08manifest"
+
+    def _encode(data: bytes):
+        if encoding == "b64":
+            return "b64:" + base64.b64encode(data).decode("ascii")
+        return data.hex()
+
+    seen_binding = []
+    seen_manifest = []
+
+    class _BindingStub:
+        @classmethod
+        def FromString(cls, payload: bytes):
+            seen_binding.append(payload)
+            return SimpleNamespace(bootstrap=SimpleNamespace(room=42))
+
+    class _ManifestStub:
+        @classmethod
+        def FromString(cls, payload: bytes):
+            seen_manifest.append(payload)
+            return SimpleNamespace(unpadded_ids=[10, 151655, 20], images=[object()])
+
+    monkeypatch.setenv(plugin.ROLE_ENV, "decode")
+    monkeypatch.setattr(
+        plugin.native,
+        "_proto",
+        lambda: SimpleNamespace(InputBinding=_BindingStub, PreparedDecodeInput=_ManifestStub),
+    )
+    monkeypatch.setattr(plugin.native, "decode_input", lambda _m, require_mrope=True: "bound-mm")
+
+    envelope = {
+        "role": "decode",
+        "binding": _encode(binding_raw),
+        "manifest": _encode(manifest_raw),
+        "text_only": False,
+    }
+    recv_req = SimpleNamespace(
+        rid=f"decode-{encoding}",
+        mm_inputs=None,
+        need_wait_for_mm_inputs=False,
+        input_ids=[1],
+        input_text="ignored",
+        sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: envelope}),
+    )
+    scheduler = SimpleNamespace(model_config=SimpleNamespace(model_is_mrope=True))
+
+    handled = []
+    plugin.prepare_request(lambda _s, req, **kw: handled.append((req, kw)), scheduler, recv_req)
+    assert len(handled) == 1 and "mm_input_error" not in handled[0][1]
+    assert seen_binding == [binding_raw]
+    assert seen_manifest == [manifest_raw]
+    assert recv_req.mm_inputs == "bound-mm"
+    assert recv_req.input_ids == [10, 151655, 20]
+    assert recv_req.input_text is None
+
+
+def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatch):
+    """Compact unpadded_ids_le and derive_padded_ids round-trip, fall back, and reject ambiguity."""
+    from array import array
+
+    from smg_grpc_servicer.sglang import prepared_input as native
+
+    # _pack_u32_le and extract_unpadded_ids across list, array('I'), array('q'), and error bounds.
+    sample_ids = [1, 151655, 151655, 151655, 2]
+    for src in (sample_ids, array("I", sample_ids), array("q", sample_ids)):
+        arr_u32, raw_le = native._pack_u32_le(src)
+        assert arr_u32.tolist() == sample_ids
+        assert len(raw_le) == len(sample_ids) * 4
+        compact_stub = SimpleNamespace(unpadded_ids=[], unpadded_ids_le=raw_le)
+        assert native.extract_unpadded_ids(compact_stub) == sample_ids
+
+    assert native.extract_unpadded_ids(SimpleNamespace(unpadded_ids=sample_ids)) == sample_ids
+
+    _, valid_le = native._pack_u32_le(sample_ids)
+    with pytest.raises(ValueError, match="ambiguous managed unpadded_ids"):
+        native.extract_unpadded_ids(
+            SimpleNamespace(unpadded_ids=sample_ids, unpadded_ids_le=valid_le)
+        )
+    with pytest.raises(ValueError, match="carries no unpadded ids"):
+        native.extract_unpadded_ids(SimpleNamespace(unpadded_ids=[]))
+    with pytest.raises(ValueError, match="invalid managed unpadded_ids_le byte length"):
+        native.extract_unpadded_ids(
+            SimpleNamespace(unpadded_ids=[], unpadded_ids_le=valid_le + b"\x00")
+        )
+    monkeypatch.setattr(native, "MAX_TOKENS", 4)
+    with pytest.raises(ValueError, match="exceeds token bound"):
+        native.extract_unpadded_ids(SimpleNamespace(unpadded_ids=[], unpadded_ids_le=valid_le))
+    with pytest.raises(ValueError, match="exceeds token bound"):
+        native.extract_unpadded_ids(SimpleNamespace(unpadded_ids=sample_ids))
+    monkeypatch.setattr(native, "MAX_TOKENS", 1_048_576)
+
+    # _padding_sequence, _derive_padded_ids_from_manifest, and _matches_derived_padded_ids.
+    assert native._padding_sequence([99], 3) == [99, 99, 99]
+    assert native._padding_sequence([10, 20], 5) == [10, 20, 10, 20, 10]
+    cycling_images = [
+        SimpleNamespace(pad_values=[700, 701], offsets=[SimpleNamespace(start=1, end=3)])
+    ]
+    assert native._derive_padded_ids_from_manifest(sample_ids, cycling_images) == [
+        1,
+        700,
+        701,
+        700,
+        2,
+    ]
+    with pytest.raises(ValueError, match="lacks pad_values"):
+        native._derive_padded_ids_from_manifest(
+            sample_ids, [SimpleNamespace(pad_values=[], offsets=[SimpleNamespace(start=1, end=2)])]
+        )
+    with pytest.raises(ValueError, match="invalid managed media offset"):
+        native._derive_padded_ids_from_manifest(
+            sample_ids,
+            [
+                SimpleNamespace(
+                    pad_values=[700],
+                    offsets=[SimpleNamespace(start=1, end=2), SimpleNamespace(start=2, end=3)],
+                )
+            ],
+        )
+
+    class _ProtoMsg:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+        def HasField(self, name):
+            return getattr(self, name, None) is not None
+
+    class _Repeated(list):
+        def __init__(self, factory):
+            super().__init__()
+            self._factory = factory
+
+        def add(self, **kw):
+            item = self._factory(**kw)
+            self.append(item)
+            return item
+
+    class _CompactManifest(_ProtoMsg):
+        DESCRIPTOR = SimpleNamespace(
+            fields_by_name={"unpadded_ids_le", "derive_padded_ids", "mrope_runs_le"}
+        )
+
+        def __init__(self, **kw):
+            kw.setdefault("unpadded_ids", [])
+            kw.setdefault("padded_ids", [])
+            kw.setdefault("unpadded_ids_le", b"")
+            kw.setdefault("derive_padded_ids", False)
+            kw.setdefault("mrope_runs_le", b"")
+            kw.setdefault("mrope_positions", None)
+            kw.setdefault("mrope_delta", None)
+            kw.setdefault("token_types", None)
+            kw.setdefault("images", _Repeated(_ProtoMsg))
+            super().__init__(**kw)
+
+    class _LegacyManifest(_CompactManifest):
+        DESCRIPTOR = SimpleNamespace(fields_by_name={"unpadded_ids", "padded_ids"})
+
+    class _FakeModality:
+        IMAGE = SimpleNamespace(name="IMAGE")
+        VIDEO = SimpleNamespace(name="VIDEO")
+
+    class _FakeItem(SimpleNamespace):
+        __struct_fields__ = native._ITEM_FIELDS | {"identity", "pad_values"}
+
+    class _FakeOutput(SimpleNamespace):
+        __struct_fields__ = native._OUTPUT_FIELDS
+
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(tensor=lambda v, dtype=None: v, int64="int64")
+    )
+    monkeypatch.setattr(
+        native,
+        "_import_mm_types",
+        lambda: (_FakeItem, _FakeOutput, _FakeModality, lambda v: SimpleNamespace(value=v)),
+    )
+    monkeypatch.setattr(native, "_import_mm_item_types", lambda: (_FakeItem, _FakeOutput))
+
+    pb_compact = SimpleNamespace(PreparedDecodeInput=_CompactManifest, Offset=_ProtoMsg)
+    pb_legacy = SimpleNamespace(PreparedDecodeInput=_LegacyManifest, Offset=_ProtoMsg)
+    assert native._supports_compact_proto(pb_compact) is True
+    assert native._supports_compact_proto(pb_legacy) is False
+    assert native._supports_compact_proto(SimpleNamespace(PreparedDecodeInput=object)) is False
+
+    # supports_compact_layout() propagates import and malformed-descriptor errors instead of
+    # silently advertising v1 for a broken smg-grpc-proto install.
+    monkeypatch.setattr(
+        native,
+        "_proto",
+        lambda: (_ for _ in ()).throw(ImportError("missing smg_grpc_proto")),
+    )
+    with pytest.raises(ImportError, match="missing smg_grpc_proto"):
+        native.supports_compact_layout()
+    monkeypatch.setattr(native, "_proto", lambda: SimpleNamespace(PreparedDecodeInput=object))
+    with pytest.raises(RuntimeError, match="lacks DESCRIPTOR"):
+        native.supports_compact_layout()
+    monkeypatch.setattr(native, "_proto", lambda: pb_legacy)
+    assert native.supports_compact_layout() is False
+    monkeypatch.setattr(native, "_proto", lambda: pb_compact)
+    assert native.supports_compact_layout() is True
+
+    binding_v2 = SimpleNamespace(prefill_rid="p-compact", layout_contract=native.LAYOUT_COMPACT)
+    binding_v1 = SimpleNamespace(prefill_rid="p-compact", layout_contract=native.LAYOUT)
+    # Multi-offset video item with two odd-length spans and cycling pad_values=[700, 701].
+    multi_unpadded = [1, 151655, 151655, 151655, 9, 151655, 151655, 151655, 2]
+    multi_padded = [1, 700, 701, 700, 9, 700, 701, 700, 2]
+    _, multi_le = native._pack_u32_le(multi_unpadded)
+    item = SimpleNamespace(
+        modality=_FakeModality.VIDEO,
+        identity=b"\x02" * 32,
+        pad_values=[700, 701],
+        offsets=[(1, 3), (5, 7)],
+        format=SimpleNamespace(value=1),
+        hash=77,
+        model_specific_data={},
+    )
+    mm = SimpleNamespace(
+        mm_items=[item],
+        im_token_id=151655,
+        im_start_id=None,
+        im_end_id=None,
+        video_token_id=151656,
+        mrope_positions=None,
+        mrope_position_delta=None,
+        token_type_ids=None,
+    )
+    req = SimpleNamespace(
+        rid="p-compact",
+        to_finish=None,
+        origin_input_ids_unpadded=multi_unpadded,
+        origin_input_ids=multi_padded,
+        multimodal_inputs=mm,
+    )
+
+    monkeypatch.setattr(native, "_proto", lambda: pb_compact)
+    # Negotiated v2 emits compact fields and reconstructs multi-offset cycling pad_values exactly.
+    compact = native.export_layout(req, binding_v2, require_mrope=False)
+    assert compact.unpadded_ids == []
+    assert compact.padded_ids == []
+    assert compact.derive_padded_ids is True
+    assert compact.unpadded_ids_le == multi_le
+    restored = native.decode_input(compact, require_mrope=False)
+    assert restored.input_ids == multi_unpadded
+    assert restored.padded_input_ids == multi_padded
+
+    # An in-span pad mismatch triggers explicit padded_ids fallback under v2 and decodes identically.
+    in_span_custom = [1, 700, 999, 700, 9, 700, 701, 700, 2]
+    req_in_span = SimpleNamespace(**{**req.__dict__, "origin_input_ids": in_span_custom})
+    fallback = native.export_layout(req_in_span, binding_v2, require_mrope=False)
+    assert fallback.derive_padded_ids is False
+    assert fallback.padded_ids == in_span_custom
+    assert native.decode_input(fallback, require_mrope=False).padded_input_ids == in_span_custom
+
+    # Mixed-version pair (v1 binding on compact-capable worker) emits legacy-only fields.
+    v1_out = native.export_layout(req, binding_v1, require_mrope=False)
+    assert v1_out.unpadded_ids == multi_unpadded
+    assert v1_out.padded_ids == multi_padded
+    assert v1_out.unpadded_ids_le == b""
+    assert v1_out.derive_padded_ids is False
+    assert native.decode_input(v1_out, require_mrope=False).padded_input_ids == multi_padded
+
+    # v2 binding fails closed if local smg-grpc-proto lacks compact fields.
+    monkeypatch.setattr(native, "_proto", lambda: pb_legacy)
+    with pytest.raises(ValueError, match="requires updated smg-grpc-proto"):
+        native.export_layout(req, binding_v2, require_mrope=False)
+    # v1 binding continues to work on legacy smg-grpc-proto.
+    legacy = native.export_layout(req, binding_v1, require_mrope=False)
+    assert legacy.unpadded_ids == multi_unpadded
+    assert legacy.padded_ids == multi_padded
+
+    # Over-limit serialized manifest aborts deterministically on every TP rank (sender and
+    # follower) in before_queue without publishing, serializing once per rank.
+    monkeypatch.setattr(native, "_proto", lambda: pb_compact)
+    monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 8)
+    published = []
+    aborted = []
+    serialize_calls = []
+    monkeypatch.setattr(
+        plugin, "_envelope", lambda _r: ({"role": "prefill", "text_only": False}, binding_v2)
+    )
+
+    class _OversizedManifest:
+        images = []
+
+        def SerializeToString(self):
+            serialize_calls.append(1)
+            return b"0123456789"
+
+    monkeypatch.setattr(native, "export_layout", lambda *_a, **_kw: _OversizedManifest())
+    sender_stub = SimpleNamespace(send_multipart=lambda parts, flags=0: published.append(parts))
+    for rank_sender in (sender_stub, None):
+        monkeypatch.setattr(plugin, "_sender", rank_sender)
+        oversized_req = SimpleNamespace(
+            rid="p-oversize",
+            to_finish=None,
+            multimodal_inputs=mm,
+            sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: {"role": "prefill"}}),
+            set_finish_with_abort=lambda msg: aborted.append(msg),
+        )
+        queued_oversize = []
+        plugin.before_queue(
+            lambda _s, r: queued_oversize.append(r),
+            SimpleNamespace(model_config=SimpleNamespace(model_is_mrope=False), tp_size=2),
+            oversized_req,
+        )
+        assert queued_oversize == [oversized_req]
+    assert serialize_calls == [1, 1]
+    assert published == []
+    assert len(aborted) == 2 and all("exceeds byte limit" in msg for msg in aborted)
+    monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 32 * 1024 * 1024)
+    monkeypatch.setattr(plugin, "_sender", None)
+
+    # Malformed non-(3, seq_len) position tensor is rejected before publication on both v1 and v2.
+    bad_shape_mm = SimpleNamespace(
+        **{
+            **mm.__dict__,
+            "mrope_positions": SimpleNamespace(ndim=3, shape=(3, 1, len(multi_unpadded))),
+        }
+    )
+    bad_shape_req = SimpleNamespace(**{**req.__dict__, "multimodal_inputs": bad_shape_mm})
+    monkeypatch.undo()
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(tensor=lambda v, dtype=None: v, int64="int64")
+    )
+    monkeypatch.setattr(
+        native,
+        "_import_mm_types",
+        lambda: (_FakeItem, _FakeOutput, _FakeModality, lambda v: SimpleNamespace(value=v)),
+    )
+    monkeypatch.setattr(native, "_import_mm_item_types", lambda: (_FakeItem, _FakeOutput))
+    monkeypatch.setattr(native, "_proto", lambda: pb_compact)
+    for bad_binding in (binding_v1, binding_v2):
+        with pytest.raises(ValueError, match="shape must be \\(3, seq_len\\)"):
+            native.export_layout(bad_shape_req, bad_binding, require_mrope=True)
+
+    # decode_input refuses compact fields under a v1 binding, empty/stale-schema manifests,
+    # ambiguous padded_ids, ambiguous M-RoPE, and missing mrope_delta.
+    compact_on_v1 = _CompactManifest(**{**compact.__dict__, "binding": binding_v1})
+    with pytest.raises(ValueError, match="require layout contract v2"):
+        native.decode_input(compact_on_v1, require_mrope=False)
+
+    stale_empty = SimpleNamespace(
+        binding=binding_v2,
+        unpadded_ids=[],
+        padded_ids=[],
+        images=[],
+        image_token_id=151655,
+        image_start_id=0,
+        image_end_id=0,
+        video_token_id=0,
+        HasField=lambda _name: False,
+    )
+    with pytest.raises(ValueError, match="carries no unpadded ids"):
+        native.decode_input(stale_empty, require_mrope=False)
+
+    missing_padded = _CompactManifest(**{**compact.__dict__, "derive_padded_ids": False})
+    with pytest.raises(ValueError, match="incomplete managed media layout"):
+        native.decode_input(missing_padded, require_mrope=False)
+
+    ambig_pad = _CompactManifest(**{**compact.__dict__, "padded_ids": multi_padded})
+    with pytest.raises(ValueError, match="ambiguous managed padded_ids"):
+        native.decode_input(ambig_pad, require_mrope=False)
+
+    ambig_mrope = _CompactManifest(
+        **{**compact.__dict__, "mrope_positions": object(), "mrope_runs_le": b"\x00" * 56}
+    )
+    with pytest.raises(ValueError, match="ambiguous native M-RoPE"):
+        native.decode_input(ambig_mrope, require_mrope=False)
+
+    no_delta = _CompactManifest(**{**compact.__dict__, "mrope_runs_le": b"\x00" * 56})
+    with pytest.raises(ValueError, match="incomplete native M-RoPE"):
+        native.decode_input(no_delta, require_mrope=False)
+
+
+def test_prepare_request_reads_compact_unpadded_ids_le(monkeypatch):
+    """epd_plugin.prepare_request populates array/list input_ids from compact unpadded_ids_le."""
+    from array import array
+
+    from smg_grpc_servicer.sglang import prepared_input as native
+
+    expected_ids = [10, 151655, 151655, 20]
+    _, raw_le = native._pack_u32_le(expected_ids)
+    manifest_stub = SimpleNamespace(unpadded_ids=[], unpadded_ids_le=raw_le, images=[object()])
+    binding = SimpleNamespace(bootstrap=SimpleNamespace(room=19))
+    envelope = {"role": "decode", "manifest": b"wire".hex()}
+
+    monkeypatch.setattr(plugin, "_envelope", lambda _req: (envelope, binding))
+    monkeypatch.setattr(
+        plugin.native,
+        "_proto",
+        lambda: SimpleNamespace(
+            PreparedDecodeInput=SimpleNamespace(FromString=lambda _raw: manifest_stub)
+        ),
+    )
+    scheduler = SimpleNamespace(model_config=SimpleNamespace(model_is_mrope=False))
+
+    # When decode_input returns an object carrying .input_ids, prepare_request reuses it.
+    monkeypatch.setattr(
+        plugin.native,
+        "decode_input",
+        lambda _m, require_mrope=True: SimpleNamespace(input_ids=expected_ids),
+    )
+    req_list = SimpleNamespace(
+        rid="d-compact-list",
+        mm_inputs=None,
+        need_wait_for_mm_inputs=False,
+        input_ids=[1],
+        input_text="ignored",
+        sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: envelope}),
+    )
+    seen = []
+    plugin.prepare_request(lambda _s, r, **kw: seen.append((r, kw)), scheduler, req_list)
+    assert len(seen) == 1 and "mm_input_error" not in seen[0][1]
+    assert req_list.input_ids == expected_ids
+
+    # When decode_input returns a stub without .input_ids, prepare_request falls back to extract_unpadded_ids.
+    monkeypatch.setattr(plugin.native, "decode_input", lambda _m, require_mrope=True: "bound-mm")
+    req_arr = SimpleNamespace(
+        rid="d-compact-array",
+        mm_inputs=None,
+        need_wait_for_mm_inputs=False,
+        input_ids=array("i", [1]),
+        input_text="ignored",
+        sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: envelope}),
+    )
+    seen.clear()
+    plugin.prepare_request(lambda _s, r, **kw: seen.append((r, kw)), scheduler, req_arr)
+    assert len(seen) == 1 and "mm_input_error" not in seen[0][1]
+    assert isinstance(req_arr.input_ids, array) and req_arr.input_ids.typecode == "i"
+    assert list(req_arr.input_ids) == expected_ids
+
+
+def test_compact_mrope_rle_roundtrip_threshold_and_validation(monkeypatch):
+    """Piecewise-affine M-RoPE runs fold singletons, compare exact dense bytes, and enforce bounds."""
+    from array import array
+
+    torch = pytest.importorskip("torch")
+    from smg_grpc_servicer.sglang import prepared_input as native
+
+    # Small 40-token prompt: dense varints are 120 B < 4 folded runs (224 B), so gate picks dense,
+    # while force=True proves transition singletons fold into 4 runs ([16, 4, 4, 16]) instead of 6.
+    text1 = torch.arange(16, dtype=torch.int64).unsqueeze(0).expand(3, 16)
+    img_t = torch.full((1, 8), 16, dtype=torch.int64)
+    img_h = torch.tensor([[16, 16, 16, 16, 17, 17, 17, 17]], dtype=torch.int64)
+    img_w = torch.tensor([[16, 17, 18, 19, 16, 17, 18, 19]], dtype=torch.int64)
+    img = torch.cat((img_t, img_h, img_w), dim=0)
+    text2 = (torch.arange(16, dtype=torch.int64) + 20).unsqueeze(0).expand(3, 16)
+    small_positions = torch.cat((text1, img, text2), dim=1).contiguous()
+    assert native._encode_mrope_runs(small_positions, 40) is None
+    folded_small = native._encode_mrope_runs(small_positions, 40, force=True)
+    assert folded_small is not None
+    assert len(folded_small) == 4 * native._MROPE_RUN_BYTES
+    assert torch.equal(native._decode_mrope_runs(folded_small, 40), small_positions)
+
+    # Larger prompt (128 text + 2x4 image + 128 text = 264 tokens): 4 folded runs (224 B) << dense.
+    long1 = torch.arange(128, dtype=torch.int64).unsqueeze(0).expand(3, 128)
+    long_img = torch.cat(
+        (
+            torch.full((1, 8), 128, dtype=torch.int64),
+            torch.tensor([[128, 128, 128, 128, 129, 129, 129, 129]], dtype=torch.int64),
+            torch.tensor([[128, 129, 130, 131, 128, 129, 130, 131]], dtype=torch.int64),
+        ),
+        dim=0,
+    )
+    long2 = (torch.arange(128, dtype=torch.int64) + 132).unsqueeze(0).expand(3, 128)
+    positions = torch.cat((long1, long_img, long2), dim=1).contiguous()
+
+    runs_le = native._encode_mrope_runs(positions, 264)
+    assert runs_le is not None
+    assert len(runs_le) == 4 * native._MROPE_RUN_BYTES
+    restored = native._decode_mrope_runs(runs_le, 264)
+    assert restored.dtype == torch.int64
+    assert torch.equal(restored, positions)
+
+    # Narrow 5-column grid (64x5 = 320 tokens, 64 runs = 3584 B > dense varint 960 B) picks dense.
+    rows_5 = []
+    for row in range(64):
+        rows_5.append(
+            torch.tensor(
+                [
+                    [10] * 5,
+                    [row] * 5,
+                    [0, 1, 2, 3, 4],
+                ],
+                dtype=torch.int64,
+            )
+        )
+    narrow_grid = torch.cat(rows_5, dim=1).contiguous()
+    assert native._encode_mrope_runs(narrow_grid, 320) is None
+
+    # End-to-end export_layout emits mrope_runs_le (not mrope_positions) under v2 for long prompt.
+    class _ProtoMsg:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+        def CopyFrom(self, other):
+            for k, v in other.__dict__.items():
+                setattr(self, k, v)
+
+        def HasField(self, name):
+            return getattr(self, name, None) is not None
+
+    class _Repeated(list):
+        def add(self, **kw):
+            item = _ProtoMsg(**kw)
+            self.append(item)
+            return item
+
+    class _TorchManifest(_ProtoMsg):
+        DESCRIPTOR = SimpleNamespace(
+            fields_by_name={"unpadded_ids_le", "derive_padded_ids", "mrope_runs_le"}
+        )
+
+        def __init__(self, **kw):
+            kw.setdefault("unpadded_ids", [])
+            kw.setdefault("padded_ids", [])
+            kw.setdefault("unpadded_ids_le", b"")
+            kw.setdefault("derive_padded_ids", False)
+            kw.setdefault("mrope_runs_le", b"")
+            kw.setdefault("mrope_positions", None)
+            kw.setdefault("mrope_delta", _ProtoMsg())
+            kw.setdefault("token_types", None)
+            kw.setdefault("images", _Repeated())
+            super().__init__(**kw)
+
+    monkeypatch.setattr(
+        native,
+        "_proto",
+        lambda: SimpleNamespace(
+            PreparedDecodeInput=_TorchManifest, IntegerArray=_ProtoMsg, Offset=_ProtoMsg
+        ),
+    )
+    unpadded_264 = [1] * 128 + [151655] * 8 + [2] * 128
+    padded_264 = [1] * 128 + [700] * 8 + [2] * 128
+    req_264 = SimpleNamespace(
+        rid="p-rle",
+        to_finish=None,
+        origin_input_ids_unpadded=unpadded_264,
+        origin_input_ids=padded_264,
+        multimodal_inputs=SimpleNamespace(
+            mm_items=[
+                SimpleNamespace(
+                    modality=SimpleNamespace(name="IMAGE"),
+                    identity=b"\x03" * 32,
+                    pad_values=[700],
+                    offsets=[(128, 135)],
+                    format=SimpleNamespace(value=1),
+                    hash=88,
+                    model_specific_data={},
+                )
+            ],
+            im_token_id=151655,
+            im_start_id=None,
+            im_end_id=None,
+            video_token_id=None,
+            mrope_positions=positions,
+            mrope_position_delta=torch.tensor([-4], dtype=torch.int64),
+            token_type_ids=None,
+        ),
+    )
+    exported = native.export_layout(
+        req_264,
+        SimpleNamespace(prefill_rid="p-rle", layout_contract=native.LAYOUT_COMPACT),
+        require_mrope=True,
+    )
+    assert exported.mrope_runs_le == runs_le
+    assert not exported.HasField("mrope_positions")
+
+    # Malformed 3-D position tensor (3, 1, N) is rejected directly instead of falling back to dense.
+    with pytest.raises(ValueError, match="shape must be \\(3, seq_len\\)"):
+        native._encode_mrope_runs(positions.unsqueeze(1), 264)
+    monkeypatch.undo()
+
+    # Short 1- and 2-token sequences fall back unless forced, and round-trip when forced.
+    for seq_len in (1, 2):
+        small = small_positions[:, :seq_len].contiguous()
+        assert native._encode_mrope_runs(small, seq_len) is None
+        forced = native._encode_mrope_runs(small, seq_len, force=True)
+        assert forced is not None
+        assert torch.equal(native._decode_mrope_runs(forced, seq_len), small)
+
+    # Non-compressible alternating sequence returns None (dense fallback).
+    noisy = torch.tensor(
+        [
+            [0, 5, 1, 9, 2, 8, 3, 7],
+            [1, 0, 4, 2, 7, 1, 6, 0],
+            [2, 9, 0, 5, 1, 4, 0, 8],
+        ],
+        dtype=torch.int64,
+    )
+    assert native._encode_mrope_runs(noisy, 8) is None
+
+    # Invalid run bytes, run counts, non-positive lengths, int64 wraparound lengths, and endpoint overflow fail closed.
+    with pytest.raises(ValueError, match="invalid native M-RoPE run bytes"):
+        native._decode_mrope_runs(b"\x00" * 55, 4)
+
+    def _pack_runs(*rows):
+        arr = array("q", [v for row in rows for v in row])
+        if sys.byteorder != "little":
+            arr.byteswap()
+        return arr.tobytes()
+
+    with pytest.raises(ValueError, match="exceeds prompt length"):
+        native._decode_mrope_runs(_pack_runs([1, 0, 0, 0, 0, 0, 0], [1, 1, 1, 1, 0, 0, 0]), 1)
+    with pytest.raises(ValueError, match="invalid native position shape"):
+        native._decode_mrope_runs(_pack_runs([0, 0, 0, 0, 0, 0, 0]), 4)
+    with pytest.raises(ValueError, match="invalid native position shape"):
+        native._decode_mrope_runs(_pack_runs([3, 0, 0, 0, 1, 1, 1]), 4)
+    wrap = 1 << 62
+    with pytest.raises(ValueError, match="invalid native position shape"):
+        native._decode_mrope_runs(_pack_runs([wrap, 0, 0, 0, 0, 0, 0], [wrap, 0, 0, 0, 0, 0, 0]), 4)
+    with pytest.raises(ValueError, match="position overflow"):
+        native._decode_mrope_runs(_pack_runs([4, (1 << 63) - 2, 0, 0, 2, 0, 0]), 4)

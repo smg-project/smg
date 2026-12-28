@@ -1,7 +1,3 @@
-//! The cases of an encode request's frame whose binding holds its workers
-//! to labels (`labels`): the served decision holds each of the
-//! request's three lists to the workers whose registrations carry them.
-
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use super::{
@@ -20,10 +16,6 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// A ready member `name` of [`ENCODED`] in `role`, dialed on the HTTP wire,
-/// whose registration carries `tier` under the label of that name. An
-/// encoder and a prefill state their ends of one push under one runtime, as
-/// the members of the other encode cases do: one encode class.
 fn of_tier(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -59,11 +51,6 @@ fn of_tier(
     written_ready(store, objects, facts)
 }
 
-/// The encode plan's document of two `epd` bindings told apart by a
-/// prompt's size, each side by a seeded draw, as a controller's store
-/// applies it. The first takes a prompt of 1,024 tokens and more and holds
-/// its workers to those of the tier `gold`. The second takes the rest and
-/// lists no label.
 fn long_requests_held_to_gold() -> AppliedSpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
@@ -84,14 +71,6 @@ fn long_requests_held_to_gold() -> AppliedSpec {
     )
 }
 
-/// A fact of the request chooses the labels an encode request's lists are
-/// held to through a served controller: the frame states the request's
-/// facts, and its binding is found by them. One prefill stands, and one
-/// decode of three and one encoder of three carry the tier. A long prompt's
-/// frame is the labelled binding's: it is answered that decode, and each of
-/// its items that encoder. A short prompt's frame is the binding's that
-/// lists no label: its frames are answered each of the three decodes and
-/// each of the three encoders.
 #[test]
 fn a_fact_of_the_request_chooses_an_encode_requests_labels_through_a_served_controller() {
     let store = Arc::new(MemoryStore::new());
@@ -108,8 +87,6 @@ fn a_fact_of_the_request_chooses_an_encode_requests_labels_through_a_served_cont
     let applied = store.apply(long_requests_held_to_gold());
     applied.expect("above the unbound start");
     let now = Instant::now();
-    // The decodes and the encoders that 24 frames of two items each are
-    // answered, for requests of `tokens` token ids.
     let named = |tokens: u32| {
         let (mut decodes, mut encoders) = (BTreeSet::new(), BTreeSet::new());
         for n in 1..=24 {
@@ -128,10 +105,6 @@ fn a_fact_of_the_request_chooses_an_encode_requests_labels_through_a_served_cont
     assert_eq!((decodes.len(), encoders.len()), (3, 3), "a short request");
 }
 
-/// The encode plan's document whose decode side alone is the plain hash
-/// ring, so that side alone reads a request's number, with its one binding
-/// held to the workers of the tier `gold`, as a controller's store applies
-/// it.
 fn named_decodes_held_to_gold() -> AppliedSpec {
     let presets = PolicySpec::epd_presets("random", "round_robin", "consistent_hashing");
     let mut document = presets.expect("presets of this build");
@@ -144,17 +117,7 @@ fn named_decodes_held_to_gold() -> AppliedSpec {
     )
 }
 
-/// An encode request's frame named on its decode side alone has its number
-/// counted among the decodes it is lent, whatever their labels, where its
-/// binding lists labels. One prefill, one decode of two and one encoder of
-/// two carry the tier. The number of the decode that carries it is
-/// answered that decode, and each item the encoder that carries it. The
-/// number of the other decode, and one past the count, are shed under
-/// `target-worker`, for the decode's side. A frame that names no worker is
-/// answered the decode and the encoder that carry the tier.
-///
-/// The one call:
-/// `a_labelled_encode_request_named_on_its_decode_side_alone_counts_the_decodes_its_labels_leave_out`.
+/// Decode numbers index the full list lent to the frame, including workers excluded by labels.
 #[test]
 fn a_labelled_frame_named_on_its_decode_side_alone_counts_the_decodes_its_labels_leave_out() {
     let store = Arc::new(MemoryStore::new());

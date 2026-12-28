@@ -1,0 +1,46 @@
+shows: On the native generate route, a prompt-size binding sizes a text prompt as it sizes chat's, at four bytes a token.
+
+workers:
+  - name: a
+
+script:
+  # 64 bytes: 16 tokens, the least the first binding takes.
+  - send:
+      as: at-edge
+      count: 2
+      path: /generate
+      body: { model: mock-model, text: "Write a short poem about the sea at night under a full moon, now", sampling_params: { max_new_tokens: 4 } }
+  - send:
+      as: at-edge-streamed
+      count: 4
+      path: /generate
+      body: { model: mock-model, text: "Write a short poem about the sea at night under a full moon, now", sampling_params: { max_new_tokens: 4 }, stream: true }
+  # One byte short of it: 63 bytes, 15 tokens.
+  - send:
+      as: byte-short
+      count: 8
+      path: /generate
+      body: { model: mock-model, text: "Write a short poem about the sea at night under a full moon now", sampling_params: { max_new_tokens: 4 } }
+  # The same two texts on chat: one request of each.
+  - send:
+      as: chat-at-edge
+      body: { model: mock-model, messages: [{ role: user, content: "Write a short poem about the sea at night under a full moon, now" }] }
+  - send:
+      as: chat-byte-short
+      body: { model: mock-model, messages: [{ role: user, content: "Write a short poem about the sea at night under a full moon now" }] }
+
+expect:
+  - answers: { of: at-edge, status: 200 }
+  - answers: { of: at-edge-streamed, status: 200 }
+  - answers: { of: byte-short, status: 200 }
+  - answers: { of: chat-at-edge, status: 200 }
+  - answers: { of: chat-byte-short, status: 200 }
+  # Counts of 2, 4 and 8 on generate: a text sized wrong moves a total.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: long }
+      is: 7
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: short }
+      is: 9

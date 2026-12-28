@@ -1,5 +1,4 @@
-//! The cases of a pair at its prefill, of a prefill or a decode frame that
-//! stands alone, and of the frames a pair plan has no decision for.
+//! Paired sides share a lease ID. A deferred decode starts chosen and books nothing in that state.
 
 use super::*;
 use crate::engine::decision::Target;
@@ -7,9 +6,6 @@ use crate::engine::decision::Target;
 mod decode;
 mod kept;
 
-/// The pair plan's document of the cases, as generation 1: a request of
-/// the prefill or the decode phase under one pair binding, each side by
-/// `pick`, and a single request under the same profile.
 fn pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
     let document = format!(
         r#"{{
@@ -29,13 +25,6 @@ fn pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
         .expect("the catalog holds the stage")
 }
 
-/// A controller decides a single request, a pair at its prefill and a
-/// decode call. Under a pair plan a request of the decode phase that
-/// names no lease, and one of the encode phase that does not state
-/// `DecideRequest.encode`, have no decision: `Busy` with no reason,
-/// counted by its cause, never one side's decision and never a shed,
-/// which is a policy's word. Its gateway decides it. A prompt carried
-/// as text is never decided as a request with no prefix.
 #[tokio::test]
 async fn a_request_of_a_decode_or_an_encode_phase_and_a_prompt_as_text_have_no_decision() {
     let spec = pair_plan(&StageRegistry::builtin(), "random");
@@ -49,8 +38,6 @@ async fn a_request_of_a_decode_or_an_encode_phase_and_a_prompt_as_text_have_no_d
             "{phase:?}"
         );
     }
-    // Text the controller is to hash: never decided as a request with
-    // no prefix.
     let mut text = frame(4, 77);
     text.facts
         .as_mut()
@@ -78,10 +65,7 @@ async fn a_request_of_a_decode_or_an_encode_phase_and_a_prompt_as_text_have_no_d
         ),
         (0, 2, 1, 0)
     );
-    // Each of the three is a `Busy` with no reason, and counted as one.
     assert_eq!(busies.each_ref().map(counted), [3, 0, 0, 0, 0, 0, 0, 0, 0]);
-    // The same document's single request is decided, and so is its
-    // pair at the prefill.
     for phase in [proto::Phase::Single, proto::Phase::Prefill] {
         let answer = bed.ask(phased(frame(5, 77), phase)).await;
         assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
@@ -89,8 +73,6 @@ async fn a_request_of_a_decode_or_an_encode_phase_and_a_prompt_as_text_have_no_d
     assert_eq!(counted(&bed.counts.pair_sides), 2);
 }
 
-/// The leases a decision's answer carries, as the wire states each: its
-/// id, its side and its session key.
 fn leases_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u64)> {
     match &answer.answer {
         Some(Answer::Decision(decision)) => {
@@ -102,16 +84,10 @@ fn leases_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u64)> {
     }
 }
 
-/// A pair at its prefill is decided once, for both sides, over its
-/// model's prefills and decodes, and answered a lease a side under one
-/// id, the prefill side's first, each under the session key of a
-/// request of its side's phase: one record on file with its decode
-/// side issued. A frame that states the later decode is answered the
-/// prefill side's lease alone, and its decode side stands chosen.
 #[tokio::test]
 async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
     let spec = pair_plan(&StageRegistry::builtin(), "random");
-    let mut bed = bed(Some(spec), true, (2, 8), []);
+    let mut bed = bed(Some(spec), true, (1, 8), []);
     let (prefill, decode) = (side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode));
     let id = |count: u64| 1 << 32 | count;
     let on_file = |bed: &Bed, lease: u64| {
@@ -119,8 +95,6 @@ async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
         let sides = store.sides(GATEWAY, LeaseId(lease)).expect("on file");
         (sides.record.decode, sides.decode.map(|side| side.state))
     };
-    // The case's frame at `phase` under one plain key, and the session
-    // key the frame's own reader states of it for that phase.
     let keyed = |phase: proto::Phase| {
         let mut keyed = phased(frame(1, 1), phase);
         let facts = keyed.facts.as_mut().expect("the case's frame has facts");
@@ -175,21 +149,15 @@ async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
     );
 }
 
-/// A pair one of whose sides holds no worker yet is decided over no worker:
-/// one side alone is no pair. Under an unproven list a pair's frame for a
-/// model whose prefill registered ahead of its decode is answered `Busy`
-/// with no reason, and no shed is counted. The decode registers, and the
-/// pair is picked. With no decode once the list is proven, the frame is
-/// shed for no endpoint, under no stage's name.
+/// A missing decode warrants a no-endpoint shed only once the list is proven.
 #[tokio::test]
 async fn a_pair_whose_decode_is_still_to_register_is_answered_busy_under_an_unproven_list() {
     const LATE: &str = "model-b";
     let asks = |id| phased(frame_for(LATE, id, 1), proto::Phase::Prefill);
-    // A leader that took its lead over no row, and the model's prefill
-    // alone behind that.
+    // Take leadership with no rows so the worker list starts unproven.
     let prefill_alone = || {
         let journaled = journaled_at(&LeasePlace::Process, 0, 1);
-        journaled.0.lead_taken();
+        journaled.0.lead_taken(1, true);
         journaled.0.lead_opened(Instant::now());
         let spec = pair_plan(&StageRegistry::builtin(), "random");
         let bed = bed_over(journaled, Some(spec), true, (1, 8), []);
@@ -213,7 +181,6 @@ async fn a_pair_whose_decode_is_still_to_register_is_answered_busy_under_an_unpr
         (WorkerId(first.id), WorkerId(beside.decode_id)),
         (prefill, decode)
     );
-    // No decode, and the proof.
     let (mut bed, _) = prefill_alone();
     bed.store.list_proven();
     let none = declined(proto::ShedReason::NoEndpoints, "none");
@@ -221,9 +188,6 @@ async fn a_pair_whose_decode_is_still_to_register_is_answered_busy_under_an_unpr
     assert_eq!(sheds(&bed.store).len(), 1);
 }
 
-/// The bed of a pair plan with the row of its one worker of `role` taken
-/// out around the holder ([`row_taken_out`]): that side of every pair's
-/// pick is no member of the store.
 fn pair_bed_less_the_row_of(role: Role) -> Bed {
     let spec = pair_plan(&StageRegistry::builtin(), "random");
     let bed = bed(Some(spec), true, (2, 8), []);
@@ -231,12 +195,6 @@ fn pair_bed_less_the_row_of(role: Role) -> Bed {
     bed
 }
 
-/// A pair whose prefill is no member of the store gets no lease, for
-/// either side: the prefill's side is issued with every pair, with its
-/// decode beside it or with the decode asked for later. The request
-/// leaves as `Busy` with no reason, counted, and nothing goes on file.
-/// Under a store that stands under a later term than the fence showed it
-/// leaves as "not leader", as a pair of members does, and is not counted.
 #[tokio::test]
 async fn a_pair_whose_prefill_is_no_member_of_the_store_gets_no_lease() {
     let mut bed = pair_bed_less_the_row_of(Role::Prefill);
@@ -255,14 +213,6 @@ async fn a_pair_whose_prefill_is_no_member_of_the_store_gets_no_lease() {
     assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
 }
 
-/// A pair whose decode is no member of the store gets no lease where the
-/// decode's side is issued with the prefill's: `Busy` with no reason,
-/// counted, and nothing on file for either side. Where its frame asks
-/// for the decode later, the side is filed chosen and books nothing: the
-/// pair is filed as before, and the answer carries the prefill's lease
-/// alone. Under a store that stands under a later term than the fence
-/// showed, the pair whose decode is issued leaves as "not leader", as a
-/// pair of members does, and is not counted.
 #[tokio::test]
 async fn a_pair_whose_decode_is_no_member_of_the_store_gets_no_lease_where_the_side_is_issued() {
     let mut bed = pair_bed_less_the_row_of(Role::Decode);
@@ -283,10 +233,6 @@ async fn a_pair_whose_decode_is_no_member_of_the_store_gets_no_lease_where_the_s
     assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 1);
 }
 
-/// A frame that stands alone and picks no member of the store gets no
-/// lease, as a single request's pick: its issue is the single's. A prefill
-/// frame and a decode frame that names no lease each leave as `Busy` with
-/// no reason, counted, and nothing goes on file.
 #[tokio::test]
 async fn a_frame_that_stands_alone_and_picks_no_member_of_the_store_gets_no_lease() {
     let mut bed = leading([]);
@@ -307,11 +253,6 @@ async fn a_frame_that_stands_alone_and_picks_no_member_of_the_store_gets_no_leas
     assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
 }
 
-/// A pair's frame is counted as a single's: the workers its gateway's
-/// wires take, on both sides, and a frame with more block hashes than
-/// its document reads. The fleet's two sides state no wire, so a
-/// gateway that states one takes both workers, and the frame is shed
-/// under the wires' stage.
 #[tokio::test]
 async fn a_pairs_frame_counts_the_workers_its_wires_take_on_both_sides_and_its_cut_hashes() {
     let spec = pair_plan(&StageRegistry::builtin(), "random");
@@ -325,20 +266,9 @@ async fn a_pairs_frame_counts_the_workers_its_wires_take_on_both_sides_and_its_c
     assert_eq!((bed.counts.undialed(), bed.counts.hashes_cut()), (2, 1));
 }
 
-/// A prefill frame, and a decode frame that names no lease, stand alone
-/// under a plan that pairs no side. Each is decided over the list of its
-/// own phase's role, here the fleet's one worker of that role and none
-/// of its three single workers. Its pick is filed a single's lease: one
-/// lease of the single side on the wire, one record with no decode side
-/// on file, and its worker booked. Neither frame is counted with the
-/// sides. An encode frame that does not state `DecideRequest.encode`
-/// has no decision under this plan either: `Busy` with no reason,
-/// counted, and nothing filed. A model that has no worker of the
-/// frame's role is shed with no endpoint, as a single request of a
-/// model nobody serves is.
 #[tokio::test]
 async fn a_prefill_or_a_decode_frame_that_stands_alone_is_decided_over_its_own_phases_list() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     let id = |count: u64| 1 << 32 | count;
     let sides = [
         (proto::Phase::Prefill, Role::Prefill),
@@ -365,8 +295,6 @@ async fn a_prefill_or_a_decode_frame_that_stands_alone_is_decided_over_its_own_p
     let encode = phased(frame(3, 1), proto::Phase::Encode);
     assert_eq!(busy(&bed.ask(encode).await), Reason::Unspecified);
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 1);
-    // A model served by a single worker alone: no prefill and no decode
-    // of it stands in the registry's lists.
     serving(
         &bed.store,
         &bed.reads.objects,
@@ -384,13 +312,6 @@ async fn a_prefill_or_a_decode_frame_that_stands_alone_is_decided_over_its_own_p
     assert_eq!(bed.store.live(GATEWAY), 2);
 }
 
-/// A prefill frame, and a decode frame that names no lease, of a model
-/// that no binding matches stand alone too: the document pairs the
-/// sides of another model, and no plan pairs a side of this one. The
-/// model has workers of each role here, and each frame is declined as
-/// the model's single request is: by the policy, at the stage
-/// `binding`. Nothing is filed, and neither frame is counted with the
-/// sides.
 #[tokio::test]
 async fn a_prefill_or_a_decode_frame_of_a_model_no_binding_matches_is_declined_as_its_single_is() {
     let document = r#"{
@@ -417,11 +338,9 @@ async fn a_prefill_or_a_decode_frame_of_a_model_no_binding_matches_is_declined_a
     }
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
     assert_eq!(bed.store.live(GATEWAY), 0);
-    // A document's shed is its decision: none is counted as no decision.
     assert_eq!(bed.counts.awaited.load(Ordering::Relaxed), 0);
 }
 
-/// The `random` picker, keeping what the engine tells it of each side.
 #[derive(Debug)]
 struct Sided(Arc<Mutex<SideCalls>>);
 
@@ -457,12 +376,6 @@ impl Picker for Sided {
     }
 }
 
-/// A pair's answer that does not leave gives its lease up whole: the
-/// record leaves the file with its decode side, and the engine that
-/// heard each side's issue hears each side's release. A decode side
-/// its frame asked for later was told no issue, and is told no
-/// release. Here the decision's last read of the clock shows its
-/// budget gone.
 #[tokio::test]
 async fn a_pairs_answer_that_does_not_leave_gives_up_both_sides_of_its_lease() {
     let late = Some(ReleaseReason::LateDecision);
@@ -496,15 +409,10 @@ async fn a_pairs_answer_that_does_not_leave_gives_up_both_sides_of_its_lease() {
     }
 }
 
-/// The pair plan's document under a sessions rule that leaves a new key
-/// to each side's profile, as generation 1, with the stages of `catalog`
-/// and each side by `pick`: a side's decision claims the worker it picked
-/// for the side's key.
 fn ruled_pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
     ruled_pair_plan_under(catalog, pick, |_| {})
 }
 
-/// [`ruled_pair_plan`] with the rule as `turned` leaves it.
 fn ruled_pair_plan_under(
     catalog: &StageRegistry,
     pick: &str,
@@ -514,9 +422,9 @@ fn ruled_pair_plan_under(
         r#"{{
               "apiVersion": "smg.policy/v1",
               "generation": 1,
-              "view": {{ "headers": ["x-session-id"] }},
+              "view": {{ "headers": ["x-session-id"], "routing_key": {{ "sources": [{{ "header": "x-session-id" }}] }} }},
               "profiles": {{ "p": {{ "pick": "{pick}" }} }},
-              "sessions": {{ "sticky": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
+              "sessions": {{ "sticky": {{ "inflight_cap": 65535 }} }},
               "bindings": [
                 {{ "plan": "pd-pair",
                   "profile": {{ "prefill": "p", "decode": "p" }},
@@ -536,10 +444,6 @@ fn ruled_pair_plan_under(
         .expect("the catalog holds the stage")
 }
 
-/// Each side's session key of a pair's keyed frame: the prefill's as the
-/// frame's own reader states it, and the decode's as the same request's
-/// under the decode phase. A key's hash form states its session within
-/// the frame's own phase, so a frame of the decode phase reads another.
 fn side_keys(frame: &proto::DecideRequest) -> [view::Session; 2] {
     let request = checked(frame.clone());
     let mut lists = wire::Lists::default();
@@ -554,13 +458,7 @@ fn side_keys(frame: &proto::DecideRequest) -> [view::Session; 2] {
     keys
 }
 
-/// A pair's answer cut for its request's budget takes back the claim its
-/// decision made for each side's key: its lease is given up as a late
-/// decision. A decode its frame asked for later was issued no lease and
-/// stood chosen under its claim, and that claim goes with the prefill's.
-/// The budget is a second here and the lease's dispatch span five, so the
-/// budget alone cuts the answer. The key's next pair, with budget left,
-/// claims a worker a side again.
+/// The one-second budget expires before the five-second span. Even a chosen decode loses its claim.
 #[tokio::test]
 async fn a_pairs_answer_cut_for_its_budget_takes_each_sides_claim_back() {
     let short = Duration::from_secs(1);
@@ -581,7 +479,6 @@ async fn a_pairs_answer_cut_for_its_budget_takes_each_sides_claim_back() {
         assert_eq!(bed.store.live(GATEWAY), 0);
         let none = Some([WorkerId(0); 2]);
         assert_eq!(pins(&bed), [none; 2], "a later decode: {later}");
-        // The key's next pair, received at the hour the clock shows now.
         assert_eq!(bed.submit_at(pair(1_002), GATEWAY, short), None);
         let answer = bed.answer().await;
         assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
@@ -591,8 +488,6 @@ async fn a_pairs_answer_cut_for_its_budget_takes_each_sides_claim_back() {
     }
 }
 
-/// The `random` picker, keeping the side of each release it is told, whose
-/// release call panics for a prefill side.
 #[derive(Debug)]
 struct BurstsAtPrefill(Arc<Mutex<Vec<Side>>>);
 
@@ -626,16 +521,6 @@ impl Picker for BurstsAtPrefill {
     }
 }
 
-/// A stage that panics at a give-up's release is held where the engine is
-/// told, as at a frame's release: the file's own word tells a give-up.
-/// Here a pair's answer is cut for its budget, both sides issued, and a
-/// stage panics at the prefill's release. The fault is the store's count
-/// of a lease's words and none of the decisions', and the answer leaves
-/// as the `Busy` it was cut for. The lease is off the file and both
-/// sides' claims are gone: the file lends a release that names no side
-/// over two live sides as one word, and the session table hears both
-/// ahead of any stage. No call of that telling behind the one that
-/// panicked is made, so no stage hears the decode side's end.
 #[tokio::test]
 async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_both_claims_go() {
     let short = Duration::from_secs(1);
@@ -668,12 +553,8 @@ async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_both_claims_go() {
     assert_eq!(pins, left, "both claims go");
 }
 
-/// What the engine told a stage of a pair's sides, word by word: the
-/// word's kind and the side it is of.
 pub(super) type SideWords = Vec<(&'static str, Side)>;
 
-/// The `random` picker, keeping each word the engine tells it of a lease
-/// by the side it is of.
 #[derive(Debug)]
 pub(super) struct Worded(pub(super) Arc<Mutex<SideWords>>);
 
@@ -717,14 +598,6 @@ impl Picker for Worded {
     }
 }
 
-/// The service tells no stage the issue or the dispatch of a pair's side
-/// its sessions rule keeps from the profile, and tells the other side
-/// whole. A key's first pair is each side's profile's to place: the stage
-/// hears both issues and both dispatches. The key's next pair follows its
-/// pin on each side the rule covers. Under `untold` such a side is filed
-/// under the word, and the stage hears neither its issue nor its dispatch.
-/// Under `told`, the default, it hears both. A side the rule leaves out is
-/// its profile's under either word. A release is told of every side.
 #[tokio::test]
 async fn the_service_tells_no_stage_the_issue_of_a_pairs_side_its_rule_keeps() {
     use crate::{
@@ -763,8 +636,6 @@ async fn the_service_tells_no_stage_the_issue_of_a_pairs_side_its_rule_keeps() {
                 }
             };
 
-            // A new key: each side is its profile's.
-            // A pair's two leases stand under one id.
             let id_of = |answer: &proto::DecideAnswer| {
                 let sides = sides_of(answer);
                 sides.first().expect("a lease a side").0
@@ -780,8 +651,6 @@ async fn the_service_tells_no_stage_the_issue_of_a_pairs_side_its_rule_keeps() {
             assert_eq!(*told.lock(), whole, "{kept:?}, sides {sides:?}: a new key");
             told.lock().clear();
 
-            // The key's next pair follows its pin on each side the rule
-            // covers.
             let next = bed.ask(pair(1_002)).await;
             let id = id_of(&next);
             let keeps = |side: usize| kept == RulePlaced::Untold && covered[side];
@@ -803,16 +672,6 @@ async fn the_service_tells_no_stage_the_issue_of_a_pairs_side_its_rule_keeps() {
     }
 }
 
-/// A served pair's side counts a whole block of a prompt by the size its
-/// frame states, the size its gateway hashed the prompt by, and not by
-/// the controller's own word of the model's blocks. Under the pair presets
-/// of `cache_aware` the bed's workers register no block size, so the
-/// controller's own size is the view's 16 tokens. A frame of one hash that
-/// states 48 tokens and blocks of 64 holds no whole block: the record of
-/// sent prefixes takes no place for it, though 48 tokens are three of the
-/// controller's blocks. A frame of one hash that states 12 tokens and
-/// blocks of 8 holds a block: each side's worker takes a place, though 12
-/// tokens are under one of the controller's blocks.
 #[tokio::test]
 async fn a_served_pairs_side_counts_a_whole_block_by_its_frames_own_size() {
     let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
@@ -821,7 +680,6 @@ async fn a_served_pairs_side_counts_a_whole_block_by_its_frames_own_size() {
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
     let mut sides = [side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode)];
     sides.sort_unstable();
-    // A pair's frame of one hash that states `tokens` and blocks of `size`.
     let stating = |id: u8, tokens: u32, size: u32| {
         let mut frame = pair_frame(id, false);
         let facts = frame.facts.as_mut().expect("the case's frame has facts");

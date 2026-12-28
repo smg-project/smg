@@ -1,0 +1,43 @@
+shows: Under a power-of-two profile over eight workers, the one worker that states a queue serves none of forty requests.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+  - name: d
+  - name: e
+  - name: f
+  - name: g
+  - name: busy
+
+script:
+  # A queue of a million tokens. A send that no report shows yet counts
+  # 1,024 tokens, so every idle worker stays ahead of it for the cell.
+  - state_load: { worker: busy, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - until: { report_read: { worker: busy, waiting: 1 } }
+  - until: { report_read: { worker: a, running: 0, waiting: 0 } }
+  - until: { report_read: { worker: b, running: 0, waiting: 0 } }
+  - until: { report_read: { worker: c, running: 0, waiting: 0 } }
+  - until: { report_read: { worker: d, running: 0, waiting: 0 } }
+  - until: { report_read: { worker: e, running: 0, waiting: 0 } }
+  - until: { report_read: { worker: f, running: 0, waiting: 0 } }
+  - until: { report_read: { worker: g, running: 0, waiting: 0 } }
+  - send: { as: draws, count: 40 }
+
+expect:
+  # The picker draws two distinct workers, and `busy` loses every pair it
+  # is drawn in: a fourth of the draws hold it. A picker that took one of
+  # the two at random would send it about five.
+  - answers:
+      of: draws
+      status: 200
+      worker: { busy: 0 }
+  - received: { busy: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: two }
+      is: 40
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 40

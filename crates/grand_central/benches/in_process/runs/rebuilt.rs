@@ -1,10 +1,5 @@
-//! A list keeps one entry per document that used it. Walking past old
-//! entries would slow each successive decision after an apply. All three
-//! modes use a fresh list and one caller keeps generations in order.
-//!
-//! `list` measures publication and the first decision. `validate` adds the
-//! next generation's validation. `apply` installs it and reads the registry.
-//! Unchanged profiles keep their stages and receive no new worker joins.
+//! Hosts must publish each worker list again with a fresh `ListCell` after `InProcess::apply`,
+//! because reusing one cell appends an entry per document that stays allocated and walked past.
 
 use std::sync::{Arc, OnceLock};
 
@@ -15,7 +10,7 @@ use smg_grand_central::{
 };
 use smg_worker::{identity::basic::Worker, test_support::WorkerRegistry};
 
-use super::{measure, published, Host, Run};
+use super::{measure, published_with, Host, Run};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rebuilt {
@@ -66,8 +61,6 @@ pub(super) fn measured(
     let Some(&what) = STATED.get() else {
         return false;
     };
-    // The engine follows a registry of the run's workers, as a gateway's
-    // engine follows its own.
     let registry = Arc::new(WorkerRegistry::new());
     for worker in workers.iter() {
         registry
@@ -75,7 +68,6 @@ pub(super) fn measured(
             .expect("a free address");
     }
     host.engine.set_registry(registry as Arc<dyn Members>);
-    // The one caller takes the lock uncontended, and no turn copies the document.
     let next = Mutex::new(document.clone());
     let decide = |seed| {
         if what != Rebuilt::List {
@@ -91,7 +83,7 @@ pub(super) fn measured(
             }
         }
         let fresh = Host {
-            list: published(workers),
+            list: published_with(workers, host.list.summary().cloned()),
             ..*host
         };
         fresh.place(seed, None)

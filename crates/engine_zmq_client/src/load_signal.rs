@@ -1,15 +1,4 @@
-//! A count of the writes that may have moved an engine's load figures, which a
-//! reader waits on instead of re-reading the figures on a timer.
-//!
-//! The figures are written on the request path (a dispatch, every output
-//! batch, a request's end) and read rarely (a subscriber's load record), so a
-//! write is one atomic add on one word, and only the first write after a
-//! reader parked pays for the wake. The word holds the count above its low
-//! bit; the low bit says a reader is parked. A reader takes the count, reads
-//! the figures, and waits for the count to move past what it took: writes
-//! before the read are in the figures it read, writes after it wake it (or
-//! are seen before it parks), and a burst of writes while it reads or sleeps
-//! is one wake.
+//! The word holds the count above its low bit; the low bit says a reader is parked.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -18,15 +7,10 @@ use std::sync::{
 
 use tokio::sync::Notify;
 
-/// The low bit of the word: a reader is parked on [`LoadSignal::changed`].
 const PARKED: u64 = 1;
-/// One write in the word, above [`PARKED`].
 const ONE_WRITE: u64 = 2;
 
-/// Writes that may have moved an engine's load figures, counted, with a wait
-/// for the next one. Clones share one count: the servicer's own bookkeeping
-/// and the engine client it hands one to ([`crate::Client::signal_loads`])
-/// tell the same readers.
+/// Writes that may have moved an engine's load figures, counted, with a wait for the next one.
 #[derive(Clone, Debug, Default)]
 pub struct LoadSignal(Arc<Count>);
 
@@ -37,9 +21,7 @@ struct Count {
 }
 
 impl LoadSignal {
-    /// A write that may have moved the figures, made before this call: one
-    /// atomic add, and a wake of the readers parked since the last write
-    /// that woke any.
+    /// Counts a write, made before this call, that may have moved the figures.
     #[inline]
     pub fn bump(&self) {
         let before = self.0.word.fetch_add(ONE_WRITE, Ordering::AcqRel);
@@ -48,8 +30,6 @@ impl LoadSignal {
         }
     }
 
-    /// Wake the parked readers; of the writes that found them parked, the one
-    /// that clears the bit wakes them.
     #[cold]
     fn wake(&self) {
         if self.0.word.fetch_and(!PARKED, Ordering::AcqRel) & PARKED != 0 {
@@ -57,23 +37,20 @@ impl LoadSignal {
         }
     }
 
-    /// The count of writes so far. A reader takes it before it reads the
-    /// figures and hands it to [`changed`](Self::changed) after.
+    /// Take it before reading the figures and pass it to [`changed`](Self::changed) after.
     pub fn version(&self) -> u64 {
         self.0.word.load(Ordering::Acquire) / ONE_WRITE
     }
 
-    /// Wait for a write after `seen` (a [`version`](Self::version)); returns
-    /// at once when one came already, without parking. Cancel-safe: a reader
-    /// that stops waiting leaves the bit set, and the next write clears it
-    /// for nothing.
+    /// Returns at once if a write came after `seen`; cancel-safe, as an abandoned wait leaves the
+    /// bit set and the next write clears it for nothing.
     pub async fn changed(&self, seen: u64) {
         loop {
             if self.version() != seen {
                 return;
             }
-            // Registered before the bit is set: a write that finds the bit
-            // wakes this wait, a write before it moved the count.
+            // Registered before the bit is set: a write that finds the bit wakes this wait; an
+            // earlier write moved the count.
             let notified = self.0.parked.notified();
             let word = self.0.word.fetch_or(PARKED, Ordering::AcqRel);
             if word / ONE_WRITE != seen {
@@ -146,8 +123,6 @@ mod tests {
                 .is_err(),
             "nothing wrote"
         );
-        // The abandoned wait left the bit set: the next write clears it, and
-        // a new reader still sees that write.
         signal.bump();
         tokio::time::timeout(Duration::from_millis(1), signal.changed(seen))
             .await

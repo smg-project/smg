@@ -190,7 +190,7 @@ def _manager_and_state(module, collector=None):
     manager._finished_metric_parameters = inspect.signature(
         manager.metrics_collector.observe_one_finished_request
     ).parameters
-    manager._send_to_scheduler = AsyncMock()
+    manager._send_to_scheduler = AsyncMock(return_value=None)
     state = module.GrpcReqState(
         request_id="test",
         grpc_context=None,

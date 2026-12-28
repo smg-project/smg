@@ -1,0 +1,17 @@
+# Requests go to two workers in turn, among the workers the filter
+# `not-overloaded` keeps: those under the load limits of 8 waiting requests and a KV usage of 800 thousandths.
+apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, reopen_at_percent: 100, metrics: [{ name: load.queued }] }
+        - { limit: 800, reopen_at_percent: 100, metrics: [{ name: load.active_kv_permille }] }
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: worker_load

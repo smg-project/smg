@@ -1,16 +1,3 @@
-//! `smg_worker_requests_total{worker, model}` moves once per dispatch.
-//!
-//! The per-worker gauges (`smg_worker_requests_active`, the engine's running
-//! and waiting counts) miss short requests and cannot be summed over a
-//! window, and `smg_worker_selection_total` has no worker label, so the share
-//! of traffic per worker could not be read from a scrape. The counter exists
-//! from a worker's registration and counts every send to it, on the HTTP and
-//! on the gRPC path; this drives both through the real routers against
-//! in-process upstreams and reads the counter from the metrics endpoint.
-//!
-//! The recorder is this binary's, installed once for all its tests (see
-//! `recorder()` in the group's `mod.rs`).
-
 #![expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -71,7 +58,6 @@ fn requests_total(body: &str, worker_url: &str) -> Option<u64> {
         .map(|line| line.rsplit(' ').next().unwrap().parse().unwrap())
 }
 
-/// An HTTP upstream that answers every `/generate` with a completion.
 async fn start_http_upstream() -> String {
     let app = Router::new().route(
         "/generate",
@@ -83,7 +69,6 @@ async fn start_http_upstream() -> String {
     url
 }
 
-/// The production HTTP app with one regular worker at `upstream`.
 async fn http_app(upstream: &str) -> Router {
     let ctx = create_test_app_context().await;
     ctx.worker_registry
@@ -163,8 +148,6 @@ async fn every_dispatch_moves_the_worker_request_counter() {
     .await
     .expect("metrics server binds an ephemeral port");
 
-    // HTTP: the counter exists at zero from the registration, and moves once
-    // per request sent to the worker.
     let http_upstream = start_http_upstream().await;
     let app = http_app(&http_upstream).await;
     let body = scrape(metrics_addr).await;

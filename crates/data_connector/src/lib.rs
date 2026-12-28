@@ -1,16 +1,4 @@
-//! Data connector module for response storage and conversation storage.
-//!
-//! Provides storage backends for:
-//! - Conversations
-//! - Conversation items
-//! - Responses
-//!
-//! Supported backends:
-//! - Memory (default)
-//! - None (no-op)
-//! - Oracle ATP
-//! - Postgres
-//! - Redis
+//! Storage backends for conversations, conversation items and responses.
 
 mod bounded;
 mod common;
@@ -33,8 +21,6 @@ pub mod schema;
 pub(crate) mod test_support;
 pub(crate) mod versioning;
 
-// Re-export config types
-// Re-export core types and traits
 pub use core::{
     is_unstored, tenant_scope_allows, visible_chain, AddedAtSequence, ConditionalStore,
     Conversation, ConversationId, ConversationItem, ConversationItemId, ConversationItemStorage,
@@ -44,15 +30,11 @@ pub use core::{
 };
 
 pub use config::{HistoryBackend, MemoryConfig, OracleConfig, PostgresConfig, RedisConfig};
-// Re-export hook infrastructure
 pub use context::{
     current_extra_columns, current_request_context, with_extra_columns, with_request_context,
     RequestContext,
 };
-// Re-export factory
 pub use factory::{create_storage, redacted_url, StorageBundle, StorageFactoryConfig};
 pub use hooks::{BeforeHookResult, ExtraColumns, HookError, StorageHook, StorageOperation};
-// Re-export memory implementations for testing
 pub use memory::{MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage};
-// Re-export schema config types
 pub use schema::{ColumnDef, SchemaConfig, TableConfig};

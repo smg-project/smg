@@ -1,6 +1,5 @@
-//! Replay the weight of sends since each worker's last report. Two rows exceed the
-//! per-worker tally bound. Keep those thousands of picks in the sheet alone because
-//! a mismatch in a copied row's picks prints both sequences in full.
+//! Two rows exceed the per-worker tally bound; keep those thousands of picks in the sheet alone,
+//! because a mismatch in a copied row prints both sequences in full.
 
 use serde::Deserialize;
 use smg_grand_central::{
@@ -19,7 +18,6 @@ pub const POLICY: &str = "least_load";
 #[serde(rename_all = "snake_case")]
 enum Step {
     Picks(u32),
-    /// A new report of every worker, sampled after the picks before it.
     Report(Vec<Option<Report>>),
 }
 
@@ -28,7 +26,6 @@ struct Row {
     name: String,
     workers: Vec<WorkerState>,
     prompt_tokens: u32,
-    /// Whether a picked request is still on its worker at the next pick.
     held: bool,
     steps: Vec<Step>,
     outcome: Outcome,
@@ -39,12 +36,10 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// Model the host's leases, dispatch credit and in-flight counts for the preset.
 struct Bed {
     engine: Engine,
     pool: Vec<Candidate>,
     scratch: Scratch,
-    /// Host microseconds. Each report step and decision gets a distinct instant.
     clock: u64,
 }
 
@@ -79,7 +74,6 @@ impl Bed {
         }
     }
 
-    /// Complete an unheld request before the next pick, leaving the in-flight count unchanged.
     fn pick(&mut self, prompt_tokens: u32, held: bool, seed: u64) -> Option<usize> {
         self.clock += 1_000;
         let mut facts = RequestFacts::default();
@@ -119,7 +113,6 @@ impl Bed {
         Some(place)
     }
 
-    /// `misshapen` checks that reports cover the pool before this zip.
     fn report(&mut self, reports: &[Option<Report>]) {
         self.clock += 1_000;
         for (candidate, report) in self.pool.iter_mut().zip(reports) {
@@ -144,7 +137,6 @@ fn misshapen(row: &Row) -> Option<String> {
     })
 }
 
-/// Stop at the first missing pick so the length identifies the failed decision.
 fn replay(row: &Row) -> Vec<usize> {
     let mut bed = Bed::new(row);
     let mut picked = Vec::new();
@@ -176,8 +168,6 @@ fn runs(picked: &[usize]) -> Vec<(usize, usize)> {
     runs
 }
 
-/// `at` is zero-based. Show at most four runs from the one containing the preceding
-/// pick, or the first run at index zero. Display the starting pick one-based.
 fn around(picked: &[usize], at: usize) -> String {
     let runs = runs(picked);
     let before = at.saturating_sub(1);
@@ -192,9 +182,6 @@ fn around(picked: &[usize], at: usize) -> String {
     format!("from pick {}: {shown:?}{more}", start + 1)
 }
 
-/// After checking row shape, report the first differing pick with bounded context and
-/// any pick count mismatch. If the shared picks agree, report a missing decision target
-/// first, then a count mismatch, then an empty sequence.
 fn parted(row: &Row) -> Option<String> {
     let Outcome::Sequence(recorded) = &row.outcome else {
         return Some("a drawn row on a sheet of sequence rows".to_string());
@@ -257,8 +244,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
 /// Maximum sends the tally keeps individually per worker since its last report.
 const KEPT: usize = 8_192;
 
-/// Peak count for any one worker in each stretch between reports. A worker's count
-/// carries over if the report step omits it.
 fn most_since_a_report(row: &Row, picked: &[usize]) -> Vec<usize> {
     let mut stretches = Vec::new();
     let mut most = 0;

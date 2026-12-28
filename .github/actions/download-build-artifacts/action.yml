@@ -1,9 +1,8 @@
 name: 'Download build artifacts'
 description: >-
-  The artifacts the build-wheel and build-go-ffi jobs published, into the paths
-  the jobs read them from: the wheel, the WASM test fixtures, the Python client
-  types and the Go FFI library, each when asked. Requires checkout to be done
-  first.
+  The artifacts the build-wheel job published, into the paths the jobs read
+  them from: the wheel, the WASM test fixtures and the Python client types, each
+  when asked. Requires checkout to be done first.
 
 inputs:
   wheel:
@@ -22,26 +21,10 @@ inputs:
     description: 'Download the generated Python client types.'
     required: false
     default: 'false'
-  go-ffi-library:
-    description: 'Download the Go FFI library and check that it is there.'
-    required: false
-    default: 'false'
 
 runs:
   using: 'composite'
   steps:
-    - name: Download Go FFI library
-      if: inputs.go-ffi-library == 'true'
-      uses: actions/download-artifact@v8
-      with:
-        name: go-ffi-library
-        path: bindings/golang/target/release/
-
-    - name: Verify Go FFI library
-      if: inputs.go-ffi-library == 'true'
-      shell: bash
-      run: ls -la bindings/golang/target/release/libsmg_go.*
-
     - name: Download wheel artifact
       if: inputs.wheel == 'true'
       uses: actions/download-artifact@v8

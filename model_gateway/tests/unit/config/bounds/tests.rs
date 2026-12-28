@@ -1,11 +1,8 @@
 use super::*;
 
-/// A setter for a float knob of the configuration.
 type FloatSetter = fn(&mut RouterConfig, f32);
-/// A setter for an optional count knob of the configuration.
 type CountSetter = fn(&mut RouterConfig, Option<u64>);
 
-/// The field, value and reason of the error `config` gets.
 fn refusal(config: &RouterConfig) -> (String, String, String) {
     match validate(config) {
         Err(ConfigError::InvalidValue {
@@ -31,9 +28,6 @@ fn every_row_names_a_distinct_field() {
     assert_eq!(fields.len(), rows.len());
 }
 
-/// Each unit-fraction knob: NaN, the infinities and values outside
-/// 0.0..=1.0 are refused naming the field; the ends and a value between
-/// them pass.
 #[test]
 fn unit_fractions_refuse_nan_infinities_and_values_outside_zero_to_one() {
     let knobs: [(&str, FloatSetter); 2] = [
@@ -68,10 +62,8 @@ fn unit_fractions_refuse_nan_infinities_and_values_outside_zero_to_one() {
     assert_eq!(refusal(&config).1, "NaN");
 }
 
-/// Each optional count: a value under its floor is refused naming the
-/// field (1 for a plain count, one 1024-byte unit for the media budget,
-/// which rounds anything smaller to 0); unset, the floor and a large value
-/// pass.
+/// A value under the floor is refused: 1 for a plain count, one 1024-byte unit for the media
+/// budget, which rounds anything smaller to 0.
 #[test]
 fn optional_counts_refuse_values_under_their_floor_and_take_unset_or_the_floor() {
     let knobs: [(&str, CountSetter, u64); 2] = [
@@ -110,11 +102,10 @@ fn optional_counts_refuse_values_under_their_floor_and_take_unset_or_the_floor()
     }
 }
 
-/// The refused value is printed as the operator wrote it: an `f32` knob
-/// is not widened to `f64` on the way to the error.
 #[test]
 fn a_refused_float_prints_as_written() {
     let config = RouterConfig {
+        // Inexact in binary: widened to f64 it would print 1.100000023841858.
         worker_warmup_share: 1.1,
         ..RouterConfig::default()
     };

@@ -1,6 +1,15 @@
 //! A load limit whose limit is each worker's own running window (`load.max_running`).
 
-use smg_worker::{identity::basic::ConnectionMode, model_card::ModelCard, worker::WorkerType};
+use std::collections::HashMap;
+
+use smg_worker::{
+    common_proto::EngineLoad,
+    identity::basic::ConnectionMode,
+    load::state::{LoadReceiver, TestFeed},
+    model_card::ModelCard,
+    test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
+    worker::{RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+};
 
 use super::*;
 use crate::{
@@ -19,7 +28,6 @@ use crate::{
 const RUNNING: CostTerm = CostTerm::Load(LoadField::Running);
 const SENT: CostTerm = CostTerm::SentRequests;
 
-/// A ready worker at `place` whose label states the running window `window`, if any.
 fn worker(place: usize, window: Option<u16>) -> Arc<dyn Worker> {
     let mut made = <BasicWorkerBuilder>::new(format!("http://worker-{place}:8000"))
         .worker_type(WorkerType::Regular)
@@ -34,19 +42,16 @@ fn worker(place: usize, window: Option<u16>) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// A room under `rule` limited at `rest` percent of each worker's window `stated`.
 fn windowed(rule: LoadLimitRule, rest: u8, stated: &[Option<u16>]) -> Room {
     windowed_under(COUNT_ONLY, rule, rest, stated)
 }
 
-/// A hold whose part follows the count of hosts: its share word reads 0 until the first count.
 const FOLLOWING: Hold = Hold {
     enforce: true,
     share: Hold::FOLLOWS,
     ..COUNT_ONLY
 };
 
-/// [`windowed`], under the words `hold` of its admission.
 fn windowed_under(hold: Hold, rule: LoadLimitRule, rest: u8, stated: &[Option<u16>]) -> Room {
     let rule = LoadLimitRule {
         capacity: Some(OwnLimit::RunningWindow),
@@ -77,7 +82,6 @@ fn stating(room: &Room, reports: &[(usize, i32, i32)], at: Instant) -> Arc<LoadS
     LoadSnapshot::from_loads_for_test(reports.collect())
 }
 
-/// The workers of the first load limit that state no running window, as a reader is told.
 fn without_window(room: &Room) -> u32 {
     let mut first = None;
     room.admitted
@@ -85,24 +89,20 @@ fn without_window(room: &Room) -> u32 {
     first.expect("a load limit of a model that was asked")
 }
 
-/// How a request of a held band is judged in `room`.
 fn judged(room: &Room) -> Option<Judged> {
     judge(&room.load_limits, &request(-100))
 }
 
-/// The member that `worker` stands on in the room's first pool.
 fn member(room: &Room, worker: usize) -> Arc<Since> {
     let named = (room.ids[worker], 0);
     let member = room.admitted.member_of(&room.load_limits, 0, named);
     member.expect("a load limit counts the worker")
 }
 
-/// The word of `worker`: the marks it stands over.
 fn word(room: &Room, worker: usize) -> u64 {
     member(room, worker).load.over.load(Relaxed)
 }
 
-/// What the load limit at `rule` held of `worker` at its last restate, and what it can hold.
 fn stated(room: &Room, worker: usize, rule: usize) -> ((f64, f64), f64) {
     member(room, worker).load.stated[rule].read()
 }
@@ -115,9 +115,13 @@ fn a_limit_of_sends_needs_no_report() {
     let room = room(vec![sends, reports], 1);
     let at = Instant::now();
     room.staffed(&LoadSnapshot::default(), at);
-    assert!(room.overloaded(0));
+    assert!(
+        !room.overloaded(0),
+        "no record: the limit of sends judges alone"
+    );
     assert_eq!(judged(&room), Some(Judged::Passed));
     room.send(&tally, 0, 1, at);
+    assert!(room.overloaded(0));
     assert_eq!(judged(&room), Some(Judged::WouldHold));
 }
 
@@ -162,8 +166,6 @@ fn a_controller_takes_over_the_report_but_the_host_still_counts_its_sends() {
     assert_eq!(judged(&room), Some(Judged::WouldHold));
 }
 
-/// Under a controller the host books queue turns only on pools it counts by itself:
-/// a decode limit that also reads a report reserves no decode for a ticket.
 #[test]
 fn a_controller_host_books_no_turn_on_a_pool_it_cannot_count() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -186,6 +188,7 @@ fn a_controller_host_books_no_turn_on_a_pool_it_cannot_count() {
     let part = Part {
         tokens: 1,
         uncached: 0,
+        output: 0,
     };
     assert!(room.load_limits.book(part, FIRST | DECODES));
     assert!(
@@ -209,7 +212,6 @@ fn a_worker_is_held_to_the_window_that_its_report_states() {
     assert_eq!(judged(&room), Some(Judged::Passed));
     let full = ((8.0, 8.0, 1), true);
     assert_eq!(told(8, 8, 1), full, "8 running of a window of 8");
-    // 8 of 16 stands at the reopen mark of these cases, a half.
     let wider = ((8.0, 16.0, 1), false);
     assert_eq!(told(8, 16, 2), wider, "the window its report states now");
 }
@@ -235,7 +237,6 @@ fn a_shrunk_window_closes_at_its_own_ceiling() {
     assert!(room.overloaded(0));
 }
 
-/// One warning names a worker that states no window, whatever the count of its restates.
 #[test]
 fn a_worker_that_states_no_window_is_warned_of_once() {
     let rule = load_limit(&[(RUNNING, 1.0)], 1.0, None);
@@ -289,14 +290,12 @@ fn a_role_that_counts_a_worker_with_no_window_holds_nobody() {
             .reported(&stating(&room, reports, at), &room.clock, at);
         (room.first(), judged(&room))
     };
-    // The first worker runs over its window; the second states none.
     room.staffed(&stating(&room, &[(0, 9, 4), (1, 3, 0)], start), start);
     assert_eq!(room.first(), (9.0, 4.0, 2), "the second is in neither sum");
     assert_eq!(without_window(&room), 1);
     assert_eq!(judged(&room), Some(Judged::Passed), "the second has room");
     assert_ne!(word(&room, 0) & OVER, 0, "the first stands over its own");
     assert_eq!(word(&room, 1) & OVER, 0);
-    // The second states a window, and stands at half of it.
     let half = ((12.0, 10.0, 2), Some(Judged::Passed));
     assert_eq!(told(&[(0, 9, 4), (1, 3, 6)], 1), half, "3 of its own 6");
     assert_eq!(without_window(&room), 0, "it states one now");
@@ -306,10 +305,8 @@ fn a_role_that_counts_a_worker_with_no_window_holds_nobody() {
         closed,
         "each over its own"
     );
-    // It states none again: it has room with no fall of what it runs.
     let open = ((9.0, 4.0, 2), Some(Judged::Passed));
     assert_eq!(told(&[(0, 9, 4), (1, 6, 0)], 3), open);
-    // It leaves the pool: the first worker alone is judged.
     room.workers[1].set_status(WorkerStatus::NotReady);
     room.admitted
         .swept(&room.clock, start + Duration::from_secs(4));
@@ -317,48 +314,9 @@ fn a_role_that_counts_a_worker_with_no_window_holds_nobody() {
     assert_eq!(judged(&room), Some(Judged::WouldHold), "9 over 4");
 }
 
+/// A report's window stands over the label's at any age; one stating none leaves it.
 #[test]
-fn a_stale_worker_leaves_once_and_the_last_to_leave_crosses_the_limit() {
-    let room = windowed(
-        load_limit(&[(RUNNING, 1.0)], 1.0, None),
-        100,
-        &[Some(4), None],
-    );
-    let start = Instant::now();
-    room.staffed(&stating(&room, &[(0, 1, 0), (1, 1, 0)], start), start);
-    assert_eq!(
-        room.first(),
-        (1.0, 4.0, 2),
-        "the second states none, and is in neither sum"
-    );
-    let later = start + MAX_AGE;
-    let loads = room.loads_each(&[(0, 0, later), (1, 0, start)]);
-    room.admitted.reported(&loads, &room.clock, later);
-    assert_eq!(room.first().2, 2, "both fresh at the age bound");
-    let stale = later + Duration::from_millis(1);
-    room.admitted.swept(&room.clock, stale);
-    assert_eq!(
-        room.first(),
-        (1.0, 4.0, 1),
-        "the second's report grew stale"
-    );
-    room.workers[1].set_status(WorkerStatus::NotReady);
-    room.admitted.swept(&room.clock, stale);
-    assert_eq!(room.first(), (1.0, 4.0, 1), "it leaves no second time");
-    let gone = later + MAX_AGE + Duration::from_millis(2);
-    room.admitted.swept(&room.clock, gone);
-    assert_eq!(room.first(), (0.0, 0.0, 0), "the last report grew stale");
-    assert!(room.overloaded(0));
-    assert_eq!(judged(&room), Some(Judged::Passed));
-    room.admitted
-        .reported(&stating(&room, &[(0, 1, 0)], gone), &room.clock, gone);
-    assert_eq!(room.first(), (1.0, 4.0, 1));
-    assert_eq!(judged(&room), Some(Judged::Passed), "1 of 4");
-}
-
-/// A fresh report's window stands over the label's; one stating none or grown stale leaves it.
-#[test]
-fn a_registration_states_the_window_where_no_fresh_report_states_one() {
+fn a_registration_states_the_window_where_no_report_states_one() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let room = windowed(
         load_limit(&[(SENT, 1.0)], 1.0, Some(&tally)),
@@ -383,44 +341,42 @@ fn a_registration_states_the_window_where_no_fresh_report_states_one() {
         room.send(&tally, 0, 10, start);
     }
     assert_eq!(judged(&room), Some(Judged::WouldHold), "4 sends of 4");
-    assert_eq!(told(8, 1), 8.0, "a fresh report's window");
+    assert_eq!(told(8, 1), 8.0, "a report's window");
     assert_eq!(told(0, 2), 4.0, "a report that states none");
     assert_eq!(told(8, 3), 8.0);
-    let stale = start + Duration::from_secs(4) + MAX_AGE;
-    room.admitted.swept(&room.clock, stale);
-    assert_eq!(room.first().1, 4.0, "a report that grew stale");
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(7_200));
+    assert_eq!(room.first().1, 8.0, "two hours on, the report's window");
     assert_eq!(room.first().2, 1, "counted all the while");
 }
 
-/// Under a limit whose metrics read no report.
 #[test]
-fn a_stale_report_leaves_a_worker_with_no_label_unbound() {
+fn a_worker_with_no_report_and_no_label_is_unbound() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let room = windowed(load_limit(&[(SENT, 1.0)], 1.0, Some(&tally)), 100, &[None]);
     let start = Instant::now();
-    room.staffed(&stating(&room, &[(0, 0, 8)], start), start);
-    assert_eq!(room.first(), (0.0, 8.0, 1));
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(1) + MAX_AGE);
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.loads[0].max_running_requests = 8;
+    room.workers[0].record_running_window(&report);
+    room.staffed(&LoadSnapshot::default(), start);
     assert_eq!((room.first(), without_window(&room)), ((0.0, 0.0, 1), 1));
+    let loads = stating(&room, &[(0, 0, 8)], start);
+    room.admitted.reported(&loads, &room.clock, start);
+    assert_eq!((room.first(), without_window(&room)), ((0.0, 8.0, 1), 0));
 }
 
-/// Its label binds nobody there, since the load to hold against it is unknown.
 #[test]
-fn a_metric_of_the_report_leaves_a_worker_with_no_fresh_report_out() {
+fn a_metric_of_the_report_leaves_a_worker_with_no_report_out() {
     let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(4)]);
     let start = Instant::now();
     room.staffed(&LoadSnapshot::default(), start);
     assert_eq!(room.first(), (0.0, 0.0, 0), "no report yet");
-    assert!(room.overloaded(0));
+    assert!(!room.overloaded(0), "no record, no veto");
     assert_eq!(judged(&room), Some(Judged::Passed));
     let at = start + Duration::from_secs(1);
     room.admitted
         .reported(&stating(&room, &[(0, 1, 0)], at), &room.clock, at);
     assert_eq!(room.first(), (1.0, 4.0, 1), "the label, beside its report");
-    room.admitted
-        .swept(&room.clock, at + Duration::from_secs(1) + MAX_AGE);
-    assert_eq!(room.first(), (0.0, 0.0, 0), "the report grew stale");
 }
 
 #[test]
@@ -441,6 +397,7 @@ fn a_worker_with_no_window_is_no_measure_and_every_part_fits_it() {
     let of = |tokens| Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     let large = of(u32::MAX);
     room.staffed(&stating(&room, &[(0, 4, 4), (1, 3, 6)], start), start);
@@ -477,7 +434,6 @@ fn a_share_bounds_nothing_on_a_worker_with_no_window() {
         assert!(room.admitted.awaits_hosts(), "no count is stated");
         room
     };
-    // A request passes where the worker has room, and its pick goes on the worker.
     let passes = |room: &Room, seed: u64| room.load_limits.open() && room.pick(seed, 0, part);
 
     let open = following(None);
@@ -560,4 +516,362 @@ fn a_load_limit_with_no_window_asks_no_victim_of_an_arrival() {
     assert_eq!(room.load_limits.put_out(0, None), Some(-50));
     let list = room.load_limits.put_out_list().expect("a right is stated");
     assert_eq!(list.held(), (1, 0));
+}
+
+/// A report of `dp_rank_count` declared ranks carrying `(running, max_running_requests)` per
+/// listed rank, sampled at `at`.
+fn ranked_report(dp_rank_count: i32, ranks: &[(i32, i32)], at: Instant) -> WorkerLoadResponse {
+    let loads = ranks
+        .iter()
+        .enumerate()
+        .map(|(dp_rank, &(running, window))| SchedulerLoadSnapshot {
+            dp_rank: dp_rank as i32,
+            num_running_reqs: running,
+            max_running_requests: window,
+            sampled_at: Some(at),
+            ..Default::default()
+        })
+        .collect();
+    WorkerLoadResponse {
+        dp_rank_count,
+        loads,
+        sampled_at: Some(at),
+        ..Default::default()
+    }
+}
+
+fn feed_pair() -> (TestFeed, LoadReceiver) {
+    let mut rx = None;
+    let feed = TestFeed::attached_to(|channel| rx = channel);
+    (feed, rx.expect("feed receiver"))
+}
+
+fn publish_reports(
+    feed: &TestFeed,
+    rx: &LoadReceiver,
+    reports: impl IntoIterator<Item = (String, WorkerLoadResponse)>,
+) -> Arc<LoadSnapshot> {
+    let map: HashMap<String, WorkerLoadResponse> = reports.into_iter().collect();
+    feed.publish(&map);
+    rx.borrow().clone()
+}
+
+#[test]
+fn a_partial_report_keeps_the_last_complete_window_or_registration_label() {
+    let room = windowed(
+        load_limit(&[(RUNNING, 1.0)], 1.0, None),
+        100,
+        &[None, Some(256)],
+    );
+    let start = Instant::now();
+    let (feed, rx) = feed_pair();
+    let snap = |first, second| {
+        publish_reports(
+            &feed,
+            &rx,
+            [
+                (room.workers[0].url().to_owned(), first),
+                (room.workers[1].url().to_owned(), second),
+            ],
+        )
+    };
+
+    let w0_full = ranked_report(4, &[(20, 64); 4], start);
+    let w1_partial = ranked_report(4, &[(100, 64)], start);
+    room.staffed(&snap(w0_full, w1_partial), start);
+    assert_eq!(room.first(), (180.0, 512.0, 2));
+    assert!(!room.overloaded(0));
+    assert!(
+        !room.overloaded(1),
+        "partial report must not shrink label window"
+    );
+    assert_eq!(judged(&room), Some(Judged::Passed));
+
+    let t1 = start + Duration::from_secs(1);
+    let w0_partial = ranked_report(4, &[(100, 64)], t1);
+    let w1_full = ranked_report(4, &[(25, 64); 4], t1);
+    room.admitted
+        .reported(&snap(w0_partial, w1_full), &room.clock, t1);
+    assert_eq!(room.first(), (200.0, 512.0, 2));
+    assert!(
+        !room.overloaded(0),
+        "partial report must keep last whole window"
+    );
+    assert_eq!(judged(&room), Some(Judged::Passed));
+
+    let t2 = start + Duration::from_secs(2);
+    let w0_mixed = ranked_report(4, &[(20, 64), (20, 64), (20, 64), (20, 0)], t2);
+    let w1_neg = ranked_report(4, &[(25, 64), (25, 64), (25, 64), (25, -1)], t2);
+    room.admitted
+        .reported(&snap(w0_mixed, w1_neg), &room.clock, t2);
+    assert_eq!(
+        room.first(),
+        (180.0, 512.0, 2),
+        "mixed known/unknown windows must preserve previous complete windows"
+    );
+
+    let t3 = start + Duration::from_secs(3);
+    let w0_wider = ranked_report(4, &[(20, 80); 4], t3);
+    let w1_same = ranked_report(4, &[(25, 64); 4], t3);
+    room.admitted
+        .reported(&snap(w0_wider, w1_same), &room.clock, t3);
+    assert_eq!(room.first(), (180.0, 576.0, 2));
+
+    let t4 = start + Duration::from_secs(4);
+    let w0_none = ranked_report(4, &[(20, 0); 4], t4);
+    let w1_none = ranked_report(4, &[(25, 0); 4], t4);
+    room.admitted
+        .reported(&snap(w0_none, w1_none), &room.clock, t4);
+    assert_eq!(room.first(), (100.0, 256.0, 2));
+    assert_eq!(without_window(&room), 1);
+}
+
+#[test]
+fn a_width_change_updates_the_window_only_when_complete() {
+    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[None]);
+    let start = Instant::now();
+    let (feed, rx) = feed_pair();
+    let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
+
+    room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
+    assert_eq!(room.first(), (40.0, 256.0, 1));
+
+    let t1 = start + Duration::from_secs(1);
+    room.admitted.reported(
+        &report(ranked_report(2, &[(10, 64); 2], t1)),
+        &room.clock,
+        t1,
+    );
+    assert_eq!(room.first(), (20.0, 128.0, 1));
+
+    let t2 = start + Duration::from_secs(2);
+    room.admitted.reported(
+        &report(ranked_report(4, &[(10, 64); 3], t2)),
+        &room.clock,
+        t2,
+    );
+    assert_eq!(room.first(), (30.0, 128.0, 1));
+
+    let t3 = start + Duration::from_secs(3);
+    room.admitted.reported(
+        &report(ranked_report(4, &[(10, 64); 4], t3)),
+        &room.clock,
+        t3,
+    );
+    assert_eq!(room.first(), (40.0, 256.0, 1));
+}
+
+#[test]
+fn a_kept_window_stays_in_force_across_partial_reports_at_any_age() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = windowed(
+        load_limit(&[(SENT, 1.0)], 1.0, Some(&tally)),
+        100,
+        &[Some(64)],
+    );
+    let start = Instant::now();
+    let t10 = start + Duration::from_secs(10);
+    let later = start + Duration::from_secs(7_200);
+    let (feed, rx) = feed_pair();
+    let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
+
+    room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
+    assert_eq!(room.first(), (0.0, 256.0, 1));
+
+    // Partial reports keep the last complete window without adding any report age deadline.
+    room.admitted.reported(
+        &report(ranked_report(4, &[(10, 64)], t10)),
+        &room.clock,
+        t10,
+    );
+    assert_eq!(room.first(), (0.0, 256.0, 1));
+    assert_eq!(room.admitted.valid_through.load(Relaxed), u64::MAX);
+
+    room.admitted.swept(&room.clock, later);
+    assert_eq!(
+        room.first(),
+        (0.0, 256.0, 1),
+        "retained complete window stays in force at any age"
+    );
+}
+
+#[test]
+fn a_starting_record_clears_the_retained_window_across_partial_reports() {
+    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(64)]);
+    let start = Instant::now();
+    let (feed, rx) = feed_pair();
+    let url = room.workers[0].url().to_owned();
+
+    let first = publish_reports(
+        &feed,
+        &rx,
+        [(url.clone(), ranked_report(4, &[(10, 64); 4], start))],
+    );
+    room.staffed(&first, start);
+    assert_eq!(room.first(), (40.0, 256.0, 1));
+
+    // A starting record (after restart or NotReady -> Ready) clears the retained window.
+    let t1 = start + Duration::from_secs(1);
+    feed.publish_with_starting(&HashMap::new(), &[url.as_str()]);
+    let starting = rx.borrow().clone();
+    room.admitted.reported(&starting, &room.clock, t1);
+    assert_eq!(
+        room.first(),
+        (0.0, 64.0, 1),
+        "starting record must fall back to the registration label"
+    );
+
+    // A partial report after the start must keep the label rather than restoring 256.
+    let t2 = start + Duration::from_secs(2);
+    let partial = publish_reports(&feed, &rx, [(url, ranked_report(4, &[(10, 64)], t2))]);
+    room.admitted.reported(&partial, &room.clock, t2);
+    assert_eq!(
+        room.first(),
+        (10.0, 64.0, 1),
+        "partial report after start must keep the registration label"
+    );
+}
+
+#[tokio::test]
+async fn a_coalesced_complete_report_before_a_partial_report_updates_the_window() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let built = <BasicWorkerBuilder>::new("grpc://coalesce:8000")
+        .model(ModelCard::new(MODEL))
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(no_health_check())
+        .build();
+    let worker: Arc<dyn Worker> = Arc::new(built);
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    monitor.start_event_loop();
+    let (_, t0) = monitor.load_snapshot().report_for(&worker).expect("start");
+    let rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(RUNNING, 1.0)], 1.0, None)
+    };
+    let mut room = room(vec![rule], 0);
+    room.workers = [Arc::clone(&worker)].into();
+    room.ids.push(worker_id(worker.as_ref()));
+
+    // Complete 2-rank report: 128 + 128 = 256.
+    let wide = EngineLoad {
+        running_requests: 10,
+        max_running_requests: 128,
+        dp_rank_count: Some(2),
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &wide, t0);
+    monitor.apply_pushed_load(&worker, 1, &wide, t0);
+    monitor.flush_pushed_for_test();
+    room.staffed(&monitor.load_snapshot(), t0);
+    assert_eq!(room.first(), (20.0, 256.0, 1));
+
+    // Complete shrink to 64 + 64 = 128, NOT delivered to admission (coalesced in watch channel).
+    let t1 = t0 + Duration::from_secs(1);
+    let narrow = EngineLoad {
+        running_requests: 10,
+        max_running_requests: 64,
+        dp_rank_count: Some(2),
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &narrow, t1);
+    monitor.apply_pushed_load(&worker, 1, &narrow, t1);
+    monitor.flush_pushed_for_test();
+
+    // Partial 2-of-4 report delivered to admission after the missed shrink.
+    let t2 = t0 + Duration::from_secs(2);
+    let partial = EngineLoad {
+        running_requests: 15,
+        max_running_requests: 64,
+        dp_rank_count: Some(4),
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &partial, t2);
+    monitor.flush_pushed_for_test();
+    room.admitted
+        .reported(&monitor.load_snapshot(), &room.clock, t2);
+    assert_eq!(
+        room.first().1,
+        128.0,
+        "missed complete shrink must still be observed through the snapshot"
+    );
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn a_mixed_window_push_after_a_remap_union_does_not_falsely_overload() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let built = <BasicWorkerBuilder>::new("grpc://remap-mixed-window:8000")
+        .model(ModelCard::new(MODEL))
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .health_config(no_health_check())
+        .build();
+    let worker: Arc<dyn Worker> = Arc::new(built);
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    monitor.start_event_loop();
+    let (_, t0) = monitor.load_snapshot().report_for(&worker).expect("start");
+    let rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(RUNNING, 1.0)], 1.0, None)
+    };
+    let mut room = room(vec![rule], 0);
+    room.workers = [Arc::clone(&worker)].into();
+    room.ids.push(worker_id(worker.as_ref()));
+
+    let pushed = |running, window| EngineLoad {
+        running_requests: running,
+        max_running_requests: window,
+        dp_rank_count: Some(2),
+        ..EngineLoad::default()
+    };
+    for rank in [2, 3] {
+        monitor.apply_pushed_load(&worker, rank, &pushed(40, 64), t0);
+    }
+    monitor.flush_pushed_for_test();
+    room.staffed(&monitor.load_snapshot(), t0);
+    assert_eq!(room.first(), (80.0, 128.0, 1));
+    assert_eq!(judged(&room), Some(Judged::Passed));
+
+    let t1 = t0 + Duration::from_secs(1);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&worker, rank, &pushed(40, 64), t1);
+    }
+    monitor.flush_pushed_for_test();
+    room.admitted
+        .reported(&monitor.load_snapshot(), &room.clock, t1);
+    assert_eq!(room.first(), (160.0, 256.0, 1));
+    assert_eq!(judged(&room), Some(Judged::Passed));
+
+    let t2 = t0 + Duration::from_secs(2);
+    monitor.apply_pushed_load(&worker, 0, &pushed(40, 0), t2);
+    monitor.flush_pushed_for_test();
+    room.admitted
+        .reported(&monitor.load_snapshot(), &room.clock, t2);
+    assert_eq!(
+        room.first(),
+        (80.0, 128.0, 1),
+        "mixed-window remap union must exclude superseded ranks when using pre-remap 128 window"
+    );
+    assert_eq!(
+        judged(&room),
+        Some(Judged::Passed),
+        "replacement ranks' 80 running requests must not trigger overload against 128 slots"
+    );
+    monitor.stop().await;
 }

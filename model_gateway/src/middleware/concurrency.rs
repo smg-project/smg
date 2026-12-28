@@ -25,6 +25,7 @@ use tower::{Layer, Service};
 use tracing::{debug, warn};
 
 use super::{
+    body_timeout::RequestBodyTimeouts,
     edge_body::{BodyDuties, Permit},
     tenant_resolution::restamp_accepted_at,
     token_bucket::TokenBucket,
@@ -37,15 +38,22 @@ use crate::{
     server::AppState,
 };
 
-fn shed_response(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+async fn shed(
+    request: Request<Body>,
+    timeouts: RequestBodyTimeouts,
+    status: StatusCode,
+    code: &'static str,
+    message: &'static str,
+) -> Result<Response, Infallible> {
+    timeouts.discard_refused(request).await;
     let mut response = create_error(status, code, message);
     response
         .headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from(SHED_RETRY_AFTER_SECS));
-    response
+    Ok(response)
 }
 
-/// Holds a bucket slot until cancellation or until the response body finishes or is dropped.
+/// The token one request took from the rate-limit bucket, returned to the bucket on drop.
 pub struct TokenPermit {
     token_bucket: Arc<TokenBucket>,
     tokens: f64,
@@ -87,10 +95,8 @@ impl Drop for TokenPermit {
     }
 }
 
-/// Use the default hook so the permit never blocks a frame.
 impl Permit for TokenPermit {}
 
-/// Drop updates queue depth on admission, rejection and cancellation alike.
 struct QueueDepthGuard;
 
 impl QueueDepthGuard {
@@ -106,8 +112,8 @@ impl Drop for QueueDepthGuard {
     }
 }
 
-/// At most `queue_size` requests can wait. The bucket serves waiters in FIFO order.
-/// A full queue rejects new waiters immediately.
+/// The wait queue of the rate-limit bucket: at most `queue_size` requests wait, each for at most
+/// `queue_timeout`.
 pub struct AdmissionQueue {
     slots: Arc<Semaphore>,
     queue_timeout: Duration,
@@ -122,9 +128,8 @@ impl AdmissionQueue {
     }
 }
 
-/// The bucket bounds requests in flight. Immediate admission uses the route's own future.
-/// Only queued requests clone the route and box the wait. Without a token, a request that
-/// cannot queue is rejected immediately.
+/// Takes a token from the rate-limit bucket for each request, queueing or shedding the request when
+/// the bucket is empty; with no bucket configured, requests pass through.
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
     app_state: Arc<AppState>,
@@ -175,30 +180,37 @@ where
         if let Ok(permit) = TokenPermit::try_acquire(Arc::clone(token_bucket), 1.0) {
             debug!("Acquired token immediately");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
-            // Keep tenant resolution's timestamp when there was no queue wait to exclude.
             return ConcurrencyLimitFuture::Admitted {
                 inner: self.inner.call(request),
                 permit: Some(permit),
             };
         }
+        let timeouts = RequestBodyTimeouts::from_config(&self.app_state.context.router_config);
         let Some(queue) = &self.app_state.admission_queue else {
             warn!("No tokens available and queuing is disabled, returning 429");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
             return ConcurrencyLimitFuture::Shed {
-                status: ADMISSION_QUEUE_FULL_STATUS,
-                code: ADMISSION_QUEUE_FULL_CODE,
-                message: "concurrency limit reached and queuing is disabled",
+                inner: Box::pin(shed(
+                    request,
+                    timeouts,
+                    ADMISSION_QUEUE_FULL_STATUS,
+                    ADMISSION_QUEUE_FULL_CODE,
+                    "concurrency limit reached and queuing is disabled",
+                )),
             };
         };
-        // Reserve first so a full queue costs neither a route clone nor a boxed wait.
         let Ok(slot) = Arc::clone(&queue.slots).try_acquire_owned() else {
             warn!("Request queue is full, returning 429");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
             Metrics::record_admission_rejected(metrics_labels::ADMISSION_REJECTED_FULL);
             return ConcurrencyLimitFuture::Shed {
-                status: ADMISSION_QUEUE_FULL_STATUS,
-                code: ADMISSION_QUEUE_FULL_CODE,
-                message: "admission queue is at capacity",
+                inner: Box::pin(shed(
+                    request,
+                    timeouts,
+                    ADMISSION_QUEUE_FULL_STATUS,
+                    ADMISSION_QUEUE_FULL_CODE,
+                    "admission queue is at capacity",
+                )),
             };
         };
         // Tower requires calling the instance that reported ready. Leave the clone here.
@@ -211,6 +223,7 @@ where
                 slot,
                 Arc::clone(token_bucket),
                 queue.queue_timeout,
+                timeouts,
             )),
         }
     }
@@ -223,6 +236,7 @@ async fn admit_from_queue<S>(
     slot: OwnedSemaphorePermit,
     token_bucket: Arc<TokenBucket>,
     queue_timeout: Duration,
+    timeouts: RequestBodyTimeouts,
 ) -> Result<Response, Infallible>
 where
     S: Service<Request<Body>, Response = Response, Error = Infallible>,
@@ -232,10 +246,10 @@ where
         let _queued = QueueDepthGuard::enter();
         TokenPermit::acquire_timeout(token_bucket, 1.0, queue_timeout).await
     };
+    // Neither an admitted request nor a refused one that still sends its body is a waiter.
+    drop(slot);
     match permit_result {
         Ok(permit) => {
-            // Release the slot before routing so admitted requests don't count as waiters.
-            drop(slot);
             debug!("Acquired token from queue");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);
             // The limit on waiting before worker selection starts here, excluding queue time.
@@ -248,11 +262,14 @@ where
             warn!("Request timed out in admission queue");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
             Metrics::record_admission_rejected(metrics_labels::ADMISSION_REJECTED_TIMEOUT);
-            Ok(shed_response(
+            shed(
+                request,
+                timeouts,
                 ADMISSION_QUEUE_TIMEOUT_STATUS,
                 ADMISSION_QUEUE_TIMEOUT_CODE,
                 "timed out waiting for an admission slot",
-            ))
+            )
+            .await
         }
     }
 }
@@ -269,8 +286,7 @@ pin_project! {
         Through { #[pin] inner: F },
         Admitted { #[pin] inner: F, permit: Option<TokenPermit> },
         Queued { #[pin] inner: BoxFuture<'static, Result<Response, Infallible>> },
-        /// Build the rejection only when polled.
-        Shed { status: StatusCode, code: &'static str, message: &'static str },
+        Shed { #[pin] inner: BoxFuture<'static, Result<Response, Infallible>> },
     }
 }
 
@@ -290,12 +306,9 @@ where
                 }
                 Poll::Ready(Ok(response))
             }
-            ConcurrencyLimitProj::Queued { inner } => inner.poll(cx),
-            ConcurrencyLimitProj::Shed {
-                status,
-                code,
-                message,
-            } => Poll::Ready(Ok(shed_response(*status, code, message))),
+            ConcurrencyLimitProj::Queued { inner } | ConcurrencyLimitProj::Shed { inner } => {
+                inner.poll(cx)
+            }
         }
     }
 }

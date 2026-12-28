@@ -1,0 +1,39 @@
+shows: A session key stays on the labelled worker that took its first request, and no request of the label reaches the unlabelled worker.
+
+workers:
+  - name: a
+    args: [--context-length, "65536"]
+  - name: b
+    args: [--context-length, "65536"]
+  - name: c
+
+script:
+  # One key, one request after the other: never two in flight, so the
+  # rule's cap of 2 never moves the key.
+  - send:
+      as: one-key
+      count: 6
+      headers: { x-session-id: talk-1 }
+  # Six keys, each new: the profile places each among a and b in turn.
+  - send:
+      as: new-keys
+      count: 6
+      headers: { x-session-id: "talk-new-${n}" }
+
+expect:
+  # Round robin alone would take a, b and c in turn.
+  - answers:
+      of: one-key
+      status: 200
+      one_worker: true
+  - answers:
+      of: new-keys
+      status: 200
+      worker: { a: 3, b: 3 }
+      in_turn: true
+  - received: { c: 0 }
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 12

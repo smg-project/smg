@@ -1,0 +1,9 @@
+# A worker has room while at most 4 requests wait in its own queue.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { load.queued: 1 }
+          capacity_per_worker: 4
+    pick: round-robin

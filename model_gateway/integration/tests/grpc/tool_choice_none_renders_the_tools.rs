@@ -1,10 +1,3 @@
-//! The engine's server keeps tool definitions under `tool_choice: "none"` unless the operator
-//! excludes them. A template that reads the choice keyword argument may add an instruction
-//! (see `kimi_k3_tool_choice_none`).
-//!
-//! This template ignores the choice. For the same request with tools, switching between
-//! `auto` and `none` preserves the session prefix and the billed prompt token count across
-//! `/v1/chat/completions`, `/v1/messages` and its `count_tokens`.
 #![expect(
     clippy::expect_used,
     reason = "a test: a failed step panics with its message"
@@ -17,12 +10,13 @@ use llm_tokenizer::{
     traits::{PromptEncoding, Tokenizer},
 };
 use openai_protocol::{
-    chat::ChatCompletionRequest, messages::CreateMessageRequest, validated::Normalizable,
+    chat::ChatCompletionRequest, common::ToolChoice as ChatToolChoice,
+    messages::CreateMessageRequest, profile::ProviderProfile, validated::Normalizable,
 };
 use serde_json::{json, Map, Value};
 use smg::routers::grpc::utils::{
-    process_chat_messages_with_encoding, process_messages_with_encoding, request_as_rendered,
-    template_tools,
+    listed_tools, process_chat_messages_with_encoding, process_messages_with_encoding,
+    request_as_rendered, template_tools,
 };
 use validator::Validate;
 
@@ -53,7 +47,6 @@ fn byte_level_vocab() -> Map<String, Value> {
     vocab
 }
 
-/// With no merges, each UTF-8 byte costs one token. The fixture needs no download.
 fn byte_level_tokenizer() -> (tempfile::TempDir, std::sync::Arc<dyn Tokenizer>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let tokenizer = json!({
@@ -118,10 +111,13 @@ fn weather_parameters() -> Value {
     json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]})
 }
 
-/// Match HTTP request preparation. With tools, an omitted `tool_choice` defaults to `auto`.
 fn chat_request(tools: bool, tool_choice: Option<&str>) -> ChatCompletionRequest {
+    chat_request_for("m1", tools, tool_choice)
+}
+
+fn chat_request_for(model: &str, tools: bool, tool_choice: Option<&str>) -> ChatCompletionRequest {
     let mut body = json!({
-        "model": "m1",
+        "model": model,
         "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
     });
     if tools {
@@ -146,7 +142,6 @@ fn chat_request(tools: bool, tool_choice: Option<&str>) -> ChatCompletionRequest
     request
 }
 
-/// The gRPC servicer and ZMQ link share chat preparation.
 fn render_chat(tok: &dyn Tokenizer, request: &ChatCompletionRequest) -> Rendered {
     let request = request_as_rendered(request);
     let (processed, encoding) =
@@ -155,8 +150,12 @@ fn render_chat(tok: &dyn Tokenizer, request: &ChatCompletionRequest) -> Rendered
 }
 
 fn messages_request(tool_choice: &str) -> CreateMessageRequest {
+    messages_request_for("m1", tool_choice)
+}
+
+fn messages_request_for(model: &str, tool_choice: &str) -> CreateMessageRequest {
     serde_json::from_value(json!({
-        "model": "m1",
+        "model": model,
         "max_tokens": 64,
         "tools": [{
             "name": "get_weather",
@@ -169,11 +168,16 @@ fn messages_request(tool_choice: &str) -> CreateMessageRequest {
     .expect("the Messages request")
 }
 
-/// Messages preparation and `count_tokens` share `template_tools`.
 fn render_messages(tok: &dyn Tokenizer, request: &CreateMessageRequest) -> Rendered {
     let chat_tools = request.chat_tools();
     let tools = template_tools(&chat_tools, request.tool_choice.as_ref());
-    let tools_for_template = (!tools.is_empty()).then_some(&*tools);
+    let choice = request.tool_choice.as_ref().map(ChatToolChoice::from);
+    let listed = listed_tools(
+        &tools,
+        choice.as_ref(),
+        ProviderProfile::for_model(&request.model),
+    );
+    let tools_for_template = (!listed.is_empty()).then_some(&*listed);
     let (processed, encoding) =
         process_messages_with_encoding(request, tok, tools_for_template).expect("render");
     rendered(tok, processed.text, encoding)
@@ -217,4 +221,29 @@ fn tool_choice_none_renders_the_same_prompt_as_auto_on_the_messages_path() {
         "the Messages prompt is the chat prompt of the same request"
     );
     assert_eq!(none.prompt_tokens, chat.prompt_tokens);
+}
+
+#[test]
+fn a_deepseek_prompt_under_none_is_the_prompt_without_tools_on_every_path() {
+    let (_dir, tok) = byte_level_tokenizer();
+    let none = render_chat(
+        tok.as_ref(),
+        &chat_request_for("deepseek-v4-pro", true, Some("none")),
+    );
+    let without_tools = render_chat(
+        tok.as_ref(),
+        &chat_request_for("deepseek-v4-pro", false, None),
+    );
+    assert!(!none.text.contains("get_weather"), "{:?}", none.text);
+    assert_eq!(none.text, without_tools.text);
+    assert_eq!(none.prompt_tokens, without_tools.prompt_tokens);
+    let on_messages = render_messages(
+        tok.as_ref(),
+        &messages_request_for("deepseek-v4-pro", "none"),
+    );
+    assert_eq!(
+        on_messages.text, none.text,
+        "the Messages prompt, which count_tokens renders too, is the chat prompt"
+    );
+    assert_eq!(on_messages.prompt_tokens, none.prompt_tokens);
 }

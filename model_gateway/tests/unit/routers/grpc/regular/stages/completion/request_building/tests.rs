@@ -7,9 +7,6 @@ use serde_json::json;
 use super::*;
 use crate::routers::grpc::context::CompletionItem;
 
-/// The build is the preparation's last reader, so each prompt's ids move
-/// into its engine request: over a mebibyte of ids a prompt the build
-/// allocates less than one prompt's ids, and each request carries its own.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),

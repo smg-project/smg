@@ -1,7 +1,5 @@
-//! Opt-in routing evidence, scoped to one pipeline run across async retries.
-//! Backend epochs come from registration metadata and are withdrawn after a
-//! health failure until worker removal and registration. An undetected restart still needs
-//! native epoch evidence; several epochs do not identify a request's DP replica.
+//! Opt-in routing evidence, scoped to one pipeline run across async retries; epochs are withdrawn
+//! after a health failure, and several epochs do not identify a request's DP replica.
 
 use std::{
     cell::RefCell,
@@ -20,7 +18,6 @@ use smg_worker::identity::basic::Worker;
 
 #[derive(Default)]
 struct Capture {
-    /// The request asked for its decision record (`x-smg-cache-trace: 1`).
     header_requested: bool,
     prediction: Value,
     selections: Vec<Selection>,
@@ -33,13 +30,8 @@ struct Capture {
     scores: Vec<Value>,
 }
 
-/// One candidate as a selection observed it: the worker, and the state read
-/// from it where the pick runs, which may be under a caller's lock. Nothing
-/// here is text: the candidate's JSON object is written from these values
-/// when the evidence is (see its [`Serialize`]), after the pick and its lock.
-/// The URL and the advertised epochs are the worker's own and never change,
-/// so they are read at the write; whether those epochs were current is read
-/// here.
+/// Capture live state just before the pick, possibly under a caller's lock; defer JSON and URL and
+/// epoch reads until after that lock is released.
 struct Candidate {
     worker: Arc<dyn Worker>,
     load: usize,
@@ -74,10 +66,7 @@ impl Serialize for Candidate {
     }
 }
 
-/// One selection's row as it was observed, kept as values until the evidence
-/// is written.
 struct Selection {
-    /// The policy's name and the seam's: static, so a row copies neither.
     policy: &'static str,
     origin: &'static str,
     worker: Option<Arc<dyn Worker>>,
@@ -113,8 +102,6 @@ impl Serialize for Selection {
 }
 
 impl Capture {
-    /// Read the candidates where the pick is about to run: each worker's
-    /// handle and its live state, no text. A caller may hold a lock here.
     fn observe_candidates(&mut self, workers: &[Arc<dyn Worker>]) {
         self.observation_started_ns = timestamp_ns();
         self.candidates = workers
@@ -138,47 +125,36 @@ tokio::task_local! {
     static CAPTURE: RefCell<Capture>;
 }
 
-/// Evidence is captured when one of its two consumers is switched on for
-/// the process, the INFO line (`SMG_CACHE_TRACE=1`) or the response header
-/// (`SMG_CACHE_TRACE_HEADER=1`), and for the request that asked for its own
-/// record with the `x-smg-cache-trace: 1` request header (see [`scope`]).
-/// Unset both and nothing is observed for the requests that did not ask.
 pub(crate) fn enabled() -> bool {
     configured() || CAPTURE.try_with(|_| ()).is_ok()
 }
 
-/// The process-wide switches: either one captures every request.
+/// `SMG_CACHE_TRACE=1` logs dispatches and failures at INFO; `SMG_CACHE_TRACE_HEADER=1`
+/// independently requests the `x-smg-cache-trace` response header.
 pub(crate) fn configured() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| log_enabled() || header_enabled())
 }
 
-/// The request header that asks for this one request's decision record in
-/// the response, whatever the process switches say and with no log line.
+/// The request header alone does not enable INFO logging.
 pub(crate) const REQUEST_HEADER: HeaderName = HeaderName::from_static("x-smg-cache-trace");
 
-/// Whether the request asked for its decision record (`x-smg-cache-trace: 1`).
 pub(crate) fn requested(headers: Option<&HeaderMap>) -> bool {
     headers
         .and_then(|headers| headers.get(REQUEST_HEADER))
         .is_some_and(|value| value.as_bytes().trim_ascii() == b"1")
 }
 
-/// `SMG_CACHE_TRACE=1`: the evidence of a dispatch (one in every
-/// `SMG_CACHE_TRACE_SAMPLE`) and of a failed request as an INFO line.
 fn log_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("SMG_CACHE_TRACE").is_ok_and(|v| v == "1"))
 }
 
-/// `SMG_CACHE_TRACE_HEADER=1`: the decision record of a dispatch in the
-/// `x-smg-cache-trace` response header, with or without the log line.
 fn header_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("SMG_CACHE_TRACE_HEADER").is_ok_and(|v| v == "1"))
 }
 
-/// One dispatch line in every `every` dispatches, counted per process.
 struct Sampler {
     every: u64,
     dispatches: AtomicU64,
@@ -201,8 +177,7 @@ impl Sampler {
     }
 }
 
-/// `SMG_CACHE_TRACE_SAMPLE=N`: log the evidence of one dispatch in every N
-/// (default 1: every dispatch). The response header is not sampled.
+/// `SMG_CACHE_TRACE_SAMPLE=N` selects one dispatch in N per process for logging (default 1).
 fn sampler() -> &'static Sampler {
     static SAMPLER: OnceLock<Sampler> = OnceLock::new();
     SAMPLER.get_or_init(|| {
@@ -212,9 +187,7 @@ fn sampler() -> &'static Sampler {
     })
 }
 
-/// `SMG_CACHE_TRACE_MAX_BYTES=B`: an evidence line longer than B bytes drops
-/// its candidate, score and gate lists and keeps the decision record (see
-/// [`compact`]). Unset or unparsable: no cap.
+/// An unset or unparsable `SMG_CACHE_TRACE_MAX_BYTES` leaves lines uncapped.
 fn max_bytes() -> Option<usize> {
     static MAX_BYTES: OnceLock<Option<usize>> = OnceLock::new();
     *MAX_BYTES
@@ -232,16 +205,10 @@ fn parse_max_bytes(value: Option<&str>) -> Option<usize> {
     value.and_then(|value| value.trim().parse().ok())
 }
 
-/// The dispatch's evidence line: `None` when the sampler skips it, compacted
-/// when it is longer than the cap.
 fn log_line(value: Value, sampler: &Sampler, cap: Option<usize>) -> Option<String> {
     sampler.admit().then(|| encode_capped(value, cap))
 }
 
-/// What one dispatch's evidence becomes: the response header when the header
-/// switch is on, the INFO line when the log switch is on and the sampler
-/// admits the dispatch. The header depends on neither the log switch nor the
-/// sampler.
 fn emit(
     value: Value,
     log: bool,
@@ -263,11 +230,6 @@ fn encode_capped(mut value: Value, cap: Option<usize>) -> String {
     encoded
 }
 
-/// Drop the lists that grow with the fleet (per-candidate state, scores and
-/// gates: ~116 bytes per candidate) and keep the decision record: ids,
-/// policy, origin, the chosen worker and the prediction. Each selection
-/// records how many entries of each list it dropped; the line is marked
-/// `capped`.
 fn compact(value: &mut Value) {
     const LISTS: [&str; 3] = ["candidates", "scores", "gates"];
     if let Some(selections) = value.get_mut("selections").and_then(Value::as_array_mut) {
@@ -311,8 +273,6 @@ pub(crate) fn begin_selection(workers: &[Arc<dyn Worker>]) {
     }
 }
 
-/// Run `future` with a capture in scope when a process switch is on or the
-/// request asked for its header (`header_requested`); otherwise as it is.
 pub(crate) async fn scope<F: Future>(header_requested: bool, future: F) -> F::Output {
     if configured() || header_requested {
         let capture = Capture {
@@ -380,7 +340,6 @@ pub(crate) fn selection(
             capture.truncated = true;
             return;
         }
-        // The row's values, moved: its text is written with the evidence.
         capture.selections.push(Selection {
             policy,
             origin,
@@ -396,14 +355,9 @@ pub(crate) fn selection(
     });
 }
 
-/// The rows a request's capture keeps at most. A row past them is dropped
-/// and marks the record truncated. [`selection`] states the same bound in
-/// place.
+/// Must match the limit in [`selection`]. Excess rows mark the capture truncated.
 const MAX_SELECTIONS: usize = 16;
 
-/// What a selection observed of its candidates, held by its caller until
-/// the selection's row is written ([`selection_of`]): the candidates,
-/// whether they are all of the list, and the reading's two instants.
 pub(crate) struct Observed {
     candidates: Vec<Candidate>,
     candidates_complete: bool,
@@ -411,13 +365,8 @@ pub(crate) struct Observed {
     finished_ns: u64,
 }
 
-/// A list's candidates as a selection observes them where its pick is about
-/// to run ([`begin_selection`]), handed to the caller and not kept in the
-/// request's capture. It is for a call that may pick from two lists and
-/// answers workers, not places in a list: its caller reads each list ahead
-/// of the call and writes a row for each pick behind it
-/// ([`selection_of`]). `None` where nothing is captured for the request,
-/// which is one lookup.
+/// For a pick that may use two lists and returns workers, observe each list before the call and
+/// pass each result to [`selection_of`] after the pick.
 pub(crate) fn observe(workers: &[Arc<dyn Worker>]) -> Option<Observed> {
     CAPTURE
         .try_with(|_| {
@@ -433,10 +382,6 @@ pub(crate) fn observe(workers: &[Arc<dyn Worker>]) -> Option<Observed> {
         .ok()
 }
 
-/// The row of the selection whose candidates `observed` holds: `policy` and
-/// `origin` as [`selection`] takes them, and `worker` the worker picked,
-/// `None` where the call picked nobody. The row holds no prediction, score
-/// or gate: the call that picked wrote none.
 pub(crate) fn selection_of(
     policy: &'static str,
     origin: &'static str,
@@ -490,8 +435,7 @@ pub(crate) fn dispatch(
         let header_wanted = header_enabled() || capture.header_requested;
         let (header, line) = emit(value, log_enabled(), header_wanted, sampler(), max_bytes());
         if header_wanted && header.is_none() {
-            // The process switch asked: say so at INFO. Only the request asked: the
-            // request's own header stays its only trace, so the omission is at DEBUG.
+            // Keep request-only omissions out of the INFO log.
             if header_enabled() {
                 tracing::info!(target: "smg::cache_trace", "Cache trace header omitted: size or encoding limit");
             } else {
@@ -536,17 +480,13 @@ pub(crate) fn failure(root_id: Option<&str>, status: u16) {
     }
 }
 
-/// A failed request's evidence: its rows so far, written from the capture
-/// and left in it, where a retry's dispatch still finds them.
+/// Leave the rows in the capture for a retry's dispatch.
 fn failure_evidence(capture: &Capture, root_id: Option<&str>, status: u16) -> Value {
     json!({"root_id": root_id, "status": status,
         "selections": capture.selections, "gates": capture.gates,
         "truncated": capture.truncated})
 }
 
-/// The rows the capture in scope holds, each as the evidence line lists it
-/// (its candidates, scores and gates included), for a test that reads what
-/// a selection observed; empty outside a capture.
 #[cfg(test)]
 pub(crate) fn captured_selections() -> Vec<Value> {
     CAPTURE

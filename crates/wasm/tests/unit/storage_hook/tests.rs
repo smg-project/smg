@@ -9,12 +9,8 @@ use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// The hook compiles any component; the epoch tests drive its engine and
-/// stores directly.
 const EMPTY_COMPONENT: &[u8] = b"(component)";
 
-/// A core module whose `spin` export loops `n` times. Every iteration
-/// checks the epoch, so a call traps once its store's deadline has passed.
 const SPIN_WAT: &str = r#"
         (module
             (func (export "spin") (param $n i32)
@@ -34,13 +30,9 @@ fn spinner<T: 'static>(
 fn deadline_ticks_counts_the_budget_in_whole_ticks() {
     assert_eq!(deadline_ticks(CALL_BUDGET_MS, EPOCH_INTERVAL_MS), 50);
     assert_eq!(deadline_ticks(5_099, 100), 50);
-    // A budget shorter than a tick still gets one tick.
     assert_eq!(deadline_ticks(50, 100), 1);
 }
 
-/// Every store of the hook counts its deadline on the one epoch of the
-/// hook's engine, so ticks are shared: a tick that lands right after a
-/// call's store is created must not use up that call's budget.
 #[test]
 fn a_store_keeps_its_budget_when_the_epoch_ticks() -> TestResult {
     let hook = WasmStorageHook::new(EMPTY_COMPONENT)?;
@@ -75,8 +67,6 @@ fn the_hook_ticks_its_engine_until_it_is_dropped() -> TestResult {
     let engine = hook.engine.clone();
     let module = Module::new(&engine, SPIN_WAT)?;
 
-    // While the hook lives, its engine's epoch advances with no call
-    // driving it: a store one tick from its deadline runs out.
     let mut store = Store::new(&engine, ());
     store.set_epoch_deadline(1);
     let spin = spinner(&mut store, &module)?;
@@ -95,7 +85,6 @@ fn the_hook_ticks_its_engine_until_it_is_dropped() -> TestResult {
     };
     assert_eq!(trap.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
 
-    // Once the hook is dropped, the epoch stands still.
     drop(hook);
     let mut store = Store::new(&engine, ());
     store.set_epoch_deadline(1);
@@ -129,7 +118,6 @@ fn operation_conversion_round_trips() {
         StorageOperation::ListIdentifierResponses,
         StorageOperation::DeleteIdentifierResponses,
     ];
-    // Verify all variants convert without panic
     for op in ops {
         let _ = to_wit_operation(op);
     }
@@ -169,7 +157,6 @@ fn extra_columns_round_trip() {
     let back = from_wit_extra_columns(wit);
     assert_eq!(back.len(), 2);
     assert_eq!(back["col_a"], Value::String("val_a".to_string()));
-    // Numeric values become their string representation
     assert_eq!(back["col_b"], Value::String("42".to_string()));
 }
 
@@ -181,10 +168,8 @@ fn invalid_wasm_bytes_returns_error() {
     assert!(err.contains("component compilation failed"), "got: {err}");
 }
 
-/// A component that links and runs: it exports the hook's two interfaces and
-/// answers every call with nothing (`before` continues with no extra column,
-/// `after` returns none). Both functions return address 0, which stays zero:
-/// `cabi_realloc` hands out the memory behind the first kibibyte.
+/// `before` and `after` return address 0, which stays zero because `cabi_realloc` hands out memory
+/// only from past the first kibibyte.
 const QUIET_GUEST: &[u8] = br#"
     (component
         (core module $guest
@@ -276,17 +261,14 @@ async fn a_hook_links_its_component_once_for_any_number_of_calls() -> TestResult
         assert!(matches!(after, Ok(ref columns) if columns.is_empty()));
     }
 
-    // The one pass is that of `new`: none of the six calls linked again.
     assert_eq!(LINK_PASSES.get() - linked_at_first, 1);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_component_that_does_not_link_fails_every_call_with_the_reason() -> TestResult {
-    // `new` takes a component with no hook export: the epoch tests rely on it.
     let hook = WasmStorageHook::new(EMPTY_COMPONENT)?;
 
-    // The reason, in the words of the bindings' own one-step instantiation.
     let component = Component::new(&hook.engine, EMPTY_COMPONENT).map_err(|e| e.to_string())?;
     let mut linker = Linker::<StorageHookWasiState>::new(&hook.engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| e.to_string())?;

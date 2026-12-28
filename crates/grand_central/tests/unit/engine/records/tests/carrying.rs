@@ -1,10 +1,6 @@
-//! The cut of a list by the labels a binding of its document holds its
-//! workers to (`labels`).
-
 use super::*;
 use crate::stages::registry::StageRegistry;
 
-/// A worker at `at` whose registration carries `labels`.
 fn carrying(at: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
     let mut made = <BasicWorkerBuilder>::new(url(at)).health_config(no_health_check());
     for &(name, value) in labels {
@@ -13,17 +9,6 @@ fn carrying(at: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
     Arc::new(made.build())
 }
 
-/// A list cuts once, at its making, the places of the rows that carry each
-/// mask a binding of its document holds: ascending, a mask its own, and
-/// none where no row carries the mask. A request its host holds to places
-/// takes the meet of the two, in the places' order, written into its
-/// caller's list: a request held to none borrows the cut and writes
-/// nothing. A mask no binding holds names no place. Under a document none
-/// of whose bindings lists a label, a list cuts nothing.
-///
-/// A cut is read by its mask's place among the document's masks too,
-/// ascending, with the rotation key of the set of its rows: the key a
-/// whole decision that kept every one of them turns by.
 #[test]
 fn a_list_cuts_the_places_of_the_rows_that_carry_each_bindings_labels() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -75,4 +60,24 @@ fn a_list_cuts_the_places_of_the_rows_that_carry_each_bindings_labels() {
 
     let plain = PoolRecords::new(&workers, &applied("round_robin"), &clock);
     assert!(plain.carrying.is_empty());
+
+    #[cfg(feature = "in-process")]
+    {
+        let gold_cut = pool.carrying(gold);
+        assert_eq!(
+            pool.bits_of(gold_cut),
+            Some(&[(1u64 << 0) | (1u64 << 1) | (1u64 << 4)][..])
+        );
+        assert_eq!(pool.bits_of(&gold_cut[..2]), None);
+        assert_eq!(pool.bits_of(&[0, 1, 4]), None);
+        assert_eq!(pool.bits_of(&none), Some(&[][..]));
+        let wide: Vec<_> = (0..70)
+            .map(|at| {
+                let labels: &[(&str, &str)] = if at == 64 { &[("tier", "gold")] } else { &[] };
+                carrying(at, labels)
+            })
+            .collect();
+        let wide = PoolRecords::new(&wide, &spec, &clock);
+        assert_eq!(wide.bits_of(wide.carrying(gold)), Some(&[0u64, 1u64][..]));
+    }
 }

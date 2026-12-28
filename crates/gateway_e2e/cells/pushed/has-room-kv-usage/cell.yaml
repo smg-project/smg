@@ -1,0 +1,49 @@
+shows: A has-room rule on KV usage passes over the gRPC worker whose pushed reports state 750 thousandths, until they state 600.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+
+script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # a holds 750 thousandths of KV, over the room of 700; b holds 500. The
+  # running counts mark these reports: one sent while `prime` ran shows 1.
+  - state_load: { worker: a, load: { num_running_reqs: 2, token_usage: 0.75 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, token_usage: 0.5 } }
+  - until:
+      report_read: { worker: a, running: 2 }
+  - until:
+      report_read: { worker: b, running: 2 }
+  # The engine keeps a report after the gateway lists it: here 2 - 4/128.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.96875
+  - send: { as: over, count: 6 }
+  # 600 thousandths is under the room: a opens again at 3 running, 2 - 5/128.
+  - state_load: { worker: a, load: { num_running_reqs: 3, token_usage: 0.6 } }
+  - until:
+      report_read: { worker: a, running: 3 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.9609375
+  - send: { as: under, count: 6 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: over, status: 200, worker: { b: 6 } }
+  - answers: { of: under, status: 200, worker: { a: 3, b: 3 } }
+  - received: { a: 4, b: 10 }

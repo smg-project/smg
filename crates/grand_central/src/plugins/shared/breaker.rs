@@ -1,15 +1,9 @@
-//! All instances of a plugin share one breaker under the rules in [`BreakerSpec`].
-//! To avoid a shared write per call, keep the latency ring per thread or with the named
-//! decider's instance for kinds that keep one. Preserve the ring across rebuilds.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
 use super::config::BreakerSpec;
 
-/// The earliest and latest counted failures bound the window on the runtime clock.
-/// When the count is zero, the next counted failure sets both timestamps.
 #[derive(Debug, Default)]
 struct Window {
     start_micros: u64,
@@ -21,7 +15,6 @@ struct Window {
 pub(crate) struct Breaker {
     spec: BreakerSpec,
     /// Lock rollover and counting together so starting a window cannot erase a racing count.
-    /// Failures are rare compared with calls, which check only `open_until`.
     window: Mutex<Window>,
     /// Cool-down end in runtime microseconds, initially zero. Keep it after expiry to reject
     /// late reports stamped before it, even from calls already in flight at the opening.
@@ -43,8 +36,7 @@ impl Breaker {
         now_micros < self.open_until.load(Ordering::Relaxed)
     }
 
-    /// Returns true if this failure opened the breaker. Besides the `open_until` cutoff, ignore
-    /// failures stamped more than one window length before the latest one counted in this window.
+    /// Returns true if this failure opened the breaker.
     pub(crate) fn failure(&self, now_micros: u64) -> bool {
         let mut window = self.window.lock();
         if now_micros < self.open_until.load(Ordering::Relaxed) {
@@ -103,10 +95,6 @@ impl Breaker {
     }
 }
 
-/// Take one sample per decision that charged this plugin and has a nonzero frame.
-/// Measure its total charge in thousandths of [`Latency::frame`].
-/// Check the last [`Latency::SAMPLES`] samples (or fewer while filling the ring)
-/// against [`BreakerSpec`] every [`Latency::EVERY`] samples.
 #[derive(Debug)]
 pub(crate) struct Latency {
     ring: [u32; Self::SAMPLES],
@@ -116,10 +104,8 @@ pub(crate) struct Latency {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Recorded {
-    /// A zero frame leaves the ring unchanged.
     Nothing,
     Sample,
-    /// The ring took the sample and cleared the slow window so it cannot trip twice.
     SlowWindow,
 }
 
@@ -136,12 +122,8 @@ impl Latency {
         }
     }
 
-    /// Each kind must sum the full frames of all charged calls in microseconds, however they
-    /// ended. Include any lazy `init` the decision paid for. A guest constructor and one stage
-    /// call add two frames. Cap the sum only here, at the decision's initial budget.
-    /// Using the remainder would penalize the plugin for other draws. Using the budget alone
-    /// could hide slow calls limited by their frames, especially when an in-process request
-    /// omits the budget and the stage sees the widest possible value.
+    /// Each kind must sum the full frames of all charged calls in microseconds, including any lazy
+    /// `init`; cap the sum only here, at the decision's initial budget.
     pub(crate) fn frame(seed_micros: u64, frames_micros: u64) -> u32 {
         u32::try_from(seed_micros.min(frames_micros)).unwrap_or(u32::MAX)
     }
@@ -158,16 +140,12 @@ impl Latency {
         u8::from(share > Self::FRAME / 2) + u8::from(share > Self::FRAME)
     }
 
-    /// Only WebAssembly arms a thread. For unmeasured time, check whether the high charge
-    /// exceeds a latency mark that the low charge for the same decision does not.
-    /// With a zero frame neither charge is a sample and no mark separates them.
     #[cfg(feature = "wasm")]
     pub(crate) fn mark_between(micros: u32, other_micros: u32, frame_micros: u32) -> bool {
         Self::share(micros, frame_micros).map(Self::marks)
             != Self::share(other_micros, frame_micros).map(Self::marks)
     }
 
-    /// Use the returned [`Recorded`] to tell whether the ring took a sample.
     pub(crate) fn record(&mut self, micros: u32, frame_micros: u32) -> Recorded {
         let Some(share) = Self::share(micros, frame_micros) else {
             return Recorded::Nothing;

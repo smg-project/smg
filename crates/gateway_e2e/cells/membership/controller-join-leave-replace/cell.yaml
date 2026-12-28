@@ -1,0 +1,53 @@
+shows: Under a remote controller with two gateways, worker join, leave and replace propagate through file discovery and replacement drops the predecessor's load.
+
+controller: { replicas: [lead] }
+gateways: [g1, g2]
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+  - name: b
+    joins: later
+
+script:
+  - send: { as: initial, via: g1, count: 2 }
+  - join: b
+  - send: { as: joined-g1, via: g1, count: 2 }
+  - send: { as: joined-g2, via: g2, count: 2 }
+  - leave: a
+  - send: { as: after-leave, via: g1, count: 4 }
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: worker_load }
+        is: 1
+  - send: { as: while-full, via: g2 }
+  - replace: b
+  - send: { as: after-replace, via: g2, count: 4 }
+
+expect:
+  - answers: { of: initial, status: 200, worker: { a: 2 } }
+  - answers: { of: joined-g1, status: 200, worker: { a: 1, b: 1 }, in_turn: true }
+  - answers: { of: joined-g2, status: 200, worker: { a: 1, b: 1 }, in_turn: true }
+  - answers: { of: after-leave, status: 200, worker: { b: 4 } }
+  - answers:
+      of: while-full
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: { min: 1 } }
+  - answers: { of: after-replace, status: 200, worker: { b: 4 } }
+  - received: { a: 4, b: 10 }
+  - metric:
+      of: g1
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 8
+  - metric:
+      of: g2
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 6

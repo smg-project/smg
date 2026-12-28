@@ -1,9 +1,3 @@
-//! Tool annotations for approval decisions.
-//!
-//! We maintain [`ToolAnnotations`] separate from [`rmcp::model::ToolAnnotations`] because:
-//! - rmcp uses `Option<bool>` requiring unwrapping everywhere
-//! - We use `bool` with conservative defaults (destructive=true, read_only=false)
-
 use rmcp::model::ToolAnnotations as RmcpToolAnnotations;
 use serde::{Deserialize, Serialize};
 

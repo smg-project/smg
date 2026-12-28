@@ -1,0 +1,27 @@
+shows: On the native generate route, streamed and not, a routing key read from the body's rid keeps every request of one rid on one worker, and a new rid each time takes the workers in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send:
+      as: plain
+      count: 4
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello, sampling_params: { max_new_tokens: 4 } }
+  - send:
+      as: streamed
+      count: 4
+      path: /generate
+      body: { model: mock-model, rid: talk-2, text: hello, sampling_params: { max_new_tokens: 4 }, stream: true }
+  - send:
+      as: new-rid
+      count: 4
+      path: /generate
+      body: { model: mock-model, rid: "talk-new-${n}", text: hello, sampling_params: { max_new_tokens: 4 } }
+
+expect:
+  - answers: { of: plain, status: 200, one_worker: true }
+  - answers: { of: streamed, status: 200, one_worker: true }
+  - answers: { of: new-rid, status: 200, worker: { a: 2, b: 2 }, in_turn: true }

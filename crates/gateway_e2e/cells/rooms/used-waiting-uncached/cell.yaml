@@ -1,0 +1,23 @@
+shows: A has-room rule on queued uncached tokens passes over the worker whose shorter queue holds 5000 of them.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # a queues fewer requests but more tokens to prefill. A queue stated by
+  # its depth alone gives no count of its tokens, so each states both.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_waiting_uncached_tokens: 5000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 3, num_waiting_uncached_tokens: 1000 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 1 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 3 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 6 }
+  - received: { a: 0, b: 6 }

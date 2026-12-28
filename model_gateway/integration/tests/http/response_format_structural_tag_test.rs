@@ -1,6 +1,3 @@
-//! A `structural_tag` response format through the HTTP router: the gateway
-//! accepts it and the worker receives the object as the client sent it.
-
 use axum::{
     body::Body,
     http::{header::CONTENT_TYPE, Request, StatusCode},
@@ -14,10 +11,6 @@ use tower::ServiceExt;
 
 use crate::common;
 
-/// The request holds the sections of the answer it names to a schema and
-/// leaves the text around them free; the gateway judges nothing in the tag
-/// (the engine's grammar compiler does), so the worker's body carries it key
-/// for key, in the order the client wrote them, `type` first.
 #[tokio::test]
 async fn a_structural_tag_response_format_reaches_the_worker_as_sent() {
     let recorder = RequestRecorder::new();
@@ -59,7 +52,6 @@ async fn a_structural_tag_response_format_reaches_the_worker_as_sent() {
 
     let body = recorder.only_body();
     assert_eq!(body["response_format"], payload["response_format"]);
-    // the keys in the client's order: the text the worker reads is the client's
     assert_eq!(
         body["response_format"].to_string(),
         payload["response_format"].to_string()

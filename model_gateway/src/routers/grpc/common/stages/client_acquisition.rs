@@ -1,8 +1,3 @@
-//! Client acquisition: get gRPC clients from selected workers.
-//!
-//! Called once at ingress and again per retry attempt after worker
-//! re-selection.
-
 use std::sync::Arc;
 
 use axum::response::Response;
@@ -18,10 +13,8 @@ use crate::routers::{
     },
 };
 
-/// Acquire backend clients for the selected workers, with a dispatch-time
-/// overload re-check: one relaxed atomic read per already-chosen worker,
-/// closing the window between selection and dispatch in which a load report
-/// can flip the veto.
+/// Re-checks overload at dispatch, closing the window between selection and dispatch in which a
+/// load report can flip the veto.
 pub(crate) async fn acquire_clients(
     workers: &WorkerSelection,
     model_id: &str,
@@ -43,10 +36,7 @@ pub(crate) async fn acquire_clients(
             decode,
             ..
         } => {
-            // Every assigned worker, encode included: an encode worker is
-            // vetoed at selection through the same filter, so leaving it out
-            // of the re-check would be the one dispatch path that can send
-            // to a worker known to be over the ceiling.
+            // Encode workers are included: they are vetoed at selection by the same filter.
             if let Some(shed) =
                 overload::shed_if_worker_overloaded(prefill.as_ref(), model_id, shed)
                     .or_else(|| overload::shed_if_worker_overloaded(&**decode, model_id, shed))
@@ -76,7 +66,6 @@ pub(crate) async fn acquire_clients(
 async fn get_backend_client_from_worker(
     worker: &Arc<dyn Worker>,
 ) -> Result<BackendClient, Response> {
-    // Get cached client from worker (or create one if not cached yet)
     let client_arc = get_backend_client(worker.as_ref())
         .await
         .map_err(|e| {

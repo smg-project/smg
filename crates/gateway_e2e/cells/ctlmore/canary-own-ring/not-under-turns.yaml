@@ -1,0 +1,19 @@
+# As spec.yaml, but the canary also runs `turns` with no hash ring.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+  routing_key:
+    sources: [{ header: x-conv }]
+profiles:
+  turns:
+    filter: [healthy]
+    pick: round-robin
+  ring:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: turns
+    canary:
+      profile: ring
+      header: { name: x-canary, values: ["on"] }

@@ -1,0 +1,25 @@
+shows: Under consistent-hash weighed high enough over least-load, keys hashing to a busy worker still go to it instead of all falling to the idle worker.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 10, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 10 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  # Forty distinct keys spread across the ring: at weight 40 over 1, keys owned
+  # by `a` still land on `a`. At weight 1, all forty would land on `b`.
+  - send:
+      as: keys
+      count: 40
+      headers: { x-session-id: "key-${n}" }
+
+expect:
+  - answers:
+      of: keys
+      status: 200
+      worker: { a: { min: 5 }, b: { min: 5 } }

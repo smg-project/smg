@@ -1,14 +1,3 @@
-//! What a chat stream's text delta carrying logprobs allocates, pinned on the
-//! scripted engine seam against the plain delta, on the plain chat stream and
-//! under Symphony's table (the step writer's path): the logprobs add the engine
-//! message's own lists (prost grows them as it decodes) and one decode per
-//! token text, and the frame writer adds nothing of its own (the entries are
-//! written from the message's view), so the next change that builds an
-//! object per chunk, copies a byte list or collects the candidates into a
-//! list fails here rather than moving the mock bed's allocation count inside
-//! its noise. A separate executable, so it can declare the counting
-//! allocator the pin needs.
-
 #![expect(
     clippy::print_stderr,
     reason = "the counts a pin reads are printed for the Numbers table"
@@ -28,7 +17,6 @@ use smg::routers::grpc::{EngineScript, StreamBench};
 use smg_grpc_client::vllm_proto as proto;
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -56,23 +44,18 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The candidates per token the logprobs stream asks for and the chunks carry.
 const CANDIDATES: u32 = 5;
 
-/// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// The text of `tokens` one-character tokens.
 fn text(tokens: usize) -> String {
     "abcdefghij".chars().cycle().take(tokens).collect()
 }
 
-/// A chunk of the token `id`, with its logprobs (the sampled one and
-/// `CANDIDATES` ranked alternatives) or without, encoded as the engine sends it.
 fn chunk_bytes(id: u32, logprobs: bool) -> Vec<u8> {
     let value = |k: u32| -0.5 - f32::from(u8::try_from(k).unwrap_or(u8::MAX));
     let output_logprobs = logprobs.then(|| proto::OutputLogProbs {
@@ -97,13 +80,6 @@ fn chunk_bytes(id: u32, logprobs: bool) -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// The allocation calls one token's chunk adds to a stream, read as the
-/// slope between a 32-token and a 64-token run of the same stream (the
-/// stream's fixed costs cancel); each length is run once warm before the
-/// counted run. Both runs go through the chat stream that asks for logprobs
-/// (no tools, no reasoning split; under Symphony's table when `symphony`, the
-/// step writer's path), the plain one with chunks carrying none, so the
-/// difference is the logprobs' own cost.
 async fn per_token(bench: &StreamBench, logprobs: bool, symphony: bool) -> usize {
     let mut counts = [0usize; 2];
     for (slot, tokens) in [32usize, 64].into_iter().enumerate() {
@@ -131,12 +107,6 @@ async fn per_token(bench: &StreamBench, logprobs: bool, symphony: bool) -> usize
     counts[1].saturating_sub(counts[0]) / 32
 }
 
-/// A logprobs delta's allocation calls over the plain delta's are the engine
-/// message's lists (decoded by prost) and one decode per token text (the
-/// token and its candidates); the one-pass writer adds none of its own: no
-/// object per chunk, no byte-list copy, no candidates or entries list. The
-/// margin of one covers the larger frames' flush boundaries. Under `symphony`
-/// the stream runs under Symphony's table, the step writer's path.
 async fn a_logprobs_delta_adds_only_the_lists_and_the_decodes(symphony: bool) {
     let path = if symphony {
         "the chat stream under Symphony's table"
@@ -182,15 +152,11 @@ async fn a_logprobs_delta_adds_only_the_lists_and_the_decodes(symphony: bool) {
     );
 }
 
-/// The plain chat stream (no parser): the delta goes through the emission's
-/// content path.
 #[tokio::test]
 async fn a_logprobs_delta_adds_the_message_lists_and_one_decode_per_text_and_nothing_of_its_own() {
     a_logprobs_delta_adds_only_the_lists_and_the_decodes(false).await;
 }
 
-/// The same stream under Symphony's table: the delta goes through the step
-/// writer, whose first text event carries the logprobs from the view.
 #[tokio::test]
 async fn under_the_symphony_table_a_logprobs_delta_adds_the_same_and_nothing_of_its_own() {
     a_logprobs_delta_adds_only_the_lists_and_the_decodes(true).await;

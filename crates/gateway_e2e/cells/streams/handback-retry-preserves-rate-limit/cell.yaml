@@ -1,0 +1,180 @@
+shows: A held streamed chat handed back to a killed worker retries before response headers onto the healthy worker without double-charging a one-request rate limit and answers as an event stream.
+
+gateway:
+  # Cap retry buffering at 1 byte so the streamed path still takes the chat
+  # body after `live` enables per-model retries.
+  args:
+    - --trust-tenant-header
+    - --disable-circuit-breaker
+    - --max-buffered-request-bytes
+    - "1"
+
+workers:
+  - name: dead
+  - name: live
+  - name: other
+    joins: later
+    args: [--model, other-model]
+
+script:
+  # Re-register `live` with a per-model retry override (max_retries: 2) before
+  # warming the load limit so no mock-model membership changes happen mid-hold.
+  - leave: live
+  - send:
+      as: readd-live
+      path: /workers
+      body:
+        url: "${live}"
+        resilience:
+          max_retries: 2
+          initial_backoff_ms: 10
+          max_backoff_ms: 10
+          disable_circuit_breaker: true
+  - until:
+      metric:
+        name: smg_worker_health
+        labels: { worker: "${live}" }
+        is: 1
+  # Warm the load limit in another tenant and band so caller's 1-RPM budget
+  # and band 0 counts stay untouched.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk, x-smg-tenant-id: prime }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Fill both workers' load limit (running=1 each => use_ratio=1) while giving
+  # `live` a deeper queue (waiting=8) so least-load deterministically picks
+  # `dead` (1 running, the shorter estimated wait) over `live` (8 waiting) once
+  # `live`'s running count drops to 0.
+  - state_load: { worker: dead, load: { num_running_reqs: 1, num_waiting_reqs: 0 } }
+  - state_load: { worker: live, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: dead, running: 1, waiting: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  # Kill `dead` before sending `behind`: with default 60 s health probes it
+  # stays healthy with its last load report (1, 0) so attempt 0 fails before headers.
+  - kill: dead
+  - mark: start
+  - send:
+      as: behind
+      open: true
+      held: true
+      headers: { x-smg-tenant-id: caller }
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }], stream: true }
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 1
+  # Join a second model so the streamed path hands `behind` back once woken.
+  - join: other
+  # Drop `live`'s running count to 0 while keeping waiting=8: `dead` keeps its
+  # last running count of 1, so fleet running drops to 1/2, `behind` wakes on
+  # `dead`, hands back on model_ambiguous, fails before headers on `dead`, and
+  # retries onto `live` without re-charging.
+  - state_load: { worker: live, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+  - until:
+      metric:
+        name: smg_router_request_body_path_total
+        labels: { path: buffered, reason: model_ambiguous }
+        is: 1
+  - until:
+      metric:
+        name: smg_worker_retries_total
+        labels: { worker_type: regular, endpoint: chat }
+        is: 1
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 2
+  # Three dispatches to mock-model (`prime`, `behind` attempt 0 on `dead`,
+  # retry on `live`), at least one on `live`, and none on `other`.
+  - until:
+      metric:
+        name: smg_worker_requests_total
+        labels: { worker: "${live}" }
+        min: 1
+  - until:
+      metric:
+        name: smg_worker_requests_total
+        labels: { model: mock-model }
+        is: 3
+  - until:
+      metric:
+        name: smg_worker_requests_total
+        labels: { worker: "${other}" }
+        is: 0
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
+  # `dead` retains load.running=1; returning to 1/2 proves no dispatch credit leaked.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
+  # Three selections total: `prime`, `behind` attempt 0 (`dead`), retry (`live`).
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: default }
+        is: 3
+  # A second request from `caller` finds its 1-RPM budget already spent once.
+  - send:
+      as: second
+      headers: { x-smg-tenant-id: caller }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: second }], stream: true }
+
+expect:
+  - answers:
+      of: readd-live
+      status: 202
+  - answers:
+      of: prime
+      status: 200
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: second
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 60, max: 60, less_seconds_since: start }
+  - answers:
+      of: second
+      status: 429
+      headers:
+        retry-after: { min: 1 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, rate_limit: "0", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, rate_limit: "0", result: refused, amount: requests }
+      is: 1

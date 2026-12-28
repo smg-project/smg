@@ -1,8 +1,3 @@
-//! `GET /policy/explain/{request_id}` looks up a sampled decision on the production routes.
-//! A body ID wins if the gateway reads it. Otherwise the key is the response's `x-request-id`,
-//! which comes from the client or the gateway. For the pairs here, the first decision names
-//! prefill as the single target.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -47,8 +42,6 @@ fn sampled(config: &mut RouterConfig, sample: u32) {
     sampled_under(config, spec, sample);
 }
 
-/// Use default routing settings with these specs. Each thread samples every `sample`th decision
-/// with a request ID, or none at zero.
 fn sampled_under(config: &mut RouterConfig, mut spec: PolicySpec, sample: u32) {
     spec.generation = 1;
     spec.explain.sample = sample;
@@ -67,8 +60,7 @@ async fn gateway_with(
     gateway_over(2, sample, turned).await
 }
 
-/// `turned` must leave routing settings unchanged. Use zero mock workers with recording workers.
-/// `None` leaves Grand Central off unless the harness forces it on.
+/// A `sample` replaces the policy spec after `turned` runs, so `turned` must not set one.
 async fn gateway_over(
     mock_workers: usize,
     sample: Option<u32>,
@@ -82,7 +74,6 @@ async fn gateway_over(
         .worker_startup_check_interval_secs(1)
         .build_unchecked();
     config.health_check.disable_health_check = true;
-    // The cases read which worker served a request off its answer.
     config.debug_headers = true;
     turned(&mut config);
     if let Some(sample) = sample {
@@ -94,7 +85,6 @@ async fn gateway_over(
     AppTestContext::new_with_config(config, workers).await
 }
 
-/// Paths and headers, oldest first, including HTTP load polls that can arrive between requests.
 type Recorded = Arc<Mutex<Vec<(String, HeaderMap)>>>;
 
 async fn record(
@@ -102,14 +92,12 @@ async fn record(
     request: Request,
 ) -> (StatusCode, Json<Value>) {
     let (parts, body) = request.into_parts();
-    // Read to its end, so that a body the gateway streams is sent whole.
     let _body = axum::body::to_bytes(body, usize::MAX).await;
     let path = parts.uri.path().to_owned();
     recorded.lock().await.push((path, parts.headers));
     (status, Json(answer))
 }
 
-/// The worker returns the same status and JSON for every path.
 #[expect(
     clippy::disallowed_methods,
     clippy::expect_used,
@@ -160,7 +148,6 @@ fn holds_the_private_header(recorded: &[(String, HeaderMap)]) -> bool {
     recorded.iter().any(private)
 }
 
-/// Non-JSON responses yield `Value::Null`.
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
 async fn sent(app: &Router, request: Request) -> (StatusCode, HeaderMap, Value) {
     let response = app.clone().oneshot(request).await.expect("an answer");
@@ -325,7 +312,6 @@ async fn a_request_forwarded_unread_is_read_by_the_gateways_own_id() {
     gateway.shutdown().await;
 }
 
-/// Here the rerank body has no `rid`, so both requests rely on headers for placement.
 #[tokio::test]
 async fn a_rerank_and_a_transcription_request_are_read_by_the_gateways_own_id() {
     let gateway = gateway(Some(1)).await;
@@ -528,7 +514,6 @@ async fn a_pairs_workers_are_sent_no_header_of_the_private_name() {
     gateway.shutdown().await;
 }
 
-/// Retries reuse the headers. Lookup returns the latest kept decision for that ID.
 #[tokio::test]
 async fn a_retried_request_is_read_by_the_gateways_own_id() {
     let gateway = gateway_over(0, Some(1), |config| {
@@ -574,7 +559,6 @@ async fn a_retried_request_is_read_by_the_gateways_own_id() {
         assert_eq!(target, json!(serving), "{id}");
     }
 
-    // Round robin should exercise the failure path at least once.
     let (failed, served) = (failed.lock().await, served.lock().await);
     let sent_first = sent_to(&failed, "/generate").len();
     assert!(
@@ -741,8 +725,6 @@ async fn a_grpc_pairs_request_that_states_no_id_is_read_by_the_gateways_own_id()
     }
 }
 
-/// For any model, the first matching binding selects the prefill profile. Gold takes precedence
-/// regardless of prompt length. All three bindings share a decode profile.
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
 fn pairs_by_request() -> PolicySpec {
     let spec = json!({
@@ -798,7 +780,6 @@ async fn grpc_pair_app(model: &'static str, spec: PolicySpec, prefills: usize) -
 #[tokio::test]
 async fn a_pairs_decision_is_kept_under_the_binding_its_request_takes() {
     const MODEL: &str = "explain-pairs-by-request-model";
-    // Sixteen words of the mock tokenizer's vocabulary, and two of them.
     let long = ["Hello world test token"; 4].join(" ");
     let short = "Hello world";
 
@@ -932,7 +913,6 @@ async fn a_background_run_is_read_by_the_gateways_own_id() {
     assert_eq!(queued["status"], json!("queued"), "{queued}");
     let own = own_id(&headers);
 
-    // Allow ten seconds of polling delays for the decision to appear.
     let mut read = sent(&app, explain(&own)).await;
     for _ in 0..500 {
         if read.0 == StatusCode::OK {
@@ -949,7 +929,6 @@ async fn a_background_run_is_read_by_the_gateways_own_id() {
     assert_eq!(targets[0]["url"], json!(sent_to), "{own}: {kept}");
 }
 
-/// With Grand Central forced on, the 404 reports disabled sampling for the `None` case.
 #[tokio::test]
 async fn an_id_that_finds_no_kept_decision_is_a_404_with_its_reason() {
     let off = if common::grand_central_forced() {

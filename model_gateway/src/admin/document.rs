@@ -1,8 +1,5 @@
-//! A typed document the control plane holds in force: the live revision
-//! behind one swap, read without a lock, replaced by one writer at a time
-//! as the next revision. The ETag is the SHA-256 of the document as JSON,
-//! quoted and strong, so a writer that read revision 3 writes against
-//! revision 3 and no other.
+//! A typed document held in force, read without a lock and replaced by one writer at a time; the
+//! ETag is the quoted SHA-256 of the document as JSON.
 
 use std::sync::Arc;
 
@@ -12,24 +9,17 @@ use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// The principal recorded on the document the start read from its file.
+/// The principal recorded on the revision the gateway builds at startup.
 pub const STARTUP_PRINCIPAL: &str = "startup";
 
-/// A revision of a document: the document and the record of its
-/// application.
+/// A revision of a document: the document and the record of its application.
 #[derive(Debug, Clone, Serialize)]
 pub struct Applied<T> {
-    /// The document in force at this revision.
     pub document: T,
     /// 1 for the document the start read, one more per application.
     pub revision: u64,
-    /// The quoted SHA-256 of `document` as JSON: the `ETag` of every answer
-    /// and the `If-Match` a write carries.
     pub etag: String,
-    /// When the revision was put in force.
     pub applied_at: DateTime<Utc>,
-    /// Who put the revision in force: a control-plane principal, or
-    /// [`STARTUP_PRINCIPAL`].
     pub principal: String,
 }
 
@@ -42,7 +32,8 @@ pub struct AdminDocument<T> {
 }
 
 impl<T: Serialize> AdminDocument<T> {
-    /// `document` as revision 1 under [`STARTUP_PRINCIPAL`].
+    /// A holder with `document` in force as revision 1 under [`STARTUP_PRINCIPAL`]; an error when
+    /// `document` does not serialize to JSON.
     pub fn from_startup(document: T) -> Result<Self, serde_json::Error> {
         let etag = etag(&document)?;
         Ok(Self {
@@ -62,8 +53,8 @@ impl<T: Serialize> AdminDocument<T> {
         self.live.load_full()
     }
 
-    /// The writer's turn, held until the guard drops: no other writer gets
-    /// between the read of the live revision and the swap.
+    /// The writer's turn, held until the guard drops: no other writer gets between the read of the
+    /// live revision and the swap.
     pub fn write(&self) -> Writer<'_, T> {
         Writer {
             holder: self,
@@ -84,8 +75,7 @@ impl<T: Serialize> Writer<'_, T> {
         self.holder.load()
     }
 
-    /// `document`, whose ETag the caller computed with [`etag`], in force as
-    /// the next revision under `principal`.
+    /// The caller computes `etag` with [`etag`].
     pub fn apply(&self, document: T, etag: String, principal: &str) -> Arc<Applied<T>> {
         let applied = Arc::new(Applied {
             document,

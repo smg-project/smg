@@ -1,11 +1,6 @@
-//! Regenerates `crates/tokenizer/src/native/unicode.rs`: the Unicode class
-//! tables the native pre-tokenizer matches with, taken from the regex engine
-//! `tokenizers` itself uses (Oniguruma, through `tokenizers::utils::SysRegex`),
-//! so the native scanner splits exactly where the Hugging Face pipeline does,
-//! at the Unicode version that engine ships.
-//!
-//! Run: `cargo test -p llm-tokenizer --test gen_unicode_tables -- --ignored --nocapture`
-//! and replace the file with the output between the BEGIN and END markers.
+//! Regenerates `src/native/unicode.rs`: run `cargo test -p llm-tokenizer --test gen_unicode_tables
+//! -- --ignored --nocapture` and replace the file with the output between the BEGIN and END
+//! markers.
 #![allow(clippy::expect_used, clippy::print_stdout)]
 
 use tokenizers::{
@@ -19,7 +14,6 @@ fn matches_whole(re: &SysRegex, text: &str) -> bool {
         .is_some_and(|(start, end)| start == 0 && end == text.len())
 }
 
-/// The code points `accepts` holds, as ranges.
 fn ranges_where(mut accepts: impl FnMut(char) -> bool) -> Vec<(u32, u32)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for code in 0u32..=0x10FFFF {
@@ -46,8 +40,6 @@ fn ranges_of(pattern: &str) -> Vec<(u32, u32)> {
     })
 }
 
-/// The code points the reference's `Punctuation` pre-tokenizer cuts on: the
-/// character stands alone between two letters.
 fn reference_punctuation() -> Vec<(u32, u32)> {
     let punctuation = Punctuation::new(SplitDelimiterBehavior::Isolated);
     ranges_where(|c| {
@@ -104,8 +96,6 @@ fn print_unicode_tables() {
         println!("];");
         println!();
     }
-    // Case folding of ASCII letters under `(?i:...)`: every char the engine
-    // accepts for each letter, beyond the letter's own two cases.
     println!("/// For each ASCII letter, the non-ASCII characters `(?i:...)` also accepts for it.");
     println!("pub(super) const FOLD_EXTRA: &[(u8, &[char])] = &[");
     for letter in b'a'..=b'z' {
@@ -123,9 +113,6 @@ fn print_unicode_tables() {
     println!("];");
     let apostrophe = ranges_of("(?i:')");
     assert_eq!(apostrophe, vec![(0x27, 0x27)], "apostrophe must not fold");
-    // `Digits` splits on `char::is_numeric`: the toolchain's numeric set,
-    // which is not the regex engine's `\p{N}` when their Unicode versions
-    // differ; the native stage takes the set from std.
     let numeric = ranges_where(char::is_numeric);
     println!();
     println!(
@@ -142,10 +129,6 @@ fn print_unicode_tables() {
         println!("    {},", items.join(", "));
     }
     println!("];");
-    // The reference's `Punctuation` pre-tokenizer cuts on its own set (ASCII
-    // punctuation, or the punctuation category of the Unicode tables it
-    // carries), which trails `\p{P}` of its regex engine: the native stage
-    // takes the set from the pre-tokenizer itself.
     let punctuation = reference_punctuation();
     println!();
     println!(

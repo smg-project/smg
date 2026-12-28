@@ -1,0 +1,24 @@
+# Best over the fewest requests in flight. A request carrying `x-pin: a`,
+# `b` or `c` is held to that worker by the context it alone is labelled
+# with: 65,536, 32,768 or 16,384 tokens.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536, max_model_len=32768, max_model_len=16384]
+profiles:
+  least:
+    filter: [healthy]
+    score: [least-requests]
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: least
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=32768]
+    profile: least
+  - match: { model: "*", header: { name: x-pin, values: [c] } }
+    labels: [max_model_len=16384]
+    profile: least
+  - match: { model: "*" }
+    profile: least

@@ -43,6 +43,7 @@ import ast
 import asyncio
 import dataclasses
 import glob
+import importlib
 import importlib.util
 import inspect
 import ipaddress
@@ -291,6 +292,7 @@ def default_kv_events_config(
         ranks=int(getattr(args, "data_parallel_size", None) or 1),
         unless=unless,
         exclude=exclude,
+        replay=True,
     )
 
 
@@ -312,16 +314,23 @@ def engine_handshake_ports(args: argparse.Namespace) -> tuple[int, ...]:
     return (int(port) if port else DEFAULT_DATA_PARALLEL_RPC_PORT,)
 
 
-def _zmq_publisher_config(endpoint: str) -> Any:
-    """vLLM's configuration of its ZMQ KV event publisher at ``endpoint``: the
-    typed form once ``vllm.config`` is importable, else as the launcher's
-    parser takes it."""
+def _zmq_publisher_config(endpoint: str, replay_endpoint: str | None = None) -> Any:
+    """vLLM's configuration of its ZMQ KV event publisher at ``endpoint`` and
+    optional replay ROUTER at ``replay_endpoint``: the typed form once
+    ``vllm.config`` is importable, else as the launcher's parser takes it."""
+    kwargs: dict[str, Any] = {
+        "enable_kv_cache_events": True,
+        "publisher": "zmq",
+        "endpoint": endpoint,
+    }
+    if replay_endpoint:
+        kwargs["replay_endpoint"] = replay_endpoint
     try:
         from vllm.config import KVEventsConfig
 
-        return KVEventsConfig(enable_kv_cache_events=True, publisher="zmq", endpoint=endpoint)
+        return KVEventsConfig(**kwargs)
     except ImportError:  # the launcher's parser hands the config over as JSON too
-        return {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": endpoint}
+        return kwargs
 
 
 def smg_media_options(
@@ -533,13 +542,16 @@ def _fill_frontend_defaults(ns: argparse.Namespace) -> None:
     """``run_headless`` reads a few frontend fields (``reasoning_parser_plugin``,
     ...) that only the ``vllm serve`` parser defines; a bare
     ``python -m vllm.entrypoints.grpc_server`` namespace gets their defaults."""
-    try:
-        from vllm.entrypoints.launchers.cli_args import FrontendArgs
+    try:  # vLLM 0.33+
+        from vllm.entrypoints.common.cli_args import FrontendArgs
     except ImportError:
-        try:  # older layout
-            from vllm.entrypoints.openai.cli_args import FrontendArgs
+        try:
+            from vllm.entrypoints.launchers.cli_args import FrontendArgs
         except ImportError:
-            return
+            try:  # older layout
+                from vllm.entrypoints.openai.cli_args import FrontendArgs
+            except ImportError:
+                return
     if not dataclasses.is_dataclass(FrontendArgs):
         return
     for field in dataclasses.fields(FrontendArgs):
@@ -1047,6 +1059,10 @@ def headless_namespace(
     """
     ns = argparse.Namespace(**vars(args))
     _fill_frontend_defaults(ns)
+    # vLLM 0.34+ `run_headless` reads this internal `vllm serve` argument;
+    # `None` (upstream's default) keeps the handshake with SMG's own server.
+    if not hasattr(ns, "headless_client_handshake_address"):
+        ns.headless_client_handshake_address = None
     ns.model_tag = None  # `args.model` already carries the positional
     ns.grpc = False
     ns.headless = True
@@ -1105,6 +1121,17 @@ _DP_RENDEZVOUS_OPTIONAL = (
     "_data_parallel_master_port_list",
     "_coord_store_port",
 )
+
+
+def _binding_takes(server_class: str, keyword: str) -> bool:
+    """Whether the installed ``smg.servicer`` binding's ``server_class``
+    constructor takes ``keyword``: a binding older than this package may not."""
+    constructor = getattr(importlib.import_module("smg.servicer"), server_class)
+    try:
+        inspect.signature(constructor).bind_partial(**{keyword: None})
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _needs_dp_rendezvous(vllm_config: Any) -> bool:
@@ -1374,7 +1401,11 @@ class VllmLauncher(RustLauncher):
         )
         extras: dict[str, Any] = {"media_processor": self.media, "smg_media_processor": smg_media}
         if self.multinode_launch is not None:
-            _, config = self.multinode_launch
+            ns, config = self.multinode_launch
+            # Only these ranks inherit this process's environment. A binding
+            # that does not take the count predates the cap it bounds.
+            if _binding_takes(self.server_class, "data_parallel_size_local"):
+                extras["data_parallel_size_local"] = ns.data_parallel_size_local
             if _needs_dp_rendezvous(config):
                 extras["parallel_config"] = _dp_rendezvous_config(config)
         return extras

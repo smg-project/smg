@@ -1,0 +1,35 @@
+shows: On the Messages route, streamed and not, a request that no binding takes is refused with 501, the code no_policy_plan_for_model in its header and no retry hint, and reaches no worker.
+
+workers:
+  - name: a
+
+script:
+  - send:
+      as: plain
+      count: 2
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }] }
+  - send:
+      as: streamed
+      count: 2
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+
+expect:
+  # The code is read from its header, which the gateway sets on every
+  # route; the cell does not read the body's shape.
+  - answers:
+      of: plain
+      status: 501
+      headers:
+        x-smg-error-code: "no_policy_plan_for_model"
+        content-type: "application/json"
+        retry-after: { present: false }
+  - answers:
+      of: streamed
+      status: 501
+      headers:
+        x-smg-error-code: "no_policy_plan_for_model"
+        content-type: "application/json"
+        retry-after: { present: false }
+  - received: { a: 0 }

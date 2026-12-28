@@ -7,14 +7,23 @@ Source: Migrated from e2e_grpc/features/test_enable_thinking.py
 
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
+from infra.constants import is_trtllm, trtllm_runs_engines_own_servicer
 
 logger = logging.getLogger(__name__)
 
 # API key is not validated by the gateway, but required for OpenAI-compatible headers
 API_KEY = "not-used"
+
+# TRT-LLM's own gRPC server names no grammar start, so the gateway holds a forced reply to its
+# JSON schema alone, which that engine applies before the model can think.
+needs_a_grammar_start = pytest.mark.skipif(
+    is_trtllm() and trtllm_runs_engines_own_servicer(),
+    reason="TRT-LLM's own gRPC server names no constrained_decoding_start",
+)
 
 
 # =============================================================================
@@ -115,3 +124,75 @@ class TestEnableThinking:
             "The reasoning content should not be included in the stream response"
         )
         assert has_content, "The stream response does not contain normal content"
+
+    # Qwen3's chat template leaves `<think>` to the model. On a worker that applies the grammar
+    # from the first token, the grammar must write `<think>`, or the thought comes back in content.
+
+    @needs_a_grammar_start
+    def test_json_schema_answer_with_reasoning(self, model, api_client):
+        """Test json_schema with enable_thinking=True: thought in reasoning, JSON in content."""
+
+        response = api_client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "user", "content": "Which city is the capital of France? Answer in JSON."}
+            ],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "capital",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}, "country": {"type": "string"}},
+                        "required": ["city", "country"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            temperature=0,
+            max_tokens=4096,
+            extra_body={
+                "separate_reasoning": True,
+                "chat_template_kwargs": {"enable_thinking": True},
+            },
+        )
+
+        message = response.choices[0].message
+        assert message.reasoning_content, "The thought should be in reasoning_content"
+        assert set(json.loads(message.content)) == {"city", "country"}
+
+    @needs_a_grammar_start
+    def test_required_tool_call_with_reasoning(self, model, api_client):
+        """Test tool_choice="required" with enable_thinking=True: the thought is reasoning."""
+
+        response = api_client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "What is the weather like in Paris?"}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get the current weather in a city",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"],
+                        },
+                    },
+                }
+            ],
+            tool_choice="required",
+            temperature=0,
+            max_tokens=4096,
+            extra_body={
+                "separate_reasoning": True,
+                "chat_template_kwargs": {"enable_thinking": True},
+            },
+        )
+
+        message = response.choices[0].message
+        assert message.reasoning_content, "The thought should be in reasoning_content"
+        assert "</think>" not in (message.content or ""), message.content
+        assert message.tool_calls, "No tool_calls in the response"

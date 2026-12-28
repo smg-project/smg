@@ -1,10 +1,6 @@
-//! The merge of compiled status into the status an object already has.
-//!
-//! A condition that did not change keeps its `lastTransitionTime`, so a
-//! recompile that finds nothing new writes nothing. Route and pool parent
-//! entries owned by other controllers—and, when scoped to a single target
-//! Gateway (`--gateway-name`), entries owned by other SMG instances sharing
-//! the same `controllerName` for different Gateways—are kept as they are.
+//! An unchanged condition keeps its `lastTransitionTime`. Parent entries owned by other
+//! controllers are kept as they are, and so, while this instance is scoped to one Gateway (or,
+//! for policy ancestors, a watched namespace), are those for Gateways outside that scope.
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 
@@ -18,12 +14,11 @@ use crate::{
     ObjectKey,
 };
 
-/// Maximum parent status entries allowed on an `InferencePool` status
-/// (Gateway API CRD `maxItems: 32`).
+/// Gateway API CRD `maxItems: 32`.
 const MAX_POOL_STATUS_PARENTS: usize = 32;
 
-/// The desired conditions, each keeping the transition time of the
-/// existing condition of its type when its status did not change.
+/// The desired conditions, each keeping the transition time of the existing condition of its type
+/// when its status did not change.
 pub fn merge_conditions(existing: &[Condition], desired: &[Condition]) -> Vec<Condition> {
     desired
         .iter()
@@ -61,9 +56,8 @@ pub fn gateway_class_status(
     let old = current
         .and_then(|c| c.conditions.as_deref())
         .unwrap_or_default();
-    // Like `addresses` on a Gateway, an empty desired list does not claim
-    // the field: the merge patch omits it, so replacing what the class
-    // reports with nothing would re-patch forever.
+    // An empty desired list does not claim the field: the merge patch omits it, so replacing what
+    // the class reports with nothing would re-patch forever.
     let supported_features = if desired.supported_features.is_empty() {
         current
             .map(|c| c.supported_features.clone())
@@ -81,19 +75,8 @@ pub fn gateway_class_status(
     (current != Some(&merged)).then_some(merged)
 }
 
-/// The status to write to a Gateway, or `None` when it already has it.
-///
-/// `status.addresses` is managed only while the controller is configured
-/// with addresses (`CompilerConfig::gateway_addresses`): `desired.addresses`
-/// then carries them, and they replace whatever the Gateway reports. With
-/// none configured, `desired.addresses` is `None` and the addresses the
-/// Gateway already reports are kept, on purpose: a controller with no
-/// addresses to report does not claim the field, so addresses written by
-/// anyone else are left alone, and the merge patch (which omits a `None`
-/// field rather than sending `null`) does not re-patch forever against
-/// them. The cost is that addresses this controller reported under an
-/// earlier configuration stay until removed by hand, e.g. with
-/// `kubectl patch --subresource=status`.
+/// With no configured addresses, existing `status.addresses` are kept: the merge patch omits
+/// `None`, so clearing them would re-patch forever.
 pub fn gateway_status(
     current: Option<&GatewayStatus>,
     desired: &GatewayStatus,
@@ -117,7 +100,6 @@ pub fn gateway_status(
             .listeners
             .as_deref()
             .map(|d| merge_listeners(old_listeners, d)),
-        // The gateway attaches no ListenerSets; it leaves the count as found.
         attached_listener_sets: desired
             .attached_listener_sets
             .or_else(|| current.and_then(|c| c.attached_listener_sets)),
@@ -148,11 +130,8 @@ fn pool_parent_gateway(
     )
 }
 
-/// Update owned entries in `old` in place while keeping every unowned entry
-/// (from other controllers or other SMG instances serving different Gateways)
-/// untouched in its existing position. Returns `None` when the resulting list
-/// equals `old`, preventing multi-controller / multi-instance status patch
-/// ping-pong.
+/// Unowned entries keep their position; the list is `None` when it equals `old`, so writers
+/// sharing the status do not ping-pong patches.
 fn merge_parent_statuses<T, K>(
     old: &[T],
     desired: &[T],
@@ -215,11 +194,8 @@ where
     (updated, overflowed)
 }
 
-/// The status to write to an HTTPRoute: entries owned by other controllers
-/// (and, when `target_gateway` is `Some`, entries written by other SMG
-/// instances sharing `controller` for different Gateways) are kept in place,
-/// with owned `desired` entries updated in place or appended. `None` when
-/// nothing changed.
+/// The HTTPRoute status with owned `desired` parent entries merged in and others kept in place, or
+/// `None` when it would not change.
 pub fn http_route_status(
     current: Option<&HTTPRouteStatus>,
     controller: &str,
@@ -249,11 +225,8 @@ pub fn http_route_status(
     .map(|parents| HTTPRouteStatus { parents })
 }
 
-/// The status to write to an InferencePool: entries owned by other controllers
-/// (and, when `target_gateway` is `Some`, entries written by other SMG
-/// instances sharing `controller` for different Gateways) are kept in place,
-/// with owned `desired` entries updated in place or appended, capped at 32
-/// entries. `None` when nothing changed.
+/// The InferencePool status with owned `desired` parent entries merged in and others kept in place,
+/// or `None` when it would not change.
 pub fn inference_pool_status(
     current: Option<&InferencePoolStatus>,
     controller: &str,
@@ -292,20 +265,12 @@ pub fn inference_pool_status(
 pub struct PolicyStatusMerge {
     /// Updated `PolicyStatus` to patch, or `None` when nothing changed.
     pub status: Option<PolicyStatus>,
-    /// Owned ancestor references that could not fit within the Gateway API
-    /// 16-entry `PolicyStatus.ancestors` limit (for example, because other
-    /// controllers already occupy all 16 slots).
+    /// Owned ancestors that could not fit within the Gateway API 16-entry `PolicyStatus.ancestors`
+    /// limit.
     pub overflowed_ancestors: Vec<ParentReference>,
 }
 
 /// Merge desired `BackendTLSPolicy` ancestor statuses with existing entries.
-///
-/// Ancestor entries owned by other controllers—and entries for Gateways outside
-/// this controller's ownership scope (`target_gateway`, or `watch_namespace`
-/// when namespace-scoped without an explicit Gateway target)—are kept in place.
-/// Any owned entry that does not fit within the 16-ancestor API limit is
-/// returned in [`PolicyStatusMerge::overflowed_ancestors`] so reconciliation
-/// can surface the overflow instead of dropping it silently.
 pub fn backend_tls_policy_status(
     current: Option<&PolicyStatus>,
     controller: &str,
@@ -502,7 +467,6 @@ mod tests {
             None
         );
 
-        // A route no longer attached loses only this controller's entries.
         let cleared = http_route_status(Some(&written), ours, "ml", None, &[]).unwrap();
         assert_eq!(cleared.parents.len(), 1);
         assert_eq!(http_route_status(None, ours, "ml", None, &[]), None);
@@ -551,13 +515,11 @@ mod tests {
         };
         assert_eq!(gateway_status(Some(&current), &desired_none), None);
 
-        // When another field changes, existing addresses remain intact.
         let mut desired_changed = desired_none;
         desired_changed.conditions = Some(vec![cond("Accepted", "False", "Invalid", 50)]);
         let written = gateway_status(Some(&current), &desired_changed).unwrap();
         assert_eq!(written.addresses, Some(vec![addr]));
 
-        // Explicit desired addresses replace existing addresses.
         let replacement = GatewayStatusAddress {
             type_: Some("IPAddress".to_owned()),
             value: "10.0.0.9".to_owned(),
@@ -577,7 +539,6 @@ mod tests {
         let ours = "smg.ai/gateway-controller";
         let theirs = "example.net/other";
 
-        // HTTPRoute with `[ours, theirs]` order: unchanged -> None, changed -> updated in place.
         let route_current = HTTPRouteStatus {
             parents: vec![
                 route_parent(ours, "gw", vec![cond("Accepted", "True", "Accepted", 5)]),
@@ -628,7 +589,6 @@ mod tests {
             None
         );
 
-        // InferencePool with `[ours, theirs]` order: unchanged -> None, changed -> updated in place.
         let pool_entry =
             |controller: &str, gateway: &str, status: &str, ts: i64| InferencePoolParentStatus {
                 parent_ref: InferencePoolParentReference {
@@ -676,7 +636,6 @@ mod tests {
             None
         );
 
-        // BackendTLSPolicy with `[ours, theirs]` order: unchanged -> None, changed -> updated in place.
         let policy_entry =
             |controller: &str, gateway: &str, status: &str, ts: i64| PolicyAncestorStatus {
                 ancestor_ref: ParentReference {
@@ -757,7 +716,6 @@ mod tests {
                 ),
             ],
         };
-        // Instance A sees only gw-a: unchanged -> None, updated -> gw-b untouched.
         assert_eq!(
             http_route_status(
                 Some(&route_current),
@@ -790,7 +748,6 @@ mod tests {
         assert_eq!(updated_a.parents[1].parent_ref.name, "gw-b");
         assert_eq!(updated_a.parents[1].conditions[0].status, "True");
 
-        // Route owned only by gw-b: instance A with empty desired writes nothing.
         let only_b = HTTPRouteStatus {
             parents: vec![route_parent(
                 controller,
@@ -803,7 +760,6 @@ mod tests {
             None
         );
 
-        // InferencePool entries follow the same per-Gateway ownership boundary.
         let pool_entry = |gw: &str, status: &str, ts: i64| InferencePoolParentStatus {
             parent_ref: InferencePoolParentReference {
                 name: gw.to_owned(),
@@ -834,7 +790,6 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].parent_ref.name, "gw-b");
 
-        // BackendTLSPolicy ancestors follow the same per-Gateway ownership boundary.
         let policy_entry = |gw: &str, status: &str, ts: i64| PolicyAncestorStatus {
             ancestor_ref: ParentReference {
                 name: gw.to_owned(),
@@ -873,9 +828,6 @@ mod tests {
         assert_eq!(policy_cleared_a.ancestors.len(), 1);
         assert_eq!(policy_cleared_a.ancestors[0].ancestor_ref.name, "gw-b");
 
-        // Namespace-scoped controller (`watch_namespace = Some("ml")`, no target
-        // Gateway) preserves cross-namespace ancestors written by a cluster-scoped
-        // instance sharing `controller` while still cleaning up stale `ml/*` entries.
         let cross_ns_entry = |ns: &str, gw: &str| PolicyAncestorStatus {
             ancestor_ref: ParentReference {
                 namespace: Some(ns.to_owned()),
@@ -902,8 +854,6 @@ mod tests {
         );
         assert_eq!(ns_cleared.ancestors[0].ancestor_ref.name, "gw-edge");
 
-        // When 16 other-controller entries already occupy all PolicyStatus.ancestors
-        // slots, overflowed_ancestors surfaces our dropped ancestor without patch-looping.
         let full_other = PolicyStatus {
             ancestors: (0..MAX_POLICY_STATUS_ANCESTORS)
                 .map(|i| PolicyAncestorStatus {
@@ -943,8 +893,6 @@ mod tests {
                 conditions: vec![cond("Accepted", status, "Accepted", ts)],
             };
 
-        // Already at 32 entries owned by other controllers: appending our entry
-        // truncates back to the same 32 entries, returning None (no patch loop).
         let full_other = InferencePoolStatus {
             parents: Some(
                 (0..MAX_POOL_STATUS_PARENTS)
@@ -963,8 +911,6 @@ mod tests {
             None
         );
 
-        // 31 other entries + 2 desired ours -> capped at 32 total entries, and
-        // steady-state re-evaluation returns None.
         let thirty_one_other = InferencePoolStatus {
             parents: Some(
                 (0..MAX_POOL_STATUS_PARENTS - 1)

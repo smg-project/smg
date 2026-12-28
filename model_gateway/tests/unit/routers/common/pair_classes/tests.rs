@@ -27,7 +27,6 @@ fn prefill(url: &str, connector: Option<&str>) -> Arc<dyn Worker> {
     worker(url, WorkerType::Prefill, connector)
 }
 
-/// A worker on `runtime` that names no transport.
 fn on(url: &str, worker_type: WorkerType, runtime: RuntimeType) -> Arc<dyn Worker> {
     let builder = BasicWorkerBuilder::new(url)
         .model(ModelCard::new("m"))
@@ -38,7 +37,6 @@ fn on(url: &str, worker_type: WorkerType, runtime: RuntimeType) -> Arc<dyn Worke
     Arc::new(builder.build())
 }
 
-/// The pairs the classes make first, as (prefill place, decode place).
 fn first(classes: &PartnerClasses) -> Vec<(usize, usize)> {
     let (prefills, decodes) = (classes.prefills().len(), classes.decodes().len());
     (0..prefills)
@@ -51,8 +49,6 @@ fn decode(url: &str, connector: Option<&str>) -> Arc<dyn Worker> {
     worker(url, WorkerType::Decode, connector)
 }
 
-/// The pairs the classes say, as (prefill place, decode place), under
-/// a table the engine honours whole.
 fn classed(classes: &PartnerClasses) -> Vec<(usize, usize)> {
     assert_eq!(classes.table().validate(), Ok(()));
     let (prefills, decodes) = (classes.prefills().len(), classes.decodes().len());
@@ -62,8 +58,6 @@ fn classed(classes: &PartnerClasses) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The pairs the index says, as (prefill place, decode place) in the
-/// two pools.
 fn indexed(index: &PdPairIndex) -> Vec<(usize, usize)> {
     let place = |pool: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>| {
         pool.iter()
@@ -93,19 +87,9 @@ fn a_fleet_of_one_transport_is_one_class_a_side() {
     assert_eq!(classes.decodes(), [1, 1]);
     assert_eq!(classed(classes), indexed(&index));
     assert_eq!(classed(classes).len(), 4);
-    // One known runtime on every worker: every partner would go first,
-    // so none does.
     assert!(first(classes).is_empty());
 }
 
-/// On the wire that carries one runtime's request, a prefill of a known
-/// runtime is paired first with its partners on that runtime, ahead of
-/// its partners of no known runtime. A prefill of no known runtime has
-/// no first partner, and the other wire states none. The classic
-/// selection orders its candidates so (`placement.rs:2479-2502` on main
-/// `30f636706`). Under the mode that compares nothing of the handoff
-/// both prefills hold the decode pool itself as their list, and stand
-/// apart by their runtime alone.
 #[test]
 fn a_known_runtimes_partners_go_first_on_a_runtime_specific_wire() {
     let index = |wire: PdWire, mode: PdPairingMode| {
@@ -140,17 +124,12 @@ fn a_known_runtimes_partners_go_first_on_a_runtime_specific_wire() {
         assert_eq!(classes.first().within(&classes.table()), Ok(()));
         assert_eq!(first(classes), [(0, 1)], "{name}");
     }
-    // The wire that forwards one body to both sides tells no runtime
-    // apart: the same pairs, and none of them first.
     let plain = index(PdWire::Http, PdPairingMode::Lenient);
     assert_eq!(classed(plain.lent().1), indexed(&plain));
     assert_eq!(plain.lent().1.prefills(), [1, 1]);
     assert!(first(plain.lent().1).is_empty());
 }
 
-/// Two transports and a prefill that reports none: under the lenient
-/// mode that prefill pairs with both decodes, and each of the others
-/// with its own.
 #[test]
 fn the_classes_say_the_pairs_of_the_index() {
     let index = PdPairIndex::build(
@@ -173,9 +152,6 @@ fn the_classes_say_the_pairs_of_the_index() {
     assert_eq!(classed(classes), indexed(&index));
 }
 
-/// A worker the index pairs with nobody stands in its pool all the
-/// same, as class 0: a record of it is written, and the engine passes
-/// it over.
 #[test]
 fn a_worker_with_no_partner_is_class_zero_at_its_place() {
     let index = PdPairIndex::build(
@@ -209,8 +185,6 @@ fn a_worker_with_no_partner_is_class_zero_at_its_place() {
     assert_eq!(classed(classes), indexed(&index));
 }
 
-/// Under the mode that compares nothing every prefill shares the decode
-/// pool itself as its list: the pool is read as its own places.
 #[test]
 fn the_pool_itself_as_a_partner_list_pairs_every_decode() {
     let index = PdPairIndex::build(
@@ -241,7 +215,6 @@ fn two_empty_pools_have_no_class() {
     assert!(classed(classes).is_empty());
 }
 
-/// The classes are numbered once an index and kept with it.
 #[test]
 fn an_index_numbers_its_classes_once() {
     let index = PdPairIndex::build(

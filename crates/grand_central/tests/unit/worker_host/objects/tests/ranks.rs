@@ -1,10 +1,5 @@
-//! An engine's ranks, answered by the rows that stand at them.
-
 use super::*;
 
-/// An engine's ranks are answered by their rows, asked of its rank 0
-/// row. A rank no row holds is answered by none, a row above rank 0 is
-/// answered none, and a row that is its own engine has its one rank.
 #[test]
 fn an_engines_ranks_are_answered_by_their_rows() {
     let replica = Replica::new();
@@ -22,10 +17,6 @@ fn an_engines_ranks_are_answered_by_their_rows() {
     assert_eq!(objects.rank_row(alone, 1), None);
 }
 
-/// The rows of an engine's ranks are answered whole, asked of its rank 0
-/// row: its own and every other rank's. A row above rank 0 is answered
-/// none, a row that is its own engine itself alone, and a rank's row
-/// that left is in no answer.
 #[test]
 fn an_engines_rows_are_answered_whole_to_its_rank_0_row() {
     let replica = Replica::new();
@@ -42,9 +33,6 @@ fn an_engines_rows_are_answered_whole_to_its_rank_0_row() {
     assert!(objects.rank_rows(upper).is_empty());
 }
 
-/// An engine's address that ends in a slash is the address its ranks
-/// stand under, as its rows state it. A rank above 0 is answered by its
-/// row, and by none once that row left.
 #[test]
 fn an_engines_ranks_stand_under_an_address_that_ends_in_a_slash() {
     const SLASHED: &str = "http://e:8000/";
@@ -71,8 +59,6 @@ fn a_rank_row_that_leaves_is_answered_no_longer() {
     assert_eq!(replica.objects.rank_row(lower, 0), Some(lower));
 }
 
-/// A row stands at the rank its facts state and at no other, and at
-/// none once it left: what a late dispatch report is held against.
 #[test]
 fn a_row_stands_at_its_own_rank_until_it_leaves() {
     let replica = Replica::new();
@@ -89,8 +75,6 @@ fn a_row_stands_at_its_own_rank_until_it_leaves() {
     assert!(objects.lists_rank(lower, 0));
 }
 
-/// A row that states a rank beside a width of one stands at the rank it
-/// states. Its object holds no rank, so the answer is the row's own.
 #[test]
 fn a_row_of_width_one_stands_at_the_rank_it_states() {
     let replica = Replica::new();
@@ -103,9 +87,6 @@ fn a_row_of_width_one_stands_at_the_rank_it_states() {
     assert!(!replica.objects.lists_rank(row, 0), "its object's rank");
 }
 
-/// A rank's key that comes back as a new incarnation is another row, and
-/// the rank is answered by it. A row whose facts move to another rank is
-/// answered under its new rank alone.
 #[test]
 fn a_rank_row_laid_again_is_answered_by_its_new_row() {
     let replica = Replica::new();

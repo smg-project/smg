@@ -1,17 +1,6 @@
-//! One tokenizer for the names that load the same files
-//!
-//! The registry keys a tokenizer by name, so two model names whose
-//! tokenizers load from one directory each parsed it and each held its
-//! tables: tens of megabytes resident a name for a large vocabulary. The
-//! registration's loader asks here first: a load handed the same source,
-//! whose files read the same as those of a tokenizer still held, takes that
-//! tokenizer. Each name keeps its own registry entry and id, and its own
-//! cache wrapper around the shared tokenizer; a chat template file a name
-//! hands in is part of what was read, so names with different templates
-//! share nothing.
-//!
-//! Only weak references are kept: a tokenizer lives as long as an entry
-//! holds it and no longer.
+//! Sharing a tokenizer across names avoids parsing and storing a large vocabulary twice.
+//! Each name keeps its registry entry, ID and optional cache wrapper. Weak references let
+//! the tokenizer drop when its last owner releases it.
 
 use std::{
     fs,
@@ -26,38 +15,28 @@ use dashmap::DashMap;
 use llm_tokenizer::traits::Tokenizer;
 use tokio::sync::Mutex;
 
-/// The bytes one [`FilesRead`] hashes at most. A file longer than this
-/// enters by path, size and modification time alone: model weights sit
-/// beside the tokenizer files, which are far smaller (such a file rewritten
-/// in place under the same size and time reads the same). A tree whose
-/// other files sum to more is not read for sharing: the sum is taken from
-/// the sizes, before any file is opened.
+/// Limit total file bytes hashed. Larger files (often model weights) contribute only path,
+/// size and modification time, so a rewrite preserving all three can go undetected.
 const HASHED_BYTES: u64 = 64 * 1024 * 1024;
 
-/// A tree with more entries than this, files and directories at any depth,
-/// is not read for sharing.
+/// Count files and directories at every depth.
 const MAX_ENTRIES: usize = 256;
 
-/// What a load from files reads, as one hash: the source as the load was
-/// handed it, every file below the directory that holds the tokenizer (the
-/// source itself, or the directory beside a source file) by path, size,
-/// modification time and bytes, and the chat template file handed in, as one
-/// more file. A load reads files beside the one it is pointed at (the
-/// tokenizer's config, a template) and in a directory below, so the whole
-/// tree stands in; and it reads how its source is spelled, so two spellings
-/// of one directory are two sources.
+/// Hash the exact source spelling because it affects loading. Include the whole source
+/// directory (or the source file's parent tree) since the loader may read adjacent or nested
+/// files. Hash each file's path, size, modification time and bytes subject to [`HASHED_BYTES`].
+/// An explicit chat template counts as an extra file, so different template paths stay separate.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct FilesRead([u8; blake3::OUT_LEN]);
 
 impl FilesRead {
-    /// `None` where the load runs alone and reports its own error: a source
-    /// that is no path on this host (a hub id), a file or a directory that
-    /// cannot be read, a tree beyond [`MAX_ENTRIES`] or [`HASHED_BYTES`].
+    /// On `None` the loader runs independently and reports its own errors. This can happen for
+    /// nonlocal sources such as Hub IDs, read errors or trees over [`MAX_ENTRIES`].
+    /// Before opening files, skip sharing if their combined size exceeds [`HASHED_BYTES`],
+    /// excluding files individually over that limit.
     pub(super) fn of(source: &str, chat_template: Option<&str>) -> Option<Self> {
         let given = Path::new(source);
-        // A load reads beside the path it is pointed at, not beside what a
-        // link to a file resolves to: the directory part alone is resolved,
-        // once, so one read walks one place.
+        // Resolve the directory once. The loader looks beside a file symlink, not its target.
         let dir = if fs::metadata(given).ok()?.is_dir() {
             given
         } else {
@@ -117,8 +96,7 @@ impl FilesRead {
             let len = metadata.len();
             hasher.update(&len.to_le_bytes());
             if len <= HASHED_BYTES {
-                // No more than the size summed above, and no less: a file
-                // that shrank under the read is not what was summed.
+                // Read exactly the size counted above. Reject a short read if the file shrank.
                 let mut bytes = fs::File::open(path).ok()?.take(len);
                 hasher.update_reader(&mut bytes).ok()?;
                 if bytes.limit() != 0 {
@@ -130,19 +108,16 @@ impl FilesRead {
     }
 }
 
-/// The tokenizer last loaded for one [`FilesRead`]; the mutex is held
-/// through a load, so two loads of the same files are one.
+/// Hold the mutex through the load so concurrent callers can reuse the same tokenizer.
 type Slot = Arc<Mutex<Option<Weak<dyn Tokenizer>>>>;
 
-/// The tokenizers loaded from files and still held, by what was read.
 #[derive(Default)]
 pub(super) struct TokenizerShares {
     slots: DashMap<FilesRead, Slot>,
 }
 
-/// Share a tokenizer across registries with the same remote-code policy:
-/// `None` is a gateway started without remote code, whose loads read the
-/// files as the release did.
+/// Share across registries only within one remote-code policy. `None` selects the factory's
+/// `Readings::Released` rules for gateways started without remote code.
 pub(super) fn shares(trust_remote_code: Option<bool>) -> &'static TokenizerShares {
     static TRUSTED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
     static UNTRUSTED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
@@ -155,14 +130,9 @@ pub(super) fn shares(trust_remote_code: Option<bool>) -> &'static TokenizerShare
 }
 
 impl TokenizerShares {
-    /// The tokenizer of the files `read` names: the living tokenizer loaded
-    /// for the same files, else the one `load` makes.
-    ///
-    /// `read` runs before the load and again behind it: the tokenizer is
-    /// recorded only where both agree, so one loaded while its files were
-    /// rewritten is never handed to a later load. A `read` of `None` (see
-    /// [`FilesRead::of`]) loads alone and records nothing. Each `read` runs
-    /// on the blocking pool (see [`off_the_runtime`]).
+    /// Reuse a live tokenizer for the same [`FilesRead`] unless Python chat startup failed or
+    /// its renderer closed. On a miss, record a successful load only if both reads return the
+    /// same hash. A detected rewrite or `None` from either read prevents recording.
     pub(super) async fn load<R, F, Fut, E>(&self, read: R, load: F) -> Result<Arc<dyn Tokenizer>, E>
     where
         R: Fn() -> Option<FilesRead> + Send + Sync + 'static,
@@ -174,8 +144,7 @@ impl TokenizerShares {
             return load().await;
         };
 
-        // A key whose tokenizer is gone and that no load holds is forgotten:
-        // a rewritten file leaves its old key behind otherwise.
+        // Rewrites can leave stale keys. Remove a slot only after its tokenizer and loads are gone.
         self.slots.retain(|_, slot| {
             Arc::strong_count(slot) > 1
                 || slot.try_lock().map_or(true, |held| {
@@ -207,10 +176,8 @@ impl TokenizerShares {
     }
 }
 
-/// One `read` on the blocking pool: it walks a tree and hashes up to
-/// [`HASHED_BYTES`], tens of milliseconds a runtime worker would be held
-/// from the requests it serves. A read that did not end (it panicked, or
-/// the runtime is shutting down) is a read of `None`.
+/// Use the blocking pool because walking and hashing can stall requests for tens of milliseconds.
+/// A read that fails to finish due to panic or runtime shutdown counts as `None`.
 async fn off_the_runtime<R>(read: &Arc<R>) -> Option<FilesRead>
 where
     R: Fn() -> Option<FilesRead> + Send + Sync + 'static,

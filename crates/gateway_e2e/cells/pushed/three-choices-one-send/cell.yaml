@@ -1,0 +1,42 @@
+shows: A chat of three choices over a gRPC worker is one pick and one send, so the worker counts one request and the load limit one send, and nothing stays booked on the worker at its end.
+
+not_under:
+  - file: not-under-three-a-send.yaml
+    why: Counted three a send, as a send for each choice would read, the load limit reads 0.75.
+
+gateway:
+  # One runtime thread: no send lands inside a restate of the load limit and counts twice.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  # The realistic engine samples each choice: a canned worker answers one.
+  - name: a
+    wire: grpc
+    args: [--engine, realistic]
+
+script:
+  - send:
+      as: sampled
+      body: { model: mock-model, n: 3, max_tokens: 4, messages: [{ role: user, content: hello }] }
+  # The request has ended: the gateway books nothing on its worker.
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 0 }
+
+expect:
+  - answers: { of: sampled, status: 200, worker: { a: 1 }, attempts: 1 }
+  - received: { a: 1 }
+  # Three choices of four tokens each.
+  - metric:
+      name: smg_router_tokens_total
+      labels: { token_type: output }
+      is: 12
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 1
+  # One send of the four `a` may carry. No send with a body stays open over
+  # gRPC, so the profile keeps the send counted behind the request's end.
+  - metric:
+      name: smg_policy_admission_load_limit_use_ratio
+      labels: { admission: gate }
+      is: 0.25

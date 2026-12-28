@@ -1,6 +1,3 @@
-//! The rerank routes through the production server, the gateway and the HTTP
-//! router over a worker that answers in the Cohere-style `results` object of
-//! the OpenAI-compatible rerank servers, not in the gateway's native list.
 #![expect(clippy::unwrap_used, reason = "test failures should panic")]
 
 use std::sync::{Arc, Mutex};
@@ -27,8 +24,6 @@ use crate::common;
 
 const MODEL: &str = "rerank-model";
 
-/// What the worker answers and what it was asked: the path and the body of
-/// every request.
 #[derive(Clone)]
 struct UpstreamState {
     requests: Arc<Mutex<Vec<(String, Value)>>>,
@@ -75,8 +70,6 @@ async fn upstream(body: Value) -> Upstream {
     Upstream { url, state, task }
 }
 
-/// The production app over `upstream` as the one regular HTTP worker of
-/// [`MODEL`], dispatched through the gateway as a served deployment is.
 async fn app_for(upstream: &Upstream) -> Router {
     let ctx = create_test_app_context().await;
     ctx.worker_registry
@@ -105,9 +98,6 @@ fn request(path: &str, body: Value) -> Request {
         .unwrap()
 }
 
-/// The answer of a server that writes the Cohere-style object: `results` of
-/// `index` and `relevance_score`, sorted, no document echoed, the model and
-/// the usage beside them.
 fn results_object() -> Value {
     json!({
         "model": MODEL,

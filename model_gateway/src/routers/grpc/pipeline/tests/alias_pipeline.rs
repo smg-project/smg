@@ -1,5 +1,3 @@
-//! A request sent under a model alias reaches preparation as the canonical model.
-
 use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
 use openai_protocol::{
     generate::GenerateRequest, model_card::ModelCard, worker::HealthCheckConfig,
@@ -78,8 +76,6 @@ async fn pd_generate_alias_is_canonical_before_preparation() {
     assert_eq!(ctx.input.model_id, CANONICAL_MODEL);
     assert_eq!(ctx.generate_request_arc().model, CANONICAL_MODEL);
 
-    // Ingress up to worker selection: the canonical id must already be in
-    // place when selection runs.
     pipeline.stages.preparation.execute(&mut ctx).await.unwrap();
     pipeline
         .stages

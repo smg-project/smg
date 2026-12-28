@@ -1,9 +1,3 @@
-//! Oracle-specific schema migrations.
-//!
-//! Each migration is a function that generates Oracle DDL from [`SchemaConfig`],
-//! so it respects custom table/column names. PL/SQL exception handling ensures
-//! idempotency (safe to re-run if a previous attempt partially completed).
-
 use crate::{schema::SchemaConfig, versioning::Migration};
 
 const ORACLE_V1: Migration = Migration {
@@ -27,8 +21,6 @@ const ORACLE_V4: Migration = Migration {
     up: oracle_v4_up,
 };
 
-/// Core history-backend migrations required by the SQL response/conversation
-/// storage path during normal gateway startup.
 pub(crate) static ORACLE_HISTORY_MIGRATIONS: [Migration; 4] =
     [ORACLE_V1, ORACLE_V2, ORACLE_V3, ORACLE_V4];
 
@@ -46,9 +38,7 @@ fn oracle_v1_up(schema: &SchemaConfig) -> Vec<String> {
     )]
 }
 
-/// The nullable `tenant` column of responses, conversations and conversation
-/// items: the tenant a record is scoped to. Rows from before the column stay
-/// NULL and are served to every caller, as they were.
+/// Rows from before the column stay NULL and are served to every caller.
 fn oracle_v4_up(schema: &SchemaConfig) -> Vec<String> {
     [
         &schema.responses,
@@ -60,7 +50,6 @@ fn oracle_v4_up(schema: &SchemaConfig) -> Vec<String> {
     .map(|s| {
         let table = s.qualified_table(schema.owner.as_deref());
         let col = s.col("tenant");
-        // PL/SQL block: ORA-01430 = "column already exists" (idempotent)
         format!(
             "BEGIN EXECUTE IMMEDIATE 'ALTER TABLE {table} ADD ({col} VARCHAR2(255))'; \
                  EXCEPTION WHEN OTHERS THEN IF SQLCODE != -1430 THEN RAISE; END IF; END;"
@@ -71,8 +60,7 @@ fn oracle_v4_up(schema: &SchemaConfig) -> Vec<String> {
 
 fn oracle_v2_up(schema: &SchemaConfig) -> Vec<String> {
     let s = &schema.responses;
-    // Don't drop USER_ID if a configured column maps to that name
-    // or if it's defined as an extra column.
+    // Don't drop USER_ID if a configured column or an extra column maps to that name.
     if s.columns
         .values()
         .any(|v| v.eq_ignore_ascii_case("USER_ID"))
@@ -90,14 +78,10 @@ fn oracle_v2_up(schema: &SchemaConfig) -> Vec<String> {
     )]
 }
 
-/// Drop the four redundant columns (output, metadata, instructions, tool_calls)
-/// that are now fully covered by `raw_response`.
 fn oracle_v3_up(schema: &SchemaConfig) -> Vec<String> {
     let s = &schema.responses;
     let table = s.qualified_table(schema.owner.as_deref());
 
-    // Resolve each redundant field to its physical column name (uppercased for Oracle).
-    // Skip if another field maps to the same physical name or it's an extra column.
     // Drop one column per statement so a missing column doesn't block dropping others.
     let redundant = ["output", "metadata", "instructions", "tool_calls"];
 
@@ -114,7 +98,6 @@ fn oracle_v3_up(schema: &SchemaConfig) -> Vec<String> {
             if mapped_by_non_redundant_field || used_as_extra {
                 None
             } else {
-                // PL/SQL block: ORA-00904 = "invalid identifier" (column doesn't exist)
                 Some(format!(
                     "BEGIN EXECUTE IMMEDIATE 'ALTER TABLE {table} DROP ({col})'; \
                      EXCEPTION WHEN OTHERS THEN IF SQLCODE != -904 THEN RAISE; END IF; END;"
@@ -123,8 +106,6 @@ fn oracle_v3_up(schema: &SchemaConfig) -> Vec<String> {
         })
         .collect()
 }
-
-// ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "../tests/unit/oracle_migrations/tests.rs"]

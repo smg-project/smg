@@ -1,0 +1,22 @@
+# Cost is the tokens the gateway sent a worker that no report has ended.
+# Only a report sampled ten minutes after a send ends it, so every send
+# of the cell still counts. A request carrying `x-pin: a` is held to `a`
+# by the context it alone is labelled with: 65,536 tokens.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { sent.tokens: 1 }
+    pick: best
+    sent_report_delay_ms: 600000
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: default
+  - match: { model: "*" }
+    profile: default

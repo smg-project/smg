@@ -1,0 +1,15 @@
+# Two bindings, each asking a request field: a gold x-tier header, or a
+# prompt of 1000 tokens or more. No binding takes every request.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier]
+profiles:
+  listed:
+    pick: round-robin
+  long:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-tier, values: [gold] } }
+    profile: listed
+  - match: { model: "*", prompt_tokens: { min: 1000 } }
+    profile: long

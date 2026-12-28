@@ -378,7 +378,6 @@ jobs:
           fi
           pytest ${{ inputs.test_dirs }} \
             --ignore=e2e_test/benchmarks \
-            --ignore=e2e_test/bindings_go \
             ${{ inputs.test_filter }} \
             --reruns 2 --reruns-delay 5 \
             -s -vv

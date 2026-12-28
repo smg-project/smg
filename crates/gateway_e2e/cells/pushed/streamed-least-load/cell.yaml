@@ -1,0 +1,43 @@
+shows: Streamed answers follow the least load as whole ones do, and none reaches the gRPC worker stating a queue.
+
+workers:
+  - name: idle
+    wire: grpc
+  - name: busy
+    wire: grpc
+
+script:
+  # least-load gives a worker with no report its reporting peer's cost, a
+  # tie with `busy`: the burst waits for `idle`'s own report.
+  - until:
+      report_read: { worker: idle, running: 0, waiting: 0 }
+  - state_load: { worker: busy, load: { num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
+  - until:
+      report_read: { worker: busy, waiting: 5 }
+  - send:
+      as: burst
+      count: 10
+      body: { model: mock-model, max_tokens: 4, stream: true, messages: [{ role: user, content: hello }] }
+  # A stream that ends with an error event is counted with its `error_code`.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 10
+
+expect:
+  # Round robin would give each worker five.
+  - answers:
+      of: burst
+      status: 200
+      worker: { idle: 10 }
+      headers: { content-type: "text/event-stream; charset=utf-8" }
+  - received: { idle: 10, busy: 0 }
+  - metric:
+      name: smg_router_requests_total
+      labels: { streaming: "true" }
+      is: 10
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 10

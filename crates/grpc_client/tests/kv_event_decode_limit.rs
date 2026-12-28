@@ -1,7 +1,5 @@
-//! A KV event stream's message can be larger than tonic's default 4 MiB
-//! decode limit: a servicer's state snapshot chunk carries 2,048 blocks with
-//! their token ids, about 4.8 MB at 1,152-token blocks. The client must decode
-//! such a message instead of failing the stream at every reconnect.
+//! A servicer's state snapshot chunk carries 2,048 blocks with token ids, about 4.8 MB at
+//! 1,152-token blocks, above tonic's default 4 MiB decode limit; the client must decode it.
 
 use std::{
     pin::Pin,
@@ -17,15 +15,11 @@ use smg_grpc_client::{
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{transport::Server, Request, Response, Status};
 
-/// Blocks per snapshot chunk, as the servicer cuts them.
 const CHUNK_BLOCKS: usize = 2_048;
-/// A hybrid model's attention block, in tokens.
 const BLOCK_SIZE: usize = 1_152;
 
 type ServerStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
-/// One snapshot chunk: `CHUNK_BLOCKS` blocks of `BLOCK_SIZE` token ids each,
-/// the ids spread over a vocabulary so they encode as an engine's would.
 fn snapshot_chunk() -> common::KvEventBatch {
     let blocks = (0..CHUNK_BLOCKS)
         .map(|block| common::KvBlock {
@@ -55,11 +49,11 @@ fn snapshot_chunk() -> common::KvEventBatch {
             unknown_before: 0,
         }),
         load: None,
+        publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
-/// An engine whose KV event stream begins with one snapshot chunk; it notes
-/// every subscribe request it is sent.
 #[derive(Clone)]
 struct SnapshotEngine {
     chunk: Arc<common::KvEventBatch>,
@@ -207,12 +201,6 @@ async fn a_snapshot_chunk_over_the_default_decode_limit_is_decoded() {
     assert_eq!(stream.message().await.unwrap(), None);
 }
 
-/// The three subscribe methods differ in what they ask the servicer for.
-/// The plain one leaves the record field unset, for a caller that dedupes by
-/// sequence number alone; the second asks for the load records before the
-/// publisher's first batch, for a caller that skips `load_only` batches
-/// before any sequence check; the third asks for the records alone, from
-/// sequence 0, for a caller that keeps no KV index.
 #[tokio::test]
 async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -238,6 +226,10 @@ async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
         .subscribe_kv_events_with_load_records(5)
         .await
         .unwrap();
+    client
+        .subscribe_kv_events_with_load_records_at(5, 42)
+        .await
+        .unwrap();
     client.subscribe_load_records().await.unwrap();
     let requests = seen.lock().unwrap().clone();
     assert_eq!(
@@ -247,17 +239,93 @@ async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
                 start_sequence_number: 3,
                 load_records_before_first_batch: false,
                 loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: 0,
             },
             common::SubscribeKvEventsRequest {
                 start_sequence_number: 5,
                 load_records_before_first_batch: true,
                 loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: 0,
+            },
+            common::SubscribeKvEventsRequest {
+                start_sequence_number: 5,
+                load_records_before_first_batch: true,
+                loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: 42,
             },
             common::SubscribeKvEventsRequest {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only: true,
+                content_hashes_only: false,
+                publisher_incarnation: 0,
             },
         ]
+    );
+}
+
+#[test]
+fn flat_store_fields_and_content_hashes_only_wire_round_trip() {
+    let opt_in = common::SubscribeKvEventsRequest {
+        start_sequence_number: 9,
+        load_records_before_first_batch: true,
+        loads_only: false,
+        content_hashes_only: true,
+        publisher_incarnation: 0xdead_beef_cafe_babe,
+    };
+    let decoded_opt_in =
+        common::SubscribeKvEventsRequest::decode(opt_in.encode_to_vec().as_slice())
+            .expect("SubscribeKvEventsRequest decodes");
+    assert_eq!(decoded_opt_in, opt_in);
+    let empty_req =
+        common::SubscribeKvEventsRequest::decode(&[][..]).expect("empty request decodes");
+    assert!(!empty_req.content_hashes_only);
+    assert_eq!(empty_req.publisher_incarnation, 0);
+
+    let batch = common::KvEventBatch {
+        sequence_number: 11,
+        publisher_incarnation: 0x0123_4567_89ab_cdef,
+        ..Default::default()
+    };
+    assert_eq!(
+        common::KvEventBatch::decode(batch.encode_to_vec().as_slice())
+            .expect("KvEventBatch decodes"),
+        batch
+    );
+    assert_eq!(
+        common::KvEventBatch::decode(&[][..])
+            .expect("empty batch decodes")
+            .publisher_incarnation,
+        0
+    );
+
+    let hashes_only = common::KvBlocksStored {
+        block_hashes: vec![-1, i64::MIN],
+        ..Default::default()
+    };
+    let hashes_wire = hashes_only.encode_to_vec();
+    // Packed field 14: tag ((14 << 3) | 2 = 0x72) and 16-byte length.
+    assert_eq!(hashes_wire.len(), 1 + 1 + 16);
+    assert_eq!(&hashes_wire[..2], &[0x72, 0x10]);
+    assert_eq!(
+        common::KvBlocksStored::decode(hashes_wire.as_slice()).expect("group store decodes"),
+        hashes_only
+    );
+
+    let flat = common::KvBlocksStored {
+        block_hashes: vec![-1, i64::MIN, 42],
+        content_hashes: vec![0x0123_4567_89ab_cdef, u64::MAX, 0],
+        block_size: 16,
+        ..Default::default()
+    };
+    let flat_wire = flat.encode_to_vec();
+    // Tag, length, and 8 bytes per hash for packed fields 14 and 15; field 16 tag is 2 bytes.
+    assert_eq!(flat_wire.len(), (1 + 1 + 24) + (1 + 1 + 24) + (2 + 1));
+    assert_eq!(
+        common::KvBlocksStored::decode(flat_wire.as_slice()).expect("flat store decodes"),
+        flat
     );
 }

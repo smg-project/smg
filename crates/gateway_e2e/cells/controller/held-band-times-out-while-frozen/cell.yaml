@@ -1,0 +1,51 @@
+shows: With the controller frozen, a request of a held band waits on its gateway's own ticket and ends in 429 policy_hold_timeout with a Retry-After, and the woken controller lets the next request of that band pass.
+
+controller: { replicas: [lead] }
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+
+script:
+  # Bulk is band -100, which the queue holds: the controller lets it pass
+  # while the worker has room.
+  - send: { as: passed, headers: { x-smg-priority: bulk } }
+  - pause: lead
+  # 300 ms on the ticket. A freeze of a second or more can outlast the
+  # controller's lease: it then wakes with no lead, and its gateways dial again.
+  - send: { as: held, headers: { x-smg-priority: bulk } }
+  - resume: lead
+  - send: { as: woken, headers: { x-smg-priority: bulk } }
+
+expect:
+  - answers:
+      of: passed
+      status: 200
+  # The answer comes no sooner than the queue's 300 ms, and no worker is
+  # sent the request.
+  - answers:
+      of: held
+      status: 429
+      code: policy_hold_timeout
+      headers:
+        retry-after: { min: 1, max: 5 }
+      took_ms: { min: 300 }
+      attempts: 0
+  - answers:
+      of: woken
+      status: 200
+  - received: { a: 2 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "-100", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "-100", end: waited }
+      is: 1

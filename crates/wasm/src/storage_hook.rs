@@ -1,9 +1,3 @@
-//! WASM-based storage hook bridge.
-//!
-//! Wraps a compiled WASM component that exports the `storage-hook` world
-//! into a [`StorageHook`] implementation, allowing WASM guests to intercept
-//! storage operations with custom before/after logic.
-
 use std::{
     sync::mpsc::{self, RecvTimeoutError},
     thread,
@@ -29,15 +23,11 @@ use crate::storage_spec::{
     StorageHook as StorageHookBindings, StorageHookPre,
 };
 
-/// How often the hook's engine epoch advances: the unit a call's execution
-/// budget is counted in.
 const EPOCH_INTERVAL_MS: u64 = 100;
 
-/// Execution budget of one `before()`/`after()` call, counted from the moment
-/// its store is created, so instantiation is included.
+/// Counted from the moment the call's store is created, so instantiation is included.
 const CALL_BUDGET_MS: u64 = 5_000;
 
-/// WASI state for storage hook WASM execution.
 struct StorageHookWasiState {
     ctx: WasiCtx,
     table: ResourceTable,
@@ -56,40 +46,16 @@ impl WasiView for StorageHookWasiState {
 type StoreLimits = wasmtime::StoreLimits;
 
 /// A [`StorageHook`] backed by a WASM component.
-///
-/// Compiles the WASM component once at construction. Each `before()`/`after()`
-/// call instantiates the component in a fresh store, calls the export, and
-/// converts the result back to Rust types.
-///
-/// Every call has the same execution budget of `CALL_BUDGET_MS` (5 s, to
-/// within one epoch tick), measured from its own start: neither a slow call nor
-/// the number of calls in flight shortens it. A call still running when its
-/// budget is spent traps with an interrupt and fails with
-/// [`HookError::Internal`].
 pub struct WasmStorageHook {
     engine: Engine,
-    /// The component linked against the hook's imports, with the exports a
-    /// call uses resolved: built once in `new` and instantiated by every
-    /// call. `Err` holds why the component does not link; every call fails
-    /// with it.
+    /// `Err` holds why the component does not link; every call fails with it.
     linked: Result<StorageHookPre<StorageHookWasiState>, String>,
     _epoch_ticker: EpochTicker,
 }
 
 impl WasmStorageHook {
-    /// Compile a WASM component from bytes and prepare it for execution.
-    ///
-    /// The bytes must be a valid WASM component (not a core module).
-    /// Use `wasm-tools component new` to wrap a core module if needed.
-    ///
-    /// The component is linked here, once; a call instantiates the result.
-    /// A component that compiles but does not link (an import the hook does
-    /// not provide, a hook export it lacks) is still accepted: every call
-    /// fails with the reason.
-    ///
-    /// Also starts the thread that advances the engine's epoch every
-    /// `EPOCH_INTERVAL_MS` for as long as the hook lives; dropping the hook
-    /// stops it.
+    /// A component that compiles but does not link is still accepted: every call fails with the
+    /// reason.
     pub fn new(wasm_bytes: &[u8]) -> Result<Self, String> {
         let mut config = Config::new();
         config.wasm_component_model(true);
@@ -115,8 +81,6 @@ impl WasmStorageHook {
         })
     }
 
-    /// Create a fresh WASM store with default WASI context, memory limits and
-    /// the execution budget of one call.
     fn new_store(&self) -> Store<StorageHookWasiState> {
         let mut builder = WasiCtx::builder();
         let limits = StoreLimitsBuilder::new()
@@ -137,8 +101,6 @@ impl WasmStorageHook {
         store
     }
 
-    /// Instantiate the component in a fresh store for one call: the store's
-    /// epoch deadline is that call's execution budget.
     async fn instantiate(
         &self,
     ) -> Result<(Store<StorageHookWasiState>, StorageHookBindings), HookError> {
@@ -157,14 +119,10 @@ impl WasmStorageHook {
 
 #[cfg(test)]
 thread_local! {
-    /// How many components this thread has linked: a test reads it around
-    /// its own calls.
+    /// A test reads it around its own calls.
     static LINK_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Link `component` against the hook's imports and resolve the exports a call
-/// uses, so that a call only instantiates. The error is kept as text: the
-/// hook tells it at every call.
 fn link(
     linker: &Linker<StorageHookWasiState>,
     component: &Component,
@@ -178,23 +136,14 @@ fn link(
         .map_err(|e| e.to_string())
 }
 
-/// The epoch deadline, in ticks of `interval_ms`, that gives a store
-/// `budget_ms` of execution time.
-///
-/// A deadline counts from the engine's epoch at the moment it is set, and all
-/// the hook's stores share that epoch; counting the whole budget in ticks of a
-/// steady clock is what keeps each call's budget its own. Never less than one
-/// tick: a deadline of zero has already passed.
+/// All stores share the engine's epoch, so the whole budget is counted in ticks; never less than
+/// one tick, as a deadline of zero has already passed.
 fn deadline_ticks(budget_ms: u64, interval_ms: u64) -> u64 {
     (budget_ms / interval_ms).max(1)
 }
 
-/// Advances an engine's epoch every `EPOCH_INTERVAL_MS` until dropped.
-///
-/// A plain thread rather than a task: hook calls run guest code on the
-/// caller's async workers, and a guest that never yields holds its worker
-/// until the interrupt fires, so the clock behind that interrupt must not
-/// need a worker itself.
+/// A plain thread rather than a task: a guest that never yields holds its async worker until the
+/// interrupt fires, so the clock must not need a worker.
 struct EpochTicker {
     stop: mpsc::Sender<()>,
     thread: Option<thread::JoinHandle<()>>,
@@ -207,7 +156,6 @@ impl EpochTicker {
         let thread = thread::Builder::new()
             .name("smg-hook-epoch".to_string())
             .spawn(move || {
-                // Times out once per interval; anything else is the stop.
                 while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
                     engine.increment_epoch();
                 }
@@ -221,17 +169,14 @@ impl EpochTicker {
 
 impl Drop for EpochTicker {
     fn drop(&mut self) {
-        // The thread only ever waits in `recv_timeout`, which returns as soon
-        // as the stop arrives, so the join is immediate and no tick lands
-        // after the hook is gone.
+        // The thread only waits in `recv_timeout`, so the join is immediate and no tick lands after
+        // the hook is gone.
         let _ = self.stop.send(());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
-
-// ── Type conversions ─────────────────────────────────────────────────────
 
 fn to_wit_operation(op: StorageOperation) -> WitOperation {
     match op {
@@ -291,8 +236,6 @@ fn value_to_string(v: &Value) -> String {
         other => other.to_string(),
     }
 }
-
-// ── StorageHook implementation ───────────────────────────────────────────
 
 #[async_trait]
 impl StorageHook for WasmStorageHook {

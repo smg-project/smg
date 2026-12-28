@@ -1,6 +1,3 @@
-//! A restamp over a plan of the other shape, or a sampling baseline from another backend, is an
-//! error, not a silent stamp.
-
 use std::sync::Arc;
 
 use openai_protocol::chat::ChatCompletionRequest;
@@ -26,8 +23,6 @@ fn batch_plan() -> ExecutionPlan {
     }
 }
 
-/// A stamp/plan shape mismatch is a build-stage wiring bug; a warn-and-
-/// continue would re-dispatch the previous attempt's engine ids.
 #[test]
 fn id_stamp_shape_mismatch_is_an_error() {
     let batch_stamp = IdStamp::Batch(BatchIdStamp {
@@ -53,7 +48,6 @@ fn id_stamp_shape_mismatch_is_an_error() {
     );
 }
 
-/// A baseline captured from one backend flavor cannot restore another.
 #[test]
 fn sampling_baseline_backend_mismatch_is_an_error() {
     let baseline = SamplingBaseline::Vllm(vllm_proto::SamplingParams::default());

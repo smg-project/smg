@@ -1,11 +1,4 @@
-//! The request fields that partition an engine's prefix cache, on the gRPC
-//! wire. This module reads the fields and stamps them on the built requests.
-//! It also says which workers apply them.
-//!
-//! A salt can be a secret. No log line or error text here holds a value.
-//! They name the field.
-
-use std::time::Duration;
+//! A salt can be a secret: no log line or error text here holds a value, only the field name.
 
 use axum::response::Response;
 use openai_protocol::common::{CachePartition, GenerationRequest};
@@ -23,25 +16,18 @@ use crate::{
     },
 };
 
-/// The code of the 400 for a field that no worker of the model applies.
 pub(crate) const NOT_SUPPORTED_CODE: &str = "cache_partition_not_supported";
 
 const CACHE_SALT: &str = "cache_salt";
 const EXTRA_KEY: &str = "extra_key";
 
-/// The lines of that refusal, a model at a time under the refusal lines'
-/// own allowance.
 static REFUSAL_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     placement::REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
+    placement::REFUSAL_LOG_WINDOW,
     placement::REFUSAL_LOG_MODELS,
 );
 
-/// The request's partition as the gRPC wire forwards it. The salt and the
-/// extra key come from the same reader as on the HTTP path. The LoRA adapter
-/// is the one that the request builders forward. An empty value is unset.
-/// Call this after [`refuse_unforwarded`]: the reader reads a non-string value
-/// as unset.
+/// Call this after [`refuse_unforwarded`]: the reader reads a non-string value as unset.
 pub(crate) fn request_partition(request_type: &RequestType) -> CachePartition<'_> {
     let body = match request_type {
         RequestType::Chat(request) => request.cache_partition(),
@@ -60,10 +46,7 @@ pub(crate) fn request_partition(request_type: &RequestType) -> CachePartition<'_
     }
 }
 
-/// Refuse a field value that the gRPC wire cannot carry. One case is a value
-/// that is not a string. The other is a value on a request kind that does not
-/// forward the field. Without this check, the engine gets no value and the
-/// client gets no error.
+/// Without this check, the engine gets no value and the client gets no error.
 pub(crate) fn refuse_unforwarded(request_type: &RequestType) -> Result<(), Response> {
     let (body, forwarded): (&Map<String, Value>, bool) = match request_type {
         RequestType::Chat(request) => (&request.other, true),
@@ -109,9 +92,7 @@ pub(crate) fn stamp(plan: &mut ExecutionPlan, partition: CachePartition<'_>) {
     }
 }
 
-/// The partition fields a request carries. Each worker that runs the request
-/// must give all of them to its engine. An engine without a field shares its
-/// prefix cache across the values of that field.
+/// An engine without a field shares its prefix cache across the values of that field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CachePartitionDemand {
     cache_salt: bool,
@@ -127,12 +108,10 @@ impl CachePartitionDemand {
         }
     }
 
-    /// Whether the request carries a field.
     pub(crate) fn any(self) -> bool {
         self.cache_salt || self.extra_key
     }
 
-    /// Both the worker's label and its wire must support each field.
     pub(crate) fn met_by(self, worker: &dyn Worker) -> bool {
         if !self.any() {
             return true;
@@ -163,8 +142,6 @@ impl CachePartitionDemand {
         }
     }
 
-    /// The 400 for a request whose fields none of the model's `workers`
-    /// give to their engine. A 400 is terminal for the retry layer.
     pub(crate) fn refusal(self, model_id: &str, workers: &str) -> Response {
         let fields = self.fields();
         if let Some(admitted) = REFUSAL_LOG.admit(model_id) {

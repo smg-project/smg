@@ -1,10 +1,3 @@
-//! Stored responses and conversations are scoped to the tenant that created
-//! them: with tenant identity on, every route that addresses stored state by
-//! id answers another tenant's id as it answers an unknown one, and the owner
-//! is served as before. Through the real app (its middleware resolves the
-//! tenant from the trusted header) over an in-process scripted engine, with
-//! the in-memory history backend. Without tenant identity nothing changes.
-
 use std::sync::Arc;
 
 use axum::{
@@ -27,8 +20,6 @@ use crate::{common, scripted_worker};
 const MODEL: &str = "tenant-scope-model";
 const TENANT_HEADER: &str = "x-smg-tenant-id";
 
-/// The app over one scripted engine; `trust_tenant_header` switches tenant
-/// identity on. The engine's task is aborted when the handle drops.
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -77,7 +68,6 @@ async fn app(trust_tenant_header: bool) -> (Router, tokio::task::AbortHandle) {
     (app, engine.abort_handle())
 }
 
-/// One call as `tenant` (the trusted header; `None` sends no header).
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn call(
     app: &Router,
@@ -104,7 +94,6 @@ async fn call(
     (status, json)
 }
 
-/// A stored response, a conversation and one item, all created by `tenant`.
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
 async fn objects_of(app: &Router, tenant: Option<&str>) -> (String, String, String) {
     let (status, response) = call(
@@ -148,8 +137,7 @@ async fn objects_of(app: &Router, tenant: Option<&str>) -> (String, String, Stri
     (response_id, conversation_id, item_id)
 }
 
-/// Every route that addresses tenant a's objects by id, with the answer
-/// another caller must get: the one an unknown id gets on that route.
+/// Each expected answer is the one an unknown id gets on that route.
 fn cross_tenant_calls(
     response_id: &str,
     conversation_id: &str,
@@ -256,8 +244,6 @@ async fn another_tenant_cannot_read_continue_write_into_or_delete_stored_state()
     let (app, engine) = app(true).await;
     let (response_id, conversation_id, item_id) = objects_of(&app, Some("tenant-a")).await;
 
-    // Tenant b, and a caller without a tenant, get the unknown-id answer on
-    // every route, so an id tells them nothing and changes nothing.
     for caller in [Some("tenant-b"), None] {
         for (method, path, body, expected, code) in
             cross_tenant_calls(&response_id, &conversation_id, &item_id)
@@ -270,9 +256,6 @@ async fn another_tenant_cannot_read_continue_write_into_or_delete_stored_state()
             );
         }
     }
-    // Tenant b's own conversation cannot take a's item either: an
-    // `item_reference` to it is as unknown as a missing id, and an item
-    // arriving under a's item id is refused rather than served or overwritten.
     let (status, own) = call(
         &app,
         Method::POST,
@@ -317,7 +300,6 @@ async fn another_tenant_cannot_read_continue_write_into_or_delete_stored_state()
         "nothing of a's reached b's conversation: {listed}"
     );
 
-    // The refusal is the answer an unknown id gets.
     let (status, unknown) = call(
         &app,
         Method::GET,
@@ -337,7 +319,6 @@ async fn another_tenant_cannot_read_continue_write_into_or_delete_stored_state()
     .await;
     assert_eq!(refused["error"]["code"], unknown["error"]["code"]);
 
-    // Nothing changed for tenant a, whose own calls work as before.
     let a = Some("tenant-a");
     let (status, stored) = call(
         &app,
@@ -419,7 +400,6 @@ async fn another_tenant_cannot_read_continue_write_into_or_delete_stored_state()
 #[tokio::test]
 async fn without_tenant_identity_stored_state_is_shared_as_before() {
     let (app, engine) = app(false).await;
-    // The header is not trusted here: it is no identity, and nothing is scoped.
     let (response_id, conversation_id, item_id) = objects_of(&app, Some("tenant-a")).await;
     for caller in [Some("tenant-b"), None] {
         for (method, path) in [

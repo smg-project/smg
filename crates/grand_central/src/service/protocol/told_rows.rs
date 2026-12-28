@@ -1,9 +1,3 @@
-//! Standbys and gateway watchers share the decoding of worker snapshots, watch pages and
-//! membership events. See `followed_row` for the gateway's extra runtime and transport number.
-//! Refuse unrepresentable fields by path to avoid diverging from the leader. Reserved pairing
-//! fields and unknown HTTP versions have separate rules in [`told_row`].
-//! Tests live with the writer in `service::controller::workers::worker_wire`.
-
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -29,7 +23,6 @@ pub(crate) const fn refused(path: &'static str, why: &'static str) -> Refused {
     Refused { path, why }
 }
 
-/// Registrations and told rows must both fit `decoding` into one byte.
 pub(crate) fn demand_facts(
     block: &proto::DemandFacts,
     path: &'static str,
@@ -50,14 +43,12 @@ pub(crate) fn demand_facts(
         host_pipeline: *host_pipeline,
         window: *window,
         decoding,
-        // The worker's labels supply the other facts.
         ..DemandFacts::default()
     })
 }
 
-/// Registrations and told rows reject unknown forms at `handoff`. Treat connector and
-/// contract as opaque text bounded only by the row. Compare each whole and take empty
-/// as absent so the standby accepts the same text as the leader.
+/// Compare connector and contract each whole and take empty as absent so the standby accepts the
+/// same text as the leader.
 pub(crate) fn offer(
     block: &proto::EncodeOffer,
     handoff: &'static str,
@@ -116,9 +107,6 @@ fn overloaded(health: u32) -> bool {
 }
 
 /// Subtract the admission age in milliseconds from `now`, falling back to `now` on underflow.
-/// Accept the leader's URL, model, zone and label text without a second validation.
-/// The wire's `PairingDescriptor` carries only the bootstrap port. No controller call
-/// supplies the store's typed descriptor, so leave it at its default.
 pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRow, Refused> {
     use proto::reachability::Scope;
     let status = told_status(told.status).ok_or_else(|| unknown("row.status"))?;
@@ -226,7 +214,6 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
             .unwrap_or_default(),
         priority: told.priority,
         drain_settle_secs: told.drain_settle_secs,
-        // Unknown versions default to HTTP/1.1 on cleartext HTTP. HTTPS negotiates.
         http_version: match told.http_version() {
             proto::HttpVersion::Unspecified => HttpVersion::Unknown,
             proto::HttpVersion::Http11 => HttpVersion::Http11,
@@ -254,9 +241,6 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
     })
 }
 
-/// Unlike a standby, the watcher keeps the controller's [`WorkerFacts::wire_number`]
-/// (zero if absent) for requests restricted to a runtime and transport. The controller
-/// derives it when sending a row or deciding.
 #[cfg(feature = "follower")]
 pub(crate) fn followed_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRow, Refused> {
     let mut row = told_row(told, now)?;
@@ -264,7 +248,6 @@ pub(crate) fn followed_row(told: &proto::WorkerRow, now: Instant) -> Result<Work
     Ok(row)
 }
 
-/// Apply the [`followed_row`] rule to any row returned by [`told_change`].
 #[cfg(feature = "follower")]
 pub(crate) fn followed_change(
     told: &proto::WorkerEvent,
@@ -282,8 +265,7 @@ pub(crate) fn followed_change(
     Ok((epoch, change, row))
 }
 
-/// Return the epoch, change and any resulting row for [`crate::store::MemoryStore::follow`].
-/// A resize travels as a relabel. The store distinguishes them by their widths.
+/// A resize travels as a relabel; the store distinguishes them by their widths.
 pub(crate) fn told_change(
     told: &proto::WorkerEvent,
     now: Instant,

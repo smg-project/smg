@@ -1,9 +1,5 @@
-//! The controller binary checks its spec file once a second. Wait for a reply on
-//! the control listener and report the last answer on timeout if there was one.
-//!
-//! Apply calls, including dry runs, require leadership. Before taking the lead,
-//! the replica rejects registration without writing, so the membership tests retry.
-//! They disable health checks to make workers ready at registration.
+//! Apply calls, including dry runs, require leadership. Before the lead, registration is rejected
+//! without writing, so the membership tests retry.
 #![cfg(unix)]
 #![expect(
     clippy::expect_used,
@@ -79,7 +75,6 @@ impl Mount {
     }
 }
 
-/// Each replica has its own lease file and accepts caller identities on control.
 fn start(id: &str, lease: &TempDir, file: &Path) -> Replica {
     let flags = [
         OsStr::new("--identity-as-told"),
@@ -118,7 +113,6 @@ async fn a_probe_never_met_ends_its_wait_by_its_last_answer() {
     assert!(told.ends_with("Some(7)"), "{told}");
 }
 
-/// The initial generation defaults to 1 unless the file specifies one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_started_on_a_spec_file_answers_its_document() {
     let lease = tempfile::tempdir().expect("a directory");
@@ -148,7 +142,6 @@ async fn a_replica_started_on_a_spec_file_answers_its_document() {
     );
 }
 
-/// The stock controller gets tenants from client frames. All hosts support priority band matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_starts_on_a_document_that_matches_by_a_tenant_and_a_band() {
     const BY_CALLER: &str = "apiVersion: smg.policy/v1
@@ -178,7 +171,6 @@ bindings:
     assert!(applied.await, "{}", replica.log());
 }
 
-/// A changed spec at the current generation must produce one rejection count and one log event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_swapped_link_under_a_running_replica_is_the_next_generation() {
     let lease = tempfile::tempdir().expect("a directory");
@@ -220,8 +212,6 @@ async fn a_swapped_link_under_a_running_replica_is_the_next_generation() {
             "no line {line:?} in {metrics}"
         );
     }
-    // The controller's recorder alone publishes these families. In a gateway
-    // the store's engine publishes them instead.
     for family in ["smg_policy_spec_generation", "smg_policy_spec_apply_total"] {
         let head = format!("# TYPE {family} ");
         let heads = metrics.lines().filter(|line| line.starts_with(&head));
@@ -266,10 +256,12 @@ async fn a_dry_run_on_a_running_replica_answers_its_verdict_and_writes_nothing()
         "{issue:?}"
     );
 
-    let enforced = apply(&replica, ApplyMode::Enforce, RANDOM)
-        .await
-        .expect("an answer");
-    assert!(enforced.read_only && !enforced.accepted, "{enforced:?}");
+    for mode in [ApplyMode::Enforce, ApplyMode::Audit] {
+        let refused = apply(&replica, mode, RANDOM)
+            .await
+            .expect_err("write mode refused");
+        assert_eq!(refused.code(), Code::Unimplemented, "{refused:?}");
+    }
 
     let standing = read(&replica, 0).await.expect("the standing document");
     assert_eq!(
@@ -278,7 +270,6 @@ async fn a_dry_run_on_a_running_replica_answers_its_verdict_and_writes_nothing()
     );
 }
 
-/// A validation failure at startup must stop the controller before it serves requests.
 #[test]
 fn a_start_on_a_document_the_validator_refuses_exits_naming_the_field() {
     let mount =
@@ -321,7 +312,6 @@ fn a_start_on_a_document_the_validator_refuses_exits_naming_the_field() {
     );
 }
 
-/// The scrape reads store membership even when no load report has changed an overload verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() {
     use openai_protocol::worker::RuntimeType;
@@ -366,8 +356,7 @@ async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() 
     assert!(scrape.lines().any(|line| line == flips), "{scrape}");
 }
 
-/// Runtime matching must agree with the worker crate. A single pass counts both lists,
-/// so a scrape that counts the stray zone has seen both workers.
+/// Runtime matching must agree with the worker crate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_counts_a_listed_runtime_in_another_spelling_inside_its_list() {
     use openai_protocol::worker::RuntimeType;

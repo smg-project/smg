@@ -1,0 +1,9 @@
+kind: refused
+command: smg --print-policy-spec
+flags:
+  - --backend
+  - openai
+exit: 1
+contains:
+  - "mode = openai"
+  - "places its requests by no routing policy"

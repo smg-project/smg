@@ -1,10 +1,3 @@
-//! A spec's `plugins` block names loaded plugins registered with `StageRegistry::plugin`.
-//! Validation uses the stages advertised at load for the plugin's lifetime.
-//!
-//! Named plugins have no fallback stage. If the picker declines, its stream omits the pick
-//! stage or its thread is cold, `open` (the default) keeps the stock ranking by combined
-//! score. Under `closed` the request is shed in the plugin's name.
-
 use smg_grand_central::{
     document::{PolicySpec, SpecError},
     engine::{Decision, Engine, ShedReason, Target},
@@ -36,8 +29,6 @@ fn a_document_names_a_served_plugin_and_its_frame_asks_the_stage_of_its_place() 
     let runtime = runtime();
     let mut candidates = pool(4);
     candidates[3].health.healthy = false;
-    // The fixture favours the least loaded row as scorer and keeps healthy rows as filter.
-    // Asked only to pick, it leads with the lowest combined score, unlike the stock picker.
     let places = [
         ("scores", SCORE, r#""score":["scores"],"pick":"best""#, 103),
         (
@@ -148,7 +139,6 @@ fn a_place_the_load_heard_left_out_is_refused_at_the_check() {
             assert_eq!(served.frames(), 1, "the stage the hello listed is asked");
         }
     }
-    // Even a lifecycle-only plugin must serve the scorer stage to be named under `score`.
     let served = TestPlugin::serve();
     served.script(|s| s.implements = 0);
     let plugin = load(&runtime, &served, "hears-alone");
@@ -163,7 +153,6 @@ fn a_place_the_load_heard_left_out_is_refused_at_the_check() {
     );
 }
 
-/// If a later stream omits a bound stage, its thread applies `failure` without asking for it.
 #[test]
 fn a_later_stream_that_lists_fewer_stages_takes_the_failure_word() {
     let runtime = runtime();
@@ -203,7 +192,6 @@ fn a_later_stream_that_lists_fewer_stages_takes_the_failure_word() {
     );
 }
 
-/// Call `Plugin::warm` on each deciding thread. A cold decision waits for no connection.
 #[test]
 fn a_named_plugins_cold_thread_takes_the_failure_word_at_once() {
     let runtime = runtime();
@@ -244,7 +232,6 @@ fn a_named_plugins_cold_thread_takes_the_failure_word_at_once() {
     }
 }
 
-/// As with WebAssembly, the filter stage receives no lifecycle events.
 #[test]
 fn a_named_plugin_that_hears_the_lifecycle_is_refused_under_filter_alone() {
     let runtime = runtime();

@@ -1,17 +1,3 @@
-//! The special tokens `tokenizer_config.json` declares beyond `tokenizer.json`.
-//! `transformers` and the engines' tokenizers read the configuration's
-//! `added_tokens_decoder` on top of the file's added tokens, so a special
-//! token only the configuration names is a token of the model: it encodes to
-//! its id, its id decodes to its text, and the id is known to the gateway's
-//! bound. A token both files name is held once; one the model's table holds
-//! as a plain piece becomes an added token on the table's id; a declared id
-//! the pipeline cannot place, or an entry that does not read, leaves that
-//! token out with a warning and the rest load (the vocab.json + merges.txt
-//! path, where the configuration is the only source of the ids, refuses it
-//! instead). A token declared `special: false` that the file lacks stays
-//! text, and a special token declared past it is left out with a warning
-//! that names it.
-
 #![expect(clippy::expect_used, reason = "a test that stops on a broken setup")]
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,9 +9,6 @@ use llm_tokenizer::{
 use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
-/// A `tokenizer.json` whose model vocabulary holds `plain` as ordinary pieces
-/// and whose added tokens mark `special` as special tokens, in order after
-/// the vocabulary.
 fn tokenizer_json(plain: &[&str], special: &[&str]) -> String {
     let mut vocab = Map::new();
     for (id, piece) in ["hello", "Hi"].iter().chain(plain).enumerate() {
@@ -60,8 +43,6 @@ fn tokenizer_json(plain: &[&str], special: &[&str]) -> String {
     .to_string()
 }
 
-/// A `tokenizer_config.json` whose `added_tokens_decoder` declares `tokens`
-/// at the ids given.
 fn config(tokens: &[(u32, &str)]) -> Value {
     let mut decoder = Map::new();
     for (id, token) in tokens {
@@ -80,7 +61,6 @@ fn config(tokens: &[(u32, &str)]) -> Value {
     json!({"added_tokens_decoder": decoder})
 }
 
-/// The directory holding `tokenizer_json` and `config`, loaded.
 fn load(
     dir: &TempDir,
     tokenizer_json: &str,
@@ -93,11 +73,8 @@ fn load(
     HuggingFaceTokenizer::from_file(path.to_str().expect("a UTF-8 path"))
 }
 
-/// Two plain pieces (ids 0, 1), one special token in the file (id 2).
 const FILE_TOKENS: [&str; 1] = ["<|im_start|>"];
 
-/// The WARN events of the thread it is the default subscriber on, each as
-/// its fields in `name=value` form.
 struct Warnings(Arc<Mutex<Vec<Vec<String>>>>);
 
 impl tracing::Subscriber for Warnings {
@@ -110,7 +87,6 @@ impl tracing::Subscriber for Warnings {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        /// The fields of one event.
         struct Fields(Vec<String>);
         impl tracing::field::Visit for Fields {
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -131,7 +107,6 @@ impl tracing::Subscriber for Warnings {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// Runs `f` and returns its value with the warnings it logged.
 fn warnings_during<T>(f: impl FnOnce() -> T) -> (T, Vec<Vec<String>>) {
     let warnings = Arc::new(Mutex::new(Vec::new()));
     let guard = tracing::subscriber::set_default(Warnings(Arc::clone(&warnings)));
@@ -161,7 +136,6 @@ fn a_token_only_the_configuration_declares_is_a_token_of_the_model() {
         tokenizer.decode(&[3], false).expect("the id decodes"),
         "<|audio_start|>"
     );
-    // The model's table is unchanged; the count with the added tokens grew by the one token.
     assert_eq!(tokenizer.vocab_size(), 2);
     assert_eq!(tokenizer.tokenizers_pipeline().get_vocab_size(true), 4);
 }
@@ -190,8 +164,6 @@ fn a_token_both_files_declare_is_held_once_on_its_id() {
 #[test]
 fn a_declared_token_the_table_holds_as_a_piece_becomes_an_added_token() {
     let dir = TempDir::new().expect("a temp dir");
-    // The table holds the control as a plain piece (id 2) that the file's
-    // added tokens leave out, as a GPT-2 layout holds `<|endoftext|>`.
     let tokenizer = load(
         &dir,
         &tokenizer_json(&["<|endoftext|>"], &FILE_TOKENS),
@@ -202,7 +174,6 @@ fn a_declared_token_the_table_holds_as_a_piece_becomes_an_added_token() {
     let added = tokenizer.tokenizers_pipeline().get_added_vocabulary();
     assert_eq!(added.get_vocab().get("<|endoftext|>"), Some(&2));
     assert!(added.is_special_token("<|endoftext|>"));
-    // Matched whole and dropped by a skip-special decode, as a control is.
     assert_eq!(
         tokenizer
             .encode("<|endoftext|>", false)
@@ -215,8 +186,6 @@ fn a_declared_token_the_table_holds_as_a_piece_becomes_an_added_token() {
         tokenizer.decode(&[2], false).expect("the id decodes"),
         "<|endoftext|>"
     );
-    // The table keeps its three pieces, and the count with the added tokens
-    // counts the control once.
     assert_eq!(tokenizer.vocab_size(), 3);
     assert_eq!(tokenizer.tokenizers_pipeline().get_vocab_size(true), 4);
 }
@@ -224,7 +193,6 @@ fn a_declared_token_the_table_holds_as_a_piece_becomes_an_added_token() {
 #[test]
 fn a_declared_id_the_pipeline_cannot_place_leaves_that_token_out() {
     let dir = TempDir::new().expect("a temp dir");
-    // Id 0 is the table's `hello`, id 7 is past the next free id (3); id 3 fits.
     let tokenizer = load(
         &dir,
         &tokenizer_json(&[], &FILE_TOKENS),
@@ -241,8 +209,6 @@ fn a_declared_id_the_pipeline_cannot_place_leaves_that_token_out() {
     assert_eq!(tokenizer.token_to_id("<|audio_end|>"), Some(3));
     assert_eq!(tokenizer.token_to_id("<|pad|>"), None);
     assert_eq!(tokenizer.token_to_id("<|audio_start|>"), None);
-    // The left-out tokens are not in the pipeline's added vocabulary: text,
-    // as tokenizer.json alone reads them; the one that fits is.
     let added = tokenizer.tokenizers_pipeline().get_added_vocabulary();
     assert!(added.get_vocab().get("<|pad|>").is_none());
     assert!(added.get_vocab().get("<|audio_start|>").is_none());
@@ -273,10 +239,8 @@ fn a_content_declared_on_two_ids_is_held_on_the_first() {
 #[test]
 fn an_entry_without_text_takes_no_id() {
     let dir = TempDir::new().expect("a temp dir");
-    // The empty entry sits on the next free id (3), where a placement that
-    // counted it would queue it and the check after the add would find no
-    // token there. It is no token and takes no id, so `<|audio_end|>` on 4
-    // would land on 3: left out, and the load goes through.
+    // The empty entry sits on the next free id (3); it is no token and takes no id, so
+    // `<|audio_end|>` on 4 would land on 3 and is left out.
     let tokenizer = load(
         &dir,
         &tokenizer_json(&[], &FILE_TOKENS),
@@ -287,8 +251,6 @@ fn an_entry_without_text_takes_no_id() {
     assert_eq!(tokenizer.token_to_id("<|audio_end|>"), None);
     assert_eq!(tokenizer.tokenizers_pipeline().get_vocab_size(true), 3);
 
-    // The same without a content key, and with a null content: the reference
-    // reads both as the empty text, and so does the loader.
     for entry in [
         json!({"special": true}),
         json!({"content": null, "special": true}),
@@ -307,9 +269,6 @@ fn an_entry_without_text_takes_no_id() {
 fn an_entry_that_does_not_read_is_left_out_and_the_rest_load() {
     let well_formed = || config(&[(2, "<|im_start|>"), (3, "<|audio_start|>")]);
 
-    // A key that is not an id: tokenizer.json holds the model's tokens, so
-    // the file loads as it did before this path read the block; the entry
-    // is left out and its well-placed neighbour loads on its id.
     let dir = TempDir::new().expect("a temp dir");
     let mut config = well_formed();
     config["added_tokens_decoder"]["notanumber"] = json!({"content": "<x>", "special": true});
@@ -318,7 +277,6 @@ fn an_entry_that_does_not_read_is_left_out_and_the_rest_load() {
     assert_eq!(tokenizer.token_to_id("<|audio_start|>"), Some(3));
     assert_eq!(tokenizer.token_to_id("<x>"), None);
 
-    // An entry whose content is not text is left out the same way.
     let dir = TempDir::new().expect("a temp dir");
     let mut config = well_formed();
     config["added_tokens_decoder"]["4"] = json!({"content": 4, "special": true});
@@ -330,9 +288,6 @@ fn an_entry_that_does_not_read_is_left_out_and_the_rest_load() {
 
 #[test]
 fn a_declared_token_that_is_not_special_stays_text() {
-    // A token the configuration declares `special: false` and the file
-    // lacks is not added on this path: its text encodes as it did before
-    // this path read the block. The special token declared before it loads.
     let dir = TempDir::new().expect("a temp dir");
     let mut config = config(&[(2, "<|im_start|>"), (3, "<|audio_start|>"), (4, "<think>")]);
     config["added_tokens_decoder"]["4"]["special"] = json!(false);
@@ -344,11 +299,8 @@ fn a_declared_token_that_is_not_special_stays_text() {
 
 #[test]
 fn a_special_token_after_a_text_token_the_file_lacks_is_left_out() {
-    // `<tool_call>` is declared `special: false` on the next free id (3) and
-    // the file lacks it: it stays text and takes no id, so the pipeline's
-    // next id stays 3 and neither special token declared past it (4, 5) can
-    // be placed. Both are left out, as tokenizer.json alone reads them, and
-    // the warning for each names the text token before it.
+    // A `special: false` token the file lacks takes no id, so the next id stays 3 and neither
+    // special token declared past it (4, 5) can be placed.
     let dir = TempDir::new().expect("a temp dir");
     let mut config = config(&[
         (2, "<|im_start|>"),
@@ -380,8 +332,6 @@ fn a_special_token_after_a_text_token_the_file_lacks_is_left_out() {
     }
 }
 
-/// A `tokenizer.json` whose model table holds `pieces` on the ids given and
-/// no added token: a table with holes where the ids skip.
 fn table_json(pieces: &[(&str, u32)]) -> String {
     let vocab: Map<String, Value> = pieces
         .iter()
@@ -403,10 +353,8 @@ fn table_json(pieces: &[(&str, u32)]) -> String {
 
 #[test]
 fn a_special_token_declared_on_an_id_the_table_holds_is_left_out() {
-    // The table has a hole: two entries, `b` on id 2. The pipeline's next
-    // free id is its entry count, 2, so a special token declared on 2 would
-    // be added on the id of `b` and take its decode. It is left out, as
-    // tokenizer.json alone reads the checkpoint, and the warning names both.
+    // The table has a hole, so the pipeline's next free id (its entry count, 2) is the id of `b`; a
+    // special token declared on 2 would take b's decode and is left out.
     let dir = TempDir::new().expect("a temp dir");
     let (tokenizer, warnings) = warnings_during(|| {
         load(
@@ -433,8 +381,6 @@ fn a_special_token_declared_on_an_id_the_table_holds_is_left_out() {
 
 #[test]
 fn a_special_token_declared_on_a_free_id_of_a_table_with_holes_is_added() {
-    // The same hole, but the table holds nothing on its entry count: the
-    // token is added there, as on a table without holes.
     let dir = TempDir::new().expect("a temp dir");
     let tokenizer = load(
         &dir,

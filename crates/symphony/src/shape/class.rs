@@ -1,15 +1,7 @@
-//! A set of characters, as whoever lowered a template's pattern resolved it.
-
 use std::cmp::Ordering;
 
-/// A set of characters: the characters in sorted, disjoint ranges, or every character outside
-/// them.
-///
-/// What `\w`, `\s` and `\d` hold is the regular-expression dialect's to say, and dialects differ:
-/// Python's `regex` counts a combining mark as a word character and not `²`, and leaves out of
-/// `\s` four control characters that Python's own `str.isspace` counts. So whoever lowers a
-/// template's pattern resolves such a class into ranges with the template's own dialect, and the
-/// crate carries no character tables of its own.
+/// What `\w`, `\s` and `\d` hold differs between regex dialects, so whoever lowers a template's
+/// pattern resolves such a class into ranges with the template's own dialect.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Class {
     ranges: Box<[(char, char)]>,
@@ -17,9 +9,8 @@ pub struct Class {
 }
 
 impl Class {
-    /// The characters in `ranges`, each range holding both its ends, or, `negated`, every
-    /// character outside them. The ranges may come in any order and overlap; a range whose start
-    /// is past its end holds nothing.
+    /// Each range holds both its ends; ranges may come in any order and overlap, and a range whose
+    /// start is past its end holds nothing.
     pub fn new(ranges: impl IntoIterator<Item = (char, char)>, negated: bool) -> Self {
         let mut ranges: Vec<(char, char)> =
             ranges.into_iter().filter(|(lo, hi)| lo <= hi).collect();
@@ -47,7 +38,6 @@ impl Class {
         }
     }
 
-    /// Whether `c` is in the set.
     pub fn contains(&self, c: char) -> bool {
         let inside = self
             .ranges
@@ -64,7 +54,6 @@ impl Class {
         inside != self.negated
     }
 
-    /// Whether the set holds every character, however it was spelled.
     pub(super) fn is_any(&self) -> bool {
         if self.negated {
             self.ranges.is_empty()

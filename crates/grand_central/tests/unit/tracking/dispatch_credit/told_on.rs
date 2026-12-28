@@ -1,10 +1,5 @@
-//! Dispatch credit: an end gives back what its count took, sends born ended behind a generation
-//! cutoff, notes a count takes over, and words handed on to copies.
-
 use super::*;
 
-/// An end gives back what its send put in: the remainder, for a send whose worker held part of the
-/// prompt, and no token more.
 #[cfg(feature = "in-process")]
 #[test]
 fn an_end_gives_back_the_remainder_its_count_took() {
@@ -21,7 +16,6 @@ fn an_end_gives_back_the_remainder_its_count_took() {
         tokens: 100,
         ..Lease::default()
     };
-    // The first send's worker holds 60 of its 100 tokens, the second's none: 40 and 100 are taken.
     credit.dispatched_holding(
         &lease(START),
         &target(&row),
@@ -61,8 +55,6 @@ fn an_end_gives_back_the_remainder_its_count_took() {
     );
 }
 
-/// A send under a lease issued before the generation a count takes ends from is born ended: a load
-/// limit reads nothing of it and its end takes nothing. A lease of that generation or later counts.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_send_of_an_earlier_generation_reads_as_nothing_from_its_dispatch_on() {
@@ -92,7 +84,6 @@ fn a_send_of_an_earlier_generation_reads_as_nothing_from_its_dispatch_on() {
     assert_eq!(read(), (0, 0));
 }
 
-/// A born-ended send belongs to the row it found, even when the same worker returns.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_send_born_ended_marks_the_row_that_holds_it_and_no_later_one() {
@@ -120,8 +111,6 @@ fn a_send_born_ended_marks_the_row_that_holds_it_and_no_later_one() {
     );
 }
 
-/// The map a count takes over brings its notes: a worker named by an earlier membership change
-/// stays behind its note, so the end of a send decided before that change takes nothing of its row.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_count_that_takes_a_map_over_takes_the_notes_with_it() {
@@ -150,8 +139,6 @@ fn a_count_that_takes_a_map_over_takes_the_notes_with_it() {
     );
 }
 
-/// A copy takes each word an older engine tells the count it copied: a send, the end of a send it
-/// read, and a send to a rank first heard behind it. A copy of a copy takes each by the same rule.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_copy_that_is_told_on_takes_the_words_an_older_engine_tells_its_count() {
@@ -176,7 +163,7 @@ fn a_copy_that_is_told_on_takes_the_words_an_older_engine_tells_its_count() {
     sent(1, &standing, 0, START);
     standing.copy_told(&copies[0], 2);
     copies[0].copy_told(&copies[1], 2);
-    // A copy asked for again lays nothing.
+    // The same copy asked for again lays nothing.
     standing.copy_told(&copies[0], 2);
     let counts = [&standing, &copies[0], &copies[1]];
     let flying = |at: usize| {
@@ -194,7 +181,6 @@ fn a_copy_that_is_told_on_takes_the_words_an_older_engine_tells_its_count() {
     let rank = (rows[0].id, 0);
     standing.send_ended(1, rank, &lease(START), Side::Single, 0);
     assert_eq!(flying(0), [1, 1, 1], "the end of a send the copies read");
-    // The engine that made the copies tells each count itself: none of its words is handed on.
     for count in counts {
         sent(2, count, 0, START + 3);
     }
@@ -205,7 +191,6 @@ fn a_copy_that_is_told_on_takes_the_words_an_older_engine_tells_its_count() {
     assert_eq!(flying(0), [1, 1, 1], "and none of its ends");
 }
 
-/// A count under a report delay of `delay_ms`: a load limit's count, which takes a copy of another.
 #[cfg(feature = "in-process")]
 fn lined(delay_ms: u32) -> Arc<DispatchCredit> {
     use crate::tracking::dispatch_credit::SentSettings;
@@ -220,7 +205,6 @@ fn in_flight(count: &DispatchCredit) -> u32 {
     count.pass(&clock(START + 500)).flying(&row(7, 0)).requests
 }
 
-/// A count forwards directly to descendants so a middle copy can be dropped.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_copy_of_a_copy_takes_an_older_engines_words_where_the_copy_between_fell() {
@@ -239,8 +223,6 @@ fn a_copy_of_a_copy_takes_an_older_engines_words_where_the_copy_between_fell() {
     assert_eq!(in_flight(&last), 1, "and the end of a send it read");
 }
 
-/// A word handed on is reckoned by the copy's own cutoff. A copy whose load limit is stated again
-/// reads earlier sends, and a late send under an earlier lease, as ended; their ends take nothing.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_word_handed_on_is_reckoned_by_the_cutoff_of_the_copy_that_takes_it() {
@@ -260,9 +242,6 @@ fn a_word_handed_on_is_reckoned_by_the_cutoff_of_the_copy_that_takes_it() {
     assert_eq!(in_flight(&copy), 1, "and a late send under its lease");
 }
 
-/// The count told first reckons a word by its own cutoff, for its own row alone: a standing count
-/// that states its load limit again reads its earlier sends as ended and takes nothing of their
-/// ends, while a copy made ahead still counts the send and is handed the end.
 #[cfg(feature = "in-process")]
 #[test]
 fn an_end_that_the_standing_count_takes_nothing_of_is_handed_on_to_its_copy() {
@@ -279,7 +258,6 @@ fn an_end_that_the_standing_count_takes_nothing_of_is_handed_on_to_its_copy() {
     assert_eq!(in_flight(&copy), 0, "its end is handed on to the copy");
 }
 
-/// A placement alongside an admission can dispatch without a lease.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_send_that_no_lease_states_is_handed_on_to_a_copy() {
@@ -307,7 +285,6 @@ fn a_send_that_no_lease_states_is_handed_on_to_a_copy() {
     assert_eq!(in_flight(&copy), 2, "and the copy's own engine's is not");
 }
 
-/// The engine that made a copy, and every later engine, already tells it directly.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_count_that_two_pushes_copy_hands_each_word_to_the_copies_that_miss_it() {
@@ -334,8 +311,6 @@ fn a_count_that_two_pushes_copy_hands_each_word_to_the_copies_that_miss_it() {
     assert_eq!(read(), [5, 5, 5], "and the second copy's engine's to none");
 }
 
-/// A call begun under the document before a first load limit tells its send by a road with no
-/// teller: the kept count counts it, the copy is handed nothing, a copy told it reads it as ended.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_send_that_a_document_with_no_line_tells_reads_as_ended_in_a_copy() {

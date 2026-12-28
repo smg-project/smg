@@ -1,0 +1,43 @@
+shows: A binding on *-chat takes only the model whose id ends in -chat, not one that holds -chat in its middle nor one that does not hold it.
+
+workers:
+  - name: plain
+  - name: chat
+    args: [--model, mock-chat]
+  - name: chatty
+    args: [--model, mock-chatty]
+
+script:
+  - send: { as: plain-model, count: 2 }
+  - send:
+      as: chat-model
+      count: 2
+      body: { model: mock-chat, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: chatty-model
+      count: 2
+      body: { model: mock-chatty, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: plain-model, status: 200, worker: { plain: 2 } }
+  - answers: { of: chat-model, status: 200, worker: { chat: 2 } }
+  - answers: { of: chatty-model, status: 200, worker: { chatty: 2 } }
+  - received: { plain: 2, chat: 2, chatty: 2 }
+  # The suffix is matched at the id's end: mock-chatty holds -chat, but
+  # does not end in it, so it is the catch-all's.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { model: mock-chat, policy: chat }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: chat }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { model: mock-chatty, policy: rest }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 4

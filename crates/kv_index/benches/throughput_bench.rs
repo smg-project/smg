@@ -8,11 +8,8 @@
 //!
 //! Run: `cargo bench -p kv-index --bench throughput_bench -- --help`
 
-// Benchmark binary — println is the intended output mechanism.
 #![expect(clippy::print_stdout)]
-// Benchmark binary — panicking on task join failure is acceptable.
 #![expect(clippy::expect_used)]
-// Benchmark binary — tokio::spawn is required for concurrent benchmark replay.
 #![expect(clippy::disallowed_methods)]
 
 use std::{
@@ -34,10 +31,6 @@ use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 /// Worker slots per chain index shard: the index's own ceiling.
 const CHAIN_WORKERS_PER_SHARD: usize = 1024;
-
-// ---------------------------------------------------------------------------
-// CLI
-// ---------------------------------------------------------------------------
 
 #[derive(Parser, Debug)]
 #[command(
@@ -118,10 +111,6 @@ struct Args {
     trace_duplication_factor: usize,
 }
 
-// ---------------------------------------------------------------------------
-// Trace types
-// ---------------------------------------------------------------------------
-
 #[derive(Clone)]
 enum TraceEntry {
     Request {
@@ -190,10 +179,6 @@ impl TaskState {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Synthetic trace generation
-// ---------------------------------------------------------------------------
-
 fn generate_shared_prefix_pool(rng: &mut StdRng, pool_size: usize) -> Vec<ContentHash> {
     (0..pool_size)
         .map(|i| {
@@ -207,18 +192,15 @@ fn generate_shared_prefix_pool(rng: &mut StdRng, pool_size: usize) -> Vec<Conten
 fn generate_traces(args: &Args) -> Vec<Vec<TimedEntry>> {
     let mut rng = StdRng::seed_from_u64(args.seed);
 
-    // Build a shared prefix pool that requests draw from.
     let prefix_pool = generate_shared_prefix_pool(&mut rng, args.shared_prefix_blocks * 10);
 
     let total_requests = args.num_sessions * args.requests_per_session;
-    // Spread requests evenly across the benchmark duration.
     let inter_arrival_us = if total_requests > 1 {
         (args.benchmark_duration_ms * 1000) / total_requests as u64
     } else {
         0
     };
 
-    // Assign sessions round-robin to workers.
     let mut worker_traces: Vec<Vec<TimedEntry>> =
         (0..args.num_workers).map(|_| Vec::new()).collect();
 
@@ -228,7 +210,6 @@ fn generate_traces(args: &Args) -> Vec<Vec<TimedEntry>> {
     for session_id in 0..args.num_sessions {
         let worker_id = session_id % args.num_workers;
 
-        // Session-specific prefix: draw a contiguous slice from the pool.
         let prefix_range = prefix_pool.len().saturating_sub(args.shared_prefix_blocks);
         let prefix_start = if prefix_range == 0 {
             0
@@ -241,17 +222,14 @@ fn generate_traces(args: &Args) -> Vec<Vec<TimedEntry>> {
         let mut prev_event_last_seq: Option<SequenceHash> = None;
 
         for turn in 0..args.requests_per_session {
-            // --- Request (find_matches) ---
             let mut content_hashes = Vec::with_capacity(args.blocks_per_request);
 
-            // Shared prefix portion grows with turn depth (simulating multi-turn cache hits)
             let prefix_blocks = session_prefix
                 .len()
                 .min(args.blocks_per_request)
                 .min((turn + 1) * (args.shared_prefix_blocks / args.requests_per_session).max(1));
             content_hashes.extend_from_slice(&session_prefix[..prefix_blocks]);
 
-            // Fill remaining with unique hashes
             while content_hashes.len() < args.blocks_per_request {
                 let token_id = rng.random::<u32>();
                 content_hashes.push(compute_content_hash(&[token_id]));
@@ -262,7 +240,6 @@ fn generate_traces(args: &Args) -> Vec<Vec<TimedEntry>> {
                 entry: TraceEntry::Request { content_hashes },
             });
 
-            // --- Event (apply_stored) shortly after the request ---
             timestamp_us += inter_arrival_us / 4;
 
             let blocks: Vec<StoredBlock> = (0..args.event_blocks)
@@ -297,10 +274,6 @@ fn generate_traces(args: &Args) -> Vec<Vec<TimedEntry>> {
 
     worker_traces
 }
-
-// ---------------------------------------------------------------------------
-// Mooncake trace loading
-// ---------------------------------------------------------------------------
 
 #[derive(serde::Deserialize, Clone)]
 struct MooncakeRequest {
@@ -430,7 +403,6 @@ fn convert_mooncake_traces(worker_traces: Vec<Vec<MooncakeRequest>>) -> Vec<Vec<
                 .map(|&id| content_hash_from_id(id))
                 .collect();
 
-            // Request: find_matches
             entries.push(TimedEntry {
                 timestamp_us,
                 entry: TraceEntry::Request {
@@ -438,7 +410,6 @@ fn convert_mooncake_traces(worker_traces: Vec<Vec<MooncakeRequest>>) -> Vec<Vec<
                 },
             });
 
-            // Event: apply_stored (populate cache for future prefix matches)
             let blocks: Vec<StoredBlock> = content_hashes
                 .iter()
                 .map(|&ch| {
@@ -498,10 +469,6 @@ fn rescale_traces(traces: &[Vec<TimedEntry>], target_duration_ms: u64) -> Vec<Ve
         })
         .collect()
 }
-
-// ---------------------------------------------------------------------------
-// Benchmark runner
-// ---------------------------------------------------------------------------
 
 struct BenchmarkResults {
     total_request_blocks: u64,
@@ -658,9 +625,8 @@ async fn run_sweep(args: &Args, base_traces: &[Vec<TimedEntry>]) {
 }
 
 async fn run_benchmark(args: &Args, traces: Vec<Vec<TimedEntry>>) -> BenchmarkResults {
-    // A chain index shard holds up to 1,024 workers and the replay interns one
-    // worker per task, so the index gets as many shards as the tasks need; the
-    // gateway's own index is this type at one shard.
+    // A chain index shard holds up to 1,024 workers and the replay interns one worker per task, so
+    // the index gets as many shards as the tasks need.
     let num_total_workers = args.num_workers * args.duplication_factor;
     let shards = num_total_workers.div_ceil(CHAIN_WORKERS_PER_SHARD).max(1);
     let indexer = Arc::new(ShardedChainIndex::new(shards, CHAIN_WORKERS_PER_SHARD));
@@ -709,7 +675,6 @@ async fn run_benchmark(args: &Args, traces: Vec<Vec<TimedEntry>>) -> BenchmarkRe
                 let base_time = tokio::time::Instant::now();
 
                 for entry in trace.iter() {
-                    // Pace to this entry's timestamp before processing
                     let target = base_time + Duration::from_micros(entry.timestamp_us);
                     if target > tokio::time::Instant::now() {
                         tokio::time::sleep_until(target).await;
@@ -763,10 +728,6 @@ async fn run_benchmark(args: &Args, traces: Vec<Vec<TimedEntry>>) -> BenchmarkRe
         latency_p99_us,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Utilities
-// ---------------------------------------------------------------------------
 
 fn compute_sweep_durations(min_ms: u64, max_ms: u64, steps: usize) -> Vec<u64> {
     if steps <= 1 {

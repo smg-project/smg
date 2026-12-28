@@ -1,9 +1,5 @@
-//! In these hash tests with a predictor-only prefix source, the record gets first claim on the
-//! sample. Ask the index only for spare places. Do not read the record again to fill any gap.
-
 use super::*;
 
-/// With no event blocks, the cold pick stays preferred here even after it becomes the busiest.
 #[test]
 fn a_worker_that_asks_for_events_and_publishes_none_keeps_its_prompt() {
     use crate::engine::view::LoadRow;
@@ -58,7 +54,6 @@ fn a_worker_that_asks_for_events_and_publishes_none_keeps_its_prompt() {
     }
 }
 
-/// If filters reject the only named holder, the decision can still pick the other worker.
 #[test]
 fn a_cap_the_records_holders_fill_is_not_read_past() {
     use crate::document::spec::{AffinitySource, BestParams, PickStage, ScoreSpec};
@@ -162,8 +157,6 @@ fn a_record_named_ahead_is_not_named_again_behind_the_index() {
     assert_eq!(bed.holders(&asked, NOW), [(0, 4, 0), (1, 0, 4)]);
 }
 
-/// Temperature and decay each need every holder, even shallow ones, as in the classic policy.
-/// Either removes the row cap here while preserving the preset's sample.
 #[test]
 fn under_a_temperature_or_a_decay_every_holder_is_named_past_the_presets_sample() {
     use crate::document::spec::ScoreSpec;
@@ -216,7 +209,6 @@ fn under_a_temperature_or_a_decay_every_holder_is_named_past_the_presets_sample(
     }
 }
 
-/// Without an event index, the hash record names holders once per decision before filtering.
 #[test]
 fn a_naming_the_record_fills_stands_whole_where_every_holder_is_refused() {
     use crate::document::spec::{BestParams, PickStage};
@@ -288,8 +280,6 @@ fn a_naming_the_record_fills_stands_whole_where_every_holder_is_refused() {
     assert_eq!(named_when(false), first);
 }
 
-/// Without sampling, both sources must cover every mask word. These events take effect only
-/// when the table refreshes.
 #[test]
 fn a_pool_past_one_word_of_workers_is_read_whole() {
     const WORKERS: usize = 70;
@@ -331,7 +321,6 @@ fn a_pool_past_one_word_of_workers_is_read_whole() {
     assert_eq!(bed.holders(&asked, NOW + SECOND), indexed);
 }
 
-/// Both lists share the model's record, but depth is ranked within the current list.
 #[test]
 fn a_worker_outside_the_list_hides_no_shorter_prefix_inside_it() {
     let (affinity, _, _) = hosted(false);
@@ -398,8 +387,6 @@ fn a_source_that_reads_the_record_alone_names_its_holders_first() {
     assert_eq!(named.holders, [(0, 4, 0), (1, 0, 4)]);
 }
 
-/// Apply the index crate's group limits before ranking. Drop zero depths and exclude workers
-/// outside the mask.
 #[test]
 fn a_holder_is_lowered_to_what_its_groups_serve_before_the_deepest_are_kept() {
     let index = ChainIndex::new();
@@ -458,7 +445,6 @@ fn a_holder_is_lowered_to_what_its_groups_serve_before_the_deepest_are_kept() {
     kept.sort_unstable();
     assert_eq!(kept, [(all[1], 1), (all[3], 2)]);
 
-    // Holders a host scored itself are lowered and kept by the same rule.
     let scores = index.find_matches(&contents, false).scores;
     let mut scored = vec![(u32::MAX, 0)];
     deepest_of_within_groups(
@@ -504,7 +490,6 @@ fn a_holder_is_lowered_to_what_its_groups_serve_before_the_deepest_are_kept() {
     wanted.sort_unstable();
     assert_eq!(kept, wanted);
 
-    // The draw breaks ties at the cutoff after group limits apply.
     let cut = |drawn: u32| {
         let mut kept = Vec::new();
         let mut below = |_: u32| drawn;

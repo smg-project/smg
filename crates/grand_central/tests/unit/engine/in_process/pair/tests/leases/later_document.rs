@@ -1,13 +1,5 @@
-//! What a later document hears of a pair the document before placed: a
-//! decode asked again behind a new document tells no stage its issue, one
-//! behind a document that kept its stages tells them, and an older send
-//! is counted by the counts in force.
-
 use super::*;
 
-/// [`hearing`]'s document and the same text under the next generation,
-/// both validated over one catalog: an engine keeps the stages of the
-/// first under the second.
 fn hearing_and_its_next() -> ([AppliedSpec; 2], Arc<Mutex<Vec<Word>>>) {
     let heard = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&heard);
@@ -27,11 +19,6 @@ fn hearing_and_its_next() -> ([AppliedSpec; 2], Arc<Mutex<Vec<Word>>>) {
     ([under(3), under(4)], heard)
 }
 
-/// A pair's decode asked again behind a new document is decided under
-/// that document, and its side is leased as the pair's first lease
-/// states it. No stage hears the issue: the pair's lease is the first
-/// document's, and no later word of it reaches a stage, so a stage
-/// that heard the issue would never hear the side end.
 #[test]
 fn a_decode_asked_again_behind_a_new_document_tells_no_stage_its_issue() {
     let host = Host::of(1, 1);
@@ -71,11 +58,6 @@ fn a_decode_asked_again_behind_a_new_document_tells_no_stage_its_issue() {
     assert!(later.lock().is_empty(), "no stage is told the issue");
 }
 
-/// A pair's decode asked again behind a later document that kept the
-/// first one's stages tells them the side's issue: they heard the
-/// pair's lease issued, and they hear the side's dispatch. A lease's
-/// issue is told where that lease's later words are told, and nowhere
-/// else: each of them to the stages that name it.
 #[test]
 fn a_decode_asked_again_behind_a_document_that_kept_its_stages_tells_them_its_issue() {
     let ([first, next], heard) = hearing_and_its_next();
@@ -117,18 +99,13 @@ fn a_decode_asked_again_behind_a_document_that_kept_its_stages_tells_them_its_is
     assert_eq!(told, both, "the stages kept hear the side whole");
 }
 
-/// A pair's dispatch said behind a later document, for a pair the
-/// document before placed, is counted by the counts of sends in force.
-/// The later document built its counts new: a send is a fact of its
-/// worker, whatever document decided it.
 #[test]
 fn a_pairs_older_send_is_counted_by_the_counts_in_force() {
-    // The stock pair document whose sides count their sends. Under a
-    // later number its profiles write a report delay: a count built new.
     let counting = |number: u64| {
         let document = PolicySpec::pair_presets("least_load", "least_load");
         let mut document = document.expect("the pair presets");
         document.generation = number;
+        // The later document's delay changes its count settings, so it builds a new count.
         if number > 3 {
             for profile in document.profiles.values_mut() {
                 profile.sent_report_delay_ms = Some(60_000);
@@ -159,7 +136,6 @@ fn a_pairs_older_send_is_counted_by_the_counts_in_force() {
     let applied = host.engine.apply(counting(4));
     applied.expect("a number above the standing one");
 
-    // The prefill's sends, as each count in force reads them.
     let counted = || -> Vec<u32> {
         let row = Candidate {
             id: target.id,

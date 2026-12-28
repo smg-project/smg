@@ -39,6 +39,8 @@ jobs:
         env:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         with:
+          # Retry transient API/network failures instead of aborting the sweep.
+          retries: 3
           script: |
             const cleanup = require('./.github/scripts/cleanup-branches.js');
             await cleanup({

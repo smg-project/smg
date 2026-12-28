@@ -7,6 +7,7 @@ on:
       - '.github/workflows/benchmark-manual-policy.yml'
       - '.github/bench-gates/manual-policy.toml'
       - 'scripts/bench_gate.py'
+      - 'model_gateway/benches/Cargo.toml'
       - 'model_gateway/benches/manual_policy_benchmark.rs'
       - 'model_gateway/src/policies/mod.rs'
       - 'model_gateway/src/policies/manual.rs'
@@ -32,6 +33,7 @@ on:
       - '.github/workflows/benchmark-manual-policy.yml'
       - '.github/bench-gates/manual-policy.toml'
       - 'scripts/bench_gate.py'
+      - 'model_gateway/benches/Cargo.toml'
       - 'model_gateway/benches/manual_policy_benchmark.rs'
       - 'model_gateway/src/policies/mod.rs'
       - 'model_gateway/src/policies/manual.rs'
@@ -63,9 +65,15 @@ permissions:
   contents: read
 
 jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+
   benchmark:
     name: Manual Policy (Sticky Sessions)
-    if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
     runs-on: ubuntu-latest
     env:
       # Every bench binary of this job, the gate's pair and the summary run's,
@@ -96,25 +104,32 @@ jobs:
       # file's `sources`), so the two differ in the measured code alone.
       - name: Build the pull request's benchmark
         if: github.event_name == 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           mkdir -p "$RUNNER_TEMP/bench-gate"
           cp scripts/bench_gate.py .github/bench-gates/manual-policy.toml "$RUNNER_TEMP/bench-gate/"
           python3 scripts/bench_gate.py build --gates .github/bench-gates/manual-policy.toml \
             --out "$RUNNER_TEMP/bench-gate/pr" -- \
-            cargo bench -p smg --bench manual_policy_benchmark --no-run
+            cargo bench -p smg-gateway-benches --bench manual_policy_benchmark --no-run
 
       - name: Build the base branch's benchmark
         if: github.event_name == 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           head=$(git rev-parse HEAD)
           git -c advice.detachedHead=false checkout --quiet "$(git rev-parse HEAD^1)"
-          python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/manual-policy.toml" \
-            --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
-            cargo bench -p smg --bench manual_policy_benchmark --no-run
+          if [ -f model_gateway/benches/Cargo.toml ]; then
+            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/manual-policy.toml" \
+              --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
+              cargo bench -p smg-gateway-benches --bench manual_policy_benchmark --no-run
+          else
+            echo "::notice::Base checkout lacks model_gateway/benches/Cargo.toml; building legacy smg package (dev-dependencies differ from smg-gateway-benches)."
+            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/manual-policy.toml" \
+              --out "$RUNNER_TEMP/bench-gate/base" -- \
+              cargo bench -p smg --bench manual_policy_benchmark --no-run
+          fi
           git checkout --quiet "$head"
 
       - name: Run the benchmark gate
@@ -128,11 +143,11 @@ jobs:
 
       - name: Run benchmark
         if: github.event_name != 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           set -o pipefail
-          cargo bench --bench manual_policy_benchmark 2>&1 | tee benchmark_output.txt
+          cargo bench -p smg-gateway-benches --bench manual_policy_benchmark 2>&1 | tee benchmark_output.txt
 
       - name: Upload benchmark results
         if: always()

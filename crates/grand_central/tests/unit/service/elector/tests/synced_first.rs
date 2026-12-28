@@ -1,8 +1,5 @@
-//! A standby synced with its leader takes the lease ahead of one out of sync.
-
 use super::*;
 
-/// A candidate whose replica reads `unsynced` at every instant.
 fn standby(
     lease: &MemoryLease,
     identity: &str,
@@ -11,7 +8,7 @@ fn standby(
 ) -> Elector {
     let mut elector =
         Elector::new(Box::new(lease.clone()), identity, settings).expect("valid settings");
-    elector.unsynced_at(move |_| unsynced);
+    elector.unsynced_at(move |_| Some(unsynced));
     elector
 }
 
@@ -30,8 +27,6 @@ fn a_synced_standby_takes_a_silent_leaders_lease_first_in_every_order() {
                 candidate(&lease, "a@host:1").lead_at(t0);
                 let mut b = standby(&lease, "b@host:2", false, settings());
                 let mut c = standby(&lease, "c@host:3", true, settings());
-                // Each standby looks once a renew period, at its own phase
-                // past the leader's last renewal at `t0`.
                 let mut steps: Vec<(Instant, bool)> = (0..8u32)
                     .flat_map(|k| {
                         [
@@ -151,7 +146,7 @@ fn the_sync_is_read_at_the_first_sight_of_the_record_and_not_at_the_take() {
     candidate(&lease, "a@host:1").lead_at(t0);
     let saw = t0 + S / 2;
     let mut c = candidate(&lease, "c@host:3");
-    c.unsynced_at(move |at| at > saw);
+    c.unsynced_at(move |at| Some(at > saw));
     assert!(following(c.tick(saw).expect("a look")));
     assert_eq!(
         c.tick(saw + 3 * S).expect("the take"),
@@ -168,7 +163,7 @@ fn a_candidate_that_reads_synced_or_nothing_takes_at_the_records_duration() {
         candidate(&lease, "a@host:1").lead_at(t0);
         let mut c = candidate(&lease, "c@host:3");
         if read {
-            c.unsynced_at(|_| false);
+            c.unsynced_at(|_| Some(false));
         }
         let saw = t0 + S / 2;
         assert!(following(c.tick(saw).expect("a look")));
@@ -185,7 +180,6 @@ fn a_candidate_that_reads_synced_or_nothing_takes_at_the_records_duration() {
 
 #[test]
 fn a_standby_that_read_another_ones_name_still_waits_for_its_sync() {
-    // The leader names a standby that never steps; c and d read the name.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut a = candidate(&lease, "a@host:1");
@@ -210,7 +204,6 @@ fn a_standby_that_read_another_ones_name_still_waits_for_its_sync() {
     );
 }
 
-/// A backend whose every read takes `delay`.
 struct SlowRead {
     lease: MemoryLease,
     delay: Duration,
@@ -252,11 +245,10 @@ fn the_wait_runs_from_one_reads_end_to_another_and_is_two_renew_periods_not_thre
         delay,
     };
     let mut b = Elector::new(Box::new(backend), "b@host:2", settings).expect("valid settings");
-    b.unsynced_at(|_| true);
+    b.unsynced_at(|_| Some(true));
     let first = b.tick(Instant::now()).expect("a look");
     assert_eq!(first, TickOutcome::Gone { term: 1 });
     let since = b.observed.as_ref().expect("the release").since;
-    // A step whose read ends two renew periods after the first sight's.
     let step = since + 2 * settings.renew_period - delay;
     while Instant::now() < step {
         thread::sleep(step.saturating_duration_since(Instant::now()));

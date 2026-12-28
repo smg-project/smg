@@ -1,0 +1,29 @@
+shows: Under a round-robin profile three gRPC workers serve twelve requests in turn, four each.
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+  - name: c
+    wire: grpc
+
+script:
+  # One after the other, so each pick is the next in turn.
+  - send: { as: turns, count: 12 }
+
+expect:
+  - answers:
+      of: turns
+      status: 200
+      worker: { a: 4, b: 4, c: 4 }
+      in_turn: true
+  - received: { a: 4, b: 4, c: 4 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rr }
+      is: 12
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 12

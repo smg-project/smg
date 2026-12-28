@@ -1,16 +1,3 @@
-//! In these gRPC rows the gateway keeps different known runtimes apart. If an open prefill
-//! has an open partner on its own known runtime, only such prefills compete under the policy.
-//! Prefill admission checks just those candidates. If all are at capacity the request waits.
-//! The selected prefill takes a decode on its own runtime.
-//!
-//! If no such pair is open, every open prefill can use any of its open partners.
-//! The least-loaded default gives no runtime preference among partners.
-//!
-//! Both replays in [`pair_select`](super::pair_select) must match every answer without draws.
-//! Both put partners on the prefill's own known runtime first. The controller's replay
-//! uses the store's pairing rule to derive classes from wire, runtime and transport
-//! independently of the other replay's numbering.
-
 pub use super::pair_select::replay_rows;
 use super::pair_select::replay_rows_by_rule;
 

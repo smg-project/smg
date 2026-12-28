@@ -1,6 +1,3 @@
-//! Native Nemotron-3.5-Transcribe waveform inputs. The model owns the mel
-//! frontend; the host only resamples, minimally pads and counts embeddings.
-
 use std::sync::Arc;
 
 use ndarray::Array2;
@@ -8,18 +5,32 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    audio::{reserve_refused, transforms::bandlimited_resample, AudioPreProcessor, DecodedAudio},
+    audio::{
+        finite::all_finite_f32,
+        reserve_refused,
+        transforms::{bandlimited_resample, bandlimited_resample_into},
+        AudioPreProcessor, DecodedAudio,
+    },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
+    vision::scratch,
 };
+
+#[cfg(test)]
+thread_local! {
+    static DIRECT_RESAMPLE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_direct_resample_calls() -> usize {
+    DIRECT_RESAMPLE_CALLS.with(|c| c.replace(0))
+}
 
 pub const NEMOTRON_AUDIO_LENGTH_KEY: &str = "audio_signal_length";
 
-/// Maximum bytes in the dense, right-padded f32 waveform batch (256 MiB).
-/// Checked before resampling or allocating the output tensor. This is a
-/// processor output limit, independent of the decoder's per-clip byte limit;
-/// decoded inputs and one clip's resampling scratch are additional memory.
+/// Limit on the padded output batch (256 MiB), independent of the decoder's per-clip byte limit;
+/// decoded inputs and resampling scratch are additional memory.
 pub const NEMOTRON_MAX_PADDED_AUDIO_BYTES: usize = 256 * 1024 * 1024;
 
 /// A required geometry field is absent, or a supplied value is invalid.
@@ -31,8 +42,8 @@ pub enum NemotronTranscribeConfigError {
     Invalid { field: String, reason: String },
 }
 
-/// Geometry consumed by vLLM's native audio tower, resolved from either its
-/// normalized config or the published NeMo checkpoint's perception config.
+/// Geometry consumed by vLLM's native audio tower, resolved from either its normalized config or
+/// the published NeMo checkpoint's perception config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NemotronTranscribeAudioParams {
     pub sample_rate: usize,
@@ -140,8 +151,7 @@ impl NemotronTranscribeAudioParams {
                 )?,
             )
         };
-        // The published native family consumes 16 kHz mono. Refuse other
-        // towers instead of silently treating an unrelated SpeechLM as this model.
+        // Refuse other rates instead of silently treating an unrelated SpeechLM as this model.
         if sample_rate != 16_000 {
             return Err(invalid(
                 "sample_rate",
@@ -159,8 +169,7 @@ impl NemotronTranscribeAudioParams {
         })
     }
 
-    /// Native `_num_audio_embeddings`: STFT frame floor followed by the
-    /// feature-stacking ceiling. Minimal padding supplies at least one frame.
+    /// Native `_num_audio_embeddings`: STFT frame floor followed by the feature-stacking ceiling.
     pub fn token_count(&self, samples: usize) -> usize {
         (samples.max(self.hop_length) / self.hop_length).div_ceil(self.subsampling_factor)
     }
@@ -182,10 +191,7 @@ impl NemotronTranscribeAudioProcessor {
         &self.params
     }
 
-    /// Batched waveforms right-padded to a common width. The native tower
-    /// slices each row to its true post-minimum-pad `audio_signal_length`.
-    /// Rejects batches exceeding [`NEMOTRON_MAX_PADDED_AUDIO_BYTES`] before
-    /// resampling or allocating their output tensor.
+    /// Resamples each clip to the model's rate and right-pads the batch to its longest clip.
     pub fn preprocess_decoded(
         &self,
         clips: &[DecodedAudio],
@@ -209,15 +215,11 @@ impl NemotronTranscribeAudioProcessor {
         if batch_size == 0 {
             return Err(TransformError::EmptyBatch);
         }
-        // Match the resampler's ceil(input_samples * target_rate / source_rate).
-        // Inspect the entire batch before allocating or resampling any clip:
-        // a short clip beside a long one still consumes a full padded row.
+        // Inspect the entire batch before allocating or resampling: a short clip beside a long one
+        // still consumes a full padded row.
         let mut width = 0;
         for (index, clip) in clips.clone().enumerate() {
-            if clip.sample_rate == 0
-                || clip.samples.is_empty()
-                || clip.samples.iter().any(|s| !s.is_finite())
-            {
+            if clip.sample_rate == 0 || clip.samples.is_empty() || !all_finite_f32(&clip.samples) {
                 return Err(TransformError::ShapeError(format!("invalid audio clip at batch index {index}: expected finite samples and a positive sample rate")));
             }
             let length = resampled_length(
@@ -231,33 +233,64 @@ impl NemotronTranscribeAudioProcessor {
             width = width.max(length);
         }
         let elements = padded_batch_elements(batch_size, width, max_bytes)?;
-        let mut samples = reserved_vec(elements, "padded audio batch")?;
-        samples.resize(elements, 0.0);
+        let mut samples_lease = scratch::try_take_f32_from_shelf_lease(elements)
+            .map_err(|error| reserve_refused("failed to allocate padded audio batch", error))?;
         let mut lengths = reserved_vec(batch_size, "audio lengths")?;
         let mut counts = reserved_vec(batch_size, "audio token counts")?;
         let mut sizes = reserved_vec(batch_size, "audio item sizes")?;
-        for (clip, row) in clips.zip(samples.chunks_exact_mut(width)) {
-            // Borrow native-rate clips; keep at most one resampled clip alive.
-            let resampled;
-            let waveform = if clip.sample_rate == self.params.sample_rate {
-                &clip.samples
+        let samples = samples_lease.as_mut();
+        samples.clear();
+        for clip in clips {
+            let expected_resampled = resampled_length(
+                clip.samples.len(),
+                clip.sample_rate,
+                self.params.sample_rate,
+            )?;
+            let row_start = samples.len();
+            if clip.sample_rate == self.params.sample_rate {
+                samples.extend_from_slice(&clip.samples);
+            } else if batch_size == 1 {
+                #[cfg(test)]
+                DIRECT_RESAMPLE_CALLS.with(|c| c.set(c.get() + 1));
+                bandlimited_resample_into(
+                    &clip.samples,
+                    clip.sample_rate,
+                    self.params.sample_rate,
+                    samples,
+                )?;
             } else {
-                resampled =
+                let resampled =
                     bandlimited_resample(&clip.samples, clip.sample_rate, self.params.sample_rate)?;
-                &resampled
-            };
-            let length = waveform.len().max(self.params.hop_length);
+                samples.extend_from_slice(&resampled);
+            }
+            let waveform_len = samples.len() - row_start;
+            if waveform_len != expected_resampled {
+                return Err(TransformError::ShapeError(
+                    "resampled audio length does not match preflight length".to_string(),
+                ));
+            }
+            let length = waveform_len.max(self.params.hop_length);
             let size = u32::try_from(length)
                 .map_err(|_| TransformError::ShapeError("audio length exceeds u32".to_string()))?;
-            // Keep a mismatch in the shared resampler's sizing a typed error.
-            let target = row.get_mut(..waveform.len()).ok_or_else(|| {
-                TransformError::ShapeError("resampled audio exceeds preflight width".to_string())
-            })?;
-            target.copy_from_slice(waveform);
+            if waveform_len > width {
+                return Err(TransformError::ShapeError(
+                    "resampled audio exceeds preflight width".to_string(),
+                ));
+            }
+            let row_end = row_start + width;
+            if samples.len() < row_end {
+                samples.resize(row_end, 0.0);
+            }
             lengths.push(i64::from(size));
             sizes.push((size, 1));
             counts.push(self.params.token_count(length));
         }
+        if samples_lease.as_mut().len() != elements {
+            return Err(TransformError::ShapeError(
+                "padded audio batch element count mismatch".to_string(),
+            ));
+        }
+        let samples = samples_lease.into_vec();
         let batch = Array2::from_shape_vec((batch_size, width), samples)
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         Ok(
@@ -360,7 +393,6 @@ mod tests {
         ] {
             assert_eq!(params.token_count(samples), expected, "samples={samples}");
         }
-        // Even non-power-of-two FFTs cancel in the native center-pad arithmetic.
         let mut varied = config();
         varied["audio_config"]["preprocessor"]["n_fft"] = json!(400);
         assert_eq!(
@@ -547,6 +579,56 @@ mod tests {
         }
     }
 
+    /// Pins per-clip refusal order and batch index text across `[valid, NaN]`,
+    /// `[NaN, over-cap]`, and `[empty, NaN]` batches.
+    #[test]
+    fn batch_refusal_order_names_the_first_invalid_clip() {
+        let processor = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
+        let valid = clip(100, 16_000);
+        let mut nan_clip = clip(100, 16_000);
+        nan_clip.samples[73] = f32::NAN;
+        let mut tail_inf = clip(37, 16_000);
+        tail_inf.samples[36] = f32::NEG_INFINITY;
+        let over_cap = clip(512, 16_000);
+        let empty = clip(0, 16_000);
+
+        let check_err = |err: TransformError, expected: &str| {
+            assert!(
+                matches!(&err, TransformError::ShapeError(msg) if msg == expected),
+                "expected ShapeError({expected:?}), got {err:?}"
+            );
+        };
+        let msg = |idx: usize| {
+            format!(
+                "invalid audio clip at batch index {idx}: expected finite samples and a positive sample rate"
+            )
+        };
+        check_err(
+            processor
+                .preprocess_decoded(&[valid.clone(), nan_clip.clone()])
+                .unwrap_err(),
+            &msg(1),
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[valid, tail_inf])
+                .unwrap_err(),
+            &msg(1),
+        );
+        check_err(
+            processor
+                .preprocess_refs_with_budget([&nan_clip, &over_cap].into_iter(), 64)
+                .unwrap_err(),
+            &msg(0),
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[empty, nan_clip])
+                .unwrap_err(),
+            &msg(0),
+        );
+    }
+
     #[test]
     fn rejects_malformed_geometry() {
         for (path, value) in [
@@ -596,5 +678,315 @@ mod tests {
             .preprocess_decoded(&[decoded])
             .unwrap();
         assert!(output.encoder_input.as_f32().iter().all(|s| s.abs() < 1e-6));
+    }
+
+    #[test]
+    fn single_resampled_clip_keeps_shelf_level_and_matches_bandlimited_bits() {
+        use crate::encoder_inputs::EncoderDtype;
+        static SHELF: scratch::Shelf<f32> = scratch::Shelf::new();
+        let processor = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
+
+        std::thread::spawn(move || {
+            scratch::with_f32_shelf(&SHELF, || {
+                // Covers both `new_freq == 1` (48 kHz) and `new_freq > 1` scatter (8/22.05/44.1 kHz).
+                for rate in [8_000_usize, 22_050, 44_100, 48_000] {
+                    let input = DecodedAudio {
+                        samples: (0..rate * 20)
+                            .map(|i| (i as f32 * 0.013).sin() * 0.6)
+                            .collect(),
+                        sample_rate: rate,
+                    };
+                    let expected = bandlimited_resample(&input.samples, rate, 16_000).unwrap();
+                    let expected_len = expected.len();
+                    let shelf_cap = expected_len + 4_096;
+
+                    let _ = scratch::trim_shelf_if_quiet();
+                    let _ = scratch::trim_shelf_if_quiet();
+                    let poison = vec![-999.25_f32; shelf_cap];
+                    let expected_ptr = poison.as_ptr() as usize;
+                    scratch::give_f32_to_shelf(poison);
+                    let before_held = SHELF.held();
+                    assert_eq!(before_held, shelf_cap * size_of::<f32>(), "rate={rate}");
+
+                    for req in 0..4 {
+                        let _ = take_direct_resample_calls();
+                        let _ = scratch::take_f32_shelf_counts();
+                        let out = processor
+                            .preprocess_decoded(std::slice::from_ref(&input))
+                            .unwrap();
+                        assert_eq!(
+                            take_direct_resample_calls(),
+                            1,
+                            "rate={rate} req={req} direct road"
+                        );
+                        let got = out.encoder_input.as_f32();
+                        let slice = got.as_slice().unwrap();
+                        assert_eq!(
+                            slice.as_ptr() as usize,
+                            expected_ptr,
+                            "rate={rate} req={req} must resample directly into shelf buffer"
+                        );
+                        assert_eq!(
+                            slice.len(),
+                            expected_len,
+                            "rate={rate} req={req} must trim to resampled length, not shelf cap"
+                        );
+                        assert_eq!(
+                            slice.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "rate={rate} req={req} samples must match bandlimited_resample bit for bit"
+                        );
+                        assert!(
+                            slice[20] < slice[21] && slice[21] < slice[22],
+                            "rate={rate} req={req}: rising sine must stay monotonic across phases"
+                        );
+                        let wire = out
+                            .encoder_input
+                            .into_wire_bytes_as(EncoderDtype::Float32)
+                            .unwrap();
+                        drop(wire);
+                        assert_eq!(
+                            scratch::take_f32_shelf_counts(),
+                            (1, 1),
+                            "rate={rate} req={req} must balance one take and one return"
+                        );
+                        assert_eq!(
+                            SHELF.held(),
+                            before_held,
+                            "rate={rate} req={req} shelf held bytes must stay level"
+                        );
+                    }
+                }
+                let _ = scratch::trim_shelf_if_quiet();
+                let _ = scratch::trim_shelf_if_quiet();
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn single_short_resampled_clip_zero_pads_over_poisoned_shelf() {
+        use crate::encoder_inputs::EncoderDtype;
+        static SHORT_SHELF: scratch::Shelf<f32> = scratch::Shelf::new();
+        let hop = 262_144_usize;
+        let cfg = json!({
+            "audio_config": {
+                "preprocessor": {"sample_rate": 16000, "hop_length": hop, "n_fft": 512},
+                "asr_encoder": {"subsampling_factor": 8}
+            }
+        });
+        let processor = NemotronTranscribeAudioProcessor::from_config(&cfg).unwrap();
+        let input = DecodedAudio {
+            samples: (0..300).map(|i| (i as f32 * 0.07).cos() * 0.5).collect(),
+            sample_rate: 48_000,
+        };
+        let expected = bandlimited_resample(&input.samples, 48_000, 16_000).unwrap();
+        assert_eq!(expected.len(), 100);
+
+        std::thread::spawn(move || {
+            scratch::with_f32_shelf(&SHORT_SHELF, || {
+                let poison = vec![-777.5_f32; hop + 64];
+                let expected_ptr = poison.as_ptr() as usize;
+                scratch::give_f32_to_shelf(poison);
+                let before_held = SHORT_SHELF.held();
+                let _ = take_direct_resample_calls();
+                let _ = scratch::take_f32_shelf_counts();
+
+                let out = processor
+                    .preprocess_decoded(std::slice::from_ref(&input))
+                    .unwrap();
+                assert_eq!(take_direct_resample_calls(), 1);
+                let got = out.encoder_input.as_f32();
+                let slice = got.as_slice().unwrap();
+                assert_eq!(slice.as_ptr() as usize, expected_ptr);
+                assert_eq!(slice.len(), hop);
+                assert_eq!(
+                    slice[..100].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                assert!(
+                    slice[100..]
+                        .iter()
+                        .all(|v| v.to_bits() == 0.0_f32.to_bits()),
+                    "short clip tail must be zero-padded over poisoned shelf"
+                );
+                let wire = out
+                    .encoder_input
+                    .into_wire_bytes_as(EncoderDtype::Float32)
+                    .unwrap();
+                drop(wire);
+                assert_eq!(scratch::take_f32_shelf_counts(), (1, 1));
+                assert_eq!(SHORT_SHELF.held(), before_held);
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn single_resampled_clip_returns_shelf_buffer_on_error_and_budget_refusal() {
+        static ERR_SHELF: scratch::Shelf<f32> = scratch::Shelf::new();
+        let processor = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
+        // Coprime source rate exceeds MAX_RESAMPLE_KERNEL_VALUES without overflowing 32-bit usize.
+        let bad_rate_clip = clip(257 * 17, 257);
+        let expected_width = resampled_length(
+            bad_rate_clip.samples.len(),
+            bad_rate_clip.sample_rate,
+            16_000,
+        )
+        .unwrap()
+        .max(160);
+        assert!(expected_width * size_of::<f32>() >= (1 << 20));
+        let valid_clip = clip(48_000 * 10, 48_000);
+
+        std::thread::spawn(move || {
+            scratch::with_f32_shelf(&ERR_SHELF, || {
+                // Cold-shelf miss on error must drop the fresh buffer without parking it on shelf.
+                let _ = scratch::take_f32_shelf_counts();
+                let err = processor
+                    .preprocess_decoded(std::slice::from_ref(&bad_rate_clip))
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, TransformError::ShapeError(m) if m.contains("no resampling kernel")),
+                    "cold error expected kernel size error, got {err:?}"
+                );
+                assert_eq!(
+                    scratch::take_f32_shelf_counts(),
+                    (0, 0),
+                    "cold-shelf miss error must neither take nor park fresh buffer"
+                );
+                assert_eq!(ERR_SHELF.held(), 0, "cold error must leave shelf empty");
+
+                scratch::give_f32_to_shelf(vec![0.0_f32; expected_width]);
+                let before_held = ERR_SHELF.held();
+                let _ = scratch::take_f32_shelf_counts();
+
+                let err = processor
+                    .preprocess_decoded(std::slice::from_ref(&bad_rate_clip))
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, TransformError::ShapeError(m) if m.contains("no resampling kernel")),
+                    "warm single error expected kernel size error, got {err:?}"
+                );
+                assert_eq!(
+                    scratch::take_f32_shelf_counts(),
+                    (1, 1),
+                    "resample error must return taken shelf buffer"
+                );
+                assert_eq!(
+                    ERR_SHELF.held(),
+                    before_held,
+                    "shelf held bytes must match after resample error"
+                );
+
+                // After one trim moves the buffer to `aside` (leaving `came_back` at capacity 0),
+                // a failing take from `aside` must reserve a slot and keep `held` exact.
+                assert_eq!(scratch::trim_shelf_if_quiet(), 0);
+                assert_eq!(ERR_SHELF.held(), before_held);
+                let _ = scratch::take_f32_shelf_counts();
+                let err = processor
+                    .preprocess_decoded(std::slice::from_ref(&bad_rate_clip))
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, TransformError::ShapeError(m) if m.contains("no resampling kernel")),
+                    "post-trim aside error expected kernel size error, got {err:?}"
+                );
+                assert_eq!(scratch::take_f32_shelf_counts(), (1, 1));
+                assert_eq!(ERR_SHELF.held(), before_held);
+                assert_eq!(scratch::trim_shelf_if_quiet(), 0);
+                assert_eq!(scratch::trim_shelf_if_quiet(), before_held);
+                assert_eq!(ERR_SHELF.held(), 0);
+
+                // Multi-clip batch error must also return the warm taken shelf buffer.
+                let batch_elems = 2 * expected_width;
+                let _ = scratch::trim_shelf_if_quiet();
+                let _ = scratch::trim_shelf_if_quiet();
+                scratch::give_f32_to_shelf(vec![0.0_f32; batch_elems]);
+                let batch_held = ERR_SHELF.held();
+                let _ = scratch::take_f32_shelf_counts();
+                let err = processor
+                    .preprocess_decoded(&[valid_clip, bad_rate_clip])
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, TransformError::ShapeError(m) if m.contains("no resampling kernel")),
+                    "multi-clip error expected kernel size error, got {err:?}"
+                );
+                assert_eq!(
+                    scratch::take_f32_shelf_counts(),
+                    (1, 1),
+                    "multi-clip resample error must return taken shelf buffer"
+                );
+                assert_eq!(ERR_SHELF.held(), batch_held);
+
+                let over_budget = clip(48_000 * 20, 48_000);
+                let _ = scratch::take_f32_shelf_counts();
+                let err = processor
+                    .preprocess_refs_with_budget(std::iter::once(&over_budget), 1024)
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, TransformError::ShapeError(m) if m.contains("output limit")),
+                    "budget refusal expected output limit error, got {err:?}"
+                );
+                assert_eq!(scratch::take_f32_shelf_counts(), (0, 0));
+                assert_eq!(ERR_SHELF.held(), batch_held);
+                let _ = scratch::trim_shelf_if_quiet();
+                let _ = scratch::trim_shelf_if_quiet();
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn native_rate_and_multi_clip_batches_skip_direct_resample() {
+        use crate::encoder_inputs::EncoderDtype;
+        static SKIP_SHELF: scratch::Shelf<f32> = scratch::Shelf::new();
+        let processor = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
+        let native = DecodedAudio {
+            samples: (0..16_000 * 20)
+                .map(|i| (i as f32 * 0.011).sin() * 0.5)
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let r48 = DecodedAudio {
+            samples: (0..48_000 * 10)
+                .map(|i| (i as f32 * 0.019).cos() * 0.4)
+                .collect(),
+            sample_rate: 48_000,
+        };
+        std::thread::spawn(move || {
+            scratch::with_f32_shelf(&SKIP_SHELF, || {
+                scratch::give_f32_to_shelf(vec![0.0_f32; 16_000 * 20]);
+                let before = SKIP_SHELF.held();
+                let _ = take_direct_resample_calls();
+                let _ = scratch::take_f32_shelf_counts();
+                let out = processor
+                    .preprocess_decoded(std::slice::from_ref(&native))
+                    .unwrap();
+                assert_eq!(take_direct_resample_calls(), 0);
+                drop(
+                    out.encoder_input
+                        .into_wire_bytes_as(EncoderDtype::Float32)
+                        .unwrap(),
+                );
+                assert_eq!(scratch::take_f32_shelf_counts(), (1, 1));
+                assert_eq!(SKIP_SHELF.held(), before);
+
+                let _ = take_direct_resample_calls();
+                let _ = scratch::take_f32_shelf_counts();
+                let out = processor.preprocess_decoded(&[r48.clone(), r48]).unwrap();
+                assert_eq!(take_direct_resample_calls(), 0);
+                drop(
+                    out.encoder_input
+                        .into_wire_bytes_as(EncoderDtype::Float32)
+                        .unwrap(),
+                );
+                assert_eq!(scratch::take_f32_shelf_counts(), (1, 1));
+                assert_eq!(SKIP_SHELF.held(), before);
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

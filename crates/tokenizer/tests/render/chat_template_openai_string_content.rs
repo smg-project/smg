@@ -1,20 +1,5 @@
-//! String message content under an "openai"-format chat template renders
-//! through the template's parts branch, as it does on the engine's own server.
-//!
-//! The serving engine hands a template it detects as "openai" format every message's string
-//! content as a one-item text part list, so such a template takes its parts
-//! branch for a plain string too. A template whose two branches differ (a
-//! separator after every part, a truthiness check on the content) renders a
-//! different prompt for the same request unless the gateway does the same, and
-//! the engine then sees one prompt from the gateway and another from its own
-//! front end: one token apart per system turn on the Gemma 4 template.
-//!
-//! The always-on cases use two small templates with the branch shapes found in
-//! the wild. With `GEMMA4_MODEL_DIR` (a Gemma 4 checkpoint's `tokenizer.json`,
-//! `tokenizer_config.json` and `chat_template.jinja`) the prompts and ids of
-//! `tests/fixtures/gemma4/render_ids_fixtures.json`, recorded from the engine's
-//! own `/tokenize`, are checked as well; without it that case prints a skip
-//! notice and passes.
+//! The engine gives an "openai"-format template every string content as a one-item text part list,
+//! so the gateway must render through the parts branch too.
 
 use std::{collections::HashMap, path::PathBuf};
 
@@ -26,8 +11,6 @@ use llm_tokenizer::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// Each part is followed by a space, a string is only trimmed: the first
-/// message's branches of the Gemma 4 template.
 const PART_SEPARATOR_TEMPLATE: &str = r"{%- for message in messages -%}
 {{- '<|' + message['role'] + '|>' -}}
 {%- if message['content'] is string -%}
@@ -41,9 +24,6 @@ const PART_SEPARATOR_TEMPLATE: &str = r"{%- for message in messages -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}";
 
-/// A truthiness check on the first message's content decides between the
-/// request's system prompt and a default one: an empty string is false, a
-/// one-item part list is not (the MiniMax templates).
 const TRUTHINESS_TEMPLATE: &str = r"{%- if messages[0]['role'] == 'system' -%}
 {%- if messages[0]['content'] -%}
 {{- '<|system|>' -}}
@@ -70,8 +50,6 @@ const TRUTHINESS_TEMPLATE: &str = r"{%- if messages[0]['role'] == 'system' -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}";
 
-/// Render through a template detected as the parts format, with the
-/// generation prompt, like the gateway's chat path.
 #[expect(clippy::expect_used, reason = "test helper — panics are intentional")]
 fn render_openai(template: &str, messages: &[Value]) -> String {
     let state = ChatTemplateState::new(Some(template.to_string())).expect("template parses");
@@ -156,8 +134,6 @@ fn a_string_format_template_keeps_string_content() {
     );
 }
 
-/// One recorded request: the engine's prompt token ids for it and the prompt
-/// they spell.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {

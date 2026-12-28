@@ -1,6 +1,3 @@
-//! Cases of the routing key's settings: where the configured headers of a
-//! key land, and what the sticky override writes.
-
 use super::*;
 
 #[test]
@@ -12,14 +9,11 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
         keyed
     };
 
-    // The manual policy reads the configured headers, then the routing key
-    // header. Its rule names the first as the sticky one and lists them, each
-    // once and lowercase, where there is more than one.
     let both = |document: &mut Value| {
         document["view"]["headers"] = json!(["x-session-id", "x-smg-routing-key"]);
-        let sessions = &mut document["sessions"]["manual"];
-        sessions["sticky_header"] = json!("x-session-id");
-        sessions["headers"] = json!(["x-session-id", "x-smg-routing-key"]);
+        document["view"]["routing_key"] = json!({
+            "sources": [{ "header": "x-session-id" }, { "header": "x-smg-routing-key" }]
+        });
     };
     let listed = ["X-Session-Id", "x-smg-routing-key", "x-session-id"];
     assert_eq!(
@@ -37,8 +31,6 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
         "with no header configured the manual policy still reads the routing key header"
     );
 
-    // The prefix ring reads the configured headers alone, and none is no
-    // block. The hash ring reads the routing key header behind them.
     let sources = |name: &str, sources: Value| {
         edited(preset(name), |document| {
             document["view"]["routing_key"] = json!({ "sources": sources });
@@ -71,8 +63,6 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
         ))
     );
 
-    // Eight sources bound a block. The manual policy's rule holds the
-    // configured headers, bounded by the view: 256 with the routing key header.
     let eight: Vec<String> = (0..8).map(|n| format!("x-key-{n}")).collect();
     let eight: Vec<&str> = eight.iter().map(String::as_str).collect();
     assert!(matches!(
@@ -83,16 +73,23 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
             ..
         })
     ));
-    assert!(keyed("manual", &eight).policy_document().is_ok());
+    assert!(matches!(
+        keyed("manual", &eight).policy_document(),
+        Err(RoutingSettingsError::UnsupportedSetting {
+            setting: "routing_key_override.headers",
+            reason: "a spec names eight sources of its key at most",
+            ..
+        })
+    ));
+    let seven_manual = keyed("manual", &eight[..7]);
+    let written = seven_manual.policy_document().expect("eight sources");
+    assert!(validated(&written).is_ok());
     // The hash ring's two client sources are counted apart: seven
     // configured headers and the routing key header are its eight.
     let seven = keyed("consistent_hashing", &eight[..7]);
     let written = seven.policy_document().expect("eight sources");
     assert!(validated(&written).is_ok());
 
-    // The hash ring reads a configured `x-forwarded-for` both ways,
-    // within the cap as a session's key and whole as a client's. The
-    // document names it twice, and the controller's check takes it.
     let both_ways = keyed("consistent_hashing", &["x-forwarded-for"]);
     let document = sources(
         "consistent_hashing",
@@ -107,7 +104,6 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
     assert_eq!(both_ways.policy_document().as_ref(), Ok(&document));
     assert!(validated(&document).is_ok());
 
-    // No other policy reads a key, so its document names no source.
     let keyed_policies = ["manual", "prefix_hash", "consistent_hashing"];
     for name in PRESETS
         .iter()
@@ -129,9 +125,6 @@ fn the_override_adds_the_requests_id_where_a_policy_keeps_its_own_key() {
         overridden
     };
 
-    // The hash ring keeps its own placement under the override. Its
-    // sources gain the request's id behind the headers, and every source
-    // loses its turn and retry suffixes.
     assert_eq!(
         overridden("consistent_hashing").policy_document(),
         Ok(edited(preset("consistent_hashing"), |document| {
@@ -148,8 +141,6 @@ fn the_override_adds_the_requests_id_where_a_policy_keeps_its_own_key() {
         }))
     );
 
-    // The manual policy's rule says headers alone. The id and the strip
-    // take the view's block, and the rule then names no header.
     assert_eq!(
         overridden("manual").policy_document(),
         Ok(edited(preset("manual"), |document| {
@@ -157,12 +148,9 @@ fn the_override_adds_the_requests_id_where_a_policy_keeps_its_own_key() {
                 "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
                 "strip_lineage": true
             });
-            document["sessions"]["manual"]["sticky_header"] = json!("");
         }))
     );
 
-    // Behind other configured headers the gateway reads the routing key
-    // header as sent, and a block strips every source or none.
     let mut behind = overridden("consistent_hashing");
     behind.routing_key_override.headers = vec!["x-session-id".to_string()];
     assert_eq!(
@@ -173,7 +161,6 @@ fn the_override_adds_the_requests_id_where_a_policy_keeps_its_own_key() {
         )
     );
 
-    // The encode side reads no key and the override never places it.
     let mut plan = RoutingSettings {
         mode: ModeSettings::EncodePrefillDecode {
             encode_policy: Some(PolicySettings::RoundRobin),
@@ -189,9 +176,6 @@ fn the_override_adds_the_requests_id_where_a_policy_keeps_its_own_key() {
     assert_eq!(sources, Ok(Some(5)));
 }
 
-/// The rule's key is the configured headers, then the request's id, each
-/// without its turn and retry suffixes. The view lists the headers, so the
-/// rule's cap reads the key's text.
 #[test]
 fn the_override_lands_as_a_session_rule_beside_a_policy_that_reads_no_key() {
     for name in PLACED {
@@ -217,12 +201,8 @@ fn the_override_lands_as_a_session_rule_beside_a_policy_that_reads_no_key() {
     }
 }
 
-/// A header's key leads the prompt, as under the prefix ring alone: the gateway
-/// hands its policy that key without its suffixes
-/// (`model_gateway/src/policies/registry.rs`, `sticky_header_key`). The
-/// request's own id names the session alone: the gateway's policy never hashes
-/// it (`model_gateway/src/policies/prefix_hash.rs`, `select_worker_impl`). With
-/// no header configured the id is the one source.
+/// The gateway's prefix_hash policy never hashes the request's own id, so the id names the session
+/// alone.
 #[test]
 fn the_override_lands_as_a_session_rule_beside_the_prefix_ring() {
     let expected = edited(preset("prefix_hash"), |document| {
@@ -256,9 +236,6 @@ fn the_override_lands_as_a_session_rule_beside_the_prefix_ring() {
     assert!(document.view.headers.is_empty());
 }
 
-/// `passthrough` picks alone, so its place answers with one pick under the
-/// settings as they default. Under the override the answer names the rule: no
-/// caller is told to pick by itself past a pinned key.
 #[test]
 fn the_overrides_rule_keeps_a_place_from_one_pick() {
     let place_of = |settings: RoutingSettings| {
@@ -276,10 +253,6 @@ fn the_overrides_rule_keeps_a_place_from_one_pick() {
     assert_eq!(place_of(sticky("passthrough")), (false, true));
 }
 
-/// Checks `document` in a stock controller's catalog beside the same document
-/// with the word `told` on each binding's rule, where the settings write
-/// `untold`. The two answers are one: the word costs the document nothing
-/// there. Says whether the catalog takes the document whole.
 fn taken_on_file_as_told(document: &PolicySpec, row: &str) -> bool {
     let served = StageRegistry::builtin();
     let on_file = |document: &PolicySpec| document.validate_in(&served, &[]).err();
@@ -298,8 +271,6 @@ fn taken_on_file_as_told(document: &PolicySpec, row: &str) -> bool {
     answer.is_none()
 }
 
-/// The override's rule keeps what it places from the profile, and a
-/// controller's file of leases keeps each side's word of a pair.
 #[test]
 fn a_stock_controller_takes_the_overrides_rule_on_a_pair() {
     let said = |name: &str| {
@@ -315,11 +286,6 @@ fn a_stock_controller_takes_the_overrides_rule_on_a_pair() {
     assert!(taken_on_file_as_told(&said("random"), "random"));
 }
 
-/// An encode request's pair is filed as a pair's is, each side under its own
-/// word. The encode mode says its three sides under one binding with a pair
-/// mode's rule, and a gateway of many routers binds a single request behind it
-/// with the rule too
-/// (`the_override_lands_on_the_pair_of_a_plan_with_an_encode_side`).
 #[test]
 fn a_stock_controller_takes_the_overrides_rule_under_an_encode_side() {
     let said = |name: &str, many: bool| {
@@ -350,11 +316,6 @@ fn a_stock_controller_takes_the_overrides_rule_under_an_encode_side() {
     ));
 }
 
-/// A key's first worker is drawn by the assignment, and the pins' order follows
-/// it: the latest worker leads under `delegate`, the first under the sticky
-/// map's own three. Either time at zero pins a key for ever. Each configured
-/// header is a source, lowercase and once, ahead of the request's id, which is
-/// the one source with none configured.
 #[test]
 fn the_overrides_settings_land_in_its_session_rule() {
     let written = |set: &dyn Fn(&mut RoutingKeyOverrideSettings)| {
@@ -374,7 +335,6 @@ fn the_overrides_settings_land_in_its_session_rule() {
     ] {
         let (rule, ..) = written(&|sticky| sticky.assignment_mode = assignment);
         assert_eq!((rule.assignment, rule.recovery), (assignment, recovery));
-        // The rule reads nothing of the policy beside it.
         let mut other = sticky("power_of_two");
         other.routing_key_override.assignment_mode = assignment;
         let document = other.policy_document().expect("a document");
@@ -429,17 +389,8 @@ fn the_overrides_settings_land_in_its_session_rule() {
     assert_eq!(sources(&[]), ("rid".to_string(), String::new()));
 }
 
-/// The override's rule places a pair's two sides, each by its own session, and
-/// no item: the gateway's sticky map pins a key a role at a time (single,
-/// prefill or decode) and has no role for an encoder
-/// (`model_gateway/src/policies/registry.rs`, `select_sticky`). An item goes to
-/// its encoder by the encode policy, with no key of the request's
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs`,
-/// `assign_encode_workers`).
-///
-/// So the encode mode says its three sides under one binding with the rule and
-/// the view's key sources as in the pair mode, under every policy the rule
-/// lands beside (the prefix ring too).
+/// The gateway's sticky map pins a key per role (single, prefill, decode) and has no role for an
+/// encoder, so the rule places no item.
 #[test]
 fn the_override_lands_on_the_pair_of_a_plan_with_an_encode_side() {
     for name in PLACED.into_iter().chain(["prefix_hash"]) {
@@ -474,15 +425,6 @@ fn the_override_lands_on_the_pair_of_a_plan_with_an_encode_side() {
     }
 }
 
-/// A gateway of many routers says its plan of three sides as the two families a
-/// pair mode of one router says over HTTP, with the encode side ahead of the
-/// pair's two. The binding of three sides and the binding of every other
-/// request behind it each hold the override's rule over the same sources. The
-/// routers share one sticky map (`model_gateway/src/routers/factory.rs`,
-/// `create_igw_routers`) that pins a key a role at a time
-/// (`model_gateway/src/policies/registry.rs`, `select_sticky`), so a regular
-/// configuration says it as a pair configuration with no side policy does,
-/// under every policy the override places.
 #[test]
 fn the_override_lands_as_a_session_rule_on_both_bindings_of_many_routers() {
     let rule = json!({
@@ -520,8 +462,6 @@ fn the_override_lands_as_a_session_rule_on_both_bindings_of_many_routers() {
         let applied = validated(&three).expect("a gateway's check takes the document");
         assert!(applied.engine().needs().session_in_flight, "{name}");
     }
-    // With no header configured a key is the request's own id alone, of
-    // many routers as of one.
     let mut by_id = RoutingSettings {
         mode: pair_mode(None, None),
         ..sticky("round_robin")
@@ -534,12 +474,6 @@ fn the_override_lands_as_a_session_rule_on_both_bindings_of_many_routers() {
     assert_eq!(many_routers(by_id).policy_document(), Ok(three));
 }
 
-/// A pair may hold a side under `consistent_hashing`, which keeps a routing
-/// key's handling to itself. The override then lands as the session rule of the
-/// other side alone (the rule's `sides`), the rule the binding of single
-/// requests holds with the side named. The sticky map places a role at a time:
-/// beside a hash side it places the other alone
-/// (`model_gateway/src/policies/registry.rs`, `sticky_for`).
 #[test]
 fn the_overrides_rule_names_the_side_it_places_beside_a_side_that_reads_the_key() {
     use crate::engine::SessionSides;
@@ -557,7 +491,6 @@ fn the_overrides_rule_names_the_side_it_places_beside_a_side_that_reads_the_key(
             };
             let document = pair.policy_document().expect("the pair's document");
             let form = serde_json::to_value(&document).expect("a document serializes");
-            // The pair's binding, then the binding of single requests.
             let bindings = form["bindings"].as_array().expect("the bindings");
             let [paired, single] = bindings.as_slice() else {
                 panic!("{name}: a pair's binding and a single's, got {bindings:?}");
@@ -579,21 +512,13 @@ fn the_overrides_rule_names_the_side_it_places_beside_a_side_that_reads_the_key(
     }
 }
 
-/// No binding of the override stands behind the pair's in two configurations:
-/// the hash policy as the main policy, and a gateway of one router over gRPC or
-/// ZMQ, which plans the pair alone. The view lists the session's headers alone,
-/// as under the override on a single binding; the hash side's client sources
-/// stay in the view's routing key block, where its ring reads them.
 #[test]
 fn a_mixed_pairs_view_lists_no_client_header_where_no_single_rule_stands_behind_it() {
     let placed = || Some(at_flag_defaults("round_robin"));
-    // The hash policy is the main one, and the prefill side's with it:
-    // the binding of single requests holds no rule.
     let under_the_ring = RoutingSettings {
         mode: pair_mode(None, placed()),
         ..sticky("consistent_hashing")
     };
-    // One router over gRPC or ZMQ binds no single request.
     let alone = |connection_mode| RoutingSettings {
         connection_mode,
         mode: pair_mode(Some(PolicySettings::ConsistentHashing), None),
@@ -620,9 +545,6 @@ fn a_mixed_pairs_view_lists_no_client_header_where_no_single_rule_stands_behind_
     }
 }
 
-/// The settings name a side only in a rule that places one side of a pair. No
-/// rule holds a `sides` key under each preset's policy at its flags' defaults,
-/// alone and on both sides of a pair, override on and off.
 #[test]
 fn the_settings_name_no_side_in_any_other_document() {
     for name in PRESETS {
@@ -642,10 +564,6 @@ fn the_settings_name_no_side_in_any_other_document() {
     }
 }
 
-/// Beside sides that read the routing key themselves the override's rule is the
-/// single binding's alone, and the plan of three sides stands: the rule places
-/// no side of it. Beside a main policy that reads the key itself the rule is
-/// the binding's of three sides alone, on the pair's two sides.
 #[test]
 fn many_routers_write_the_overrides_rule_where_the_override_places_a_request() {
     let rules = |document: &PolicySpec| -> Vec<bool> {
@@ -684,17 +602,11 @@ fn many_routers_write_the_overrides_rule_where_the_override_places_a_request() {
     assert_eq!(rules(&both), [true, false]);
     assert_eq!(validated(&both).err(), None);
 
-    // A label names one more policy the override may place. Its model's
-    // binding takes the rule, ahead of the main policy's own, which holds
-    // none here.
     let labelled = with_labels(&ringed, &[("m", "round_robin")]).expect("a labelled document");
     assert_eq!(rules(&labelled), [true, true, false]);
     assert_eq!(labelled.bindings[1].matcher.model, "m");
     assert_eq!(validated(&labelled).err(), None);
 
-    // Where every policy of the settings reads the key itself, the
-    // override places a label's policy alone: the model's binding takes
-    // the rule, and the main policy's own holds none.
     let mut keyed = many_routers(config(PolicySettings::ConsistentHashing));
     keyed.routing_key_override.enabled = true;
     keyed.routing_key_override.headers = vec![MANUAL_SESSION_HEADER.to_string()];
@@ -709,10 +621,6 @@ fn many_routers_write_the_overrides_rule_where_the_override_places_a_request() {
     assert!(own.is_some(), "the label's model is bound");
     assert_eq!(validated(&alone).err(), None);
 
-    // A label the settings cannot say is refused by its own name, as in every
-    // gateway, and its host leaves it out: the model stays under the main
-    // policy's binding. So the hash policy where the override's headers leave
-    // the routing key header out, and a prefix ring beside another block size.
     let mut sized = many_routers(RoutingSettings {
         mode: pair_mode(
             Some(PolicySettings::RoundRobin),
@@ -740,14 +648,6 @@ fn many_routers_write_the_overrides_rule_where_the_override_places_a_request() {
     }
 }
 
-/// The override places one side of the pair, and the rule of the binding of
-/// three sides names it. Where no prefix ring stands beside another block size
-/// and the check takes the document of three sides, a gateway of many routers
-/// says a mixed pair's document as one router does over HTTP, with the encode
-/// side ahead of the pair's two. That holds under every policy the rule lands
-/// beside, where the binding of single requests holds the rule too, and under
-/// the hash policy as the main one, where the rule of three sides is the
-/// document's one.
 #[test]
 fn many_routers_name_the_side_the_override_places_beside_a_side_that_reads_the_key() {
     let ring = || Some(PolicySettings::ConsistentHashing);
@@ -764,7 +664,6 @@ fn many_routers_name_the_side_the_override_places_beside_a_side_that_reads_the_k
             pairs.push((pair, placed, 2));
         }
     }
-    // The hash policy is the main one, and the prefill side's with it.
     let under_the_ring = RoutingSettings {
         mode: pair_mode(None, Some(at_flag_defaults("round_robin"))),
         ..sticky("consistent_hashing")
@@ -787,15 +686,6 @@ fn many_routers_name_the_side_the_override_places_beside_a_side_that_reads_the_k
     }
 }
 
-/// The override's rule reads no block, so the plan of three sides keeps under
-/// it the one size it has without it, and no ring of many routers is held to
-/// its own blocks for the rule. A policy that names a size beside a prefix ring
-/// leaves both bindings at that size where the controller's check takes the
-/// document: blocks of 48 tokens beside a ring of 256, and blocks of 8 beside a
-/// ring of 8, the size the pair's own document names for that ring. Where the
-/// check refuses the document, the pair's own plan stands with the rule, as a
-/// gateway of one router plans it: at blocks of 512 tokens a ring of 256 holds
-/// no whole one.
 #[test]
 fn many_routers_keep_the_documents_one_block_size_under_the_override() {
     let ring = |depth: usize| {
@@ -827,10 +717,7 @@ fn many_routers_keep_the_documents_one_block_size_under_the_override() {
     for (settings, blocks, side) in [
         (sized(48, 256), 48, None),
         (sized(8, 8), 8, None),
-        // A prefill side that reads the key itself: the pair's rule names
-        // the ring's side.
         (mixed, 48, Some("decode")),
-        // The ring is the main policy's, beside sides that name the size.
         (under_the_ring, 48, None),
     ] {
         let said = many_routers(settings.clone()).policy_document();
@@ -843,10 +730,6 @@ fn many_routers_keep_the_documents_one_block_size_under_the_override() {
         let sides = rule.and_then(|rule| rule.sides.clone());
         assert_eq!(sides, side.map(|side| vec![side.to_owned()]), "{blocks}");
         assert_eq!(validated(&both).err(), None, "{blocks}");
-        // A gateway of one router holds each ring to the depth its key ends at:
-        // it plans the pair alone where the size would end the key short of it.
-        // Where the depth ends on a block of the size it says both families at
-        // that size: this document but for its encode side.
         let alone = pair_alone(&settings).expect("the pair's own document");
         let one_router = settings.policy_document();
         let one_router = one_router.expect("the document of one router");
@@ -855,15 +738,11 @@ fn many_routers_keep_the_documents_one_block_size_under_the_override() {
         } else {
             assert_eq!(one_router, alone, "{blocks}");
         }
-        // With the override off the gateway's document has the same size.
         let mut off = many_routers(settings);
         off.routing_key_override.enabled = false;
         let silent = off.policy_document().expect("the document with no rule");
         assert_eq!(silent.view.block_size, size, "{blocks}");
     }
-    // The pair's own document names the size its ring of 8 tokens counts
-    // in, the ring's depth, and the check takes it: held to its own
-    // blocks, that ring keeps the gateway its start.
     let own = pair_alone(&many_routers(sized(8, 8))).expect("the pair's own document");
     assert_eq!(
         (own.view.block_size, validated(&own).err()),
@@ -879,13 +758,6 @@ fn many_routers_keep_the_documents_one_block_size_under_the_override() {
     assert_eq!(many_routers(lost).policy_document(), alone);
 }
 
-/// The rule lands where the override places one of the settings' own policies
-/// in a gateway of many routers: the main policy, the prefill side's or the
-/// decode side's, in the regular, pair and encode modes (`override_lands`). A
-/// side the mode names no policy for runs the main one, and the encode mode's
-/// pair answers as the pair mode's whatever policy its encode side names: the
-/// rule places no item. It lands under no other settings: the override off, a
-/// gateway of one router, three policies that read the key themselves.
 #[test]
 fn the_override_lands_where_it_places_a_policy_of_many_routers() {
     let ring = || PolicySettings::ConsistentHashing;
@@ -907,7 +779,6 @@ fn the_override_lands_where_it_places_a_policy_of_many_routers() {
             prefill_policy: Some(prefill.clone()),
             decode_policy: Some(decode.clone()),
         };
-        // The encode side under a policy the override would place: not read.
         for mode in [pair, encode(None), encode(Some(turns()))] {
             let asked = format!("{named}, {mode:?}");
             assert_eq!(override_lands(&mode, &main, true, true), lands, "{asked}");
@@ -935,12 +806,6 @@ fn the_override_lands_where_it_places_a_policy_of_many_routers() {
     }
 }
 
-/// The override lands as the same session rule on the pair's binding and on the
-/// binding of single requests behind it, and the view names the sources they
-/// read; nothing else of the pair mode's document moves. The rule places each
-/// side by its own session, as the gateway's sticky map places each role under
-/// the role's own key (`model_gateway/src/policies/registry.rs`,
-/// `select_sticky`).
 #[test]
 fn the_override_lands_as_a_session_rule_on_a_pair_whose_sides_read_no_key() {
     let paired = |settings: RoutingSettings| RoutingSettings {

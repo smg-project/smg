@@ -1,0 +1,55 @@
+shows: A gRPC worker whose health probes fail leaves rotation so the survivor serves every request, and probes that pass again bring it back.
+
+not_under:
+  - file: not-under-held-to-b.yaml
+    why: Held to `b` by their `x-pin` header, the requests of the outage find no survivor and are refused.
+
+gateway:
+  # One attempt a request: one placed on the dead worker would fail, not move on.
+  args:
+    - --retry-max-retries
+    - "1"
+    - --health-check-interval-secs
+    - "1"
+    - --health-failure-threshold
+    - "2"
+    - --health-success-threshold
+    - "2"
+    - --health-check-timeout-secs
+    - "1"
+
+workers:
+  - name: a
+    wire: grpc
+  # `b` alone serves this context length: the neighbouring spec holds `while-dead` to it.
+  - name: b
+    wire: grpc
+    args: [--context-length, "65536"]
+
+script:
+  - send: { as: before, count: 4 }
+  - kill: b
+  # Health is pulled: two probes that fail take `b` out. Load is pushed, and a
+  # dead worker pushes none, so no step waits for a report of it.
+  - until:
+      metric: { name: smg_worker_health, labels: { worker: "${b}" }, is: 0 }
+  - send: { as: while-dead, count: 4, headers: { x-pin: b } }
+  # The step ends once the gateway lists `b` healthy: two probes that pass.
+  - restart: b
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers: { of: before, status: 200, worker: { a: 2, b: 2 }, in_turn: true, attempts: 1 }
+  - answers: { of: while-dead, status: 200, worker: { a: 4 }, attempts: 1 }
+  - answers: { of: after, status: 200, worker: { a: 2, b: 2 }, in_turn: true, attempts: 1 }
+  # `b` alone: under the neighbouring spec the count of `a` would fail beside `while-dead`.
+  - received: { b: 4 }
+  - metric:
+      name: smg_worker_health
+      labels: { worker: "${b}" }
+      is: 1
+  # The two probes that took `b` out, and any that failed until it was back.
+  - metric:
+      name: smg_worker_health_checks_total
+      labels: { result: failure }
+      min: 2

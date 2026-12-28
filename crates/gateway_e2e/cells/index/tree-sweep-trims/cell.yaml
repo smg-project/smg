@@ -1,0 +1,43 @@
+shows: A sweep trims the tree to its bound of 32 tokens, so the older prefix is placed afresh while the newer one returns to its holder.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Two prompts of two blocks each go to `a`; `new` is the later one.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, waiting: 4 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - send:
+      as: old-first
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32" }
+  - send:
+      as: new-first
+      count: 1
+      headers: { x-smg-routing-tokens: "101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132" }
+  # Past a sweep, if one runs.
+  - wait: { ms: 2500 }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - send:
+      as: new-again
+      count: 1
+      headers: { x-smg-routing-tokens: "101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132" }
+  - send:
+      as: old-again
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32" }
+
+expect:
+  - answers: { of: old-first, status: 200, worker: { a: 1 } }
+  - answers: { of: new-first, status: 200, worker: { a: 1 } }
+  - answers: { of: new-again, status: 200, worker: { a: 1 } }
+  - answers: { of: old-again, status: 200, worker: { b: 1 } }

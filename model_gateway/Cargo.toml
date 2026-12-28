@@ -1,6 +1,6 @@
 [package]
 name = "smg"
-version = "1.17.0-dev"
+version = "1.19.0-dev"
 edition = "2021"
 rust-version.workspace = true
 description = "High-performance model-routing gateway for large-scale LLM deployments"
@@ -14,6 +14,7 @@ authors = [
 keywords = ["llm", "inference", "gateway", "load-balancer", "openai"]
 readme = "../README.md"
 categories = ["web-programming", "network-programming"]
+autobenches = false
 
 [features]
 default = ["grpc-client", "jemalloc-stats", "providers"]
@@ -38,7 +39,7 @@ provider-gemini = ["smg-external-router/gemini"]
 providers = ["provider-openai", "provider-anthropic", "provider-gemini"]
 # Client-configuration and benchmark/test seams for the gateway's integration
 # tests and benches (enabled by `smg-gateway-tests`, `smg-test-harness`, and
-# benches that require it; never in production builds).
+# `smg-gateway-benches`; never in production builds).
 # It turns on the worker crate's test support, which the gateway's re-exports.
 # And the Grand Central crate's: the reference index's cases read its lookup over
 # holders a caller scored.
@@ -182,7 +183,6 @@ smg-worker = { workspace = true, features = ["test-util"] }
 smg-external-router.workspace = true
 # Enable the mock engine for the ZMQ client's loopback tests.
 engine-zmq-client = { workspace = true, features = ["mock-engine"] }
-criterion = { version = "0.8", features = ["html_reports"] }
 mock-worker = { path = "../crates/mock_worker" }
 tower = { version = "0.5", features = ["util"] }
 # Used by PD metrics integration tests to capture metric emission via a
@@ -191,141 +191,18 @@ metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 http-body-util = "0.1"
 portpicker = "0.1"
-lazy_static = "1.5"
 wasm-encoder = "0.263"
 rsa = "0.10"
 validator = "0.20.0"
 tracing-test = "0.2"
 tokio = { workspace = true, features = ["test-util"] }
 kv-index.workspace = true
-# The bellwether render-parity test reads the fixture manifests (TOML).
-toml = "1.1"
-wasmtime-wasi = { workspace = true }
 lru = { workspace = true }
-wat = "1.252"
 zip = "9.0"
-# The KV-index exactness tests and the decision bench run the mock engine's
-# streams through the relay's decoder and normalizer into the gateway's index.
+# The KV-index exactness tests run the mock engine's streams through the
+# relay's decoder and normalizer into the gateway's index.
 engine-servicer.workspace = true
 rmp-serde.workspace = true
-
-[[bench]]
-name = "wasm_middleware_latency"
-harness = false
-path = "benches/wasm_middleware_latency.rs"
-
-[[bench]]
-name = "request_processing"
-harness = false
-path = "benches/request_processing.rs"
-
-[[bench]]
-name = "router_registry_bench"
-harness = false
-
-[[bench]]
-name = "tokenizer_benchmark"
-harness = false
-path = "benches/tokenizer_benchmark.rs"
-
-[[bench]]
-name = "manual_policy_benchmark"
-harness = false
-path = "benches/manual_policy_benchmark.rs"
-
-[[bench]]
-name = "radix_tree_benchmark"
-harness = false
-path = "benches/radix_tree_benchmark.rs"
-
-[[bench]]
-name = "wasm_instantiation"
-harness = false
-path = "benches/wasm_instantiation.rs"
-
-[[bench]]
-name = "routing_allocation_bench"
-harness = false
-path = "benches/routing_allocation_bench.rs"
-
-[[bench]]
-name = "sync_alloc_bench"
-harness = false
-path = "benches/sync_alloc_bench.rs"
-
-[[bench]]
-name = "workers_endpoint"
-harness = false
-path = "benches/workers_endpoint.rs"
-
-[[bench]]
-name = "scheduler_admission"
-harness = false
-path = "benches/scheduler_admission.rs"
-
-[[bench]]
-name = "rate_limit_reserve"
-harness = false
-path = "benches/rate_limit_reserve.rs"
-
-[[bench]]
-name = "scheduler_load"
-harness = false
-path = "benches/scheduler_load.rs"
-
-[[bench]]
-name = "policy_selection"
-harness = false
-path = "benches/policy_selection.rs"
-required-features = ["test-util"]
-
-[[bench]]
-name = "kv_index_decision"
-harness = false
-path = "benches/kv_index_decision.rs"
-required-features = ["test-util"]
-
-[[bench]]
-name = "access_log"
-harness = false
-path = "benches/access_log.rs"
-
-[[bench]]
-name = "sse_rechunk"
-harness = false
-path = "benches/sse_rechunk.rs"
-
-[[bench]]
-name = "dispatch_tickets"
-harness = false
-path = "benches/dispatch_tickets.rs"
-required-features = ["test-util"]
-
-[[bench]]
-name = "stream_state_machines"
-harness = false
-path = "benches/stream_state_machines.rs"
-required-features = ["test-util"]
-
-[[bench]]
-name = "forced_call_stream"
-harness = false
-path = "benches/forced_call_stream.rs"
-required-features = ["test-util"]
-
-[[bench]]
-name = "symphony_messages_stream"
-harness = false
-path = "benches/symphony_messages_stream.rs"
-required-features = ["test-util"]
-
-# One request's routing under the classic policies: a fixed count of
-# decisions a cell, so the same binary counts instructions.
-[[bench]]
-name = "decision_paths"
-harness = false
-path = "benches/decision_paths.rs"
-required-features = ["test-util"]
 
 [lints]
 workspace = true

@@ -1,25 +1,3 @@
-//! Compare `place_ruled` (admit all), `place_held` (last worker per list) and
-//! `place_but_first` (all but the first per list) with `place` on the same cell.
-//!
-//! When the rule checks picks first, accepting the first decision avoids checking the lists
-//! against the rule. If the picks fail the rule, the call can check the lists and decide
-//! again among admitted workers. For a rejected single `passthrough` pick, the rule continues
-//! in list order without another decision if it finds an eligible worker. On open lists it
-//! reaches the last worker for `place_held` and the second for `place_but_first` if present.
-//!
-//! For single requests, a picker that takes turns or a scorer that orders by rows normally
-//! checks the list before deciding among admitted workers. `place_ruled` also checks the
-//! pick. With `place_but_first` the turn-taking picker reads each admitted worker once.
-//! A plain request without a budget can use a two-worker draw on at least 16 workers. The
-//! rule then checks drawn workers and the call can fall back to the list if draws fail.
-//!
-//! Pair and encode rules apply only to prefills and decodes. Both lists are checked before
-//! the first decision if a profile that may decide either side holds it to the rule. This
-//! includes pickers that take turns and row-ordering scorers without a two-row draw. See
-//! `kept` for verdict reuse. With `place_ruled` and `--refused limit`, a pair checks both
-//! lists before waiting for prefill room. An early check keeps the first wait. A check after
-//! the decision needs a second decision to establish the wait.
-
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     OnceLock,
@@ -34,8 +12,6 @@ pub(super) const ENTRY: &str = "place_ruled";
 
 pub(super) const HELD: &str = "place_held";
 
-/// Pair only. Reject the open first prefill and all decodes. A retry is then restricted to
-/// overloaded prefills, so the binding's rule for a fully overloaded list sheds the request.
 pub(super) const ALONE: &str = "place_alone";
 
 pub(super) const BUT_FIRST: &str = "place_but_first";
@@ -57,9 +33,6 @@ fn lends_a_cell(run: &Run) -> bool {
     matches!(run.entry.as_str(), KEPT | BUT_FIRST_KEPT)
 }
 
-/// Call once per fleet. In pair and encode `_kept` runs the first request checks both lists
-/// and later requests read the verdict. Compare with the corresponding uncached entry.
-/// Single requests lend no cell.
 pub(super) fn kept(run: &Run) -> Kept {
     lends_a_cell(run).then(|| &*Box::leak(Box::new(RuleCell::new())))
 }
@@ -72,7 +45,6 @@ static LENT: AtomicBool = AtomicBool::new(false);
 
 static STATED: AtomicBool = AtomicBool::new(false);
 
-/// `place_held` relies on all lists it checks using the same numbering and address suffix.
 static LAST: OnceLock<String> = OnceLock::new();
 
 pub(super) fn stated(run: &Run) -> bool {

@@ -1,12 +1,3 @@
-//! What the admin RPCs check before an engine is asked anything, and the
-//! RPCs themselves where the engine's wire carries them: `FlushCache`,
-//! `StartProfile` and `StopProfile` are the scheduler's own control requests
-//! (SGLang's `FlushCacheReqInput` and `ProfileReq` through the plugin's
-//! control call; a TokenSpeed scheduler of the control-wire revision takes
-//! the same call), carried to every rank and aggregated as the Python
-//! servicers aggregate their per-rank results. A wire without control calls
-//! answers UNIMPLEMENTED naming the gap (the adapter's word).
-
 use engine_zmq_adapter::{
     admin::{flush_reply_wait, PROFILE_WAIT},
     SglangProfileStart,
@@ -17,9 +8,7 @@ use tracing::warn;
 
 use crate::servicer::Shared;
 
-/// `FlushCache`'s `timeout_s`, as the Python servicer accepts it: finite and
-/// non-negative (a zero flushes at once or refuses), anything else refused
-/// as INVALID_ARGUMENT.
+/// Finite and non-negative as the Python servicer accepts it; a zero flushes at once or refuses.
 pub(crate) fn flush_timeout(timeout_s: f32) -> Result<f32, Status> {
     if !timeout_s.is_finite() || timeout_s < 0.0 {
         return Err(Status::invalid_argument(
@@ -38,7 +27,6 @@ pub(crate) async fn flush_cache(
     let wait = flush_reply_wait(timeout_s);
     match engine.flush_cache_control(timeout_s, wait).await {
         Ok((success, message)) => Ok(common::FlushCacheResponse { success, message }),
-        // A wire without control calls: the adapter's own refusal, as is.
         Err(status) if status.code() == Code::Unimplemented => Err(status),
         Err(status) if status.code() == Code::DeadlineExceeded => {
             Err(Status::deadline_exceeded(format!(

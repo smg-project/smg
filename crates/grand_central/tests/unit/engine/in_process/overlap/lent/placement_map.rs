@@ -1,12 +1,5 @@
-//! Under a hash index, only the single phase can use a lent placement map. The profile must
-//! read sent prefixes and take named rows. A lent map replaces the cache-event index even
-//! when that index holds a block. A missing entry does not fall back to the record.
-//! Like Classic's `select_worker_hash`, search heads deepest first. For a valid entry, record
-//! the first target the caller sends to at every boundary reached, including an exact fit.
-
 use super::*;
 
-/// Pair sides fill columns from the sent-prefix record here, even if the host offers a map.
 #[test]
 fn a_side_of_a_pair_is_asked_for_no_placement_map() {
     use crate::document::spec::{IndexKind, IndexSpec};
@@ -36,7 +29,6 @@ fn a_side_of_a_pair_is_asked_for_no_placement_map() {
     }
 }
 
-/// A standalone prefill or decode shares the side's table regardless of its binding.
 #[test]
 fn a_request_alone_at_a_sides_phase_is_asked_for_no_placement_map() {
     for phase in [Phase::Prefill, Phase::Decode, Phase::Encode] {
@@ -88,7 +80,6 @@ fn a_request_is_decided_inside_the_placement_map_its_host_lends() {
     assert_eq!(host.maps.load(Ordering::Relaxed), 1, "one ask a table");
 }
 
-/// One passing holder keeps both rows here. Even if every head fails, a send is recorded.
 #[test]
 fn a_head_whose_holders_the_pass_refuses_is_passed_for_the_next() {
     let (affinity, _, placed) = lending_placed(false);
@@ -114,7 +105,6 @@ fn a_head_whose_holders_the_pass_refuses_is_passed_for_the_next() {
     assert_eq!(placed.len(), 3);
 }
 
-/// Price the head in tokens as Classic does. Only the holder's block count rounds down.
 #[test]
 fn a_head_that_is_no_whole_number_of_blocks_is_stated_by_its_tokens() {
     let (affinity, _, _) = lending_placed(false);
@@ -126,7 +116,6 @@ fn a_head_that_is_no_whole_number_of_blocks_is_stated_by_its_tokens() {
     assert_eq!(named.tree, Some(TreeMatch::head(20, 64)));
 }
 
-/// As in Classic, no match ratio is reported. This profile also gives no uncached credit.
 #[test]
 fn a_pick_made_inside_a_lent_placement_map_states_no_share() {
     let (affinity, _, placed) = lending_placed(false);
@@ -138,7 +127,6 @@ fn a_pick_made_inside_a_lent_placement_map_states_no_share() {
     assert_eq!(bed.stated_in_map(&asked, 2, now), Overlap::NONE, "a spill");
 }
 
-/// As in Classic, a hit credits the head's tokens against the prompt for send accounting alone.
 #[test]
 fn under_the_uncached_credit_a_pick_of_a_heads_holder_states_the_head() {
     let (affinity, _, placed) = lending_placed(false);
@@ -154,7 +142,6 @@ fn under_the_uncached_credit_a_pick_of_a_heads_holder_states_the_head() {
     assert_eq!(bed.stated_in_map(&asked, 1, now), Overlap::NONE, "a miss");
     assert_eq!(placed.len(), 2, "the miss is written at both boundaries");
     assert_eq!(bed.stated_in_map(&asked, 1, now), head(48, 64), "a hit");
-    // Classic charges the whole prompt for a miss or spill. Neither earns credit here.
     assert_eq!(bed.stated_in_map(&asked, 2, now), Overlap::NONE, "a spill");
     assert_eq!(bed.stated_in_map(&asked, 2, now), head(48, 64), "its next");
     let mut other = asked.clone();
@@ -185,7 +172,6 @@ fn under_the_uncached_credit_a_pick_of_a_heads_holder_states_the_head() {
     assert_eq!(stated_kept(1, &but_last), head(16, 64));
 }
 
-/// Holders stay live at the limit. Lookup and write share the decision instant, as in Classic.
 #[test]
 fn a_placement_holder_lives_by_the_decisions_instant() {
     let (affinity, _, _) = lending_placed(false);
@@ -197,7 +183,6 @@ fn a_placement_holder_lives_by_the_decisions_instant() {
     assert!(at(61).holders.is_empty());
 }
 
-/// Hash a partition's two marker ids before the head. Exclude them from head and prompt lengths.
 #[test]
 fn a_placement_is_keyed_as_the_classic_policy_keys_it() {
     let (affinity, _, placed) = lending_placed(false);
@@ -234,7 +219,6 @@ fn a_placement_is_keyed_as_the_classic_policy_keys_it() {
     }
 }
 
-/// Check targets best first. Classic records the selected worker among sendable candidates.
 #[test]
 fn a_placement_map_is_written_for_the_first_target_its_caller_sends_to() {
     let (affinity, _, placed) = lending_placed(false);
@@ -292,7 +276,6 @@ fn a_placement_map_is_written_for_the_first_target_its_caller_sends_to() {
     assert_eq!(place(&none, 0, &[]), [1, 2, 3]);
     assert!(holders(&none).is_empty());
     assert_eq!(placed.len(), 2);
-    // A marker past the entry's ids: no entry of the map.
     assert!(place(&[7], 2, &[1, 2, 3]).is_empty());
     assert_eq!(placed.len(), 2);
 }
@@ -311,7 +294,6 @@ fn a_request_that_names_no_entry_in_a_lent_placement_map_is_named_nobody() {
     assert!(placed.is_empty());
 }
 
-/// Map boundaries count token ids, so an entry with a page unit cannot create a placement.
 #[test]
 fn an_entry_that_states_a_unit_names_nobody_in_a_lent_placement_map() {
     let asked = tokens(1_000, 4);
@@ -366,7 +348,6 @@ fn a_profile_that_reads_no_sent_prefix_is_lent_no_map() {
     assert!(placed.is_empty());
 }
 
-/// Only the shared model has a hash index here. The workers' first models use trees.
 #[test]
 fn a_shared_model_of_its_workers_is_decided_inside_the_map_lent_for_it() {
     use smg_worker::{

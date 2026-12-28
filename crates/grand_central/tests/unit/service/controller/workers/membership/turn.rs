@@ -1,18 +1,10 @@
-//! The cases of the door's turn: a call reads the fence once it holds the
-//! turn, a call that lost the lead while it waited is refused, and of the
-//! copies of an add, a patch or a removal that writes, let go at once, one
-//! lands, the others answered as behind it.
-
 use super::*;
 
-/// The copies of one call that [`at_once`] lets go together.
 const CALLERS: usize = 4;
 
 #[test]
 fn a_call_reads_the_fence_once_it_holds_the_doors_turn() {
     let (_store, door) = door();
-    // The fence's reader finds the turn taken: the call that reads it
-    // holds it.
     let held = || {
         assert!(door.turn.try_lock().is_none(), "read outside the turn");
         Ok(TERM)
@@ -50,8 +42,6 @@ fn a_call_that_lost_the_lead_while_it_waited_its_turn_is_refused_and_writes_noth
         }
     };
     let request = ask(spec(URL), Mode::Add);
-    // Another call holds the turn. This one waits behind it, and the
-    // lead is lost before its turn comes.
     let turn = door.turn.lock();
     let answer = thread::scope(|scope| {
         let waiting = scope.spawn(|| door.register(&operator(), fence, &request));
@@ -64,7 +54,6 @@ fn a_call_that_lost_the_lead_while_it_waited_its_turn_is_refused_and_writes_noth
     assert_eq!((store.epoch(), store.by_key(URL)), (0, None));
 }
 
-/// The answers of [`CALLERS`] copies of one call let go at one instant.
 fn at_once<T: Send>(call: impl Fn() -> Result<T, Status> + Sync) -> Vec<Result<T, Status>> {
     let (ready, go) = (Barrier::new(CALLERS + 1), AtomicBool::new(false));
     thread::scope(|scope| {
@@ -88,7 +77,6 @@ fn at_once<T: Send>(call: impl Fn() -> Result<T, Status> + Sync) -> Vec<Result<T
     })
 }
 
-/// What the callers that were refused were told.
 fn refusals<T>(answers: &[Result<T, Status>]) -> Vec<Code> {
     answers
         .iter()
@@ -98,11 +86,6 @@ fn refusals<T>(answers: &[Result<T, Status>]) -> Vec<Code> {
 
 #[test]
 fn calls_at_once_take_their_turn_at_the_door() {
-    // A call's read, its write and its read back are one step under the
-    // door's lock. Of the copies of a call let go together one lands and
-    // each other is told what it would be told after it, round after
-    // round: an ADD that the URL stands, a patch that the row moved, a
-    // removal that the row left.
     for round in 0..300 {
         let (store, door) = door();
         let added = at_once(|| door.register(&operator(), under(TERM), &ask(spec(URL), Mode::Add)));

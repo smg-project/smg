@@ -1,7 +1,3 @@
-//! When only the canary reads affinity rows, its profile governs the shared holder table.
-//! Only its own sends enter the sent-prefix record here. It learns about other prompts
-//! solely from worker cache events. The classic router has just one policy per model.
-
 use super::*;
 use crate::{
     document::spec::ShadowSpec,
@@ -12,8 +8,6 @@ use crate::{
     },
 };
 
-/// A hash boundary at every block lets decisions given affinity rows read and update the
-/// sent-prefix record.
 fn holding(live: &str, percent: u8) -> PolicySpec {
     let mut document = PolicySpec::preset(live).expect("a built-in preset");
     let aware = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -49,7 +43,6 @@ fn refused(document: &PolicySpec) -> Option<(String, &'static str)> {
     }
 }
 
-/// Compare both the decision's and the pool's view of the holder table for single requests.
 fn words(engine: &Engine) -> impl PartialEq + std::fmt::Debug {
     let (model, phase) = (MODEL, Phase::Single);
     (
@@ -71,7 +64,6 @@ fn holds_alone(engine: &Engine) -> bool {
     engine.canary_at(0).is_some_and(Canary::holds_alone)
 }
 
-/// Returns the deciding profile, first target's position and overlap reported by the pick.
 fn sent(
     engine: &InProcess,
     members: &PublishedList,
@@ -115,7 +107,6 @@ fn miss(overlap: Overlap) {
     assert_eq!(overlap, none);
 }
 
-/// Use the same prompt's initial miss to size a full hit in the sent-prefix record.
 fn held_whole(first: Overlap) -> Overlap {
     Overlap {
         blocks: first.of,
@@ -124,12 +115,10 @@ fn held_whole(first: Overlap) -> Overlap {
     }
 }
 
-/// Enumerate seeds in order for the selected side of the percentage split.
 fn seeds(canary: bool, percent: u8) -> impl Iterator<Item = u64> {
     (0..).filter(move |&seed| drawn(seed, percent) == canary)
 }
 
-/// Holder settings must match those for the same cache-aware profile serving as the live one.
 #[test]
 fn the_place_of_a_canary_that_alone_reads_the_holders_answers_by_the_canarys_profile() {
     let mut own = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -172,7 +161,6 @@ fn a_canary_that_alone_reads_the_holders_is_named_them_and_a_request_it_leaves_i
     let all = held_whole(said);
     assert_eq!(by_canary(&first), (Some(NEXT), holder, all));
 
-    // The live profile gets no holder rows even for a recorded prompt.
     let other: Vec<u32> = (10_000..10_256).collect();
     for tokens in [&first, &other, &other, &other, &other] {
         let (under, _, said) = by_own(tokens);
@@ -185,8 +173,6 @@ fn a_canary_that_alone_reads_the_holders_is_named_them_and_a_request_it_leaves_i
     assert_eq!(by_canary(&first), (Some(NEXT), holder, all));
 }
 
-/// A caller supplying the whole decision bypasses the canary. Lookup follows the binding's
-/// own profile even when the canary gets 100% of routed requests.
 #[test]
 fn the_lookups_own_entry_names_no_holder_at_the_place_of_such_a_canary() {
     let prompt: Vec<u32> = (0..256).collect();
@@ -213,8 +199,6 @@ fn the_lookups_own_entry_names_no_holder_at_the_place_of_such_a_canary() {
     assert_eq!(recorded(&engine, &list, &prompt), held);
 }
 
-/// When the binding supplies affinity rows, it records even a canary send whose profile
-/// reads no holders. The binding can reuse that worker on the next request.
 #[test]
 fn a_canary_that_reads_what_its_binding_is_handed_leaves_the_holders_to_the_binding() {
     let aware = || {
@@ -291,7 +275,6 @@ fn a_later_document_puts_the_canarys_holders_in_force_and_takes_them_out() {
     unread(4);
 }
 
-/// A shadow on this binding would expose holders even for requests the canary skips.
 #[test]
 fn a_canary_that_alone_reads_the_holders_stands_beside_no_shadow() {
     let beside = Some((
@@ -318,7 +301,6 @@ fn a_canary_that_alone_reads_the_holders_stands_beside_no_shadow() {
     other.bindings[0].matcher.model = "*x".into();
     other.bindings.push(shadowed);
     assert_eq!(refused(&other), beside);
-    // Disjoint models have separate records.
     other.bindings[0].matcher.model = "m*".into();
     other.bindings[1].matcher.model = "n*".into();
     assert_eq!(refused(&other), None);

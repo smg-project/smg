@@ -1,0 +1,28 @@
+shows: When every worker's breaker is open, the gateway refuses each request itself with 503 and a retry-after, and no worker sees it.
+
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "1", --retry-max-retries, "1"]
+
+workers:
+  - name: a
+    args: [--gen-ms, "60000"]
+  - name: b
+    args: [--gen-ms, "60000"]
+
+script:
+  # The first opens one breaker, so the second goes to the other worker.
+  - send: { as: trip, count: 2 }
+  - send: { as: refused, count: 3 }
+
+expect:
+  - answers: { of: trip, status: 504, code: call_upstream_timeout }
+  - answers:
+      of: refused
+      status: 503
+      code: no_available_workers
+      headers: { retry-after: "1" }
+  - received: { a: 1, b: 1 }
+  - metric:
+      name: smg_policy_sheds_total
+      labels: { reason: no-endpoints, name: healthy }
+      is: 3

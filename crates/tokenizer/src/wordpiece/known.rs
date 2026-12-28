@@ -1,71 +1,38 @@
-//! What the normalizer and the pre-tokenizer make of each character of some
-//! blocks of 256 code points, as fixed data: built when the crate is
-//! compiled, read by encodes, written by none.
+//! What the normalizer and the pre-tokenizer make of each character of some blocks of 256 code
+//! points, as fixed data: built when the crate is compiled, read by encodes, written by none.
 //!
-//! Two arrays hold it. `AT` has one byte for each of the 0x1100 blocks of
-//! the code space: where the block's entries start in `ENTRIES`, counted in
-//! blocks, or `NOT_HELD`. `ENTRIES` has 256 entries for each block of
-//! entries: first one that every block `clean_text` removes whole shares,
-//! then one for each block the table holds, in the order of the blocks.
+//! The table holds every block with a character `clean_text` removes or a whitespace, and every
+//! block with a character the library does not leave as itself under some rule set (the
+//! generated `MORE_BLOCKS`). A character of a block it does not hold is itself under every rule: a
+//! starter with no decomposition and no case, no punctuation, neither removed nor a whitespace;
+//! the ideographs and the Hangul syllables, whose blocks it leaves out, go by rule. An entry says
+//! what an uncased `BertNormalizer` and the pre-tokenizer make of the character alone (the kinds
+//! below). A character whose decomposition holds a mark the strip keeps takes the general path,
+//! since the canonical order may sort that mark against its neighbors' marks (unless it stands
+//! alone in its run, `ALONE_IN_RUN`). Any other character comes out the same wherever it stands:
+//! the order moves no starter, and a removed mark takes its place with it. An entry also keeps
+//! its character's classes, which hold under every rule set.
 //!
-//! The table holds every block with a character `clean_text` removes or a
-//! whitespace, and every block with a character the library does not leave
-//! as itself under some rule set (the generated `MORE_BLOCKS`). A character
-//! of a block it does not hold is then itself under every rule: a starter
-//! with no decomposition and no case, no punctuation, and neither removed
-//! nor a whitespace; the ideographs and the Hangul syllables, whose blocks
-//! it leaves out, go by rule. An entry says what an uncased `BertNormalizer`
-//! and the pre-tokenizer make of the character alone: removed, a
-//! whitespace, the one character it leaves (joining the word or a word of
-//! its own), the parts of a decomposition of starters (`STARTERS`), or the
-//! general path, where its decomposition holds a mark the strip keeps,
-//! which the canonical order may sort against its neighbors' marks (unless
-//! it stands alone in its run, `ALONE_IN_RUN`). Any other character comes
-//! out the same wherever it stands: the order moves no starter, and a
-//! removed mark takes its place with it. Beside that, an entry keeps its
-//! character's classes, which hold under every rule set.
-//!
-//! The entries are made when the crate is compiled, from the classes of
-//! `classes` (read off the library) amended by the lists below the marker
-//! at the end of this file. Those lists are read off the library too, by
-//! `wordpiece::tests::known_lists`, from what the crates the general path
-//! calls make of each character, at the versions `Cargo.lock` pins:
-//! `tokenizers` 0.23.2 (its `BertNormalizer` and `BertPreTokenizer`, and
-//! through them `unicode_categories` 0.1.1), `unicode-normalization-alignments`
-//! 0.1.12 (the canonical decomposition, which the library and the general
-//! path both call), and the case and whitespace tables of the standard
-//! library of the toolchain `rust-toolchain.toml` pins. Print them again
-//! with
-//! `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture`
-//! and replace everything below the marker line with the lines the output
-//! holds between the lines `// BEGIN` and `// END`, not those two (blank
-//! lines at either end do not matter). Two tests hold the table to the
-//! library: `the_lists_of_known_are_what_the_library_makes` fails when the
-//! lists below the marker are not what that prints, line for line, and `every_code_point_leaves_the_words_of_the_library_under_every_rule_set`
-//! fails with the code point and the rule set where the encoder and the
-//! library part ways.
-//!
-//! The lists hold what one compiler and one release of the decomposition
-//! make of each character, and a crate that depends on this one may build
-//! it with others: the case and whitespace tables of the standard library
-//! follow the compiler, not `rust-toolchain.toml`. So the printer writes
-//! the Unicode versions it read the lists under into `UNICODE` (the
-//! standard library's `std::char::UNICODE_VERSION`, and that of
-//! `unicode-normalization-alignments`, which `tokenizers` resolves to the
-//! same release), and a load whose build reports other versions declines
-//! the direct encoder (`WordPieceEncoder::from_tokenizer`): the library's
-//! pipeline then encodes, with its ids and at its speed, until the lists
-//! are printed again under the new versions. After a toolchain bump the
-//! test of the lists fails until they are. `unicode_categories`, which
-//! `tokenizers` asks for as `0.1` (0.1.1 is its last release), carries no
-//! version a build can read, so a later 0.1 release that moved its classes
-//! would go unseen here.
+//! The entries are made from the classes of `classes` (read off the library) amended by the lists
+//! below the marker at the end of this file. `wordpiece::tests::known_lists` reads the lists off
+//! the library, from what the crates the general path calls make of each character, at the
+//! versions `Cargo.lock` pins and with the std case and whitespace tables of the toolchain
+//! `rust-toolchain.toml` pins. Print them again with `cargo test -p llm-tokenizer --lib
+//! wordpiece::tests::print_the_known_lists -- --ignored --nocapture` and replace everything below
+//! the marker line with the lines between `// BEGIN` and `// END`, not those two.
+//! `the_lists_of_known_are_what_the_library_makes` fails when the lists differ from that output;
+//! `every_code_point_leaves_the_words_of_the_library_under_every_rule_set` fails with the code
+//! point and the rule set where the encoder and the library part ways.
 
 use super::classes;
 
-/// The Unicode versions of the data the lists were read off: the standard
-/// library's case and whitespace tables, and the decomposition of
-/// `unicode-normalization-alignments`.
+/// The Unicode versions of the data the lists were read off: the standard library's case and
+/// whitespace tables, and the decomposition of `unicode-normalization-alignments`. The std
+/// tables follow the compiler, not `rust-toolchain.toml`, so the printer writes these into
+/// `UNICODE`, and a load whose build reports others declines the direct encoder
+/// (`WordPieceEncoder::from_tokenizer`) until the lists are printed again. `unicode_categories`
+/// (via `tokenizers`) carries no readable version: a later 0.1 release that moved its classes
+/// would go unseen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Unicode {
     pub(super) std: (u8, u8, u8),
@@ -92,15 +59,11 @@ pub(super) const ALONE: u32 = 2 << KIND_SHIFT;
 pub(super) const REMOVED: u32 = 3 << KIND_SHIFT;
 /// The entry of a whitespace: it ends the word and leaves nothing.
 pub(super) const SPACE: u32 = ALONE;
-/// The entry of a character that takes the general path in a run of more
-/// characters, and alone in its run leaves its canonical decomposition
-/// (itself without the strip), each part kept, caseless and joining the
-/// word: a mark the strip keeps, or a vowel sign that decomposes to two
-/// starters.
+/// A character that takes the general path in a longer run, and alone in its run leaves its
+/// decomposition (itself without the strip), each part kept, caseless, joining the word.
 pub(super) const ALONE_IN_RUN: u32 = 1 << (KIND_SHIFT + 2);
-/// The entry of a character that leaves more than one character and whose
-/// decomposition holds starters alone: it leaves the parts of its
-/// decomposition the strip keeps wherever it stands.
+/// A character that leaves more than one character and whose decomposition holds starters
+/// alone: it leaves the parts of its decomposition the strip keeps wherever it stands.
 pub(super) const STARTERS: u32 = 1 << (KIND_SHIFT + 5);
 /// The classes of an entry's character, kept beside what it does: a mark
 /// the strip drops, punctuation the pre-tokenizer sets apart. They hold
@@ -145,8 +108,7 @@ pub(super) fn entry(c: char) -> Option<u32> {
     raw_entry(c).map(|entry| entry & !CLASSES)
 }
 
-/// Whether `entry`, as `entry` gives it, is that of a character
-/// `clean_text` removes.
+/// Whether `entry` is that of a character `clean_text` removes.
 #[inline(always)]
 pub(super) fn is_removed(entry: u32) -> bool {
     entry & !CHAR_MASK == REMOVED
@@ -169,10 +131,8 @@ fn raw_entry(c: char) -> Option<u32> {
     let block = (c >> 8) as usize;
     debug_assert!(block < BLOCKS, "U+{c:04X} is past the code space");
     let at = AT[block];
-    // A place is below `HELD` or is `NOT_HELD` (asserted when the crate is
-    // compiled), and `NOT_HELD` is past every block of entries: with an
-    // offset below 256, the one bounds check of the read answers whether
-    // the table holds the block.
+    // A place is below `HELD` or is `NOT_HELD` (asserted at compile time), which is past every
+    // block of entries: with an offset below 256, the one bounds check says if the block is held.
     let slot = (usize::from(at) << 8) | (c & 0xFF) as usize;
     debug_assert!(
         (at == NOT_HELD) == (slot >= ENTRIES.len()),
@@ -185,7 +145,6 @@ fn raw_entry(c: char) -> Option<u32> {
 /// `the_table_holds_every_removed_character_and_whitespace` reads them all).
 const LAST_SPACE: u32 = 0x3000;
 
-/// Whether `c` is a whitespace.
 const fn is_space(c: u32) -> bool {
     match char::from_u32(c) {
         Some(c) => c.is_whitespace(),

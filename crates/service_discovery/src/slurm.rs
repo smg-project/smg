@@ -1,51 +1,6 @@
-//! Slurm worker discovery: a worker on every node of each running job whose
-//! name maps to a worker type.
-//!
-//! Each poll runs three commands, without a shell, each within
-//! [`COMMAND_TIMEOUT`]:
-//!
-//! 1. `squeue --json --local --states=RUNNING --name=<every mapped name>`,
-//!    scoped to one user (`--me` unless one is configured) and to the
-//!    configured account and partition;
-//! 2. `scontrol show hostnames <nodes>` for each job, so Slurm's own hostlist
-//!    grammar expands an allocation such as `gpu[01-04]`;
-//! 3. `scontrol --json show nodes <name,...>` once, for every node named.
-//!
-//! A node's worker listens on the configured port at the node's `NodeAddr`,
-//! which Slurm defaults to `NodeHostname` and that to the node's name. Every
-//! selected job's nodes run one server each on that port, so worker jobs
-//! should run `--exclusive` (or on nodes of their own): Slurm otherwise shares
-//! a node between jobs.
-//!
-//! The provider starts only with both commands on `PATH`: the published router
-//! image has none of the Slurm clients, its `-slurm` variant carries them, and
-//! an image without them would otherwise fail every poll. A command that
-//! fails or times out, or an answer that does not parse,
-//! rejects the whole poll, and the last good one stays. A job that cannot be
-//! placed is left out alone: one whose hostlist does not expand, with a node
-//! `scontrol` does not know or without a usable address, or running with no
-//! start time. An address two placements claim stays with the job that
-//! started first, whose server holds the port since a later one cannot bind
-//! it, and is left out for the others. What a poll leaves out is counted on
-//! `smg_discovery_skipped_total` and logged when it first appears.
-//!
-//! `squeue`'s answer is filtered again here, by cluster, state, name, user,
-//! account and partition: under `--json`, Slurm 23.11 ignores every one of
-//! those filters but `--user`, so a pending job, or another user's job with a
-//! mapped name, would otherwise become a worker.
-//!
-//! Discovery stays within the local cluster, the one `squeue` reports running
-//! in. A federation can show its other clusters' jobs by default
-//! (`FederationParameters=fed_display`, or `SQUEUE_FEDERATION`), but
-//! `scontrol` resolves node names in the local cluster only: a remote job's
-//! `gpu01` would take the local `gpu01`'s address. `--local` asks for local
-//! jobs, and the cluster each job names is checked as well. 23.11 is the oldest release this reads;
-//! `squeue` reports its release, and older ones are refused (21.08, for one,
-//! has no `scontrol --json`).
-//!
-//! A worker's id is its job's cluster, id, start time and restart count, plus
-//! the node and the worker type. A requeued job keeps its id but starts again,
-//! so its workers are new instances at the same addresses.
+//! Slurm worker discovery: a worker on every node of each running job with a mapped name. Under
+//! `--json`, Slurm 23.11 ignores every `squeue` filter but `--user`, so answers are filtered again
+//! here.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -72,35 +27,26 @@ use super::{
     snapshot::{LastGood, Skip, SkipLog, SnapshotError},
 };
 
-/// The oldest Slurm release this provider reads, as (major, minor).
 const MIN_RELEASE: (u32, u32) = (23, 11);
 
-/// How long one Slurm command may run before the poll is given up.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How much of a command's stderr an error repeats.
 const STDERR_EXCERPT: usize = 200;
 
 /// Slurm discovery as the running host needs it.
 #[derive(Debug, Clone)]
 pub struct SlurmProviderConfig {
-    /// The worker type of each job name, in name order so that `--name` is
-    /// the same on every poll.
+    /// In name order so that `--name` is the same on every poll.
     roles: BTreeMap<String, WorkerType>,
     port: u16,
     bootstrap_port: Option<u16>,
     user: Option<String>,
     account: Option<String>,
     partition: Option<String>,
-    /// Interval between polls.
     pub check_interval: Duration,
 }
 
 impl SlurmProviderConfig {
-    /// Resolve Slurm settings that have passed [`crate::DiscoveryConfig::validate`].
-    /// `routing` supplies the required worker roles the host accepts. The
-    /// crate alone calls it: [`crate::RuntimeDiscoveryConfig::from_config`]
-    /// is the one way to these settings, and it checks them first.
     pub(crate) fn new(
         config: &SlurmDiscoveryConfig,
         routing: Option<Roles>,
@@ -132,7 +78,6 @@ impl SlurmProviderConfig {
         })
     }
 
-    /// The `squeue` arguments that ask for this configuration's jobs.
     fn squeue_args(&self) -> Vec<String> {
         let names: Vec<&str> = self.roles.keys().map(String::as_str).collect();
         let mut args = vec![
@@ -158,14 +103,8 @@ impl SlurmProviderConfig {
         args
     }
 
-    /// Whether `job` is one `squeue`'s filters ask for: in `cluster`, running,
-    /// submitted by `user` (a name, or a numeric id), and in the configured
-    /// account and partition. Its name is checked against the mapping
-    /// separately.
-    ///
-    /// Slurm stores a job's account lowercased (`-A ML-Team` runs as
-    /// `ml-team`) and `squeue --account` matches it in any case, so the
-    /// account is compared the same way. Partition names are case-sensitive.
+    /// Slurm stores an account lowercased and `squeue --account` matches in any case, so accounts
+    /// compare case-insensitively; partition names are case-sensitive.
     fn selects(&self, job: &Job, cluster: &str, user: &str) -> bool {
         job.cluster == cluster
             && job.states.iter().any(|state| state == "RUNNING")
@@ -181,18 +120,14 @@ impl SlurmProviderConfig {
     }
 }
 
-/// One job, as much of it as discovery reads.
 #[derive(Debug, Clone, PartialEq)]
 struct Job {
     cluster: String,
     /// Unique per array task: each task of an array job has its own.
     id: u64,
     name: String,
-    /// The base state, then any state flags.
     states: Vec<String>,
-    /// The allocation as a compressed hostlist, such as `gpu[01-04]`.
     nodes: String,
-    /// Unset for a pending job with no estimate; a running one has it.
     start_time: Option<i64>,
     restart_count: u64,
     user_name: String,
@@ -201,18 +136,15 @@ struct Job {
     partition: String,
 }
 
-/// `squeue`'s answer.
 #[derive(Debug, Clone, PartialEq)]
 struct Jobs {
-    /// The cluster `squeue` ran in, the only one whose nodes `scontrol`
-    /// resolves.
+    /// The cluster `squeue` ran in, the only one whose nodes `scontrol` resolves.
     cluster: Option<String>,
     /// The user `squeue` ran as, which is who the default scope selects.
     requested_by: Option<String>,
     jobs: Vec<Job>,
 }
 
-/// One node, as much of it as discovery reads.
 #[derive(Debug, Clone, PartialEq)]
 struct Node {
     name: String,
@@ -222,25 +154,18 @@ struct Node {
     hostname: String,
 }
 
-/// The three questions a poll asks Slurm. The commands answer them today;
-/// `slurmrestd` could, behind the same interface.
 #[async_trait]
 trait SlurmClient: Send + Sync {
-    /// The jobs `squeue` lists for this configuration, filtered or not.
     async fn running_jobs(&self, config: &SlurmProviderConfig) -> Result<Jobs, SlurmError>;
-    /// The node names a hostlist stands for.
     async fn expand_hostlist(&self, hostlist: &str) -> Result<Vec<String>, SlurmError>;
     /// The records of the named nodes; a name Slurm does not know is left out.
     async fn nodes(&self, names: &[String]) -> Result<Vec<Node>, SlurmError>;
 }
 
-/// Why a poll produced no snapshot.
 #[derive(Debug, thiserror::Error)]
 enum SlurmError {
-    /// A command could not start, failed or ran out of time.
     #[error("Slurm poll failed: `{command}` {reason}")]
     Command { command: String, reason: String },
-    /// The commands ran, but what they answered cannot be used.
     #[error("Slurm poll rejected: {reason}")]
     Invalid { reason: String },
 }
@@ -260,7 +185,6 @@ fn invalid(reason: impl Into<String>) -> SlurmError {
     }
 }
 
-/// What a poll found: the workers to publish, and what it left out.
 #[derive(Debug, Default)]
 struct PollOutcome {
     workers: Vec<DiscoveredWorker>,
@@ -276,16 +200,6 @@ impl Skip {
     }
 }
 
-/// One poll: a worker on every node of every selected job, or why there is
-/// no answer.
-///
-/// An answer that cannot be read rejects the poll: a command that fails or
-/// times out, or one whose output does not parse. A job that cannot be placed
-/// is left out alone, and the rest of the poll stands: one whose hostlist does
-/// not expand, with a node `scontrol` does not know or that has no usable
-/// address, or running with no start time. An address two placements claim
-/// stays with the job that started first (the lower id within a second),
-/// whose server holds the port, and is left out for the later ones.
 async fn poll(
     client: &dyn SlurmClient,
     config: &SlurmProviderConfig,
@@ -370,6 +284,7 @@ async fn poll(
                 }
             };
             workers.push(DiscoveredWorker {
+                // A requeued job keeps its id but starts again, so its workers are new instances.
                 discovery_id: format!(
                     "{}/{}/{}/{}/{}/{worker_type}",
                     job.cluster, job.id, start_time, job.restart_count, node.name
@@ -393,10 +308,8 @@ async fn poll(
         placed.extend(workers.into_iter().map(|worker| (started, worker)));
     }
 
-    // Two placements at one address: Slurm shares a node between jobs unless
-    // they run `--exclusive`, but only one server can listen on the port. The
-    // job that started first (the lower id within a second) holds it, as a
-    // later server cannot bind a port in use, so it keeps the address.
+    // Slurm shares a node between jobs unless they run `--exclusive`; the job that started first
+    // (lower id within a second) holds the port, as a later server cannot bind it.
     let mut holders: HashMap<EndpointKey, ((i64, u64), String)> = HashMap::new();
     for (started, worker) in &placed {
         let holder = holders
@@ -426,8 +339,7 @@ async fn poll(
     Ok(PollOutcome { workers, skipped })
 }
 
-/// The worker endpoint on `node`: its `NodeAddr`, else its `NodeHostname`,
-/// on `port`. Never its name alone, which need not resolve.
+/// Never the node's name alone, which need not resolve.
 fn node_endpoint(node: &Node, port: u16) -> Result<Endpoint, String> {
     let host = [&node.address, &node.hostname]
         .into_iter()
@@ -441,11 +353,6 @@ fn node_endpoint(node: &Node, port: u16) -> Result<Endpoint, String> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// The commands, and the JSON they print.
-// ---------------------------------------------------------------------------
-
-/// [`SlurmClient`] over the `squeue` and `scontrol` commands.
 struct SlurmCli {
     squeue: PathBuf,
     scontrol: PathBuf,
@@ -453,7 +360,6 @@ struct SlurmCli {
 }
 
 impl Default for SlurmCli {
-    /// The commands on `PATH`.
     fn default() -> Self {
         Self {
             squeue: PathBuf::from("squeue"),
@@ -464,9 +370,6 @@ impl Default for SlurmCli {
 }
 
 impl SlurmCli {
-    /// The first of the commands that is not there to run, if any: a bare
-    /// name is looked up in the directories of `path` (the process's `PATH`),
-    /// a name with a directory is the file it names.
     fn missing_command(&self, path: Option<&OsStr>) -> Option<&Path> {
         [self.squeue.as_path(), self.scontrol.as_path()]
             .into_iter()
@@ -474,7 +377,6 @@ impl SlurmCli {
     }
 }
 
-/// Whether `program` names a file, on `path` for a bare name.
 fn is_there(program: &Path, path: Option<&OsStr>) -> bool {
     let has_directory = program
         .parent()
@@ -488,7 +390,6 @@ fn is_there(program: &Path, path: Option<&OsStr>) -> bool {
         .any(|directory| directory.join(program).is_file())
 }
 
-/// Why the provider does not start without `command`.
 fn missing_command_error(command: &Path) -> String {
     format!(
         "`{}` is not on PATH: Slurm discovery runs the Slurm client commands, which the router \
@@ -497,17 +398,13 @@ fn missing_command_error(command: &Path) -> String {
     )
 }
 
-/// What a command that exited successfully printed.
 struct CommandOutput {
-    /// The command line, for errors.
     command: String,
     stdout: Vec<u8>,
-    /// The first line of stderr, shortened.
     stderr: Option<String>,
 }
 
 impl CommandOutput {
-    /// An answer of this command that cannot be used.
     fn invalid(&self, reason: impl std::fmt::Display) -> SlurmError {
         let stderr = self
             .stderr
@@ -519,8 +416,6 @@ impl CommandOutput {
 }
 
 impl SlurmCli {
-    /// Run a command to completion, without a shell, and return what it
-    /// printed. Running out of time kills it.
     async fn run(&self, program: &Path, args: Vec<String>) -> Result<CommandOutput, SlurmError> {
         let command = std::iter::once(program.display().to_string())
             .chain(args.iter().cloned())
@@ -538,7 +433,6 @@ impl SlurmCli {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| failed(format!("could not start: {error}")))?;
-        // Dropping the child on the timeout kills it.
         let output = match time::timeout(self.timeout, child.wait_with_output()).await {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => return Err(failed(format!("failed: {error}"))),
@@ -564,7 +458,6 @@ impl SlurmCli {
     }
 }
 
-/// The first line a command wrote to stderr, shortened.
 fn excerpt(stderr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
@@ -694,7 +587,6 @@ struct NodeRecord {
     hostname: String,
 }
 
-/// Refuse a release older than [`MIN_RELEASE`].
 fn check_release(release: &str) -> Result<(), String> {
     let mut parts = release.split('.').map(str::parse::<u32>);
     let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
@@ -711,7 +603,6 @@ fn check_release(release: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The errors a JSON answer lists, as one line.
 fn describe_errors(errors: &[serde_json::Value]) -> String {
     errors
         .iter()
@@ -773,9 +664,8 @@ fn parse_jobs(stdout: &[u8]) -> Result<Jobs, String> {
     })
 }
 
-/// One node name per line. An answer that names no node, or that is not a
-/// node name at all, is refused: `scontrol` exits 0 even on a malformed
-/// hostlist.
+/// An answer that names no node, or not a node name, is refused: `scontrol` exits 0 even on a
+/// malformed hostlist.
 fn parse_hostnames(stdout: &[u8]) -> Result<Vec<String>, String> {
     let text = std::str::from_utf8(stdout).map_err(|_| "printed text that is not UTF-8")?;
     let names: Vec<String> = text
@@ -816,13 +706,6 @@ fn parse_nodes(stdout: &[u8]) -> Result<Vec<Node>, String> {
         .collect())
 }
 
-// ---------------------------------------------------------------------------
-// The provider's loop.
-// ---------------------------------------------------------------------------
-
-/// Poll Slurm now and on every tick, reconciling the last good answer each
-/// time. Without the commands on `PATH` the provider is refused at start,
-/// naming the missing one, rather than failing every poll.
 pub(super) fn start_slurm_discovery(
     config: SlurmProviderConfig,
     host: Arc<dyn DiscoveryHost>,
@@ -852,7 +735,6 @@ pub(super) fn start_slurm_discovery(
     Ok(handle)
 }
 
-/// The provider's loop and its state.
 struct SlurmDiscovery {
     config: SlurmProviderConfig,
     host: Arc<dyn DiscoveryHost>,
@@ -889,9 +771,6 @@ impl SlurmDiscovery {
         }
     }
 
-    /// Poll into the last good snapshot. A poll that fails is reported and
-    /// leaves the snapshot in place; what one leaves out is counted on every
-    /// poll and logged when it first appears.
     async fn repoll(&mut self) {
         let read = poll(self.client.as_ref(), &self.config)
             .await

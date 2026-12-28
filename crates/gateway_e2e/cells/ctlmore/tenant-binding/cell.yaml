@@ -1,0 +1,30 @@
+shows: Under a controller each of two tenants' bindings holds that tenant's requests to the one worker its labels name.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header. The gateway
+  # places a request by itself when the controller's answer takes longer
+  # than the wait (5 ms unwritten): the cell waits the most the flag allows.
+  args: [--trust-tenant-header, --grand-central-answer-wait-ms, "50"]
+
+workers:
+  # The context length is the label `max_model_len` each binding names.
+  - name: long
+    args: [--context-length, "65536"]
+  - name: short
+    args: [--context-length, "32768"]
+
+script:
+  - send: { as: acme, count: 4, headers: { x-smg-tenant-id: acme } }
+  - send: { as: globex, count: 4, headers: { x-smg-tenant-id: globex } }
+
+expect:
+  # Round-robin over both workers would split each send two and two.
+  - answers: { of: acme, status: 200, worker: { long: 4 } }
+  - answers: { of: globex, status: 200, worker: { short: 4 } }
+  - received: { long: 4, short: 4 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 8

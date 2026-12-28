@@ -1,0 +1,10 @@
+# A worker has room while it runs at most (1 - 0.5) * 4 = 2 requests.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { load.running: 1 }
+          capacity_per_worker: 4
+          headroom: 0.5
+    pick: round-robin

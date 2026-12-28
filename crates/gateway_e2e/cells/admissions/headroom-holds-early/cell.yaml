@@ -1,0 +1,70 @@
+shows: A headroom of half a limit of four holds the third request on one worker, and places it when one ends while the other runs.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 24 passes of 250 ms: `short` runs 6 seconds, and `long` 24.
+  - send:
+      as: short
+      open: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - send:
+      as: long
+      open: true
+      body: { model: mock-model, max_tokens: 96, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 2 }
+  # Two of a ceiling of two: the worker is full, though the limit says four.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send:
+      as: behind
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # `short` ends after 6 seconds, and one of a ceiling of two reopens the
+  # worker: `behind` is placed while `long` runs.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 12000
+  # Open requests turn the retries off: `prime`, `short`, `long` and `behind`.
+  - until:
+      metric: { name: smg_router_request_body_path_total, labels: { path: streamed }, is: 4 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1

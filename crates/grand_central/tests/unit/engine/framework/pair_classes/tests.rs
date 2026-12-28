@@ -21,8 +21,6 @@ fn says(decodes: usize, partners: &[&[u32]]) -> PartnerClasses {
     classes
 }
 
-/// Each full list must share one nonzero class and the classes must pair without priority.
-/// `one_pair_over` checks the cached result and lengths since extra rows have no class.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_classes_say_at_their_build_whether_their_lists_are_one_pair() {
@@ -74,7 +72,6 @@ fn two_groups_that_never_pair_are_two_classes_a_side() {
     assert_eq!(classes.table().of(&2), [2]);
 }
 
-/// A shared decode appears once in worker order but belongs to both partner lists.
 #[test]
 fn a_decode_two_prefill_classes_share_is_named_by_both_lists() {
     let classes = says(3, &[&[0, 1], &[1, 2]]);
@@ -100,7 +97,6 @@ fn a_place_past_the_decode_list_names_no_decode() {
     assert!(pairs(&classes, 0, 1));
 }
 
-/// Class zero pairs with nobody.
 #[test]
 fn empty_lists_have_no_class_and_no_table() {
     let classes = says(0, &[]);
@@ -124,7 +120,6 @@ fn the_classes_say_the_pairs_they_were_numbered_from() {
     says(9, &partners);
 }
 
-/// In the table, first partners must cover whole decode classes within the partner list.
 fn says_first(decodes: usize, partners: &[(&[u32], &[u32])]) -> PartnerClasses {
     let classes = PartnerClasses::number_first(decodes, partners.iter().copied());
     assert_eq!(classes.table().validate(), Ok(()));
@@ -160,7 +155,6 @@ fn a_prefill_with_first_partners_stands_apart_from_one_with_none() {
     assert_eq!(classes.first().of(2), [0u32; 0]);
 }
 
-/// If every partner goes first, no preference remains for a decision to read.
 #[test]
 fn a_fleet_whose_every_partner_goes_first_keeps_no_first_partner() {
     let (near, far): (&[u32], &[u32]) = (&[0, 1], &[2]);
@@ -171,7 +165,6 @@ fn a_fleet_whose_every_partner_goes_first_keeps_no_first_partner() {
     assert!((0..=2).all(|class| classes.first().of(class).is_empty()));
 }
 
-/// A first choice past the decode list cannot grant priority.
 #[test]
 fn a_first_partner_outside_the_partners_is_passed_over() {
     let classes = PartnerClasses::number_first(3, [(&[0u32, 2][..], &[1u32, 2, 9][..])]);

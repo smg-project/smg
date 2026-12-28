@@ -1,0 +1,61 @@
+shows: Under count-first over fewest-sessions the fewest requests in flight decide first, and the sessions decide only between workers whose counts tie.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # 6,000 passes each: every pinned request stays in flight for the
+  # cell's whole length. `a` holds the session `talk-1`, `b` a request
+  # with no key: one request in flight each.
+  - send:
+      as: long
+      open: true
+      headers: { x-smg-routing-key: talk-1, x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: side
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # One pass each, with no key: the counts tie, and `b` holds no session.
+  - send:
+      as: short
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # A second request with no key on `b`: two in flight there against one.
+  - send:
+      as: side-more
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: later
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # The `best` picker over these scores would send `later` to `b` too,
+  # which still holds no session.
+  - answers:
+      of: short
+      status: 200
+      worker: { b: 6 }
+  - answers:
+      of: later
+      status: 200
+      worker: { a: 6 }
+  - received: { a: 7, b: 8 }
+  # `talk-1` is still in flight on `a`.
+  - metric:
+      name: smg_worker_routing_keys_active
+      labels: { worker: "${a}" }
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: fewest }
+      is: 15

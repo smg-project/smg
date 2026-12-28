@@ -1,5 +1,3 @@
-//! A test's own log lines, kept by a subscriber of this thread alone.
-
 use std::{env, process::Command, thread};
 
 use tracing::{
@@ -15,10 +13,9 @@ pub(crate) struct ThreadSubscriber {
     _beside: Dispatch,
 }
 
-/// Makes `subscriber` this thread's default until the value drops. A second
-/// dispatcher stays registered beside it: with one alone, tracing takes a
-/// callsite's interest from the first thread to reach it, which may be a
-/// parallel test's with no subscriber.
+/// A second dispatcher stays registered beside the subscriber: with one alone, tracing takes a
+/// callsite's interest from the first thread to reach it, which may be a parallel test's with no
+/// subscriber.
 pub(crate) fn subscribe(subscriber: impl Subscriber + Send + Sync + 'static) -> ThreadSubscriber {
     let beside = Dispatch::new(NoSubscriber::default());
     ThreadSubscriber {
@@ -27,7 +24,6 @@ pub(crate) fn subscribe(subscriber: impl Subscriber + Send + Sync + 'static) -> 
     }
 }
 
-/// The lines this thread logs at info and above, without colour, while the value lives.
 pub(crate) struct CapturedLogs {
     written: Logged,
     _subscribed: ThreadSubscriber,
@@ -52,8 +48,6 @@ impl CapturedLogs {
     }
 }
 
-/// Runs in a process of its own: a parallel test's live dispatcher would
-/// stand in for the helper's second one and hide its loss.
 #[test]
 fn a_line_is_kept_though_another_thread_with_no_subscriber_met_it_first() {
     const NAME: &str =
@@ -64,6 +58,7 @@ fn a_line_is_kept_though_another_thread_with_no_subscriber_met_it_first() {
         tracing::info!("{LINE}");
     }
 
+    // Runs alone in a child: another test's live dispatcher would hide a lost second dispatcher.
     if env::var_os(ALONE).is_none() {
         let this = env::current_exe().expect("this executable");
         let child = Command::new(this)

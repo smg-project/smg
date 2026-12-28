@@ -1,26 +1,15 @@
-//! The cases of a pair's frame that an admission holds. They cover the
-//! pair's ticket, and the booking of its two parts from its decision to
-//! the words the file tells of its lease. Each asks [`decide_pair`] as a
-//! deciding thread asks it, and those that file a lease ask [`issue_pair`]
-//! behind it.
-
 use super::*;
 
+mod earlier;
 mod kept;
 mod put_out;
 
-/// A preset whose profile takes turns: a side under it reads no number.
 const TURNS: &str = "round_robin";
 
-/// The preset whose profile is the plain hash ring: a side under it reads
-/// the number a frame names its worker by.
 const RING: &str = "consistent_hashing";
 
-/// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// The cases' admission has one load limit per role, of `capacity` sends a
-/// worker.
 fn pool_load_limits(capacity: u32) -> serde_json::Value {
     serde_json::json!({
         "prefill": [{ "limit": capacity, "metrics": [{ "name": "sent.requests" }] }],
@@ -28,14 +17,10 @@ fn pool_load_limits(capacity: u32) -> serde_json::Value {
     })
 }
 
-/// A store under `document` that mints its leases under term 1, with two
-/// prefills and two decodes of [`PAIRED`] that every gateway dials.
 fn pair_bed(document: AppliedSpec) -> Bed {
     bed_of(document, (&["p0", "p1"], &["d0", "d1"]))
 }
 
-/// [`pair_bed`] with one prefill and one decode: under a load limit that
-/// judges each worker by itself, that one worker's load is the role's.
 fn one_each_bed(document: AppliedSpec) -> Bed {
     bed_of(document, (&["p0"], &["d0"]))
 }
@@ -54,9 +39,6 @@ fn bed_of(document: AppliedSpec, (prefills, decodes): (&[&str], &[&str])) -> Bed
     (store, objects)
 }
 
-/// [`pair_bed`] under the stock pair of the presets `sides` as generation
-/// 1, whose admission holds every band under zero ([`holding_with`]) with
-/// [`pool_load_limits`] of `capacity`: twice `capacity` pairs fit a pool.
 fn held_pairs((prefill, decode): (&str, &str), capacity: u32) -> Bed {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
     document.generation = 1;
@@ -64,8 +46,6 @@ fn held_pairs((prefill, decode): (&str, &str), capacity: u32) -> Bed {
     pair_bed(holding_with(document, pool_load_limits(capacity), catalog))
 }
 
-/// The frame of the pair `n` at its prefill in the band -100, which sends
-/// its decode `later` where the case says so.
 fn pair_frame(n: u8, later: bool) -> proto::DecideRequest {
     let mut frame = at_prefill(n, WireModes::NONE, None);
     frame.facts.as_mut().expect("the frame's facts").priority = -100;
@@ -74,9 +54,6 @@ fn pair_frame(n: u8, later: bool) -> proto::DecideRequest {
     frame
 }
 
-/// What the pair's `frame` is answered as [`GATEWAY`]'s under [`TERM`]:
-/// `older` says that the frame's stream took it over a session that takes
-/// no ticket.
 fn pair_answered((store, objects): &Bed, frame: proto::DecideRequest, older: bool) -> Decision {
     let mut request = Checked::new(frame).expect("a frame the record holds");
     if older {
@@ -92,27 +69,40 @@ fn pair_answered((store, objects): &Bed, frame: proto::DecideRequest, older: boo
     decided.expect("the engine decides").0
 }
 
-/// The pair `n` decided and filed under `term`, as a deciding thread does
-/// behind [`decide_pair`]: what [`issue_pair`] answers, the prefill
-/// side's lease and the decode side's where it was issued.
-fn filed_pair(
+fn filed_frame_at(
     (store, objects): &Bed,
-    (n, later): (u8, bool),
+    frame: proto::DecideRequest,
     term: u64,
+    at: Instant,
 ) -> Result<Option<(Lease, Option<Lease>)>, LeaseRefused> {
-    let request = Checked::new(pair_frame(n, later)).expect("a frame the record holds");
-    let now = Instant::now();
-    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (at, at), None);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
     store.deciding(|world| {
         let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue_pair(store, world, &taken, term, &decision, booked)
+        issue_pair(store, world, objects, &taken, term, &decision, booked)
     })
 }
 
-/// A `Released` frame of `lease` that names `side`.
+fn filed_frame(
+    bed: &Bed,
+    frame: proto::DecideRequest,
+    term: u64,
+) -> Result<Option<(Lease, Option<Lease>)>, LeaseRefused> {
+    filed_frame_at(bed, frame, term, Instant::now())
+}
+
+/// The first lease is the prefill's. The second is present only if the decode was issued.
+fn filed_pair(
+    bed: &Bed,
+    (n, later): (u8, bool),
+    term: u64,
+) -> Result<Option<(Lease, Option<Lease>)>, LeaseRefused> {
+    filed_frame(bed, pair_frame(n, later), term)
+}
+
 fn released_side(lease: &Lease, side: proto::Side) -> proto::Released {
     proto::Released {
         side: side.into(),
@@ -120,7 +110,6 @@ fn released_side(lease: &Lease, side: proto::Side) -> proto::Released {
     }
 }
 
-/// A `Completed` frame of the prefill side of `lease`.
 fn prefill_ended(lease: &Lease) -> proto::Completed {
     proto::Completed {
         side: proto::Side::Prefill.into(),
@@ -128,16 +117,6 @@ fn prefill_ended(lease: &Lease) -> proto::Completed {
     }
 }
 
-/// A pair that fits books its part on the load limits of both its roles, under
-/// its lease from the filing on. The prefills' part books on to the
-/// prefill's dispatch. A decode issued with its prefill is in the count of
-/// sends from that issue. So the decodes' part ends behind it, at the
-/// filing: the load limit reads the decode once.
-///
-/// A pair given up ends its prefills' part, and no word takes a counted
-/// decode back. A prefill's end that no dispatch came ahead of leaves no
-/// booking behind it. A pair that is decided and not yet filed books both
-/// parts: no count holds its decode yet.
 #[test]
 fn a_pair_books_its_prefill_to_its_dispatch_and_its_decode_to_its_issue() {
     let bed = held_pairs((TURNS, TURNS), 4);
@@ -193,11 +172,6 @@ fn a_pair_books_its_prefill_to_its_dispatch_and_its_decode_to_its_issue() {
     );
 }
 
-/// A prefill's end that no dispatch came ahead of ends no send: a count
-/// takes a prefill at its dispatch, and this one never went. The
-/// prefills in flight count on across the upkeep's pass. A decode
-/// issued with its prefill was counted at that issue: its end takes it
-/// out, with no dispatch ahead of it too.
 #[test]
 fn a_prefills_end_that_no_dispatch_came_ahead_of_takes_nothing_of_a_send_in_flight() {
     let bed = held_pairs((TURNS, TURNS), 4);
@@ -210,8 +184,7 @@ fn a_prefills_end_that_no_dispatch_came_ahead_of_takes_nothing_of_a_send_in_flig
         let decode = decode.expect("the decode is issued with its prefill");
         (prefill, decode)
     };
-    // The two prefills take turns: each holds a send, whichever the
-    // third pair books.
+    // Both prefills need a send in flight so the third pair must share a worker.
     let flying = [pair(1).0, pair(2).0];
     assert_ne!(flying[0].booked, flying[1].booked, "a send a prefill");
     for lease in &flying {
@@ -240,12 +213,6 @@ fn a_prefills_end_that_no_dispatch_came_ahead_of_takes_nothing_of_a_send_in_flig
     );
 }
 
-/// A pair that sends its decode later books the decodes' part while the
-/// decode stands chosen. The part ends where a count of sends takes the
-/// decode: at the dispatch of the chosen decode, or at the decode call
-/// that issues the side. A prefill that ends with its decode still chosen
-/// takes the part with it. A release that names the chosen decode alone
-/// ends the decodes' part, and the prefills' part books on.
 #[test]
 fn a_later_decode_books_until_its_dispatch_its_decode_call_or_its_prefills_end() {
     let bed = held_pairs((TURNS, TURNS), 4);
@@ -312,12 +279,6 @@ fn a_later_decode_books_until_its_dispatch_its_decode_call_or_its_prefills_end()
     assert_eq!(booked_on(store), (vec![3.0, 2.0], 0));
 }
 
-/// A pair's prefill that is released behind its dispatch ends its send,
-/// on the prefills' load limit alone: no completion will follow that release.
-/// A gateway's `Released` frame that names the side says one, and so does
-/// the controller's own word where the pair's gateway is let go. That word
-/// ends the decode's send too, as the release of a decode that was issued
-/// did before. Each load limit is read behind the engine's upkeep.
 #[test]
 fn a_pairs_prefill_released_behind_its_dispatch_ends_its_send() {
     let bed = held_pairs((TURNS, TURNS), 4);
@@ -349,11 +310,6 @@ fn a_pairs_prefill_released_behind_its_dispatch_ends_its_send() {
     assert_eq!(swept(), (vec![0.0, 0.0], 0), "every send of the gateway");
 }
 
-/// A pair's prefill that is released behind a dispatch which named no
-/// target of its pick ends no send. The file marks that prefill
-/// dispatched, and tells nothing of the dispatch: no count took the side's
-/// send. So its release leaves the prefills' load limit with the sends of the
-/// pairs in flight, on the prefill that holds one of them too.
 #[test]
 fn a_pairs_prefill_released_behind_a_dispatch_that_named_no_target_ends_no_send() {
     let bed = held_pairs((TURNS, TURNS), 4);
@@ -364,7 +320,6 @@ fn a_pairs_prefill_released_behind_a_dispatch_that_named_no_target_ends_no_send(
         store.with_snapshot(|world| world.applied().sweep(Instant::now()));
         booked_on(store)
     };
-    // A pair in flight on each prefill.
     for n in 1..=2 {
         let filed = filed_pair(&bed, (n, false), 1).expect("the store files the leases");
         let (prefill, _) = filed.expect("a pick");
@@ -392,12 +347,6 @@ fn a_pairs_prefill_released_behind_a_dispatch_that_named_no_target_ends_no_send(
     assert_eq!(swept(), stood, "no send ended with it");
 }
 
-/// A pair's prefill that ends behind a dispatch which named no target
-/// of its pick ends no send either. The file marks that prefill
-/// dispatched, and tells nothing of the dispatch: no count took the
-/// side's send, and the record keeps that word. So its completion
-/// leaves the prefills' load limit with the sends of the pairs in
-/// flight, on the prefill that holds one of them too.
 #[test]
 fn a_pairs_prefills_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
     let bed = held_pairs((TURNS, TURNS), 4);
@@ -408,7 +357,6 @@ fn a_pairs_prefills_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
         store.with_snapshot(|world| world.applied().sweep(Instant::now()));
         booked_on(store)
     };
-    // A pair in flight on each prefill.
     for n in 1..=2 {
         let filed = filed_pair(&bed, (n, false), 1).expect("the store files the leases");
         let (prefill, _) = filed.expect("a pick");
@@ -435,9 +383,6 @@ fn a_pairs_prefills_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
     assert_eq!(swept().0[..1], stood.0[..1], "no send ended with it");
 }
 
-/// A pair's pick that is filed no lease books no part from there, on
-/// either pool. The store refuses a lease under a term above its own, and
-/// the booking the decision kept on both pools ends with the refusal.
 #[test]
 fn a_pair_that_is_filed_no_lease_ends_its_booking_on_both_pools() {
     let bed = held_pairs((TURNS, TURNS), 4);
@@ -449,15 +394,43 @@ fn a_pair_that_is_filed_no_lease_ends_its_booking_on_both_pools() {
     assert_eq!(booked_on(&bed.0), (vec![0.0, 0.0], 0));
 }
 
-/// A pair with no room on a pool is answered a queue ticket under its
-/// term, and the same ticket while it waits. It is so on each road a
-/// pair's frame is decided by. One road names no worker. Three name one:
-/// under a binding that reads the number on neither side, on both sides,
-/// and on the decode's side alone.
-///
-/// A pair that takes a ticket books no part. Over a session that takes no
-/// ticket the pair is shed where it would be held, under the admission's
-/// name.
+#[test]
+fn a_waiting_ticket_has_its_turn_when_a_pair_filing_rolls_back_on_term_ahead() {
+    let bed = held_pairs((TURNS, TURNS), 1);
+    let (store, objects) = (&bed.0, &bed.1);
+    let _first = filed_pair(&bed, (1, true), 1)
+        .expect("files")
+        .expect("first pair");
+    let request = Checked::new(pair_frame(2, true)).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let (refused, ticket) = store.deciding(|world| {
+        let (decision, booked) =
+            decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
+                .expect("the engine decides");
+        assert!(decision.pick().is_some(), "second pair fills both pools");
+        let ticket = ticket_of(&pair_answered(&bed, pair_frame(3, true), false));
+        assert!(
+            super::put_out::turned(store, GATEWAY).is_empty(),
+            "ticket waits while request 2 holds the booking"
+        );
+        let refused = issue_pair(store, world, objects, &taken, 9, &decision, booked);
+        (refused, ticket)
+    });
+    assert!(
+        matches!(refused, Err(LeaseRefused::TermAhead { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(booked_on(store), (vec![1.0, 1.0], 1));
+    assert_eq!(
+        super::put_out::turned(store, GATEWAY),
+        [ticket],
+        "waiting ticket receives its turn when TermAhead rolls back the pair booking"
+    );
+}
+
 #[test]
 fn a_held_pair_takes_a_ticket_under_its_term_on_each_road() {
     let roads = [
@@ -488,10 +461,6 @@ fn a_held_pair_takes_a_ticket_under_its_term_on_each_road() {
     }
 }
 
-/// The admission's cap bounds a pair's tickets as it bounds a single
-/// request's. A pair that would wait where the admission holds its eight
-/// tickets is shed, under the admission's name. A pair that states the
-/// ticket it holds is answered that ticket still.
 #[test]
 fn a_pair_that_would_wait_at_the_admissions_cap_is_shed() {
     let bed = held_pairs((TURNS, TURNS), 1);
@@ -511,14 +480,8 @@ fn a_pair_that_would_wait_at_the_admissions_cap_is_shed() {
     assert_eq!(ticket_of(&stands), tickets[0], "a ticket it holds stands");
 }
 
-/// A stage's call that unwinds the filing of a held pair leaves the
-/// pair's lease on file, with the booking under its number. The file
-/// tells the lease to the booking ahead of its stages. The release of
-/// that lease ends the booking on both pools, though the same stage
-/// unwinds its telling too.
 #[test]
 fn a_stage_that_unwinds_a_pairs_filing_leaves_its_booking_under_the_lease() {
-    // The number of the first lease a store files under term 1.
     let first = filed_pair(&held_pairs((TURNS, TURNS), 4), (1, true), 1);
     let (first, _) = first.expect("the store files the lease").expect("a pick");
 
@@ -542,4 +505,215 @@ fn a_stage_that_unwinds_a_pairs_filing_leaves_its_booking_under_the_lease() {
     );
     lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
     assert_eq!(booked_on(store), (vec![0.0, 0.0], 0), "both parts end");
+}
+
+#[test]
+fn a_controller_pair_dispatch_and_decode_issue_convert_in_place_without_closing_the_worker() {
+    let reopen_bed = || {
+        let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets of this build");
+        document.generation = 1;
+        let load_limits = serde_json::json!({
+            "prefill": [{
+                "limit": 3,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+            "decode": [{
+                "limit": 3,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+        });
+        one_each_bed(holding_with(
+            document,
+            load_limits,
+            StageRegistry::builtin(),
+        ))
+    };
+
+    let bed = reopen_bed();
+    let (store, hand, now) = (&bed.0, open(&bed.0, GATEWAY), Instant::now());
+    let (first, _) = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    let _ = filed_pair(&bed, (2, true), 1).expect("files").expect("2/3");
+    lifecycle::dispatched(store, &hand, &sent(&first, proto::Side::Prefill, 0), now)
+        .expect("the frame reads");
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "prefill dispatch converted in place without closing prefill worker: {third:?}"
+    );
+
+    let bed = reopen_bed();
+    let _ = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    let _ = filed_pair(&bed, (2, false), 1)
+        .expect("files")
+        .expect("2/3 with immediate decode issue");
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "issue_pair decode converted in place without closing decode worker: {third:?}"
+    );
+
+    let bed = reopen_bed();
+    let (store, objects, hand, now) = (&bed.0, &bed.1, open(&bed.0, GATEWAY), Instant::now());
+    let (first, _) = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    let _ = filed_pair(&bed, (2, true), 1).expect("files").expect("2/3");
+    lifecycle::dispatched(store, &hand, &sent(&first, proto::Side::Prefill, 0), now)
+        .expect("prefill dispatched before delayed decode");
+    let call = at_call(1, first.id, WireModes::NONE, None);
+    let (_, issued) = leased_call(store, objects, call, now);
+    assert!(issued.is_some(), "delayed decode issues");
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "issue_decode converted in place without closing decode worker: {third:?}"
+    );
+}
+
+fn two_decodes_bed() -> &'static Bed {
+    let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets");
+    document.generation = 1;
+    let limits = serde_json::json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ],
+    });
+    Box::leak(Box::new(one_each_bed(holding_with(
+        document,
+        limits,
+        StageRegistry::builtin(),
+    ))))
+}
+
+#[test]
+fn a_ticket_filed_under_a_controllers_unbooked_pair_issue_late_mark_has_its_turn_behind_it() {
+    let bed = two_decodes_bed();
+    let (store, objects) = (&bed.0, &bed.1);
+    let _first = filed_pair(bed, (1, true), 1)
+        .expect("files")
+        .expect("first pair");
+    let ticket = late_mark(bed, 1, move || {
+        match pair_answered(bed, pair_frame(3, true), false) {
+            Decision::Queue(queue) => Some(queue.ticket),
+            _ => None,
+        }
+    });
+    let mut unheld = pair_frame(2, false);
+    unheld.facts.as_mut().expect("facts").priority = 0;
+    let request = Checked::new(unheld).expect("frame");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let pair = store
+        .deciding(|world| {
+            let (decision, booked) =
+                decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
+                    .expect("decides");
+            issue_pair(store, world, objects, &taken, 1, &decision, booked)
+        })
+        .expect("files")
+        .expect("unheld pair");
+    assert!(pair.1.is_some(), "decode issued at filing");
+    let ticket = ticket.take().expect("the mark stood: request 3 was held");
+    assert_eq!(
+        super::put_out::turned(store, GATEWAY),
+        [ticket],
+        "the ticket has its turn behind the controller pair filing"
+    );
+}
+
+#[test]
+fn a_ticket_filed_under_a_controllers_unbooked_decode_call_late_mark_has_its_turn_behind_it() {
+    let bed = two_decodes_bed();
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let _first = filed_pair(bed, (1, true), 1)
+        .expect("files")
+        .expect("first pair");
+    let mut unheld = pair_frame(2, true);
+    unheld.facts.as_mut().expect("facts").priority = 0;
+    let request = Checked::new(unheld).expect("frame");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let (prefill, decode) = store
+        .deciding(|world| {
+            let (decision, booked) =
+                decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
+                    .expect("decides");
+            issue_pair(store, world, objects, &taken, 1, &decision, booked)
+        })
+        .expect("files")
+        .expect("unheld pair");
+    assert_eq!(decode, None, "decode deferred");
+    let dispatched = sent(&prefill, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &dispatched, now).expect("prefill dispatched");
+
+    let ticket = late_mark(bed, 1, move || {
+        match pair_answered(bed, pair_frame(3, true), false) {
+            Decision::Queue(queue) => Some(queue.ticket),
+            _ => None,
+        }
+    });
+    let call = at_call(2, prefill.id, WireModes::NONE, None);
+    let (_, issued) = leased_call(store, objects, call, now);
+    assert!(issued.is_some(), "decode call issues the decode");
+    let ticket = ticket.take().expect("the mark stood: request 3 was held");
+    assert_eq!(
+        super::put_out::turned(store, GATEWAY),
+        [ticket],
+        "the ticket has its turn behind the controller decode call"
+    );
+}
+
+#[test]
+fn a_ticket_waiting_on_decodes_has_its_turn_when_a_controllers_decode_call_unbooks_its_chosen_decode(
+) {
+    let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets");
+    document.generation = 1;
+    let limits = serde_json::json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let bed = pair_bed(holding_with(document, limits, StageRegistry::builtin()));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let _first = filed_pair(&bed, (1, true), 1)
+        .expect("files")
+        .expect("first pair");
+    let (second, _) = filed_pair(&bed, (2, true), 1)
+        .expect("files")
+        .expect("second pair");
+    let dispatched = sent(&second, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &dispatched, now).expect("prefill dispatched");
+    let ticket = ticket_of(&pair_answered(&bed, pair_frame(3, true), false));
+    assert!(
+        super::put_out::turned(store, GATEWAY).is_empty(),
+        "ticket waits"
+    );
+
+    let chosen = store
+        .held_pair(GATEWAY, second.id)
+        .expect("held pair")
+        .decode
+        .expect("chosen decode")
+        .0;
+    store.gateway_veto(GATEWAY, chosen, Some(now + Duration::from_secs(60)));
+    let call = at_call(2, second.id, WireModes::NONE, None);
+    let (_, issued) = leased_call(store, objects, call, now);
+    let (decode_lease, _) = issued.expect("decode call issues the other decode");
+    assert_ne!(
+        decode_lease.booked, chosen,
+        "decode call picked the other worker"
+    );
+    assert_eq!(
+        super::put_out::turned(store, GATEWAY),
+        [ticket],
+        "the ticket has its turn behind the controller decode call"
+    );
 }

@@ -7,6 +7,7 @@ use std::{
 };
 
 use dashmap::DashMap;
+use rustc_hash::FxBuildHasher;
 use serde::Serialize;
 use tokio::sync::{futures::OwnedNotified, Notify};
 use tokio_util::sync::CancellationToken;
@@ -27,24 +28,17 @@ static INFLIGHT_AGE_HANDLE: LazyLock<GaugeHistogramHandle> =
 
 pub struct InFlightRequestTracker {
     instance_id: Uuid,
-    requests: DashMap<u64, Instant>,
-    /// Live request count. `DashMap::len()`/`is_empty()` lock every shard, and
-    /// the metrics middleware reads the count at request start and end, so it
-    /// is kept in one atomic instead.
+    requests: DashMap<u64, Instant, FxBuildHasher>,
+    /// `DashMap::len` and `is_empty` would lock every shard.
     count: AtomicUsize,
     next_id: AtomicU64,
     sampler: OnceLock<PeriodicTask>,
     draining: AtomicBool,
     drain_signal: CancellationToken,
     upgraded: AtomicUsize,
-    /// Signaled when requests drain to zero during shutdown.
     drain_complete: Notify,
-    /// Monotonic flag: false → true. Never reset. Raised when the shutdown's
-    /// drain gives up on what is still in flight.
+    /// Set when shutdown abandons the drain. Never reset.
     gave_up: AtomicBool,
-    /// Wakes the requests that are waiting for their handler at that moment
-    /// (see `middleware::shutdown_notice`): nothing else polls a handler
-    /// parked on a worker that does not answer.
     gave_up_notice: Arc<Notify>,
 }
 
@@ -52,7 +46,7 @@ impl InFlightRequestTracker {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             instance_id: Uuid::now_v7(),
-            requests: DashMap::new(),
+            requests: DashMap::with_hasher(FxBuildHasher),
             count: AtomicUsize::new(0),
             next_id: AtomicU64::new(0),
             sampler: OnceLock::new(),
@@ -83,8 +77,8 @@ impl InFlightRequestTracker {
         self.track_from(Instant::now())
     }
 
-    /// [`Self::track`] for a request that came in at `started` (the edge's
-    /// entry stamp): its age is counted from there.
+    /// Track a request until the returned guard drops, its age counted from `started`, its arrival
+    /// at the edge.
     pub fn track_from(self: &Arc<Self>, started: Instant) -> InFlightGuard {
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // Count first: a drain check must never see zero once admission began.
@@ -104,12 +98,8 @@ impl InFlightRequestTracker {
         self.len() == 0
     }
 
-    /// Observe requests through response-body completion. To drain a worker,
-    /// first stop new routing to it, then retain this snapshot's IDs and poll
-    /// until none remain. Later arrivals do not prolong that cohort's drain.
-    /// A different instance ID invalidates a previous snapshot.
-    /// Upgraded connections outlive their HTTP response and require separate,
-    /// protocol-specific drain tracking.
+    /// Upgraded connections outlive the response and need protocol-specific draining; discard the
+    /// snapshot if the instance ID changes.
     pub fn snapshot(&self) -> InFlightSnapshot {
         InFlightSnapshot {
             instance_id: self.instance_id,
@@ -117,7 +107,7 @@ impl InFlightRequestTracker {
         }
     }
 
-    /// Begin graceful shutdown: mark as draining. Idempotent.
+    /// Begin graceful shutdown: mark the tracker as draining and wake tasks waiting for that.
     pub fn begin_drain(&self) {
         // Pair with upgrade admission: either the upgrade sees drain, or
         // shutdown sees the upgrade registered before its drain check.
@@ -125,7 +115,6 @@ impl InFlightRequestTracker {
         self.drain_signal.cancel();
     }
 
-    /// Returns `true` if drain has been initiated.
     #[inline]
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
@@ -135,8 +124,6 @@ impl InFlightRequestTracker {
         self.drain_signal.cancelled().await;
     }
 
-    /// Upgraded sessions keep the shutdown alive through their close frames.
-    /// They are tracked separately from requests and worker-drain snapshots.
     pub(crate) fn track_upgrade(self: &Arc<Self>) -> UpgradeGuard {
         self.upgraded.fetch_add(1, Ordering::SeqCst);
         UpgradeGuard(self.clone())
@@ -154,9 +141,7 @@ impl InFlightRequestTracker {
         self.wait_until(timeout, || !self.shutdown_pending()).await
     }
 
-    /// Wait until all in-flight requests complete, or until `max_timeout` elapses.
-    ///
-    /// Returns `true` if all requests drained, `false` if timed out.
+    /// Returns `true` when all requests drain, `false` on timeout.
     pub async fn wait_for_drain(&self, max_timeout: Duration) -> bool {
         self.wait_until(max_timeout, || self.is_empty()).await
     }
@@ -167,8 +152,7 @@ impl InFlightRequestTracker {
         }
         tokio::time::timeout(max_timeout, async {
             loop {
-                // Create the notified future BEFORE checking the condition
-                // to avoid TOCTOU race where a guard drops between check and wait.
+                // Subscribe first so a guard dropping between the check and wait cannot be missed.
                 let notified = self.drain_complete.notified();
                 if done() {
                     return;
@@ -180,24 +164,20 @@ impl InFlightRequestTracker {
         .is_ok()
     }
 
-    /// The drain gave up: every request still waiting for its handler is
-    /// woken to answer for itself (see `middleware::shutdown_notice`)
-    /// before the listeners close what stands. Idempotent.
+    /// Mark the drain abandoned and wake requests still waiting on handlers, so
+    /// `middleware::shutdown_notice` can respond before listeners close connections.
     pub fn give_up_drain(&self) {
         self.gave_up.store(true, Ordering::Release);
         self.gave_up_notice.notify_waiters();
     }
 
-    /// Returns `true` once the drain gave up.
     #[inline]
     pub fn gave_up_drain(&self) -> bool {
         self.gave_up.load(Ordering::Acquire)
     }
 
-    /// Resolves when the drain gives up, for a request to park on. One made
-    /// after the drain gave up never resolves: a waiter registers it (polls
-    /// it once) and then reads [`Self::gave_up_drain`], so a giving up on
-    /// either side of the registration is seen.
+    /// Poll once to register, then check [`Self::gave_up_drain`]. A future created after
+    /// the drain gives up misses that wakeup and can wait forever.
     pub fn drain_given_up(&self) -> OwnedNotified {
         Arc::clone(&self.gave_up_notice).notified_owned()
     }
@@ -215,14 +195,8 @@ impl InFlightRequestTracker {
             .collect()
     }
 
-    /// The sampler's tick: the in-flight age histogram from the tracked
-    /// requests, and `smg_http_connections_active` from the count. The
-    /// gauge's per-event sets (the arrival, the three releases) each load
-    /// the count and set the gauge as two steps, so two releases that
-    /// interleave as load, load, set, set leave the gauge one above the
-    /// count until the next event, and a server that goes idle right then
-    /// has no next event; the tick sets the gauge from the count, so a stale
-    /// reading lasts one sample interval at most.
+    /// Per-event gauge writes can interleave and leave the connection gauge one too high; this
+    /// periodic write corrects it.
     fn sample_and_record(&self) {
         let counts = self.compute_bucket_counts();
         INFLIGHT_AGE_HANDLE.set_counts(&counts);
@@ -230,7 +204,8 @@ impl InFlightRequestTracker {
     }
 }
 
-/// Opaque process-local identities, unrelated to client request IDs or content.
+/// The requests in flight, as process-local IDs unrelated to client request IDs, under the
+/// tracker's instance ID.
 #[derive(Serialize)]
 pub struct InFlightSnapshot {
     pub instance_id: Uuid,
@@ -256,11 +231,8 @@ impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.tracker.requests.remove(&self.request_id);
         let was = self.tracker.count.fetch_sub(1, Ordering::AcqRel);
-        // Notify drain waiters when we hit zero. `wait_for_drain()` re-checks
-        // the condition after waking, so spurious wakeups are harmless.
-        // We unconditionally notify (without checking is_draining()) to avoid a
-        // race where the last guard drops before begin_drain()'s store
-        // is visible, which would skip the notification entirely.
+        // The last guard may drop before it sees `begin_drain`'s store. Notify even outside
+        // drain since waiters recheck the condition.
         if was == 1 {
             self.tracker.drain_complete.notify_waiters();
         }

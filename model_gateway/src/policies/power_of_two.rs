@@ -1,5 +1,3 @@
-//! Power-of-two choices load balancing policy
-
 use std::{cmp::Ordering, sync::Arc};
 
 use rand::RngExt;
@@ -11,23 +9,11 @@ use super::{
 };
 use crate::config::PowerOfTwoLoadMetric;
 
-/// Power-of-two choices policy: sample two distinct healthy workers uniformly
-/// and route to the one with the lower expected wait, scored exactly like
-/// [`LeastLoadPolicy`] — `(queued_tokens + in-flight credit) / throughput`
-/// plus the convex KV-pressure barrier. Least-load restricted to a random
-/// pair: near-least-load quality at a cost that does not grow with the pool.
-///
-/// A pick draws its pair by rejection over the pool (`draw_eligible`): the
-/// eligibility of the drawn workers alone is read, the pair's two loads are
-/// scored, and nothing is allocated. A pool too thin for the draw (fewer
-/// than two eligible workers, or most of them vetoed) is walked once instead,
-/// which lists the eligible workers. The `LeastRequests` metric reads every
-/// eligible worker's in-flight count by definition, so it walks every pick;
-/// `ResidentTokens` scores every eligible worker, so it walks every pick too.
+/// Power-of-two choices: sample two distinct healthy workers uniformly and score them like
+/// [`LeastLoadPolicy`]; `LeastRequests` and `ResidentTokens` walk every eligible worker on every
+/// pick.
 #[derive(Debug)]
 pub struct PowerOfTwoPolicy {
-    /// Expected-wait scorer shared with least-load: the load feed, the
-    /// since-report dispatch credit and the scoring tunables.
     scorer: LeastLoadPolicy,
     load_metric: PowerOfTwoLoadMetric,
 }
@@ -45,8 +31,6 @@ impl PowerOfTwoPolicy {
     }
 }
 
-/// The pair members with the fewest router in-flight requests: one of them,
-/// or both when they tie. Each count is read once.
 fn fewest_of_pair<'a>(workers: &[Arc<dyn Worker>], pair: &'a [usize; 2]) -> &'a [usize] {
     match workers[pair[0]].load().cmp(&workers[pair[1]].load()) {
         Ordering::Less => &pair[..1],
@@ -55,9 +39,8 @@ fn fewest_of_pair<'a>(workers: &[Arc<dyn Worker>], pair: &'a [usize; 2]) -> &'a 
     }
 }
 
-/// The candidates with the fewest router in-flight requests. Each count is read
-/// once, in one pass (a lower count starts the list over, an equal one joins
-/// it), so concurrent dispatches cannot empty the result.
+/// Each count is read once (a lower one starts the list over, an equal one joins it), so
+/// concurrent dispatches cannot empty the result.
 fn fewest_in_flight(workers: &[Arc<dyn Worker>], candidates: &[usize]) -> Vec<usize> {
     let mut fewest = usize::MAX;
     let mut ties = Vec::new();
@@ -108,10 +91,6 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         });
         let pair = match drawn {
             Some(pair) => pair,
-            // The draw gave up: fewer than two eligible workers, or most of
-            // the pool vetoed. Walk it once; a lone eligible worker is the
-            // pick, and the pair comes from the list with an offset that
-            // keeps the two apart.
             None => {
                 let healthy = get_healthy_worker_indices(workers, info);
                 match healthy.as_slice() {
@@ -197,10 +176,6 @@ mod tests {
 
     #[test]
     fn a_worker_the_snapshot_dropped_is_scored_like_its_peers() {
-        // a's heavy report (far more than 50 picks of credit can overtake)
-        // steers picks to b; once the monitor drops a's entry and the policy
-        // forgets a's tally, a is scored like its reporting peer instead of
-        // by the stale queue, so both are picked.
         let (policy, feed, workers) = fed_pair(PowerOfTwoPolicy::new());
         let mut loads = HashMap::new();
         loads.insert(
@@ -232,8 +207,6 @@ mod tests {
 
     #[test]
     fn a_new_report_releases_the_in_flight_credit() {
-        // pick1 -> a; its credit tips pick2 -> b; a fresh report releases
-        // the credit so pick3 returns to a.
         let (policy, feed, workers) = fed_pair(PowerOfTwoPolicy::new());
         let mut loads = HashMap::new();
         loads.insert("http://a:8000".to_string(), one_rank_load(1000, 0.2, 100.0));
@@ -241,7 +214,6 @@ mod tests {
         feed.publish(&loads);
 
         let info = SelectWorkerInfo::default();
-        // a: 10.04s vs b: 20.11s.
         assert_eq!(policy.select_worker(&workers, &info), Some(0));
         // a: (1000 + 1024)/100 = 20.28s vs b: 20.11s.
         assert_eq!(policy.select_worker(&workers, &info), Some(1));
@@ -251,13 +223,11 @@ mod tests {
 
     #[test]
     fn queue_length_steers_the_pair() {
-        // Equal KV/throughput; the worker with the shorter token queue wins.
         let (policy, feed, workers) = fed_pair(PowerOfTwoPolicy::new());
         let mut loads = HashMap::new();
         loads.insert("http://a:8000".to_string(), one_rank_load(8000, 0.2, 100.0));
         loads.insert("http://b:8000".to_string(), one_rank_load(1000, 0.2, 100.0));
         feed.publish(&loads);
-        // a: 8000/100 = 80s ; b: 1000/100 = 10s -> pick b.
         assert_eq!(
             policy.select_worker(&workers, &SelectWorkerInfo::default()),
             Some(1)
@@ -287,7 +257,6 @@ mod tests {
 
     #[test]
     fn kv_pressure_steers_when_queues_empty() {
-        // No queued work anywhere: the KV barrier decides.
         let (policy, feed, workers) = fed_pair(PowerOfTwoPolicy::new());
         let mut loads = HashMap::new();
         loads.insert("http://a:8000".to_string(), one_rank_load(0, 0.8, 100.0));
@@ -301,9 +270,6 @@ mod tests {
 
     #[test]
     fn missing_snapshot_scored_by_drain_time_not_raw_count() {
-        // a reports (idle queue, hot KV); b has no snapshot but 5 live
-        // requests. b is scored as drain time (5 · p̄ / throughput ≈ 2.56s),
-        // comparable to a's KV barrier (0.15 · 0.9/0.1 = 1.35s) -> pick a.
         let policy = PowerOfTwoPolicy::new();
         let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let a = make_worker("http://a:8000");
@@ -323,7 +289,6 @@ mod tests {
 
     #[test]
     fn dark_pair_joins_shortest_queue() {
-        // Neither sampled worker reports loads: fall back to live in-flight.
         let policy = PowerOfTwoPolicy::new();
         let a = make_worker("http://a:8000");
         let b = make_worker("http://b:8000");
@@ -374,8 +339,6 @@ mod tests {
 
     #[test]
     fn inflight_credit_water_fills_identical_workers() {
-        // Two identically-loaded workers: the first pick's in-flight credit
-        // tips the second pick to the other worker instead of herding.
         let (policy, feed, workers) = fed_pair(PowerOfTwoPolicy::new());
         let mut loads = HashMap::new();
         for url in ["http://a:8000", "http://b:8000"] {
@@ -430,7 +393,6 @@ mod tests {
         }
     }
 
-    /// One DP rank holding `running` requests over `resident` context tokens.
     fn resident(running: i32, resident: i64) -> WorkerLoadResponse {
         WorkerLoadResponse {
             dp_rank_count: 1,
@@ -450,9 +412,6 @@ mod tests {
 
     #[test]
     fn resident_tokens_takes_the_least_resident_work_over_every_worker() {
-        // w1 holds the fewest tokens but the most requests: it wins on tokens
-        // alone, and loses once each request is priced at 100K tokens
-        // (w1 1.3M vs w3 1.15M).
         let workers = holding(&[0, 0, 0, 0]);
         let mut loads = HashMap::new();
         for (i, (running, tokens)) in [(4, 900_000), (12, 100_000), (5, 800_000), (2, 950_000)]
@@ -489,8 +448,6 @@ mod tests {
                 Some(0)
             );
         }
-        // So does a report that lists one rank of the two it states: its
-        // 1,000 tokens are one rank's, not the worker's count.
         let mut one_of_two = resident(2, 1_000);
         one_of_two.dp_rank_count = 2;
         loads.insert("http://w1:8000".to_string(), one_of_two);
@@ -521,10 +478,6 @@ mod tests {
         }
     }
 
-    /// Eight dark workers with nothing in flight, two of them not ready:
-    /// every pair ties on the scorer, so each eligible worker wins one pick
-    /// in six and a vetoed worker never. The draw is uniform over the
-    /// eligible workers, as the listed pair was.
     #[test]
     fn a_pick_draws_its_pair_uniformly_over_the_eligible_workers_and_never_a_vetoed_one() {
         let policy = PowerOfTwoPolicy::new();
@@ -556,9 +509,6 @@ mod tests {
         }
     }
 
-    /// A pool with one eligible worker picks it every time (the draw cannot
-    /// find a second and the walk finds the one); a pool with none picks
-    /// nothing.
     #[test]
     fn a_pool_with_one_eligible_worker_picks_it_and_a_vetoed_pool_picks_nothing() {
         let policy = PowerOfTwoPolicy::new();
@@ -578,6 +528,79 @@ mod tests {
         assert_eq!(
             policy.select_worker(&workers, &SelectWorkerInfo::default()),
             None
+        );
+    }
+
+    #[test]
+    fn power_of_two_prices_decode_unaccounted_requests_by_active_kv_mean() {
+        use smg_worker::identity::basic::WorkerType;
+
+        use crate::routers::common::snapshot::test_support::worker_of;
+
+        let policy = PowerOfTwoPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let workers = ["http://d0:1", "http://d1:2"].map(|url| worker_of(url, WorkerType::Decode));
+        for _ in 0..5 {
+            workers[0].increment_load();
+        }
+        for _ in 0..4 {
+            workers[1].increment_load();
+        }
+        let decode_load = |running: i32, active: f64| WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: false,
+            loads: vec![SchedulerLoadSnapshot {
+                num_running_reqs: running,
+                max_total_num_tokens: 1_000_000,
+                token_usage: 0.9,
+                active_token_usage: Some(active),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        feed.publish_with_workers(
+            &workers,
+            &HashMap::from([
+                (workers[0].url().to_owned(), decode_load(3, 0.45)),
+                (workers[1].url().to_owned(), decode_load(4, 0.60)),
+            ]),
+        );
+        assert_eq!(
+            policy.select_worker(&workers, &SelectWorkerInfo::default()),
+            Some(1),
+            "power_of_two must avoid decode worker with 450k reported plus 2 unaccounted (300k)"
+        );
+
+        // Narrowed pair [A, B] must exclude off-pair C (600k) from the active-KV mean:
+        // A=(0, 0, 2), B=(4, 40k, 4), C=(4, 600k, 4) => compared mean is 10k, so A (20k) beats B (40k).
+        let trio = ["http://da:1", "http://db:2", "http://dc:3"]
+            .map(|url| worker_of(url, WorkerType::Decode));
+        for _ in 0..2 {
+            trio[0].increment_load();
+        }
+        for _ in 0..4 {
+            trio[1].increment_load();
+            trio[2].increment_load();
+        }
+        let trio_policy = PowerOfTwoPolicy::new();
+        let trio_feed = TestFeed::attached_to(|rx| trio_policy.set_load_receiver(rx));
+        trio_feed.publish_with_workers(
+            &trio,
+            &HashMap::from([
+                (trio[0].url().to_owned(), decode_load(0, 0.0)),
+                (trio[1].url().to_owned(), decode_load(4, 0.04)),
+                (trio[2].url().to_owned(), decode_load(4, 0.60)),
+            ]),
+        );
+        assert_eq!(
+            trio_policy.scorer.select_min_expected_wait(
+                &trio,
+                &[0, 1],
+                &SelectWorkerInfo::default(),
+                "power_of_two"
+            ),
+            Some(0),
+            "undrawn peer C must not inflate compared [A, B] mean from 10k to 80k"
         );
     }
 }

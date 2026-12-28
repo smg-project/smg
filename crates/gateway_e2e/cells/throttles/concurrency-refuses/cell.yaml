@@ -1,0 +1,42 @@
+shows: Under a limit of two requests in flight and no queue, a third request is refused at once with 429 admission_queue_full, and takes no slot.
+
+gateway:
+  # Two requests in flight; a queue of none refuses the next at once.
+  args: [--max-concurrent-requests, "2", --queue-size, "0"]
+
+workers:
+  # Each answer comes 2 seconds after its request arrives.
+  - name: a
+    args: [--gen-ms, "2000"]
+
+script:
+  - send: { as: holding, count: 2, open: true }
+  - send: { as: third }
+  # The two end by themselves, and give their slots back.
+  - until:
+      metric: { name: smg_admission_inflight, is: 0 }
+  - send: { as: after }
+
+expect:
+  # Every shed of the gateway's limit carries its fixed back-off hint of 2 seconds.
+  - answers:
+      of: third
+      status: 429
+      code: admission_queue_full
+      worker: { a: 0 }
+      headers:
+        retry-after: "2"
+      took_ms: { max: 1000 }
+  - answers:
+      of: after
+      status: 200
+      worker: { a: 1 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_http_rate_limit_total
+      labels: { result: allowed }
+      is: 3
+  - metric:
+      name: smg_http_rate_limit_total
+      labels: { result: rejected }
+      is: 1

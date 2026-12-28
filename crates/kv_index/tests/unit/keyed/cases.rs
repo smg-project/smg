@@ -1,6 +1,6 @@
-use std::hash::BuildHasher;
+use std::{collections::HashSet, hash::BuildHasher};
 
-use super::{finalize, KeyedHash};
+use super::{finalize, unfinalize, KeyedHash};
 
 /// The inverse of an odd word modulo 2^64, by Newton's iteration.
 pub(crate) fn inverse(odd: u64) -> u64 {
@@ -11,7 +11,6 @@ pub(crate) fn inverse(odd: u64) -> u64 {
     inv
 }
 
-/// `count` words drawn by splitmix64 from a fixed seed, so every run reads the same.
 pub(crate) fn words(count: usize) -> Vec<u64> {
     let mut state = 0x5EED_u64;
     (0..count)
@@ -31,14 +30,56 @@ fn two_maps_built_by_default_draw_two_words() {
 
 #[test]
 fn the_mix_is_the_murmur3_finalizer() {
-    // The values the reference fmix64 of MurmurHash3 gives for 1 and for the word of all
-    // ones, whose high half reads every shift.
+    // The values the reference fmix64 of MurmurHash3 gives for 1 and for the word of all ones.
     assert_eq!(finalize(1), 0xB456_BCFC_34C2_CB2C);
     assert_eq!(finalize(u64::MAX), 0x64B5_720B_4B82_5F21);
+}
+
+#[test]
+fn the_inverse_undoes_the_mix_and_the_mix_the_inverse() {
+    for word in [0, 1, u64::MAX].into_iter().chain(words(1024)) {
+        assert_eq!(unfinalize(finalize(word)), word);
+        assert_eq!(finalize(unfinalize(word)), word);
+    }
 }
 
 #[test]
 fn two_keys_that_differ_in_their_first_byte_hash_apart() {
     let hash = |key: &[u8]| KeyedHash(0x5EED).hash_one(key);
     assert_ne!(hash(b"ab"), hash(b"bb"));
+}
+
+#[test]
+fn u64_keys_differing_by_one_bit_hash_apart() {
+    for word in [0x5EED_u64].into_iter().chain(words(16)) {
+        let hasher = KeyedHash(word);
+        let zero_hash = hasher.hash_one(0u64);
+        let word_hash = hasher.hash_one(word);
+        for bit in 0..64 {
+            let delta = 1u64 << bit;
+            assert_ne!(
+                zero_hash,
+                hasher.hash_one(delta),
+                "word {word:#x} collided 0 and 1<<{bit}"
+            );
+            assert_ne!(
+                word_hash,
+                hasher.hash_one(word ^ delta),
+                "word {word:#x} collided word and word^(1<<{bit})"
+            );
+        }
+    }
+}
+
+#[test]
+fn sequential_u64_keys_spread_across_buckets() {
+    for word in words(16) {
+        let hasher = KeyedHash(word);
+        let buckets: HashSet<u64> = (0u64..512).map(|key| hasher.hash_one(key) & 1023).collect();
+        assert!(
+            buckets.len() > 256,
+            "word {word:#x} mapped 512 sequential keys into {} of 1024 buckets",
+            buckets.len()
+        );
+    }
 }

@@ -1,0 +1,28 @@
+shows: A share of one half on one host passes four of ten requests under a budget of eight, and refuses six with 429 policy_rate_limit_exceeded.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: burst, count: 10, at_once: true }
+
+expect:
+  # The bucket starts full at half of eight.
+  - answers:
+      of: burst
+      status: { 200: 4, 429: 6 }
+      worker: { a: 4 }
+  - answers:
+      of: burst
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+  - received: { a: 4 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 4
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 6

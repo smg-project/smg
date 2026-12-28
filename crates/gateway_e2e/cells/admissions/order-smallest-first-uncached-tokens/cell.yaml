@@ -1,0 +1,80 @@
+shows: Beside a load limit of sent.uncached_tokens a smallest-first queue sizes a waiting request at its estimated uncached tokens, so a repeat of a 64-token prompt that the worker holds, sized at the floor of 16, goes ahead of a new 17-token prompt that waited first.
+
+not_under:
+  - file: not-under-sent-tokens.yaml
+    why: Sized at its whole prompt, the new prompt of 17 tokens is the smaller, and takes the first turn.
+
+workers:
+  # The prefill gives the first output token; each later one takes a 250 ms decode pass.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limits count the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        # One worker counted on each of the two load_limits rows; the harness sums the rows.
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 23 decode passes: `ahead` fills the worker for close to 6 seconds, and
+  # `a` holds its 64 tokens from its send on.
+  - send:
+      as: ahead
+      open: true
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64" }
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Waits first: 17 tokens that no worker holds, a size of 17.
+  - send:
+      as: new
+      open: true
+      held: true
+      headers: { x-smg-routing-tokens: "201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217" }
+      body: { model: mock-model, max_tokens: 5, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 1
+  # Waits behind it: the 64 tokens that `a` holds, a size of 16, the floor.
+  # Five output tokens each: the first of the two to run ends a second before the other.
+  - send:
+      as: repeat
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64" }
+      body: { model: mock-model, max_tokens: 5, messages: [{ role: user, content: hello }] }
+  # Until both have had their turn, and all four requests are answered.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 2
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 4
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # The first turn went to `repeat`: its answer ended a second before `new`'s.
+  - answers:
+      of: repeat
+      status: 200
+      ended_before: new
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 2

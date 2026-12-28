@@ -17,6 +17,8 @@ from smg.smg_rs import (
 )
 from smg.smg_rs import Router as _Router
 
+PROVIDER_BACKENDS = (BackendType.Openai, BackendType.Anthropic, BackendType.Gemini)
+
 
 def _is_set(value: object) -> bool:
     """Whether a discovery field was given: an empty string was, so Rust's
@@ -419,6 +421,7 @@ class Router:
             If not specified, uses the main policy. Default: None
         prefill_max_inflight_requests_per_worker: Maximum in-flight Prefill requests
             per worker in PD or EPD mode. A non-positive value disables the limit.
+            Refused beside ``policy_spec``, as the two Prefill queue options are.
             Default: -1
         prefill_queue_size: Maximum number of requests waiting for Prefill admission.
             Defaults to 100 when Prefill admission is enabled. Set to 0 to disable
@@ -475,7 +478,8 @@ class Router:
         health_failure_threshold: Number of consecutive health check failures before
             marking worker unhealthy. Default: 3
         health_success_threshold: Number of consecutive health check successes before
-            marking worker healthy. Default: 2
+            a taken-out or failed worker returns to rotation (a pending worker enters
+            on its first passing check). Default: 2
         health_check_timeout_secs: Timeout in seconds for health check requests.
             Default: 5
         health_check_interval_secs: Interval in seconds between runtime health checks.
@@ -514,28 +518,39 @@ class Router:
         for field in _DISCOVERY_FIELDS:
             del args_dict[field]
         args_dict.update(_discovery_arguments(args))
-        if args.pd_disaggregation or args.epd_disaggregation:
+        backend = backend_from_str(args_dict.get("backend"))
+        args_dict["backend"] = backend
+        is_provider = backend in PROVIDER_BACKENDS
+        keep_for_controller = args.grand_central_address is not None
+        if (
+            not keep_for_controller
+            and not is_provider
+            and (args.pd_disaggregation or args.epd_disaggregation)
+        ):
             args_dict["worker_urls"] = []
         args_dict["policy"] = policy_from_str(args_dict["policy"])
         args_dict["encode_urls"] = (
-            args_dict["encode_urls"] if args_dict["epd_disaggregation"] else None
+            args_dict["encode_urls"]
+            if args_dict["epd_disaggregation"] or (keep_for_controller and args_dict["encode_urls"])
+            else None
         )
         args_dict["prefill_urls"] = (
             args_dict["prefill_urls"]
-            if args_dict["pd_disaggregation"] or args_dict["epd_disaggregation"]
+            if args_dict["pd_disaggregation"]
+            or args_dict["epd_disaggregation"]
+            or (keep_for_controller and args_dict["prefill_urls"])
             else None
         )
         args_dict["decode_urls"] = (
             args_dict["decode_urls"]
-            if args_dict["pd_disaggregation"] or args_dict["epd_disaggregation"]
+            if args_dict["pd_disaggregation"]
+            or args_dict["epd_disaggregation"]
+            or (keep_for_controller and args_dict["decode_urls"])
             else None
         )
         args_dict["encode_policy"] = policy_from_str(args_dict["encode_policy"])
         args_dict["prefill_policy"] = policy_from_str(args_dict["prefill_policy"])
         args_dict["decode_policy"] = policy_from_str(args_dict["decode_policy"])
-
-        # Convert backend
-        args_dict["backend"] = backend_from_str(args_dict.get("backend"))
 
         # Convert history_backend to enum first
         history_backend_raw = args_dict.get("history_backend", "memory")

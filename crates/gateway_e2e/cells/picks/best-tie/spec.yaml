@@ -1,0 +1,18 @@
+# Best over the fewest requests in flight. The picker draws a tie of the
+# best score uniformly from each decision's own seed. A request carrying
+# `x-pin: c` is held to `c`, the one worker that serves 65,536 tokens.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  least:
+    filter: [healthy]
+    score: [least-requests]
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [c] } }
+    labels: [max_model_len=65536]
+    profile: least
+  - match: { model: "*" }
+    profile: least

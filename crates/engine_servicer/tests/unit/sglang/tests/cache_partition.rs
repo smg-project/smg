@@ -11,7 +11,6 @@ fn partitioned(mut req: sg::GenerateRequest) -> sg::GenerateRequest {
     req
 }
 
-/// The next request the scheduler receives has both values.
 async fn recv_partitioned(h: &mut Harness) -> TokenizedGenerateReqInput {
     let forwarded = recv_add(&mut h.engine_in).await;
     assert_eq!(
@@ -24,8 +23,6 @@ async fn recv_partitioned(h: &mut Harness) -> TokenizedGenerateReqInput {
     forwarded
 }
 
-/// The prefill side, the decode side and a worker of neither advertise both
-/// fields, and give the same two values to every choice.
 #[tokio::test]
 async fn every_role_forwards_and_advertises_the_cache_partition() {
     for role in ["null", "prefill", "decode"] {
@@ -63,8 +60,6 @@ async fn every_role_forwards_and_advertises_the_cache_partition() {
     }
 }
 
-/// A request whose media the encoders serve keeps its cache partition beside
-/// the dispatch's slots.
 #[tokio::test]
 async fn an_encode_dispatched_request_keeps_its_cache_partition() {
     let dispatcher = ScriptedDispatcher::new(DispatchAnswer::Encoders);

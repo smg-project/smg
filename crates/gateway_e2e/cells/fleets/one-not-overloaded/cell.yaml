@@ -1,0 +1,43 @@
+shows: Where seven of eight workers are over the overload thresholds, the one worker under them takes every request.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+  - name: d
+  - name: e
+  - name: f
+  - name: g
+  - name: under
+
+script:
+  # Eight waiting requests reach the spec's load limit: seven workers state they are overloaded.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: d, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: e, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: f, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: g, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until: { report_read: { worker: a, running: 1, waiting: 8 } }
+  - until: { report_read: { worker: b, running: 1, waiting: 8 } }
+  - until: { report_read: { worker: c, running: 1, waiting: 8 } }
+  - until: { report_read: { worker: d, running: 1, waiting: 8 } }
+  - until: { report_read: { worker: e, running: 1, waiting: 8 } }
+  - until: { report_read: { worker: f, running: 1, waiting: 8 } }
+  - until: { report_read: { worker: g, running: 1, waiting: 8 } }
+  - until: { report_read: { worker: under, running: 0, waiting: 0 } }
+  - send: { as: burst, count: 16 }
+
+expect:
+  # Round robin alone would send two of the sixteen to each worker.
+  - answers:
+      of: burst
+      status: 200
+      worker: { under: 16 }
+  - received: { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, under: 16 }
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 16

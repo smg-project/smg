@@ -1,0 +1,6 @@
+# One profile and no bindings: its picker takes the workers in turn, by
+# a cursor every decision moves on.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin

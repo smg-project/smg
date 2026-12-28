@@ -1,0 +1,21 @@
+shows: Two tenants that each send ten requests at once are each served by the worker their own binding's label names, and by no other.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: long
+    args: [--context-length, "65536"]
+  - name: short
+    args: [--context-length, "32768"]
+
+script:
+  - send: { as: gold, count: 10, at_once: true, headers: { x-smg-tenant-id: gold } }
+  - send: { as: silver, count: 10, at_once: true, headers: { x-smg-tenant-id: silver } }
+
+expect:
+  # Round-robin alone would take both workers in turn.
+  - answers: { of: gold, status: 200, worker: { long: 10 } }
+  - answers: { of: silver, status: 200, worker: { short: 10 } }
+  - received: { long: 10, short: 10 }

@@ -53,7 +53,7 @@ pub(crate) struct DiscoveryFlags {
     service_discovery: bool,
 
     /// Label selector for Kubernetes service discovery (format: key=value)
-    #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
+    #[arg(long, num_args = 1.., help_heading = "Service Discovery (Kubernetes)")]
     selector: Vec<String>,
 
     /// Port to use for discovered worker pods without a `smg.ai/worker-ports`
@@ -94,15 +94,15 @@ pub(crate) struct DiscoveryFlags {
     pairing_protocol_label: String,
 
     /// Label selector for encode server pods in EPD mode
-    #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
+    #[arg(long, num_args = 1.., help_heading = "Service Discovery (Kubernetes)")]
     encode_selector: Vec<String>,
 
     /// Label selector for prefill server pods in PD mode
-    #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
+    #[arg(long, num_args = 1.., help_heading = "Service Discovery (Kubernetes)")]
     prefill_selector: Vec<String>,
 
     /// Label selector for decode server pods in PD mode
-    #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
+    #[arg(long, num_args = 1.., help_heading = "Service Discovery (Kubernetes)")]
     decode_selector: Vec<String>,
 
     /// Override each worker's model_id from pod metadata.
@@ -118,6 +118,19 @@ pub(crate) struct DiscoveryFlags {
         help_heading = "Service Discovery"
     )]
     discovery_provider: Option<Provider>,
+
+    /// Enable PD (Prefill-Decode) worker roles for worker discovery
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "epd_disaggregation",
+        help_heading = "Service Discovery"
+    )]
+    pd_disaggregation: bool,
+
+    /// Enable EPD (Encode-Prefill-Decode) worker roles for worker discovery
+    #[arg(long, default_value_t = false, help_heading = "Service Discovery")]
+    epd_disaggregation: bool,
 
     /// JSON manifest listing the workers, for `--discovery-provider file`. It
     /// may be created after startup
@@ -391,8 +404,7 @@ impl DiscoveryFlags {
             let most = format!("must be at most {MAX_START_PAUSE_SECS} (one year)");
             Err(refuse(flag, most))
         };
-        // Each flag is checked in the flags' own order: the first one a
-        // start states wrongly is the one refused.
+        // Check flags in their own order: the first one stated wrongly is the one refused.
         let timeout_secs = positive(
             "--worker-startup-timeout-secs",
             self.worker_startup_timeout_secs,
@@ -511,10 +523,35 @@ impl DiscoveryFlags {
                 "applies only to --discovery-provider file",
             ));
         }
+        if provider != Some(Provider::Kubernetes) {
+            const KUBERNETES: &str =
+                "applies only to --discovery-provider kubernetes or --service-discovery";
+            for (flag, given, role_selector) in [
+                ("--selector", !self.selector.is_empty(), false),
+                ("--encode-selector", !self.encode_selector.is_empty(), true),
+                (
+                    "--prefill-selector",
+                    !self.prefill_selector.is_empty(),
+                    true,
+                ),
+                ("--decode-selector", !self.decode_selector.is_empty(), true),
+            ] {
+                if given {
+                    let reason = if role_selector {
+                        format!(
+                            "{KUBERNETES}; --pd-disaggregation or --epd-disaggregation selects the roles"
+                        )
+                    } else {
+                        KUBERNETES.to_owned()
+                    };
+                    return Err(refuse(flag, reason));
+                }
+            }
+        }
         if provider.is_none() {
-            // The key, the client identity and the startup timing are for
-            // discovered workers alone.
             for (flag, given) in [
+                ("--pd-disaggregation", self.pd_disaggregation),
+                ("--epd-disaggregation", self.epd_disaggregation),
                 (
                     "--discovery-check-interval-secs",
                     self.discovery_check_interval_secs.is_some(),
@@ -574,11 +611,38 @@ impl DiscoveryFlags {
                 }
             }
         }
+        if provider == Some(Provider::Kubernetes) {
+            if self.pd_disaggregation && !self.encode_selector.is_empty() {
+                return Err(refuse(
+                    "--encode-selector",
+                    "applies to --epd-disaggregation, not --pd-disaggregation",
+                ));
+            }
+            let roles = self.roles();
+            if roles.is_none() && !self.encode_selector.is_empty() {
+                return Err(refuse(
+                    "--encode-selector",
+                    "selects no roles alone; give --epd-disaggregation with --prefill-selector and --decode-selector",
+                ));
+            }
+            if roles.is_some() && !self.selector.is_empty() {
+                return Err(refuse(
+                    "--selector",
+                    "applies only to regular discovery; put shared labels on each role selector",
+                ));
+            }
+        }
         Ok(())
     }
 
     /// The roles the provider registers.
     fn roles(&self) -> Option<Roles> {
+        if self.epd_disaggregation {
+            return Some(Roles::EncodePrefillDecode);
+        }
+        if self.pd_disaggregation {
+            return Some(Roles::PrefillDecode);
+        }
         let prefill_decode = [
             &self.prefill_selector,
             &self.decode_selector,
@@ -687,8 +751,7 @@ fn read_ca(path: &Path) -> Result<Vec<u8>, ConfigError> {
     let bad_file = |reason: &str| refuse(FLAG, format!("{}: {reason}", path.display()));
     let mut roots = RootCertStore::empty();
     for certificate in CertificateDer::pem_slice_iter(&pem) {
-        // The reader's error stays out of the text: it can quote a line of
-        // the file.
+        // The reader's error stays out of the text: it can quote a line of the file.
         certificate
             .ok()
             .and_then(|certificate| roots.add(certificate).ok())
@@ -762,13 +825,8 @@ pub(super) fn refuse_settings(
 ) -> ConfigError {
     const PROVIDER_FLAG: &str = "--discovery-provider";
     const ROLES: &str =
-        "the roles follow the prefill, decode and encode selectors and job names given";
+        "the roles follow --pd-disaggregation, --epd-disaggregation, or the prefill, decode and encode selectors and job names given";
     let DiscoveryConfigError::InvalidValue { field, .. } = &error else {
-        // The settings' own check names no field only where it refuses the
-        // roles, in the words of a host that has a routing mode. The
-        // controller has none, so it says where its roles come from. A
-        // refusal from elsewhere, such as a provider that fails to build,
-        // keeps its own words.
         let words = error.to_string();
         let reason = match config.validate(roles) {
             Err(check) if check.to_string() == words => format!("{words}; {ROLES}"),

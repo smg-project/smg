@@ -1,0 +1,13 @@
+# A request of no prompt tokens uses the profile empty; every other
+# request uses rest.
+apiVersion: smg.policy/v1
+profiles:
+  empty:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match: { model: "*", prompt_tokens: { min: 0, max: 0 } }
+    profile: empty
+  - match: { model: "*" }
+    profile: rest

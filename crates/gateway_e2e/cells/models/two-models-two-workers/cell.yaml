@@ -1,0 +1,32 @@
+shows: Of two workers that serve two models, each model's requests reach only the worker that serves it, though one profile takes both.
+
+workers:
+  - name: plain
+  - name: code
+    args: [--model, code-model]
+
+script:
+  - send: { as: plain-model, count: 4 }
+  - send:
+      as: code-model
+      count: 4
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Round-robin over both workers would split each send two and two.
+  - answers: { of: plain-model, status: 200, worker: { plain: 4 } }
+  - answers: { of: code-model, status: 200, worker: { code: 4 } }
+  - received: { plain: 4, code: 4 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { model: mock-model, policy: rr }
+      is: 4
+  - metric:
+      name: smg_worker_selection_total
+      labels: { model: code-model, policy: rr }
+      is: 4
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 8

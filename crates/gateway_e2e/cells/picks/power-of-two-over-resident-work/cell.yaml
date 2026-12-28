@@ -1,0 +1,40 @@
+shows: Under power-of-two over resident-work with two workers every request goes to the one that reports fewer resident tokens, and follows them when they swap.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # The running counts only mark which statement a report carries.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_resident_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_resident_tokens: 1000 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      report_read: { worker: b, running: 2 }
+  # Even ten dispatches at 1,024 tokens each leave `b` far below `a`.
+  - send: { as: before, count: 10 }
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_resident_tokens: 1000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_resident_tokens: 100000 } }
+  - until:
+      report_read: { worker: a, running: 3 }
+  - until:
+      report_read: { worker: b, running: 4 }
+  - send: { as: after, count: 10 }
+
+expect:
+  # A draw of one worker, or a pick that reads no report, would split or
+  # fix the twenty otherwise.
+  - answers:
+      of: before
+      status: 200
+      worker: { b: 10 }
+  - answers:
+      of: after
+      status: 200
+      worker: { a: 10 }
+  - received: { a: 10, b: 10 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: two }
+      is: 20

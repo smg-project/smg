@@ -1,0 +1,39 @@
+shows: Over gRPC pd-pair, match.uncached_tokens opens KV-event streams on prefill workers without prefix-affinity and routes a cached repeat to the warm binding.
+
+workers:
+  - name: p1
+    wire: grpc
+    role: prefill
+    args: [--context-length, "65536", --engine, realistic, --prefill-engine, "true"]
+  - name: p2
+    wire: grpc
+    role: prefill
+    args: [--context-length, "32768", --engine, realistic, --prefill-engine, "true"]
+  - name: d1
+    wire: grpc
+    role: decode
+    args: [--context-length, "65536", --engine, realistic]
+  - name: d2
+    wire: grpc
+    role: decode
+    args: [--context-length, "32768", --engine, realistic]
+
+script:
+  - send:
+      as: prime
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &walk "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108" }] }
+  - until:
+      metric: { name: smg_kv_index_blocks, labels: { worker: "${p2}" }, min: 10 }
+  - send:
+      as: repeat
+      count: 3
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { d2: 1 }, attempts: 2 }
+  - answers: { of: repeat, status: 200, worker: { d1: 3 }, attempts: 2 }
+  - received: { p1: 3, p2: 1, d1: 3, d2: 1 }
+  - metric: { name: smg_worker_selection_total, labels: { policy: cold }, is: 1 }
+  - metric: { name: smg_worker_selection_total, labels: { policy: warm }, is: 3 }
+  - metric: { name: smg_kv_index_blocks, labels: { worker: "${p2}" }, min: 10 }
+  - metric: { name: smg_kv_event_batches_total, labels: { worker: "${p2}", disposition: applied }, min: 1 }

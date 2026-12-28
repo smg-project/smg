@@ -1,6 +1,3 @@
-//! A gRPC worker that answers its stream at once and its first token after a
-//! delay: the shape of a long prefill, where the gateway has sent the SSE
-//! headers and then nothing until the engine speaks.
 use std::time::Duration;
 
 use futures::{stream, StreamExt};
@@ -13,7 +10,6 @@ use ts::generate_response::Response as GenResp;
 use crate::engine_answers::{TokenSpeedAnswers, TokenSpeedGenerateStream};
 
 pub struct HeldWorker {
-    /// Silence between the stream's opening and its first token.
     pub first_token_after: Duration,
     pub output_tokens: u32,
 }
@@ -71,7 +67,6 @@ impl TokenSpeedAnswers for HeldWorker {
             })),
         }));
         let delay = self.first_token_after;
-        // The stream opens now; its first item comes after the delay.
         let held =
             stream::once(tokio::time::sleep(delay)).flat_map(move |()| stream::iter(items.clone()));
         Ok(Response::new(Box::pin(held)))

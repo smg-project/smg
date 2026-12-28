@@ -22,8 +22,6 @@ fn plain_target_levels_use_targets() {
 
 #[test]
 fn env_filter_decides_validity() {
-    // Whatever `EnvFilter` rejected before this change is still rejected,
-    // whether or not `Targets` would have taken it (`*smg=debug`, ` smg=debug`).
     for directives in [
         "warn,smg=info",
         "warn,",
@@ -71,8 +69,6 @@ fn a_trailing_comma_is_not_an_empty_target() {
     assert!(!trailing.would_enable("hyper", &Level::INFO));
 }
 
-/// The default filter drops the audio decoder's probe lines, ERROR
-/// included; the decoder's other targets keep the dependencies' WARN.
 #[test]
 fn the_default_filter_turns_the_audio_probes_target_off() {
     let targets = targets(&build_workspace_filter("info"));
@@ -81,9 +77,6 @@ fn the_default_filter_turns_the_audio_probes_target_off() {
     assert!(targets.would_enable("smg", &Level::INFO));
 }
 
-/// The worker crate's lines take the configured level, as the gateway's
-/// own do: its debug lines show at a debug level, and its warnings fall
-/// silent at an error level.
 #[test]
 fn the_default_filter_gives_the_worker_crate_the_configured_level() {
     let debug = targets(&build_workspace_filter("debug"));
@@ -94,9 +87,6 @@ fn the_default_filter_gives_the_worker_crate_the_configured_level() {
     assert!(!error.would_enable("smg_worker::jobs::queue", &Level::WARN));
 }
 
-/// The engine wire crates' lines take the configured level as well. Their
-/// names start with no entry's name, so with no entry of their own their
-/// handshake lines stayed at the dependencies' WARN at every level.
 #[test]
 fn the_default_filter_gives_the_engine_wire_crates_the_configured_level() {
     let info = targets(&build_workspace_filter("info"));
@@ -109,9 +99,6 @@ fn the_default_filter_gives_the_engine_wire_crates_the_configured_level() {
     assert!(!error.would_enable("engine_zmq_client::connector", &Level::WARN));
 }
 
-/// The discovery crate's lines take the configured level by the crate's
-/// own entry. They do not rest on the gateway's entry, whose name is a
-/// prefix of the crate's: with that entry out they still show.
 #[test]
 fn the_default_filter_names_the_discovery_crate_itself() {
     let filter = build_workspace_filter("info");

@@ -1,10 +1,5 @@
-//! The rows that stand in a thread's buffer between whole writes: for which
-//! list and snapshot they stand, and what a write leaves behind in them.
-
 use super::*;
 
-/// The rows a whole write into a fresh buffer gives: what every write of
-/// the same list at the same instant gives, standing rows or none.
 fn fresh(pool: &PoolRecords, workers: &[Arc<dyn Worker>], live: &Live<'_>) -> Vec<String> {
     let mut rows = Vec::new();
     let (rows, _) = pool.write(workers, live, &mut rows);
@@ -26,16 +21,11 @@ fn what_was_written_behind_a_write_never_shows_in_the_next() {
     let counting = Live::at(grouped.engine(), &clock, at, Some(&loads), None);
     let live = Live::at(plain.engine(), &clock, at, Some(&loads), None);
 
-    // A request's key counted on each worker, and another key's.
     let keyed = [Some("key-a"), Some("key-b")].map(|counted_key| Live {
         counted_key,
         ..live
     });
 
-    // The thread's own rows. The vetoes a decision writes into them and
-    // its count of requests are written over by the next decision, with
-    // the rows standing, and so is the count of its key's requests; a
-    // count of sessions the next decision does not read is gone from them.
     let (mut rows, mut stands) = (Vec::new(), Standing::default());
     for live in [
         &live, &live, &counting, &counting, &keyed[0], &keyed[1], &live,
@@ -51,12 +41,6 @@ fn what_was_written_behind_a_write_never_shows_in_the_next() {
     }
 }
 
-/// A list that stands and hands its workers' states is written over its
-/// standing rows by one of two walks, chosen once a write: by each state
-/// alone where no stage of the document counts sessions, and by each
-/// worker's object too where one does. Either walk writes a record a
-/// worker, and what a fresh write gives, with every count moved between
-/// the two writes, under a snapshot of reports and under none.
 #[test]
 fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() {
     let clock = DecisionClock::new();
@@ -64,11 +48,8 @@ fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() 
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinGroup;
     let (grouped, plain) = (applied_of(document), applied("least_load"));
-    let pool = PoolRecords::new(&workers, &grouped, &clock);
-    assert!(
-        pool.counted(&workers).is_some(),
-        "the list hands its states"
-    );
+    let pool = pool_records(&workers, &grouped, &clock);
+    assert!(pool.counted().is_some(), "the list hands its states");
     let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
     let at = Instant::now();
     let counting = Live::at(grouped.engine(), &clock, at, Some(&loads), None);
@@ -88,8 +69,6 @@ fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() 
         ] {
             let (mut rows, mut stands) = (Vec::new(), Standing::default());
             let _ = pool.write_over::<true, false>(&workers, &live, &mut rows, &mut stands);
-            // Every count a record carries moves behind the first write, and
-            // a mark in a field no write changes tells that the rows stood.
             workers[0].increment_load();
             workers[1].increment_routing_key_load("key-a");
             rows[0].zone = 9;
@@ -104,14 +83,6 @@ fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() 
     }
 }
 
-/// A front's own decision under a document of the stock stages alone
-/// stamps no row of its list's reported rows the age of its report
-/// ([`Live::of_front`]): nothing it runs reads one. Every other field is
-/// written what a write that stamps gives: by the whole write, over the
-/// rows that stand, at rest, at a held place and in a record read from
-/// those rows. A write that stamps finds what such a decision left
-/// standing, and stamps every row. A record looked up alone, ahead of its
-/// list's conversion, is stamped under every decision.
 #[test]
 fn a_fronts_decision_stamps_no_age_under_the_stock_stages_alone() {
     let clock = DecisionClock::new();
@@ -124,7 +95,6 @@ fn a_fronts_decision_stamps_no_age_under_the_stock_stages_alone() {
     let stamped = Live::at(spec.engine(), &clock, at, Some(&loads), None);
     let front = Live::of_front(spec.engine(), &clock, at, Some(&loads), None);
     assert!(stamped.stamps() && !front.stamps());
-    // A record's text with the age of its report put back at rest.
     let unaged = |row: &Candidate| {
         let mut row = *row;
         let load = row.load.as_mut().expect("a report");
@@ -144,10 +114,6 @@ fn a_fronts_decision_stamps_no_age_under_the_stock_stages_alone() {
         let (stamped, front) = (Live { rest, ..stamped }, Live { rest, ..front });
         let (mut rows, mut stands) = (Vec::new(), Standing::default());
         let (mut aged, mut marks) = (Vec::new(), Standing::default());
-        // The whole write, then the write over the rows that stand, each
-        // beside a write that stamps into a buffer of its own. A count
-        // moves between the two, and a mark in a field no write changes
-        // tells that the rows stood.
         for stood in [false, true] {
             write(&front, &mut rows, &mut stands);
             assert_eq!(mem::replace(&mut rows[0].zone, 0) == 9, stood);
@@ -156,13 +122,11 @@ fn a_fronts_decision_stamps_no_age_under_the_stock_stages_alone() {
             rows[0].zone = 9;
             workers[0].increment_load();
         }
-        // A write that stamps finds those rows standing, and stamps each.
         write(&stamped, &mut rows, &mut stands);
         assert_eq!(mem::replace(&mut rows[0].zone, 0), 9, "the rows stood");
         write(&stamped, &mut aged, &mut marks);
         assert_eq!(texts(&rows), texts(&aged));
     }
-    // A held place and a record read alone carry no age either.
     let (mut rows, mut stands) = (Vec::new(), Standing::default());
     let (mut aged, mut marks) = (Vec::new(), Standing::default());
     write(&front, &mut rows, &mut stands);
@@ -175,8 +139,7 @@ fn a_fronts_decision_stamps_no_age_under_the_stock_stages_alone() {
     let alone = pool.read(&workers, &front, 2).expect("a worker");
     let dated = pool.read(&workers, &stamped, 2).expect("a worker");
     assert_eq!(text(&alone), unaged(&dated));
-    // A record looked up alone, ahead of its list's conversion, is stamped
-    // under every decision: the question is not asked there.
+    // Before conversion, an individual lookup stamps any report it finds, even for the front.
     let unconverted = PoolRecords::new(&workers, &spec, &clock);
     let alone = unconverted.read(&workers, &front, 2).expect("a worker");
     let dated = unconverted.read(&workers, &stamped, 2).expect("a worker");
@@ -194,8 +157,6 @@ fn a_callers_own_write_leaves_no_rows_standing() {
     let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
     let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
     let fresh = fresh(&pool, &workers, &live);
-    // Each write is marked in a field no write changes: where the mark is
-    // read again the rows stood. Marked or not, they read as a fresh write.
     let stood = |rows: &mut [Candidate]| {
         let stood = mem::replace(&mut rows[0].zone, 0) == 9;
         assert_eq!(rows.iter().map(text).collect::<Vec<_>>(), fresh);
@@ -205,15 +166,9 @@ fn a_callers_own_write_leaves_no_rows_standing() {
     let (mut facts, cx) = (single(), Constraints::default());
     let mut own = Vec::new();
     for second in [false, true] {
-        // The thread's whole write, by a decision: its rows stand from the
-        // second on, and carry nothing of the caller's write between.
         let decided = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
         assert_eq!(picked(&decided).0, 0);
         assert_eq!(with_buffers(|buffers| stood(&mut buffers.whole)), second);
-        // A caller's own buffer over the same list and snapshot, as a
-        // pair's decision writes it: no row stands in it, so the pin, the
-        // admission bits and the pair class written behind one write are
-        // gone at the next.
         let (written, _) = pool.write(&workers, &live, &mut own);
         assert!(!stood(written));
         for row in written {
@@ -234,7 +189,6 @@ fn rows_stand_for_their_own_list_and_snapshot_alone() {
     let pools = [
         PoolRecords::new(&north, &spec, &clock),
         PoolRecords::new(&south, &spec, &clock),
-        // A membership change: new records, here of the same workers.
         PoolRecords::new(&north, &spec, &clock),
     ];
     let lists = [&north, &south, &north];
@@ -242,9 +196,6 @@ fn rows_stand_for_their_own_list_and_snapshot_alone() {
     let (second, _) = reports(&[50, 40, 30, 20, 10], Duration::from_millis(5));
     let mut at = Instant::now();
     let (mut rows, mut stands) = (Vec::new(), Standing::default());
-    // Each write marks a field no write changes: where the mark is read
-    // again the rows stood, and nothing was copied. Each decision is later
-    // than the one before, so a new snapshot's reports are converted.
     let mut stood = |list: usize, loads: Option<&Arc<LoadSnapshot>>| {
         at += Duration::from_micros(1);
         let live = Live::at(spec.engine(), &clock, at, loads, None);
@@ -256,13 +207,10 @@ fn rows_stand_for_their_own_list_and_snapshot_alone() {
         written[0].zone = 9;
         stood
     };
-    // One list under one snapshot: its rows stand from the second write on.
     assert_eq!(
         [stood(0, Some(&first)), stood(0, Some(&first))],
         [false, true]
     );
-    // Two lists in turn, new records of the same workers, a new snapshot,
-    // and no snapshot at all: each brings its own rows.
     for (list, loads) in [
         (1, Some(&first)),
         (0, Some(&first)),
@@ -291,8 +239,6 @@ fn a_decision_asked_inside_a_decision_leaves_its_rows_alone() {
         let (written, _) = pools[0].write_over::<true, false>(&outer, &live, whole, stands);
         let before: Vec<_> = written.iter().map(text).collect();
         let named = *stands;
-        // A stage that asks a decision of its own on this thread, over
-        // another list: it takes buffers of its own.
         let mut facts = single();
         let cx = Constraints::default();
         let asked = decide(spec.engine(), &pools[1], &inner, &live, &mut facts, &cx);
@@ -302,9 +248,6 @@ fn a_decision_asked_inside_a_decision_leaves_its_rows_alone() {
     });
 }
 
-/// The rows a pair's front hands its decision: `rows` as their write left
-/// them, stamped with a pair class and two admission bits of the
-/// decision's own, as the front stamps every row behind its write.
 #[cfg(feature = "in-process")]
 fn stamped(rows: &mut [Candidate], class: u32) -> Vec<String> {
     for row in rows.iter_mut() {
@@ -315,13 +258,6 @@ fn stamped(rows: &mut [Candidate], class: u32) -> Vec<String> {
     rows.iter().map(text).collect()
 }
 
-/// The rows a thread keeps for a list of a pair read, behind the pair's
-/// stamp, as a whole write into a fresh buffer reads behind the same
-/// stamp: at rest behind a write at rest, read whole behind a write read
-/// whole, at every turn from one to the other, under a snapshot of
-/// reports and under none. Rows stand where the write before was of the
-/// same kind over the same rows, and a write at rest over rows that stand
-/// reads no worker object. A key a request counts names no count at rest.
 #[cfg(feature = "in-process")]
 #[test]
 fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
@@ -331,64 +267,56 @@ fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
     workers[1].increment_load();
     let pool = PoolRecords::new(&workers, &spec, &clock);
     let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
-    // Each write in turn: whether it is at rest, under the snapshot and
-    // for a request whose key is counted, and whether its rows stood.
     let turns = [
-        (true, true, false, false),
-        (true, true, false, true),
-        (true, true, true, true),
-        (false, true, false, false),
-        (false, true, false, true),
-        (false, true, true, false),
-        (false, true, true, true),
-        (true, true, false, false),
-        (true, false, false, false),
-        (true, false, false, true),
-        (false, false, false, false),
-        (false, false, false, true),
-        (true, true, false, false),
+        (true, true, false, false, true),
+        (true, true, false, true, false),
+        (false, true, false, true, true),
+        (false, true, false, true, true),
+        (false, true, true, false, true),
+        (false, true, true, true, true),
+        (true, true, false, false, true),
+        (true, false, false, false, true),
+        (true, false, false, true, false),
+        (false, false, false, true, true),
+        (false, false, false, true, true),
+        (true, false, false, true, true),
+        (true, true, false, false, true),
     ];
     let mut at = Instant::now();
     let mut kept = KeptRows::default();
-    for (turn, (rest, reported, keyed, stands)) in turns.into_iter().enumerate() {
-        // Each decision is later than the one before: a report's age moves.
+    for (turn, (rest, reported, keyed, stands, writes)) in turns.into_iter().enumerate() {
+        // A whole millisecond, so each turn's report age moves.
         at += Duration::from_millis(1);
         let live = Live {
             rest,
             counted_key: keyed.then_some("key-a"),
             ..Live::at(spec.engine(), &clock, at, reported.then_some(&loads), None)
         };
+        let class = turn as u32 + 1;
         RECORDS_WRITTEN.with(|written| written.set(0));
-        let (written, _) = pool.write_kept(&workers, &live, &mut kept);
+        let prep = pool.prepare_kept((&workers, &live), (&mut kept, keyed, true));
+        let _ = stamped(kept.stamp_rows(), class);
+        let (written, _) = pool.finish_kept((&workers, &live), &mut kept, prep);
         let read = RECORDS_WRITTEN.with(Cell::get);
-        // Each write is marked in a field no write changes: where the
-        // mark is read again the rows stood, and none was copied.
         let stood = mem::replace(&mut written[0].zone, 0) == 9;
         assert_eq!(stood, stands, "turn {turn}");
-        assert_eq!(read, if rest && stands { 0 } else { 3 }, "turn {turn}");
-        let class = turn as u32 + 1;
+        assert_eq!(read, if writes { 3 } else { 0 }, "turn {turn}");
         let mut fresh = Vec::new();
         let (fresh, _) = pool.write(&workers, &live, &mut fresh);
         assert_eq!(
-            stamped(written, class),
+            written.iter().map(text).collect::<Vec<_>>(),
             stamped(fresh, class),
             "turn {turn}"
         );
         written[0].zone = 9;
-        // What a decision read whole writes behind its write: a veto of
-        // its host, shown to a plugin in the row.
         if !rest {
             written[1].health.stalled = true;
             written[1].health.breaker_open = true;
         }
-        // A worker's count moves between two decisions.
         workers[turn % 3].increment_load();
     }
 }
 
-/// A writer that takes a kept buffer itself leaves no rows standing in it,
-/// whatever it leaves there: the next write into it is a whole one. So is
-/// the write of another list, of as many rows.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
@@ -401,7 +329,8 @@ fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
         ..Live::at(spec.engine(), &clock, Instant::now(), None, None)
     };
     let stood = |list: usize, kept: &mut KeptRows| {
-        let (written, _) = pools[list].write_kept(&lists[list], &live, kept);
+        let prep = pools[list].prepare_kept((&lists[list], &live), (kept, false, true));
+        let (written, _) = pools[list].finish_kept((&lists[list], &live), kept, prep);
         let stood = mem::replace(&mut written[0].zone, 0) == 9;
         let texts: Vec<_> = written.iter().map(text).collect();
         assert_eq!(texts, fresh(&pools[list], &lists[list], &live));
@@ -410,7 +339,6 @@ fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
     };
     let mut kept = KeptRows::default();
     assert_eq!([stood(0, &mut kept), stood(0, &mut kept)], [false, true]);
-    // A draw's rows, as many as the list's: it leaves no word of them.
     for row in kept.taken().iter_mut() {
         row.in_flight = 99;
         row.health.stalled = true;
@@ -420,13 +348,91 @@ fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
     assert_eq!(turns, [false, true, false], "another list's rows");
 }
 
-/// A write held to places writes the records at its places over the rows
-/// that stand, and reads no other worker: a row at no place keeps what
-/// the write before left, until a write reads it. Over rows that do not
-/// stand for it the write is the whole one: a thread's first, the first
-/// under a new snapshot or under none, and one that reads another count
-/// of sessions than the rows carry. So is a write held to more than a
-/// third of its list.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_contended_conversion_defers_report_lookups_until_finish_kept() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::counting_url_reads;
+
+    let clock = DecisionClock::new();
+    let spec = applied("least_load");
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<Arc<dyn Worker>> = fleet(3)
+        .into_iter()
+        .map(|w| counting_url_reads(w, Arc::clone(&url_reads)))
+        .collect();
+    workers[1].increment_load();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
+    let at = Instant::now();
+    let mut kept = KeptRows::default();
+    let _hold = pool.hold_conversion();
+
+    for (turn, rest) in [false, true].into_iter().enumerate() {
+        let live = Live {
+            rest,
+            ..Live::at(spec.engine(), &clock, at, Some(&loads), None)
+        };
+        let class = turn as u32 + 1;
+        url_reads.store(0, Ordering::Relaxed);
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let prep = pool.prepare_kept((&workers, &live), (&mut kept, false, true));
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            0,
+            "rest={rest}: contended prepare_kept must defer report lookups until finish_kept"
+        );
+        let _ = stamped(kept.stamp_rows(), class);
+        let (written, reported) = pool.finish_kept((&workers, &live), &mut kept, prep);
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            3,
+            "rest={rest}: finish_kept must read each worker's report once"
+        );
+        assert_eq!(RECORDS_WRITTEN.with(Cell::get), 3, "rest={rest}");
+        let mut fresh_rows = Vec::new();
+        let (fresh_rows, fresh_facts) = pool.write(&workers, &live, &mut fresh_rows);
+        assert_eq!(reported, fresh_facts.reported, "rest={rest}");
+        assert_eq!(
+            written.iter().map(text).collect::<Vec<_>>(),
+            stamped(fresh_rows, class),
+            "rest={rest}"
+        );
+    }
+
+    let basic = fleet(3);
+    basic[1].increment_load();
+    let basic_pool = pool_records(&basic, &spec, &clock);
+    assert!(basic_pool.stands());
+    let _hold_basic = basic_pool.hold_conversion();
+    let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
+    let mut basic_kept = KeptRows::default();
+    let prep = basic_pool.prepare_kept((&basic, &live), (&mut basic_kept, false, true));
+    let _ = stamped(basic_kept.stamp_rows(), 7);
+    let (written, reported) = basic_pool.finish_kept((&basic, &live), &mut basic_kept, prep);
+    let mut fresh_rows = Vec::new();
+    let (fresh_rows, fresh_facts) = basic_pool.write(&basic, &live, &mut fresh_rows);
+    assert_eq!(reported, fresh_facts.reported);
+    assert_eq!(
+        written.iter().map(text).collect::<Vec<_>>(),
+        stamped(fresh_rows, 7)
+    );
+
+    let prep = basic_pool.prepare_kept((&basic, &live), (&mut basic_kept, false, true));
+    let _ = stamped(basic_kept.stamp_rows(), 8);
+    basic[2].set_status(WorkerStatus::NotReady);
+    let (written, reported) = basic_pool.finish_kept((&basic, &live), &mut basic_kept, prep);
+    assert!(written[0].health.healthy && written[1].health.healthy && !written[2].health.healthy);
+    let mut fresh_rows = Vec::new();
+    let (fresh_rows, fresh_facts) = basic_pool.write(&basic, &live, &mut fresh_rows);
+    assert_eq!(reported, fresh_facts.reported);
+    assert_eq!(
+        written.iter().map(text).collect::<Vec<_>>(),
+        stamped(fresh_rows, 8)
+    );
+}
+
 #[test]
 fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
     const PLACES: [u32; 2] = [1, 4];
@@ -438,9 +444,6 @@ fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
     let (second, _) = reports(&[60, 50, 40, 30, 20, 10], Duration::from_millis(5));
     let mut at = Instant::now();
     let (mut rows, mut stands) = (Vec::new(), Standing::default());
-    // One write, each later than the one before: held to `places`, or the
-    // whole one. How many records it wrote, its rows, and the rows a whole
-    // write into a fresh buffer gives at the same instant.
     let mut write = |loads: Option<&Arc<LoadSnapshot>>,
                      counted_key: Option<&'static str>,
                      places: Option<&[u32]>| {
@@ -460,12 +463,9 @@ fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
     };
     let held = Some(&PLACES[..]);
 
-    // No rows stand in a thread's buffer at its first write of a list.
     let (read, whole, fresh_rows) = write(Some(&first), None, held);
     assert_eq!((read, &whole), (6, &fresh_rows), "the first write is whole");
 
-    // A worker at a place and one at none take a request each. The write
-    // reads the two at its places: the other's row stands as it was left.
     workers[1].increment_load();
     workers[2].increment_load();
     let (read, written, fresh_rows) = write(Some(&first), None, held);
@@ -481,7 +481,6 @@ fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
         "a worker at no place is not read"
     );
 
-    // The whole write behind it reads every worker, over the same rows.
     let (read, written, fresh_rows) = write(Some(&first), None, None);
     assert_eq!(
         (read, &written),
@@ -489,19 +488,13 @@ fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
         "every row, written again"
     );
 
-    // Held to more than a third of its list a write is the whole one: its
-    // sweep of the list is the cheaper write there.
     let (read, written, fresh_rows) = write(Some(&first), None, Some(&[1, 2, 4][..]));
     assert_eq!((read, &written), (6, &fresh_rows), "three places of six");
 
-    // A place past the list's end names no row.
     let (read, written, fresh_rows) = write(Some(&first), None, Some(&[4, 99][..]));
     assert_eq!(read, 1, "the one place on the list");
     assert_eq!(written[4], fresh_rows[4]);
 
-    // A new snapshot's rows, the list's fixed rows where a decision reads
-    // no snapshot, and rows that carry a count of sessions: each is
-    // written whole once, and at the places from then on.
     workers[4].increment_routing_key_load("key-a");
     for (loads, key) in [
         (Some(&second), None),
@@ -517,7 +510,6 @@ fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
             assert_eq!(written[place], fresh_rows[place], "place {place}");
         }
     }
-    // Another key's count is written over the rows at the places.
     let (read, written, fresh_rows) = write(Some(&second), Some("key-b"), held);
     assert_eq!(read, 2, "the rows carry a key's count already");
     for place in [1, 4] {

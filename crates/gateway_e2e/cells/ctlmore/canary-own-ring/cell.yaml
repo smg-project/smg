@@ -1,0 +1,42 @@
+shows: Under a controller, a canary profile with a hash ring of its own places canary-taken requests on the worker the gateway's ring gives their routing key, while baseline requests follow the binding's own profile.
+
+not_under:
+  - file: not-under-turns.yaml
+    why: Without a hash ring on the canary profile, the canary-taken requests take both workers in turn instead of landing on each key's ring owner.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself when the controller's answer
+  # takes longer than this wait (5 ms unwritten): the cell waits the most
+  # the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Point 0 of a worker on the gateway's BLAKE3 ring stands at `<address>#0`.
+  - send:
+      as: canary-b
+      count: 4
+      headers: { x-canary: "on", x-conv: "${b}#0" }
+  - send:
+      as: canary-a
+      count: 4
+      headers: { x-canary: "on", x-conv: "${a}#0" }
+  - send:
+      as: baseline
+      count: 4
+      headers: { x-conv: "${b}#0" }
+
+expect:
+  - answers: { of: canary-b, status: 200, worker: { b: 4 } }
+  - answers: { of: canary-a, status: 200, worker: { a: 4 } }
+  - answers: { of: baseline, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - received: { a: 6, b: 6 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 12
