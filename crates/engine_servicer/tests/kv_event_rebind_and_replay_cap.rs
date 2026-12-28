@@ -46,6 +46,8 @@ struct Publisher {
     /// Batches a replay answer brings before it skips one, as a full send queue does.
     burst: usize,
     asked_from: Vec<u64>,
+    /// The relay reads the live socket, so a batch sent once arrives.
+    joined: bool,
 }
 
 impl Publisher {
@@ -57,6 +59,7 @@ impl Publisher {
             payloads: Vec::new(),
             burst,
             asked_from: Vec::new(),
+            joined: false,
         };
         publisher.open().await;
         publisher
@@ -69,14 +72,24 @@ impl Publisher {
         *replay = bound.to_string();
     }
 
-    /// New sockets on the same ports; `made_while_down` batches are made in between.
-    async fn rebind(&mut self, made_while_down: u64) {
+    /// New sockets on the same ports. Sends the last batch again until the relay counts a duplicate,
+    /// so it has joined them, then makes `made_while_down` batches that it is not sent.
+    async fn rebind(&mut self, made_while_down: u64, relay: &KvEventRelay) {
         let live = mem::replace(&mut self.live, PubSocket::new());
         let replay = mem::replace(&mut self.replay, RouterSocket::new());
         live.close().await;
         replay.close().await;
-        self.make(made_while_down);
         self.open().await;
+        let before = relay.counts().live_duplicates;
+        let rejoin = async {
+            while relay.counts().live_duplicates == before {
+                self.send_last().await;
+                self.answer_requests().await;
+            }
+        };
+        let rejoined = timeout(DEADLINE, rejoin).await;
+        assert!(rejoined.is_ok(), "{:?}", relay.counts());
+        self.make(made_while_down);
     }
 
     /// Adds batches to what a replay can bring, and sends none live.
@@ -97,7 +110,14 @@ impl Publisher {
         }
     }
 
-    /// Sends one more batch until the relay asks for a replay or its cursor stands on the batch (a
+    async fn send_last(&mut self) {
+        let sequence = self.payloads.len() as u64 - 1;
+        let payload = self.payloads.last().expect("a batch");
+        let frames = message([b"kv", &sequence.to_be_bytes(), payload]);
+        self.live.send(frames).await.expect("publish");
+    }
+
+    /// Sends one more batch: once, or until it arrives where the relay has not joined yet (a
     /// subscription lands a moment after its connect). Answers requests until the cursor is there.
     async fn publish(&mut self, relay: &KvEventRelay) {
         self.make(1);
@@ -107,21 +127,25 @@ impl Publisher {
             counts.relayed + counts.gap_batches_lost < made
         };
         let run = async {
-            let mut arrived = false;
+            let mut send = true;
             while behind() {
-                if !arrived {
-                    let payload = self.payloads.last().expect("a batch");
-                    let frames = message([b"kv", &(made - 1).to_be_bytes(), payload]);
-                    self.live.send(frames).await.expect("publish");
+                if send {
+                    self.send_last().await;
                 }
-                while let Ok(request) = timeout(RESEND_AFTER, self.replay.recv()).await {
-                    arrived = true;
-                    self.answer(request.expect("a request")).await;
-                }
+                send = !self.joined;
+                self.answer_requests().await;
             }
         };
         let relayed = timeout(DEADLINE, run).await;
         assert!(relayed.is_ok(), "{made} made, {:?}", relay.counts());
+        self.joined = true;
+    }
+
+    /// Answers replay requests until none comes for [`RESEND_AFTER`].
+    async fn answer_requests(&mut self) {
+        while let Ok(request) = timeout(RESEND_AFTER, self.replay.recv()).await {
+            self.answer(request.expect("a request")).await;
+        }
     }
 
     async fn answer(&mut self, request: ZmqMessage) {
@@ -212,7 +236,7 @@ async fn snapshot(relay: &KvEventRelay) -> (Vec<i64>, u64) {
     (blocks, marker.unknown_before)
 }
 
-/// The counts without the live duplicates, which [`Publisher::publish`] makes by sending again.
+/// The counts without the live duplicates, which [`Publisher`] makes by sending again.
 fn counts(relay: &KvEventRelay) -> RelayCounts {
     RelayCounts {
         live_duplicates: 0,
@@ -225,7 +249,7 @@ async fn a_publisher_that_rebinds_and_counts_on_is_rejoined_without_a_restart() 
     let (mut publisher, relay, mut open) = joined(usize::MAX).await;
     let incarnation = relay.incarnation();
 
-    publisher.rebind(0).await;
+    publisher.rebind(0, &relay).await;
     publisher.publish(&relay).await;
     publisher.publish(&relay).await;
     assert_eq!(
@@ -235,7 +259,7 @@ async fn a_publisher_that_rebinds_and_counts_on_is_rejoined_without_a_restart() 
     );
     assert_eq!(read(&mut open, 2).await, [(1, false), (2, false)]);
 
-    publisher.rebind(3).await;
+    publisher.rebind(3, &relay).await;
     publisher.publish(&relay).await;
     publisher.publish(&relay).await;
     assert_eq!(
