@@ -111,7 +111,12 @@ impl EventSignals {
         stated_again(row) && asks_events_under(&row.facts, &self.store) != row.facts.signals.events
     }
 
+    /// Whether a row of the same engine must change first. None does for the first row of a switch,
+    /// which is rank 0 on the way off and the upper ranks on the way on.
     fn awaited(&self, row: &WorkerRow) -> bool {
+        if (row.facts.dp_rank == 0) == row.facts.signals.events {
+            return false;
+        }
         let engine = self.objects.records_of(dial_address(&row.facts));
         engine
             .iter()
@@ -174,7 +179,8 @@ fn stated_again(row: &WorkerRow) -> bool {
 }
 
 /// Rank 0 gains the signal last and loses it first; a single-row engine counts as rank 0. Every
-/// lane is freed before one is taken: a row enabled at a full index holds none, and no pass retries.
+/// switch-off turns ahead of any switch-on: a row enabled at a full index holds no lane, and no
+/// pass retries it.
 fn turn(row: &WorkerRow) -> usize {
     match (row.facts.signals.events, row.facts.dp_rank) {
         (true, 0) => 0,

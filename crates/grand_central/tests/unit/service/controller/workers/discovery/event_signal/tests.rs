@@ -1205,11 +1205,7 @@ async fn a_term_that_ends_in_the_wait_passes_no_more() {
 async fn an_uncached_tokens_match_turns_the_event_signal_and_stream_on() {
     use smg_worker::kv_events::SubscriptionKind;
 
-    use crate::{
-        document::spec::{AppliedSpec, PolicySpec},
-        service::controller::Controller,
-        stages::registry::StageRegistry,
-    };
+    use crate::{service::controller::Controller, stages::registry::StageRegistry};
 
     let bed = Bed::new();
     bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
@@ -1252,7 +1248,6 @@ async fn an_uncached_tokens_match_turns_the_event_signal_and_stream_on() {
 #[tokio::test]
 async fn generations_reload_at_512_workers_restates_signals_in_place_without_replacing_objects() {
     use crate::{
-        document::spec::PolicySpec,
         service::controller::{
             policy::generations::{Format, Generations},
             replication::standby::Lag,
