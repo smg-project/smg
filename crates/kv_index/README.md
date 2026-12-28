@@ -489,9 +489,9 @@ prefix missing from replay is marked in the snapshot, keeping that rank degraded
   - A gap triggers one replay request and is otherwise settled: a small gap keeps blocks and a
     large gap clears the worker; either way the rank stays degraded until a publisher restart, a
     complete snapshot, a reset, or an indexed effective cache clear on a shared-DP row or a
-    standalone row that has heard only that rank. On a standalone row that has heard several
-    ranks, a large gap also marks every counted live or degraded sibling as degraded, and a cache
-    clear leaves them all degraded.
+    standalone row where no other counted rank is live or degraded. A rank counts if the row
+    indexes its batches. On a standalone row where another counted rank is live or degraded, a
+    large gap also marks each such rank degraded, and a cache clear lifts none of them.
   - Publisher restarts clear worker state; `OUT_OF_RANGE` and `DATA_LOSS` reset everything;
     snapshot chunks apply as a resync.
 

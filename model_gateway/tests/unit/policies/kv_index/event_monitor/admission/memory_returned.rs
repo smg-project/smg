@@ -1397,18 +1397,133 @@ fn large_gap_leaves_an_initial_sibling_clean_after_a_rank_zero_snapshot() {
             sim.feed(&batch(far + 1, Some(0), vec![kv_cache_cleared()])),
             BatchOutcome::Applied
         );
-        assert!(sim.state.ranks[&0].is_degraded());
-        assert!(!sim.state.ranks[&1].is_degraded());
-        assert_eq!(sim.state.degraded_ranks(), 1);
-        assert_eq!(gauge(), Some(1.0));
-
-        assert_eq!(
-            sim.feed(&batch(1, Some(0), vec![kv_cache_cleared()])),
-            BatchOutcome::Applied
-        );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 0);
+        assert_eq!(sim.state.ranks[&1].cursor(), Cursor::Initial);
         assert_eq!(sim.state.degraded_ranks(), 0);
         assert_eq!(gauge(), Some(0.0));
+
+        assert_eq!(
+            sim.feed(&batch(2, Some(1), vec![stored(None, &[5])])),
+            BatchOutcome::Applied
+        );
+        let small = batch(far + 5, Some(0), vec![stored(None, &[6])]);
+        assert_eq!(
+            sim.feed(&small),
+            BatchOutcome::Gap {
+                expected: far + 2,
+                received: far + 5,
+            }
+        );
+        assert_eq!(sim.feed(&small), BatchOutcome::Applied);
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(far + 6, Some(0), vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert!(!sim.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
     });
+}
+
+#[test]
+fn a_pinned_rows_own_clear_lifts_degraded_after_another_ranks_unindexed_batches() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    for other in [0, 2] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let worker = "worker=\"grpc://w1:9000\"";
+        let gauge = || series_value(&handle, "smg_kv_event_degraded_ranks", &[worker]);
+
+        metrics::with_local_recorder(&recorder, || {
+            Metrics::init_kv_event_series("grpc://w1:9000");
+            let mut sim = Sim::new();
+            sim.state = WorkerStreamState::of_rank(Some(1));
+
+            let other_gap = batch(5, Some(other), vec![stored(None, &[2])]);
+            assert_eq!(
+                sim.feed(&batch(1, Some(other), vec![stored(None, &[1])])),
+                BatchOutcome::Skipped
+            );
+            assert_eq!(
+                sim.feed(&other_gap),
+                BatchOutcome::Gap {
+                    expected: 2,
+                    received: 5,
+                }
+            );
+            assert_eq!(sim.feed(&other_gap), BatchOutcome::Skipped);
+            assert!(sim.state.ranks[&other].is_degraded());
+            assert_eq!(gauge(), Some(0.0));
+
+            assert_eq!(
+                sim.feed(&batch(1, Some(1), vec![stored(None, &[3])])),
+                BatchOutcome::Applied
+            );
+            let small = batch(5, Some(1), vec![stored(None, &[4])]);
+            assert_eq!(
+                sim.feed(&small),
+                BatchOutcome::Gap {
+                    expected: 2,
+                    received: 5,
+                }
+            );
+            assert_eq!(sim.feed(&small), BatchOutcome::Applied);
+            assert_eq!(gauge(), Some(1.0));
+            assert_eq!(
+                sim.feed(&batch(6, Some(1), vec![kv_cache_cleared()])),
+                BatchOutcome::Applied
+            );
+            assert_eq!(sim.indexer.worker_block_count(sim.worker), 0);
+            assert!(sim.state.ranks[&other].is_degraded());
+            assert_eq!(sim.state.degraded_ranks(), 0);
+            assert_eq!(gauge(), Some(0.0));
+
+            let far = 7 + GAP_CLEAR_THRESHOLD + 1;
+            let gap = batch(far, Some(1), vec![stored(None, &[5])]);
+            assert_eq!(
+                sim.feed(&gap),
+                BatchOutcome::Gap {
+                    expected: 7,
+                    received: far,
+                }
+            );
+            assert_eq!(sim.feed(&gap), BatchOutcome::Applied);
+            assert_eq!(gauge(), Some(1.0));
+            assert_eq!(
+                sim.feed(&batch(1, Some(other), vec![stored(None, &[6])])),
+                BatchOutcome::Skipped
+            );
+            assert_eq!(sim.state.ranks[&other].cursor(), Cursor::Live(1));
+            assert_eq!(
+                sim.feed(&batch(far + 1, Some(1), vec![kv_cache_cleared()])),
+                BatchOutcome::Applied
+            );
+            assert_eq!(sim.state.degraded_ranks(), 0);
+            assert_eq!(gauge(), Some(0.0));
+
+            assert_eq!(
+                sim.feed(&batch(2, None, vec![stored(None, &[7])])),
+                BatchOutcome::Applied
+            );
+            let counted_gap = batch(far + 6, Some(1), vec![stored(None, &[8])]);
+            assert_eq!(
+                sim.feed(&counted_gap),
+                BatchOutcome::Gap {
+                    expected: far + 2,
+                    received: far + 6,
+                }
+            );
+            assert_eq!(sim.feed(&counted_gap), BatchOutcome::Applied);
+            assert_eq!(
+                sim.feed(&batch(far + 7, Some(1), vec![kv_cache_cleared()])),
+                BatchOutcome::Applied
+            );
+            assert!(sim.state.ranks[&1].is_degraded());
+            assert_eq!(gauge(), Some(1.0));
+        });
+    }
 }
 
 #[test]
@@ -1745,6 +1860,13 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 r.fresh = true;
             }
         }
+        fn reset_siblings(&mut self, rank: i32) {
+            for (other, cur) in &mut self.ranks {
+                if *other != rank {
+                    cur.reset();
+                }
+            }
+        }
         fn feed(&mut self, b: &KvEventBatch) -> BatchOutcome {
             let facts = batch_facts(b);
             let rank = b.dp_rank.unwrap_or(0);
@@ -1782,11 +1904,7 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 Admission::Stale => return BatchOutcome::Skipped,
                 Admission::Restart if indexed => {
                     if self.shared_ranks.is_none() {
-                        for (other, cur) in &mut self.ranks {
-                            if *other != rank {
-                                cur.reset();
-                            }
-                        }
+                        self.reset_siblings(rank);
                     }
                 }
                 Admission::Restart => {}
@@ -1801,11 +1919,7 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 }
                 Admission::Unrecovered { cleared, .. } => {
                     if cleared && indexed && self.shared_ranks.is_none() {
-                        for (other, cur) in &mut self.ranks {
-                            if *other != rank {
-                                cur.reset();
-                            }
-                        }
+                        self.reset_siblings(rank);
                     }
                 }
             }
@@ -1834,9 +1948,23 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
         sibling_degraded_pooled: usize,
         exclusive_clear_single: usize,
         exclusive_clear_shared: usize,
+        exclusive_clear_pooled: usize,
+        exclusive_clear_pinned: usize,
         pooled_clear_kept_degraded: usize,
         inc_restart_after_gap: usize,
-        pooled_fixed_inc_trust_below_main: usize,
+    }
+
+    impl Stats {
+        fn count_exclusive_clear(&mut self, topo: Topology) {
+            match topo {
+                Topology::SingleStandalone => self.exclusive_clear_single += 1,
+                Topology::SharedDp => self.exclusive_clear_shared += 1,
+                Topology::PooledStandaloneFixedInc | Topology::PooledStandaloneWithInc => {
+                    self.exclusive_clear_pooled += 1;
+                }
+                Topology::PinnedStandalone => self.exclusive_clear_pinned += 1,
+            }
+        }
     }
 
     struct Harness<'a> {
@@ -1851,7 +1979,6 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
         saw_large_gap: BTreeSet<i32>,
         saw_exclusive_clear: BTreeSet<i32>,
         saw_unindexed_restart: BTreeSet<i32>,
-        saw_sibling_inc_restart: bool,
         stats: &'a mut Stats,
     }
 
@@ -1894,7 +2021,9 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 .map(|(&r, _)| r)
                 .collect();
             let before_exclusive = self.sim.state.targets.is_some()
-                || self.sim.state.ranks.keys().all(|&other| other == rank);
+                || !before_live_or_deg
+                    .iter()
+                    .any(|&other| self.main.counts_rank(other));
             let before_pending = self
                 .sim
                 .state
@@ -1920,27 +2049,27 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                     self.saw_large_gap.clear();
                     self.saw_exclusive_clear.clear();
                     self.saw_unindexed_restart.clear();
-                    self.saw_sibling_inc_restart = false;
                 }
                 if chunk.unknown_before > 0 {
                     self.oracle_inexact.insert(rank);
                 }
             } else {
+                assert_eq!(patch_out, main_out);
                 if inc_mismatch_patch && !inc_mismatch_main && indexed {
-                    self.saw_sibling_inc_restart = true;
+                    // Only the patch kept this rank's incarnation through a sibling's large gap, so
+                    // only it restarts here. Give the reference the restart it missed.
+                    assert!(self.sim.state.targets.is_none());
+                    assert_eq!(before_cursor, Some(Cursor::Initial));
+                    assert_eq!(before_main_inc, 0);
+                    assert_eq!(patch_out, BatchOutcome::Applied);
+                    let stores = b
+                        .events
+                        .iter()
+                        .filter(|e| matches!(&e.data, Some(kv_cache_event::Data::Stored(_))))
+                        .count();
+                    assert_eq!(self.sim.indexer.worker_block_count(self.sim.worker), stores);
+                    self.main.reset_siblings(rank);
                     self.stats.inc_restart_after_gap += 1;
-                    if self.sim.state.targets.is_none() {
-                        self.oracle_inexact.clear();
-                        self.saw_large_gap.clear();
-                        self.saw_exclusive_clear.clear();
-                        self.saw_unindexed_restart.clear();
-                    } else {
-                        self.oracle_inexact.remove(&rank);
-                        self.saw_large_gap.remove(&rank);
-                        self.saw_exclusive_clear.remove(&rank);
-                    }
-                } else if !self.saw_sibling_inc_restart {
-                    assert_eq!(patch_out, main_out);
                 }
 
                 if patch_out != BatchOutcome::Skipped
@@ -1979,25 +2108,25 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                             self.oracle_inexact.insert(rank);
                             if cleared {
                                 self.saw_large_gap.insert(rank);
-                                if indexed && self.sim.state.targets.is_none() {
-                                    for &sib in &before_live_or_deg {
-                                        if self.main.counts_rank(sib) {
-                                            self.oracle_inexact.insert(sib);
-                                            self.saw_large_gap.insert(sib);
-                                            if matches!(
-                                                self.topo,
-                                                Topology::PooledStandaloneFixedInc
-                                                    | Topology::PooledStandaloneWithInc
-                                            ) {
-                                                self.stats.sibling_degraded_pooled += 1;
-                                            }
-                                        } else {
-                                            self.oracle_inexact.remove(&sib);
-                                            self.saw_large_gap.remove(&sib);
-                                            self.saw_unindexed_restart.remove(&sib);
-                                            self.saw_exclusive_clear.remove(&sib);
-                                        }
+                            }
+                        }
+                        if cleared && indexed && self.sim.state.targets.is_none() {
+                            for &sib in &before_live_or_deg {
+                                if self.main.counts_rank(sib) {
+                                    self.oracle_inexact.insert(sib);
+                                    self.saw_large_gap.insert(sib);
+                                    if matches!(
+                                        self.topo,
+                                        Topology::PooledStandaloneFixedInc
+                                            | Topology::PooledStandaloneWithInc
+                                    ) {
+                                        self.stats.sibling_degraded_pooled += 1;
                                     }
+                                } else {
+                                    self.oracle_inexact.remove(&sib);
+                                    self.saw_large_gap.remove(&sib);
+                                    self.saw_unindexed_restart.remove(&sib);
+                                    self.saw_exclusive_clear.remove(&sib);
                                 }
                             }
                         }
@@ -2043,11 +2172,7 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                     && before_exclusive
                     && effective_clear
                 {
-                    if self.topo == Topology::SingleStandalone {
-                        self.stats.exclusive_clear_single += 1;
-                    } else if self.topo == Topology::SharedDp {
-                        self.stats.exclusive_clear_shared += 1;
-                    }
+                    self.stats.count_exclusive_clear(self.topo);
                 }
             }
 
@@ -2060,6 +2185,14 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 .copied()
                 .collect();
             for r in all_ranks {
+                let (patch, main) = (&self.sim.state.ranks[&r], &self.main.ranks[&r]);
+                assert_eq!(
+                    (patch.cursor(), patch.replay_pending().is_some()),
+                    (main.cursor, main.replay.is_some()),
+                    "topo={} seed={} rank={r}: cursors diverged",
+                    self.topo_idx,
+                    self.seed
+                );
                 if !self.main.counts_rank(r) {
                     continue;
                 }
@@ -2081,9 +2214,7 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
 
                 if p_deg && !m_deg {
                     assert!(
-                        self.saw_large_gap.contains(&r)
-                            || self.saw_unindexed_restart.contains(&r)
-                            || self.saw_sibling_inc_restart,
+                        self.saw_large_gap.contains(&r) || self.saw_unindexed_restart.contains(&r),
                         "topo={} seed={} rank={r}: unexpected extra degradation",
                         self.topo_idx,
                         self.seed
@@ -2097,34 +2228,13 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                         Topology::PinnedStandalone => {}
                     }
                 } else if !p_deg && m_deg {
-                    if self.topo == Topology::PooledStandaloneFixedInc {
-                        self.stats.pooled_fixed_inc_trust_below_main += 1;
-                    }
-                    if matches!(
-                        self.topo,
-                        Topology::PooledStandaloneFixedInc | Topology::PooledStandaloneWithInc
-                    ) {
-                        assert!(
-                            self.saw_sibling_inc_restart && !self.oracle_inexact.contains(&r),
-                            "topo={} seed={} rank={r}: pooled row trusted rank main degraded",
-                            self.topo_idx,
-                            self.seed
-                        );
-                    } else {
-                        assert!(
-                            (self.saw_exclusive_clear.contains(&r)
-                                || self.saw_sibling_inc_restart)
-                                && !self.oracle_inexact.contains(&r),
-                            "topo={} seed={} rank={r}: trusted rank main degraded without exclusive clear",
-                            self.topo_idx,
-                            self.seed
-                        );
-                        if self.topo == Topology::SingleStandalone {
-                            self.stats.exclusive_clear_single += 1;
-                        } else if self.topo == Topology::SharedDp {
-                            self.stats.exclusive_clear_shared += 1;
-                        }
-                    }
+                    assert!(
+                        self.saw_exclusive_clear.contains(&r) && !self.oracle_inexact.contains(&r),
+                        "topo={} seed={} rank={r}: trusted rank main degraded without exclusive clear",
+                        self.topo_idx,
+                        self.seed
+                    );
+                    self.stats.count_exclusive_clear(self.topo);
                 }
             }
 
@@ -2230,7 +2340,6 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                     saw_large_gap: BTreeSet::new(),
                     saw_exclusive_clear: BTreeSet::new(),
                     saw_unindexed_restart: BTreeSet::new(),
-                    saw_sibling_inc_restart: false,
                     stats: &mut stats,
                 };
 
@@ -2403,13 +2512,14 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
         }
     }
 
-    assert_eq!(stats.pooled_fixed_inc_trust_below_main, 0);
     assert!(stats.large_gap_single > 0);
     assert!(stats.large_gap_shared > 0);
     assert!(stats.large_gap_pooled > 0);
     assert!(stats.sibling_degraded_pooled > 0);
     assert!(stats.exclusive_clear_single > 0);
     assert!(stats.exclusive_clear_shared > 0);
+    assert!(stats.exclusive_clear_pooled > 0);
+    assert!(stats.exclusive_clear_pinned > 0);
     assert!(stats.pooled_clear_kept_degraded > 0);
     assert!(stats.inc_restart_after_gap > 0);
 }

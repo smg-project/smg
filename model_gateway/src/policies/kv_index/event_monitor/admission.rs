@@ -201,7 +201,11 @@ impl KvEventMonitor {
         // A clear reaches the index only if the batch's rank is one this worker indexes.
         let indexed = state.indexes(batch);
         let shared_unattached = state.targets.is_some() && !indexed;
-        let exclusive = state.targets.is_some() || state.ranks.keys().all(|&other| other == rank);
+        // Another counted rank that is live or degraded may have blocks here that a clear drops.
+        let exclusive = state.targets.is_some()
+            || state.ranks.iter().all(|(&other, sibling)| {
+                other == rank || !state.counts_rank(other) || !sibling.is_active()
+            });
         let clears_cache = exclusive && batch_clears_cache(batch);
         let cursor = state.ranks.entry(rank).or_default();
         // Read before `admit` can drop a pending replay: a restart noticed here loses the

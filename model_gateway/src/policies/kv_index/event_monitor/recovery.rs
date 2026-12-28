@@ -71,11 +71,15 @@ impl RankState {
         self.degraded
     }
 
+    /// Whether the rank is live or degraded. A clean `Initial` rank never has a replay open.
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self.cursor, Cursor::Live(_)) || self.degraded
+    }
+
     /// Starts the rank over after a sibling's large gap emptied the index. Keeps `incarnation` so
-    /// a later restart still fires, and marks a `counted` rank degraded if it was live or already
-    /// degraded.
+    /// a later restart still fires, and marks a `counted` rank degraded if it was active.
     pub(crate) fn reset_after_sibling_gap(&mut self, counted: bool) {
-        let was_active = matches!(self.cursor, Cursor::Live(_)) || self.degraded;
+        let was_active = self.is_active();
         self.reset_sequence();
         self.degraded = counted && was_active;
     }
