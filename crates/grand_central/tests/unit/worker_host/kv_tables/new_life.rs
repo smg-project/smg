@@ -239,6 +239,40 @@ fn assert_lane(store: &Kept, id: WorkerId, blocks: usize, degraded: Option<bool>
 }
 
 #[test]
+fn a_new_life_in_the_first_batch_after_an_abandoned_snapshot_restarts_and_lifts_the_mark() {
+    for (incarnation, restarts, degraded) in [(77, 0, true), (99, 1, false)] {
+        let store = Kept::new();
+        let id = publishing(&store, "w", 0);
+        let partial = BatchFacts {
+            publisher_incarnation: 77,
+            ..snapshot_of(9, false)
+        };
+        store.resync(id, None, ResyncReason::Snapshot);
+        assert_eq!(
+            store.drive(id, 0, partial, &stored(None, &chain(&[1, 2, 3]))),
+            BatchOutcome::Applied
+        );
+        store.resync(id, Some(0), ResyncReason::SnapshotAbandoned);
+        assert_lane(&store, id, 0, Some(true));
+
+        // Sequence 12 restarts nothing by itself: only the incarnation tells the lives apart.
+        let first = batch_with_incarnation(12, incarnation);
+        assert_eq!(
+            store.drive(id, 0, first, &stored(None, &chain(&[7, 8]))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(store.resyncs(ResyncReason::PublisherRestart), restarts);
+        assert_eq!(
+            store
+                .cursor(id, 0)
+                .map(|c| (c.applied, c.publisher_incarnation)),
+            Some((12, incarnation))
+        );
+        assert_lane(&store, id, 2, Some(degraded));
+    }
+}
+
+#[test]
 fn an_abandoned_snapshot_empties_the_rank_and_degrades_it_until_it_is_whole_again() {
     let clear = BatchFacts {
         clears: true,

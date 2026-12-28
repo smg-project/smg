@@ -238,6 +238,8 @@ async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
         r#"smg_policy_admission_requests_total{admission="batch",band="0",result="passed"} 0"#,
         r#"smg_policy_admission_requests_total{admission="batch",band="0",result="held"} 0"#,
         r#"smg_policy_admission_held{admission="batch"} 0"#,
+        "# TYPE smg_policy_admission_preempt_tries_total counter",
+        r#"smg_policy_admission_preempt_tries_total{result="sent"} 0"#,
     ] {
         assert!(scrape.contains(row), "{row}: {scrape}");
     }
