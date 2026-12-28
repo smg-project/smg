@@ -22,7 +22,9 @@ use tokio::{
     task::JoinError,
     time::{sleep, sleep_until, Instant},
 };
-use tracing::{debug, error, info, warn};
+#[cfg(feature = "fs-watch")]
+use tracing::debug;
+use tracing::{error, info, warn};
 
 use super::{spec_store::NOT_A_FILE, ApplyOutcome, Format, SpecRejected, MAX_DOCUMENT_BYTES};
 use crate::{
@@ -532,7 +534,7 @@ impl SpecFile {
             let failed = SpecRejected::Unreadable(error.clone());
             let Some(leading) = lead else {
                 if unread.standby.as_ref() != Some(error) {
-                    debug!(%failed, "policy spec file not read on a standby: its take tells it");
+                    warn!(%failed, "policy spec file not read on a standby: a takeover will refuse it");
                     unread.standby = Some(error.clone());
                 }
                 return Look::Unread(failed);
@@ -549,7 +551,7 @@ impl SpecFile {
         self.unsettled = 0;
         let Some(leading) = lead else {
             if let Err(unread) = &document {
-                debug!(%unread, "policy spec file not read on a standby: its take tells it");
+                warn!(%unread, "policy spec file not read on a standby: a takeover will refuse it");
             }
             self.door.shown(document.as_deref().ok(), self.format);
             self.recorded = Recorded::Shown(state);

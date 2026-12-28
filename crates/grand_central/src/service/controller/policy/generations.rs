@@ -483,7 +483,10 @@ impl Generations {
         let checked = document.map(|document| {
             self.look(self.standing(), document, format, Line::Claim)
                 .inspect_err(|rejected| {
-                    debug!(%rejected, "policy spec file does not run on a standby: its take tells it");
+                    // A file refused for its line alone differs, and is told as that.
+                    if file_of(Err(rejected)).is_none() {
+                        warn!(%rejected, "policy spec file does not run on a standby: a takeover will refuse it");
+                    }
                 })
         });
         let file = checked
@@ -535,6 +538,12 @@ impl Generations {
             differs = self.differing_file(number, standing, base, led).is_some();
         });
         differs
+    }
+
+    /// Whether the last reading of the spec file failed or did not pass: it passed at the start, and
+    /// only such a reading leaves none behind. A file refused for its `generation` line differs.
+    pub(crate) fn file_faulted(&self) -> bool {
+        self.file_sourced.load(Ordering::Relaxed) && self.file.lock().is_none()
     }
 
     fn differing_file(

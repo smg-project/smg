@@ -1090,6 +1090,10 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
   A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
 
+- `smg_grand_central_spec_file_fault` reads 1 from such a reading until one passes, on a leader too.
+  A standby also warns once for each such state of the file.
+  A file that passed and is unchanged keeps 0 when a later read of it fails.
+
 - A leader's snapshot always states its standing generation number to a standby sending `x-smg-snapshot-generation` set to `1`, even at generation 0 or with no document held.
   A standby whose generation differs from a document-less snapshot refuses it, drops sync and requests another snapshot on retry.
 

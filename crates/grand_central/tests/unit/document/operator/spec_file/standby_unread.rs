@@ -4,7 +4,7 @@
 use tracing::Level;
 
 use super::{
-    shared_lease::{bed_under, standby},
+    shared_lease::{bed_under, follow, standby},
     *,
 };
 use crate::{document::operator::test_support::Logged, tests::logs::subscribe};
@@ -152,4 +152,75 @@ fn a_lead_that_opens_again_in_its_term_tells_a_failed_read_once() {
         "a line for each closed window, one count"
     );
     assert_eq!(bed.generations.takes(), 1, "still the first take");
+}
+
+/// The warnings of a standby whose file `refusal` tells, and the door's word on the file.
+fn faulted(bed: &Bed, lines: &Logged, refusal: &str) -> (usize, bool) {
+    let text = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
+    let warned = |line: &&str| line.contains(" WARN ") && line.contains(refusal);
+    let warned = text.lines().filter(warned).count();
+    (warned, bed.generations.file_faulted())
+}
+
+#[test]
+fn a_standby_warns_once_of_each_broken_state_of_its_file_until_it_passes() {
+    const NOT_READ: &str = "policy spec file not read on a standby";
+    const NOT_RUN: &str = "policy spec file does not run on a standby";
+    let (bed, mut file, _elector) = standby(LEAST_LOAD.as_bytes());
+    let (lines, _kept) = debug_lines();
+    assert!(!bed.generations.file_faulted(), "the start's file passed");
+    let settles = |file: &mut SpecFile| {
+        assert_eq!(file.poll(), Look::Settling);
+        assert_eq!(file.poll(), Look::Shown);
+        assert_eq!((file.poll(), file.poll()), (Look::Same, Look::Same));
+    };
+
+    fs::remove_file(&bed.path).expect("the file goes");
+    settles(&mut file);
+    assert_eq!(faulted(&bed, &lines, NOT_READ), (1, true));
+    replace(&bed.path, RANDOM.as_bytes());
+    settles(&mut file);
+    assert_eq!(faulted(&bed, &lines, NOT_READ), (1, false), "put right");
+
+    for (nth, broken) in [&b"{ no policy"[..], b"{ no policy at all"]
+        .into_iter()
+        .enumerate()
+    {
+        replace(&bed.path, broken);
+        settles(&mut file);
+        assert_eq!(faulted(&bed, &lines, NOT_RUN), (nth + 1, true));
+    }
+    replace(&bed.path, LEAST_LOAD.as_bytes());
+    settles(&mut file);
+    assert_eq!(faulted(&bed, &lines, NOT_RUN), (2, false), "put right");
+    assert_eq!(faulted(&bed, &lines, NOT_READ).0, 1);
+    assert_eq!(fails(&mut file, NO_DESCRIPTOR), Look::Settling);
+    fails_twice(&mut file, NO_DESCRIPTOR);
+    let unchanged = faulted(&bed, &lines, NO_DESCRIPTOR);
+    assert_eq!(unchanged, (1, false), "it passed, and is the same file");
+
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(fails(&mut file, NO_PERMISSION), Look::Settling);
+    fails_twice(&mut file, NO_PERMISSION);
+    assert_eq!(faulted(&bed, &lines, NO_PERMISSION), (1, true));
+
+    follow(&bed, &[RANDOM]);
+    replace(&bed.path, &with_line(LEAST_LOAD, 1));
+    settles(&mut file);
+    let of_its_line = faulted(&bed, &lines, NOT_RUN);
+    assert_eq!(of_its_line, (2, false), "refused for its line alone");
+    assert_eq!(bed.rejected(), 0, "a standby refuses nothing");
+}
+
+#[test]
+fn a_file_that_broke_under_a_lead_is_still_told_behind_it() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    elector.tick(Instant::now()).expect("a take");
+    replace(&bed.path, b"{ no policy");
+    assert_eq!(file.poll(), Look::Settling);
+    assert!(matches!(file.poll(), Look::Read(Err(_))));
+    assert!(bed.generations.file_faulted());
+    assert!(elector.release().expect("a release"), "it held the lease");
+    assert_eq!(file.poll(), Look::Same);
+    assert!(bed.generations.file_faulted(), "the file is as it was");
 }
