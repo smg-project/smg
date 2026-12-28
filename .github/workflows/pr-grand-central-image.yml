@@ -266,6 +266,10 @@ jobs:
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
+        with:
+          # Avoid caching the ~31 MB tonistiigi/binfmt image per PR ref in the
+          # 10 GB repo Actions cache.
+          cache-image: false
 
       - name: Build the example controller's image for arm64
         run: >-

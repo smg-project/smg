@@ -261,6 +261,7 @@ fn get_epoch() -> u64 {
 }
 
 /// No process draws this many epochs, so a larger one is corrupt unless the local clock is past it.
+/// Any limit leaves one edge: a corrupt epoch right at it is kept, and later local draws cross it.
 const MAX_CREDIBLE_EPOCH: u64 = 1 << 60;
 
 fn credible_epoch(epoch: u64, clock: u64) -> u64 {

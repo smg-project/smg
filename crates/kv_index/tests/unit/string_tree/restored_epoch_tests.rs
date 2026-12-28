@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Barrier,
+        Arc,
     },
     thread,
 };
@@ -12,7 +12,7 @@ use super::{
         credible_epoch, intern_tenant, SnapshotNode, Tree, TreeSnapshot, EPOCH_COUNTER,
         MAX_CREDIBLE_EPOCH, NODE_WEIGHT,
     },
-    ClearExtendHookOnDrop, AFTER_CLONE_GRAFT_HOOK,
+    wait_until, ClearExtendHookOnDrop, SetFlagOnDrop, AFTER_CLONE_GRAFT_HOOK,
 };
 
 fn clock() -> u64 {
@@ -31,14 +31,13 @@ fn snap(leaves: &[(&str, u64)]) -> TreeSnapshot {
     TreeSnapshot { nodes }
 }
 
-/// `snap` through each of the three imports.
+/// `snap` through one of the three imports, and through no other: each restore moves the clock.
 fn import(snap: &TreeSnapshot, way: u64) -> Tree {
-    let restored = Tree::from_snapshot(snap);
     let local = Tree::new();
     match way % 3 {
-        0 => return restored,
+        0 => return Tree::from_snapshot(snap),
         1 => local.merge_snapshot(snap),
-        _ => local.merge_tree(&restored),
+        _ => local.merge_tree(&Tree::from_snapshot(snap)),
     }
     local
 }
@@ -182,33 +181,34 @@ fn a_live_merge_compares_epochs_past_the_limit_by_age() {
 #[test]
 fn a_live_merge_keeps_the_leaf_that_another_thread_is_hitting() {
     let remote = Tree::new();
+    // The oldest leaf but for the hits of the other thread.
+    remote.insert_text("a-hot", "t1");
     remote.insert_text("z-old", "t1");
     for i in 0..256u32 {
         remote.insert_text(&format!("m-mid-{i:03}"), "t1");
     }
-    remote.insert_text("a-hot", "t1");
 
-    let stop = AtomicBool::new(false);
-    let ready = Barrier::new(2);
+    let hot = |tree: &Tree| leaf_timestamp(tree, "a-hot").expect("a-hot");
+    let stop = Arc::new(AtomicBool::new(false));
     thread::scope(|scope| {
+        // Set on a panic too: the scope joins the other thread before it passes the panic on.
+        let _stop = SetFlagOnDrop(Arc::clone(&stop));
         scope.spawn(|| {
-            ready.wait();
             while !stop.load(Ordering::Acquire) {
                 assert_eq!(remote.prefix_match_tenant("a-hot", "t1"), "a-hot");
             }
         });
-        ready.wait();
-        let survivors: Vec<(bool, bool)> = (0..200)
-            .map(|_| {
-                let local = Tree::new();
-                local.merge_tree(&remote);
-                local.evict_tenant_by_size(local.total_char_size() - 1);
-                let has = |key| local.root.children.contains_key(&key);
-                (has('a'), has('z'))
-            })
-            .collect();
-        stop.store(true, Ordering::Release);
-        assert_eq!(survivors, [(true, false); 200]);
+        for round in 0..200 {
+            let before = hot(&remote);
+            assert!(wait_until(|| hot(&remote) > before), "{round}: no hit");
+            let hit = hot(&remote);
+            let local = Tree::new();
+            local.merge_tree(&remote);
+            assert!(hot(&local) >= hit, "{round}: the merge lost a hit");
+            local.evict_tenant_by_size(local.total_char_size() - 1);
+            let has = |key| local.root.children.contains_key(&key);
+            assert_eq!((has('a'), has('z')), (true, false), "{round}");
+        }
     });
 }
 
