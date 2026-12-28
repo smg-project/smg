@@ -138,6 +138,9 @@ def _fake_torch(
     all_gather_object=None,
     is_initialized=False,
     world_size=2,
+    backend="nccl",
+    new_group=None,
+    destroy_process_group=None,
 ):
     def _split(t, sizes, dim=0):
         out, off = [], 0
@@ -170,6 +173,11 @@ def _fake_torch(
         dist_ns.all_gather_object = all_gather_object
         dist_ns.is_initialized = lambda: bool(is_initialized)
         dist_ns.get_world_size = lambda: world_size
+        dist_ns.get_backend = lambda: backend
+    if new_group is not None:
+        dist_ns.new_group = new_group
+    if destroy_process_group is not None:
+        dist_ns.destroy_process_group = destroy_process_group
     fake = SimpleNamespace(
         Tensor=(_Tensor, _Grid, _U8),
         uint8="uint8",
@@ -358,12 +366,14 @@ def _run_concurrent_install(enc0, enc1, *, timeout=5.0):
     return errs[0], errs[1]
 
 
-def _make_all_gather_barrier(world_size=2):
+def _make_all_gather_barrier(world_size=2, *, seen_groups=None):
     """Return a real barrier-synchronized ``all_gather_object`` stand-in."""
     barrier = threading.Barrier(world_size, timeout=5.0)
     slots = [None] * world_size
 
     def _all_gather_object(out, obj, group=None):
+        if seen_groups is not None:
+            seen_groups.append(group)
         slots[obj[0]] = obj
         barrier.wait()
         out[:] = list(slots)
@@ -376,19 +386,39 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
     """Rank 0 allocates the configured cache on TP=2; followers allocate 0 bytes and agree at startup."""
     cpu_g = object()
     tp_g = SimpleNamespace(cpu_group=cpu_g, world_size=2, ranks=[0, 1])
-    ch = _TpBroadcastSim(cpu_g)
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "32")
 
-    def _install(enc):
-        del enc._smg_tp_cpu_sync
-        _fake_torch(monkeypatch, broadcast=ch.fn(enc.rank))
-        epd_encoder.install_bridge(enc, "smg-image-grid-v1", 64 << 20)
-        return enc
+    def _install_pair(e0, e1, *, backend="nccl", track_gloo=False):
+        del e0._smg_tp_cpu_sync, e1._smg_tp_cpu_sync
+        gloo_groups, destroyed, seen_groups = [], [], []
 
-    # 1. Primary runtime_context.get_parallel().tp_group resolution.
+        def _new_group(*, backend="gloo"):
+            assert backend == "gloo"
+            g = object()
+            gloo_groups.append(g)
+            return g
+
+        _fake_torch(
+            monkeypatch,
+            broadcast=lambda *_a, **_kw: pytest.fail("startup must use all_gather_object"),
+            all_gather_object=_make_all_gather_barrier(2, seen_groups=seen_groups),
+            is_initialized=True,
+            world_size=2,
+            backend=backend,
+            new_group=_new_group if track_gloo else None,
+            destroy_process_group=destroyed.append if track_gloo else None,
+        )
+        errs = _run_concurrent_install(e0, e1)
+        if track_gloo:
+            assert len(gloo_groups) == 2 and len(destroyed) == 2
+            assert set(seen_groups) == set(gloo_groups) and set(destroyed) == set(gloo_groups)
+        return errs
+
+    # 1. Primary runtime_context.get_parallel().tp_group resolution uses a temporary Gloo group.
     rt_ctx = SimpleNamespace(get_parallel=lambda: SimpleNamespace(tp_group=tp_g))
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", rt_ctx)
-    e0, e1 = _install(_tp_enc(0, native=object())), _install(_tp_enc(1, native=object()))
+    e0, e1 = _tp_enc(0, native=object()), _tp_enc(1, native=object())
+    assert _install_pair(e0, e1, track_gloo=True) == (None, None)
 
     assert e0._smg_item_cache_budget_bytes == 32 << 20 and e0._smg_tp_cpu_sync == (cpu_g, 0)
     assert isinstance(e0._smg_item_cache, epd_encoder.PerItemEmbeddingCache)
@@ -408,72 +438,87 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
         "sglang.srt.distributed.parallel_state",
         SimpleNamespace(get_tp_group=lambda: tp_g),
     )
-    e_old = _install(_tp_enc(0))
-    assert e_old._smg_item_cache_budget_bytes == 32 << 20 and e_old._smg_tp_cpu_sync == (cpu_g, 0)
+    e_old0, e_old1 = _tp_enc(0), _tp_enc(1)
+    assert _install_pair(e_old0, e_old1) == (None, None)
+    assert e_old0._smg_item_cache_budget_bytes == 32 << 20 and e_old0._smg_tp_cpu_sync == (cpu_g, 0)
+    assert e_old1._smg_item_cache_budget_bytes == 0 and e_old1._smg_tp_cpu_sync == (cpu_g, 0)
 
     # 3. Budget=0 agrees at startup to disable per-batch sync; followers never read budget env.
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "0")
-    off0 = _install(_tp_enc(0, group=tp_g, native=object()))
-    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "invalid-never-read-on-follower")
-    off1 = _install(_tp_enc(1, group=tp_g, native=object()))
+    off0, off1 = _tp_enc(0, group=tp_g, native=object()), _tp_enc(1, group=tp_g, native=object())
+    assert _install_pair(off0, off1, track_gloo=True) == (None, None)
     assert off0._smg_item_cache_budget_bytes == off1._smg_item_cache_budget_bytes == 0
     assert off0._smg_tp_cpu_sync is None and off1._smg_tp_cpu_sync is None
     assert off0._item_embedding_cache is not None and off1._item_embedding_cache is not None
+    # Follower alone never reads the budget env even when it holds an invalid value.
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "invalid-never-read-on-follower")
+    f_only = _tp_enc(1, group=tp_g)
+    del f_only._smg_tp_cpu_sync
+    _fake_torch(monkeypatch, broadcast=lambda *_a, **_kw: pytest.fail("no broadcast"))
+    epd_encoder.install_bridge(f_only, "smg-image-grid-v1", 64 << 20)
+    assert f_only._smg_item_cache_budget_bytes == 0 and f_only._smg_tp_cpu_sync is None
 
     # 4. Mismatched TP group world_size latches cached None and preserves native cache.
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "32")
     native, bad_g = object(), SimpleNamespace(cpu_group=cpu_g, world_size=4, ranks=[0, 1, 2, 3])
-    e_bad = _install(_tp_enc(0, group=bad_g, native=native))
-    assert e_bad._smg_item_cache_budget_bytes == 0 and e_bad._smg_tp_cpu_sync is None
-    assert getattr(e_bad, "_smg_item_cache", None) is None and e_bad._item_embedding_cache is native
-    e_bad._smg_tp_group = tp_g
-    assert epd_encoder._resolve_tp_cpu_sync(e_bad, 2) is None, "cached None must not re-probe"
+    e_bad0, e_bad1 = _tp_enc(0, group=bad_g, native=native), _tp_enc(1, group=bad_g)
+    assert _install_pair(e_bad0, e_bad1) == (None, None)
+    assert e_bad0._smg_item_cache_budget_bytes == 0 and e_bad0._smg_tp_cpu_sync is None
+    assert (
+        getattr(e_bad0, "_smg_item_cache", None) is None and e_bad0._item_embedding_cache is native
+    )
+    e_bad0._smg_tp_group = tp_g
+    assert epd_encoder._resolve_tp_cpu_sync(e_bad0, 2) is None, "cached None must not re-probe"
 
-    # 5. Asymmetric TP group availability agrees cleanly via startup all_gather_object (both ways).
+    # 5. Asymmetric TP group availability agrees cleanly with all_gather_object, and disables
+    # uniformly without blocking or broadcasting when no independent collective is available.
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", SimpleNamespace())
     for g0, g1 in ((tp_g, None), (None, tp_g)):
-        _fake_torch(
-            monkeypatch,
-            broadcast=lambda *_a, **_kw: pytest.fail("must not broadcast when asymmetric"),
-            all_gather_object=_make_all_gather_barrier(2),
-            is_initialized=True,
-            world_size=2,
-        )
         n0, n1 = object(), object()
         a0, a1 = _tp_enc(0, group=g0, native=n0), _tp_enc(1, group=g1, native=n1)
-        del a0._smg_tp_cpu_sync, a1._smg_tp_cpu_sync
-        err0, err1 = _run_concurrent_install(a0, a1)
-        assert err0 is None and err1 is None
+        assert _install_pair(a0, a1, track_gloo=True) == (None, None)
         assert a0._smg_tp_cpu_sync is None and a1._smg_tp_cpu_sync is None
         assert a0._smg_item_cache_budget_bytes == a1._smg_item_cache_budget_bytes == 0
         assert a0._item_embedding_cache is n0 and a1._item_embedding_cache is n1
 
+    for budget_str in ("32", "0"):
+        monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", budget_str)
+        _fake_torch(
+            monkeypatch,
+            broadcast=lambda *_a, **_kw: pytest.fail(
+                "must not broadcast without all_gather_object"
+            ),
+        )
+        u0, u1 = _tp_enc(0, group=tp_g, native=object()), _tp_enc(1, group=None, native=object())
+        del u0._smg_tp_cpu_sync, u1._smg_tp_cpu_sync
+        assert _run_concurrent_install(u0, u1) == (None, None)
+        assert u0._smg_tp_cpu_sync is None and u1._smg_tp_cpu_sync is None
+        assert u0._smg_item_cache_budget_bytes == u1._smg_item_cache_budget_bytes == 0
+
     # 6. Rank-local getter exceptions and invalid rank-0 budget propagate across ranks cleanly.
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "32")
+
     def _broken_parallel():
         raise RuntimeError("rank-local tp_group lookup failure")
 
     monkeypatch.setitem(
         sys.modules, "sglang.srt.runtime_context", SimpleNamespace(get_parallel=_broken_parallel)
     )
-    _fake_torch(
-        monkeypatch,
-        broadcast=lambda *_a, **_kw: None,
-        all_gather_object=_make_all_gather_barrier(2),
-        is_initialized=True,
-        world_size=2,
-    )
     b0, b1 = _tp_enc(0, group=tp_g), _tp_enc(1)
-    del b0._smg_tp_cpu_sync, b1._smg_tp_cpu_sync
-    err0, err1 = _run_concurrent_install(b0, b1)
+    err0, err1 = _install_pair(b0, b1, track_gloo=True)
     assert isinstance(err1, RuntimeError) and "lookup failure" in str(err1)
     assert isinstance(err0, RuntimeError) and "peer rank" in str(err0)
 
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "not-a-number")
     c0, c1 = _tp_enc(0, group=tp_g), _tp_enc(1, group=tp_g)
-    del c0._smg_tp_cpu_sync, c1._smg_tp_cpu_sync
-    err0, err1 = _run_concurrent_install(c0, c1)
-    assert isinstance(err0, ValueError) and isinstance(err1, RuntimeError)
+    err0, err1 = _install_pair(c0, c1, track_gloo=True)
+    assert isinstance(err0, ValueError) and "SMG_SGLANG_ENCODER_ITEM_CACHE_MB" in str(err0)
+    assert (
+        isinstance(err1, RuntimeError)
+        and not isinstance(err1, threading.BrokenBarrierError)
+        and "peer rank" in str(err1)
+    )
 
 
 @pytest.mark.asyncio

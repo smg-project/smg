@@ -1615,10 +1615,27 @@ def _negotiate_tp_item_cache(rank, tp_size, tp_sync, *, sync_exc=None):
             and get_ws() == tp_size
         ):
             states = [None] * tp_size
-            all_gather_obj(
-                states,
-                (int(rank), bool(has_sync), bool(want_cache), local_exc is not None),
+            local_state = (int(rank), bool(has_sync), bool(want_cache), local_exc is not None)
+            get_backend = getattr(dist, "get_backend", None)
+            default_is_gloo = callable(get_backend) and get_backend() == "gloo"
+            new_group = getattr(dist, "new_group", None)
+            destroy_pg = getattr(dist, "destroy_process_group", None)
+            startup_group = (
+                new_group(backend="gloo") if (not default_is_gloo and callable(new_group)) else None
             )
+            try:
+                if startup_group is not None:
+                    all_gather_obj(states, local_state, group=startup_group)
+                else:
+                    all_gather_obj(states, local_state)
+            finally:
+                if startup_group is not None and callable(destroy_pg):
+                    try:
+                        destroy_pg(startup_group)
+                    except Exception:
+                        logger.debug(
+                            "Failed to destroy temporary TP startup Gloo group", exc_info=True
+                        )
             if any(isinstance(s, tuple) and len(s) == 4 and s[3] for s in states):
                 if local_exc is not None:
                     raise local_exc
@@ -1647,29 +1664,19 @@ def _negotiate_tp_item_cache(rank, tp_size, tp_sync, *, sync_exc=None):
                 return None, 0
             return tp_sync, budget_bytes
         if local_exc is not None:
-            if tp_sync is not None and rank == 0:
-                flag = torch.zeros(1, dtype=torch.uint8)
-                flag[0] = 2
-                dist.broadcast(flag, src=tp_sync[1], group=tp_sync[0])
             raise local_exc
-        if tp_sync is None:
-            if rank == 0:
-                logger.info(
-                    "Disabling managed per-item embedding cache for tp_size=%d: "
-                    "TP CPU sync group is unavailable",
-                    tp_size,
-                )
-            return None, 0
-        flag = torch.zeros(1, dtype=torch.uint8)
         if rank == 0:
-            flag[0] = 1 if want_cache else 0
-        dist.broadcast(flag, src=tp_sync[1], group=tp_sync[0])
-        agreed = int(flag[0].item())
-        if agreed == 2:
-            raise RuntimeError("TP item cache initialization failed on peer rank")
-        if agreed == 0:
-            return None, 0
-        return tp_sync, budget_bytes
+            reason = (
+                "TP CPU sync group is unavailable"
+                if tp_sync is None
+                else "distributed startup sync is unavailable"
+            )
+            logger.info(
+                "Disabling managed per-item embedding cache for tp_size=%d: %s",
+                tp_size,
+                reason,
+            )
+        return None, 0
     finally:
         sync_exc = None
         budget_exc = None
