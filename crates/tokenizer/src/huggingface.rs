@@ -993,12 +993,12 @@ impl EncoderCore {
     /// token for is text, joined with the plain text around it so that its
     /// pieces merge with their neighbours as the flat encode merged them.
     fn encode_segments(&self, segments: &[PromptSegment]) -> Result<Vec<u32>> {
-        let mut ids = Vec::with_capacity(segments.iter().map(|s| s.text.len() / 3 + 1).sum());
+        let mut ids = Vec::with_capacity(segments.iter().map(|s| s.text_ref().len() / 3 + 1).sum());
         let mut plain = String::new();
         for segment in segments {
             let control = segment
-                .allow_special
-                .then(|| self.token_to_id(&segment.text))
+                .allow_special()
+                .then(|| self.token_to_id(segment.text_ref()))
                 .flatten();
             match control {
                 Some(id) => {
@@ -1009,10 +1009,13 @@ impl EncoderCore {
                     ids.push(id);
                 }
                 None => {
-                    if segment.allow_special {
-                        debug!(token = %segment.text, "a control token the vocabulary lacks is encoded as text");
+                    if segment.allow_special() {
+                        debug!(
+                            token = %segment.text_ref(),
+                            "a control token the vocabulary lacks is encoded as text"
+                        );
                     }
-                    plain.push_str(&segment.text);
+                    plain.push_str(segment.text_ref());
                 }
             }
         }
@@ -4386,13 +4389,14 @@ impl HuggingFaceTokenizer {
             let mut segments = marks::segments(&marked)?;
             if is_marked_template {
                 if let Some((idx, bad)) = segments.iter().enumerate().find(|(_, s)| {
-                    s.allow_special
-                        && (self.core.token_to_id(&s.text).is_none()
-                            || (!self.core.is_added(&s.text) && !specials.contains(&s.text)))
+                    s.allow_special()
+                        && (self.core.token_to_id(s.text_ref()).is_none()
+                            || (!self.core.is_added(s.text_ref())
+                                && !specials.contains(s.text_ref())))
                 }) {
                     return Err(Error::msg(format!(
                         "marked control segment {idx} ({} bytes) does not match a control token",
-                        bad.text.len()
+                        bad.text_ref().len()
                     )));
                 }
             }
