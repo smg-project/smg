@@ -704,8 +704,8 @@ impl TokenSpeedHandshakes {
             {
                 warn!(
                     encoders = encoders.len(),
-                    "Encode rooms follow the encoders' connection order: their declared ranks are \
-                     not 0 to n-1, and an identity is not an engine index"
+                    "Encode rooms follow the order of the encoders' identities: their declared \
+                     ranks are not 0 to n-1, and an identity is not an engine index"
                 );
             }
             encoders
@@ -2239,7 +2239,7 @@ pub(crate) mod tests {
             assert_eq!(
                 encoders_of(vec![(a(), ranks[0]), (b(), ranks[1])], None),
                 [a(), b()],
-                "{ranks:?} are not the ranks of two encoders: the connection order"
+                "{ranks:?} are not the ranks of two encoders: the order of the identities"
             );
         }
     }
