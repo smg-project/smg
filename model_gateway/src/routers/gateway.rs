@@ -1034,11 +1034,29 @@ impl RouterTrait for Gateway {
             tenant_meta
         };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
+        let ingress = if lora_model.is_none() {
+            super::common::chat_resolution::IngressResolvedModel::for_model(tenant_meta, model_id)
+        } else {
+            None
+        };
+        if let Some(ingress) = ingress {
+            if ingress.direct_served && !self.worker_registry.contains_canonical_model(model_id) {
+                return route_error::model_not_found(model_id);
+            }
+            if let Some(canonical) = ingress.canonical.as_deref() {
+                if !self.worker_registry.contains_canonical_model(canonical) {
+                    return route_error::model_not_found(model_id);
+                }
+            }
+        }
+        let lookup_model = ingress
+            .and_then(|resolved| resolved.canonical.as_deref())
+            .unwrap_or(model_id);
         let route = "/v1/chat/completions";
-        let hb = |r| self.handback(Some(r), tenant_meta, model_id, route, body.stream);
+        let hb = |r| self.handback(Some(r), tenant_meta, lookup_model, route, body.stream);
         match self.select_router_for_adapter(
             scope,
-            model_id,
+            lookup_model,
             body.lora_path.as_deref(),
             lora_model.is_some(),
         ) {

@@ -2869,3 +2869,231 @@ fn chat_normalize_and_validate_single_pass_generic_and_field_parity() {
         );
     }
 }
+
+#[cfg(feature = "axum")]
+#[test]
+fn resolved_chat_extractor_applies_vendor_profiles_for_empty_aliased_and_shadowed_models() {
+    use std::sync::Arc;
+
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        response::Response,
+    };
+    use openai_protocol::{
+        chat::ChatMessage,
+        profile::ProviderProfile,
+        validated::{
+            extract_resolved_chat, parameter_rejection, ChatIngressResolver, ChatModelResolution,
+            ResolvedChatJson,
+        },
+    };
+
+    #[derive(Clone)]
+    struct StubResolver {
+        needs_lookup: bool,
+        sole_model: Option<String>,
+        canonical: Option<(String, String)>,
+        direct_served: Option<String>,
+    }
+
+    impl ChatIngressResolver for StubResolver {
+        fn needs_model_lookup(&self) -> bool {
+            self.needs_lookup
+        }
+
+        fn resolve_empty_model(&self, _omitted: bool) -> Result<String, Response> {
+            self.sole_model.clone().ok_or_else(|| {
+                parameter_rejection(
+                    "missing_required_parameter",
+                    "model",
+                    "model is required when multiple models are served",
+                )
+            })
+        }
+
+        fn resolve_model(&self, model: &str) -> ChatModelResolution {
+            if let Some((alias, target)) = &self.canonical {
+                if alias == model {
+                    return ChatModelResolution {
+                        canonical: Some(Arc::from(target.as_str())),
+                        direct_served: false,
+                    };
+                }
+            }
+            if self.direct_served.as_deref() == Some(model) {
+                return ChatModelResolution {
+                    canonical: None,
+                    direct_served: true,
+                };
+            }
+            ChatModelResolution::default()
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let run =
+        |resolver: StubResolver, body: Value| -> Result<ResolvedChatJson, (StatusCode, Value)> {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            rt.block_on(extract_resolved_chat(req, resolver))
+                .map_err(|resp| {
+                    let status = resp.status();
+                    let bytes = rt.block_on(to_bytes(resp.into_body(), usize::MAX)).unwrap();
+                    (status, serde_json::from_slice(&bytes).unwrap())
+                })
+        };
+
+    let kimi_tool = json!([{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]);
+
+    let kimi_sole = StubResolver {
+        needs_lookup: false,
+        sole_model: Some("moonshotai/Kimi-K3".to_string()),
+        canonical: None,
+        direct_served: Some("moonshotai/Kimi-K3".to_string()),
+    };
+    for body in [
+        json!({"model": "", "messages": [{"role": "system", "content": "", "tools": kimi_tool}, {"role": "user", "content": "hi"}]}),
+        json!({"model": "   ", "messages": [{"role": "system", "content": "", "tools": kimi_tool}, {"role": "user", "content": "hi"}]}),
+        json!({"messages": [{"role": "system", "content": "", "tools": kimi_tool}, {"role": "user", "content": "hi"}]}),
+    ] {
+        let ResolvedChatJson(req, _) = run(kimi_sole.clone(), body).expect("sole Kimi K3 accepts");
+        assert_eq!(req.model, "moonshotai/Kimi-K3");
+        assert_eq!(req.temperature, Some(1.0));
+        assert_eq!(req.top_p, Some(0.95));
+        assert!(matches!(
+            &req.messages[0],
+            ChatMessage::System { ext, .. } if ext.tools.is_some()
+        ));
+    }
+    let (status, err) = run(
+        kimi_sole,
+        json!({"model": "", "messages": [{"role": "user", "content": "hi"}], "top_p": 0.8}),
+    )
+    .err()
+    .expect("K3 rejects top_p 0.8");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "top_p_not_allowed");
+
+    let minimax_card = StubResolver {
+        needs_lookup: true,
+        sole_model: None,
+        canonical: Some(("card-alias/fast".to_string(), "MiniMax-M2".to_string())),
+        direct_served: None,
+    };
+    let ResolvedChatJson(req, res) = run(
+        minimax_card,
+        json!({
+            "model": "card-alias/fast",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "root", "content": "rules"}
+            ]
+        }),
+    )
+    .expect("card alias of MiniMax accepts root");
+    assert_eq!(res.canonical.as_deref(), Some("MiniMax-M2"));
+    assert!(matches!(&req.messages[0], ChatMessage::Root { .. }));
+
+    let flash_card = StubResolver {
+        needs_lookup: true,
+        sole_model: None,
+        canonical: Some((
+            "card-alias/flash-fast".to_string(),
+            "zai-org/GLM-5.3-Flash".to_string(),
+        )),
+        direct_served: None,
+    };
+    let ResolvedChatJson(req, _) = run(
+        flash_card,
+        json!({
+            "model": "card-alias/flash-fast",
+            "messages": [{"role": "user", "content": "hi"}],
+            "do_sample": false,
+            "reasoning_effort": "minimal"
+        }),
+    )
+    .expect("card alias of GLM-5.3-Flash accepts");
+    assert_eq!(req.temperature, Some(0.0));
+    assert_eq!(req.top_p, Some(1.0));
+    assert_eq!(req.top_k, Some(1));
+    assert_eq!(req.reasoning_effort.as_deref(), Some("low"));
+    assert!(ProviderProfile::Zai.supports_chat_tool_references_for(&req));
+
+    const SHADOWED_GPT: &str = "shadowed-ingress/gpt-5.4";
+    const SHADOWED_K31: &str = "shadowed-ingress/kimi-k3.1";
+    ProviderProfile::register_model_aliases([
+        (SHADOWED_GPT, "deepseek-v4-pro"),
+        (SHADOWED_K31, "moonshotai/Kimi-K3"),
+    ]);
+    let shadowed_gpt = StubResolver {
+        needs_lookup: true,
+        sole_model: None,
+        canonical: None,
+        direct_served: Some(SHADOWED_GPT.to_string()),
+    };
+    let ResolvedChatJson(req, _) = run(
+        shadowed_gpt,
+        json!({
+            "model": SHADOWED_GPT,
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "ultra"
+        }),
+    )
+    .expect("directly served gpt-5.4 ignores DeepSeek alias");
+    assert_eq!(req.reasoning_effort.as_deref(), Some("ultra"));
+
+    let shadowed_k31 = StubResolver {
+        needs_lookup: true,
+        sole_model: None,
+        canonical: None,
+        direct_served: Some(SHADOWED_K31.to_string()),
+    };
+    let ResolvedChatJson(_, _) = run(
+        shadowed_k31,
+        json!({
+            "model": SHADOWED_K31,
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "effort": "medium"}
+        }),
+    )
+    .expect("directly served K3.1 accepts medium despite shadowed K3 alias");
+
+    let multi = StubResolver {
+        needs_lookup: false,
+        sole_model: None,
+        canonical: None,
+        direct_served: None,
+    };
+    let (status, err) = run(
+        multi.clone(),
+        json!({"messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .err()
+    .expect("multiple models refuse omitted model");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "missing_required_parameter");
+    assert_eq!(err["error"]["param"], "model");
+
+    let (status, err) = run(multi.clone(), json!({}))
+        .err()
+        .expect("empty object still reports missing messages first");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "missing_required_parameter");
+    assert_eq!(err["error"]["param"], "messages");
+
+    let (status, err) = run(
+        multi,
+        json!({"model": null, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .err()
+    .expect("null model is invalid_type");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_type");
+    assert_eq!(err["error"]["param"], "model");
+}

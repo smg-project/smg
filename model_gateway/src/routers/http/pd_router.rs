@@ -3572,7 +3572,7 @@ impl RouterTrait for PDRouter {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let model = ResolvedModel::for_chat(&self.worker_registry, tenant_meta, model_id);
         if let Some(refusal) = Self::unsupported_pool(tenant_meta) {
             return self.early_chat_refusal(model.id(), body.stream, refusal);
         }

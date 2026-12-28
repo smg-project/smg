@@ -328,6 +328,60 @@ fn served_series(model: &str, family: fn(&str) -> bool, matches: fn(&str) -> boo
         .then_some(first)
 }
 
+/// Live model resolution supplied before Chat normalization and validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatProfileContext<'a> {
+    pub requested: &'a str,
+    pub canonical: Option<&'a str>,
+    pub direct_served: bool,
+}
+
+impl<'a> ChatProfileContext<'a> {
+    #[inline]
+    pub fn profile(self) -> ProviderProfile {
+        if self.canonical.is_some() {
+            ProviderProfile::for_resolved_model(self.requested, self.canonical)
+        } else if self.direct_served {
+            ProviderProfile::for_served_model(self.requested)
+        } else {
+            ProviderProfile::for_model(self.requested)
+        }
+    }
+
+    fn is_kimi_series(self, matches: fn(&str) -> bool) -> bool {
+        if self.canonical.is_some() {
+            return ProviderProfile::Kimi.is_resolved_series(
+                self.requested,
+                self.canonical,
+                matches,
+            );
+        }
+        if self.direct_served {
+            if kimi::is_k2_name(self.requested) && !kimi::is_k3_name(self.requested) {
+                return false;
+            }
+            return served_series(self.requested, kimi::is_k3_name, matches)
+                .unwrap_or_else(|| matches(self.requested));
+        }
+        served_under(self.requested, matches)
+    }
+
+    fn is_zai_series(self, matches: fn(&str) -> bool) -> bool {
+        if self.canonical.is_some() {
+            return ProviderProfile::Zai.is_resolved_series(
+                self.requested,
+                self.canonical,
+                matches,
+            );
+        }
+        if self.direct_served {
+            return served_series(self.requested, zai::is_versioned_glm_name, matches)
+                .unwrap_or_else(|| matches(self.requested));
+        }
+        served_under(self.requested, matches)
+    }
+}
+
 /// Provider dialect for a request, selected from the model id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderProfile {
@@ -399,6 +453,12 @@ impl ProviderProfile {
             | ProviderProfile::OpenAi
             | ProviderProfile::Generic => None,
         }
+    }
+
+    /// Whether any configured model aliases have been registered in this process.
+    #[inline]
+    pub fn has_registered_aliases() -> bool {
+        REGISTRY.get().is_some()
     }
 
     /// Select the profile for a model id.
@@ -586,7 +646,8 @@ impl ProviderProfile {
             .unwrap_or_else(|| Self::from_model_segments(requested) == self && matches(requested))
     }
 
-    fn for_served_model(model: &str) -> Self {
+    /// Select the profile for a model id served directly, ignoring any outbound alias of its name.
+    pub fn for_served_model(model: &str) -> Self {
         let Some(lock) = REGISTRY.get() else {
             return Self::from_model_segments(model);
         };
@@ -901,6 +962,69 @@ impl ProviderProfile {
             ProviderProfile::DeepSeek => normalize_deepseek_chat(req),
             ProviderProfile::Minimax => normalize_minimax_chat(req),
             ProviderProfile::Zai => normalize_zai_chat(req),
+        }
+    }
+
+    /// Like [`Self::normalize_chat`], using the gateway's live resolution of `req.model`.
+    pub fn normalize_chat_with_resolution(
+        self,
+        req: &mut ChatCompletionRequest,
+        canonical: Option<&str>,
+        direct_served: bool,
+    ) {
+        let ctx = ChatProfileContext {
+            requested: &req.model,
+            canonical,
+            direct_served,
+        };
+        match self {
+            ProviderProfile::Generic | ProviderProfile::OpenAi => {
+                strip_foreign_chat_extensions(req, self);
+            }
+            ProviderProfile::Kimi => {
+                let k3 = ctx.is_kimi_series(kimi::is_k3_name);
+                kimi::normalize_chat_with(req, k3);
+            }
+            ProviderProfile::DeepSeek => normalize_deepseek_chat(req),
+            ProviderProfile::Minimax => normalize_minimax_chat(req),
+            ProviderProfile::Zai => {
+                let flash = ctx.is_zai_series(zai::is_flash_name);
+                let forced_thinking = flash || ctx.is_zai_series(zai::is_forced_thinking_name);
+                let defaults = forced_thinking || ctx.is_zai_series(zai::uses_sampling_defaults);
+                zai::normalize_chat_with(
+                    req,
+                    flash,
+                    forced_thinking,
+                    defaults,
+                    canonical.is_some() || direct_served,
+                );
+                strip_foreign_chat_extensions(req, ProviderProfile::Zai);
+            }
+        }
+    }
+
+    /// Like [`Self::validate_chat`], using the gateway's live model resolution for version checks.
+    pub fn validate_chat_with_context(
+        self,
+        req: &ChatCompletionRequest,
+        ctx: ChatProfileContext<'_>,
+    ) -> Result<(), validator::ValidationError> {
+        match self {
+            ProviderProfile::Generic => reject_root(req),
+            ProviderProfile::Kimi => {
+                reject_root(req)?;
+                let k3 = ctx.is_kimi_series(kimi::is_k3_name);
+                kimi::validate_chat_with(req, k3, || ctx.is_kimi_series(kimi::is_k31_name))
+            }
+            ProviderProfile::Minimax => validate_minimax_chat(req),
+            ProviderProfile::Zai => {
+                reject_root(req)?;
+                let flash = ctx.is_zai_series(zai::is_flash_name);
+                let forced_thinking = flash || ctx.is_zai_series(zai::is_forced_thinking_name);
+                zai::validate_chat_with(req, flash, forced_thinking)
+            }
+            ProviderProfile::DeepSeek => validate_deepseek_chat(req),
+            ProviderProfile::OpenAi => validate_openai_chat(req),
         }
     }
 

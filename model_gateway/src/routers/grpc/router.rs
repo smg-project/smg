@@ -19,7 +19,7 @@ use openai_protocol::{
         CountMessageTokensRequest, CountMessageTokensResponse, CreateMessageRequest, Message,
         MessageDelta, MessageDeltaUsage, MessageStreamEvent, StopReason, ToolChoice, Usage,
     },
-    profile::ProviderProfile,
+    profile::{ChatProfileContext, ProviderProfile},
     responses::ResponsesRequest,
     transcription::{AudioFile, TranscriptionRequest},
     UNKNOWN_MODEL_ID,
@@ -59,6 +59,7 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
+            chat_resolution::IngressResolvedModel,
             json_response, lora, placement,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
@@ -279,7 +280,11 @@ impl GrpcRouter {
 
         debug!("Processing chat completion request for model: {}", model_id);
 
-        let canonical = self.worker_registry.resolve_model_alias(model_id);
+        let ingress = IngressResolvedModel::for_model(tenant_meta, model_id);
+        let (canonical, direct_served) = match ingress {
+            Some(resolved) => (resolved.canonical.clone(), resolved.direct_served),
+            None => (self.worker_registry.resolve_model_alias(model_id), false),
+        };
         let served = canonical.as_deref().unwrap_or(model_id);
         let target = canonical.as_deref().or_else(|| {
             body.lora_path.as_ref()?;
@@ -287,8 +292,17 @@ impl GrpcRouter {
                 .extension::<lora::NormalizedChatBase>()
                 .map(|_| served)
         });
-        let provider = ProviderProfile::for_resolved_model(model_id, target);
-        let validation = provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target);
+        let provider = ChatProfileContext {
+            requested: model_id,
+            canonical: target,
+            direct_served,
+        }
+        .profile();
+        let validation = if target.is_none() && direct_served {
+            Ok(())
+        } else {
+            provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target)
+        };
         let result = match validation {
             Ok(()) => self.check_scope_at_admission(tenant_meta, served, false),
             Err(err) => self

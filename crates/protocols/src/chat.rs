@@ -23,7 +23,7 @@ use super::{
 use crate::{
     builders::{ChatCompletionResponseBuilder, ChatCompletionStreamResponseBuilder},
     ext::kimi::{DeclaredTools, KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
-    profile::ProviderProfile,
+    profile::{ChatProfileContext, ProviderProfile},
     routing_marker::{
         fnv1a, fold_members, fold_sampled, push_marker, FNV_OFFSET, PART_DIGEST_BYTES,
         PART_MARKERS_A_REQUEST,
@@ -1940,9 +1940,14 @@ fn wire_default_chat_request() -> ChatCompletionRequest {
     wire_default_chat_request_with(Vec::new(), String::new(), other)
 }
 
-struct ChatCompletionRequestVisitor<'a>(&'a mut ChatCompletionRequest);
+struct ChatCompletionRequestVisitor<'a, const ALLOW_MISSING_MODEL: bool = false> {
+    req: &'a mut ChatCompletionRequest,
+    model_seen: Option<&'a mut bool>,
+}
 
-impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
+impl<'de, const ALLOW_MISSING_MODEL: bool> de::Visitor<'de>
+    for ChatCompletionRequestVisitor<'_, ALLOW_MISSING_MODEL>
+{
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -1952,9 +1957,15 @@ impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
     // Keep the map loop out of `deserialize`'s inlined wrapper so callers stay small.
     #[inline(never)]
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        const REQUIRED_MASK: u64 = ChatRequestField::Messages.bit() | ChatRequestField::Model.bit();
+        const MESSAGES_BIT: u64 = ChatRequestField::Messages.bit();
+        const MODEL_BIT: u64 = ChatRequestField::Model.bit();
+        let required_mask = if ALLOW_MISSING_MODEL {
+            MESSAGES_BIT
+        } else {
+            MESSAGES_BIT | MODEL_BIT
+        };
 
-        let req = self.0;
+        let req = self.req;
         let mut seen: u64 = 0;
         let mut unknown_key: Option<String> = None;
         while let Some(field) =
@@ -1990,7 +2001,10 @@ impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
                 }
             }
         }
-        if seen & REQUIRED_MASK != REQUIRED_MASK {
+        if let Some(model_seen) = self.model_seen {
+            *model_seen = seen & MODEL_BIT != 0;
+        }
+        if seen & required_mask != required_mask {
             return Err(missing_required_chat_field(seen));
         }
         Ok(())
@@ -2003,7 +2017,29 @@ impl ChatCompletionRequest {
         &mut self,
         deserializer: D,
     ) -> Result<(), D::Error> {
-        deserializer.deserialize_map(ChatCompletionRequestVisitor(self))
+        deserializer.deserialize_map(ChatCompletionRequestVisitor::<false> {
+            req: self,
+            model_seen: None,
+        })
+    }
+}
+
+#[cfg(feature = "axum")]
+struct ChatRequestOptionalModel {
+    req: ChatCompletionRequest,
+    model_seen: bool,
+}
+
+#[cfg(feature = "axum")]
+impl<'de> Deserialize<'de> for ChatRequestOptionalModel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut req = wire_default_chat_request();
+        let mut model_seen = false;
+        deserializer.deserialize_map(ChatCompletionRequestVisitor::<true> {
+            req: &mut req,
+            model_seen: Some(&mut model_seen),
+        })?;
+        Ok(Self { req, model_seen })
     }
 }
 
@@ -2136,17 +2172,194 @@ impl<'de> de::Visitor<'de> for ChatPollVisitor<'_> {
 #[cfg(feature = "axum")]
 #[cold]
 #[inline(never)]
+fn finish_chat_with_provider_result(
+    messages: Vec<ChatMessage>,
+    model: String,
+    provider: ProviderProfile,
+) -> Result<ChatCompletionRequest, axum::response::Response> {
+    let other = Map::new();
+    let mut req = wire_default_chat_request_with(messages, model, other);
+    match req.normalize_and_validate_with(provider) {
+        Ok(()) => Ok(req),
+        Err(err) => Err(crate::validated::validation_rejection(&err)),
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
 fn finish_chat_with_provider(
     messages: Vec<ChatMessage>,
     model: String,
     provider: ProviderProfile,
 ) -> ChatPoll {
-    let other = Map::new();
-    let mut req = wire_default_chat_request_with(messages, model, other);
-    match req.normalize_and_validate_with(provider) {
-        Ok(()) => std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))),
-        Err(err) => std::task::Poll::Ready(Err(crate::validated::validation_rejection(&err))),
+    std::task::Poll::Ready(
+        finish_chat_with_provider_result(messages, model, provider)
+            .map(crate::validated::ValidatedJson),
+    )
+}
+
+/// Gateway-resolved target for a chat request, chosen once before normalization and validation.
+#[cfg(feature = "axum")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatModelResolution {
+    pub canonical: Option<Arc<str>>,
+    pub direct_served: bool,
+}
+
+/// Resolves empty/omitted models and live model aliases before chat profile validation runs.
+#[cfg(feature = "axum")]
+pub trait ChatIngressResolver: Clone + Send + Sync + Unpin + 'static {
+    /// Returns `false` when no live or configured aliases exist, keeping non-empty models on the
+    /// zero-lookup hot path.
+    fn needs_model_lookup(&self) -> bool;
+
+    /// Supply the sole served model for an omitted or blank `model`, or return an error response.
+    fn resolve_empty_model(&self, omitted: bool) -> Result<String, axum::response::Response>;
+
+    /// Resolve a non-empty `model` against the live registry before normalization and validation.
+    fn resolve_model(&self, model: &str) -> ChatModelResolution;
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn model_is_blank(model: &str) -> bool {
+    model.as_bytes().first().is_none_or(|b| *b <= b' ') && model.trim().is_empty()
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn finish_chat_resolved<R: ChatIngressResolver>(
+    mut req: ChatCompletionRequest,
+    model_omitted: bool,
+    resolver: &R,
+) -> Result<(ChatCompletionRequest, ChatModelResolution), axum::response::Response> {
+    if model_omitted || model_is_blank(&req.model) {
+        req.model = resolver.resolve_empty_model(model_omitted)?;
     }
+    let resolution = resolver.resolve_model(&req.model);
+    req.normalize_and_validate_with_resolution(
+        resolution.canonical.as_deref(),
+        resolution.direct_served,
+    )
+    .map_err(|err| crate::validated::validation_rejection(&err))?;
+    Ok((req, resolution))
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+pub(crate) fn stock_resolved_chat<R: ChatIngressResolver>(
+    bytes: bytes::Bytes,
+    resolver: &R,
+) -> Result<(ChatCompletionRequest, ChatModelResolution), axum::response::Response> {
+    let parsed = axum::Json::<ChatRequestOptionalModel>::from_bytes(&bytes)
+        .map(|axum::Json(data)| data)
+        .map_err(crate::validated::json_rejection)?;
+    drop(bytes);
+    finish_chat_resolved(parsed.req, !parsed.model_seen, resolver)
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+pub(crate) fn typed_poll_chat_resolved<B: Into<bytes::Bytes>, R: ChatIngressResolver>(
+    bytes: B,
+    resolver: &R,
+) -> Result<(ChatCompletionRequest, ChatModelResolution), axum::response::Response> {
+    let bytes = bytes.into();
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let mut slot = ChatPollSlot {
+            messages: Vec::new(),
+            model: String::new(),
+            cold: std::task::Poll::Pending,
+        };
+        if fast_json::has_object_bounds(text) {
+            if let Some(hot_kind) = fast_json::parse(text, &mut slot, std::marker::PhantomData::<B>)
+            {
+                let needs_lookup = resolver.needs_model_lookup();
+                if hot_kind == fast_json::COLD {
+                    return match slot.cold {
+                        std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(mut req))) => {
+                            drop(bytes);
+                            if !needs_lookup && !model_is_blank(&req.model) {
+                                crate::validated::check(&mut req)?;
+                                Ok((req, ChatModelResolution::default()))
+                            } else {
+                                finish_chat_resolved(req, false, resolver)
+                            }
+                        }
+                        std::task::Poll::Ready(Err(err)) => {
+                            drop(bytes);
+                            Err(err)
+                        }
+                        std::task::Poll::Pending => stock_resolved_chat(bytes, resolver),
+                    };
+                }
+                drop(bytes);
+                let ChatPollSlot {
+                    mut messages,
+                    model,
+                    ..
+                } = slot;
+                if needs_lookup || model_is_blank(&model) {
+                    let req = wire_default_chat_request_with(messages, model, Map::new());
+                    return finish_chat_resolved(req, false, resolver);
+                }
+                let provider = ProviderProfile::for_model(&model);
+                #[cfg(debug_assertions)]
+                debug_assert!(
+                    hot_kind < fast_json::HOT_RICH
+                        || fast_json::fast_shape_ok(&messages, hot_kind == fast_json::HOT_PLAIN)
+                );
+                let fast_ok = match provider {
+                    ProviderProfile::Generic => {
+                        let root = hot_kind < fast_json::HOT_RICH
+                            && crate::profile::normalize_generic_chat_and_check_root_parts(
+                                &model,
+                                &mut messages,
+                            );
+                        !root && !messages.is_empty()
+                    }
+                    ProviderProfile::OpenAi if hot_kind == fast_json::HOT_PLAIN => {
+                        !messages.is_empty()
+                    }
+                    ProviderProfile::OpenAi => {
+                        if hot_kind < fast_json::HOT_RICH {
+                            crate::profile::strip_foreign_chat_extensions_parts(
+                                &model,
+                                &mut messages,
+                                ProviderProfile::OpenAi,
+                            );
+                        }
+                        !messages.is_empty()
+                            && !messages.iter().any(|m| {
+                                matches!(
+                                    m,
+                                    ChatMessage::Root { .. }
+                                        | ChatMessage::Tool { .. }
+                                        | ChatMessage::Assistant {
+                                            tool_calls: Some(_),
+                                            ..
+                                        }
+                                )
+                            })
+                    }
+                    _ => false,
+                };
+                if !fast_ok {
+                    return finish_chat_with_provider_result(messages, model, provider)
+                        .map(|req| (req, ChatModelResolution::default()));
+                }
+                let other = Map::new();
+                return Ok((
+                    wire_default_chat_request_with(messages, model, other),
+                    ChatModelResolution::default(),
+                ));
+            }
+        }
+    }
+    stock_resolved_chat(bytes, resolver)
 }
 
 #[cfg(feature = "axum")]
@@ -3328,6 +3541,15 @@ fn validate_chat_cross_parameters(
     req: &ChatCompletionRequest,
     provider: ProviderProfile,
 ) -> Result<(), validator::ValidationError> {
+    validate_chat_cross_parameters_with(req, provider, None)
+}
+
+#[inline]
+fn validate_chat_cross_parameters_with(
+    req: &ChatCompletionRequest,
+    provider: ProviderProfile,
+    ctx: Option<ChatProfileContext<'_>>,
+) -> Result<(), validator::ValidationError> {
     if req.top_logprobs.is_some() && !req.logprobs {
         return Err(invalid_at(
             "top_logprobs",
@@ -3430,7 +3652,10 @@ fn validate_chat_cross_parameters(
 
     // Both token limits at once are judged here: `output_token_cap` reads `max_completion_tokens`
     // first, as the serving engines do; only OpenAI's own contract refuses the pair.
-    provider.validate_chat(req)?;
+    match ctx {
+        Some(ctx) => provider.validate_chat_with_context(req, ctx)?,
+        None => provider.validate_chat(req)?,
+    }
 
     Ok(())
 }
@@ -4039,6 +4264,45 @@ impl ChatCompletionRequest {
             return self.collect_validation_errors(provider);
         }
         self.collect_validation_errors(provider())
+    }
+
+    /// Normalize and validate using the gateway's live resolution of `self.model`.
+    pub fn normalize_and_validate_with_resolution(
+        &mut self,
+        canonical: Option<&str>,
+        direct_served: bool,
+    ) -> Result<(), ValidationErrors> {
+        let provider = ChatProfileContext {
+            requested: &self.model,
+            canonical,
+            direct_served,
+        }
+        .profile();
+        #[expect(
+            deprecated,
+            reason = "checking deprecated functions and function_call fields"
+        )]
+        if self.functions.is_some() || self.function_call.is_some() {
+            self.migrate_deprecated_fields();
+        }
+        provider.normalize_chat_with_resolution(self, canonical, direct_served);
+        if let Some(tools) = &self.tools {
+            if self.tool_choice.is_none() {
+                self.fill_default_tool_choice(tools.is_empty());
+            }
+        }
+        let mut errors = None;
+        self.validate_fields(&mut errors);
+        if let Some(errors) = errors {
+            return Err(errors);
+        }
+        let ctx = ChatProfileContext {
+            requested: &self.model,
+            canonical,
+            direct_served,
+        };
+        validate_chat_cross_parameters_with(self, provider, Some(ctx))
+            .map_err(schema_validation_error)
     }
 
     /// Normalize and validate using one [`ProviderProfile::for_model`] lookup:

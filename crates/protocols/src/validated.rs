@@ -33,6 +33,8 @@ use serde_json::{json, map::Entry, Map, Value};
 use validator::{Validate, ValidationError, ValidationErrors, ValidationErrorsKind};
 
 #[cfg(feature = "axum")]
+pub use crate::chat::{ChatIngressResolver, ChatModelResolution};
+#[cfg(feature = "axum")]
 use crate::{common::FIELD_PARAM, strict_value::StrictValue};
 
 /// A JSON extractor that automatically validates and normalizes the request body
@@ -303,6 +305,17 @@ pub(crate) fn rejection(
         .extensions_mut()
         .insert(RejectionCode(code.to_string()));
     response
+}
+
+/// Format a 400 Bad Request rejection with `param` set, matching [`ValidatedJson`].
+#[cfg(feature = "axum")]
+pub fn parameter_rejection(code: &str, param: &str, message: impl Into<String>) -> Response {
+    rejection(
+        StatusCode::BAD_REQUEST,
+        code,
+        Some(param.to_owned()),
+        message.into(),
+    )
 }
 
 /// Format a validation error with the same 400 response shape as [`ValidatedJson`].
@@ -1046,7 +1059,7 @@ pub fn broken_gzip_message(mut error: &(dyn std::error::Error + 'static)) -> Opt
 }
 
 #[cfg(feature = "axum")]
-fn json_rejection(err: JsonRejection) -> Response {
+pub(crate) fn json_rejection(err: JsonRejection) -> Response {
     if let Some(message) = broken_gzip_message(&err) {
         return rejection(StatusCode::BAD_REQUEST, "json_parse_error", None, message);
     }
@@ -1577,6 +1590,456 @@ where
         } else {
             cold_non_plain_json::<T>(req)
         }
+    }
+}
+
+/// Extracts a [`crate::chat::ChatCompletionRequest`] after resolving empty models and live
+/// aliases against the gateway state so vendor profiles apply before normalization and validation.
+#[cfg(feature = "axum")]
+pub struct ResolvedChatJson(
+    pub crate::chat::ChatCompletionRequest,
+    pub ChatModelResolution,
+);
+
+#[cfg(feature = "axum")]
+type ResolvedChatOffloadFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResolvedChatJson, Response>> + Send>>;
+
+#[cfg(feature = "axum")]
+enum ResolvedChatExtra {
+    PendingOne(Bytes),
+    Stock,
+    Rejection(JsonRejection),
+    UnsupportedEncoding(String),
+    Offload(ResolvedChatOffloadFuture),
+    Cold(Box<ColdState>),
+}
+
+/// Future returned by [`extract_resolved_chat`].
+#[cfg(feature = "axum")]
+pub struct ResolvedChatFuture<R> {
+    body: Option<Body>,
+    resolver: R,
+    extra: Option<Box<ResolvedChatExtra>>,
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn cold_resolved_encoded<R: ChatIngressResolver>(
+    req: Request,
+    plain_json: bool,
+    resolver: R,
+) -> ResolvedChatFuture<R> {
+    match gunzipped(req) {
+        Ok(decoded) if plain_json => ResolvedChatFuture {
+            body: Some(axum::RequestExt::into_limited_body(decoded)),
+            resolver,
+            extra: None,
+        },
+        Ok(decoded) => cold_resolved_non_plain_json(decoded, resolver),
+        Err(message) => ResolvedChatFuture {
+            body: None,
+            resolver,
+            extra: Some(Box::new(ResolvedChatExtra::UnsupportedEncoding(message))),
+        },
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn cold_resolved_non_plain_json<R: ChatIngressResolver>(
+    req: Request,
+    resolver: R,
+) -> ResolvedChatFuture<R> {
+    let content_type = req.headers().get(CONTENT_TYPE).cloned();
+    match json_type_taken_sync(content_type.clone()) {
+        std::task::Poll::Ready(Ok(())) => ResolvedChatFuture {
+            body: Some(axum::RequestExt::into_limited_body(req)),
+            resolver,
+            extra: Some(Box::new(ResolvedChatExtra::Stock)),
+        },
+        std::task::Poll::Ready(Err(err)) => ResolvedChatFuture {
+            body: None,
+            resolver,
+            extra: Some(Box::new(ResolvedChatExtra::Rejection(err))),
+        },
+        std::task::Poll::Pending => ResolvedChatFuture {
+            body: None,
+            resolver,
+            extra: Some(Box::new(ResolvedChatExtra::Cold(Box::new(
+                ColdState::Probe {
+                    reader: read_body_bytes(axum::RequestExt::into_limited_body(req)),
+                    probe: Box::pin(json_type_taken(content_type)),
+                },
+            )))),
+        },
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+async fn read_resolved_on_pool<R: ChatIngressResolver>(
+    bytes: Bytes,
+    resolver: R,
+    stock_mode: bool,
+) -> Result<ResolvedChatJson, Response> {
+    let permit = parse_permits().acquire().await.ok();
+    let shared = bytes.clone();
+    let resolver_for_job = resolver.clone();
+    let span = tracing::Span::current();
+    let run = move |bytes: Bytes, resolver: &R| {
+        let parsed = if stock_mode {
+            crate::chat::stock_resolved_chat(bytes, resolver)
+        } else {
+            crate::chat::typed_poll_chat_resolved(bytes, resolver)
+        };
+        parsed.map(|(req, res)| ResolvedChatJson(req, res))
+    };
+    let job = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        let _permit = permit;
+        run(shared, &resolver_for_job)
+    });
+    match job.await {
+        Ok(answer) => answer,
+        Err(failed) => match failed.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => run(bytes, &resolver),
+        },
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn finish_resolved_bytes<R: ChatIngressResolver>(
+    this: &mut ResolvedChatFuture<R>,
+    bytes: Bytes,
+    stock_mode: bool,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<ResolvedChatJson, Response>> {
+    if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+        let mut fut: ResolvedChatOffloadFuture = Box::pin(read_resolved_on_pool(
+            bytes,
+            this.resolver.clone(),
+            stock_mode,
+        ));
+        return match std::future::Future::poll(fut.as_mut(), cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+            std::task::Poll::Pending => {
+                this.extra = Some(Box::new(ResolvedChatExtra::Offload(fut)));
+                std::task::Poll::Pending
+            }
+        };
+    }
+    let parsed = if stock_mode {
+        crate::chat::stock_resolved_chat(bytes, &this.resolver)
+    } else {
+        crate::chat::typed_poll_chat_resolved(bytes, &this.resolver)
+    };
+    std::task::Poll::Ready(parsed.map(|(req, res)| ResolvedChatJson(req, res)))
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn park_resolved_multi<R>(
+    this: &mut ResolvedChatFuture<R>,
+    reader: ReadBodyBytes,
+    stock: bool,
+) -> std::task::Poll<Result<Bytes, Response>> {
+    this.extra = Some(Box::new(ResolvedChatExtra::Cold(Box::new(
+        ColdState::MultiFrame { reader, stock },
+    ))));
+    std::task::Poll::Pending
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn poll_resolved_body_err<R>(
+    this: &mut ResolvedChatFuture<R>,
+    err: axum::Error,
+    stock_mode: bool,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<Bytes, Response>> {
+    this.body = None;
+    let mut reader = ReadBodyBytes::empty();
+    match poll_rejection(&mut reader, err, cx) {
+        std::task::Poll::Pending => park_resolved_multi(this, reader, stock_mode),
+        std::task::Poll::Ready(Ok(bytes)) => std::task::Poll::Ready(Ok(bytes)),
+        std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(json_rejection(err))),
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn poll_resolved_multi_frame<R>(
+    this: &mut ResolvedChatFuture<R>,
+    frame: http_body::Frame<Bytes>,
+    stock_mode: bool,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<Bytes, Response>> {
+    let Some(mut body) = this.body.take() else {
+        return std::task::Poll::Ready(Ok(Bytes::new()));
+    };
+    let mut first = frame.into_data().ok().filter(|data| !data.is_empty());
+    let (mut second, mut third, mut fourth, mut rest) = (None, None, None, Vec::new());
+    let mut total = first.as_ref().map_or(0, Bytes::len);
+
+    loop {
+        match http_body::Body::poll_frame(std::pin::Pin::new(&mut body), cx) {
+            std::task::Poll::Pending => {
+                if !stock_mode && second.is_none() && rest.is_empty() {
+                    if let Some(first) = first {
+                        this.body = Some(body);
+                        this.extra = Some(Box::new(ResolvedChatExtra::PendingOne(first)));
+                        return std::task::Poll::Pending;
+                    }
+                }
+                if third.is_some() {
+                    flatten_pending(&mut second, &mut third, &mut fourth, &mut rest);
+                }
+                let state = match (first, second) {
+                    (Some(a), Some(b)) if rest.is_empty() => ReadState::Two(a, b),
+                    (first, _) => ReadState::More { first, rest, total },
+                };
+                return park_resolved_multi(
+                    this,
+                    ReadBodyBytes {
+                        body: Some(body),
+                        state,
+                    },
+                    stock_mode,
+                );
+            }
+            std::task::Poll::Ready(Some(Ok(next))) => {
+                let done = http_body::Body::is_end_stream(&body);
+                if let Some(data) = next.into_data().ok().filter(|d| !d.is_empty()) {
+                    total = total.saturating_add(data.len());
+                    if first.is_none() {
+                        first = Some(data);
+                    } else if second.is_none() {
+                        second = Some(data);
+                    } else if third.is_none() {
+                        third = Some(data);
+                    } else if fourth.is_none() {
+                        fourth = Some(data);
+                    } else {
+                        if rest.is_empty() {
+                            rest = Vec::with_capacity(4);
+                        }
+                        rest.push(data);
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                drop(body);
+                return poll_resolved_body_err(this, err, stock_mode, cx);
+            }
+            std::task::Poll::Ready(None) => {
+                if second.is_none() && rest.is_empty() {
+                    drop(body);
+                    return std::task::Poll::Ready(Ok(first.unwrap_or_default()));
+                }
+                break;
+            }
+        }
+    }
+
+    drop(body);
+    std::task::Poll::Ready(Ok(coalesce_chunks(
+        first, second, third, fourth, rest, total,
+    )))
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn poll_resolved_extra<R: ChatIngressResolver>(
+    this: &mut ResolvedChatFuture<R>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<ResolvedChatJson, Response>> {
+    let Some(extra) = this.extra.take() else {
+        return finish_resolved_bytes(this, Bytes::new(), true, cx);
+    };
+    match *extra {
+        ResolvedChatExtra::PendingOne(first) => {
+            match poll_resolved_multi_frame(this, http_body::Frame::data(first), false, cx) {
+                std::task::Poll::Pending => std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(bytes)) => finish_resolved_bytes(this, bytes, false, cx),
+                std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            }
+        }
+        ResolvedChatExtra::Stock => {
+            let Some(body) = this.body.as_mut() else {
+                return finish_resolved_bytes(this, Bytes::new(), true, cx);
+            };
+            let poll = match http_body::Body::poll_frame(std::pin::Pin::new(body), cx) {
+                std::task::Poll::Pending => {
+                    this.extra = Some(Box::new(ResolvedChatExtra::Stock));
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(Some(Ok(frame))) if http_body::Body::is_end_stream(body) => {
+                    this.body = None;
+                    std::task::Poll::Ready(Ok(frame.into_data().unwrap_or_default()))
+                }
+                std::task::Poll::Ready(Some(Ok(frame))) => {
+                    poll_resolved_multi_frame(this, frame, true, cx)
+                }
+                std::task::Poll::Ready(Some(Err(err))) => {
+                    poll_resolved_body_err(this, err, true, cx)
+                }
+                std::task::Poll::Ready(None) => {
+                    this.body = None;
+                    std::task::Poll::Ready(Ok(Bytes::new()))
+                }
+            };
+            match poll {
+                std::task::Poll::Pending => std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(bytes)) => finish_resolved_bytes(this, bytes, true, cx),
+                std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            }
+        }
+        ResolvedChatExtra::UnsupportedEncoding(message) => {
+            std::task::Poll::Ready(Err(with_accept_encoding_identity(rejection(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "json_parse_error",
+                None,
+                message,
+            ))))
+        }
+        ResolvedChatExtra::Rejection(err) => std::task::Poll::Ready(Err(json_rejection(err))),
+        ResolvedChatExtra::Offload(mut fut) => match std::future::Future::poll(fut.as_mut(), cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+            std::task::Poll::Pending => {
+                this.extra = Some(Box::new(ResolvedChatExtra::Offload(fut)));
+                std::task::Poll::Pending
+            }
+        },
+        ResolvedChatExtra::Cold(mut boxed) => match &mut *boxed {
+            ColdState::MultiFrame { reader, stock } => {
+                match std::future::Future::poll(std::pin::Pin::new(reader), cx) {
+                    std::task::Poll::Pending => {
+                        this.extra = Some(Box::new(ResolvedChatExtra::Cold(boxed)));
+                        std::task::Poll::Pending
+                    }
+                    std::task::Poll::Ready(Ok(bytes)) => {
+                        let stock_mode = *stock;
+                        drop(boxed);
+                        finish_resolved_bytes(this, bytes, stock_mode, cx)
+                    }
+                    std::task::Poll::Ready(Err(err)) => {
+                        std::task::Poll::Ready(Err(json_rejection(err)))
+                    }
+                }
+            }
+            ColdState::Probe { probe, .. } => match std::future::Future::poll(probe.as_mut(), cx) {
+                std::task::Poll::Pending => {
+                    this.extra = Some(Box::new(ResolvedChatExtra::Cold(boxed)));
+                    std::task::Poll::Pending
+                }
+                std::task::Poll::Ready(Err(err)) => {
+                    std::task::Poll::Ready(Err(json_rejection(err)))
+                }
+                std::task::Poll::Ready(Ok(())) => {
+                    let ColdState::Probe { mut reader, .. } = *boxed else {
+                        return finish_resolved_bytes(this, Bytes::new(), true, cx);
+                    };
+                    match std::future::Future::poll(std::pin::Pin::new(&mut reader), cx) {
+                        std::task::Poll::Pending => {
+                            let _ = park_resolved_multi(this, reader, true);
+                            std::task::Poll::Pending
+                        }
+                        std::task::Poll::Ready(Ok(bytes)) => {
+                            finish_resolved_bytes(this, bytes, true, cx)
+                        }
+                        std::task::Poll::Ready(Err(err)) => {
+                            std::task::Poll::Ready(Err(json_rejection(err)))
+                        }
+                    }
+                }
+            },
+        },
+    }
+}
+
+#[cfg(feature = "axum")]
+impl<R: ChatIngressResolver> std::future::Future for ResolvedChatFuture<R> {
+    type Output = Result<ResolvedChatJson, Response>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.extra.is_some() {
+            return poll_resolved_extra(this, cx);
+        }
+        let Some(body) = this.body.as_mut() else {
+            return finish_resolved_bytes(this, Bytes::new(), true, cx);
+        };
+        let bytes = match http_body::Body::poll_frame(std::pin::Pin::new(body), cx) {
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if http_body::Body::is_end_stream(body) {
+                    this.body = None;
+                    frame.into_data().unwrap_or_default()
+                } else {
+                    match poll_resolved_multi_frame(this, frame, false, cx) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(Ok(bytes)) => bytes,
+                        std::task::Poll::Ready(Err(err)) => {
+                            return std::task::Poll::Ready(Err(err));
+                        }
+                    }
+                }
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                match poll_resolved_body_err(this, err, false, cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(Ok(bytes)) => bytes,
+                    std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+                }
+            }
+            std::task::Poll::Ready(None) => {
+                this.body = None;
+                Bytes::new()
+            }
+        };
+        if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+            return finish_resolved_bytes(this, bytes, false, cx);
+        }
+        std::task::Poll::Ready(
+            crate::chat::typed_poll_chat_resolved(bytes, &this.resolver)
+                .map(|(req, res)| ResolvedChatJson(req, res)),
+        )
+    }
+}
+
+/// Parse, resolve, normalize, and validate a chat completions request body using `resolver`.
+#[cfg(feature = "axum")]
+#[inline(always)]
+pub fn extract_resolved_chat<R: ChatIngressResolver>(
+    req: Request,
+    resolver: R,
+) -> ResolvedChatFuture<R> {
+    let check = json_header_check(req.headers());
+    if check.has_content_encoding && undecodable_content_encoding_present(&req).is_some() {
+        cold_resolved_encoded(req, check.plain_json, resolver)
+    } else if check.plain_json {
+        ResolvedChatFuture {
+            body: Some(axum::RequestExt::into_limited_body(req)),
+            resolver,
+            extra: None,
+        }
+    } else {
+        cold_resolved_non_plain_json(req, resolver)
     }
 }
 

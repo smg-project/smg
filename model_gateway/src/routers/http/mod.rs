@@ -14,15 +14,23 @@ pub(crate) mod usage;
 use std::sync::Arc;
 
 use axum::response::Response;
-use openai_protocol::{chat::ChatCompletionRequest, profile::ProviderProfile};
+use openai_protocol::{
+    chat::ChatCompletionRequest,
+    profile::{ChatProfileContext, ProviderProfile},
+};
 use serde_json::Value;
+use smg_external_router::tenant::TenantRequestMeta;
 
-use crate::routers::{common::snapshot::WorkerRegistry, error};
+use crate::routers::{
+    common::{chat_resolution::IngressResolvedModel, snapshot::WorkerRegistry},
+    error,
+};
 
 /// Validation, policy selection and the outbound body must use the same live resolution.
 struct ResolvedModel<'a> {
     requested: &'a str,
     canonical: Option<Arc<str>>,
+    direct_served: bool,
 }
 
 impl<'a> ResolvedModel<'a> {
@@ -30,7 +38,23 @@ impl<'a> ResolvedModel<'a> {
         Self {
             requested,
             canonical: registry.resolve_model_alias(requested),
+            direct_served: false,
         }
+    }
+
+    fn for_chat(
+        registry: &WorkerRegistry,
+        tenant_meta: &TenantRequestMeta,
+        requested: &'a str,
+    ) -> Self {
+        if let Some(ingress) = IngressResolvedModel::for_model(tenant_meta, requested) {
+            return Self {
+                requested,
+                canonical: ingress.canonical.clone(),
+                direct_served: ingress.direct_served,
+            };
+        }
+        Self::new(registry, requested)
     }
 
     fn id(&self) -> &str {
@@ -40,13 +64,16 @@ impl<'a> ResolvedModel<'a> {
     /// Keep the alias in the typed body for the stream wire. Serialization writes the worker id.
     fn prepare_chat(&self, body: &mut ChatCompletionRequest) -> Result<(), Response> {
         let canonical = self.canonical.as_deref();
-        let provider = if canonical.is_some() {
-            ProviderProfile::for_resolved_model(self.requested, canonical)
-        } else {
-            ProviderProfile::for_model(&body.model)
-        };
+        let provider = ChatProfileContext {
+            requested: self.requested,
+            canonical,
+            direct_served: self.direct_served,
+        }
+        .profile();
         // A registered K3.1 mapping may have been shadowed by a directly served K3 id.
-        if canonical.is_some() || (provider == ProviderProfile::Kimi && body.thinking.is_some()) {
+        if canonical.is_some()
+            || (!self.direct_served && provider == ProviderProfile::Kimi && body.thinking.is_some())
+        {
             provider
                 .prepare_resolved_chat(body, self.requested, canonical)
                 .map_err(|err| openai_protocol::validated::validation_error_response(&err))?;

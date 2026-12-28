@@ -155,6 +155,16 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
             uses_sampling_defaults,
         ],
     );
+    normalize_chat_with(req, flash, forced_thinking, defaults, false);
+}
+
+pub(super) fn normalize_chat_with(
+    req: &mut ChatCompletionRequest,
+    flash: bool,
+    forced_thinking: bool,
+    defaults: bool,
+    record_tool_references: bool,
+) {
     let sampling = (req.temperature, req.top_p, req.top_k);
     if (req.temperature.is_none() || req.top_p.is_none()) && (flash || defaults) {
         apply_sampling_defaults(req);
@@ -177,6 +187,9 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     project_clear_thinking(req);
     if !req.other.is_empty() {
         req.other.remove(TOOL_STREAM);
+    }
+    if record_tool_references {
+        req.profile_rewrites.get_or_insert_default().tool_references = Some(flash);
     }
 }
 
@@ -203,6 +216,14 @@ pub(super) fn map_glm53_efforts(req: &mut ChatCompletionRequest) {
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     let [flash, forced_thinking] =
         super::served_under_each(&req.model, [is_flash_name, is_forced_thinking_name]);
+    validate_chat_with(req, flash, forced_thinking)
+}
+
+pub(super) fn validate_chat_with(
+    req: &ChatCompletionRequest,
+    flash: bool,
+    forced_thinking: bool,
+) -> Result<(), validator::ValidationError> {
     if flash {
         validate_flash_sampling(req)?;
     }

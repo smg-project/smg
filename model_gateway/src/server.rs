@@ -38,7 +38,10 @@ use openai_protocol::{
     responses::ResponsesRequest,
     systemone::SystemOneRequest,
     tokenize::{AddTokenizerRequest, DetokenizeRequest, TokenizeRequest},
-    validated::{ValidatedJson, ValidatedPath, ValidatedQuery, ValueBody},
+    validated::{
+        extract_resolved_chat, ChatModelResolution, ResolvedChatFuture, ResolvedChatJson,
+        ValidatedJson, ValidatedPath, ValidatedQuery, ValueBody,
+    },
     worker::{
         ListWorkersQuery, StartProfileRequest, StopProfileRequest, WorkerErrorResponse,
         WorkerListFormat, WorkerSpec, WorkerUpdateRequest,
@@ -114,7 +117,12 @@ use crate::{
         runtime_metrics,
     },
     routers::{
-        common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
+        common::{
+            chat_resolution::{GatewayChatResolver, IngressResolvedModel},
+            placement,
+            realtime::ws::RealtimeQueryParams,
+            worker_selection::WorkerSelector,
+        },
         error as route_error,
         gateway::Gateway,
         grpc::common::responses::spawn_unstored_sweeper,
@@ -249,14 +257,54 @@ fn generate(
     }
 }
 
+struct GatewayChatJson(ChatCompletionRequest, ChatModelResolution);
+
+struct GatewayChatJsonFuture(ResolvedChatFuture<GatewayChatResolver>);
+
+impl Future for GatewayChatJsonFuture {
+    type Output = Result<GatewayChatJson, Response>;
+
+    #[inline(always)]
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        Pin::new(&mut self.get_mut().0).poll(cx).map(|res| {
+            res.map(|ResolvedChatJson(req, resolution)| GatewayChatJson(req, resolution))
+        })
+    }
+}
+
+impl axum::extract::FromRequest<Arc<AppState>> for GatewayChatJson {
+    type Rejection = Response;
+
+    #[inline(always)]
+    fn from_request(
+        req: Request,
+        state: &Arc<AppState>,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        let resolver = GatewayChatResolver::from_request(&state.context, req.extensions());
+        GatewayChatJsonFuture(extract_resolved_chat(req, resolver))
+    }
+}
+
 fn v1_chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(tenant_meta): Extension<middleware::TenantRequestMeta>,
     cancel: middleware::scheduler::PreemptionGuard,
-    ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
+    GatewayChatJson(body, resolution): GatewayChatJson,
 ) -> impl Future<Output = Response> {
     let model = body.model.clone();
+    let tenant_meta = if resolution.canonical.is_some() || resolution.direct_served {
+        tenant_meta.with_extension(IngressResolvedModel {
+            requested: model.clone(),
+            canonical: resolution.canonical,
+            direct_served: resolution.direct_served,
+        })
+    } else {
+        tenant_meta
+    };
     // The `Arc` is made before the future: the router layers move its pointer, not the 1 KiB
     // request, and an async fn would keep the request twice in the boxed future.
     let body = Arc::new(body);

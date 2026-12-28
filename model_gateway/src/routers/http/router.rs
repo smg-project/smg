@@ -671,6 +671,7 @@ impl Router {
         let ResolvedModel {
             requested: model_id,
             canonical: canonical_model,
+            direct_served: _,
         } = model;
         let estimate = tenant_rate_limit::estimate(
             self.rate_limit_manager.as_deref(),
@@ -3792,7 +3793,7 @@ impl RouterTrait for Router {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let model = ResolvedModel::for_chat(&self.worker_registry, tenant_meta, model_id);
         let mut body = Arc::unwrap_or_clone(body);
         if let Err(validation) = model.prepare_chat(&mut body) {
             // A valid buffered request must reach carried_handback, even if its pool emptied.

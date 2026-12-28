@@ -8789,3 +8789,43 @@ fn apply_if_revision_none_preserves_and_same_status_cancels_deferred_ready_promo
         "returning Some of the current status from apply_if_revision must cancel deferred Ready promotion"
     );
 }
+
+#[test]
+fn has_indexed_aliases_tracks_card_alias_registration_shadowing_and_removal() {
+    let reg = WorkerRegistry::new();
+    assert!(!reg.has_indexed_aliases());
+
+    let aliased = Arc::new(
+        BasicWorkerBuilder::new("http://alias-count-a:8080")
+            .model(ModelCard::new("model-a").with_alias("fast"))
+            .build(),
+    );
+    let id_a = reg.register(aliased).expect("register aliased worker");
+    assert!(reg.has_indexed_aliases());
+
+    let shadow = Arc::new(
+        BasicWorkerBuilder::new("http://alias-count-shadow:8080")
+            .model(ModelCard::new("fast"))
+            .build(),
+    );
+    let id_shadow = reg.register(shadow).expect("register shadowing worker");
+    assert!(!reg.has_indexed_aliases());
+
+    reg.remove(&id_shadow);
+    assert!(!reg.has_indexed_aliases());
+
+    let aliased_b = Arc::new(
+        BasicWorkerBuilder::new("http://alias-count-b:8080")
+            .model(ModelCard::new("model-b").with_alias("quick"))
+            .build(),
+    );
+    let id_b = reg
+        .register(aliased_b)
+        .expect("register second aliased worker");
+    assert!(reg.has_indexed_aliases());
+
+    reg.remove(&id_a);
+    assert!(reg.has_indexed_aliases());
+    reg.remove(&id_b);
+    assert!(!reg.has_indexed_aliases());
+}

@@ -27,8 +27,12 @@ const TOP_P: f32 = 0.95;
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
+    normalize_chat_with(req, is_k3(&req.model));
+}
+
+pub(super) fn normalize_chat_with(req: &mut ChatCompletionRequest, k3: bool) {
     super::default_stream_usage(req);
-    if is_k3(&req.model) {
+    if k3 {
         apply_k3_defaults(req);
     }
 }
@@ -51,8 +55,18 @@ pub(super) fn validate_k3(
 }
 
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
-    if is_k3(&req.model) {
-        validate_k3(req, || super::served_under(&req.model, is_k31_name))?;
+    validate_chat_with(req, is_k3(&req.model), || {
+        super::served_under(&req.model, is_k31_name)
+    })
+}
+
+pub(super) fn validate_chat_with(
+    req: &ChatCompletionRequest,
+    k3: bool,
+    is_k31: impl FnOnce() -> bool,
+) -> Result<(), validator::ValidationError> {
+    if k3 {
+        validate_k3(req, is_k31)?;
     }
     validate_message_tools(req)
 }

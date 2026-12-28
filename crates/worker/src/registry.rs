@@ -753,6 +753,7 @@ pub struct WorkerRegistry<G> {
     worker_registered_models: WorkerRegisteredModels,
 
     indexed_models: AtomicUsize,
+    indexed_aliases: AtomicUsize,
     fleet_models: AtomicUsize,
     unpublished_body_edit: AtomicBool,
 
@@ -844,6 +845,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 capped_shards,
             ),
             indexed_models: AtomicUsize::new(0),
+            indexed_aliases: AtomicUsize::new(0),
             fleet_models: AtomicUsize::new(0),
             unpublished_body_edit: AtomicBool::new(false),
             atomic_gate: AtomicGate::default(),
@@ -1599,6 +1601,11 @@ impl<G: Generation> WorkerRegistry<G> {
     /// without locking the index.
     pub fn indexed_model_count(&self) -> usize {
         self.indexed_models.load(Ordering::Relaxed)
+    }
+
+    /// Whether any model alias is currently indexed, without locking the alias map.
+    pub fn has_indexed_aliases(&self) -> bool {
+        self.indexed_aliases.load(Ordering::Acquire) > 0
     }
 
     pub(crate) fn load_group_summary(&self, key: &WorkerGroupKey) -> WorkerGroupSummary {
@@ -3652,6 +3659,7 @@ impl<G: Generation> WorkerRegistry<G> {
                             self_hosted: false,
                             pinned: None,
                         });
+                        self.indexed_aliases.fetch_add(1, Ordering::Release);
                     }
                 }
             }
@@ -3683,6 +3691,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     self_hosted: false,
                     pinned: None,
                 });
+                self.indexed_aliases.fetch_add(1, Ordering::Release);
             }
         }
         for alias in pinned_aliases {
@@ -3737,6 +3746,7 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         if is_live(alias) {
             entry.remove();
+            self.indexed_aliases.fetch_sub(1, Ordering::Release);
             return AliasFlush::Done;
         }
         match update
@@ -3783,6 +3793,7 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             None => {
                 entry.remove();
+                self.indexed_aliases.fetch_sub(1, Ordering::Release);
                 AliasFlush::Done
             }
         }
@@ -4149,8 +4160,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 );
                 if update.staging_indexes() {
                     update.pending_aliases.insert(alias);
-                } else {
-                    self.model_alias_index.remove(&alias);
+                } else if self.model_alias_index.remove(&alias).is_some() {
+                    self.indexed_aliases.fetch_sub(1, Ordering::Release);
                 }
                 continue;
             }
@@ -4220,6 +4231,7 @@ impl<G: Generation> WorkerRegistry<G> {
         if self.model_index.contains_key(alias) {
             if let Entry::Occupied(entry) = entry {
                 entry.remove();
+                self.indexed_aliases.fetch_sub(1, Ordering::Release);
             }
             return;
         }
@@ -4257,6 +4269,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     self_hosted,
                     pinned: None,
                 });
+                self.indexed_aliases.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -4270,9 +4283,10 @@ impl<G: Generation> WorkerRegistry<G> {
                 .get(model_id)
                 .map(|a| a.canonical_id.to_string())
         } else {
-            self.model_alias_index
-                .remove(model_id)
-                .map(|(_, a)| a.canonical_id.to_string())
+            self.model_alias_index.remove(model_id).map(|(_, a)| {
+                self.indexed_aliases.fetch_sub(1, Ordering::Release);
+                a.canonical_id.to_string()
+            })
         };
         for shadowed_canonical_id in active.map_or(dropped, |id| vec![id]) {
             tracing::warn!(
@@ -4334,6 +4348,7 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             None => {
                 entry.remove();
+                self.indexed_aliases.fetch_sub(1, Ordering::Release);
             }
         }
     }
