@@ -8475,9 +8475,8 @@ impl Engine {
 
     /// Whether any profile reachable for `(model, phase)` is a catalog `round-robin` picker that
     /// applies `Healthy` filtering (and thus consumes `HardExclusions::stalled_digest`).
-    #[cfg(any(test, feature = "in-process", feature = "controller"))]
+    #[cfg(feature = "in-process")]
     pub(crate) fn needs_hard_retry_digest(&self, model: &str, phase: Phase) -> bool {
-        #[cfg(feature = "in-process")]
         if !self.turns_a_set {
             return false;
         }

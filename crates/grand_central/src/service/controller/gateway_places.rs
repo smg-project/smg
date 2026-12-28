@@ -86,6 +86,12 @@ fn project_places<'a>(
     }
 }
 
+/// Per-request accumulator capturing per-engine stalled digest contributions during projection.
+pub(crate) struct StalledTracker<'a> {
+    pub(crate) place_engines: &'a [u32],
+    pub(crate) by_engine: &'a mut FxHashMap<u32, MaskDigest>,
+}
+
 impl GatewayPlaces {
     #[cfg(test)]
     pub(crate) fn taken<'a>(
@@ -94,7 +100,7 @@ impl GatewayPlaces {
         asking: Asking,
         vetoes: impl Iterator<Item = StandingVeto>,
     ) -> Taken<'a> {
-        self.taken_digest(reach, asking, vetoes, false).0
+        self.taken_digest(reach, asking, vetoes, None).0
     }
 
     pub(crate) fn taken_digest<'a>(
@@ -102,10 +108,15 @@ impl GatewayPlaces {
         reach: &'a ListReach,
         asking: Asking,
         vetoes: impl Iterator<Item = StandingVeto>,
-        track_digest: bool,
+        mut track: Option<StalledTracker<'_>>,
     ) -> (Taken<'a>, Option<MaskDigest>) {
         self.stalled.clear();
         self.held.clear();
+        if let Some(tracker) = &mut track {
+            if !tracker.by_engine.is_empty() {
+                tracker.by_engine.clear();
+            }
+        }
         let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
             Ok(places) => places,
             Err(early) => return (early, None),
@@ -118,8 +129,11 @@ impl GatewayPlaces {
                 return;
             }
             self.stalled.push(place);
-            if track_digest {
+            if let Some(tracker) = &mut track {
                 digest.add(place);
+                if let Some(&engine) = tracker.place_engines.get(place as usize) {
+                    tracker.by_engine.entry(engine).or_default().add(place);
+                }
             }
             if held {
                 self.held.push(place);
@@ -134,7 +148,7 @@ impl GatewayPlaces {
                 stalled: &self.stalled,
                 held: &self.held,
             }),
-            track_digest.then_some(digest),
+            track.is_some().then_some(digest),
         )
     }
 
@@ -149,7 +163,7 @@ impl GatewayPlaces {
         list: Listed<'_>,
         now: Instant,
     ) -> Taken<'a> {
-        self.taken_under_digest(joins, reach, asking, vetoes, list, now, false)
+        self.taken_under_digest(joins, reach, asking, vetoes, list, now, None)
             .0
     }
 
@@ -166,15 +180,15 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
-        track_digest: bool,
+        track: Option<StalledTracker<'_>>,
     ) -> (Taken<'a>, Option<MaskDigest>) {
         if vetoes.is_none() {
-            return self.taken_digest(reach, asking, std::iter::empty(), track_digest);
+            return self.taken_digest(reach, asking, std::iter::empty(), track);
         }
         if list.ids.is_empty() {
-            return self.taken_with_no_ids(reach, asking, track_digest);
+            return self.taken_with_no_ids(reach, asking, track);
         }
-        self.remembered(joins, reach, asking, vetoes, list, now, track_digest)
+        self.remembered(joins, reach, asking, vetoes, list, now, track)
     }
 
     /// Empty ids all read one address, which names no join: two lists would share a name and each
@@ -185,9 +199,9 @@ impl GatewayPlaces {
         &'a mut self,
         reach: &'a ListReach,
         asking: Asking,
-        track_digest: bool,
+        track: Option<StalledTracker<'_>>,
     ) -> (Taken<'a>, Option<MaskDigest>) {
-        self.taken_digest(reach, asking, std::iter::empty(), track_digest)
+        self.taken_digest(reach, asking, std::iter::empty(), track)
     }
 
     #[inline(never)]
@@ -203,10 +217,15 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
-        track_digest: bool,
+        mut track: Option<StalledTracker<'_>>,
     ) -> (Taken<'a>, Option<MaskDigest>) {
         self.stalled.clear();
         self.held.clear();
+        if let Some(tracker) = &mut track {
+            if !tracker.by_engine.is_empty() {
+                tracker.by_engine.clear();
+            }
+        }
         let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
             Ok(places) => places,
             Err(early) => return (early, None),
@@ -231,8 +250,11 @@ impl GatewayPlaces {
         let mut digest = MaskDigest::EMPTY;
         for StandingVeto { place, held } in kept.standing(now) {
             self.stalled.push(place);
-            if track_digest {
+            if let Some(tracker) = &mut track {
                 digest.add(place);
+                if let Some(&engine) = tracker.place_engines.get(place as usize) {
+                    tracker.by_engine.entry(engine).or_default().add(place);
+                }
             }
             if held {
                 self.held.push(place);
@@ -245,7 +267,7 @@ impl GatewayPlaces {
                 stalled: &self.stalled,
                 held: &self.held,
             }),
-            track_digest.then_some(digest),
+            track.is_some().then_some(digest),
         )
     }
 

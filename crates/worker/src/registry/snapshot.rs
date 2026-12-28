@@ -531,6 +531,13 @@ impl<'a> NativeRealtimeView<'a> {
         self.0.summary.as_deref()
     }
 
+    /// Borrowed `Arc` handle to the gated pool routing summary for bounded breaker probing.
+    #[inline]
+    #[must_use]
+    pub fn summary_arc(self) -> Option<&'a Arc<PoolRoutingSummary>> {
+        self.0.summary.as_ref()
+    }
+
     /// Indexed regular gRPC workers eligible for this view (O(1)).
     #[must_use]
     pub fn workers(self) -> &'a [Arc<dyn Worker>] {

@@ -1039,7 +1039,7 @@ impl<G> fmt::Debug for DecodeAsked<'_, G> {
 
 impl<G> Drop for DecodeAsked<'_, G> {
     fn drop(&mut self) {
-        if let (Some(DecodeAnswer::Picked(_)), Some((link, lease))) = (&self.answer, &self.over) {
+        if let (Some(DecodeAnswer::Picked(..)), Some((link, lease))) = (&self.answer, &self.over) {
             let released = Said::Released(Some(Side::Decode), ReleaseReason::Abandoned);
             link.queue_frame(wire::frame(*lease, Side::Decode, released));
         }

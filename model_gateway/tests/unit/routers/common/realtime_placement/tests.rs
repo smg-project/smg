@@ -2689,3 +2689,100 @@ async fn placer_wakes_when_open_breaker_expires_including_overloaded_spare() {
     assert_eq!(placed.worker.url(), B);
     assert!(start.elapsed() < Duration::from_secs(2));
 }
+
+#[tokio::test]
+async fn bounded_breaker_probes_skip_when_healthy_and_drain_excess_asynchronously() {
+    use smg_worker::{
+        health::circuit_breaker::CircuitBreakerConfig, runtime::MAX_SYNC_BREAKER_PROBES,
+    };
+
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    let (workers, _, placer) = make_placer();
+    let healthy = register(&workers, native_worker(A, 1));
+    let mut expired = Vec::new();
+    for i in 0..20 {
+        let w = register(
+            &workers,
+            native_worker(&format!("grpc://exp-{i}:50060"), 1).circuit_breaker_config(
+                CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    window_duration: Duration::from_secs(60),
+                },
+            ),
+        );
+        assert!(w.set_stall(Some(StallReason::Unreachable)));
+        w.record_circuit_breaker_outcome(false);
+        expired.push(w);
+    }
+    let snap = workers.get_routing_snapshot(MODEL);
+    let summary = snap
+        .routing()
+        .native_realtime_view(MODEL)
+        .and_then(NativeRealtimeView::summary_arc)
+        .expect("summary");
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &[],
+            &mut LocalExclusions::default(),
+            false,
+        ),
+        Ok(PoolAction::Proceed)
+    ));
+    let cleared = || {
+        expired
+            .iter()
+            .filter(|w| !w.runtime_state().expect("rt").is_published_breaker_open())
+            .count()
+    };
+    assert_eq!(
+        cleared(),
+        0,
+        "expired breakers must not be probed while a healthy listener has capacity"
+    );
+
+    let _held = placer
+        .tracker
+        .try_reserve_pending(healthy.as_ref(), 1)
+        .expect("occupy healthy");
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &[],
+            &mut LocalExclusions::default(),
+            false,
+        ),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    assert_eq!(
+        cleared(),
+        MAX_SYNC_BREAKER_PROBES,
+        "synchronous probe must stop at MAX_SYNC_BREAKER_PROBES"
+    );
+    assert!(summary.is_breaker_probe_in_progress());
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        if !summary.is_breaker_probe_in_progress()
+            && !summary
+                .try_snapshot()
+                .expect("snap")
+                .has_due_breaker_probe()
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        cleared(),
+        20,
+        "background drain must clear remaining due breakers"
+    );
+    assert!(!summary.is_breaker_probe_in_progress());
+}

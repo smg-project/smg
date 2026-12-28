@@ -54,6 +54,9 @@ impl List {
 
 #[test]
 fn stalled_digest_tracks_only_when_requested_and_matches_admitted_mask() {
+    use rustc_hash::FxHashMap;
+
+    use super::super::StalledTracker;
     use crate::engine::view::{Candidate, HardExclusions, MaskDigest, Phase};
 
     let (store, ids) = fleet(64);
@@ -67,10 +70,11 @@ fn stalled_digest_tracks_only_when_requested_and_matches_admitted_mask() {
         );
     }
     let world = store.snapshot();
+    let place_engines: Vec<u32> = (0..64_u32).map(|pos| pos / 4).collect();
     let fixed: Vec<Candidate> = (0..64_u32)
         .map(|pos| Candidate {
             position: pos,
-            engine: pos,
+            engine: place_engines[pos as usize],
             ..Candidate::default()
         })
         .collect();
@@ -84,12 +88,13 @@ fn stalled_digest_tracks_only_when_requested_and_matches_admitted_mask() {
         world.gateway_vetoes(ASKER),
         list.listed(),
         now,
-        false,
+        None,
     ) else {
         panic!("expected Held");
     };
     assert_eq!(none, None);
 
+    let mut by_engine = FxHashMap::default();
     let (Taken::Held(held), Some(cached)) = buffers.taken_under_digest(
         &mut table,
         &list.reach,
@@ -97,20 +102,50 @@ fn stalled_digest_tracks_only_when_requested_and_matches_admitted_mask() {
         world.gateway_vetoes(ASKER),
         list.listed(),
         now,
-        true,
+        Some(StalledTracker {
+            place_engines: &place_engines,
+            by_engine: &mut by_engine,
+        }),
     ) else {
         panic!("expected Held");
     };
     let expected = MaskDigest::from_admitted(&fixed, held.stalled, HardExclusions::default());
     assert_eq!(cached, expected);
+    let mut adjusted = cached;
+    for excluded_engine in [0_u32, 3] {
+        if let Some(&contrib) = by_engine.get(&excluded_engine) {
+            adjusted.sub_digest(contrib);
+        }
+    }
+    assert_eq!(
+        adjusted,
+        MaskDigest::from_admitted(
+            &fixed,
+            held.stalled,
+            HardExclusions {
+                places: &[],
+                engines: &[0, 3],
+                stalled_digest: None,
+                written_stalled: false,
+            },
+        )
+    );
 
+    let mut uncached_by_engine = FxHashMap::default();
     let standing = world.gateway_vetoes(ASKER).standing_among(&list.ids, now);
-    let (Taken::Held(_), Some(uncached)) =
-        buffers.taken_digest(&list.reach, plain(ASKER), standing, true)
-    else {
+    let (Taken::Held(_), Some(uncached)) = buffers.taken_digest(
+        &list.reach,
+        plain(ASKER),
+        standing,
+        Some(StalledTracker {
+            place_engines: &place_engines,
+            by_engine: &mut uncached_by_engine,
+        }),
+    ) else {
         panic!("expected Held");
     };
     assert_eq!(uncached, expected);
+    assert_eq!(uncached_by_engine, by_engine);
 
     let validate = |name: &str| {
         let mut doc = PolicySpec::preset(name).expect("preset");

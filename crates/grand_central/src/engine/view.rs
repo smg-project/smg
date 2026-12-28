@@ -1960,6 +1960,14 @@ impl MaskDigest {
 
     #[cfg(feature = "controller")]
     #[inline]
+    pub(crate) fn sub_digest(&mut self, other: Self) {
+        self.count = self.count.wrapping_sub(other.count);
+        self.xor ^= other.xor;
+        self.sum = self.sum.wrapping_sub(other.sum);
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
     pub(crate) const fn is_empty(self) -> bool {
         self.count == 0
     }

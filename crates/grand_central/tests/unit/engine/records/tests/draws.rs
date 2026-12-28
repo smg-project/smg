@@ -2010,6 +2010,44 @@ fn scoped_plugin_sees_fresh_excluded_row_on_consecutive_decision() {
         "excluded worker 0 must not be picked"
     );
 
+    // Narrowed `places` on a scoped hard-excluded retry must still refresh rows outside `places`.
+    for _ in 0..3 {
+        workers[0].increment_load();
+    }
+    let _ = decide(
+        &engine,
+        &pool,
+        &workers,
+        &live,
+        &mut facts,
+        &Constraints::default(),
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+    for _ in 0..3 {
+        workers[0].decrement_load();
+    }
+    let narrowed_cx = Constraints {
+        places: Some(&[1]),
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let narrowed_pick = decide(&engine, &pool, &workers, &live, &mut facts, &narrowed_cx);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "scoped plugin must not observe stale in_flight outside narrowed places"
+    );
+    assert_eq!(
+        narrowed_pick
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("t")
+            .position,
+        1
+    );
+
     // An unscoped model on the same engine stays on `write_admitted` and skips excluded rows.
     let mut unscoped = single();
     unscoped.model = "plain";

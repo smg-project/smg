@@ -13,12 +13,13 @@ use std::{
     time::Instant,
 };
 
+use rustc_hash::FxHashMap;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, UNKNOWN_MODEL_ID};
 
 use super::{
     decision_slots::{DecisionCall, Part},
     frame_request::{EntryRequest, FrameRequest},
-    gateway_places::{Asking, GatewayPlaces, Held, Joins, Listed, Taken},
+    gateway_places::{Asking, GatewayPlaces, Held, Joins, Listed, StalledTracker, Taken},
     wire::{spent_keys, Checked, FrameLists, ItemsPlaced, Lists},
 };
 use crate::{
@@ -99,6 +100,7 @@ struct PlacementBuffers {
     index_models: IndexModels,
     excluded_places: Vec<u32>,
     excluded_engines: Vec<u32>,
+    stalled_by_engine: FxHashMap<u32, MaskDigest>,
 }
 
 type Deciding<'w> = (Loaded<'w, 'w>, &'w AppliedSpec, Option<u32>, bool);
@@ -363,6 +365,7 @@ fn decide_at(
         index_models,
         excluded_places,
         excluded_engines,
+        stalled_by_engine,
         ..
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
@@ -380,9 +383,13 @@ fn decide_at(
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
-            let track_stalled = frame.native_realtime()
+            let track_stalled = (frame.native_realtime()
                 && (!frame.tried().is_empty() || !frame.tried_engines().is_empty())
-                && spec.engine().needs_hard_retry_digest(model, phase);
+                && spec.engine().needs_hard_retry_digest(model, phase))
+            .then(|| StalledTracker {
+                place_engines: records.place_engines(),
+                by_engine: stalled_by_engine,
+            });
             let (projected, stalled_total) =
                 taken_of_digest(places, joins, leaving, list, asking, vetoes, track_stalled);
             let decided = match projected {
@@ -398,6 +405,7 @@ fn decide_at(
                             records,
                             held.stalled,
                             stalled_total,
+                            stalled_by_engine,
                             frame.tried(),
                             frame.tried_engines(),
                             excluded_places,
@@ -750,7 +758,7 @@ fn taken_of<'a>(
         (reach, records),
         asking,
         (vetoes, of, now),
-        false,
+        None,
     )
     .0
 }
@@ -763,7 +771,7 @@ fn taken_of_digest<'a>(
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
-    track_stalled: bool,
+    track_stalled: Option<StalledTracker<'_>>,
 ) -> (Taken<'a>, Option<MaskDigest>) {
     debug_assert_eq!(reach.worker_count(), records.len(), "one list");
     let ids = records.by_id();
@@ -792,11 +800,16 @@ fn taken_of_digest<'a>(
 }
 
 #[cold]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves compact tried place/engine ids and subtracts pre-accumulated engine digests"
+)]
 #[inline(never)]
 fn resolve_native_exclusions<'a>(
     records: &PoolRecords,
     stalled: &[u32],
     stalled_total: Option<MaskDigest>,
+    stalled_by_engine: &FxHashMap<u32, MaskDigest>,
     tried: &[u64],
     tried_engines: &[u64],
     places: &'a mut Vec<u32>,
@@ -829,22 +842,15 @@ fn resolve_native_exclusions<'a>(
         if stalled.is_empty() {
             return MaskDigest::EMPTY;
         }
-        let single_rank = !records.has_ranks();
+        let place_engines = records.place_engines();
+        let single_rank = place_engines.is_empty();
         for &engine in engines.iter() {
             if single_rank {
                 if (engine as usize) < records.len() && stalled.binary_search(&engine).is_ok() {
                     digest.sub(engine);
                 }
-            } else if let Some(ranks) = records.engine_places(engine) {
-                if ranks.len() == records.len() {
-                    digest = MaskDigest::EMPTY;
-                    break;
-                }
-                for &place in ranks {
-                    if stalled.binary_search(&place).is_ok() {
-                        digest.sub(place);
-                    }
-                }
+            } else if let Some(&contrib) = stalled_by_engine.get(&engine) {
+                digest.sub_digest(contrib);
             }
         }
         if !digest.is_empty() {
@@ -854,10 +860,9 @@ fn resolve_native_exclusions<'a>(
                 } else if single_rank {
                     contains_sorted_u32(engines, place)
                 } else {
-                    records
-                        .fixed()
+                    place_engines
                         .get(place as usize)
-                        .is_some_and(|row| contains_sorted_u32(engines, row.engine))
+                        .is_some_and(|engine| contains_sorted_u32(engines, *engine))
                 };
                 if !by_engine && stalled.binary_search(&place).is_ok() {
                     digest.sub(place);
@@ -898,7 +903,7 @@ fn taken_of_members<'a>(
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
-    track_stalled: bool,
+    track_stalled: Option<StalledTracker<'_>>,
 ) -> (Taken<'a>, Option<MaskDigest>) {
     let member = |id| world.lists(id) || store.lists(id);
     let vetoes = vetoes.inspect(|veto| {

@@ -34,7 +34,8 @@ use smg_worker::{
         RoutingSnapshot,
     },
     runtime::{
-        AvailableAggregate, AvailableWaker, BreakerProbe, PoolRoutingSummary, PublishedRouting,
+        AvailableAggregate, AvailableWaker, BreakerProbe, BreakerProbeOutcome, PoolRoutingSummary,
+        PublishedRouting, MAX_SYNC_BREAKER_PROBES,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -2689,13 +2690,10 @@ impl GatewayRealtimePlacer {
             && filter
                 .operation
                 .is_none_or(|op| matches!(op, RealtimeOperation::Transcription));
-        if let Some(summary) = view.summary() {
-            let _ = summary.probe_due_breakers();
-        }
         let mut last_summary_snap = None;
         if fast_filter {
             if let (Some(summary), Some(index), Some(cap)) = (
-                view.summary(),
+                view.summary_arc(),
                 view.member_index(),
                 self.tracker.lookup_model_capacity(model_id, routing),
             ) {
@@ -2705,15 +2703,10 @@ impl GatewayRealtimePlacer {
                     let Some((snap, snap_seq)) = summary.try_snapshot_with_sequence() else {
                         continue;
                     };
-                    if snap.has_due_breaker_probe() && !probed_due {
-                        probed_due = true;
-                        if summary.probe_due_breakers() {
-                            continue;
-                        }
-                    }
                     last_summary_snap = Some(snap);
-                    let indeterminate =
-                        snap.has_untracked_indeterminate() || snap.has_due_breaker_probe();
+                    let untracked = snap.has_untracked_indeterminate();
+                    let due = snap.has_due_breaker_probe();
+                    let indeterminate = untracked || due;
                     let eligible_available = snap.count(PublishedRouting::Available);
                     let eligible_overloaded = snap.count(PublishedRouting::Overloaded);
                     let eligible_stalled = snap.stalled();
@@ -2722,6 +2715,24 @@ impl GatewayRealtimePlacer {
                     let allow_overloaded = allow_vetoed && may_be_overloaded;
                     let allow_stalled = allow_vetoed && eligible_stalled > 0;
                     if eligible_available == 0 && !allow_overloaded && !allow_stalled {
+                        if due && !probed_due {
+                            probed_due = true;
+                            match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
+                                BreakerProbeOutcome::Drained | BreakerProbeOutcome::NoneDue => {
+                                    continue 'retry;
+                                }
+                                BreakerProbeOutcome::InProgress if !untracked => {
+                                    if !summary.sequence_unchanged(snap_seq) {
+                                        continue 'retry;
+                                    }
+                                    return Ok(PoolAction::WaitForSlot);
+                                }
+                                _ => break,
+                            }
+                        }
+                        if !untracked && due && summary.is_breaker_probe_in_progress() {
+                            return Ok(PoolAction::WaitForSlot);
+                        }
                         if indeterminate {
                             break;
                         }
@@ -2839,6 +2850,24 @@ impl GatewayRealtimePlacer {
                     let has_vetoed_unexcluded = (allow_overloaded && over_unexcluded > 0)
                         || (allow_stalled && stalled_unexcluded > 0);
                     if avail_unexcluded == 0 && !has_vetoed_unexcluded {
+                        if due && !probed_due {
+                            probed_due = true;
+                            match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
+                                BreakerProbeOutcome::Drained | BreakerProbeOutcome::NoneDue => {
+                                    continue 'retry;
+                                }
+                                BreakerProbeOutcome::InProgress if !untracked => {
+                                    if !summary.sequence_unchanged(snap_seq) {
+                                        continue 'retry;
+                                    }
+                                    return Ok(PoolAction::WaitForSlot);
+                                }
+                                _ => break,
+                            }
+                        }
+                        if !untracked && due && summary.is_breaker_probe_in_progress() {
+                            return Ok(PoolAction::WaitForSlot);
+                        }
                         if indeterminate {
                             break;
                         }
@@ -3000,6 +3029,24 @@ impl GatewayRealtimePlacer {
                     if allow_stalled && stalled_unexcluded > stalled_unexcluded_full {
                         return Ok(PoolAction::Proceed);
                     }
+                    if due && !probed_due {
+                        probed_due = true;
+                        match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
+                            BreakerProbeOutcome::Drained | BreakerProbeOutcome::NoneDue => {
+                                continue 'retry;
+                            }
+                            BreakerProbeOutcome::InProgress if !untracked => {
+                                if !summary.sequence_unchanged(snap_seq) {
+                                    continue 'retry;
+                                }
+                                return Ok(PoolAction::WaitForSlot);
+                            }
+                            _ => break,
+                        }
+                    }
+                    if !untracked && due && summary.is_breaker_probe_in_progress() {
+                        return Ok(PoolAction::WaitForSlot);
+                    }
                     if indeterminate {
                         break;
                     }
@@ -3010,16 +3057,30 @@ impl GatewayRealtimePlacer {
         // Fallback only when a non-BasicWorker, untracked stale state, unprobeable breaker, custom
         // filter, or rapid churn occurs; skip `supports_dp_rank` revalidation when `fast_filter` matches.
         let allow_vetoed_slow = !after_miss && has_engine;
-        let Some(stats) = classify_native_pool_slow(
-            view,
-            model_id,
-            (!fast_filter).then_some(filter),
-            allow_vetoed_slow,
-            caller_excluded,
-            local,
-            &self.tracker,
-        ) else {
-            return Ok(PoolAction::Proceed);
+        let mut probed_slow_due = false;
+        let stats = loop {
+            let Some(stats) = classify_native_pool_slow(
+                view,
+                model_id,
+                (!fast_filter).then_some(filter),
+                allow_vetoed_slow,
+                caller_excluded,
+                local,
+                &self.tracker,
+            ) else {
+                return Ok(PoolAction::Proceed);
+            };
+            if !fast_filter && !probed_slow_due {
+                probed_slow_due = true;
+                if let Some(summary) = view.summary_arc() {
+                    if summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES)
+                        == BreakerProbeOutcome::Drained
+                    {
+                        continue;
+                    }
+                }
+            }
+            break stats;
         };
         let may_be_overloaded = stats.eligible_overloaded > 0
             || last_summary_snap
@@ -3032,6 +3093,12 @@ impl GatewayRealtimePlacer {
             return Err(self.missing_native_worker_error(requested_model, model_id, snapshot));
         }
         if stats.eligible_available == 0 && !has_vetoed {
+            if view
+                .summary()
+                .is_some_and(PoolRoutingSummary::is_breaker_probe_in_progress)
+            {
+                return Ok(PoolAction::WaitForSlot);
+            }
             return Err(self.unavailable_or_shed(
                 requested_model,
                 model_id,
@@ -3049,6 +3116,12 @@ impl GatewayRealtimePlacer {
         let has_vetoed_unexcluded = (allow_overloaded && stats.eligible_overloaded_unexcluded > 0)
             || (allow_stalled && stats.eligible_stalled_unexcluded > 0);
         if stats.eligible_available_unexcluded == 0 && !has_vetoed_unexcluded {
+            if view
+                .summary()
+                .is_some_and(PoolRoutingSummary::is_breaker_probe_in_progress)
+            {
+                return Ok(PoolAction::WaitForSlot);
+            }
             return Err(self.unavailable_or_shed(
                 requested_model,
                 model_id,
@@ -3216,6 +3289,9 @@ impl GatewayRealtimePlacer {
                 BreakerProbe::None => None,
                 BreakerProbe::In(wait) => TokioInstant::now()
                     .checked_add(wait)
+                    .filter(|&at| at < deadline),
+                _ if summary.is_breaker_probe_in_progress() => TokioInstant::now()
+                    .checked_add(Duration::from_millis(5))
                     .filter(|&at| at < deadline),
                 _ => return Ok(WaitOutcome::Woke),
             }

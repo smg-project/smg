@@ -749,6 +749,8 @@ pub struct PoolRecords {
     carrying: Box<[Cut]>,
     engine_rows: Box<[u32]>,
     engine_ends: Box<[u32]>,
+    #[cfg(feature = "controller")]
+    place_engines: Box<[u32]>,
     number: u32,
     generation: u64,
     signals: Arc<[SignalColumn]>,
@@ -843,6 +845,12 @@ impl PoolRecords {
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
         let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
+        #[cfg(feature = "controller")]
+        let place_engines: Box<[u32]> = if engine_rows.is_empty() {
+            Box::default()
+        } else {
+            fixed.iter().map(|row| row.engine).collect()
+        };
         let masks = spec.engine().label_masks();
         let carrying = if masks.is_empty() {
             Box::default()
@@ -884,6 +892,8 @@ impl PoolRecords {
             carrying,
             engine_rows,
             engine_ends,
+            #[cfg(feature = "controller")]
+            place_engines,
             number: number as u32,
             generation: spec.generation(),
             signals: if spec.needs().signal_cells {
@@ -1071,15 +1081,12 @@ impl PoolRecords {
         Some(self.fixed.get(place as usize)?.engine)
     }
 
-    /// Member row positions for `engine` in a multi-rank pool, or `None` when every worker is a
-    /// single-rank engine (where `engine` equals its sole row position).
+    /// Packed engine index per row in a multi-rank pool, or empty when every worker is single-rank
+    /// (where each row's engine index equals its row position).
     #[cfg(feature = "controller")]
     #[inline]
-    pub(crate) fn engine_places(&self, engine: u32) -> Option<&[u32]> {
-        if self.engine_rows.is_empty() {
-            return None;
-        }
-        Some(Engines::new(self.number, &self.engine_rows, &self.engine_ends).rows(engine as usize))
+    pub(crate) fn place_engines(&self) -> &[u32] {
+        &self.place_engines
     }
 
     /// The fixed half of each worker's record, by its place in the list, with every live field at
@@ -2602,14 +2609,12 @@ impl Buffers {
         phase: Phase,
         cx: &Constraints<'_>,
     ) -> (&mut [Candidate], PoolFacts<'f>, &mut Scratch) {
-        if !engine.reads_for(model, phase).1 {
+        if engine.reads_for(model, phase).1 {
+            self.write_whole(pool, workers, live)
+        } else {
             let (rows, facts) =
                 pool.write_admitted(workers, live, &mut self.whole, &mut self.stands, cx);
             (rows, facts, &mut self.scratch)
-        } else if let Some(places) = cx.places {
-            self.write_held(pool, workers, live, places)
-        } else {
-            self.write_whole(pool, workers, live)
         }
     }
 
