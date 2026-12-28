@@ -3,6 +3,7 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    hash::BuildHasher,
 };
 
 use kv_index::{
@@ -662,4 +663,157 @@ fn a_string_tree_multi_owner_split_allocates_only_the_cloned_tenant_map() {
     let after_merge = merge_local.get_used_size_per_tenant();
     assert_eq!(after_merge.len(), owners);
     assert!(after_merge["http://split-pin-1:8000"] > before_merge_owner);
+}
+
+#[test]
+fn a_repair_snapshot_allocates_one_holder_buffer_per_multi_owner_node() {
+    let owners = 1_024usize;
+    let prefix: Vec<u32> = (0..16).collect();
+    let hash = kv_index::hash_token_path(&prefix);
+    let tree = TokenTree::new();
+    for i in 0..owners {
+        tree.insert_tokens_with_hash(&prefix, &format!("http://repair-pin-{i}:8000"), hash);
+    }
+
+    let (_, ebh_large) = counted(|| {
+        let entry = tree.entry_by_hash(hash).expect("hashed entry");
+        assert_eq!(entry.1.len(), owners);
+    });
+    assert_eq!(
+        ebh_large, 1,
+        "1,024-owner entry_by_hash made {ebh_large} large allocs, expected 1 holder buffer"
+    );
+
+    let (_, iter_large) = counted(|| {
+        let entries: Vec<_> = tree.iter_entries().collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].1.len(), owners);
+    });
+    assert_eq!(
+        iter_large, 2,
+        "1,024-owner iter_entries (root + leaf) made {iter_large} large allocs, expected 2 (1/node)"
+    );
+
+    let stree = Tree::new();
+    for i in 0..owners {
+        stree.insert_text(
+            "shared-repair-prefix",
+            &format!("http://repair-pin-{i}:8000"),
+        );
+    }
+    let (_, str_iter_large) = counted(|| {
+        let entries: Vec<_> = stree.iter_entries().collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].1.len(), owners);
+    });
+    assert_eq!(
+        str_iter_large, 2,
+        "1,024-owner StringTree iter_entries made {str_iter_large} large allocs, expected 2 (1/node)"
+    );
+}
+
+#[test]
+fn a_sparse_node_tenants_table_shrinks_without_threshold_thrashing() {
+    let spread: Vec<String> = (0..64)
+        .map(|i| format!("http://hyst-pin-{i}:8000"))
+        .collect();
+    // Hashes that agree in the low 7 bits probe one run of slots in every table up to 128 buckets,
+    // so a removal inside the run leaves a tombstone.
+    let clustered: Vec<String> = (0..)
+        .map(|i| format!("http://hyst-cluster-{i}:8000"))
+        .filter(|name| rustc_hash::FxBuildHasher.hash_one(name) & 0x7f == 0)
+        .take(64)
+        .collect();
+    for names in [spread, clustered] {
+        assert_table_resizes_once_per_swing(&names);
+    }
+}
+
+fn assert_table_resizes_once_per_swing(names: &[String]) {
+    let prefix: Vec<u32> = (1000..1016).collect();
+    let keep: Vec<u32> = (2000..2016).collect();
+    let tids: Vec<std::sync::Arc<str>> = names
+        .iter()
+        .map(|name| std::sync::Arc::from(name.as_str()))
+        .collect();
+    let warm = TokenTree::new();
+    for name in names {
+        warm.insert_tokens(&keep, name);
+    }
+    drop(warm);
+
+    let measure_band = |init_peak: usize, low: usize, high: usize| -> (u64, u64, u64, u64) {
+        let tree = TokenTree::new();
+        for name in names {
+            tree.insert_tokens(&keep, name);
+        }
+        for name in &names[..init_peak] {
+            tree.insert_tokens(&prefix, name);
+            tree.insert_tokens(&keep, name);
+        }
+        for tid in &tids[low..init_peak] {
+            tree.evict_tenant(tid, 16);
+        }
+
+        let (base_ins, base_ins_large) = counted(|| {
+            tree.insert_tokens(&prefix, &names[low]);
+            tree.insert_tokens(&keep, &names[low]);
+        });
+        let (base_evict, base_evict_large) = counted(|| tree.evict_tenant(&tids[low], 16));
+        assert_eq!(
+            (base_ins, base_ins_large, base_evict_large),
+            (0, 0, 0),
+            "single {low}<->{} step made unexpected allocs",
+            low + 1
+        );
+
+        let (boundary_calls, boundary_large) = counted(|| {
+            for _ in 0..32 {
+                tree.insert_tokens(&prefix, &names[low]);
+                tree.insert_tokens(&keep, &names[low]);
+                tree.evict_tenant(&tids[low], 16);
+            }
+        });
+        assert_eq!(
+            (boundary_calls, boundary_large),
+            (32 * base_evict, 0),
+            "alternating {low}<->{} at shrink threshold made extra table allocs",
+            low + 1
+        );
+
+        let (grow_calls, grow_large) = counted(|| {
+            for name in &names[low..high] {
+                tree.insert_tokens(&prefix, name);
+                tree.insert_tokens(&keep, name);
+            }
+        });
+        let (evict_calls, evict_large) = counted(|| {
+            for tid in &tids[low..high] {
+                tree.evict_tenant(tid, 16);
+            }
+        });
+        let steps = (high - low) as u64;
+        let steady = steps * base_evict;
+        assert!(evict_calls >= steady, "evictions fell below steady state");
+        (grow_calls, evict_calls - steady, grow_large, evict_large)
+    };
+
+    // The smallest shrink band (6 -> 15 -> 6, cap 14 <-> 28, 18 steps) is the worst oscillation:
+    // the smallest table pays a grow and a shrink (2 allocs, both < 1 KiB) in the fewest steps
+    // (0.1111/step); 13 -> 29 -> 13 (32 steps) and 27 -> 57 -> 27 (60 steps) spread 2 over more.
+    assert_eq!(
+        measure_band(16, 6, 15),
+        (1, 1, 0, 0),
+        "6->15->6 swing must make exactly 1 grow (<1 KiB) + 1 shrink (<1 KiB) table alloc"
+    );
+    assert_eq!(
+        measure_band(30, 13, 29),
+        (1, 1, 1, 0),
+        "13->29->13 swing must make exactly 1 grow (>=1 KiB) + 1 shrink (<1 KiB) table alloc"
+    );
+    assert_eq!(
+        measure_band(58, 27, 57),
+        (1, 1, 1, 1),
+        "27->57->27 swing must make exactly 1 grow (>=1 KiB) + 1 shrink (>=1 KiB) table alloc"
+    );
 }

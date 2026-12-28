@@ -297,7 +297,7 @@ pub(crate) fn place_request<'a>(
 }
 
 /// The event seed must match worker block hashing.
-fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
+pub(crate) fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
     namespace.map_or(HashSeeds::PLAIN, |namespace| {
         let mut seeds = HashSeeds::PLAIN;
         seeds.event = namespace.event_seed();

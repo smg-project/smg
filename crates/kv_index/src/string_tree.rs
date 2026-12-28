@@ -2267,13 +2267,7 @@ fn snapshot_tenant_map(node: &NodeRef) -> TenantHashMap<u64> {
 }
 
 fn snapshot_tenants(node: &NodeRef) -> Vec<(TenantId, u64)> {
-    let mut tenants: Vec<(TenantId, u64)> = node
-        .tenant_last_access_time
-        .iter()
-        .map(|entry| (Arc::clone(entry.key()), *entry.value()))
-        .collect();
-    tenants.sort_by(|a, b| a.0.cmp(&b.0));
-    tenants
+    node.tenant_last_access_time.snapshot_sorted()
 }
 
 fn collect_sorted_children(node: &NodeRef) -> Vec<NodeRef> {
