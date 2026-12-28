@@ -215,7 +215,7 @@ Nor are `under`, the cases that read the entry, and `why`, written beside the ke
 | `of` | The send, by its `as` name. Required. |
 | `status` | One status for every answer, or a map of a status to a count: `{ 200: 5, 429: 3 }`. A status the map leaves out is carried by no answer. Required. |
 | `code` | The code in the body of every answer: `error.code`. |
-| `param` | The parameter in the body of every answer: `error.param`. |
+| `param` | The parameter in the body of every answer: `error.param`. Refused as `null`. |
 | `headers` | A header of every answer: its value in quotes, or a map of `present`, `min` and `max`. |
 | `worker` | How many of the answers each worker served, by the worker's name. |
 | `one_worker` | `true`: one worker served every answer. |
