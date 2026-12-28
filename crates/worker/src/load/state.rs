@@ -1490,8 +1490,8 @@ impl LoadSnapshot {
     }
 
     /// The placeholder overlap ranks of the scored report that stands at `slot` as `publication`. A
-    /// batch shares one number, so the two together name the report: a row of another snapshot or
-    /// of a replaced worker finds none.
+    /// batch shares one number, so the two together name the report: a row that holds any other
+    /// report finds none, and a row of another snapshot finds these where its report stands here.
     #[inline]
     pub fn overlap_ranks_at(&self, slot: NonZeroU32, publication: u64) -> Option<&[OverlapRank]> {
         let ranks = self.overlap_table().get(slot)?;
