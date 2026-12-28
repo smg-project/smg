@@ -134,7 +134,7 @@ fn a_worker_with_a_row_is_enrolled_under_the_rows_id_and_seeds_the_block_size() 
 }
 
 #[test]
-fn a_row_the_adapter_never_fed_begins_from_nothing() {
+fn every_opening_begins_its_row_from_nothing() {
     let f = Fixture::single(Some(BLOCK_SIZE));
     let stores = batch([
         Data::Stored(main_store(1, 0)),
@@ -167,17 +167,9 @@ fn a_row_the_adapter_never_fed_begins_from_nothing() {
     let (sink, row) = host
         .open(host.enroll(&worker, MODEL), &worker, MODEL)
         .expect("the row's feed");
-    assert_eq!(sink.cursor(row, 0).map(|cursor| cursor.applied), Some(9));
-    assert_eq!(f.tables.indexed_blocks(row, 0), 1);
-    assert_eq!(
-        sink.admit(
-            row,
-            0,
-            facts(10),
-            &batch([Data::Removed(group_removal(&[1], 2))])
-        ),
-        BatchOutcome::Applied
-    );
+    assert_eq!(sink.cursor(row, 0), None, "the first feed is still open");
+    assert_eq!(f.tables.indexed_blocks(row, 0), 0);
+    assert_eq!(sink.admit(row, 0, facts(1), &stores), BatchOutcome::Applied);
     assert_eq!(f.tables.indexed_blocks(row, 0), 1);
 }
 
@@ -410,7 +402,7 @@ fn a_last_removal_leaves_a_marked_row_to_the_removal_that_marked_it() {
     let row = f.row;
     let own = |sequence, hash| sink.admit(row, 0, facts(sequence), &wide(hash, 32));
     assert_eq!(own(1, 1), BatchOutcome::Applied);
-    let (state, _) = sink.applied(row, (row, 0)).expect("the row's state");
+    let state = sink.applied(row, (row, 0)).expect("the row's state");
     let marked = || mark_of(&sink, row)?.then_some(());
     let outcome = std::thread::scope(|scope| {
         let held = state.lock();
@@ -448,7 +440,7 @@ fn an_opening_waits_for_the_removal_that_marks_its_row() {
     let row = f.row;
     let own = |sequence, hash| sink.admit(row, 0, facts(sequence), &wide(hash, 32));
     assert_eq!(own(1, 1), BatchOutcome::Applied);
-    let (state, _) = sink.applied(row, (row, 0)).expect("the row's state");
+    let state = sink.applied(row, (row, 0)).expect("the row's state");
     let marked = || mark_of(&sink, row)?.then_some(());
     let (waited, woke, at_return) = std::thread::scope(|scope| {
         let held = state.lock();
@@ -508,6 +500,10 @@ fn an_opening_is_counted_in_the_hold_that_begins_its_row() {
     });
     assert!(held, "the opening held the rows' lock at its count");
     assert_eq!(begun, Ok(()));
+    assert_eq!(
+        sink.admit(row, 0, facts(2), &wide(2, 32)),
+        BatchOutcome::Applied
+    );
     sink.removed(row);
     assert_eq!(f.tables.indexed_blocks(row, 0), 1);
     let open = {

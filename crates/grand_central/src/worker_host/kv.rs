@@ -3,7 +3,7 @@
 //! holder must call nothing of the adapter.
 
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::HashMap,
     mem,
     ops::Deref,
     sync::{
@@ -70,8 +70,7 @@ pub struct Shared {
     /// held, nothing waits for another lock of the adapter, tables or holder, or writes a series.
     feeds: Mutex<FxHashMap<WorkerId, Arc<Feed>>>,
     feeds_view: ArcSwap<FxHashMap<WorkerId, Arc<Feed>>>,
-    /// Only rises, so a later feed's rows refuse a call behind its own feed's removal. A batch that
-    /// removal overtook may hold a private state instead (see `applied`), which no opening marks.
+    /// Only rises, so a later feed's rows refuse a call behind its own feed's removal.
     generations: AtomicU64,
     ranks: Option<Arc<dyn Ranks>>,
     tables: Arc<KvTables>,
@@ -191,11 +190,6 @@ struct Applied {
 impl Applied {
     fn release(state: &Mutex<Self>) {
         state.lock().released = true;
-    }
-
-    fn fed_by(state: &Mutex<Self>, generation: u64) {
-        let mut locked = state.lock();
-        locked.feed = locked.feed.max(generation);
     }
 }
 
@@ -420,11 +414,7 @@ impl KvAdapter {
         own + fed
     }
 
-    fn applied(
-        &self,
-        id: WorkerId,
-        (row, rank): (WorkerId, u16),
-    ) -> Option<(Arc<AppliedCell>, bool)> {
+    fn applied(&self, id: WorkerId, (row, rank): (WorkerId, u16)) -> Option<Arc<AppliedCell>> {
         let known = {
             let rows = self.rows.lock();
             if rows.written.get(&id).is_some_and(|own| own.stream != id) {
@@ -435,14 +425,21 @@ impl KvAdapter {
                 .map(|written| (written.stream == id).then(|| Arc::clone(&written.applied)))
         };
         match known {
-            Some(Some(applied)) => Some((applied, true)),
-            None if row == id => Some((Arc::default(), false)),
-            _ => self.take(id, (row, rank)).map(|applied| (applied, true)),
+            Some(Some(applied)) => Some(applied),
+            _ => self.take(id, (row, rank)),
         }
     }
 
     fn take(&self, stream: WorkerId, (row, rank): (WorkerId, u16)) -> Option<Arc<AppliedCell>> {
         let mut rows = self.rows.lock();
+        // Both asked in the hold that claims: since `applied` looked, a newer feed may have opened,
+        // and another stream may have claimed this one's own row.
+        let feed = self.feeds.lock().get(&stream).cloned();
+        let feed = feed.filter(|feed| self.stands(feed))?;
+        let own = rows.written.get(&stream);
+        if own.is_some_and(|own| own.stream != stream) {
+            return None;
+        }
         let before = rows.written.get(&row);
         if let Some(taken) = before.filter(|before| before.stream == stream) {
             return Some(Arc::clone(&taken.applied));
@@ -458,12 +455,9 @@ impl KvAdapter {
         // Hidden first (see `unpublish_row`), so no arrival reads a released entry mid-clear.
         self.unpublish_row(row);
         let applied = rows.claim(stream, row)?;
-        let feed = self.feeds.lock().get(&stream).cloned();
-        if let Some(feed) = feed {
-            applied.state.lock().feed = feed.generation;
-            if row != stream {
-                feed.has_other_ranks.store(true, Ordering::Release);
-            }
+        applied.state.lock().feed = feed.generation;
+        if row != stream {
+            feed.has_other_ranks.store(true, Ordering::Release);
         }
         self.tables.removed(row);
         // Published after the clear while still holding `rows`: a lock-free fast-path admission
@@ -587,17 +581,16 @@ impl KvAdapter {
                     self.opened_with_runtime(row, model, url, runtime.clone(), !fed.is_empty());
                 let written = [&row].into_iter().chain(fed);
                 let cells: Vec<_> = written
-                    .filter_map(|id| Some(Arc::clone(&rows.written.get(id)?.applied)))
+                    .filter_map(|&id| Some((id, Arc::clone(&rows.written.get(&id)?.applied))))
                     .collect();
                 (Vec::new(), Some(Ok((generation, cells))))
             });
             match begun {
                 Some(begun) => {
                     let (generation, cells) = begun?;
-                    // An older feed's call may hold a row and still clear the cursor the new feed
-                    // reads, so the opening waits for it, with `rows` let go for the other streams.
-                    for cell in &cells {
-                        Applied::fed_by(&cell.state, generation);
+                    // Waits out an older feed's call on a row; `rows` is free meanwhile.
+                    for (row, applied) in &cells {
+                        self.hand_over(*row, applied, generation);
                     }
                     return Ok(generation);
                 }
@@ -606,15 +599,14 @@ impl KvAdapter {
         }
     }
 
-    fn keep(&self, id: WorkerId, applied: Arc<AppliedCell>) {
-        let mut rows = self.rows.lock();
-        if let Entry::Vacant(slot) = rows.written.entry(id) {
-            slot.insert(Written {
-                applied,
-                stream: id,
-                leaving: false,
-            });
-            self.publish_written(&rows);
+    /// Begins a row from nothing for the feed that opened: resumed behind an older feed's batch, it
+    /// would miss all that came before. A newer feed's row, or a released one, stays.
+    fn hand_over(&self, row: WorkerId, applied: &AppliedCell, generation: u64) {
+        let mut locked = applied.state.lock();
+        if !locked.released && locked.feed < generation {
+            locked.feed = generation;
+            self.tables.removed(row);
+            applied.blocks.store(0, Ordering::Release);
         }
     }
 
@@ -712,11 +704,11 @@ impl KvAdapter {
         id: WorkerId,
         place: (WorkerId, u16),
         feed: &Arc<Feed>,
-        (applied, kept): (Arc<AppliedCell>, bool),
+        applied: Arc<AppliedCell>,
         facts: BatchFacts,
         batch: &KvEventBatch,
     ) -> BatchOutcome {
-        self.admit_under_ref(id, place, feed, (&applied, kept), facts, batch)
+        self.admit_under_ref(id, place, feed, &applied, facts, batch)
     }
 
     fn admit_under_ref(
@@ -724,7 +716,7 @@ impl KvAdapter {
         id: WorkerId,
         (row, rank): (WorkerId, u16),
         feed: &Arc<Feed>,
-        (applied, kept): (&Arc<AppliedCell>, bool),
+        applied: &AppliedCell,
         facts: BatchFacts,
         batch: &KvEventBatch,
     ) -> BatchOutcome {
@@ -790,9 +782,6 @@ impl KvAdapter {
         drop(locked);
         match outcome {
             BatchOutcome::Applied => {
-                if !kept {
-                    self.keep(id, Arc::clone(applied));
-                }
                 if let Some(reason) = note.resync {
                     Metrics::record_kv_event_resync(url, reason.as_str());
                     if let Some(runtime) = &feed.runtime {
@@ -893,21 +882,14 @@ impl KvEventSink for KvAdapter {
             if entry.stream == id
                 && (row == id || written.get(&id).is_some_and(|own| own.stream == id))
             {
-                return self.admit_under_ref(
-                    id,
-                    (row, rank),
-                    feed,
-                    (&entry.applied, true),
-                    facts,
-                    batch,
-                );
+                return self.admit_under_ref(id, (row, rank), feed, &entry.applied, facts, batch);
             }
         }
         drop(written);
-        let Some((applied, kept)) = self.applied(id, (row, rank)) else {
+        let Some(applied) = self.applied(id, (row, rank)) else {
             return BatchOutcome::Skipped;
         };
-        self.admit_under_ref(id, (row, rank), feed, (&applied, kept), facts, batch)
+        self.admit_under_ref(id, (row, rank), feed, &applied, facts, batch)
     }
 
     fn reconnected(&self, id: WorkerId) {
@@ -974,13 +956,13 @@ impl KvEventSink for KvAdapter {
     }
 
     fn cursor(&self, id: WorkerId, rank: u16) -> Option<KvCursor> {
-        // Refused at a newer feed's place, an older one would subscribe there again at once.
-        let feeds = self.feeds_view.load();
-        if feeds.get(&id).is_some_and(|feed| !self.stands(feed)) {
-            return None;
-        }
         let row = self.routed(id, rank)?;
-        self.tables.cursor(row, rank)
+        let read = self.tables.cursor(row, rank);
+        // Asked behind the read, since a newer feed is on record before it moves a cursor. At that
+        // one's place an older feed would be refused, and would ask again at once.
+        let feeds = self.feeds_view.load();
+        let newer = feeds.get(&id).is_some_and(|feed| !self.stands(feed));
+        read.filter(|_| !newer)
     }
 
     fn removed(&self, id: WorkerId) {
