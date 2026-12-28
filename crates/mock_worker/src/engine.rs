@@ -981,15 +981,9 @@ fn publish_to_global_l3_in(
     l3.write_pass(&keys, restored_tokens, p.global_l3_blocks);
 }
 
-fn publish_pass_l3(state: &SchedulerState, step: &mut Step, params: &EngineParams) {
-    if !(params.prefix_cache && params.global_l3_blocks > 0) {
-        return;
-    }
+fn finish_pass(state: &SchedulerState, step: &mut Step, params: &EngineParams) {
     publish_to_global_l3_in(params, &step.inserted, step.restored_tokens, state.l3);
-    // Fast path only: resumed entries sit at the front of `waiting`, so replacing the head check with `true` is unobservable.
-    if state.waiting.front().is_some_and(|w| w.resume.is_some()) {
-        step.snapshot.num_waiting_uncached_tokens = state.waiting_uncached_tokens(params);
-    }
+    step.snapshot.num_waiting_uncached_tokens = state.waiting_uncached_tokens(params);
 }
 
 fn apply_mirror(mirror: &mut KeyMap<u8>, cleared: bool, evicted: &[u64], inserted: &[(u64, u8)]) {
@@ -1794,7 +1788,7 @@ async fn run(
         // Publish every state of the pass (shared tier, cache mirror, records,
         // replay held across load publish) before releasing its KV batch and
         // delivering its events, so no woken or replaying reader sees older state.
-        publish_pass_l3(&state, &mut step, &params);
+        finish_pass(&state, &mut step, &params);
         if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
             let mut mirror = shared
                 .cache_mirror
@@ -2728,11 +2722,15 @@ impl SchedulerState {
     }
 
     fn snapshot(&self, p: &EngineParams) -> LoadSnapshot {
+        self.snapshot_with(p, self.waiting_uncached_tokens(p))
+    }
+
+    fn snapshot_with(&self, p: &EngineParams, num_waiting_uncached_tokens: i32) -> LoadSnapshot {
         let used = self.active_tokens(p);
         LoadSnapshot {
             num_running_reqs: self.running.len() as i32,
             num_waiting_reqs: self.waiting.len() as i32,
-            num_waiting_uncached_tokens: self.waiting_uncached_tokens(p),
+            num_waiting_uncached_tokens,
             num_used_tokens: used.min(i32::MAX as u64) as i32,
             max_total_num_tokens: p.kv_capacity_tokens.min(i32::MAX as u64) as i32,
             max_running_requests: p.max_running.min(i32::MAX as usize) as i32,
@@ -2763,6 +2761,7 @@ impl SchedulerState {
     #[cfg(test)]
     fn step(&mut self, p: &EngineParams) -> Step {
         let mut step = self.step_pass(p, Instant::now());
+        step.snapshot.num_waiting_uncached_tokens = self.waiting_uncached_tokens(p);
         if let Some(sample) = step.prefill_sample {
             let rate = self.record_prefill_sample(Instant::now() + step.duration, sample);
             step.snapshot.prefill_throughput = Some(rate);
@@ -3124,7 +3123,7 @@ impl SchedulerState {
             sends,
             batch,
             spans,
-            snapshot: self.snapshot(p),
+            snapshot: self.snapshot_with(p, 0),
             inserted,
             evicted,
             #[cfg(test)]
@@ -9823,7 +9822,7 @@ mod tests {
         st.enqueue(r2, &p);
         for _ in 0..2 {
             let mut step = st.step(&p);
-            publish_pass_l3(&st, &mut step, &p);
+            finish_pass(&st, &mut step, &p);
         }
         let peer_key = Engine::block_keys(&[2, 2], 2)[0];
         tier.lock()
@@ -9836,7 +9835,7 @@ mod tests {
             reset_step.snapshot.num_waiting_uncached_tokens, 2,
             "precondition: before L3 write peer block [2,2] still looks restorable"
         );
-        publish_pass_l3(&st, &mut reset_step, &p);
+        finish_pass(&st, &mut reset_step, &p);
         assert_eq!(
             st.waiting_uncached_tokens(&p),
             4,
@@ -9867,11 +9866,11 @@ mod tests {
         st.enqueue(r2, &p);
         for _ in 0..2 {
             let mut step = st.step(&p);
-            publish_pass_l3(&st, &mut step, &p);
+            finish_pass(&st, &mut step, &p);
         }
         st.reset();
         let mut s3 = st.step(&p);
-        publish_pass_l3(&st, &mut s3, &p);
+        finish_pass(&st, &mut s3, &p);
         assert_eq!(st.waiting.len(), 1);
         assert!(st.waiting[0].resume.is_some());
 
@@ -9884,7 +9883,13 @@ mod tests {
             assert_eq!(l3.stats().0, 2);
         }
 
-        let mut s4 = st.step(&p);
+        L3_PREFIX_SCANS.set(0);
+        let mut s4 = st.step_pass(&p, Instant::now());
+        let step_pass_scans = L3_PREFIX_SCANS.get();
+        assert_eq!(
+            step_pass_scans, 1,
+            "step_pass probes L3 only for admission check, not again for snapshot"
+        );
         assert_eq!(st.waiting.len(), 1);
         assert!(st.waiting[0].resume.is_some());
         assert!(
@@ -9892,13 +9897,58 @@ mod tests {
             "precondition: pass 4 inserts no blocks"
         );
         assert_eq!(
-            s4.snapshot.num_waiting_uncached_tokens, 4,
+            st.waiting_uncached_tokens(&p),
+            4,
             "precondition: before trim over-capacity L3 still holds [2;4]"
         );
-        publish_pass_l3(&st, &mut s4, &p);
+        L3_PREFIX_SCANS.set(0);
+        finish_pass(&st, &mut s4, &p);
+        assert_eq!(
+            L3_PREFIX_SCANS.get(),
+            1,
+            "finish_pass counts the requeued waiter once after the tier write"
+        );
         assert_eq!(
             s4.snapshot.num_waiting_uncached_tokens, 8,
-            "publish_pass_l3 trims tier and updates snapshot from 4 to 8 even with no inserts"
+            "finish_pass trims tier and updates snapshot from 4 to 8 even with no inserts"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l3_spawned_pass_publishes_waiting_uncached_tokens() {
+        let p = EngineParams {
+            block_size: 4,
+            global_l3_blocks: 1024,
+            max_running: 1,
+            timing: TimingModel::Linear {
+                prefill_tps: 100_000.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        };
+        let engine = Engine::spawn(p);
+        engine.pause();
+        let (r1, mut rx1) = req("l3-live-r1", (980_001..980_009).collect(), 20);
+        let (r2, _rx2) = req("l3-live-r2", (980_101..980_113).collect(), 1);
+        engine.submit(r1);
+        engine.submit(r2);
+        engine.restart_publisher().await;
+        engine.resume();
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx1.recv())
+            .await
+            .expect("first token")
+            .expect("stream open");
+        assert!(matches!(ev, GenEvent::Token { .. }));
+        engine.pause();
+        engine.restart_publisher().await;
+        let snap = engine.load();
+        assert_eq!(snap.num_running_reqs, 1);
+        assert_eq!(snap.num_waiting_reqs, 1);
+        assert_eq!(
+            snap.num_waiting_uncached_tokens, 12,
+            "live pass snapshot fills num_waiting_uncached_tokens through finish_pass"
         );
     }
 
