@@ -440,9 +440,9 @@ fn has_nested_movie_box(kind: [u8; 4], payload: &[u8], parent: ScanParent, depth
         b"mdia" => Some(ScanParent::Mdia),
         b"minf" => Some(ScanParent::Minf),
         b"stbl" => Some(ScanParent::Stbl),
-        b"udta" | b"dinf" | b"ilst" | b"sinf" | b"schi" | b"tref" | b"rmra" | b"rmda"
-        | b"gmhd" | b"strk" | b"clip" | b"matt" | b"tapt" | b"rinf" | b"iprp" | b"ipco"
-        | b"meco" | b"mfra" => Some(ScanParent::Other),
+        b"udta" | b"dinf" | b"ilst" | b"sinf" | b"schi" | b"tref" | b"rmra" | b"rmda" | b"gmhd"
+        | b"strk" | b"clip" | b"matt" | b"tapt" | b"rinf" | b"iprp" | b"ipco" | b"meco"
+        | b"mfra" => Some(ScanParent::Other),
         _ => None,
     };
     next_parent.is_some_and(|next| {
@@ -1840,23 +1840,28 @@ mod tests {
                 boxed(*b"minf", &boxed(*b"stbl", &stbl)),
             ]
             .concat();
-            let edts = boxed(*b"edts", &boxed(*b"elst", &edit_starting_at(elst_seg, elst_start)));
+            let edts = boxed(
+                *b"edts",
+                &boxed(*b"elst", &edit_starting_at(elst_seg, elst_start)),
+            );
             [
                 boxed(*b"mvhd", &full(0, &mvhd)),
                 boxed(*b"trak", &[edts, boxed(*b"mdia", &mdia)].concat()),
             ]
             .concat()
         };
-        assert!(admission_tracks(&build_coarse_edit_moov(1, 1, 30, 12, 2, Some(32), 1, 0)).is_none());
-        assert!(admission_tracks(&build_coarse_edit_moov(1, 1, 30, 12, 2, Some(32), 1, 32)).is_some());
         assert!(
-            admission_tracks(&build_coarse_edit_moov(1000, 667, 30000, 20, 1001, None, 667, 0))
-                .is_some()
+            admission_tracks(&build_coarse_edit_moov(1, 1, 30, 12, 2, Some(32), 1, 0)).is_none()
         );
+        assert!(
+            admission_tracks(&build_coarse_edit_moov(1, 1, 30, 12, 2, Some(32), 1, 32)).is_some()
+        );
+        assert!(admission_tracks(&build_coarse_edit_moov(
+            1000, 667, 30000, 20, 1001, None, 667, 0
+        ))
+        .is_some());
         // FFmpeg av_rescale rounds 9*25/20 = 11.25 -> 11 and 1*25/20 = 1.25 -> 1, dropping last_start.
-        assert!(
-            admission_tracks(&build_coarse_edit_moov(20, 9, 25, 12, 1, None, 9, 0)).is_none()
-        );
+        assert!(admission_tracks(&build_coarse_edit_moov(20, 9, 25, 12, 1, None, 9, 0)).is_none());
         assert!(
             admission_tracks(&build_coarse_edit_moov(20, 1, 25, 1, 1, Some(1), 1, 0)).is_none()
         );
@@ -1867,7 +1872,10 @@ mod tests {
             ("moov->moov->trak", hidden_moov.clone()),
             ("moov->cmov", hidden_cmov.clone()),
             ("moov->edts->moov", boxed(*b"edts", &hidden_moov)),
-            ("moov->meta(v0)->moov", boxed(*b"meta", &full(0, &hidden_moov))),
+            (
+                "moov->meta(v0)->moov",
+                boxed(*b"meta", &full(0, &hidden_moov)),
+            ),
             ("moov->meta(qt)->moov", boxed(*b"meta", &hidden_moov)),
             (
                 "moov->udta->meta->moov",
@@ -1885,7 +1893,10 @@ mod tests {
                 boxed(*b"udta", &boxed(*b"meta", &full(0, &hidden_cmov))),
             ),
             ("moov->wave->moov", boxed(*b"wave", &hidden_moov)),
-            ("moov->sinf->schi->moov", boxed(*b"sinf", &boxed(*b"schi", &hidden_moov))),
+            (
+                "moov->sinf->schi->moov",
+                boxed(*b"sinf", &boxed(*b"schi", &hidden_moov)),
+            ),
             ("moov->size0_free", b"\x00\x00\x00\x00free".to_vec()),
         ] {
             let mut crafted = moov.clone();
@@ -1893,7 +1904,11 @@ mod tests {
             assert!(admission_tracks(&crafted).is_none(), "{label}");
         }
         let mut trak_with_moov = moov.clone();
-        let trak_pos = trak_with_moov.windows(4).position(|k| k == b"trak").unwrap() - 4;
+        let trak_pos = trak_with_moov
+            .windows(4)
+            .position(|k| k == b"trak")
+            .unwrap()
+            - 4;
         let trak_len =
             u32::from_be_bytes(trak_with_moov[trak_pos..trak_pos + 4].try_into().unwrap());
         trak_with_moov[trak_pos..trak_pos + 4]
@@ -1942,7 +1957,7 @@ mod tests {
             .concat()
         };
         let mut elst_v0_two = whole_track_edit(3000);
-        elst_v0_two.extend_from_slice(&elst_v0_two[8..20].to_vec());
+        elst_v0_two.extend_from_within(8..20);
         assert!(admission_tracks(&elst_moov(elst_v0_two, 6000)).is_none());
         let mut elst_v0_tail = whole_track_edit(3000);
         elst_v0_tail.push(0);
@@ -1977,7 +1992,7 @@ mod tests {
         stsd_ext_moov.splice(insert_at..insert_at, hidden_moov.iter().copied());
         assert!(admission_tracks(&stsd_ext_moov).is_none());
 
-        // P1.1: hoov and meta hdlr-resync inside free.
+        // Reject hoov boxes and meta hdlr resynchronization hidden inside free.
         let mut with_hoov = moov.clone();
         with_hoov.extend_from_slice(&boxed(*b"hoov", &hidden_moov));
         assert!(admission_tracks(&with_hoov).is_none());
@@ -1989,8 +2004,12 @@ mod tests {
             boxed(*b"hdlr", &full(0, &body))
         };
         let mut meta_free_resync = moov.clone();
-        let fake_free = boxed(*b"free", &[meta_hdlr(b"mdir"), hidden_moov.clone()].concat());
-        meta_free_resync.extend_from_slice(&boxed(*b"udta", &boxed(*b"meta", &full(0, &fake_free))));
+        let fake_free = boxed(
+            *b"free",
+            &[meta_hdlr(b"mdir"), hidden_moov.clone()].concat(),
+        );
+        meta_free_resync
+            .extend_from_slice(&boxed(*b"udta", &boxed(*b"meta", &full(0, &fake_free))));
         assert!(admission_tracks(&meta_free_resync).is_none());
 
         let mut qt_meta_valid = moov.clone();
@@ -2006,7 +2025,7 @@ mod tests {
         qt_meta_valid.extend_from_slice(&boxed(*b"udta", &qt_meta));
         assert!(admission_tracks(&qt_meta_valid).is_some());
 
-        // P1.2: misplaced elst/stts/hdlr inside udta or minf must be rejected.
+        // Misplaced elst/stts/hdlr inside udta or minf must be rejected.
         let append_to_trak = |base: &[u8], extra: &[u8]| {
             let mut out = base.to_vec();
             let pos = out.windows(4).position(|k| k == b"trak").unwrap() - 4;
@@ -2017,10 +2036,13 @@ mod tests {
         };
         let misplaced_elst = boxed(*b"udta", &boxed(*b"elst", &whole_track_edit(1500)));
         assert!(admission_tracks(&append_to_trak(&moov, &misplaced_elst)).is_none());
-        let misplaced_stts = boxed(*b"udta", &boxed(*b"stts", &full(0, &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])));
+        let misplaced_stts = boxed(
+            *b"udta",
+            &boxed(*b"stts", &full(0, &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])),
+        );
         assert!(admission_tracks(&append_to_trak(&moov, &misplaced_stts)).is_none());
 
-        // P1.3: audio stsd validation, conflicting minf/hdlr, and QuickTime visual palette.
+        // Audio stsd validation, conflicting minf/hdlr, and QuickTime visual palette.
         let audio_entry = |fourcc: [u8; 4], qt_ver: u16, ext: &[u8]| {
             let hdr_len = match qt_ver {
                 0 => 28,
@@ -2111,7 +2133,11 @@ mod tests {
         let mut alac_wave = moov.clone();
         let wave_free = boxed(*b"wave", &boxed(*b"free", &hidden_moov));
         alac_wave.extend_from_slice(&audio_trak_with_stsd(
-            vec![audio_entry(*b"alac", 0, &[boxed(*b"alac", &[0u8; 28]), wave_free].concat())],
+            vec![audio_entry(
+                *b"alac",
+                0,
+                &[boxed(*b"alac", &[0u8; 28]), wave_free].concat(),
+            )],
             &[],
         ));
         assert!(admission_tracks(&alac_wave).is_none());
@@ -2139,7 +2165,10 @@ mod tests {
                 *b"udta",
                 &boxed(
                     *b"meta",
-                    &full(0, &[meta_hdlr(b"mdir"), boxed(heif_tag, &full(0, &[]))].concat()),
+                    &full(
+                        0,
+                        &[meta_hdlr(b"mdir"), boxed(heif_tag, &full(0, &[]))].concat(),
+                    ),
                 ),
             ));
             assert!(
@@ -2159,7 +2188,10 @@ mod tests {
                         meta_hdlr(b"mdir"),
                         boxed(
                             *b"ilst",
-                            &boxed(*b"covr", &boxed(*b"data", &[0, 0, 0, 13, 0, 0, 0, 0, 0xFF, 0xD8])),
+                            &boxed(
+                                *b"covr",
+                                &boxed(*b"data", &[0, 0, 0, 13, 0, 0, 0, 0, 0xFF, 0xD8]),
+                            ),
                         ),
                     ]
                     .concat(),
@@ -2176,12 +2208,22 @@ mod tests {
                 *b"meta",
                 &full(
                     0,
-                    &[meta_hdlr(b"mdta"), boxed(*b"keys", &full(0, &[])), boxed(*b"ilst", &[])].concat(),
+                    &[
+                        meta_hdlr(b"mdta"),
+                        boxed(*b"keys", &full(0, &[])),
+                        boxed(*b"ilst", &[]),
+                    ]
+                    .concat(),
                 ),
             ),
             boxed(
                 *b"meta",
-                &[meta_hdlr(b"mdta"), boxed(*b"keys", &full(0, &[])), boxed(*b"ilst", &[])].concat(),
+                &[
+                    meta_hdlr(b"mdta"),
+                    boxed(*b"keys", &full(0, &[])),
+                    boxed(*b"ilst", &[]),
+                ]
+                .concat(),
             ),
         ] {
             let mut with_keys = moov.clone();
@@ -2198,7 +2240,10 @@ mod tests {
             let stsd_p = palette_video.windows(4).position(|k| k == b"stsd").unwrap() + 4;
             palette_video[stsd_p + 8 + 82..stsd_p + 8 + 84].copy_from_slice(&depth.to_be_bytes());
             palette_video[stsd_p + 8 + 84..stsd_p + 8 + 86].copy_from_slice(&0u16.to_be_bytes());
-            assert!(admission_tracks(&palette_video).is_none(), "depth={depth:#x}");
+            assert!(
+                admission_tracks(&palette_video).is_none(),
+                "depth={depth:#x}"
+            );
         }
 
         // FFmpeg av_reduce(..., INT_MAX) snaps 24_000_000_048 / 1_600_000_003 to 15/1; reject oversized reduced rationals.
@@ -2242,7 +2287,7 @@ mod tests {
         .concat();
         assert!(admission_tracks(&big_ratio_moov).is_none());
 
-        // P2.1: QuickTime 4-byte zero terminator on visual sample entry stays accepted.
+        // QuickTime 4-byte zero terminator on visual sample entry stays accepted.
         let mut qt_term_video = build_moov(50, const_stsz());
         for tag in [*b"avc1", *b"stsd", *b"stbl", *b"minf", *b"mdia", *b"trak"] {
             let pos = qt_term_video.windows(4).position(|k| k == tag).unwrap();
@@ -2253,7 +2298,7 @@ mod tests {
         qt_term_video.splice(term_at..term_at, [0u8; 4]);
         assert!(admission_tracks(&qt_term_video).is_some());
 
-        // P2.2 & P2.4: v1 elst segment > i64::MAX rejected; mutated frames doesn't overflow frame_rates.
+        // Reject v1 elst segment > i64::MAX and ensure mutated frames do not overflow frame_rates.
         let big_seg = 11_529_215_040_699_760_640u64;
         let mut big_mvhd = vec![0u8; 16];
         big_mvhd.extend_from_slice(&2_147_483_647u32.to_be_bytes());
