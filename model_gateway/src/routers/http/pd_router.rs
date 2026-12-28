@@ -2048,19 +2048,15 @@ impl PDRouter {
                 ),
             )));
         }
-        // Every n>1 child or batched prompt would claim the one prefill's KV,
-        // and beam search builds sampling params without the handoff.
+        // Every n>1 child or extra prompt (a batch, or a prompt beside `prompt_embeds`) would claim
+        // the one prefill's KV, and beam search builds sampling params without the handoff.
         let is_true = |key: &str| {
             body.get(key)
                 .is_some_and(|v| serde_json::from_str::<bool>(v.get()).unwrap_or(false))
         };
-        let embeds_batch = body
-            .get("prompt_embeds")
-            .and_then(|v| serde_json::from_str::<Vec<serde::de::IgnoredAny>>(v.get()).ok())
-            .is_some_and(|embeds| embeds.len() > 1);
         if Self::sampling_n(body) > 1
             || context.batch_size.is_some_and(|n| n > 1)
-            || embeds_batch
+            || Self::several_prompts(context, body)
             || is_true("use_beam_search")
         {
             return Some(Box::new(error::bad_request(

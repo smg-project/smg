@@ -1,7 +1,10 @@
 use serde_json::json;
 
 use super::{
-    tests::{create_test_pd_router, sequential_pair, spawn_recording_stub},
+    tests::{
+        create_test_pd_router, moriio_call, register_moriio_pair_with, sequential_pair,
+        spawn_recording_stub, CONCURRENT_WRITE,
+    },
     *,
 };
 use crate::{routers::grpc::backend_client::BasicWorkerBuilder, tenant::TenantKey};
@@ -104,4 +107,39 @@ async fn vllm_pd_several_prompts_keep_a_store_prefill() {
     assert_eq!(prefill[0].1.get("prompt"), prompt.get("prompt"));
     assert_eq!(decode.len(), 1, "one decode request");
     assert_eq!(decode[0].1.get("prompt"), prompt.get("prompt"));
+}
+
+#[tokio::test]
+async fn vllm_pd_moriio_refuses_a_prompt_beside_prompt_embeds() {
+    // `moriio_call` adds the prompt "hi": with one embeds entry, vLLM runs two engine requests.
+    for (mode, decode_labels) in [("read", &[][..]), ("write", &[CONCURRENT_WRITE][..])] {
+        for embeds in [json!(["AAAA"]), json!("AAAA")] {
+            let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
+            let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+            let router = create_test_pd_router();
+            register_moriio_pair_with(
+                &router,
+                (prefill_url, Some(mode)),
+                (decode_url, mode),
+                decode_labels,
+            );
+            let case = format!("{mode} {decode_labels:?} {embeds}");
+
+            let extra = json!({"prompt_embeds": embeds});
+            let response = moriio_call(&router, "/v1/completions", None, &extra).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{case}");
+            let code = response.headers().get(error::HEADER_X_SMG_ERROR_CODE);
+            assert_eq!(
+                code.and_then(|code| code.to_str().ok()),
+                Some("moriio_fanout_unsupported"),
+                "{case}"
+            );
+            for (side, seen) in [("prefill", prefill_seen), ("decode", decode_seen)] {
+                let seen = seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assert!(seen.is_empty(), "{case}: no {side} call");
+            }
+        }
+    }
 }
