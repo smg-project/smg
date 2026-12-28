@@ -587,6 +587,61 @@ async fn record_construction_delay_after_measurement_is_included_in_age_ms() {
     );
 }
 
+/// Grand Central's `has-room` dates a lone rank's estimate by its arrival, for this order.
+#[tokio::test(start_paused = true)]
+async fn a_lone_ranks_estimate_leaves_on_the_poll_that_reads_it_and_no_other_does() {
+    /// Estimates of `ranks` ranks, each with the number of its read as its waiting tokens.
+    struct Estimates {
+        ranks: usize,
+        reads: AtomicUsize,
+    }
+    impl RankedLoads for Estimates {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.extend(crate::load_report::rank_ids(self.ranks));
+        }
+
+        fn rank_record(&self, _: i32) -> Option<common::EngineLoad> {
+            let read = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+            Some(common::EngineLoad {
+                waiting_uncached_tokens: u32::try_from(read).ok(),
+                dp_rank_mask: Some((1 << self.ranks) - 1),
+                ..Default::default()
+            })
+        }
+
+        fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
+            self.rank_record(rank).map(LoadSample::unmeasured)
+        }
+    }
+
+    // The reads ahead of the poll and behind it, and the read whose estimate it hands over.
+    for (ranks, polls) in [
+        (1, [(0, 1, 1), (1, 2, 2), (2, 3, 3), (3, 4, 4)]),
+        (2, [(0, 2, 1), (2, 2, 2), (2, 4, 3), (4, 4, 4)]),
+    ] {
+        let source = Arc::new(Estimates {
+            ranks,
+            reads: AtomicUsize::new(0),
+        });
+        let reads = || source.reads.load(Ordering::Relaxed);
+        let mut stream = load_records(Arc::clone(&source) as Arc<dyn RankedLoads>, None, cadence());
+        let mut seen = Vec::new();
+        for _ in 0..polls.len() {
+            tokio::time::advance(Duration::from_millis(20)).await;
+            let next = std::future::poll_fn(|cx| {
+                let before = reads();
+                stream.poll_next_unpin(cx).map(|batch| (before, batch))
+            });
+            let (before, batch) = next.await;
+            let load = batch.expect("open").expect("a batch").load.expect("a load");
+            assert_eq!((load.dp_rank_count, load.age_ms), (Some(0), 0));
+            let read = load.waiting_uncached_tokens.expect("an estimate");
+            seen.push((before, reads(), read));
+        }
+        assert_eq!(seen, polls, "{ranks} ranks");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn tonic_encode_body_flushes_one_load_batch_per_frame_under_backpressure() {
     use std::{future::poll_fn, pin::Pin};
