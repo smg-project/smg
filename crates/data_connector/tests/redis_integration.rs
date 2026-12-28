@@ -831,28 +831,19 @@ async fn a_closing_write_of_an_unstored_record_whose_answer_is_lost_has_set_its_
         .get_multiplexed_async_connection()
         .await
         .expect("connect");
-    for (retention_days, retained) in [
-        (Some(RETENTION_DAYS), RETENTION_MS - 10_000..=RETENTION_MS),
-        (None, -1..=-1),
+    let full = RETENTION_MS - 10_000..=RETENTION_MS;
+    for (retention_days, retained, denied) in [
+        (Some(RETENTION_DAYS), full, vec![]),
+        (None, -1..=-1, vec![]),
+        (None, -1..=-1, vec!["-expire", "-setex"]),
     ] {
-        let redis_cfg = RedisConfig {
-            url: relayed_url.clone(),
-            pool_max: 1,
-            op_timeout_secs: RedisConfig::default_op_timeout_secs(),
-            schema: None,
-            retention_days,
-        };
-        let storage = create_storage(StorageFactoryConfig {
-            backend: &HistoryBackend::Redis,
-            oracle: None,
-            postgres: None,
-            redis: Some(&redis_cfg),
-            memory: None,
-            hook: None,
-        })
-        .await
-        .expect("failed to initialize Redis storage")
-        .response_storage;
+        // The first run of a script loads it; the answer cut below has to be that of the write.
+        let first = restricted_record(&relayed_url, false, retention_days).await;
+        let loaded = first.close().await;
+        assert!(matches!(loaded, Ok(ConditionalStore::Stored)), "{loaded:?}");
+        let storage = &first.storage;
+        let deleted = storage.delete_response(&first.id).await;
+        deleted.expect("delete response");
 
         let (mut record, msg_id, rs_id) = response_with_output_items();
         let id = record.id.clone();
@@ -874,6 +865,7 @@ async fn a_closing_write_of_an_unstored_record_whose_answer_is_lost_has_set_its_
         let left = pttl(&mut server, &keys[0]).await;
         assert!(retained.contains(&left), "an open record: {left} ms");
 
+        first.user.rules(&denied).expect("refuse the commands");
         relay.cut_after("EVALSHA");
         let lost = storage
             .update_response_object_if_open(&id, closed.clone())
@@ -1011,15 +1003,8 @@ async fn restricted_record(
 }
 
 impl RestrictedRecord {
-    /// As the gateway does it: a stored result replaces the record, an unstored one its object.
     async fn close(&self) -> Result<ConditionalStore, data_connector::ResponseStorageError> {
         let closed = self.closed.clone();
-        if closed["store"] == true {
-            let mut response = StoredResponse::new(None);
-            response.id = self.id.clone();
-            response.raw_response = closed;
-            return self.storage.store_response_if_open(response).await;
-        }
         self.storage
             .update_response_object_if_open(&self.id, closed)
             .await
@@ -1035,12 +1020,11 @@ impl RestrictedRecord {
     }
 }
 
+/// `store: true` runs the plain conditional write, so it shows how a refused command ends without
+/// the expiry in the same run.
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
-async fn a_refused_command_fails_a_write_over_an_open_record_only_for_the_object() {
-    const DAYS: Option<u64> = Some(RETENTION_DAYS);
-    const FULL: i64 = RETENTION_MS;
-    const WINDOW: i64 = 600_000;
+async fn a_refused_command_ends_an_unstored_close_as_it_ends_any_other_write() {
     let Some(url) = test_redis_url() else {
         return;
     };
@@ -1049,63 +1033,63 @@ async fn a_refused_command_fails_a_write_over_an_open_record_only_for_the_object
         .get_multiplexed_async_connection()
         .await
         .expect("connect");
-    // The expiry in ms; -1 is none, -2 no key. The record had the full retention before.
-    for (store, retention_days, denied, stored, left, item_left) in [
-        (true, DAYS, vec!["-expire"], true, FULL, FULL),
-        (false, DAYS, vec!["-hset"], false, FULL, -2),
-        (false, None, vec!["-hset"], false, -1, -2),
-        (true, DAYS, vec!["-hset"], false, FULL, -2),
-        (true, None, vec!["-hset"], false, -1, -2),
-        (false, DAYS, vec!["-expire"], true, FULL, WINDOW),
-        (false, None, vec!["-expire"], true, -1, WINDOW),
-        (false, DAYS, vec!["-setex"], true, WINDOW, -2),
-        (false, None, vec!["-setex"], true, WINDOW, -2),
-        (true, DAYS, vec!["-setex"], true, FULL, -2),
-        (false, None, vec!["-set"], true, WINDOW, WINDOW),
-        (true, None, vec!["-set"], true, -1, -2),
-        (true, DAYS, vec!["-setex", "-expire"], true, FULL, -2),
-        (false, None, vec!["-setex", "-expire"], true, -1, -2),
-    ] {
-        let case = format!("store {store}, retention {retention_days:?}, {denied:?}");
-        let record = restricted_record(&url, store, retention_days).await;
-        record.user.rules(&denied).expect("refuse the commands");
-        let first = record.close().await;
-        if stored {
-            assert!(
-                matches!(first, Ok(ConditionalStore::Stored)),
-                "{case}: {first:?}"
-            );
-            assert_eq!(record.status().await, "completed", "{case}");
-        } else {
-            assert!(first.is_err(), "{case}: {first:?}");
-            assert_eq!(record.status().await, "in_progress", "{case}");
+    // Whole minutes left; -1 is no expiry, -2 no key.
+    let mut left = async |record: &RestrictedRecord| {
+        let mut left = [0; 2];
+        for (left, key) in left.iter_mut().zip([&record.key, &record.item_key]) {
+            let ms = pttl(&mut server, key).await;
+            *left = if ms < 0 { ms } else { (ms + 59_999) / 60_000 };
         }
-        for (key, expected) in [(&record.key, left), (&record.item_key, item_left)] {
-            let now = pttl(&mut server, key).await;
-            let earliest = if expected > 0 {
-                expected - 10_000
+        left
+    };
+    for retention_days in [Some(RETENTION_DAYS), None] {
+        for denied in ["-hset", "-setex", "-set", "-expire", "-pttl", "-pexpire"] {
+            let case = format!("retention {retention_days:?}, {denied}");
+            let mut ends = Vec::new();
+            for store in [true, false] {
+                let record = restricted_record(&url, store, retention_days).await;
+                record.user.rules(&[denied]).expect("refuse the command");
+                let answer = record.close().await;
+                let stored = matches!(answer, Ok(ConditionalStore::Stored));
+                assert!(stored || answer.is_err(), "{case}: {answer:?}");
+                let after_write = left(&record).await;
+                let window = Duration::from_secs(600);
+                let expired = if stored {
+                    Some(
+                        record
+                            .storage
+                            .expire_response(&record.id, window)
+                            .await
+                            .is_ok(),
+                    )
+                } else {
+                    None
+                };
+                let status = record.status().await;
+                ends.push((
+                    after_write,
+                    (stored, status.clone(), expired, left(&record).await),
+                ));
+                if status == "in_progress" {
+                    record.user.rules(&["+@all"]).expect("allow the command");
+                    let retried = record.close().await;
+                    assert!(
+                        matches!(retried, Ok(ConditionalStore::Stored)),
+                        "{case}: {retried:?}"
+                    );
+                }
+                let deleted = record.storage.delete_response(&record.id).await;
+                deleted.expect("delete response");
+            }
+            let (plain, plain_end) = &ends[0];
+            let (closing, closing_end) = &ends[1];
+            assert_eq!(closing_end, plain_end, "{case}: the end after both calls");
+            if closing_end.2 == Some(true) {
+                assert_eq!(*closing, [10, 10], "{case}: set in the write");
             } else {
-                expected
-            };
-            assert!((earliest..=expected).contains(&now), "{case}: {key} {now}");
+                assert_eq!(closing, plain, "{case}: nothing more than the plain write");
+            }
         }
-
-        record.user.rules(&["+@all"]).expect("allow the commands");
-        if !stored {
-            let second = record.close().await;
-            assert!(
-                matches!(second, Ok(ConditionalStore::Stored)),
-                "{case}: {second:?}"
-            );
-        } else if !store {
-            let window = Duration::from_secs(600);
-            let expired = record.storage.expire_response(&record.id, window).await;
-            expired.expect("the call after the close");
-            let now = pttl(&mut server, &record.key).await;
-            assert!((590_000..=WINDOW).contains(&now), "{case}: {now} ms");
-        }
-        let deleted = record.storage.delete_response(&record.id).await;
-        deleted.expect("delete response");
     }
 }
 

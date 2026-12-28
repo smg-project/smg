@@ -90,17 +90,6 @@ impl RedisStore {
         self.retention_days.map(|days| days * 24 * 60 * 60)
     }
 
-    /// In seconds, for a write of the object `raw` over an open record. The write that closes an
-    /// unstored one sets its window: a caller that loses the answer never calls `expire_response`.
-    fn retention_seconds_of(&self, raw: &Value) -> Option<u64> {
-        let retention = self.retention_seconds();
-        if !crate::core::object_is_closed(raw) || !crate::core::object_is_unstored(raw) {
-            return retention;
-        }
-        let window = UNSTORED_RETENTION.as_secs();
-        Some(retention.map_or(window, |seconds| seconds.min(window)))
-    }
-
     fn expire_index(&self, pipe: &mut redis::Pipeline, key: &str) {
         if let Some(seconds) = self.retention_seconds() {
             pipe.expire(key, seconds as i64).ignore();
@@ -1132,7 +1121,6 @@ impl RedisResponseStorage {
         fields: &[(&str, String)],
         writer: Option<Option<&str>>,
         identifier: Option<(String, f64)>,
-        retention: Option<u64>,
     ) -> ResponseResult<String> {
         let sr = &self.store.schema.responses;
         let mut invocation = script.key(key);
@@ -1144,7 +1132,9 @@ impl RedisResponseStorage {
         if let Some((index, _)) = &identifier {
             invocation.key(index);
         }
-        let retention = retention
+        let retention = self
+            .store
+            .retention_seconds()
             .map(|seconds| seconds.to_string())
             .unwrap_or_default();
         let tenant_field = match writer {
@@ -1168,19 +1158,10 @@ impl RedisResponseStorage {
         for (field, value) in fields {
             invocation.arg(*field).arg(value);
         }
-        let mut outcome: String = invocation
+        invocation
             .invoke_async(conn)
             .await
-            .map_err(ResponseStorageError::from_redis)?;
-        if let Some((_, refused)) = outcome.split_once(' ') {
-            tracing::warn!(
-                response_id,
-                refused,
-                "the response is stored; Redis refused commands for its expiry or its item keys"
-            );
-            outcome.truncate("stored".len());
-        }
-        Ok(outcome)
+            .map_err(ResponseStorageError::from_redis)
     }
 
     fn index_by_identifier(&self, pipe: &mut redis::Pipeline, response: &StoredResponse) {
@@ -1412,7 +1393,6 @@ impl ResponseStorage for RedisResponseStorage {
                 &fields,
                 Some(response.tenant.as_deref()),
                 self.identifier_entry(&response),
-                self.store.retention_seconds(),
             )
             .await?;
         if outcome == "held" {
@@ -1443,7 +1423,6 @@ impl ResponseStorage for RedisResponseStorage {
                 &fields,
                 Some(response.tenant.as_deref()),
                 None,
-                self.store.retention_seconds(),
             )
             .await?;
         match outcome.as_str() {
@@ -1486,10 +1465,16 @@ impl ResponseStorage for RedisResponseStorage {
         }
         let key = self.response_key(&id.0);
         let json_raw_response = serde_json::to_string(&raw_response)?;
+        let closed = crate::core::object_is_closed(&raw_response);
+        let script = if closed && crate::core::object_is_unstored(&raw_response) {
+            &CLOSE_UNSTORED
+        } else {
+            &STORE_IF_OPEN
+        };
         let mut conn = self.conn().await?;
         let outcome = self
             .write_record(
-                &STORE_IF_OPEN,
+                script,
                 &mut conn,
                 &key,
                 &id.0,
@@ -1497,7 +1482,6 @@ impl ResponseStorage for RedisResponseStorage {
                 &[(sr.col("raw_response"), json_raw_response)],
                 None,
                 None,
-                self.store.retention_seconds_of(&raw_response),
             )
             .await?;
         match outcome.as_str() {
@@ -1799,22 +1783,44 @@ return 0
 static EXPIRE_IF_EARLIER: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(EXPIRE_IF_EARLIER_SCRIPT));
 
+static CLOSE_UNSTORED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(&close_unstored_script()));
+
+/// `STORE_IF_OPEN` and then, in the same run, what `expire_response` does: a caller that loses the
+/// answer never calls it. A failure of that part does not fail the write, and the hash goes last,
+/// so it keeps its expiry when an item key cannot take one.
+fn close_unstored_script() -> String {
+    format!(
+        "
+local function store() {store} end
+local function expire(KEYS, ARGV) {EXPIRE_IF_EARLIER_SCRIPT} end
+local outcome = store()
+if outcome == 'stored' then
+  pcall(function()
+    for k = #KEYS, 1, -1 do expire({{KEYS[k]}}, {{'{window}'}}) end
+  end)
+end
+return outcome
+",
+        store = store_if_open_script(),
+        window = UNSTORED_RETENTION.as_millis(),
+    )
+}
+
 fn store_if_open_script() -> String {
     store_script(true)
 }
 
 /// KEYS[1] the hash, KEYS[2..] output-item keys then any identifier index; ARGV[1] object field,
 /// [2] tenant field, [3] `=`tenant, [4] id, [5] retention s, [6] entry score, [7..] fields.
-/// Over an open record only a refused object fails the write: the answer names other refused
-/// commands, as an error after the object is stored would tell the caller that nothing is.
 fn store_script(check_open: bool) -> String {
-    let (open, call, refused) = if check_open {
+    let open = if check_open {
         let closed = TERMINAL_RESPONSE_STATUSES
             .iter()
             .map(|status| format!("status == '{status}'"))
             .collect::<Vec<_>>()
             .join(" or ");
-        let open = format!(
+        format!(
             "
 local raw = nil
 if ARGV[1] ~= '' then raw = redis.call('HGET', KEYS[1], ARGV[1]) end
@@ -1824,16 +1830,10 @@ if raw then
   local ok, doc = pcall(cjson.decode, raw)
   if ok and type(doc) == 'table' and type(doc['status']) == 'string' then status = doc['status'] end
 end
-if {closed} then return 'closed' end
-local refused = ''
-local function aid(command, ...)
-  local reply = redis.pcall(command, ...)
-  if type(reply) == 'table' and reply.err and not refused:find(command, 1, true) then refused = refused .. ' ' .. command end
-end"
-        );
-        (open, "aid", " .. refused")
+if {closed} then return 'closed' end"
+        )
     } else {
-        (String::new(), "redis.call", "")
+        String::new()
     };
     format!(
         "{open}
@@ -1845,14 +1845,14 @@ for i = 7, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
 local items = #KEYS
 if ARGV[6] ~= '' then items = items - 1 end
 for k = 2, items do
-  if ARGV[5] == '' then {call}('SET', KEYS[k], ARGV[4]) else {call}('SETEX', KEYS[k], ARGV[5], ARGV[4]) end
+  if ARGV[5] == '' then redis.call('SET', KEYS[k], ARGV[4]) else redis.call('SETEX', KEYS[k], ARGV[5], ARGV[4]) end
 end
-if ARGV[5] ~= '' then {call}('EXPIRE', KEYS[1], ARGV[5]) end
+if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[5]) end
 if ARGV[6] ~= '' then
   redis.call('ZADD', KEYS[#KEYS], ARGV[6], ARGV[4])
   if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[#KEYS], ARGV[5]) end
 end
-return 'stored'{refused}
+return 'stored'
 "
     )
 }
