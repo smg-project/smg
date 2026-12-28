@@ -1422,6 +1422,15 @@ impl ConfigValidator {
 
         require_positive("request_timeout_secs", config.request_timeout_secs)?;
 
+        // RFC 9113 §6.9.1–2: peers start with 65,535 bytes and WINDOW_UPDATE can only add credit.
+        if !(65_535..=2_147_483_647).contains(&config.http2_connection_window_bytes) {
+            return Err(ConfigError::invalid_value(
+                "http2_connection_window_bytes",
+                config.http2_connection_window_bytes,
+                "--http2-connection-window-bytes must be in 65535..=2147483647",
+            ));
+        }
+
         // Connection limits count semaphore permits. Exceeding the maximum panics at construction.
         if config.max_connections > Semaphore::MAX_PERMITS {
             return Err(ConfigError::invalid_value(

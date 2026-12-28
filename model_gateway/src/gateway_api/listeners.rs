@@ -818,6 +818,8 @@ pub struct ListenerSetConfig {
     pub bind_ip: IpAddr,
     pub graceful_shutdown_timeout: Duration,
     pub connection_timeouts: ConnectionTimeouts,
+    /// Initial receive credit shared by all HTTP/2 streams on each connection.
+    pub http2_connection_window_bytes: u32,
     /// Per-listener concurrent connection bound (`0` = unbounded).
     pub max_connections: usize,
     pub alpn_protocols: Vec<Vec<u8>>,
@@ -829,6 +831,7 @@ impl Default for ListenerSetConfig {
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             graceful_shutdown_timeout: Duration::from_secs(30),
             connection_timeouts: ConnectionTimeouts::from_secs(30, 90),
+            http2_connection_window_bytes: crate::config::DEFAULT_HTTP2_CONNECTION_WINDOW_BYTES,
             max_connections: 0,
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         }
@@ -1368,7 +1371,7 @@ impl ListenerManager {
 
         let (https, join_handle) = match proto {
             PreparedProtocol::Http => {
-                let server = axum_server::from_tcp(std_listener).map_err(|source| {
+                let mut server = axum_server::from_tcp(std_listener).map_err(|source| {
                     ListenerError::ServerSetup {
                         addr: local_addr,
                         source,
@@ -1379,6 +1382,10 @@ impl ListenerManager {
                     BoundedListener::GatewayApi,
                     max_connections,
                 );
+                server
+                    .http_builder()
+                    .http2()
+                    .initial_connection_window_size(self.config.http2_connection_window_bytes);
                 let serve_handle = handle.clone();
                 #[expect(
                     clippy::disallowed_methods,
@@ -1411,11 +1418,15 @@ impl ListenerManager {
                     verifier,
                 )?;
                 let rustls_cfg = RustlsConfig::from_config(server_cfg);
-                let server = axum_server::from_tcp_rustls(std_listener, rustls_cfg.clone())
+                let mut server = axum_server::from_tcp_rustls(std_listener, rustls_cfg.clone())
                     .map_err(|source| ListenerError::ServerSetup {
                         addr: local_addr,
                         source,
                     })?;
+                server
+                    .http_builder()
+                    .http2()
+                    .initial_connection_window_size(self.config.http2_connection_window_bytes);
                 let serve_handle = handle.clone();
                 let acceptor_validation = Arc::clone(&active_client_validation);
                 #[expect(

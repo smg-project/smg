@@ -430,6 +430,7 @@ pub(crate) struct HttpsListenerParams {
     pub(crate) router: Router,
     pub(crate) tls_state: ListenerTlsState,
     pub(crate) timeouts: ConnectionTimeouts,
+    pub(crate) http2_connection_window_bytes: Option<u32>,
     pub(crate) listener: BoundedListener,
     pub(crate) max_connections: usize,
     pub(crate) handle: HttpsListenerHandle,
@@ -441,6 +442,7 @@ struct ReadyHttpsListener {
     router: Router,
     tls_state: ListenerTlsState,
     timeouts: ConnectionTimeouts,
+    http2_connection_window_bytes: Option<u32>,
     listener: BoundedListener,
     max_connections: usize,
     shutdown_rx: watch::Receiver<ShutdownSignal>,
@@ -456,6 +458,7 @@ pub(crate) fn prepare_https_listener(
         router,
         tls_state,
         timeouts,
+        http2_connection_window_bytes,
         listener,
         max_connections,
         handle,
@@ -471,6 +474,7 @@ pub(crate) fn prepare_https_listener(
         router,
         tls_state,
         timeouts,
+        http2_connection_window_bytes,
         listener,
         max_connections,
         shutdown_rx,
@@ -489,6 +493,7 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
         router,
         tls_state,
         timeouts,
+        http2_connection_window_bytes,
         listener,
         max_connections,
         mut shutdown_rx,
@@ -505,7 +510,10 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(None);
-    http_builder.http2().timer(TokioTimer::new());
+    http_builder
+        .http2()
+        .timer(TokioTimer::new())
+        .initial_connection_window_size(http2_connection_window_bytes);
 
     let mut connections: JoinSet<()> = JoinSet::new();
     let exit_signal = loop {
