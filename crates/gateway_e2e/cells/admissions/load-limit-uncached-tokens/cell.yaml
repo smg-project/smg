@@ -2,7 +2,7 @@ shows: A load limit of sent.uncached_tokens counts a send at the tokens its work
 
 not_under:
   - file: not-under-sent-tokens.yaml
-    why: Counted whole, the first two sends fill the limit, so the third would hold.
+    why: Counted whole, the three 64-token sends use 192 of 256 (0.75) instead of 112 of 256 (0.4375).
 
 workers:
   # One decode pass every 100 ms: a request of 6,000 output tokens stays in flight.
@@ -41,18 +41,18 @@ script:
   # Until the three sends are counted. The neighbouring spec counts past
   # this value, so the wait names the least.
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, min: 0.875 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, min: 0.4375 }
 
 expect:
   - answers:
       of: prime
       status: 200
   - received: { a: 4 }
-  # 64, 16 and 32 tokens of the 128.
+  # 64, 16 and 32 tokens of the 256.
   - metric:
       name: smg_policy_admission_load_limit_use_ratio
       labels: { admission: gate }
-      is: 0.875
+      is: 0.4375
   # Each of the three found the worker under its limit.
   - metric:
       name: smg_policy_admission_requests_total
@@ -60,5 +60,5 @@ expect:
       is: 3
   - metric:
       name: smg_policy_admission_requests_total
-      labels: { admission: gate, band: "0", result: would-hold }
+      labels: { admission: gate, band: "0", result: held }
       is: 0

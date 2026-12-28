@@ -632,6 +632,26 @@ fn the_named_worker_field_is_pinned() {
     assert_eq!(found, [pinned], "the named worker's field moved");
 }
 
+#[test]
+fn the_canary_ring_positions_field_is_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let request = message(controller, "DecideRequest").expect("the request is a message");
+    let found: Vec<(String, i32, Type, bool, bool)> = fields(request)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "canary_ring_positions")
+        .collect();
+    let pinned = (
+        "canary_ring_positions".to_owned(),
+        14,
+        Type::Fixed64,
+        true,
+        false,
+    );
+    assert_eq!(found, [pinned], "the canary ring positions field moved");
+}
+
 /// `gateways` is optional: absent means the controller states no count, a stated 0 means it holds
 /// none yet.
 #[test]

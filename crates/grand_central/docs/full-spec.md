@@ -81,6 +81,10 @@ index:
     ttl_s: 180                     # under hash: the seconds that a placement lives
     max_size: 67108864             # a tree's size bound, summed over its workers
     sweep_s: 120                   # seconds between sweeps
+    peer_reads:                    # how a request names a peer: the worker its own worker reads a cached prefix from
+      enabled: true                # false = no request names one
+      min_tokens: 2048             # the fewest tokens a peer must hold past the worker's own share of the prompt
+      domain_label:                # example: rack; name only a peer with the worker's own value of this label
 
 # ====================================================================================================
 # 4. signals: named values from worker reports
@@ -476,7 +480,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `admissions.<name>.share` defaults to `auto`. Pushed specs use the controller's count. Local specs count Ready, non-terminating pods under `--router-selector`, otherwise live mesh members by address. With neither, each takes the whole. | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
 | `rate_limits[].shared` or the deprecated `rate_limits[].by` | `rate_limits[].shared` | For one release, a limit can still use `by: tenant` for `shared: false` or `by: admission` for `shared: true`. |
 | `rate_limits[].tenants`, overriding only amounts the limit states | `rate_limits[].tenants` | Named tenants may override any of the six amounts. |
-| `scheduler.mode` | Removed | A scheduler that is written holds requests. |
 | `candidate.in_flight` in `single` and `prefill` alone (`request.prompt_tokens` and `request.max_output_tokens` are read) | `candidate.in_flight` in `decode` too, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
 | Under a scheduler, each listed non-`encode` role's load limits name a `sent.` name, or `candidate.in_flight` on `single` or `prefill` | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
 | `scheduler`, optional with load limits (written where requests wait) | `scheduler`, written only where requests wait | Load limits already stand with no scheduler on main. |

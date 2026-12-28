@@ -1237,6 +1237,8 @@ impl SnapshotChunks {
                 unknown_before,
             }),
             load: None,
+            publisher_incarnation: 0,
+            replayed: false,
         })
     }
 }

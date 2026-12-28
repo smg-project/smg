@@ -138,6 +138,7 @@ async def subscribe_kv_events(
     *,
     load_source: LoadSource | None = None,
     load_records_before_first_batch: bool = False,
+    requested_incarnation: int = 0,
 ) -> AsyncIterator[common_pb2.KvEventBatch]:
     """Relay every rank's events, with the servicer's load record on each
     when ``load_source`` is given; see :func:`smg_grpc_servicer.kv_relay.relay`."""
@@ -150,5 +151,6 @@ async def subscribe_kv_events(
         hwm=getattr(config, "hwm", None),
         load_source=load_source,
         load_records_before_first_batch=load_records_before_first_batch,
+        requested_incarnation=requested_incarnation,
     ):
         yield batch

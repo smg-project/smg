@@ -18,7 +18,7 @@ use tracing::{debug, info};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    routers::{grpc::backend_client::BasicWorkerBuilder, provider_support},
     workflow::data::{require_app_context, WorkerWorkflowData},
 };
 
@@ -34,9 +34,11 @@ struct ExternalWorkerParts<'a> {
     /// The endpoint, normalized to `https://`.
     url: &'a str,
     engine_connector: Arc<dyn EngineConnector>,
-    /// The discovered models; none for a wildcard worker, which accepts any
+    /// Discovered or configured models; none for a wildcard worker, which accepts any
     /// model and forwards the user's auth.
     model_cards: &'a [ModelCard],
+    discovered_models: bool,
+    provider: Option<openai_protocol::worker::ProviderType>,
     api_key: Option<&'a str>,
     labels: &'a HashMap<String, String>,
     priority: u32,
@@ -51,9 +53,12 @@ struct ExternalWorkerParts<'a> {
 
 fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     // No cards is the wildcard worker: the builder reads an empty list so.
-    let mut builder = BasicWorkerBuilder::new(parts.url)
+    let mut spec = openai_protocol::worker::WorkerSpec::new(parts.url);
+    spec.provider = parts.provider;
+    let mut builder = BasicWorkerBuilder::from_spec(spec)
         .engine_connector(parts.engine_connector)
         .models(parts.model_cards.to_vec())
+        .discovered_models(parts.discovered_models)
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Http)
         .runtime_type(RuntimeType::External)
@@ -77,7 +82,7 @@ fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     builder.build()
 }
 
-/// Creates one worker for an external endpoint, a wildcard worker when no models were discovered.
+/// Creates an external worker, a wildcard worker when neither discovery nor config lists models.
 pub struct CreateExternalWorkersStep;
 
 #[async_trait]
@@ -92,7 +97,12 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
 
         let config = &context.data.config;
         let app_context = require_app_context(context.data.host.as_ref())?;
-        let model_cards = &context.data.model_cards;
+        let discovered_models = !context.data.model_cards.is_empty();
+        let model_cards = if discovered_models {
+            context.data.model_cards.as_slice()
+        } else {
+            config.models.all()
+        };
 
         let base_retry = app_context.router_config.effective_retry_config();
         let base_cb = {
@@ -141,6 +151,8 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
         let labels: HashMap<String, String> = config.labels.clone();
 
         let normalized_url = normalize_external_url(&config.url);
+        let provider = provider_support::provider_of(config)
+            .or_else(|| openai_protocol::worker::ProviderType::from_url(&normalized_url));
 
         if model_cards.is_empty() {
             debug!(
@@ -149,7 +161,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             );
         } else {
             debug!(
-                "Creating one external worker with {} discovered models for {}",
+                "Creating one external worker with {} models for {}",
                 model_cards.len(),
                 Endpoint::redacted_str(&config.url)
             );
@@ -159,6 +171,8 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             url: &normalized_url,
             engine_connector: app_context.engine_connector(),
             model_cards,
+            discovered_models,
+            provider,
             api_key: config.api_key.as_deref(),
             labels: &labels,
             priority: config.priority,
@@ -178,7 +192,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             );
         } else {
             info!(
-                "Created external worker at {} with {} discovered models",
+                "Created external worker at {} with {} models",
                 Endpoint::redacted_str(&normalized_url),
                 model_cards.len()
             );

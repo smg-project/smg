@@ -29,7 +29,6 @@ fn granting(mut document: PolicySpec, load_limits: &serde_json::Value) -> InProc
     let written = json!({
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "size": 8,
             "queues": [

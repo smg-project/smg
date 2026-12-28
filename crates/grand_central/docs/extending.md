@@ -73,6 +73,7 @@ Over any other it refuses the field as not in this build.
 | Call | What the host owes | The field it opens |
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, or asks its controller with `InProcess::place_asked_overriding`, and hands that call the name. | `override: allowed` on a binding. |
+| `naming_peers` | It asks `InProcess::peer_source` as it sends a request to its worker, and sends the peer's name with it. It keeps an index of its workers' cache events. | `peer_reads` in an `index` entry. |
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, a canary by `tenants`, and a named tenant's `priority` or `max_priority`. |
 | `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` follows the count. Before the first count, load limits allow one request and rate limits stay shut. Without `stating_hosts` the host takes the whole. |
@@ -81,17 +82,17 @@ Over any other it refuses the field as not in this build.
 | `keying_by_binding` | It reads the key by binding through `InProcess::place`, `InProcess::place_overriding`, or `AppliedSpec::key_sources_of` in its own maker. | Beside a match on a request fact, bindings that can take the same request may read different keys through their `sessions` rules. |
 | `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked`, `InProcess::place_asked_overriding` and what their answers hand on. No maker of its own makes a request. | What its sum opens: what `keying_by_binding` and `following_first_decisions` open, and what its three words with no call of their own open, below. |
 | `following_first_decisions` | It asks a pair's later decode with what its first decision held. The placing calls do so, and `PairLists::decide` with the pair's target. Over worker ids, `Engine::decide_decode_held` takes its seed. | `canary` on a `pd-pair` or an `epd` binding. |
-| `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. The engine over worker lists then holds a request of a held band and answers its ticket (`Unplaced::Held`). |
+| `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `scheduler` on an admission. The engine over worker lists then holds a request of a held band and answers its ticket (`Unplaced::Held`). |
 | `answering_refusal_blocks` | It lends each placing call an empty cell, `PlaceRequest::refusal_block_kept`, and answers a refused request by the block that `PlaceRequest::refusal_block` reads: its status, and its headers added. | `refusal` on a rate limit or a scheduler of an admission that a binding names. |
 | `counting_worker_load` | It keeps a `WorkerLoadGuard` on the worker from dispatch until completion (via `Placed::guard` / `Placed::ahead`, `Unsent::ahead` for a pair's prefill, or `Placement::guard` / `Placement::guard_ahead`) for every route sharing the pool. | `candidate.in_flight` in a `single` or `prefill` load limit of an admission that a binding names. |
 | `asking_controller` | It forwards decisions to a standalone controller over the wire. | No field. A load-limited spec keeps its priority table for frames sent before a push. |
 
 Each call takes the catalog by value, and a catalog can say more than one, as in `StageRegistry::builtin().stating_tenants().lending_rings()`.
-`naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks`, `counting_worker_load`, `asking_controller` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
+`naming_profiles`, `naming_peers`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks`, `counting_worker_load`, `asking_controller` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
-When deciding in its own process, it says `counting_worker_load`; under a controller address it clears that and says `asking_controller`.
+When deciding in its own process, it says `counting_worker_load` and `naming_peers`; under a controller address it says `asking_controller` instead.
 
 The standalone service declares `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests` and `answering_refusal_blocks` over every catalog.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
@@ -112,7 +113,7 @@ By the first the engine over worker lists keeps a table of holders for each prof
 By the second each request states its place on a lent ring by the profile that decides it: a canary's own, and one of two ring rules for one model.
 By the third it takes each request's estimated uncached tokens, ahead of the request's binding, so a binding matches by `match.uncached_tokens`.
 
-A host that links the library runs an admission under `mode: count-only`, and under `enforce` where its catalog says `holding_requests`.
+A host that links the library runs unscheduled `load_limits` and rate limits under every catalog, and a written `scheduler` where its catalog says `holding_requests`.
 This holds there in this build:
 
 - `InProcess::admission_counts` tells the host each admission's counts, by band and by answer.
@@ -131,8 +132,11 @@ This holds there in this build:
   A request that states none is charged one request and no token.
 
 - A limit of tokens trues a request up at its lease's end, so the pick of a request that it charges takes a lease.
-  A good end, `TransportClass::Ok`, that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
+  An end that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
   A pair settles at its decode's end.
+
+- An end that is not `TransportClass::Ok` refunds no input and confirms no cached estimate: it takes the output and any prompt overrun.
+  A handle dropped with counts and no report ends `TransportClass::Cancelled`.
 
 - Under such a spec a placement that holds a lease asks its host for the request's end.
   `Placement::owes_events` answers `true`, and the handle of `RequestEnd::of` is not empty.
@@ -164,7 +168,7 @@ This holds there in this build:
 
 - `InProcess::decide_at` and `PairLists::decide` judge and charge at each decision.
   A host that asks one again for the same request states a later attempt, or the request is judged and charged again.
-  Under `count-only` at a `share` under 1 the pair is counted and keeps no booking: `PairLists::decide` issues no lease.
+  `PairLists::decide` takes no hold step and keeps no booking: it issues no lease.
 
 - A pair that `PairLists::decide` decides is never trued up: no lease tells its end.
   Nor is it charged a token at its decision: that call states no size of its body.
@@ -177,7 +181,7 @@ This holds there in this build:
 
 - The engine's own task feeds the load limits each load snapshot.
   Where a host does not spawn it, a load limit that reads a `load.` name takes no report behind its list's first ask.
-  A held band's request soon counts as `would-hold` there, or waits out its ticket under `enforce`.
+  A held band's request soon waits out its ticket there.
 
 - A load limit lets a send go where its request ends, and the request's placement tells that end.
   A placement tells it by the outcome its host reports, and by its drop where its host reported none.
@@ -275,7 +279,7 @@ The judge refuses a spec for a reason the crate cannot know, such as a field no 
   That one is asked first, and the new one of a spec it took.
 
 - The SMG gateway's catalog carries one.
-  It refuses an admission under `enforce` whose hold that gateway cannot keep.
+  It refuses an admission with a written `scheduler` whose hold that gateway cannot keep.
   It says the two calls of the section above too, and the validator asks them behind its judge.
 
 - A judge on a table its host hands the gateway stays, and is asked ahead of the gateway's and of those two calls.

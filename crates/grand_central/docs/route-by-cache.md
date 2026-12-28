@@ -297,6 +297,75 @@ The gateway trims each of its own trees toward `max_size` at each sweep, and a t
 Grand Central bounds its own record of sent prefixes at `max_size` divided by the block size: at the defaults, 4,194,304 entries for a model, about 230 MB.
 [Index](policy-spec.md#index) has the full rules.
 
+## Read a prefix from another worker
+
+A request that leaves the worker holding its prefix makes its new worker compute that prefix again.
+A TokenSpeed engine can read it from the holder's memory instead, when the request names the holder.
+A gateway that places its own requests names it by default, under any profile.
+The spec needs no word for it: a worker takes part when its engine runs with `--peer-prefix-port`.
+
+Naming a peer moves no request.
+As the gateway sends a request to its worker, it looks for the worker that holds the most of the prompt.
+It names that worker when it holds at least 2048 tokens more than the request's own worker does.
+A busy holder counts too, but not one whose health check fails.
+Equally deep holders share the reads at random.
+
+A draining worker takes no request and can still be read from.
+So the sessions of a worker that is removed take their cached prefixes with them while it drains.
+A worker drains for 5 seconds by default, which is shorter than many sessions wait between two requests.
+Set an SMG gateway's `--drain-settle-secs` higher to give them time.
+
+Two workers can read from each other when their engines state the same cache identity.
+TokenSpeed engines do when they run the same model, weights and KV layout.
+A pair's prefill can read from a decode worker, the only worker that caches the replies it wrote.
+The workers of an `InferencePool` read from each other alone.
+
+The gateway finds a holder by the workers' cache events.
+So a worker that takes part streams its events even under a profile that reads none.
+Only gRPC workers stream them.
+
+`peer_reads` changes this for a model, in its `index` entry:
+
+| Field | What it does | Default |
+|---|---|---|
+| `enabled` | `false` names no peer. | `true` |
+| `min_tokens` | The fewest tokens a peer must hold past the request's own worker. | `2048` |
+| `domain_label` | A worker label: only workers with the same value of it read from each other. | Unset: no label is asked for |
+
+Set `domain_label` where some workers cannot reach others over RDMA.
+A worker without the label then takes no part.
+
+The default `min_tokens` suits a dense model, where a shorter read saves nothing.
+On an idle pool, a model with a small KV cache computes a short prompt faster than it fetches one.
+A higher value can suit it there, such as `8192`.
+
+The name is advice.
+If the holder has lost the prefix since, the engine computes it, and the answer is the same.
+The load that Grand Central counts for the request does not change either.
+
+Peer reads work beside `prefix-affinity`, not in its place.
+Each read copies a prefix onto one more worker, where it takes the room of another.
+A profile that spreads requests by load alone, or that spills early, copies far more and hits its caches less.
+
+On a sliding-window model, a prefix that was read serves only prompts that continue it to its end.
+A prompt that shares an earlier part of it is computed.
+A model with full attention has no such limit.
+
+No peer is named for these requests:
+
+- A request that a standalone service places.
+  A gateway there hears no cache events, and the service refuses `peer_reads`.
+
+- A request to a ZMQ worker, which streams no cache events.
+
+- A prompt that the gateway sends as text, not as token ids.
+
+- The prompts of a batch that are left once its lookups have taken a millisecond.
+
+`smg_peer_prefix_sources_total` and `smg_peer_prefix_source_tokens_total` count the prompts given a peer and the tokens the peers held for them.
+A prompt that asks for several samples counts once.
+What the engines read is in their own metrics, `tokenspeed:peer_consumed_tokens` and `tokenspeed:peer_estimation_error_tokens`.
+
 ## From the gateway's cache flags
 
 The gateway's flags write the spec for you.

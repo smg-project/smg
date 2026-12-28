@@ -410,7 +410,7 @@ impl GrpcRouter {
             );
         };
 
-        let (canonical_model_id, profile) =
+        let (canonical_model_id, profile, effort_refusal) =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
 
@@ -439,6 +439,15 @@ impl GrpcRouter {
             }
             if let Some(response) = refused {
                 return response;
+            }
+            if let Some(refusal) = effort_refusal {
+                return match self
+                    .pipeline
+                    .check_responses_validation_scope(tenant_meta, model_id)
+                {
+                    Ok(()) => refusal,
+                    Err(scope_refusal) => scope_refusal,
+                };
             }
 
             clear_unapplied_reasoning_keys(&mut body);
@@ -1190,30 +1199,44 @@ fn canonicalize_responses_request<'a>(
     worker_registry: &WorkerRegistry,
     body: &mut ResponsesRequest,
     model_id: &'a str,
-) -> (Cow<'a, str>, responses::ResponsesProfile) {
+) -> (Cow<'a, str>, responses::ResponsesProfile, Option<Response>) {
     let canonical_model = worker_registry.resolve_model_alias(model_id);
     let provider = ProviderProfile::for_resolved_model(model_id, canonical_model.as_deref());
-    let prompt_effort = body
-        .reasoning
-        .as_ref()
-        .and_then(|r| r.effort)
-        .map(|effort| {
-            provider.responses_reasoning_effort(
-                model_id,
-                canonical_model.as_deref(),
-                effort.as_str(),
-            )
-        });
+    let (prompt_effort, effort_refusal) = match body.reasoning.as_ref().and_then(|r| r.effort) {
+        Some(effort) => match provider.validate_responses_reasoning_effort(
+            model_id,
+            canonical_model.as_deref(),
+            effort.as_str(),
+        ) {
+            Ok(()) => (
+                Some(provider.responses_reasoning_effort(
+                    model_id,
+                    canonical_model.as_deref(),
+                    effort.as_str(),
+                )),
+                None,
+            ),
+            Err(err) => (
+                None,
+                Some(openai_protocol::validated::validation_error_response(&err)),
+            ),
+        },
+        None => (None, None),
+    };
     let profile = responses::ResponsesProfile {
         provider,
         prompt_effort,
     };
     let Some(canonical_model) = canonical_model else {
-        return (Cow::Borrowed(model_id), profile);
+        return (Cow::Borrowed(model_id), profile, effort_refusal);
     };
     body.model.clear();
     body.model.push_str(&canonical_model);
-    (Cow::Owned(canonical_model.to_string()), profile)
+    (
+        Cow::Owned(canonical_model.to_string()),
+        profile,
+        effort_refusal,
+    )
 }
 
 /// Echoed in every Response object the router writes, so a `mode: "pro"` request would read back as

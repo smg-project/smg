@@ -58,6 +58,54 @@ const _: () = assert!(MAX_WORDS * 64 <= u16::MAX as usize);
 const _: () = assert!(size_of::<Run>() == 32);
 const _: () = assert!(size_of::<RunWriter>() == 16);
 
+#[repr(C, align(64))]
+pub(super) struct RootRun {
+    pub(super) run: Run,
+    /// Holds the single child of a root that has no child table yet; cleared on promotion and
+    /// stays zero until the root empties.
+    pub(super) single_key: AtomicU64,
+    pub(super) single_val: AtomicU64,
+}
+
+impl RootRun {
+    #[inline]
+    pub(super) fn find_single(&self, key: u64) -> Option<(u32, u32)> {
+        (self.single_key.load(Ordering::Relaxed) == key).then(|| {
+            let entry = self.single_val.load(Ordering::Relaxed);
+            (entry as u32, (entry >> 32) as u32)
+        })
+    }
+}
+
+#[repr(C, align(64))]
+pub(super) struct RootWriter(pub(super) RunWriter);
+
+/// Dedicated root shard with reader and writer lines separated in one 128-byte padded slot.
+#[repr(C)]
+pub(super) struct RootSlot {
+    pub(super) run: RootRun,
+    pub(super) writer: RootWriter,
+}
+
+const _: () = assert!(size_of::<RootRun>() == 64);
+const _: () = assert!(size_of::<RootSlot>() == 128);
+const _: () = assert!(size_of::<CachePadded<RootSlot>>() == 128);
+
+impl RootSlot {
+    pub(super) fn new(parent: u32) -> Self {
+        let writer = RunWriter::blank();
+        writer.parent.store(parent, Ordering::Relaxed);
+        Self {
+            run: RootRun {
+                run: Run::blank(),
+                single_key: AtomicU64::new(0),
+                single_val: AtomicU64::new(0),
+            },
+            writer: RootWriter(writer),
+        }
+    }
+}
+
 impl RunWriter {
     pub(super) fn blank() -> Self {
         Self {
@@ -291,11 +339,12 @@ const _: () = assert!(RUN_DIR.is_multiple_of(DIR_BLOCK));
 
 type DirBlock = Box<[OnceLock<RunChunk>]>;
 
+#[repr(C)]
 pub(super) struct RunSlab {
+    pub(super) free: SegQueue<u32>,
+    pub(super) next: CachePadded<AtomicU32>,
     pub(super) first: DirBlock,
     pub(super) dir: Box<[OnceLock<DirBlock>]>,
-    pub(super) next: AtomicU32,
-    pub(super) free: SegQueue<u32>,
     pub(super) words: usize,
     pub(super) live_words: AtomicUsize,
 }
@@ -303,10 +352,10 @@ pub(super) struct RunSlab {
 impl RunSlab {
     pub(super) fn new(words: usize) -> Self {
         Self {
+            free: SegQueue::new(),
+            next: CachePadded::new(AtomicU32::new(0)),
             first: (0..DIR_BLOCK).map(|_| OnceLock::new()).collect(),
             dir: (0..RUN_DIR / DIR_BLOCK).map(|_| OnceLock::new()).collect(),
-            next: AtomicU32::new(0),
-            free: SegQueue::new(),
             words,
             live_words: AtomicUsize::new(0),
         }

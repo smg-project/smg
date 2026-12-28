@@ -910,13 +910,42 @@ fn a_cut_that_names_an_id_twice_lays_its_last_row_alone() {
             ..first
         };
         cut.rows.push(again.clone());
-        assert!(lay(&standby.objects, &standby.store, cut), "{name}");
+        assert!(lay(&standby.objects, &standby.store, cut.clone()), "{name}");
         let registry = standby.objects.registry();
         assert!(registry.get_by_url(A).is_none(), "{name}: the first row");
         let object = standby.object(B).expect("the last row's object");
-        assert_eq!(standby.objects.row_of(&object), Some(again), "{name}");
+        assert_eq!(
+            standby.objects.row_of(&object),
+            Some(again.clone()),
+            "{name}"
+        );
         assert_eq!(registry.len(), 1, "{name}: one object an id");
         assert_eq!(standby.objects.object(id), Some(object), "{name}");
+
+        let replay = StoreCheckpoint {
+            at: Position {
+                seq: cut.at.seq + 1,
+                term: cut.at.term,
+            },
+            epoch: cut.epoch + 1,
+            rows: cut.rows,
+        };
+        assert!(
+            lay(&standby.objects, &standby.store, replay),
+            "{name}: replay"
+        );
+        assert!(
+            registry.get_by_url(A).is_none(),
+            "{name}: replay keeps A absent"
+        );
+        let object = standby.object(B).expect("replay keeps B");
+        assert_eq!(
+            standby.objects.row_of(&object),
+            Some(again),
+            "{name}: replay"
+        );
+        assert_eq!(registry.len(), 1, "{name}: replay keeps one object");
+        assert_eq!(standby.objects.object(id), Some(object), "{name}: replay");
         let left = MembershipChange::Removed { id };
         assert!(hand(&standby, 1, left, None), "{name}: the removal");
         assert!(registry.is_empty(), "{name}: no object with no row");
@@ -2021,4 +2050,91 @@ fn a_resumed_relabel_keeps_an_open_circuit_breaker_open_while_installing_veto() 
         CircuitState::Open,
         "resumed relabel must not synthesize a Pending->Ready transition that readmits an open breaker"
     );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn single_address_move_in_reconcile_publishes_atomically() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (name, lay) in LAYS {
+        let leader = Replica::new();
+        leader.upsert(facts(1, "gold"));
+        leader.upsert(WorkerFacts {
+            key: B.to_owned(),
+            engine: B.to_owned(),
+            ..facts(1, "gold")
+        });
+        let base_cut = leader.objects.checkpoint(&leader.store);
+
+        let standby = Arc::new(Replica::new());
+        assert!(
+            lay(&standby.objects, &standby.store, base_cut.clone()),
+            "{name}"
+        );
+        let moved_row = base_cut
+            .rows
+            .iter()
+            .find(|r| r.facts.key == B)
+            .expect("row B")
+            .clone();
+        let moved_id = moved_row.id;
+        let old_b = standby.objects.object_of(moved_id).expect("old B");
+        let keep_a = standby
+            .objects
+            .object_of(
+                base_cut
+                    .rows
+                    .iter()
+                    .find(|r| r.facts.key == A)
+                    .expect("row A")
+                    .id,
+            )
+            .expect("keep A");
+
+        let moved_url = "http://moved-worker:8080";
+        let mut next_rows = base_cut.rows.clone();
+        for row in &mut next_rows {
+            if row.id == moved_id {
+                row.revision += 1;
+                row.facts.key = moved_url.to_owned();
+                row.facts.engine = moved_url.to_owned();
+            }
+        }
+        let move_cut = StoreCheckpoint {
+            at: Position {
+                seq: base_cut.at.seq + 1,
+                term: base_cut.at.term,
+            },
+            epoch: base_cut.epoch + 1,
+            rows: next_rows,
+        };
+
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_copy = Arc::clone(&hook_ran);
+        let standby_in_hook = Arc::clone(&standby);
+        let keep_a_copy = Arc::clone(&keep_a);
+        let old_b_copy = Arc::clone(&old_b);
+        let _hook = Objects::<Members>::on_after_end_for_test(move |ended_id| {
+            if ended_id != moved_id {
+                return;
+            }
+            hook_ran_copy.store(true, Ordering::SeqCst);
+            let fleet = standby_in_hook.objects.registry().global_generation();
+            assert_eq!(
+                fleet.members().len(),
+                2,
+                "{name}: address move must not publish an intermediate fleet missing the moved worker"
+            );
+            assert!(fleet.members().iter().any(|w| Arc::ptr_eq(w, &keep_a_copy)));
+            assert!(fleet.members().iter().any(|w| Arc::ptr_eq(w, &old_b_copy)));
+        });
+
+        assert!(lay(&standby.objects, &standby.store, move_cut), "{name}");
+        assert!(hook_ran.load(Ordering::SeqCst), "{name}: end hook must run");
+        let after = standby.objects.registry().global_generation();
+        assert_eq!(after.members().len(), 2, "{name}: final fleet");
+        assert!(after.members().iter().any(|w| w.url() == A));
+        assert!(after.members().iter().any(|w| w.url() == moved_url));
+    }
 }

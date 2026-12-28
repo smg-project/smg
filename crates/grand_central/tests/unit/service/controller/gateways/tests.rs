@@ -1763,7 +1763,6 @@ async fn a_controller_wake_grants_a_first_fit_follower_after_starved_promotion_b
             }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "size": 8,
             "queues": [

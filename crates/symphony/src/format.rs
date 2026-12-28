@@ -618,10 +618,11 @@ impl Format {
         self
     }
 
-    /// Records the model's end-of-sequence and stop tokens in the order given: terminal stops
-    /// feed [`Self::is_stop_token`] for grammar constraints, and all declared stops mark the
-    /// text-mode end-of-turn boundary when [`Engine::past_the_end`](crate::Engine::past_the_end)
-    /// runs without [`Engine::with_explicit_stop_ranges`](crate::Engine::with_explicit_stop_ranges).
+    /// Records `stops` (the model's end-of-sequence and stop tokens), each once in the order
+    /// given. Those that are terminals of the table feed [`Self::is_stop_token`], which tells a
+    /// constraint derived from the table which closing terminals the model's stop writes. Parsing
+    /// does not change, since the stop decoder hides these tokens, except that each of them,
+    /// terminal or not, ends the turn under [`Engine::past_the_end`](crate::Engine::past_the_end).
     #[must_use]
     pub fn stop_tokens<'t>(mut self, stops: impl IntoIterator<Item = &'t str>) -> Self {
         for stop in stops {
@@ -654,12 +655,23 @@ impl Format {
         &self.extra_stop_tokens
     }
 
-    /// All stop tokens declared on the table, both terminal and non-terminal.
-    pub fn all_stop_tokens(&self) -> impl Iterator<Item = &str> {
-        self.stop_tokens
-            .iter()
-            .chain(self.extra_stop_tokens.iter())
-            .map(String::as_str)
+    /// Whether the terminal's text holds one of [`Self::stop_tokens`]: the stop itself, or a
+    /// close marker that a template writes with the stop after it.
+    pub(crate) fn holds_a_stop(&self, index: usize) -> bool {
+        let text = self.terminals[index].text.as_str();
+        let mut stops = self.stop_tokens.iter().chain(&self.extra_stop_tokens);
+        stops.any(|stop| text.contains(stop.as_str()))
+    }
+
+    /// The stops that [`Engine::past_the_end`](crate::Engine::past_the_end) finds in the text of
+    /// a table with a state marked [`Self::framing`]: those that are no terminals. A caller that
+    /// decodes for such an engine must not let the decoder hide them.
+    pub fn stops_found_in_text(&self) -> &[String] {
+        if self.states.iter().any(|state| state.framing) {
+            &self.extra_stop_tokens
+        } else {
+            &[]
+        }
     }
 
     #[must_use]

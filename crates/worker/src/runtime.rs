@@ -151,7 +151,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
-    load::state::decode_member_tag,
+    load::state::{decode_member_tag, LoadKey},
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -920,11 +920,13 @@ impl LoadTimeline {
 #[derive(Debug)]
 pub struct WorkerRuntime {
     status: AtomicU8,
+    status_epoch: AtomicU64,
     cache_trace_epochs_valid: AtomicBool,
     consecutive_failures: AtomicUsize,
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
+    load_key: LoadKey,
     load_timeline_enabled: AtomicBool,
     load_timeline: Mutex<LoadTimeline>,
     /// Admission must claim against the engine's running window, not read `load_counter`: two
@@ -963,6 +965,7 @@ pub struct WorkerRuntime {
     contact_state: AtomicU64,
     unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
+    load_record_seq: AtomicU64,
     engine_stalled: AtomicBool,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
@@ -971,9 +974,6 @@ pub struct WorkerRuntime {
     divert_until_ms: AtomicU64,
     /// Per-engine streaming activity counters and busy clock.
     activity: ArcSwap<EngineActivity>,
-    /// One lock for the whole book: a request's end racing another's start would otherwise lose
-    /// the busy interval.
-    prefill: Mutex<PrefillBook>,
     has_load_observers: AtomicBool,
     load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
     load_observers_write: Mutex<u64>,
@@ -996,6 +996,11 @@ pub struct EngineActivity {
     tracked_in_flight: AtomicUsize,
     producing_streams: AtomicUsize,
     last_load_sample: AtomicUsize,
+    /// One lock for the whole book: a request's end racing another's start would otherwise lose
+    /// the busy interval.
+    prefill: Mutex<PrefillBook>,
+    encoded_cold_start_answered: AtomicBool,
+    encoded_cold_start: Mutex<ColdStartClock>,
 }
 
 impl EngineActivity {
@@ -1007,7 +1012,162 @@ impl EngineActivity {
             tracked_in_flight: AtomicUsize::new(0),
             producing_streams: AtomicUsize::new(0),
             last_load_sample: AtomicUsize::new(0),
+            prefill: Mutex::new(PrefillBook::default()),
+            encoded_cold_start_answered: AtomicBool::new(false),
+            encoded_cold_start: Mutex::new(ColdStartClock::default()),
         }
+    }
+
+    /// Record that a prefill started on this engine generation.
+    pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
+        self.note_prefill_started_at(tokens, timed, super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_prefill_started`] at `now_ms` on the gateway clock.
+    pub fn note_prefill_started_at(&self, tokens: u64, timed: bool, now_ms: u64) {
+        self.prefill.lock().started(tokens, timed, now_ms);
+    }
+
+    /// Record that a prefill finished on this engine generation.
+    pub fn note_prefill_ended(&self, tokens: u64, timed: bool, cached: Option<u64>) {
+        self.note_prefill_ended_at(
+            tokens,
+            timed,
+            cached,
+            super::health::liveness::now_ms().max(1),
+        );
+    }
+
+    /// [`Self::note_prefill_ended`] at `now_ms` on the gateway clock.
+    pub fn note_prefill_ended_at(
+        &self,
+        tokens: u64,
+        timed: bool,
+        cached: Option<u64>,
+        now_ms: u64,
+    ) {
+        self.prefill.lock().ended(tokens, timed, cached, now_ms);
+    }
+
+    /// Estimated prefill throughput for this engine generation, or `0` until sampled.
+    pub fn prefill_rate_tps(&self) -> u64 {
+        self.prefill.lock().rate_tps
+    }
+
+    /// Estimated time to drain the prefill backlog on this engine generation.
+    pub fn prefill_backlog(&self) -> Duration {
+        self.prefill.lock().eta(0)
+    }
+
+    /// Estimated prefill time for `tokens` behind this engine generation's pending backlog.
+    pub fn prefill_eta(&self, tokens: u64) -> Duration {
+        self.prefill.lock().eta(tokens)
+    }
+
+    /// Time since this engine generation last answered a prefill, or `None` if it never has.
+    pub fn prefill_answered_ago(&self) -> Option<Duration> {
+        self.prefill_answered_ago_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_answered_ago`] as of `now_ms` on the gateway clock.
+    pub fn prefill_answered_ago_at(&self, now_ms: u64) -> Option<Duration> {
+        self.prefill.lock().answered_ago(now_ms)
+    }
+
+    /// Stamp now as the last time a decode worker showed output from KV this engine generation
+    /// handed off.
+    pub fn note_prefill_handoff(&self) {
+        self.note_prefill_handoff_at(super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_prefill_handoff`] at `now_ms` on the gateway clock.
+    pub fn note_prefill_handoff_at(&self, now_ms: u64) {
+        self.prefill.lock().handed_off(now_ms);
+    }
+
+    /// Time since this engine generation's last decode-witnessed KV handoff, or `None`.
+    pub fn prefill_handed_off_ago(&self) -> Option<Duration> {
+        self.prefill_handed_off_ago_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_handed_off_ago`] as of `now_ms` on the gateway clock.
+    pub fn prefill_handed_off_ago_at(&self, now_ms: u64) -> Option<Duration> {
+        self.prefill.lock().handed_off_ago(now_ms)
+    }
+
+    /// Whether `tokens` or a pending prompt exceeds the longest prompt this engine generation has
+    /// answered.
+    pub fn prefill_cold_shape(&self, tokens: u64) -> bool {
+        self.prefill.lock().cold_shape(tokens)
+    }
+
+    /// Duration of this engine generation's current unanswered prefill run, or `None`.
+    pub fn prefill_unanswered_run(&self) -> Option<Duration> {
+        self.prefill_unanswered_run_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_unanswered_run`] as of `now_ms` on the gateway clock.
+    pub fn prefill_unanswered_run_at(&self, now_ms: u64) -> Option<Duration> {
+        self.prefill.lock().unanswered_run(now_ms)
+    }
+
+    /// Cumulative unanswered prefill time on this engine generation since its last answer.
+    pub fn prefill_unanswered_total(&self) -> Duration {
+        self.prefill_unanswered_total_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_unanswered_total`] as of `now_ms` on the gateway clock.
+    pub fn prefill_unanswered_total_at(&self, now_ms: u64) -> Duration {
+        self.prefill.lock().unanswered_total(now_ms)
+    }
+
+    /// Whether this engine generation has answered a behind-encode prefill.
+    #[inline]
+    pub fn encoded_cold_start_answered(&self) -> bool {
+        self.encoded_cold_start_answered.load(Ordering::Acquire)
+    }
+
+    /// Record that a behind-encode prefill started on this engine generation.
+    pub fn note_encoded_cold_start_started(&self) {
+        self.note_encoded_cold_start_started_at(super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_encoded_cold_start_started`] at `now_ms` on the gateway clock.
+    pub fn note_encoded_cold_start_started_at(&self, now_ms: u64) {
+        if self.encoded_cold_start_answered() {
+            return;
+        }
+        self.encoded_cold_start.lock().started(now_ms);
+    }
+
+    /// Record that a behind-encode prefill finished on this engine generation.
+    pub fn note_encoded_cold_start_ended(&self, answered: bool) {
+        self.note_encoded_cold_start_ended_at(answered, super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_encoded_cold_start_ended`] at `now_ms` on the gateway clock.
+    pub fn note_encoded_cold_start_ended_at(&self, answered: bool, now_ms: u64) {
+        if self.encoded_cold_start_answered() {
+            return;
+        }
+        if self.encoded_cold_start.lock().ended(answered, now_ms) {
+            self.encoded_cold_start_answered
+                .store(true, Ordering::Release);
+        }
+    }
+
+    /// Unanswered behind-encode time before this engine generation's first encoded answer, or
+    /// `None` once warm.
+    pub fn encoded_cold_start_unanswered_total(&self) -> Option<Duration> {
+        self.encoded_cold_start_unanswered_total_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::encoded_cold_start_unanswered_total`] as of `now_ms` on the gateway clock.
+    pub fn encoded_cold_start_unanswered_total_at(&self, now_ms: u64) -> Option<Duration> {
+        if self.encoded_cold_start_answered() {
+            return None;
+        }
+        self.encoded_cold_start.lock().unanswered_total(now_ms)
     }
 
     pub fn note_tracked_started(&self) {
@@ -1109,6 +1269,58 @@ fn bump_failure_seq(cur: u64) -> u64 {
 
 fn advance_epoch_word(cur: u64) -> u64 {
     (cur & CONTACT_EPOCH_MASK).wrapping_add(CONTACT_EPOCH_STEP) | (cur & FAILURE_SEQ_MASK)
+}
+
+#[derive(Debug, Default)]
+struct ColdStartClock {
+    answered: bool,
+    pending: u32,
+    run_since_ms: u64,
+    unanswered_ms: u64,
+}
+
+impl ColdStartClock {
+    fn started(&mut self, now_ms: u64) {
+        if self.answered {
+            return;
+        }
+        if self.pending == 0 {
+            self.run_since_ms = now_ms.max(1);
+        }
+        self.pending = self.pending.saturating_add(1);
+    }
+
+    fn ended(&mut self, answered: bool, now_ms: u64) -> bool {
+        if self.answered {
+            return false;
+        }
+        self.pending = self.pending.saturating_sub(1);
+        if answered {
+            self.answered = true;
+            self.pending = 0;
+            self.run_since_ms = 0;
+            self.unanswered_ms = 0;
+            return true;
+        }
+        if self.pending == 0 && self.run_since_ms > 0 {
+            self.unanswered_ms = self
+                .unanswered_ms
+                .saturating_add(now_ms.saturating_sub(self.run_since_ms));
+            self.run_since_ms = 0;
+        }
+        false
+    }
+
+    fn unanswered_total(&self, now_ms: u64) -> Option<Duration> {
+        (!self.answered).then(|| {
+            let open = if self.pending > 0 && self.run_since_ms > 0 {
+                now_ms.saturating_sub(self.run_since_ms)
+            } else {
+                0
+            };
+            Duration::from_millis(self.unanswered_ms.saturating_add(open))
+        })
+    }
 }
 
 /// Only streaming prompts are timed; a non-streaming prompt counts in the backlog but opens no busy
@@ -1403,6 +1615,7 @@ impl WorkerRuntime {
     pub fn new(url: &str, initial_status: WorkerStatus) -> Self {
         Self {
             status: AtomicU8::new(initial_status as u8),
+            status_epoch: AtomicU64::new(0),
             cache_trace_epochs_valid: AtomicBool::new(!matches!(
                 initial_status,
                 WorkerStatus::NotReady | WorkerStatus::Failed
@@ -1411,6 +1624,7 @@ impl WorkerRuntime {
             consecutive_successes: AtomicUsize::new(0),
             total_pending_probes: AtomicUsize::new(0),
             load_counter: AtomicUsize::new(0),
+            load_key: LoadKey::for_url(url),
             load_timeline_enabled: AtomicBool::new(false),
             load_timeline: Mutex::new(LoadTimeline::default()),
             pd_admitted: AtomicUsize::new(0),
@@ -1438,6 +1652,7 @@ impl WorkerRuntime {
             contact_state: AtomicU64::new(0),
             unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
+            load_record_seq: AtomicU64::new(0),
             engine_stalled: AtomicBool::new(false),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -1445,7 +1660,6 @@ impl WorkerRuntime {
             warmup_base_blocks: AtomicUsize::new(0),
             divert_until_ms: AtomicU64::new(0),
             activity: ArcSwap::from_pointee(EngineActivity::new(super::health::liveness::now_ms())),
-            prefill: Mutex::new(PrefillBook::default()),
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
             load_observers_write: Mutex::new(0),
@@ -1457,6 +1671,12 @@ impl WorkerRuntime {
             kv_events: OnceLock::new(),
             liveness_guard: ArcSwapOption::empty(),
         }
+    }
+
+    /// Dense slot handle for O(1) scored-load lookup in [`crate::load::state::LoadSnapshot`].
+    #[inline(always)]
+    pub fn load_key(&self) -> &LoadKey {
+        &self.load_key
     }
 
     pub fn note_admitted(&self) {
@@ -2035,11 +2255,33 @@ impl WorkerRuntime {
         self.pushed_loads.store(true, Ordering::Relaxed);
     }
 
+    /// Called only from `liveness::on_load_report_on`, under `liveness_lock` and after its
+    /// superseded check: the stall fences compare this seq under that lock, against accepted
+    /// pushed reports alone.
+    pub(crate) fn note_pushed_load_report(&self) {
+        self.load_record_seq.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn load_record_seq(&self) -> u64 {
+        self.load_record_seq.load(Ordering::Acquire)
+    }
+
     /// The monitor that took this worker's load records stopped: the worker
     /// reads as one whose stream never pushed, until that stream's next
-    /// record ([`Self::note_load_record`]).
+    /// record ([`Self::note_load_record`]). Preserves `engine_stalled`.
     pub(crate) fn forget_load_records(&self) {
         self.pushed_loads.store(false, Ordering::Relaxed);
+    }
+
+    /// Clears `pushed_loads` and `engine_stalled` under `liveness_lock` if `expected_seq` matches.
+    pub(crate) fn retire_load_records(&self, expected_seq: Option<u64>) -> bool {
+        let _liveness = self.liveness_lock.lock();
+        if expected_seq.is_some_and(|seq| self.load_record_seq() != seq) {
+            return false;
+        }
+        self.pushed_loads.store(false, Ordering::Relaxed);
+        self.engine_stalled.store(false, Ordering::Relaxed);
+        true
     }
 
     pub fn pushes_load_records(&self) -> bool {
@@ -2107,22 +2349,23 @@ impl WorkerRuntime {
         self.activity.load().progress_reference_ms()
     }
 
+    /// Record a prefill start; capture [`Self::engine_activity`] once across engine replacements.
     pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
-        self.note_prefill_started_at(tokens, timed, super::health::liveness::now_ms().max(1));
+        self.activity.load().note_prefill_started(tokens, timed);
     }
 
     /// [`Self::note_prefill_started`] at `now_ms` on the gateway clock.
     pub fn note_prefill_started_at(&self, tokens: u64, timed: bool, now_ms: u64) {
-        self.prefill.lock().started(tokens, timed, now_ms);
+        self.activity
+            .load()
+            .note_prefill_started_at(tokens, timed, now_ms);
     }
 
+    /// Record a prefill end; prefer one captured [`Self::engine_activity`] across replacements.
     pub fn note_prefill_ended(&self, tokens: u64, timed: bool, cached: Option<u64>) {
-        self.note_prefill_ended_at(
-            tokens,
-            timed,
-            cached,
-            super::health::liveness::now_ms().max(1),
-        );
+        self.activity
+            .load()
+            .note_prefill_ended(tokens, timed, cached);
     }
 
     /// [`Self::note_prefill_ended`] at `now_ms` on the gateway clock.
@@ -2133,70 +2376,72 @@ impl WorkerRuntime {
         cached: Option<u64>,
         now_ms: u64,
     ) {
-        self.prefill.lock().ended(tokens, timed, cached, now_ms);
+        self.activity
+            .load()
+            .note_prefill_ended_at(tokens, timed, cached, now_ms);
     }
 
     pub fn prefill_rate_tps(&self) -> u64 {
-        self.prefill.lock().rate_tps
+        self.activity.load().prefill_rate_tps()
     }
 
     pub fn prefill_backlog(&self) -> Duration {
-        self.prefill.lock().eta(0)
+        self.activity.load().prefill_backlog()
     }
 
     pub fn prefill_eta(&self, tokens: u64) -> Duration {
-        self.prefill.lock().eta(tokens)
+        self.activity.load().prefill_eta(tokens)
     }
 
     pub fn prefill_answered_ago(&self) -> Option<Duration> {
-        self.prefill_answered_ago_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_answered_ago()
     }
 
     /// [`Self::prefill_answered_ago`] as of `now_ms` on the gateway clock.
     pub fn prefill_answered_ago_at(&self, now_ms: u64) -> Option<Duration> {
-        self.prefill.lock().answered_ago(now_ms)
+        self.activity.load().prefill_answered_ago_at(now_ms)
     }
 
     /// Stamp now as the last time a decode worker showed output from KV this prefill worker handed
     /// off, apart from its answers.
     pub fn note_prefill_handoff(&self) {
-        self.note_prefill_handoff_at(super::health::liveness::now_ms().max(1));
+        self.activity.load().note_prefill_handoff();
     }
 
     /// [`Self::note_prefill_handoff`] at `now_ms` on the gateway clock.
     pub fn note_prefill_handoff_at(&self, now_ms: u64) {
-        self.prefill.lock().handed_off(now_ms);
+        self.activity.load().note_prefill_handoff_at(now_ms);
     }
 
     pub fn prefill_handed_off_ago(&self) -> Option<Duration> {
-        self.prefill_handed_off_ago_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_handed_off_ago()
     }
 
     /// [`Self::prefill_handed_off_ago`] as of `now_ms` on the gateway clock.
     pub fn prefill_handed_off_ago_at(&self, now_ms: u64) -> Option<Duration> {
-        self.prefill.lock().handed_off_ago(now_ms)
+        self.activity.load().prefill_handed_off_ago_at(now_ms)
     }
 
     pub fn prefill_cold_shape(&self, tokens: u64) -> bool {
-        self.prefill.lock().cold_shape(tokens)
+        self.activity.load().prefill_cold_shape(tokens)
     }
 
     pub fn prefill_unanswered_run(&self) -> Option<Duration> {
-        self.prefill_unanswered_run_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_unanswered_run()
     }
 
     /// [`Self::prefill_unanswered_run`] as of `now_ms` on the gateway clock.
     pub fn prefill_unanswered_run_at(&self, now_ms: u64) -> Option<Duration> {
-        self.prefill.lock().unanswered_run(now_ms)
+        self.activity.load().prefill_unanswered_run_at(now_ms)
     }
 
     pub fn prefill_unanswered_total(&self) -> Duration {
-        self.prefill_unanswered_total_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_unanswered_total()
     }
 
     /// [`Self::prefill_unanswered_total`] as of `now_ms` on the gateway clock.
     pub fn prefill_unanswered_total_at(&self, now_ms: u64) -> Duration {
-        self.prefill.lock().unanswered_total(now_ms)
+        self.activity.load().prefill_unanswered_total_at(now_ms)
     }
 
     pub fn swap_waiting_reqs(&self, waiting: i64) -> i64 {
@@ -2218,6 +2463,14 @@ impl WorkerRuntime {
         WorkerStatus::from_u8(self.status.load(Ordering::Acquire))
     }
 
+    pub(crate) fn status_epoch(&self) -> u64 {
+        self.status_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_status_epoch(&self) {
+        self.status_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(super) fn cache_trace_epochs_valid(&self) -> bool {
         self.cache_trace_epochs_valid.load(Ordering::Acquire)
     }
@@ -2231,6 +2484,7 @@ impl WorkerRuntime {
             self.drained_at.store(self.revision(), Ordering::Release);
         }
         self.status.store(status as u8, Ordering::Release);
+        self.status_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     #[cfg(feature = "workflow")]
@@ -3258,6 +3512,65 @@ pub(crate) mod tests {
             runtime.prefill_unanswered_total_at(21_000),
             Duration::from_secs(1),
             "the run after the answer, from its start"
+        );
+    }
+
+    #[test]
+    fn encoded_cold_start_tracks_burst_and_banked_time_independently_of_plain_answers() {
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        let activity = runtime.engine_activity();
+        assert!(!activity.encoded_cold_start_answered());
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(1_000),
+            Some(Duration::ZERO),
+            "fresh worker starts cold"
+        );
+        // Plain text prefill answers leave the behind-encode cold-start clock untouched.
+        activity.note_prefill_started_at(42, true, 1_000);
+        activity.note_prefill_ended_at(42, true, Some(0), 2_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(5_000),
+            Some(Duration::ZERO),
+            "plain text answers do not clear behind-encode cold start"
+        );
+        // Concurrent burst shares one open-run start and banks once the last request drops.
+        activity.note_encoded_cold_start_started_at(5_000);
+        activity.note_encoded_cold_start_started_at(8_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(10_000),
+            Some(Duration::from_secs(5)),
+            "burst measures from the first dispatch"
+        );
+        activity.note_encoded_cold_start_ended_at(false, 12_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(15_000),
+            Some(Duration::from_secs(10)),
+            "still open while one request remains in flight"
+        );
+        activity.note_encoded_cold_start_ended_at(false, 15_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(30_000),
+            Some(Duration::from_secs(10)),
+            "banked after burst ends without answer; idle time adds nothing"
+        );
+        activity.note_encoded_cold_start_started_at(30_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(34_000),
+            Some(Duration::from_secs(14)),
+            "banked plus open run"
+        );
+        activity.note_encoded_cold_start_ended_at(true, 34_000);
+        assert!(activity.encoded_cold_start_answered());
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(40_000),
+            None,
+            "first encoded answer flips worker warm"
+        );
+        activity.note_encoded_cold_start_ended_at(false, 45_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(50_000),
+            None,
+            "late drop after answer stays warm"
         );
     }
 
@@ -5129,6 +5442,30 @@ pub(crate) mod tests {
         assert_eq!(runtime.pd_queue.lock().min_rooms, Some(usize::MAX));
         runtime.pd_dequeue(p);
         assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+    }
+
+    #[test]
+    fn forget_load_records_preserves_engine_stalled_while_retire_clears_it() {
+        let runtime = WorkerRuntime::new("grpc://w:30002", WorkerStatus::Ready);
+        runtime.note_load_record();
+        runtime.note_engine_stall(true);
+        assert!(runtime.pushes_load_records());
+        assert!(runtime.engine_stalled());
+
+        runtime.forget_load_records();
+        assert!(!runtime.pushes_load_records());
+        assert!(
+            runtime.engine_stalled(),
+            "forgetting load records on monitor stop must preserve engine_stalled"
+        );
+
+        runtime.note_load_record();
+        assert!(runtime.retire_load_records(None));
+        assert!(!runtime.pushes_load_records());
+        assert!(
+            !runtime.engine_stalled(),
+            "retiring load records must clear engine_stalled"
+        );
     }
 
     #[test]

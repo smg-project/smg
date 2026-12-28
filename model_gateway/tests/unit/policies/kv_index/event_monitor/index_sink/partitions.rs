@@ -589,6 +589,7 @@ async fn sixty_second_partition_recovers_via_out_of_range_resync_and_snapshot() 
             applied: 1001,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert!(!host.is_rank_degraded(0));
@@ -723,6 +724,7 @@ async fn sixty_second_partition_partial_snapshot_stays_degraded_until_out_of_ran
             applied: 1000,
             replay_pending: false,
             degraded: true,
+            publisher_incarnation: 0,
         })
     );
     assert!(host.is_rank_degraded(0));
@@ -879,6 +881,7 @@ async fn sixty_second_partition_partial_snapshot_stays_degraded_until_out_of_ran
             applied: 1007,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert!(!host.is_rank_degraded(0));

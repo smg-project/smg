@@ -197,6 +197,23 @@ async fn a_moving_upload_is_read_past_the_request_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refused_moving_upload_is_read_past_the_request_timeout_too() {
+    let router_config = RouterConfig::builder()
+        .stream_body_stall_timeout_secs(1)
+        .request_timeout_secs(2)
+        .build_unchecked();
+    let mut context = context_of(router_config);
+    let bucket = Arc::new(middleware::TokenBucket::new(1, 0));
+    bucket.try_acquire(1.0).expect("the only token");
+    Arc::get_mut(&mut context).expect("one owner").rate_limiter = Some(bucket);
+    let gateway = Gateway::new(context.worker_registry.clone());
+    let started = tokio::time::Instant::now();
+    let response = answer_of(app_of(context, gateway), moving_upload()).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(started.elapsed(), Duration::from_secs(6));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_chunked_upload_over_the_payload_limit_keeps_400_invalid_multipart() {
     let head = Bytes::from_static(
         b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n",

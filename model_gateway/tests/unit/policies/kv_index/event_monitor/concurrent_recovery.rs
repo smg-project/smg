@@ -605,6 +605,7 @@ fn clean_cursor(applied: u64, replay_pending: bool) -> KvCursor {
         applied,
         replay_pending,
         degraded: false,
+        publisher_incarnation: 0,
     }
 }
 

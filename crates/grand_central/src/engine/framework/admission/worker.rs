@@ -133,7 +133,7 @@ impl Held {
         (changed, url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
     ) -> Option<(u64, bool)> {
-        if !changed && self.valid_through != 0 && now <= self.valid_through {
+        if !changed && !self.due(now) {
             return Some((self.valid_through, false));
         }
         let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
@@ -390,9 +390,11 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    /// Returns whether an enforced queue pool gained free room past its turns out.
+    /// Closes the latch where an enforced queue level lost room (which [`Since::crossed_in`]
+    /// relies on), and returns whether an enforced queue pool gained free room past its turns out.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
         let mut gained = false;
+        let mut lost = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let room = &self.pools[pool];
             let free = room.free.iter().enumerate();
@@ -401,11 +403,18 @@ impl LoadLimits {
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
                     let prev = free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
-                    if has && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
-                        gained = true;
+                    if has {
+                        if i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
+                            gained = true;
+                        }
+                    } else {
+                        lost = true;
                     }
                 }
             }
+        }
+        if lost {
+            self.close(pool);
         }
         self.moved_counted(pool, was, is);
         gained
@@ -435,7 +444,9 @@ impl LoadLimits {
         };
         for (at, (rule, counted)) in self.limits().enumerate() {
             if rule.pool == pool {
-                let bit = NOT_READY | uncounted_bit(at);
+                let bit = NOT_READY
+                    | uncounted_bit(at)
+                    | if rule.reads_report() { UNREPORTED } else { 0 };
                 turned(was & bit == 0, is & bit == 0, counted);
             }
         }
@@ -634,7 +645,7 @@ impl Since {
             self.mark_sizing_dirty();
             #[cfg(test)]
             super::tests::run_the_room_step();
-            if self.load.room_lock.is_some() && self.load_limits.takes_ends {
+            if self.load_limits.reads_request() && self.load_limits.takes_ends {
                 self.refreshed_room();
             }
         }
@@ -721,7 +732,7 @@ impl Since {
                 return self.stabilize(false);
             }
         }
-        if publish && self.load.room_lock.is_some() {
+        if publish && self.load_limits.reads_request() {
             return self.publish_request_room();
         }
         self.mark_sizing_dirty();
@@ -748,11 +759,11 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn publish_request_room(&self) -> bool {
-        let Some(lock) = self.load.room_lock.as_deref() else {
+        if !self.load_limits.reads_request() {
             return false;
-        };
+        }
         let mut deferred = DeferredPanics::default();
-        let guard = lock.lock();
+        let guard = self.load.judging.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
         loop {
             let turn = self.load.restating.load(SeqCst);
@@ -815,12 +826,18 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn crossed(&self) -> u64 {
-        self.crossed_with_pending(None)
+        #[cfg(test)]
+        super::tests::run_the_wait_step(
+            self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
+        );
+        let mut deferred = DeferredPanics::default();
+        let _judging = self.load.judging.lock();
+        self.crossed_in(None, &mut deferred)
     }
 
     #[cold]
     #[inline(never)]
-    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
+    fn crossed_in(&self, pending: Option<&mut PendingFree<'_>>, defer: &mut DeferredPanics) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut marks = 0;
@@ -834,7 +851,7 @@ impl Since {
             let (held, cap) = stated.read();
             #[cfg(test)]
             super::tests::run_the_crossing_step();
-            let (held, added) = rule.live(&self.load, turn, held, stated);
+            let (held, added) = rule.live_with(&self.load, turn, held, stated, Some(defer));
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
                     marks |= over_bit(at, level);
@@ -870,15 +887,15 @@ impl Since {
         }
         load_limits.moved_over(was, was | marks);
         self.mark_sizing_dirty();
-        let should_close = match pending {
-            Some(pending) => pending.apply_closing(was, was | marks),
+        match pending {
+            Some(pending) => {
+                if pending.apply_closing(was, was | marks) {
+                    load_limits.close(self.pool);
+                }
+            }
             None => {
                 load_limits.moved(self.pool, was, was | marks);
-                true
             }
-        };
-        if should_close {
-            load_limits.close(self.pool);
         }
         // Full Dekker fence behind `over.fetch_or(SeqCst)` so any subsequent
         // `Acquire` read of `worker.load()` in `Self::stabilize` is totally
@@ -925,7 +942,12 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
+        #[cfg(test)]
+        super::tests::run_the_wait_step(
+            self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
+        );
         let mut deferred = DeferredPanics::default();
+        let _judging = self.load.judging.lock();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
@@ -940,9 +962,10 @@ impl Since {
             let mut recrossed = 0u64;
             let mut recheck_panicked = false;
             if step.cleared != 0
-                && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
+                && (self.load.on.past(&self.load.near)
+                    || self.load.in_flight_past_near_deferred(&mut deferred))
             {
-                recrossed = self.crossed_with_pending(Some(&mut pending));
+                recrossed = self.crossed_in(Some(&mut pending), &mut deferred);
                 net_cleared &= !recrossed;
                 recheck_panicked = !step.reads_full && self.load.load_panicked.load(SeqCst);
             }
@@ -972,12 +995,11 @@ impl Since {
         loop {
             #[cfg(test)]
             super::tests::run_the_room_step();
-            let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
-                    if room_guard.is_some() {
+                    if load_limits.reads_request() {
                         self.invalidate_rooms();
                     }
                     self.mark_sizing_dirty();
@@ -988,7 +1010,6 @@ impl Since {
                         reads_full: true,
                     };
                 }
-                drop(room_guard);
                 continue;
             }
             let panicked_before = self.load.load_panicked.load(SeqCst);
@@ -1005,13 +1026,7 @@ impl Since {
                 }
                 let (held, cap) = stated.read();
                 let (held, added) = if rule.reads_sends() {
-                    rule.live_with(
-                        &self.load,
-                        turn,
-                        held,
-                        stated,
-                        room_guard.is_some().then_some(&mut *deferred),
-                    )
+                    rule.live_with(&self.load, turn, held, stated, Some(&mut *deferred))
                 } else {
                     (held, 0.0)
                 };
@@ -1043,15 +1058,15 @@ impl Since {
                 || (!panicked_before && self.load.load_panicked.load(SeqCst))
             {
                 // A restate began or load_panicked latched inside the reads: judge again.
-                drop(room_guard);
                 continue;
             }
-            if let Some(_guard) = room_guard {
-                if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
-                    self.mark_sizing_dirty();
-                    if !reads_full {
-                        let _ = load_limits.resized(self.pool);
-                    }
+            if load_limits.reads_request()
+                && self.store_rooms(&rooms)
+                && was & (NOT_READY | RETIRED) == 0
+            {
+                self.mark_sizing_dirty();
+                if !reads_full {
+                    let _ = load_limits.resized(self.pool);
                 }
             }
             if next == was {
@@ -1135,7 +1150,7 @@ impl Since {
     }
 
     pub(super) fn reactivate(&self) {
-        let _room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+        let _judging = self.load.judging.lock();
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         for stated in &self.load.stated {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
@@ -1192,8 +1207,7 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// Holds [`unread`]'s panic payloads until the enclosing scope releases `room_lock`: a payload's
-/// destructor can re-enter the engine (for example via `swept()`) and reacquire `room_lock`.
+/// Holds [`unread`]'s panic payloads until `judging` is released so a destructor can re-enter.
 #[derive(Default)]
 pub(super) struct DeferredPanics(Vec<Box<dyn Any + Send>>);
 
@@ -1206,7 +1220,7 @@ impl Drop for DeferredPanics {
 }
 
 /// Contains a panic from [`Worker::load`]: latches `panicked` (electing the single logger per
-/// failure episode), releases the payload (or queues it in `deferred` while `room_lock` is held),
+/// failure episode), releases the payload (or queues it in `deferred` while `judging` is held),
 /// and warns once with the worker's masked address.
 #[cold]
 #[inline(never)]

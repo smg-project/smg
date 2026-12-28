@@ -118,6 +118,14 @@ pub(crate) fn named_profile(named: &[u8]) -> Result<(), Refusal> {
     Ok(())
 }
 
+#[inline(always)]
+pub(crate) fn canary_ring_positions(places: &[u64]) -> Result<(), Refusal> {
+    if places.len() > MAX_RING_POSITIONS {
+        return Err(Refusal::OutOfRange("canary_ring_positions"));
+    }
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal> {

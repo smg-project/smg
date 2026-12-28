@@ -97,13 +97,14 @@ use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{
-        AppliedSpec, Bounds, IndexKind, KeySourceSpec, PolicySpec, ProfileNames, ProfileSpec,
-        RoutingKeySpec, RulePlaced, ScoreSpec, ShadowSpec, TenantSpec, MANUAL_SESSION_HEADER,
+        AppliedSpec, Bounds, IndexKind, KeySourceSpec, PickSpec, PickStage, PolicySpec,
+        ProfileNames, ProfileSpec, RoutingKeySpec, RulePlaced, ScoreSpec, ShadowSpec, TenantSpec,
+        MANUAL_SESSION_HEADER,
     },
     engine::{
         Decided, FixedFacts, Header, Identity, InProcess, InTheWay, LendsLists, Phase, Place,
         PlaceRequest, Plain, PromptEntry, PublishedList, Request, RequestFacts, RequestMaker,
-        SessionExpiry, TokenKey, WorkerId, WorkerLists,
+        SessionExpiry, TokenKey, WorkerId, WorkerLists, DRAW_FROM,
     },
     policies::{
         consistent_hashing::{Head, LentRing},
@@ -2690,9 +2691,16 @@ fn measure(
 ) {
     let _upkeep = threads::start(run, host.engine);
     let warm = (run.workers as u64 * 8).max(4_096);
+    let mut flow_limited = false;
     for turn in 0..warm {
-        assert!(decide(mix(turn)).is_some(), "a worker takes it");
+        let got = decide(mix(turn)).expect("a worker takes it");
+        flow_limited |= got == place::FLOW_LIMIT;
     }
+    assert_eq!(
+        flow_limited,
+        admitted::refuses(run) && admitted::own_rate_limit(run).is_some(),
+        "a refused rate limit on this binding sheds during warm-up"
+    );
     // A single pick needs no reports, even through labels or a rate limit.
     let spec = host.engine.spec();
     let charged = run.admission.is_none() && run.limit.is_some();
@@ -2703,7 +2711,21 @@ fn measure(
         }
         _ => false,
     };
-    let check_list = spec.needs().loads && !one_pick && !admitted::refuses_before_pick(run);
+    let draws = (run.cell.document)().profiles.values().any(|profile| {
+        matches!(
+            profile.pick.name(),
+            "power-of-two" | "power-of-two-count-first" | "random" | "passthrough" | "round-robin"
+        ) || matches!(
+            &profile.pick,
+            PickSpec::Params(PickStage::Best(best))
+                if best.sample > 0 && run.workers >= DRAW_FROM.max(2 * best.sample as usize + 1)
+        ) || (run.workers >= DRAW_FROM
+            && profile.filter.is_empty()
+            && profile.score.is_empty()
+            && matches!(&profile.pick, PickSpec::Name(n) if n == "best"))
+    }) || spec.needs().affinity;
+    let check_list =
+        spec.needs().loads && !one_pick && !draws && !admitted::refuses_before_pick(run);
     if let Some(read) = converted.as_ref().filter(|_| check_list) {
         assert!(read() > 0, "the list converted its reports during warm-up");
     }

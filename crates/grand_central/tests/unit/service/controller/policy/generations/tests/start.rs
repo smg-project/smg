@@ -10,54 +10,19 @@ use std::{
 
 use super::{
     super::Generations, applied, candidate_under, election, followed, generations,
-    generations_under, sent, stored, yaml,
+    generations_under, sent, yaml,
 };
 use crate::{
     document::{
         operator::{
             test_support::{standing, stock, LEAST_LOAD, RANDOM},
-            ApplyOutcome, DocumentManager, Format, SpecRejected,
+            ApplyOutcome, DocumentManager, Format,
         },
         spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     },
-    service::controller::spec_store::{SpecStore, StoreRefused},
     stages::registry::StageRegistry,
     store::MemoryStore,
 };
-
-#[test]
-fn a_door_takes_one_source() {
-    let (_dir, _store, generations) = stored();
-    let other = tempfile::tempdir().expect("a temp dir");
-    let open = || SpecStore::open(other.path().to_owned()).expect("the directory opens");
-    assert_eq!(
-        generations.bind_store(open()),
-        Err(StoreRefused::SecondSource)
-    );
-
-    let (_store, filed) = self::generations();
-    assert_eq!(yaml(&filed, LEAST_LOAD), Ok(ApplyOutcome::Generation(1)));
-    assert_eq!(filed.bind_store(open()), Err(StoreRefused::SecondSource));
-    assert!(!filed.writable());
-
-    let (_store, deferred) = self::generations();
-    deferred
-        .defer(LEAST_LOAD.into(), Format::Yaml)
-        .expect("a valid document");
-    assert!(deferred.bound(), "a source, with nothing applied yet");
-    assert_eq!(deferred.bind_store(open()), Err(StoreRefused::SecondSource));
-
-    assert_eq!(
-        yaml(&generations, LEAST_LOAD),
-        Err(SpecRejected::SecondSource)
-    );
-    assert_eq!(generations.apply_counts(), applied(0, 0));
-    assert_eq!(
-        generations.defer(LEAST_LOAD.into(), Format::Yaml),
-        Err(SpecRejected::SecondSource)
-    );
-    assert!(generations.deferred.lock().is_none(), "nothing is kept");
-}
 
 #[test]
 fn a_deferred_document_runs_at_the_first_take_and_at_no_later_one() {

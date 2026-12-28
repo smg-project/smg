@@ -63,6 +63,7 @@ pub(crate) fn prepare(
     let reading = symphony::reading(&names, model, &ctx.components.templates);
     // The replay is asked whatever the thinking switch says: a template may close the thought for a
     // request that names no switch while the switch's default says thinking.
+    let processed_text = ctx.state.replay_turn.as_deref().unwrap_or(processed_text);
     let prompt_thought = reading.as_ref().ok().map(|read| {
         symphony::reasoning_open_for(
             read,
@@ -147,7 +148,13 @@ pub(crate) fn prepare(
             if constraint.is_json_schema()
     );
     let keeps_special_tokens = reading.as_ref().is_ok_and(|read| {
-        symphony::keeps_special_tokens_for(read, model, &ctx.components.templates, tokenizer)
+        symphony::keeps_special_tokens_for(
+            read,
+            model,
+            &ctx.components.templates,
+            tokenizer,
+            asks.past_the_end(),
+        )
     });
     Ok(Prepared {
         constraint,
@@ -336,6 +343,8 @@ pub(crate) fn decide(
         .components
         .parser_resolver
         .names_for(ctx.state.parser_names.as_ref(), model);
+    let replay = ctx.state.replay_turn.take();
+    let processed_text = replay.as_deref().unwrap_or(processed_text);
     let decoding = utils::WorkerDecoding::of(ctx.state.workers.as_ref());
     let decided = symphony::worker_constraint(
         decoding,

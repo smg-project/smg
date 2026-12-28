@@ -2,7 +2,7 @@ use std::{
     collections::{hash_map::Entry, HashMap},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 
@@ -10,6 +10,7 @@ use dashmap::DashMap;
 use kv_index::WorkerIdExhausted;
 use parking_lot::Mutex;
 use rustc_hash::FxBuildHasher;
+use smg_grand_central::engine::{CacheIndex, PeerGroup};
 use smg_grpc_client::common_proto::{kv_cache_event, KvEventBatch};
 use smg_worker::{
     identity::{basic::Worker, endpoint::Endpoint},
@@ -66,12 +67,15 @@ impl Drop for ClearRowOnDrop<'_> {
     }
 }
 
+type PeerGroupsOf = dyn Fn(&dyn Worker) -> Vec<PeerGroup> + Send + Sync;
+
 pub(crate) struct IndexSink {
     rows: DashMap<RowId, Arc<Row>, FxBuildHasher>,
     engine_rows: Mutex<HashMap<String, EngineRow>>,
     next_row: AtomicU64,
     next_pending: AtomicU64,
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
+    pub(super) peer_groups: OnceLock<Box<PeerGroupsOf>>,
 }
 
 /// Unopened shared-engine reservation; drop clears `EngineRow::Pending` only for a matching id.
@@ -219,6 +223,15 @@ impl IndexSink {
             next_row: AtomicU64::new(0),
             next_pending: AtomicU64::new(0),
             block_sizes,
+            peer_groups: OnceLock::new(),
+        }
+    }
+
+    /// Puts `worker`, if `index` numbers it, into the peer groups that the spec in force answers.
+    pub(super) fn join_peers(&self, index: &KvIndex, worker: &dyn Worker) {
+        if let Some((peers, groups_of)) = index.peers().zip(self.peer_groups.get()) {
+            let number = || index.worker_id(worker.url());
+            peers.join(worker, number, || groups_of(worker));
         }
     }
 
@@ -305,6 +318,7 @@ impl IndexSink {
                 return Err(error);
             }
         };
+        self.join_peers(&index, worker.as_ref());
         let mut state = WorkerStreamState::of_rank(rank);
         if let Some(dp_rank) = state.rank.filter(|_| pending.is_some()) {
             state.targets = Some(HashMap::from([(
@@ -343,7 +357,7 @@ impl IndexSink {
             if let Some(members) = self.take_pending(engine_key, pending_id, Some(id)) {
                 for (url, member_rank, member_worker) in members {
                     let (outcome, old) =
-                        Self::attach_target(&row, &mut state, &url, member_rank, member_worker);
+                        self.attach_target(&row, &mut state, &url, member_rank, member_worker);
                     if outcome == MemberEnroll::Full {
                         row.refused_members.lock().push(url);
                     }
@@ -376,6 +390,7 @@ impl IndexSink {
     }
 
     fn attach_target(
+        &self,
         row: &Row,
         state: &mut WorkerStreamState,
         worker_url: &str,
@@ -389,6 +404,7 @@ impl IndexSink {
             .get_mut(&dp_rank)
             .filter(|e| e.worker_url == worker_url)
         {
+            self.join_peers(&row.index, worker.as_ref());
             existing.worker = worker;
             return (MemberEnroll::Attached, None);
         }
@@ -398,6 +414,7 @@ impl IndexSink {
         }) else {
             return (MemberEnroll::Full, None);
         };
+        self.join_peers(&row.index, worker.as_ref());
         let seen = state.ranks.contains_key(&dp_rank);
         let old = targets.insert(
             dp_rank,
@@ -443,7 +460,7 @@ impl IndexSink {
             return MemberEnroll::Unavailable;
         };
         let (outcome, replaced) =
-            Self::attach_target(&row, &mut row.state.lock(), worker_url, dp_rank, worker);
+            self.attach_target(&row, &mut row.state.lock(), worker_url, dp_rank, worker);
         if outcome == MemberEnroll::Attached {
             row.refused_members.lock().retain(|u| u != worker_url);
         }
@@ -666,6 +683,7 @@ impl KvEventSink for IndexSink {
         let cursor = state.ranks.get(&i32::from(rank))?;
         Some(KvCursor {
             applied: cursor.resume_from(),
+            publisher_incarnation: cursor.incarnation(),
             replay_pending: cursor.pending_gap() > 0,
             degraded: cursor.is_degraded(),
         })

@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::RefusalBlock;
 
 fn answering() -> InProcess {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let batch = document.admissions.get_mut("batch").expect("the admission");
     let scheduler = batch.scheduler.as_mut().expect("a scheduler");
     let written = json!({ "status": 529, "headers": { "x-busy": "queue" } });

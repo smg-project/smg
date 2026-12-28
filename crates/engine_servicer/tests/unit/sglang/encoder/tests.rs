@@ -20,6 +20,9 @@ fn test_config() -> EncoderConfig {
         model_type: "qwen3_vl".into(),
         mm_item_limits: String::new(),
         item_cache_bytes: None,
+        max_image_items: None,
+        max_image_items_source: None,
+        partial_cache_hit: true,
         capabilities: Capabilities {
             role: "encoder".into(),
             model_revision: "rev1".into(),
@@ -89,6 +92,7 @@ async fn recv_cmd(pull: &mut PullSocket) -> Value {
 
 struct EncoderHarness {
     _dir: tempfile::TempDir,
+    commands_endpoint: String,
     runtime: Arc<EncoderRuntime>,
     pull: Option<PullSocket>,
     push: PushSocket,
@@ -101,13 +105,31 @@ impl EncoderHarness {
         cancel_grace: Duration,
         processor: Option<EncoderProcessor>,
     ) -> Self {
+        Self::start_with_heartbeat(
+            config,
+            connect_pull,
+            cancel_grace,
+            processor,
+            DEFAULT_HEARTBEAT,
+        )
+        .await
+    }
+
+    async fn start_with_heartbeat(
+        config: EncoderConfig,
+        connect_pull: bool,
+        cancel_grace: Duration,
+        processor: Option<EncoderProcessor>,
+        heartbeat: HeartbeatConfig,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let commands = format!("ipc://{}/commands.sock", dir.path().display());
         let events = format!("ipc://{}/events.sock", dir.path().display());
         let channel_cap = config.max_active.saturating_mul(16).clamp(64, 65536);
-        let link = NativeEncoderLink::bind(&commands, &events, channel_cap)
-            .await
-            .unwrap();
+        let link =
+            NativeEncoderLink::bind_with_heartbeat(&commands, &events, channel_cap, heartbeat)
+                .await
+                .unwrap();
         let pull = if connect_pull {
             let mut pull = PullSocket::new();
             pull.connect(&commands).await.unwrap();
@@ -127,6 +149,7 @@ impl EncoderHarness {
         assert!(!runtime.ready());
         Self {
             _dir: dir,
+            commands_endpoint: commands,
             runtime,
             pull,
             push,
@@ -1246,9 +1269,9 @@ fn pre_decode_cache_generation_prevents_stale_eviction_after_reinsert() {
     // At capacity 2 with order [(a,0-stale), (b,1), (a,2)], inserting c must skip
     // the stale (a,0) entry, evict b, and keep the freshly re-inserted a.
     cache.insert(k_c, meta("cc"));
-    assert!(cache.lookup_all(&[Some(k_a)]).is_some());
-    assert!(cache.lookup_all(&[Some(k_b)]).is_none());
-    assert!(cache.lookup_all(&[Some(k_c)]).is_some());
+    assert_eq!(cache.lookup_partial(&[Some(k_a)]).0.len(), 1);
+    assert!(cache.lookup_partial(&[Some(k_b)]).0.is_empty());
+    assert_eq!(cache.lookup_partial(&[Some(k_c)]).0.len(), 1);
 }
 
 #[tokio::test]
@@ -1668,6 +1691,394 @@ fn encoder_rank_record_stamps_single_rank_mask() {
     server.stop(Duration::from_secs(2)).unwrap();
 }
 
+#[tokio::test]
+async fn encoder_service_forwards_trace_headers_across_paths_and_drops_oversized() {
+    use smg_grpc_client::sglang_encoder_proto::sglang_encoder_client::SglangEncoderClient;
+
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let expected_json = json!({
+        "traceparent": TRACEPARENT,
+        "tracestate": "vendor=a",
+    });
+
+    // 1. gRPC EncoderService::encode -> ZMQ execute command carries extracted trace_headers,
+    //    omits them when absent, and drops oversized trace metadata without failing the RPC.
+    let dir = tempfile::tempdir().unwrap();
+    let commands = format!("ipc://{}/commands.sock", dir.path().display());
+    let events = format!("ipc://{}/events.sock", dir.path().display());
+    let cfg = EncoderConfig {
+        control_listen: "127.0.0.1:0".into(),
+        native_commands: commands.clone(),
+        native_events: events.clone(),
+        max_control_bytes: 1024,
+        ..test_config()
+    };
+    let server = EncoderServer::start(
+        cfg,
+        counting_compact_processor(Arc::new(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut pull = PullSocket::new();
+    pull.connect(&commands).await.unwrap();
+    let mut push = PushSocket::new();
+    push.connect(&events).await.unwrap();
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({"ready": true})).unwrap(),
+    )))
+    .await
+    .unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while !server.runtime.ready() {
+        assert!(
+            Instant::now() < ready_deadline,
+            "encoder did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let client = SglangEncoderClient::new(
+        crate::testing::grpc_channel(server.thread.address().to_string()).await,
+    );
+
+    // Cold traced request
+    let mut req = Request::new(encode_request("grpc-traced"));
+    req.set_timeout(Duration::from_secs(5));
+    req.metadata_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    req.metadata_mut()
+        .insert("tracestate", "vendor=a".parse().unwrap());
+    let rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(req).await }
+    });
+    let cmd = recv_cmd(&mut pull).await;
+    assert_eq!(cmd["rid"], "grpc-traced");
+    assert_eq!(cmd["trace_headers"], expected_json);
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    rpc.await.unwrap().unwrap();
+
+    // Plain request without trace metadata omits `trace_headers`
+    let mut plain_req = Request::new(encode_request("grpc-plain"));
+    plain_req.set_timeout(Duration::from_secs(5));
+    let plain_rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(plain_req).await }
+    });
+    let plain_cmd = recv_cmd(&mut pull).await;
+    assert_eq!(plain_cmd["rid"], "grpc-plain");
+    assert!(plain_cmd.get("trace_headers").is_none());
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": plain_cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    plain_rpc.await.unwrap().unwrap();
+
+    // Oversized tracestate exceeding max_control_bytes trims tracestate first so traceparent survives
+    let huge_state = format!("vendor={}", "x".repeat(900));
+    let mut huge_req = Request::new(encode_request("grpc-huge-trace"));
+    huge_req.set_timeout(Duration::from_secs(5));
+    huge_req
+        .metadata_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    huge_req
+        .metadata_mut()
+        .insert("tracestate", huge_state.parse().unwrap());
+    let huge_rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(huge_req).await }
+    });
+    let huge_cmd = recv_cmd(&mut pull).await;
+    assert_eq!(huge_cmd["rid"], "grpc-huge-trace");
+    assert_eq!(
+        huge_cmd["trace_headers"],
+        json!({ "traceparent": TRACEPARENT }),
+        "oversized tracestate must be trimmed first while preserving traceparent"
+    );
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": huge_cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    huge_rpc.await.unwrap().unwrap();
+    server.stop(Duration::from_secs(2)).unwrap();
+
+    // 2. Tight queued control budget accounts for retained trace_headers and trims/drops
+    //    without rejecting valid requests; when command budget cannot fit traceparent,
+    //    trace_headers is dropped completely without failing the RPC.
+    let sample_req = encode_request("budget-probe");
+    let req_bytes = sample_req.encoded_len();
+    let traceparent_bytes = "traceparent".len() + TRACEPARENT.len();
+
+    let mut tight_cfg = test_config();
+    tight_cfg.max_control_bytes = 4096;
+    tight_cfg.execution_capacity = 1;
+    tight_cfg.max_active = 2;
+    // Allow an active request plus a queued request + traceparent, but not + tracestate.
+    tight_cfg.max_queued_control_bytes = req_bytes + traceparent_bytes + 8;
+    let mut tight_h = EncoderHarness::start_with_config(
+        tight_cfg,
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    tight_h.mark_ready().await;
+
+    // Hold the lone execution slot so the second request waits queued after admission.
+    let blocker_req = encode_request("budget-blocker");
+    let blocker_task = tokio::spawn({
+        let rt = tight_h.runtime.clone();
+        async move { rt.encode(blocker_req, Duration::from_secs(5)).await }
+    });
+    let blocker_cmd = recv_cmd(tight_h.pull.as_mut().unwrap()).await;
+    // Blocker has finished preprocessing and released its queued control bytes.
+    assert_eq!(
+        tight_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        0
+    );
+
+    let trim_headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        (
+            "tracestate".to_string(),
+            "vendor=oversized-for-queue".to_string(),
+        ),
+    ]);
+    let trim_req = encode_request("budget-probe");
+    let trim_task = tokio::spawn({
+        let rt = tight_h.runtime.clone();
+        async move {
+            rt.encode_with_trace(trim_req, Duration::from_secs(5), Some(trim_headers))
+                .await
+        }
+    });
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while tight_h.runtime.loads() != (1, 1) {
+        assert!(
+            Instant::now() < wait_deadline,
+            "second request did not enter queued state"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        tight_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        req_bytes + traceparent_bytes,
+        "admitted queued request must charge retained traceparent bytes while waiting"
+    );
+
+    tight_h
+        .send_reply(json!({"sequence": blocker_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    blocker_task.await.unwrap().unwrap();
+
+    let trim_cmd = recv_cmd(tight_h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        trim_cmd["trace_headers"],
+        json!({ "traceparent": TRACEPARENT }),
+        "admission must trim tracestate when queued control headroom fits only traceparent"
+    );
+    tight_h
+        .send_reply(json!({"sequence": trim_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    trim_task.await.unwrap().unwrap();
+    assert_eq!(
+        tight_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        0,
+        "retained trace_headers bytes must be reclaimed after completion"
+    );
+
+    // Zero headroom above the request body drops trace_headers at admission rather than rejecting.
+    let mut zero_headroom_cfg = test_config();
+    zero_headroom_cfg.max_control_bytes = 4096;
+    zero_headroom_cfg.max_queued_control_bytes = req_bytes;
+    let mut zero_h = EncoderHarness::start_with_config(
+        zero_headroom_cfg,
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    zero_h.mark_ready().await;
+
+    let drop_headers = BTreeMap::from([("traceparent".to_string(), TRACEPARENT.to_string())]);
+    let drop_req = encode_request("budget-probe");
+    let drop_task = tokio::spawn({
+        let rt = zero_h.runtime.clone();
+        async move {
+            rt.encode_with_trace(drop_req, Duration::from_secs(5), Some(drop_headers))
+                .await
+        }
+    });
+    let drop_cmd = recv_cmd(zero_h.pull.as_mut().unwrap()).await;
+    assert!(
+        drop_cmd.get("trace_headers").is_none(),
+        "zero queue headroom must drop trace_headers at admission without rejecting the request"
+    );
+    zero_h
+        .send_reply(json!({"sequence": drop_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    drop_task.await.unwrap().unwrap();
+    assert_eq!(
+        zero_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        0
+    );
+
+    // Ample queue headroom with a tight command budget keeps trace_headers through admit(),
+    // then exercises send_and_await_execute's full-drop fallback when even traceparent cannot fit.
+    let mut untraced_cmd = plain_cmd.clone();
+    untraced_cmd.as_object_mut().unwrap().remove("sequence");
+    let untraced_cmd_len = serde_json::to_vec(&untraced_cmd).unwrap().len();
+    let mut tight_cmd_cfg = test_config();
+    tight_cmd_cfg.max_control_bytes = untraced_cmd_len + 32 + 24;
+    tight_cmd_cfg.max_queued_control_bytes = 8192;
+    let mut tight_cmd_h = EncoderHarness::start_with_config(
+        tight_cmd_cfg.clone(),
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    tight_cmd_h.mark_ready().await;
+
+    let cmd_drop_headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        ("tracestate".to_string(), "vendor=a".to_string()),
+    ]);
+    assert!(
+        trace_headers_retained_bytes(&cmd_drop_headers) <= tight_cmd_cfg.max_control_bytes,
+        "trace_headers must fit admission budget so send_and_await_execute performs the full drop"
+    );
+    let cmd_drop_req = encode_request("cmd-budget");
+    let cmd_drop_task = tokio::spawn({
+        let rt = tight_cmd_h.runtime.clone();
+        async move {
+            rt.encode_with_trace(cmd_drop_req, Duration::from_secs(5), Some(cmd_drop_headers))
+                .await
+        }
+    });
+    let cmd_drop_cmd = recv_cmd(tight_cmd_h.pull.as_mut().unwrap()).await;
+    assert_eq!(cmd_drop_cmd["rid"], "cmd-budget");
+    assert!(
+        cmd_drop_cmd.get("trace_headers").is_none(),
+        "send_and_await_execute must drop trace_headers completely when even traceparent overflows max_control_bytes"
+    );
+    tight_cmd_h
+        .send_reply(json!({"sequence": cmd_drop_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    cmd_drop_task.await.unwrap().unwrap();
+    assert_eq!(
+        tight_cmd_h
+            .runtime
+            .owners
+            .lock()
+            .unwrap()
+            .queued_control_bytes,
+        0
+    );
+
+    // 3. All-hit, partial-hit, and race-eviction fallback preserve trace_headers.
+    let mut cfg = test_config();
+    cfg.max_control_bytes = 4096;
+    let mut h = EncoderHarness::start_with_config(
+        cfg,
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    h.mark_ready().await;
+
+    let headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        ("tracestate".to_string(), "vendor=a".to_string()),
+    ]);
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+
+    // Seed cache entry for img_a
+    let mut seed_req = encode_request("seed-trace");
+    seed_req.mm_items = vec![img_a.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        let headers = headers.clone();
+        async move {
+            rt.encode_with_trace(seed_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let key_a = seed_cmd["artifact_v2"]["batches"][0]["item_hashes"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+
+    // All-hit carries trace_headers
+    let mut hit_req = encode_request("hit-trace");
+    hit_req.mm_items = vec![img_a.into()];
+    let hit = tokio::spawn({
+        let rt = h.runtime.clone();
+        let headers = headers.clone();
+        async move {
+            rt.encode_with_trace(hit_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let hit_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(hit_cmd["artifact_v2"]["kind"], "cache_hit");
+    assert_eq!(hit_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({"sequence": hit_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    hit.await.unwrap().unwrap();
+
+    // Partial-hit carries trace_headers, and race-eviction fallback to cold compact preserves them
+    let mut partial_req = encode_request("partial-trace");
+    partial_req.mm_items = vec![img_a.into(), img_b.into()];
+    let partial = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move {
+            rt.encode_with_trace(partial_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let partial_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(partial_cmd["artifact_v2"]["kind"], "partial_cache_hit");
+    assert_eq!(partial_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({
+        "sequence": partial_cmd["sequence"],
+        "result": {"released": true, "cache_miss": true}
+    }))
+    .await;
+    let fallback_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(fallback_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(fallback_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({"sequence": fallback_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    partial.await.unwrap().unwrap();
+}
+
 #[test]
 fn compact_artifact_serializes_video_timestamps_and_omits_when_absent() {
     let with_timestamps = NativeBatchMeta {
@@ -1730,4 +2141,2039 @@ fn compact_artifact_serializes_video_timestamps_and_omits_when_absent() {
     let legacy_roundtrip: NativeBatchMeta = serde_json::from_value(legacy_json.clone()).unwrap();
     assert_eq!(legacy_roundtrip.video_timestamps, None);
     assert_eq!(legacy_roundtrip.second_per_grid_ts, Some(vec![1.0]));
+}
+
+#[test]
+fn pre_decode_cache_lookup_partial_partitions_hits_and_misses_in_order() {
+    let mut cache = PreDecodeCache::new(8);
+    let k_a = [1u8; 32];
+    let k_b = [2u8; 32];
+    let k_c = [3u8; 32];
+    cache.insert(
+        k_a,
+        CachedSourceMeta {
+            item_key_hex: "aa".repeat(32),
+            grid_thw: [1, 2, 2],
+            token_count: 4,
+        },
+    );
+    cache.insert(
+        k_c,
+        CachedSourceMeta {
+            item_key_hex: "cc".repeat(32),
+            grid_thw: [1, 4, 4],
+            token_count: 16,
+        },
+    );
+
+    let (hits, misses) = cache.lookup_partial(&[Some(k_a), Some(k_b), Some(k_c), None, Some(k_a)]);
+    assert_eq!(
+        hits.iter()
+            .map(|(idx, meta)| (*idx, meta.token_count, meta.grid_thw))
+            .collect::<Vec<_>>(),
+        vec![(0, 4, [1, 2, 2]), (2, 16, [1, 4, 4]), (4, 4, [1, 2, 2])],
+        "hits must preserve original prompt indices and cached metadata"
+    );
+    assert_eq!(
+        misses,
+        vec![1, 3],
+        "misses must collect both uncached data keys and non-cacheable None keys in order"
+    );
+
+    let (all_hits, no_misses) = cache.lookup_partial(&[Some(k_a), Some(k_c)]);
+    assert_eq!(all_hits.len(), 2);
+    assert!(no_misses.is_empty());
+
+    let (no_hits, all_misses) = cache.lookup_partial(&[Some(k_b), None]);
+    assert!(no_hits.is_empty());
+    assert_eq!(all_misses, vec![0, 1]);
+}
+
+#[tokio::test]
+async fn partial_pre_decode_hit_decodes_only_misses_and_populates_feedback_in_order() {
+    let seen_urls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen_proc = seen_urls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_modality, items, _| {
+        let urls: Vec<String> = items.iter().map(|i| i.url.clone()).collect();
+        seen_proc.lock().unwrap().push(urls);
+        Box::pin(async move {
+            let mut grids = Vec::with_capacity(items.len());
+            let mut lengths = Vec::with_capacity(items.len());
+            let mut hashes = Vec::with_capacity(items.len());
+            let mut tokens = 0u64;
+            for item in &items {
+                let (grid, count, hex_byte) = if item.url.ends_with("CC==") {
+                    ([1, 4, 4], 16u32, "cc")
+                } else if item.url.ends_with("BB==") {
+                    ([1, 2, 4], 8u32, "bb")
+                } else if item.url.ends_with("DD==") || item.url.starts_with("https://") {
+                    ([1, 6, 6], 36u32, "dd")
+                } else {
+                    ([1, 2, 2], 4u32, "aa")
+                };
+                grids.push(grid);
+                lengths.push(count);
+                hashes.push(hex_byte.repeat(32));
+                tokens += u64::from(count);
+            }
+            let count = items.len();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: grids,
+                        placeholder_lengths: lengths,
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: hashes,
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: tokens,
+            })
+        })
+    });
+
+    let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+    let img_c = "data:image/png;base64,CC==";
+    let img_d = "data:image/png;base64,DD==";
+    let img_remote = "https://example.test/remote.png";
+    let key_a = "11".repeat(32);
+    let key_b = "22".repeat(32);
+    let key_c = "33".repeat(32);
+    let key_d = "44".repeat(32);
+    let key_remote = "55".repeat(32);
+
+    // 1. Seed `img_a` and `img_c` into `PreDecodeCache`.
+    let mut seed_req = encode_request("seed-ac");
+    seed_req.mm_items = vec![img_a.into(), img_c.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(seed_req, Duration::from_secs(5)).await }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(seed_cmd["artifact_v2"]["kind"], "compact");
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a, key_c]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+
+    // 2. Interleaved multi-turn inline request `[img_a, img_b, img_c, img_d]`:
+    //    hits at [0, 2], misses at [1, 3]; only misses run through `self.processor`.
+    let mut partial_req = encode_request("partial-turn");
+    partial_req.mm_items = vec![img_a.into(), img_b.into(), img_c.into(), img_d.into()];
+    let partial = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(partial_req, Duration::from_secs(5)).await }
+    });
+    let partial_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(partial_cmd["item_count"], 4);
+    assert_eq!(
+        partial_cmd["embedding_tokens"],
+        4 + 8 + 16 + 36,
+        "partial_cache_hit must combine cached hit tokens with miss tokens"
+    );
+    let art = &partial_cmd["artifact_v2"];
+    assert_eq!(art["kind"], "partial_cache_hit");
+    assert_eq!(art["hit_indices"], json!([0, 2]));
+    assert_eq!(art["miss_indices"], json!([1, 3]));
+    assert_eq!(art["item_keys"], json!([key_a, key_c]));
+    assert_eq!(art["grid_thw"], json!([[1, 2, 2], [1, 4, 4]]));
+    assert_eq!(art["token_counts"], json!([4, 16]));
+    assert_eq!(art["batches"][0]["grid_thw"], json!([[1, 2, 4], [1, 6, 6]]));
+    assert_eq!(art["batches"][0]["placeholder_lengths"], json!([8, 36]));
+    assert_eq!(
+        seen_urls.lock().unwrap().last().unwrap(),
+        &vec![img_b.to_owned(), img_d.to_owned()],
+        "processor must decode only miss items in prompt order"
+    );
+    h.send_reply(json!({
+        "sequence": partial_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a, key_b, key_c, key_d]}
+    }))
+    .await;
+    partial.await.unwrap().unwrap();
+
+    // 3. Follow-up `[img_a, img_b, img_c, img_d]` is now 100% cache_hit without calling processor again.
+    let calls_before_all_hit = seen_urls.lock().unwrap().len();
+    let mut warm_req = encode_request("all-hit-after-partial");
+    warm_req.mm_items = vec![img_a.into(), img_b.into(), img_c.into(), img_d.into()];
+    let warm = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(warm_req, Duration::from_secs(5)).await }
+    });
+    let warm_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(warm_cmd["artifact_v2"]["kind"], "cache_hit");
+    assert_eq!(
+        warm_cmd["artifact_v2"]["item_keys"],
+        json!([key_a, key_b, key_c, key_d])
+    );
+    assert_eq!(
+        warm_cmd["artifact_v2"]["grid_thw"],
+        json!([[1, 2, 2], [1, 2, 4], [1, 4, 4], [1, 6, 6]])
+    );
+    assert_eq!(
+        warm_cmd["artifact_v2"]["token_counts"],
+        json!([4, 8, 16, 36])
+    );
+    assert_eq!(
+        seen_urls.lock().unwrap().len(),
+        calls_before_all_hit,
+        "feedback from partial hit must populate miss inline items into PreDecodeCache"
+    );
+    h.send_reply(json!({"sequence": warm_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    warm.await.unwrap().unwrap();
+
+    // 4. Mixing a warm inline image with a remote HTTPS URL skips speculative partial hits so a
+    //    cache-eviction race can never repeat the remote download.
+    let mut remote_mixed = encode_request("remote-mixed-single-fetch");
+    remote_mixed.mm_items = vec![img_a.into(), img_remote.into()];
+    let remote_task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(remote_mixed, Duration::from_secs(5)).await }
+    });
+    let remote_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(remote_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        seen_urls.lock().unwrap().last().unwrap(),
+        &vec![img_a.to_owned(), img_remote.to_owned()]
+    );
+    h.send_reply(json!({
+        "sequence": remote_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a, key_remote]}
+    }))
+    .await;
+    remote_task.await.unwrap().unwrap();
+
+    // 5. Video modality never uses partial pre-decode cache.
+    let mut video_req = encode_request("video-no-partial");
+    video_req.modality = "video".into();
+    video_req.mm_items = vec![img_a.into(), img_b.into()];
+    let video_task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(video_req, Duration::from_secs(5)).await }
+    });
+    let video_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(video_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        seen_urls.lock().unwrap().last().unwrap(),
+        &vec![img_a.to_owned(), img_b.to_owned()]
+    );
+    h.send_reply(json!({"sequence": video_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    video_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn partial_pre_decode_race_eviction_cleans_miss_shm_budget_and_falls_back_to_full_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let shm_dir = dir.path().to_path_buf();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let created_paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+
+    let calls_proc = calls.clone();
+    let paths_proc = created_paths.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, items, memory| {
+        let call_idx = calls_proc.fetch_add(1, Ordering::SeqCst);
+        let paths_proc = paths_proc.clone();
+        let shm_name = format!("smg-epd-partial-race-{call_idx}.bin");
+        let shm_path = shm_dir.join(&shm_name);
+        Box::pin(async move {
+            let count = items.len();
+            memory.reserve(64 * count)?;
+            std::fs::write(&shm_path, vec![1u8; 8 * count]).unwrap();
+            paths_proc.lock().unwrap().push(shm_path.clone());
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: vec!["aa".repeat(32); count],
+                    }],
+                    shm_name: Some(shm_name),
+                    shm_nbytes: 8 * count,
+                    shm_guard: Some(ShmGuard::new(shm_path)),
+                    inline_pixels: None,
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    });
+
+    // 160-byte budget fits either 1 miss item (64 B) OR the 2-item fallback (128 B), but NOT both
+    // simultaneously (192 B > 160 B), proving partial miss memory is released before fallback.
+    let mut cfg = test_config();
+    cfg.max_cpu_work_bytes = Some(160);
+    let mut h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+    let key_a = "aa".repeat(32);
+
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move {
+            rt.encode(encode_request("seed-a"), Duration::from_secs(5))
+                .await
+        }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    let mut req = encode_request("partial-race");
+    req.mm_items = vec![img_a.into(), img_b.into()];
+    let task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(req, Duration::from_secs(5)).await }
+    });
+
+    let partial_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(partial_cmd["artifact_v2"]["kind"], "partial_cache_hit");
+    assert_eq!(partial_cmd["artifact_v2"]["hit_indices"], json!([0]));
+    assert_eq!(partial_cmd["artifact_v2"]["miss_indices"], json!([1]));
+    let partial_shm = created_paths.lock().unwrap()[1].clone();
+    assert!(
+        partial_shm.exists(),
+        "miss SHM file must remain live while partial_cache_hit is in-flight"
+    );
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 64);
+
+    // Simulate Python race eviction of `key_a`.
+    h.send_reply(json!({
+        "sequence": partial_cmd["sequence"],
+        "result": {"released": true, "cache_miss": true, "cache_evicted": [key_a]}
+    }))
+    .await;
+
+    let fallback_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(fallback_cmd["rid"], "partial-race");
+    assert_eq!(fallback_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        fallback_cmd["artifact_v2"]["batches"][0]["grid_thw"],
+        json!([[1, 2, 2], [1, 2, 2]]),
+        "fallback after race eviction must decode all items in full"
+    );
+    assert!(
+        !partial_shm.exists(),
+        "partial miss SHM file must be unlinked before fallback decode runs"
+    );
+    assert_eq!(
+        h.runtime.cpu_budget.used.load(Ordering::Acquire),
+        128,
+        "only the 2-item fallback reservation may remain active"
+    );
+
+    // Reply without re-seeding `cache_resident` so the eviction of `key_a` stays observable.
+    h.send_reply(json!({
+        "sequence": fallback_cmd["sequence"],
+        "result": {"released": true}
+    }))
+    .await;
+    task.await.unwrap().unwrap();
+    assert_eq!(h.runtime.loads(), (0, 0));
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    // Next `[img_a, img_b]` must go straight to `compact` because `evict_cache_miss` removed `key_a`.
+    let mut after_evict_req = encode_request("after-explicit-evict");
+    after_evict_req.mm_items = vec![img_a.into(), img_b.into()];
+    let after_evict = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(after_evict_req, Duration::from_secs(5)).await }
+    });
+    let after_evict_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(after_evict_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        after_evict_cmd["artifact_v2"]["batches"][0]["grid_thw"],
+        json!([[1, 2, 2], [1, 2, 2]])
+    );
+    // Re-seed only `key_a` (leaving `img_b` uncached via empty resident entry) for the next checks.
+    h.send_reply(json!({
+        "sequence": after_evict_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a, ""]}
+    }))
+    .await;
+    after_evict.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    // Successful `partial_cache_hit` must release both `miss_memory` and its SHM file on reply.
+    let mut ok_req = encode_request("partial-success-release");
+    ok_req.mm_items = vec![img_a.into(), img_b.into()];
+    let ok_task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(ok_req, Duration::from_secs(5)).await }
+    });
+    let ok_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(ok_cmd["artifact_v2"]["kind"], "partial_cache_hit");
+    let ok_shm = created_paths.lock().unwrap().last().unwrap().clone();
+    assert!(ok_shm.exists());
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 64);
+    h.send_reply(json!({
+        "sequence": ok_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a, ""]}
+    }))
+    .await;
+    ok_task.await.unwrap().unwrap();
+    assert_eq!(
+        h.runtime.cpu_budget.used.load(Ordering::Acquire),
+        0,
+        "successful partial_cache_hit must release miss_memory when released=true"
+    );
+    assert!(
+        !ok_shm.exists(),
+        "successful partial_cache_hit must unlink miss SHM file on completion"
+    );
+
+    // A `cache_miss` receipt omitting `cache_evicted` must still evict via `fallback_keys`.
+    let mut no_evicted_req = encode_request("partial-race-fallback-keys");
+    no_evicted_req.mm_items = vec![img_a.into(), img_b.into()];
+    let no_evicted_task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(no_evicted_req, Duration::from_secs(5)).await }
+    });
+    let no_evicted_partial = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        no_evicted_partial["artifact_v2"]["kind"],
+        "partial_cache_hit"
+    );
+    h.send_reply(json!({
+        "sequence": no_evicted_partial["sequence"],
+        "result": {"released": true, "cache_miss": true}
+    }))
+    .await;
+    let no_evicted_fallback = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(no_evicted_fallback["artifact_v2"]["kind"], "compact");
+    h.send_reply(json!({
+        "sequence": no_evicted_fallback["sequence"],
+        "result": {"released": true}
+    }))
+    .await;
+    no_evicted_task.await.unwrap().unwrap();
+
+    let mut verify_fallback_evict_req = encode_request("after-fallback-keys-evict");
+    verify_fallback_evict_req.mm_items = vec![img_a.into(), img_b.into()];
+    let verify_fallback_evict = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move {
+            rt.encode(verify_fallback_evict_req, Duration::from_secs(5))
+                .await
+        }
+    });
+    let verify_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        verify_cmd["artifact_v2"]["kind"], "compact",
+        "fallback_keys eviction must prevent another speculative partial hit"
+    );
+    h.send_reply(json!({
+        "sequence": verify_cmd["sequence"],
+        "result": {"released": true}
+    }))
+    .await;
+    verify_fallback_evict.await.unwrap().unwrap();
+
+    assert_eq!(h.runtime.loads(), (0, 0));
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+    for path in created_paths.lock().unwrap().iter() {
+        assert!(
+            !path.exists(),
+            "SHM file {} must be unlinked after release",
+            path.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_pre_decode_hit_enforces_effective_image_limit_identically_to_cold_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_proc = calls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, items, _| {
+        calls_proc.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let count = items.len();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: vec!["aa".repeat(32); count],
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    });
+
+    let mut cfg = test_config();
+    cfg.max_images = 1024;
+    cfg.max_image_items = Some(1);
+    cfg.max_image_items_source = Some("SMG_IMAGE_MAX_COUNT".into());
+    let mut h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+    let key_a = "11".repeat(32);
+
+    let mut cold_req = encode_request("cold-over-limit");
+    cold_req.mm_items = vec![img_a.into(), img_b.into()];
+    let cold_err = h
+        .runtime
+        .encode(cold_req, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(cold_err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        cold_err.message(),
+        "media_refs carries 2 image items, above this worker's limit of 1 (SMG_IMAGE_MAX_COUNT)"
+    );
+    let forget_cold = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(forget_cold["operation"], "forget");
+    assert_eq!(forget_cold["rid"], "cold-over-limit");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let mut warm_req = encode_request("warm-a");
+    warm_req.mm_items = vec![img_a.into()];
+    let warm = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(warm_req, Duration::from_secs(5)).await }
+    });
+    let warm_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    h.send_reply(json!({
+        "sequence": warm_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    warm.await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let mut partial_req = encode_request("partial-over-limit");
+    partial_req.mm_items = vec![img_a.into(), img_b.into()];
+    let partial_err = h
+        .runtime
+        .encode(partial_req, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(partial_err.code(), cold_err.code());
+    assert_eq!(partial_err.message(), cold_err.message());
+    let forget_partial = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(forget_partial["operation"], "forget");
+    assert_eq!(forget_partial["rid"], "partial-over-limit");
+
+    let mut all_hit_req = encode_request("all-hit-over-limit");
+    all_hit_req.mm_items = vec![img_a.into(), img_a.into()];
+    let all_hit_err = h
+        .runtime
+        .encode(all_hit_req, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(all_hit_err.code(), cold_err.code());
+    assert_eq!(all_hit_err.message(), cold_err.message());
+    let forget_all = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(forget_all["operation"], "forget");
+    assert_eq!(forget_all["rid"], "all-hit-over-limit");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let mut video_req = encode_request("video-allowed");
+    video_req.modality = "video".into();
+    video_req.mm_items = vec![img_a.into(), img_b.into()];
+    let video = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(video_req, Duration::from_secs(5)).await }
+    });
+    let video_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(video_cmd["modality"], "video");
+    assert_eq!(video_cmd["item_count"], 2);
+    h.send_reply(json!({"sequence": video_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    video.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn partial_pre_decode_hit_budgets_cloned_miss_payload_and_falls_back_when_tight() {
+    let observed_budget_on_entry = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let budget_ref: Arc<Mutex<Option<Arc<CpuBudget>>>> = Arc::new(Mutex::new(None));
+
+    let entry_obs = observed_budget_on_entry.clone();
+    let budget_obs = budget_ref.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, items, memory| {
+        let entry_obs = entry_obs.clone();
+        let budget_obs = budget_obs.clone();
+        Box::pin(async move {
+            let used_before = budget_obs
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .used
+                .load(Ordering::Acquire);
+            entry_obs.lock().unwrap().push(used_before);
+            memory.reserve(64)?;
+            let count = items.len();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: vec!["aa".repeat(32); count],
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    });
+
+    // Budget fits the small miss clone (48 + 26 + 64 = 138 <= 256) but NOT a 320-byte inline miss.
+    let mut cfg = test_config();
+    cfg.max_control_bytes = 8192;
+    cfg.max_cpu_work_bytes = Some(256);
+    let mut h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    *budget_ref.lock().unwrap() = Some(h.runtime.cpu_budget.clone());
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_small = "data:image/png;base64,BB==";
+    let img_mid = format!("data:image/png;base64,{}", "C".repeat(160));
+    let img_large = format!("data:image/png;base64,{}", "D".repeat(320));
+    let key_a = "11".repeat(32);
+
+    let mut seed_req = encode_request("seed-budget");
+    seed_req.mm_items = vec![img_a.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(seed_req, Duration::from_secs(5)).await }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+    assert_eq!(observed_budget_on_entry.lock().unwrap()[0], 0);
+
+    let mut small_req = encode_request("partial-small-clone");
+    small_req.mm_items = vec![img_a.into(), img_small.into()];
+    let small = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(small_req, Duration::from_secs(5)).await }
+    });
+    let small_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(small_cmd["artifact_v2"]["kind"], "partial_cache_hit");
+    let expected_clone_bytes = size_of::<EncoderMediaItem>() + img_small.len();
+    assert_eq!(
+        observed_budget_on_entry.lock().unwrap()[1],
+        expected_clone_bytes,
+        "cloned miss payload must be charged in cpu_budget while processor runs"
+    );
+    assert_eq!(
+        h.runtime.cpu_budget.used.load(Ordering::Acquire),
+        64,
+        "clone reservation must be released as soon as processor returns"
+    );
+    h.send_reply(json!({"sequence": small_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    small.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    let mut mid_req = encode_request("partial-mid-clone-exhausts-processor");
+    mid_req.mm_items = vec![img_a.into(), img_mid.clone()];
+    let mid = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(mid_req, Duration::from_secs(5)).await }
+    });
+    let mid_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(mid_cmd["artifact_v2"]["kind"], "compact");
+    let expected_mid_clone = size_of::<EncoderMediaItem>() + img_mid.len();
+    assert_eq!(
+        observed_budget_on_entry.lock().unwrap()[2],
+        expected_mid_clone,
+        "intermediate miss clone fits initially before clone + processor bytes exhaust cpu_budget"
+    );
+    assert_eq!(
+        observed_budget_on_entry.lock().unwrap()[3],
+        0,
+        "clone-induced ResourceExhausted must release speculative reservations and retry zero-copy"
+    );
+    h.send_reply(json!({"sequence": mid_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    mid.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    let mut large_req = encode_request("partial-tight-fallback");
+    large_req.mm_items = vec![img_a.into(), img_large];
+    let large = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(large_req, Duration::from_secs(5)).await }
+    });
+    let large_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(large_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        observed_budget_on_entry.lock().unwrap()[4],
+        0,
+        "fallback path moves items without duplicating them"
+    );
+    h.send_reply(json!({"sequence": large_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    large.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn finish_processor_aborts_before_invoking_processor_when_cancelled_or_expired() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_proc = calls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, _, _| {
+        calls_proc.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(Status::internal("processor must not run")) })
+    });
+
+    let mut cfg = test_config();
+    cfg.max_cpu = 1;
+    cfg.max_cpu_work_bytes = Some(256);
+    let h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+
+    let (cancel_tx, _) = watch::channel(true);
+    let cancelled_owner = EncodeOwner {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: cancel_tx,
+        result: watch::channel(None).0,
+        running: AtomicBool::new(false),
+        queued_control_bytes: AtomicUsize::new(0),
+    };
+    let clone_guard = h.runtime.cpu_memory();
+    clone_guard.reserve(64).unwrap();
+    let memory = h.runtime.cpu_memory();
+    let cpu = h.runtime.cpu.clone().acquire_owned().await.unwrap();
+    let cancel_err = h
+        .runtime
+        .finish_processor(
+            cpu,
+            EncoderModality::Image,
+            Vec::new(),
+            Some(clone_guard),
+            &memory,
+            false,
+            &cancelled_owner,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(cancel_err.code(), tonic::Code::Cancelled);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.runtime.cpu.available_permits(), 1);
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    let expired_owner = EncodeOwner {
+        deadline: Instant::now(),
+        cancel: watch::channel(false).0,
+        result: watch::channel(None).0,
+        running: AtomicBool::new(false),
+        queued_control_bytes: AtomicUsize::new(0),
+    };
+    let clone_guard = h.runtime.cpu_memory();
+    clone_guard.reserve(64).unwrap();
+    let cpu = h.runtime.cpu.clone().acquire_owned().await.unwrap();
+    let expired_err = h
+        .runtime
+        .finish_processor(
+            cpu,
+            EncoderModality::Image,
+            Vec::new(),
+            Some(clone_guard),
+            &memory,
+            false,
+            &expired_owner,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(expired_err.code(), tonic::Code::DeadlineExceeded);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.runtime.cpu.available_permits(), 1);
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn partial_pre_decode_hit_is_gated_by_partial_cache_hit_capability() {
+    let seen_urls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen_proc = seen_urls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, items, _| {
+        seen_proc
+            .lock()
+            .unwrap()
+            .push(items.iter().map(|i| i.url.clone()).collect());
+        Box::pin(async move {
+            let count = items.len();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: vec!["aa".repeat(32); count],
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    });
+
+    let mut cfg = test_config();
+    cfg.partial_cache_hit = false;
+    let mut h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+    let key_a = "11".repeat(32);
+
+    let mut seed_req = encode_request("seed-cap");
+    seed_req.mm_items = vec![img_a.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(seed_req, Duration::from_secs(5)).await }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+
+    let mut all_hit_req = encode_request("all-hit-cap");
+    all_hit_req.mm_items = vec![img_a.into()];
+    let all_hit = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(all_hit_req, Duration::from_secs(5)).await }
+    });
+    let all_hit_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(all_hit_cmd["artifact_v2"]["kind"], "cache_hit");
+    h.send_reply(json!({"sequence": all_hit_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    all_hit.await.unwrap().unwrap();
+
+    let mut mixed_req = encode_request("mixed-cap-off");
+    mixed_req.mm_items = vec![img_a.into(), img_b.into()];
+    let mixed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(mixed_req, Duration::from_secs(5)).await }
+    });
+    let mixed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(mixed_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        seen_urls.lock().unwrap().last().unwrap(),
+        &vec![img_a.to_owned(), img_b.to_owned()]
+    );
+    h.send_reply(json!({"sequence": mixed_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    mixed.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn encoder_server_exposes_standard_grpc_health_service() {
+    use tonic::server::NamedService;
+    use tonic_health::pb::{
+        health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
+    };
+
+    assert_eq!(
+        super::super::SERVICE_NAME,
+        sg::sglang_scheduler_server::SglangSchedulerServer::<EncoderService>::NAME
+    );
+    assert_eq!(
+        super::super::ENCODER_SERVICE_NAME,
+        ep::sglang_encoder_server::SglangEncoderServer::<EncoderService>::NAME
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let commands = format!("ipc://{}/commands.sock", dir.path().display());
+    let events = format!("ipc://{}/events.sock", dir.path().display());
+    let config = EncoderConfig {
+        control_listen: "127.0.0.1:0".into(),
+        native_commands: commands,
+        native_events: events.clone(),
+        ..test_config()
+    };
+    let processor = counting_compact_processor(Arc::new(AtomicUsize::new(0)));
+    let server = EncoderServer::start(config, processor).unwrap();
+    let address = server.thread.address().to_string();
+    let mut client = HealthClient::new(crate::testing::grpc_channel(address.clone()).await);
+    let services = [
+        "",
+        super::super::SERVICE_NAME,
+        super::super::ENCODER_SERVICE_NAME,
+    ];
+
+    for service in services {
+        let status = client
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(
+            status,
+            ServingStatus::NotServing as i32,
+            "before ready handshake, {service:?} must be NOT_SERVING"
+        );
+    }
+
+    let err = client
+        .check(HealthCheckRequest {
+            service: "unknown.Service".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::NotFound);
+
+    let probe_channel = smg_grpc_client::connect_channel(&format!("grpc://{address}"))
+        .await
+        .unwrap();
+    let instance_id = probe_channel
+        .probe_instance_id()
+        .await
+        .unwrap()
+        .expect("health check must carry smg-instance-id");
+    assert_eq!(instance_id.len(), 32);
+
+    let mut push = PushSocket::new();
+    push.connect(&events).await.unwrap();
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({"ready": true})).unwrap(),
+    )))
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !server.runtime.ready() {
+        assert!(
+            Instant::now() < deadline,
+            "encoder runtime did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for service in services {
+        let status = client
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(
+            status,
+            ServingStatus::Serving as i32,
+            "once ready, {service:?} must be SERVING"
+        );
+    }
+    assert_eq!(
+        probe_channel.probe_instance_id().await.unwrap().as_deref(),
+        Some(instance_id.as_str()),
+        "smg-instance-id must stay stable across readiness transitions"
+    );
+    drop(probe_channel);
+
+    let mut watch = client
+        .watch(HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let initial = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("timed out waiting for initial watch update")
+        .unwrap()
+        .expect("initial watch message");
+    assert_eq!(initial.status, ServingStatus::Serving as i32);
+
+    server.drain();
+    let drained = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("timed out waiting for NOT_SERVING watch update")
+        .unwrap()
+        .expect("drained watch message");
+    assert_eq!(drained.status, ServingStatus::NotServing as i32);
+    drop(watch);
+
+    for service in services {
+        let status = client
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(
+            status,
+            ServingStatus::NotServing as i32,
+            "while draining, {service:?} must return NOT_SERVING"
+        );
+    }
+
+    server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[tokio::test]
+async fn frame_execute_command_enforces_exact_wire_limit_and_embeds_sequence() {
+    let base_cmd = || {
+        json!({
+            "operation": "execute",
+            "rid": "exact-wire",
+            "prefill_host": "127.0.0.1",
+            "remaining_ms": 5000,
+            "image_count": 1,
+        })
+    };
+    let mut expected_obj = base_cmd();
+    expected_obj
+        .as_object_mut()
+        .unwrap()
+        .insert("sequence".into(), json!(7u64));
+    let exact_bytes = serde_json::to_vec(&expected_obj).unwrap();
+
+    let mut cfg = test_config();
+    cfg.max_control_bytes = exact_bytes.len();
+    let h = EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, None).await;
+
+    let framed = h
+        .runtime
+        .frame_execute_command("exact-wire", base_cmd(), 7, None)
+        .expect("exact max_control_bytes boundary must succeed without fudge headroom");
+    assert_eq!(framed.as_ref(), exact_bytes.as_slice());
+
+    let traced_only = BTreeMap::from([(
+        "traceparent".to_string(),
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+    )]);
+    let mut with_traceparent = expected_obj.clone();
+    with_traceparent
+        .as_object_mut()
+        .unwrap()
+        .insert("trace_headers".into(), json!(&traced_only));
+    let with_traceparent_len = serde_json::to_vec(&with_traceparent).unwrap().len();
+
+    let mut trim_cfg = test_config();
+    trim_cfg.max_control_bytes = with_traceparent_len;
+    let trim_h =
+        EncoderHarness::start_with_config(trim_cfg, true, CANCEL_RECEIPT_GRACE, None).await;
+    let both_headers = BTreeMap::from([
+        (
+            "traceparent".to_string(),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+        ),
+        ("tracestate".to_string(), "vendor=overflow".to_string()),
+    ]);
+    let trimmed = trim_h
+        .runtime
+        .frame_execute_command("exact-wire", base_cmd(), 7, Some(&both_headers))
+        .expect("tracestate must trim to exact traceparent wire budget");
+    let trimmed_val: Value = serde_json::from_slice(&trimmed).unwrap();
+    assert_eq!(trimmed_val["sequence"], 7);
+    assert_eq!(trimmed_val["trace_headers"], json!(&traced_only));
+
+    let dropped = h
+        .runtime
+        .frame_execute_command("exact-wire", base_cmd(), 7, Some(&both_headers))
+        .expect("trace_headers must drop completely when even traceparent exceeds budget");
+    assert_eq!(dropped.as_ref(), exact_bytes.as_slice());
+
+    let expect_not_sent = |err: NativeCallError| match err {
+        NativeCallError::NotSent(status) => status,
+        NativeCallError::Ambiguous(status) => {
+            panic!("framing failure must be NotSent so encoder is not quarantined: {status}")
+        }
+    };
+
+    let mut tight_cfg = test_config();
+    tight_cfg.max_control_bytes = exact_bytes.len() - 1;
+    let tight_h =
+        EncoderHarness::start_with_config(tight_cfg, true, CANCEL_RECEIPT_GRACE, None).await;
+    let oversize_err = expect_not_sent(
+        tight_h
+            .runtime
+            .frame_execute_command("exact-wire", base_cmd(), 7, None)
+            .unwrap_err(),
+    );
+    assert_eq!(oversize_err.code(), tonic::Code::InvalidArgument);
+    assert!(oversize_err.message().contains("max_control_bytes"));
+
+    let tracestate_only = BTreeMap::from([("tracestate".to_string(), "vendor=a".to_string())]);
+    let oversize_trace_err = expect_not_sent(
+        tight_h
+            .runtime
+            .frame_execute_command("exact-wire", base_cmd(), 7, Some(&tracestate_only))
+            .unwrap_err(),
+    );
+    assert_eq!(oversize_trace_err.code(), tonic::Code::InvalidArgument);
+
+    let non_obj_err = expect_not_sent(
+        h.runtime
+            .frame_execute_command("exact-wire", json!([]), 7, None)
+            .unwrap_err(),
+    );
+    assert_eq!(non_obj_err.code(), tonic::Code::Internal);
+}
+
+#[tokio::test]
+async fn encoder_server_advertises_tuned_http2_windows_and_frame_size() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config();
+    cfg.control_listen = "127.0.0.1:0".into();
+    cfg.native_commands = format!("ipc://{}", dir.path().join("cmd.ipc").display());
+    cfg.native_events = format!("ipc://{}", dir.path().join("evt.ipc").display());
+    cfg.max_control_bytes = 64 * 1024;
+    let processor = counting_compact_processor(Arc::new(AtomicUsize::new(0)));
+    let server = EncoderServer::start(cfg, processor).unwrap();
+
+    let mut stream = tokio::net::TcpStream::connect(server.thread.address())
+        .await
+        .unwrap();
+    // HTTP/2 client connection preface followed by an empty client SETTINGS frame.
+    let mut preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    preface.extend_from_slice(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0]);
+    stream.write_all(&preface).await.unwrap();
+
+    let mut initial_stream_window = None;
+    let mut max_frame_size = None;
+    let mut conn_window_increment = None;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while initial_stream_window.is_none()
+            || max_frame_size.is_none()
+            || conn_window_increment.is_none()
+        {
+            let mut header = [0u8; 9];
+            stream.read_exact(&mut header).await.unwrap();
+            let len =
+                ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+            let frame_type = header[3];
+            let flags = header[4];
+            let stream_id =
+                u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).await.unwrap();
+            match (frame_type, flags, stream_id) {
+                (0x04, 0x00, 0) => {
+                    for chunk in payload.as_chunks::<6>().0 {
+                        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                        let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                        match id {
+                            0x0004 => initial_stream_window = Some(val),
+                            0x0005 => max_frame_size = Some(val),
+                            _ => {}
+                        }
+                    }
+                }
+                (0x08, _, 0) if payload.len() == 4 => {
+                    conn_window_increment = Some(u32::from_be_bytes([
+                        payload[0], payload[1], payload[2], payload[3],
+                    ]));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("encoder server must advertise tuned HTTP/2 SETTINGS and connection WINDOW_UPDATE");
+
+    assert_eq!(initial_stream_window, Some(16 * 1024 * 1024));
+    assert_eq!(max_frame_size, Some(1024 * 1024));
+    assert_eq!(conn_window_increment, Some(64 * 1024 * 1024 - 65_535));
+
+    drop(stream);
+    server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[tokio::test]
+async fn plain_ready_handshake_keeps_legacy_peer_ready_without_heartbeat() {
+    let hb = HeartbeatConfig {
+        interval: Duration::from_millis(25),
+        timeout: Duration::from_millis(50),
+    };
+    let mut h =
+        EncoderHarness::start_with_heartbeat(test_config(), true, CANCEL_RECEIPT_GRACE, None, hb)
+            .await;
+    h.mark_ready().await;
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        h.runtime.ready(),
+        "plain ready handshake must stay ready without heartbeat pings"
+    );
+    let pull = h.pull.as_mut().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), pull.recv())
+            .await
+            .is_err(),
+        "plain ready handshake must not emit ping frames"
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_cmd = format!("ipc://{}/bad_cmd.sock", dir.path().display());
+    let bad_evt = format!("ipc://{}/bad_evt.sock", dir.path().display());
+    let bad_err = NativeEncoderLink::bind_with_heartbeat(
+        &bad_cmd,
+        &bad_evt,
+        4,
+        HeartbeatConfig {
+            interval: Duration::ZERO,
+            timeout: Duration::from_millis(50),
+        },
+    )
+    .await
+    .err()
+    .expect("zero heartbeat interval must fail");
+    assert_eq!(bad_err.code(), tonic::Code::InvalidArgument);
+
+    let hb = HeartbeatConfig {
+        interval: Duration::from_millis(30),
+        timeout: Duration::from_millis(200),
+    };
+    let mut h =
+        EncoderHarness::start_with_heartbeat(test_config(), true, CANCEL_RECEIPT_GRACE, None, hb)
+            .await;
+    h.send_reply(json!({"ready": true, "heartbeat": true}))
+        .await;
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(h.runtime.ready());
+
+    // Healthy idle ping/pong keeps the link ready.
+    let ping = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(ping["operation"], "ping");
+    let ping_seq = ping["sequence"].as_u64().unwrap();
+    assert!(ping_seq >= 1);
+    h.send_reply(json!({"sequence": ping_seq, "result": {"pong": true}}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(h.runtime.ready());
+
+    // While an execute is in flight past interval + timeout, idle liveness does not falsely trip.
+    let runtime = h.runtime.clone();
+    let inflight = tokio::spawn(async move {
+        runtime
+            .encode(encode_request("inflight-hb"), Duration::from_secs(5))
+            .await
+    });
+    let exec_cmd = loop {
+        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        if cmd["operation"] == "execute" {
+            break cmd;
+        }
+        assert_eq!(cmd["operation"], "ping");
+        h.send_reply(json!({
+            "sequence": cmd["sequence"].as_u64().unwrap(),
+            "result": {"pong": true},
+        }))
+        .await;
+    };
+    let exec_seq = exec_cmd["sequence"].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    assert!(
+        h.runtime.ready(),
+        "in-flight execute must suppress idle liveness NOT_SERVING flip"
+    );
+    h.send_reply(json!({"sequence": exec_seq, "result": {"released": true}}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), inflight)
+        .await
+        .expect("in-flight execute must finish")
+        .unwrap()
+        .expect("in-flight execute must succeed");
+
+    // An execute dispatched AFTER an unanswered idle ping must not cancel that ping's timeout.
+    let unanswered_ping = loop {
+        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        if cmd["operation"] == "ping" {
+            break cmd;
+        }
+    };
+    let post_ping_rt = h.runtime.clone();
+    let post_ping_encode = tokio::spawn(async move {
+        post_ping_rt
+            .encode(encode_request("after-ping-hb"), Duration::from_secs(5))
+            .await
+    });
+    let post_exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(post_exec["operation"], "execute");
+    let post_exec_seq = post_exec["sequence"].as_u64().unwrap();
+    let unanswered_ping_seq = unanswered_ping["sequence"].as_u64().unwrap();
+    assert!(post_exec_seq > unanswered_ping_seq);
+    h.wait_for(|| h.runtime.native.state.has_dispatched_pending())
+        .await;
+    assert!(
+        h.runtime.ready(),
+        "runtime must still be ready when the post-ping execute is dispatched"
+    );
+    assert!(
+        h.runtime.native.state.has_dispatched_pending(),
+        "post-ping execute must already be dispatched before the ping deadline expires"
+    );
+    assert!(
+        !h.runtime
+            .native
+            .state
+            .has_dispatched_pending_before_ping(unanswered_ping_seq),
+        "execute dispatched after the ping must not be treated as predating it"
+    );
+    h.wait_for(|| !h.runtime.ready()).await;
+    assert!(
+        !h.runtime.ready(),
+        "encode dispatched after an unanswered ping must not mask idle liveness timeout"
+    );
+    assert!(
+        h.runtime.fatal_error().is_none(),
+        "missed pong must not poison fatal_error"
+    );
+    let rejected = h
+        .runtime
+        .encode(
+            encode_request("rejected-while-wedged"),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), tonic::Code::Unavailable);
+
+    // Completing the post-ping execute succeeds and restores liveness immediately.
+    h.send_reply(json!({"sequence": post_exec_seq, "result": {"released": true}}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), post_ping_encode)
+        .await
+        .expect("post-ping execute must finish")
+        .unwrap()
+        .expect("post-ping execute must succeed despite ping timeout");
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(
+        h.runtime.ready(),
+        "peer reply must immediately restore EncoderRuntime::ready"
+    );
+
+    // Malformed, unmatched, and unknown-sequence pong frames are deterministically rejected.
+    assert_eq!(
+        h.runtime
+            .native
+            .state
+            .receive(ZmqMessage::from(Bytes::from_static(b"{}")))
+            .unwrap(),
+        ReceiveOutcome::Ignored
+    );
+    assert_eq!(
+        h.runtime
+            .native
+            .state
+            .receive(ZmqMessage::from(Bytes::from_static(
+                br#"{"sequence":999,"result":{}}"#
+            )))
+            .unwrap(),
+        ReceiveOutcome::Ignored
+    );
+    assert_eq!(
+        h.runtime
+            .native
+            .state
+            .receive(ZmqMessage::from(Bytes::from_static(
+                br#"{"sequence":999,"error":"boom","result":{"pong":true}}"#
+            )))
+            .unwrap(),
+        ReceiveOutcome::Ignored
+    );
+    assert_eq!(
+        h.runtime
+            .native
+            .state
+            .receive(ZmqMessage::from(Bytes::from_static(
+                br#"{"sequence":999,"result":{"pong":true}}"#
+            )))
+            .unwrap(),
+        ReceiveOutcome::Pong(999)
+    );
+    let mut tracked = VecDeque::from([10, 20, 30]);
+    assert!(!accept_pong(&mut tracked, 999));
+    assert_eq!(tracked, VecDeque::from([10, 20, 30]));
+    assert!(accept_pong(&mut tracked, 20));
+    assert_eq!(tracked, VecDeque::from([30]));
+    assert!(!accept_pong(&mut tracked, 10));
+    assert!(!accept_pong(&mut tracked, 20));
+    assert!(accept_pong(&mut tracked, 30));
+    assert!(tracked.is_empty());
+
+    // Idle wedge again -> recovery via a valid pong matching a sent ping.
+    let _missed = loop {
+        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        if cmd["operation"] == "ping" {
+            break cmd;
+        }
+    };
+    h.wait_for(|| !h.runtime.ready()).await;
+    assert!(!h.runtime.ready());
+    let recovery_ping = loop {
+        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        if cmd["operation"] == "ping" {
+            break cmd;
+        }
+    };
+    h.send_reply(json!({
+        "sequence": recovery_ping["sequence"].as_u64().unwrap(),
+        "result": {"pong": true},
+    }))
+    .await;
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(
+        h.runtime.ready(),
+        "resumed pong must recover EncoderRuntime::ready"
+    );
+
+    // A terminal IPC error with empty pending surfaces through fatal_error() so launchers exit.
+    h.push
+        .send(ZmqMessage::from(Bytes::from_static(b"not-valid-json")))
+        .await
+        .unwrap();
+    h.wait_for(|| h.runtime.fatal_error().is_some()).await;
+    assert!(!h.runtime.ready());
+    assert!(
+        h.runtime.fatal_error().is_some(),
+        "terminal IPC error with empty pending must surface via fatal_error()"
+    );
+}
+
+#[tokio::test]
+async fn writer_dispatch_order_handles_inverted_sequence_allocation() {
+    let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, None).await;
+    h.mark_ready().await;
+
+    // Inverted allocation vs enqueue order: execute obtains a higher sequence than ping yet
+    // enters the writer channel first and is dispatched ahead of ping.
+    let ping_seq = h.runtime.native.next_sequence();
+    let exec_seq = h.runtime.native.next_sequence();
+    assert!(exec_seq > ping_seq);
+    let exec_header = Bytes::from(
+        serde_json::to_vec(&json!({
+            "operation": "execute",
+            "rid": "inverted-order",
+            "sequence": exec_seq,
+        }))
+        .unwrap(),
+    );
+    let (pending_exec, _exec_rx) = h
+        .runtime
+        .native
+        .enqueue(exec_seq, exec_header, None)
+        .await
+        .expect("enqueue execute ahead of lower-seq ping");
+    h.runtime
+        .native
+        .commands
+        .send((
+            CommandKind::Ping(ping_seq),
+            ZmqMessage::from(Bytes::from(format!(
+                r#"{{"operation":"ping","sequence":{ping_seq}}}"#
+            ))),
+        ))
+        .await
+        .unwrap();
+    let got_exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let got_ping = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(got_exec["sequence"].as_u64(), Some(exec_seq));
+    assert_eq!(got_ping["sequence"].as_u64(), Some(ping_seq));
+    h.wait_for(|| {
+        let ledger = h.runtime.native.state.pending.lock().unwrap();
+        ledger
+            .entries
+            .get(&exec_seq)
+            .and_then(|e| e.dispatch_order)
+            .is_some()
+            && ledger
+                .last_ping_dispatch
+                .is_some_and(|(seq, _)| seq == ping_seq)
+    })
+    .await;
+    {
+        let ledger = h.runtime.native.state.pending.lock().unwrap();
+        let exec_order = ledger.entries.get(&exec_seq).and_then(|e| e.dispatch_order);
+        let ping_dispatch = ledger.last_ping_dispatch;
+        assert!(
+            exec_order.is_some(),
+            "execute dispatch order must be recorded"
+        );
+        assert!(
+            ping_dispatch.is_some_and(|(seq, _)| seq == ping_seq),
+            "ping dispatch order must be recorded"
+        );
+    }
+    assert!(
+        h.runtime
+            .native
+            .state
+            .has_dispatched_pending_before_ping(ping_seq),
+        "higher-sequence execute dispatched ahead of lower-sequence ping must suppress timeout"
+    );
+    drop(pending_exec);
+
+    // Reverse inversion: execute obtains a lower sequence than ping2 yet is dispatched behind it.
+    let exec2_seq = h.runtime.native.next_sequence();
+    let ping2_seq = h.runtime.native.next_sequence();
+    assert!(exec2_seq < ping2_seq);
+    h.runtime
+        .native
+        .commands
+        .send((
+            CommandKind::Ping(ping2_seq),
+            ZmqMessage::from(Bytes::from(format!(
+                r#"{{"operation":"ping","sequence":{ping2_seq}}}"#
+            ))),
+        ))
+        .await
+        .unwrap();
+    let exec2_header = Bytes::from(
+        serde_json::to_vec(&json!({
+            "operation": "execute",
+            "rid": "post-ping-order",
+            "sequence": exec2_seq,
+        }))
+        .unwrap(),
+    );
+    let (_pending_exec2, _exec2_rx) = h
+        .runtime
+        .native
+        .enqueue(exec2_seq, exec2_header, None)
+        .await
+        .expect("enqueue execute behind ping");
+    let got_ping2 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let got_exec2 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(got_ping2["sequence"].as_u64(), Some(ping2_seq));
+    assert_eq!(got_exec2["sequence"].as_u64(), Some(exec2_seq));
+    h.wait_for(|| {
+        let ledger = h.runtime.native.state.pending.lock().unwrap();
+        ledger
+            .last_ping_dispatch
+            .is_some_and(|(seq, _)| seq == ping2_seq)
+            && ledger
+                .entries
+                .get(&exec2_seq)
+                .and_then(|e| e.dispatch_order)
+                .is_some()
+    })
+    .await;
+    {
+        let ledger = h.runtime.native.state.pending.lock().unwrap();
+        assert!(
+            ledger
+                .last_ping_dispatch
+                .is_some_and(|(seq, _)| seq == ping2_seq),
+            "second ping dispatch order must be recorded"
+        );
+        assert!(
+            ledger
+                .entries
+                .get(&exec2_seq)
+                .and_then(|e| e.dispatch_order)
+                .is_some(),
+            "second execute dispatch order must be recorded"
+        );
+    }
+    assert!(
+        !h.runtime
+            .native
+            .state
+            .has_dispatched_pending_before_ping(ping2_seq),
+        "execute dispatched behind ping must not suppress ping timeout"
+    );
+}
+
+#[tokio::test]
+async fn dropped_ping_followed_by_reconnected_execute_still_times_out() {
+    let hb = HeartbeatConfig {
+        interval: Duration::from_millis(30),
+        timeout: Duration::from_millis(600),
+    };
+    let mut h =
+        EncoderHarness::start_with_heartbeat(test_config(), false, CANCEL_RECEIPT_GRACE, None, hb)
+            .await;
+    h.send_reply(json!({"ready": true, "heartbeat": true}))
+        .await;
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(h.runtime.ready());
+
+    // Wait for the single writer to dequeue the idle ping (with no PULL peer connected).
+    h.wait_for(|| {
+        h.runtime
+            .native
+            .state
+            .pending
+            .lock()
+            .unwrap()
+            .last_ping_dispatch
+            .is_some()
+    })
+    .await;
+    let dropped_ping_seq = h
+        .runtime
+        .native
+        .state
+        .pending
+        .lock()
+        .unwrap()
+        .last_ping_dispatch
+        .expect("writer must record ping dispatch order on dequeue")
+        .0;
+
+    // A sentinel execute queued behind the ping returns NotSent only after the single FIFO writer
+    // has exhausted ReturnToSender retries for the dropped ping.
+    let sentinel_seq = h.runtime.native.next_sequence();
+    let sentinel_header = Bytes::from(
+        serde_json::to_vec(&json!({
+            "operation": "execute",
+            "rid": "sentinel-unsent",
+            "sequence": sentinel_seq,
+        }))
+        .unwrap(),
+    );
+    let (_pending_sentinel, sentinel_rx) = h
+        .runtime
+        .native
+        .enqueue(sentinel_seq, sentinel_header, None)
+        .await
+        .expect("enqueue sentinel");
+    let sentinel_err = tokio::time::timeout(Duration::from_secs(2), sentinel_rx)
+        .await
+        .expect("sentinel must finish")
+        .expect("sentinel reply channel")
+        .expect_err("sentinel must fail without PULL peer");
+    assert!(
+        matches!(sentinel_err, NativeCallError::NotSent(_)),
+        "expected NotSent for sentinel, got {sentinel_err:?}"
+    );
+    assert!(
+        h.runtime.ready(),
+        "ready must remain true before the dropped ping deadline"
+    );
+
+    // Reconnect PULL before the dropped ping's deadline and dispatch a new execute.
+    let mut pull = PullSocket::new();
+    pull.connect(&h.commands_endpoint).await.unwrap();
+    let exec_seq = h.runtime.native.next_sequence();
+    let exec_header = Bytes::from(
+        serde_json::to_vec(&json!({
+            "operation": "execute",
+            "rid": "after-reconnect",
+            "sequence": exec_seq,
+        }))
+        .unwrap(),
+    );
+    let (_pending_exec, _exec_rx) = h
+        .runtime
+        .native
+        .enqueue(exec_seq, exec_header, None)
+        .await
+        .expect("enqueue execute after reconnect");
+    let got_exec = recv_cmd(&mut pull).await;
+    assert_eq!(got_exec["operation"], "execute");
+    assert_eq!(got_exec["sequence"].as_u64(), Some(exec_seq));
+
+    h.wait_for(|| {
+        h.runtime
+            .native
+            .state
+            .pending
+            .lock()
+            .unwrap()
+            .entries
+            .get(&exec_seq)
+            .and_then(|e| e.dispatch_order)
+            .is_some()
+    })
+    .await;
+    assert!(
+        h.runtime
+            .native
+            .state
+            .pending
+            .lock()
+            .unwrap()
+            .entries
+            .get(&exec_seq)
+            .and_then(|e| e.dispatch_order)
+            .is_some(),
+        "post-reconnect execute dispatch order must be recorded"
+    );
+    assert!(
+        h.runtime.ready(),
+        "ready must still be true when the post-reconnect execute enters flight"
+    );
+    assert!(
+        !h.runtime
+            .native
+            .state
+            .has_dispatched_pending_before_ping(dropped_ping_seq),
+        "execute dispatched after a dropped ping must not count as preceding it"
+    );
+
+    for _ in 0..150 {
+        if !h.runtime.ready() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !h.runtime.ready(),
+        "reconnected execute must not mask the dropped heartbeat timeout"
+    );
+}
+
+#[tokio::test]
+async fn overlapping_unsent_encodes_without_pull_peer_do_not_mask_idle_liveness() {
+    let mut cfg = test_config();
+    cfg.execution_capacity = 2;
+    let hb = HeartbeatConfig {
+        interval: Duration::from_millis(30),
+        timeout: Duration::from_millis(200),
+    };
+    // No PULL peer is connected, so every execute fails with NotSent (~95ms each).
+    let mut h =
+        EncoderHarness::start_with_heartbeat(cfg, false, CANCEL_RECEIPT_GRACE, None, hb).await;
+    h.send_reply(json!({"ready": true, "heartbeat": true}))
+        .await;
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(h.runtime.ready());
+
+    // Run two staggered continuous callers so two undispatched waiters overlap while probing runs.
+    let spawn_caller = |rt: Arc<EncoderRuntime>, prefix: &'static str, delay: Duration| {
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let mut statuses = Vec::new();
+            let mut idx = 0u64;
+            while rt.ready() && idx < 40 {
+                let err = rt
+                    .encode(
+                        encode_request(&format!("{prefix}-{idx}")),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .expect_err("encode without PULL peer must fail");
+                statuses.push(err);
+                idx += 1;
+            }
+            statuses
+        })
+    };
+    let c1 = spawn_caller(h.runtime.clone(), "unsent-a", Duration::ZERO);
+    let c2 = spawn_caller(h.runtime.clone(), "unsent-b", Duration::from_millis(45));
+
+    let mut overlap_observed = false;
+    let mut dropped_while_pending = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while h.runtime.ready() {
+        assert!(
+            Instant::now() < deadline,
+            "overlapping unsent encodes must not mask a disconnected encoder from idle liveness"
+        );
+        let pending_len = h.runtime.native.state.pending.lock().unwrap().entries.len();
+        if pending_len >= 2 {
+            assert!(
+                !h.runtime.native.state.has_dispatched_pending(),
+                "unsent encodes without PULL peer must never be marked dispatched"
+            );
+            overlap_observed = true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if !h.runtime.ready()
+            && !h
+                .runtime
+                .native
+                .state
+                .pending
+                .lock()
+                .unwrap()
+                .entries
+                .is_empty()
+        {
+            dropped_while_pending = true;
+        }
+    }
+
+    let (s1, s2) = tokio::time::timeout(Duration::from_secs(2), async {
+        (c1.await.unwrap(), c2.await.unwrap())
+    })
+    .await
+    .expect("callers must exit promptly after liveness drops");
+    let mut disconnected_errors = 0usize;
+    for status in s1.into_iter().chain(s2) {
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        if status
+            .message()
+            .contains("native encoder IPC peer not connected")
+        {
+            disconnected_errors += 1;
+        } else {
+            assert!(
+                status.message().contains("encoder is not ready"),
+                "unexpected error status: {status}"
+            );
+        }
+    }
+    assert!(
+        overlap_observed,
+        "test must observe two overlapping undispatched waiters in pending"
+    );
+    assert!(
+        dropped_while_pending,
+        "liveness must drop while at least one undispatched waiter remains pending"
+    );
+    assert!(
+        disconnected_errors >= 2,
+        "expected >=2 disconnected-peer NotSent errors, got {disconnected_errors}"
+    );
+    assert!(!h.runtime.ready());
+    assert!(
+        h.runtime.fatal_error().is_none(),
+        "disconnected-peer NotSent retries and ping timeout must not poison fatal_error"
+    );
+}
+
+#[tokio::test]
+async fn encoder_server_health_transitions_on_heartbeat_loss_and_recovery() {
+    use sg::sglang_scheduler_client::SglangSchedulerClient;
+    use tonic_health::pb::{
+        health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let commands = format!("ipc://{}/commands.sock", dir.path().display());
+    let events = format!("ipc://{}/events.sock", dir.path().display());
+    let config = EncoderConfig {
+        control_listen: "127.0.0.1:0".into(),
+        native_commands: commands.clone(),
+        native_events: events.clone(),
+        ..test_config()
+    };
+    let hb = HeartbeatConfig {
+        interval: Duration::from_millis(350),
+        timeout: Duration::from_millis(150),
+    };
+    let processor = counting_compact_processor(Arc::new(AtomicUsize::new(0)));
+    let server = EncoderServer::start_with_heartbeat(config, processor, hb).unwrap();
+    let address = server.thread.address().to_string();
+    let channel = crate::testing::grpc_channel(address).await;
+    let mut health = HealthClient::new(channel.clone());
+    let mut scheduler = SglangSchedulerClient::new(channel);
+    let services = [
+        "",
+        super::super::SERVICE_NAME,
+        super::super::ENCODER_SERVICE_NAME,
+    ];
+
+    let mut pull = PullSocket::new();
+    pull.connect(&commands).await.unwrap();
+    let mut push = PushSocket::new();
+    push.connect(&events).await.unwrap();
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({"ready": true, "heartbeat": true})).unwrap(),
+    )))
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !server.runtime.ready() {
+        assert!(Instant::now() < deadline, "encoder did not become ready");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let mut watch = health
+        .watch(HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let initial = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("initial Health/Watch status")
+        .unwrap()
+        .expect("initial watch frame");
+    assert_eq!(initial.status, ServingStatus::Serving as i32);
+
+    // Ignore first idle ping -> Health/Watch, Health/Check, and SglangScheduler::health_check flip.
+    let first_ping = recv_cmd(&mut pull).await;
+    assert_eq!(first_ping["operation"], "ping");
+    let lost = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("Health/Watch NOT_SERVING on missed pong")
+        .unwrap()
+        .expect("watch NOT_SERVING frame");
+    assert_eq!(lost.status, ServingStatus::NotServing as i32);
+
+    for service in services {
+        let status = health
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(status, ServingStatus::NotServing as i32);
+    }
+    assert!(
+        !scheduler
+            .health_check(sg::HealthCheckRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .healthy
+    );
+    assert!(
+        server.last_error().unwrap().is_none(),
+        "recoverable heartbeat timeout must not populate server.last_error()"
+    );
+
+    // Reply to next ping -> Health/Watch, Health/Check, and SglangScheduler::health_check recover.
+    let next_ping = recv_cmd(&mut pull).await;
+    assert_eq!(next_ping["operation"], "ping");
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": next_ping["sequence"].as_u64().unwrap(),
+            "result": {"pong": true},
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+
+    let recovered = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("Health/Watch SERVING on resumed pong")
+        .unwrap()
+        .expect("watch SERVING frame");
+    assert_eq!(recovered.status, ServingStatus::Serving as i32);
+    for service in services {
+        let status = health
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(status, ServingStatus::Serving as i32);
+    }
+    assert!(
+        scheduler
+            .health_check(sg::HealthCheckRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .healthy
+    );
+
+    // Once draining, a subsequent valid pong must never override NOT_SERVING.
+    let drain_ping = recv_cmd(&mut pull).await;
+    assert_eq!(drain_ping["operation"], "ping");
+    server.drain();
+    let drained = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("Health/Watch NOT_SERVING on drain")
+        .unwrap()
+        .expect("watch drained frame");
+    assert_eq!(drained.status, ServingStatus::NotServing as i32);
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": drain_ping["sequence"].as_u64().unwrap(),
+            "result": {"pong": true},
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        health
+            .check(HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status,
+        ServingStatus::NotServing as i32
+    );
+
+    drop(watch);
+    server.stop(Duration::from_secs(2)).unwrap();
 }
