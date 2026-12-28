@@ -202,3 +202,11 @@ def test_every_job_runs_the_runner_images_python3_and_downloads_none(workflow):
 def test_a_codex_job_that_died_before_its_context_step_still_reports_the_failure(workflow):
     # The mode output is empty then; the announce script resolves the mode itself.
     assert "needs.codex.outputs.mode == ''" in workflow["jobs"]["finish-status"]["if"]
+
+
+def test_the_diffs_leave_out_the_text_of_deleted_files(workflow):
+    steps = workflow["jobs"]["codex"]["steps"]
+    run = next(s["run"] for s in steps if "write the diffs" in str(s.get("name", "")))
+    diffs = [line for line in run.splitlines() if "git diff " in line]
+    assert len(diffs) == 2
+    assert all(" --irreversible-delete " in line for line in diffs)

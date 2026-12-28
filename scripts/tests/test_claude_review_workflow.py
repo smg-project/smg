@@ -144,3 +144,9 @@ def test_the_job_runs_the_runner_images_python3_and_downloads_none(workflow, job
     for s in workflow["jobs"][job_name]["steps"]:
         assert not str(s.get("uses", "")).startswith("actions/setup-python@")
         assert not re.search(r"(^|\s)python\s", str(s.get("run", ""))), s.get("name")
+
+
+def test_the_diffs_leave_out_the_text_of_deleted_files():
+    diffs = [line for line in WORKFLOW.read_text().splitlines() if "`git diff " in line]
+    assert len(diffs) == 3
+    assert all("`git diff --irreversible-delete " in line for line in diffs)

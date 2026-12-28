@@ -159,9 +159,9 @@ jobs:
             "refs/heads/$(field base_ref):refs/remotes/origin/$(field base_ref)"
           git worktree add --quiet --detach pr "${head}"
           mv .codex-review pr/.codex-review
-          git diff --no-color "${base}...${head}" > pr/.codex-review/pr.diff
+          git diff --no-color --irreversible-delete "${base}...${head}" > pr/.codex-review/pr.diff
           if [ -n "${before}" ] && git cat-file -e "${before}^{commit}" 2>/dev/null; then
-            git diff --no-color "${before}..${head}" > pr/.codex-review/push.diff
+            git diff --no-color --irreversible-delete "${before}..${head}" > pr/.codex-review/push.diff
           fi
           wc -l pr/.codex-review/*.diff
 
