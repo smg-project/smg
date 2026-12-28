@@ -2177,42 +2177,73 @@ async fn a_closing_write_of_an_unstored_record_sets_its_window_though_its_answer
 #[tokio::test]
 async fn a_refused_command_ends_an_unstored_close_as_it_ends_any_other_write() {
     const KEYS: [&str; 3] = ["response:resp_1", "output_item:rs_1", "output_item:msg_1"];
-    for retention_days in [Some(30), None] {
-        for refused in ["HSET", "SETEX", "SET", "EXPIRE", "PTTL", "PEXPIRE"] {
-            let case = format!("retention {retention_days:?}, {refused} refused");
-            let mut ends = Vec::new();
-            for store in [true, false] {
-                let (url, state) = spawn_fake_redis().await;
-                let storage = fake_redis_storage_keeping(url, retention_days);
-                let id = ResponseId::from("resp_1");
-                let open = json!({"status": "in_progress", "store": store, "output": []});
-                let standing = retention_days.map_or(-1, |_| 2_000_000_000);
-                state.lock().put_response("resp_1", &open, standing);
-                state.lock().refuse = vec![refused];
-                let closed = json!({"status": "completed", "store": store,
-                    "output": [{"id": "rs_1"}, {"id": "msg_1"}]});
-                let answer = storage.update_response_object_if_open(&id, closed).await;
-                let stored = matches!(answer, Ok(ConditionalStore::Stored));
-                assert!(stored || answer.is_err(), "{case}: {answer:?}");
-                let left = || KEYS.map(|key| state.lock().pttls.get(key).copied());
-                let after_write = left();
-                let window = Duration::from_secs(600);
-                let expired = if stored {
-                    Some(storage.expire_response(&id, window).await.is_ok())
-                } else {
-                    None
-                };
-                let object: Value = serde_json::from_str(&state.lock().hashes[KEYS[0]]).unwrap();
-                let status = object["status"].clone();
-                ends.push((after_write, (stored, status, expired, left())));
-            }
-            let (plain, plain_end) = &ends[0];
-            let (closing, closing_end) = &ends[1];
-            assert_eq!(closing_end, plain_end, "{case}: the end after both calls");
-            if closing_end.2 == Some(true) {
-                assert_eq!(*closing, [Some(600_000); 3], "{case}: set in the write");
+    const DAYS: Option<u64> = Some(30);
+    const KEPT: Option<i64> = Some(2_000_000_000);
+    const FULL: Option<i64> = Some(2_592_000_000);
+    const WINDOW: Option<i64> = Some(600_000);
+    const OFF: Option<i64> = Some(-1);
+    // What refuses the command, the status, and what is left of the record and of the item keys.
+    for (retention_days, denied, refused_by, status, record_left, items_left) in [
+        (DAYS, "HSET", "write", "in_progress", KEPT, None),
+        (DAYS, "SETEX", "write", "completed", KEPT, None),
+        (DAYS, "SET", "nothing", "completed", WINDOW, WINDOW),
+        (DAYS, "EXPIRE", "write", "completed", KEPT, FULL),
+        (DAYS, "PTTL", "second call", "completed", FULL, FULL),
+        (DAYS, "PEXPIRE", "second call", "completed", FULL, FULL),
+        (None, "HSET", "write", "in_progress", OFF, None),
+        (None, "SETEX", "nothing", "completed", WINDOW, WINDOW),
+        (None, "SET", "write", "completed", OFF, None),
+        (None, "EXPIRE", "nothing", "completed", WINDOW, WINDOW),
+        (None, "PTTL", "second call", "completed", OFF, OFF),
+        (None, "PEXPIRE", "second call", "completed", OFF, OFF),
+    ] {
+        for store in [true, false] {
+            let case = format!("store {store}, retention {retention_days:?}, {denied} denied");
+            let (url, state) = spawn_fake_redis().await;
+            let storage = fake_redis_storage_keeping(url, retention_days);
+            let id = ResponseId::from("resp_1");
+            let open = json!({"status": "in_progress", "store": store, "output": []});
+            let standing = if retention_days.is_some() { KEPT } else { OFF };
+            state
+                .lock()
+                .put_response("resp_1", &open, standing.unwrap());
+            state.lock().refuse = vec![denied];
+            assert!(state.lock().refuses(&[denied]), "{case}: it is not");
+            let refused = |answer: String| answer.contains("NoPerm");
+            let left = || KEYS.map(|key| state.lock().pttls.get(key).copied());
+
+            let closed = json!({"status": "completed", "store": store,
+                "output": [{"id": "rs_1"}, {"id": "msg_1"}]});
+            let answer = storage.update_response_object_if_open(&id, closed).await;
+            if refused_by == "write" {
+                assert!(answer.is_err(), "{case}: {answer:?}");
+                assert!(refused(format!("{answer:?}")), "{case}: {answer:?}");
             } else {
-                assert_eq!(closing, plain, "{case}: nothing more than the plain write");
+                assert!(
+                    matches!(answer, Ok(ConditionalStore::Stored)),
+                    "{case}: {answer:?}"
+                );
+            }
+            let object: Value = serde_json::from_str(&state.lock().hashes[KEYS[0]]).unwrap();
+            assert_eq!(object["status"], status, "{case}");
+            let end = [record_left, items_left, items_left];
+            let after_write = if store && refused_by == "nothing" {
+                [if retention_days.is_some() { FULL } else { OFF }; 3]
+            } else {
+                end
+            };
+            assert_eq!(left(), after_write, "{case}: after the write");
+
+            if refused_by != "write" {
+                let window = Duration::from_secs(600);
+                let second = storage.expire_response(&id, window).await;
+                if refused_by == "second call" {
+                    assert!(second.is_err(), "{case}: {second:?}");
+                    assert!(refused(format!("{second:?}")), "{case}: {second:?}");
+                } else {
+                    assert!(second.is_ok(), "{case}: {second:?}");
+                }
+                assert_eq!(left(), end, "{case}: after the second call");
             }
         }
     }

@@ -919,6 +919,39 @@ impl ServerUser {
     fn rules(&self, rules: &[&str]) -> redis::RedisResult<()> {
         self.acl("SETUSER", rules)
     }
+
+    /// Denies `command`, a command with its arguments, and has the server refuse it to this user.
+    #[expect(
+        clippy::expect_used,
+        reason = "a helper of the tests below: a failure in one fails the test"
+    )]
+    fn deny(&self, command: &[&str]) {
+        let rule = format!("-{}", command[0]);
+        self.rules(&[&rule]).expect("deny the command");
+        let mut connection = self.client.get_connection().expect("connect");
+        let _: () = redis::cmd("AUTH")
+            .arg(&self.name)
+            .arg("pw")
+            .query(&mut connection)
+            .expect("become the user");
+        let answer: redis::RedisResult<redis::Value> = redis::cmd(command[0])
+            .arg(&command[1..])
+            .query(&mut connection);
+        assert!(
+            matches!(&answer, Err(e) if e.code() == Some("NOPERM")),
+            "{rule} denies nothing: {answer:?}"
+        );
+    }
+}
+
+/// Redis 7 names `NOPERM` when a script runs a denied command, Redis 6 says it in words.
+fn is_refusal<T: std::fmt::Debug>(
+    answer: &Result<T, data_connector::ResponseStorageError>,
+) -> bool {
+    answer.as_ref().is_err_and(|e| {
+        let text = e.to_string().to_lowercase();
+        text.contains("noperm") || text.contains("can't run this command")
+    })
 }
 
 impl Drop for ServerUser {
@@ -1042,53 +1075,74 @@ async fn a_refused_command_ends_an_unstored_close_as_it_ends_any_other_write() {
         }
         left
     };
-    for retention_days in [Some(RETENTION_DAYS), None] {
-        for denied in ["-hset", "-setex", "-set", "-expire", "-pttl", "-pexpire"] {
-            let case = format!("retention {retention_days:?}, {denied}");
-            let mut ends = Vec::new();
-            for store in [true, false] {
-                let record = restricted_record(&url, store, retention_days).await;
-                record.user.rules(&[denied]).expect("refuse the command");
-                let answer = record.close().await;
-                let stored = matches!(answer, Ok(ConditionalStore::Stored));
-                assert!(stored || answer.is_err(), "{case}: {answer:?}");
-                let after_write = left(&record).await;
-                let window = Duration::from_secs(600);
-                let expired = if stored {
-                    Some(
-                        record
-                            .storage
-                            .expire_response(&record.id, window)
-                            .await
-                            .is_ok(),
-                    )
-                } else {
-                    None
-                };
-                let status = record.status().await;
-                ends.push((
-                    after_write,
-                    (stored, status.clone(), expired, left(&record).await),
-                ));
-                if status == "in_progress" {
-                    record.user.rules(&["+@all"]).expect("allow the command");
-                    let retried = record.close().await;
-                    assert!(
-                        matches!(retried, Ok(ConditionalStore::Stored)),
-                        "{case}: {retried:?}"
-                    );
-                }
-                let deleted = record.storage.delete_response(&record.id).await;
-                deleted.expect("delete response");
-            }
-            let (plain, plain_end) = &ends[0];
-            let (closing, closing_end) = &ends[1];
-            assert_eq!(closing_end, plain_end, "{case}: the end after both calls");
-            if closing_end.2 == Some(true) {
-                assert_eq!(*closing, [10, 10], "{case}: set in the write");
+    const DAYS: Option<u64> = Some(RETENTION_DAYS);
+    let hset = ["hset", "probe", "field", "value"].as_slice();
+    let setex = ["setex", "probe", "1", "value"].as_slice();
+    let set = ["set", "probe", "value"].as_slice();
+    let expire = ["expire", "probe", "1"].as_slice();
+    let pttl_command = ["pttl", "probe"].as_slice();
+    let pexpire = ["pexpire", "probe", "1"].as_slice();
+    // What refuses the command, the status, and what is left of the record and of the item key.
+    for (retention_days, denied, refused_by, status, end) in [
+        (DAYS, hset, "write", "in_progress", [1440, -2]),
+        (DAYS, setex, "write", "completed", [1440, -2]),
+        (DAYS, set, "nothing", "completed", [10, 10]),
+        (DAYS, expire, "write", "completed", [1440, 1440]),
+        (DAYS, pttl_command, "second call", "completed", [1440, 1440]),
+        (DAYS, pexpire, "second call", "completed", [1440, 1440]),
+        (None, hset, "write", "in_progress", [-1, -2]),
+        (None, setex, "nothing", "completed", [10, 10]),
+        (None, set, "write", "completed", [-1, -2]),
+        (None, expire, "nothing", "completed", [10, 10]),
+        (None, pttl_command, "second call", "completed", [-1, -1]),
+        (None, pexpire, "second call", "completed", [-1, -1]),
+    ] {
+        for store in [true, false] {
+            let case = format!(
+                "store {store}, retention {retention_days:?}, {} denied",
+                denied[0]
+            );
+            let record = restricted_record(&url, store, retention_days).await;
+            record.user.deny(denied);
+
+            let answer = record.close().await;
+            if refused_by == "write" {
+                assert!(is_refusal(&answer), "{case}: {answer:?}");
             } else {
-                assert_eq!(closing, plain, "{case}: nothing more than the plain write");
+                assert!(
+                    matches!(answer, Ok(ConditionalStore::Stored)),
+                    "{case}: {answer:?}"
+                );
             }
+            assert_eq!(record.status().await, status, "{case}");
+            let after_write = if store && refused_by == "nothing" {
+                retention_days.map_or([-1, -1], |_| [1440, 1440])
+            } else {
+                end
+            };
+            assert_eq!(left(&record).await, after_write, "{case}: after the write");
+
+            if refused_by != "write" {
+                let window = Duration::from_secs(600);
+                let second = record.storage.expire_response(&record.id, window).await;
+                if refused_by == "second call" {
+                    assert!(is_refusal(&second), "{case}: {second:?}");
+                } else {
+                    assert!(second.is_ok(), "{case}: {second:?}");
+                }
+                assert_eq!(left(&record).await, end, "{case}: after the second call");
+            }
+
+            record.user.rules(&["+@all"]).expect("allow the command");
+            if status == "in_progress" {
+                let retried = record.close().await;
+                assert!(
+                    matches!(retried, Ok(ConditionalStore::Stored)),
+                    "{case}: {retried:?}"
+                );
+            }
+            let deleted = record.storage.delete_response(&record.id).await;
+            deleted.expect("delete response");
         }
     }
 }
