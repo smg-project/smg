@@ -3331,6 +3331,48 @@ impl TokenTree {
     const MAX_EVICTION_PASSES: usize = 32;
     const MAX_NON_SHRINKING_PASSES: usize = 3;
 
+    /// The stamp the next access gets, as a cutoff for [`Self::evict_idle`].
+    pub fn next_stamp() -> u64 {
+        GLOBAL_TIMESTAMP.load(Ordering::Relaxed)
+    }
+
+    /// As [`crate::Tree::evict_idle`], whatever the eviction policy.
+    pub fn evict_idle(&self, cutoff: u64) {
+        let (mut leaves, mut pins) = (Vec::new(), Vec::new());
+        let mut witnesses = ChildWitnesses::with_hasher(FxBuildHasher);
+        self.collect_all_tenant_leaves(&self.root, &mut leaves, &mut witnesses, &mut pins);
+        for (leaf, tenant, stamp) in leaves {
+            let mut next = (stamp < cutoff).then_some(leaf);
+            while let Some(node) = next.take() {
+                let stamps = &node.tenant_last_access_time;
+                let is_idle = || stamps.get(&tenant).is_some_and(|stamp| stamp < cutoff);
+                let removal =
+                    self.remove_tenant_if_leaf(&node, &tenant, Debit::ClearRootAtZero, |_| {
+                        is_idle()
+                    });
+                if matches!(removal, LeafRemoval::Removed(_)) {
+                    next = self.detach_empty_ancestors(&node);
+                }
+            }
+        }
+        self.hashed.retain(|_, node| node.strong_count() > 0);
+        self.drop_evicted_tails();
+    }
+
+    /// A split leaves the prefix a view of the whole edge, which would keep the tokens after it in
+    /// memory once their branch is gone.
+    fn drop_evicted_tails(&self) {
+        let mut stack = vec![Arc::clone(&self.root)];
+        while let Some(node) = stack.pop() {
+            stack.extend(node.children.iter().map(|child| Arc::clone(child.value())));
+            let has_tail = |span: &TokenSpan| span.start as usize + span.len() < span.buf.len();
+            if has_tail(&node.tokens.read()) {
+                let mut tokens = node.tokens.write();
+                *tokens = TokenSpan::from_slice(&tokens);
+            }
+        }
+    }
+
     /// Evict cache entries until the tree-wide token total is at or under `max_size`.
     pub fn evict_tenant_by_size(&self, max_size: usize) {
         self.evict_tenant_by_size_inner(max_size, || {});

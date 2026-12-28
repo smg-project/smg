@@ -36,7 +36,8 @@ impl Host {
 }
 
 impl TreeHost for Host {
-    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize) {
+    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize, ttl: Duration) {
+        assert_eq!(ttl, Duration::from_secs(180), "the entry's `ttl_s`");
         self.held.lock().push(std::ptr::from_ref(trees).addr());
         trees.evict_string_trees(max_size, |_, _| {});
         trees.evict_token_trees(max_size, |_, _| {});
@@ -786,6 +787,32 @@ fn the_stores_a_document_names_no_more_are_let_go_with_their_timers() {
     trees.follow(later);
     assert!(!Arc::ptr_eq(&trees.token_tree(MODEL), &moved));
     assert_eq!(stores_of(&trees), [(128, 1), (64, 2)]);
+}
+
+#[test]
+fn a_changed_ttl_starts_new_trees() {
+    let start = document(128, 3_600);
+    let trees = owner(start.clone());
+    let before = trees.token_tree(MODEL);
+    let mut later = start;
+    let ttl_s = 60;
+    later.index.insert(
+        MODEL.to_owned(),
+        IndexSpec {
+            ttl_s,
+            ..entry(128, 3_600)
+        },
+    );
+    trees.follow(later);
+
+    assert!(!Arc::ptr_eq(&trees.token_tree(MODEL), &before));
+    let kept: Vec<_> = trees
+        .stores
+        .lock()
+        .iter()
+        .map(|store| store.ttl_s)
+        .collect();
+    assert!(kept.contains(&ttl_s), "{kept:?}");
 }
 
 #[test]

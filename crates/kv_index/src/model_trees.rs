@@ -1,6 +1,11 @@
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use rustc_hash::FxBuildHasher;
 
 use crate::{TenantId, TokenTree, Tree};
@@ -11,6 +16,9 @@ pub struct ModelTrees {
     string_trees: DashMap<String, Arc<Tree>, FxBuildHasher>,
     token_trees: DashMap<String, Arc<TokenTree>, FxBuildHasher>,
     page_size: usize,
+    /// When each pass of [`ModelTrees::evict_idle`] ran and the stamps it found, oldest first: the
+    /// trees stamp an access with a counter, which these turn into an age.
+    passes: Mutex<VecDeque<(Instant, u64, u64)>>,
 }
 
 /// Reads first: `DashMap::entry` takes the shard's exclusive lock on every call, and all requests
@@ -37,6 +45,7 @@ impl ModelTrees {
             string_trees: DashMap::with_hasher(FxBuildHasher),
             token_trees: DashMap::with_hasher(FxBuildHasher),
             page_size: page_size.max(1),
+            passes: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -120,6 +129,31 @@ impl ModelTrees {
             for tenant in tenants {
                 tree.remove_tenant_all(tenant);
             }
+        }
+    }
+
+    /// Evicts what no request used for `ttl`, from every tree. Ages count from the first pass after
+    /// a use, so an entry goes less than `ttl` and two intervals after its last one.
+    pub fn evict_idle(&self, ttl: Duration, now: Instant) {
+        let mut cutoff = None;
+        {
+            let mut passes = self.passes.lock();
+            passes.push_back((now, Tree::next_stamp(), TokenTree::next_stamp()));
+            while passes
+                .front()
+                .is_some_and(|(at, ..)| now.saturating_duration_since(*at) >= ttl)
+            {
+                cutoff = passes.pop_front();
+            }
+        }
+        let Some((_, chars, tokens)) = cutoff else {
+            return;
+        };
+        for tree in self.string_trees() {
+            tree.evict_idle(chars);
+        }
+        for tree in self.token_trees() {
+            tree.evict_idle(tokens);
         }
     }
 

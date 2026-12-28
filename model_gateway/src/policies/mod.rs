@@ -241,8 +241,8 @@ pub struct CacheAwareConfig {
     /// scores divided by this temperature.
     pub selection_temperature: f32,
     pub cache_index: CacheIndexKind,
-    /// Seconds a hash-index placement stays routable; should approximate
-    /// serving-engine cache retention.
+    /// Seconds an unused placement, or a prompt prefix in the trees, stays routable; should
+    /// approximate serving-engine cache retention.
     pub cache_ttl_secs: u64,
     pub cache_boundaries: Vec<usize>,
     pub selection_policy: Option<String>,

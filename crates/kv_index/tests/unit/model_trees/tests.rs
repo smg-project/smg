@@ -150,3 +150,44 @@ fn an_eviction_bounds_every_tree_and_hands_each_over_once_bounded() {
         13 + NODE_WEIGHT
     );
 }
+
+#[test]
+fn an_entry_goes_at_the_first_pass_that_finds_it_unused_for_the_ttl() {
+    let trees = ModelTrees::new(2);
+    let (string, token) = (trees.string_tree_or_new("a"), trees.token_tree_or_new("a"));
+    let insert = |text: &str, tokens: &[u32]| {
+        string.insert_text(text, "w1");
+        token.insert_tokens(tokens, "w1");
+    };
+    let sizes = || (string.total_char_size(), token.total_token_size());
+    let (start, ttl) = (Instant::now(), Duration::from_secs(60));
+    let pass = |secs| trees.evict_idle(ttl, start + Duration::from_secs(secs));
+
+    insert("idle prompt", &[1, 2, 3, 4]);
+    insert("used prompt", &[5, 6, 7, 8]);
+    let both = sizes();
+    pass(0);
+    insert("used prompt", &[5, 6, 7, 8]);
+    pass(30);
+    pass(59);
+    assert_eq!(sizes(), both, "nothing is known to be 60 s old yet");
+
+    pass(60);
+    assert_eq!(sizes(), (11 + NODE_WEIGHT, 4));
+    pass(89);
+    assert_eq!(sizes(), (11 + NODE_WEIGHT, 4), "used after the pass at 0 s");
+    pass(90);
+    assert_eq!(sizes(), (0, 0));
+
+    insert("late prompt", &[1, 2, 3, 4]);
+    pass(115);
+    pass(140);
+    pass(165);
+    assert_eq!(
+        sizes(),
+        (11 + NODE_WEIGHT, 4),
+        "50 s after the pass at 115 s"
+    );
+    pass(190);
+    assert_eq!(sizes(), (0, 0), "the TTL falls between two passes");
+}

@@ -8111,3 +8111,22 @@ fn a_restore_keeps_the_count_of_a_node_beside_a_replaced_child() {
 
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
+
+#[test]
+fn an_idle_eviction_takes_a_tenants_unused_branch_and_leaves_the_shared_prefix() {
+    let tree = Tree::new();
+    tree.insert_text("system prompt, first", "w1");
+    tree.insert_text("system prompt, first", "w2");
+    tree.insert_text("system prompt, other", "w1");
+    let cutoff = Tree::next_stamp();
+    tree.insert_text("system prompt, other", "w1");
+
+    tree.evict_idle(cutoff);
+
+    let sizes = tree.get_used_size_per_tenant();
+    assert_eq!(sizes.get("w1"), Some(&(20 + 2 * NODE_WEIGHT)));
+    assert_eq!(sizes.get("w2").copied().unwrap_or(0), 0);
+    let matched = |text| tree.match_prefix_with_counts(text).matched_char_count;
+    assert_eq!(matched("system prompt, other"), 20);
+    assert_eq!(matched("system prompt, first"), 15);
+}

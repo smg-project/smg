@@ -329,7 +329,7 @@
           "default": "tree"
         },
         "ttl_s": {
-          "description": "How long a placement of the classic hash index stays routable, in\nseconds. The in-process engine reads a placement map its host lends\nby it: a holder touched longer ago is not named. Its own record\ndoes not read it: no placement of the record expires.",
+          "description": "How long a placement of the classic hash index, or an unused prefix in\nthe trees a host lends, stays routable, in seconds. A tree drops it at a\nsweep; a changed value starts new trees. The in-process engine names no\nholder that a lent map saw longer ago. No placement of its own record\nexpires.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1,
@@ -343,7 +343,7 @@
           "default": 67108864
         },
         "sweep_s": {
-          "description": "The index's sweep cadence, in seconds. At each sweep the gateway trims\neach tree of a model, by itself, toward `max_size`, and writes take a\ntree past it until the next. At `4294967295` it starts no sweep: a\ntree under such an entry is held to no size. The engine's record\nkeeps its bound at any cadence. Under a hash index each sweep takes\nthe placements past `ttl_s` out of the gateway's map, and with no\nsweep the map is held to no size.",
+          "description": "The index's sweep cadence, in seconds. At each sweep the gateway trims\neach tree of a model, by itself, toward `max_size`, and writes take a\ntree past it until the next. At `4294967295` it starts no sweep: a tree\nunder such an entry is held to no size and no lifetime. The engine's\nrecord keeps its bound at any cadence. Under a hash index each sweep\ntakes the placements past `ttl_s` out of the gateway's map, and with no\nsweep the map is held to no size.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1,

@@ -723,10 +723,11 @@ pub enum IndexKind {
 #[non_exhaustive]
 pub struct IndexSpec {
     pub kind: IndexKind,
-    /// How long a placement of the classic hash index stays routable, in
-    /// seconds. The in-process engine reads a placement map its host lends
-    /// by it: a holder touched longer ago is not named. Its own record
-    /// does not read it: no placement of the record expires.
+    /// How long a placement of the classic hash index, or an unused prefix in
+    /// the trees a host lends, stays routable, in seconds. A tree drops it at a
+    /// sweep; a changed value starts new trees. The in-process engine names no
+    /// holder that a lent map saw longer ago. No placement of its own record
+    /// expires.
     #[schemars(range(min = 1))]
     pub ttl_s: u32,
     /// The size bound of a tree index, summed over the workers: on a text
@@ -743,10 +744,10 @@ pub struct IndexSpec {
     pub max_size: u64,
     /// The index's sweep cadence, in seconds. At each sweep the gateway trims
     /// each tree of a model, by itself, toward `max_size`, and writes take a
-    /// tree past it until the next. At `4294967295` it starts no sweep: a
-    /// tree under such an entry is held to no size. The engine's record
-    /// keeps its bound at any cadence. Under a hash index each sweep takes
-    /// the placements past `ttl_s` out of the gateway's map, and with no
+    /// tree past it until the next. At `4294967295` it starts no sweep: a tree
+    /// under such an entry is held to no size and no lifetime. The engine's
+    /// record keeps its bound at any cadence. Under a hash index each sweep
+    /// takes the placements past `ttl_s` out of the gateway's map, and with no
     /// sweep the map is held to no size.
     #[schemars(range(min = 1))]
     pub sweep_s: u32,

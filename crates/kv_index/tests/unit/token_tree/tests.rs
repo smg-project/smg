@@ -10631,3 +10631,49 @@ fn concurrent_evict_tenant_and_size_sweep_keep_zero_count_row() {
     assert_eq!(tree.get_tenant_token_counts().get("t1"), Some(&0));
     assert_eq!(tree.total_token_size(), 0);
 }
+
+#[test]
+fn an_idle_eviction_takes_a_tenants_unused_branch_and_leaves_the_shared_prefix() {
+    let tree = TokenTree::new();
+    let (shared, first, other) = (
+        make_tokens(1, 2),
+        make_tokens(1000, 1),
+        make_tokens(2000, 1),
+    );
+    let first = [shared.clone(), first].concat();
+    let other = [shared, other].concat();
+    tree.insert_tokens(&first, "w1");
+    tree.insert_tokens(&first, "w2");
+    tree.insert_tokens(&other, "w1");
+    let cutoff = TokenTree::next_stamp();
+    tree.insert_tokens(&other, "w1");
+
+    tree.evict_idle(cutoff);
+
+    let counts = tree.get_tenant_token_counts();
+    assert_eq!(counts.get("w1"), Some(&(3 * PAGE_SIZE)));
+    assert_eq!(counts.get("w2").copied().unwrap_or(0), 0);
+    let matched = |tokens: &[u32]| tree.match_prefix_with_counts(tokens).matched_token_count;
+    assert_eq!(matched(&other), 3 * PAGE_SIZE);
+    assert_eq!(matched(&first), 2 * PAGE_SIZE);
+}
+
+#[test]
+fn a_shared_prefix_holds_no_tokens_of_an_evicted_branch() {
+    let tree = TokenTree::new();
+    let shared = make_tokens(1, 3);
+    let branch = |start| [shared.clone(), make_tokens(start, 1)].concat();
+    tree.insert_tokens(&branch(1000), "w1");
+    tree.insert_tokens(&branch(2000), "w1");
+    let cutoff = TokenTree::next_stamp();
+    tree.insert_tokens(&shared, "w1");
+
+    tree.evict_idle(cutoff);
+
+    let nodes: Vec<_> = tree.root.children.iter().collect();
+    let held: Vec<_> = nodes
+        .iter()
+        .map(|node| node.tokens.read().buf.to_vec())
+        .collect();
+    assert_eq!(held, [shared]);
+}

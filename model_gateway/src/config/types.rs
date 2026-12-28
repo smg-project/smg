@@ -1651,8 +1651,8 @@ pub enum PolicyConfig {
         /// placement map over `cache_boundaries` heads).
         #[serde(default)]
         cache_index: CacheIndexKind,
-        /// Seconds a cache-affinity placement stays routable; should
-        /// approximate serving-engine cache retention.
+        /// Seconds an unused placement, or a prompt prefix in the trees, stays
+        /// routable; should approximate serving-engine cache retention.
         #[serde(default = "default_cache_ttl_secs")]
         cache_ttl_secs: u64,
         /// Boundary token positions for the hash index (copied from the

@@ -427,7 +427,7 @@ class RouterArgs:
     # cache_aware index under-layer: "tree" or "hash"
     cache_index: str = "tree"
     cache_threshold: float = 0.3
-    # Seconds a cache-affinity placement stays routable
+    # Seconds an unused cache-affinity placement or prompt prefix stays routable
     cache_ttl_secs: int = 180
     # Circuit breaker configuration (disable_circuit_breaker switches it off)
     cb_failure_threshold: int = 10
@@ -1685,8 +1685,11 @@ class RouterArgs:
             type=int,
             default=RouterArgs.cache_ttl_secs,
             help=(
-                "Seconds a cache-affinity placement stays routable; should"
-                " approximate serving-engine cache retention. Defaults to 180."
+                "Seconds a cache-affinity placement, or a prompt prefix in the routing"
+                " trees, stays routable and in memory after its last use; should"
+                " approximate serving-engine cache retention. Applied every"
+                " --eviction-interval; a prefix a mesh peer sends again counts as used."
+                " Defaults to 180."
             ),
         )
         routing_group.add_argument(

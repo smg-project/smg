@@ -406,7 +406,8 @@ fn token_tree_totals(tree: &TokenTree) -> (usize, usize) {
     (counts.values().sum(), counts.len())
 }
 
-pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
+pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize, ttl: Duration) {
+    trees.evict_idle(ttl, Instant::now());
     let mut total_size: usize = 0;
     let mut string_hashed: usize = 0;
     trees.evict_string_trees(max_tree_size, |model_id, tree| {
@@ -473,11 +474,12 @@ impl CacheAwarePolicy {
         } else if config.eviction_interval_secs > 0 {
             let trees_clone = Arc::clone(&trees);
             let max_tree_size = config.max_tree_size;
+            let ttl = Duration::from_secs(config.cache_ttl_secs);
 
             Some(PeriodicTask::spawn(
                 config.eviction_interval_secs,
                 "Eviction",
-                move || evict_trees(&trees_clone, max_tree_size),
+                move || evict_trees(&trees_clone, max_tree_size, ttl),
             ))
         } else {
             None

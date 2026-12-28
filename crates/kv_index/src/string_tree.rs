@@ -1330,6 +1330,60 @@ impl Tree {
             .collect()
     }
 
+    /// The stamp the next access gets, as a cutoff for [`Self::evict_idle`].
+    pub fn next_stamp() -> u64 {
+        EPOCH_COUNTER.load(Ordering::Relaxed)
+    }
+
+    /// Evict each entry last accessed before `cutoff`, whatever the tree's size. A path stays while
+    /// a longer one of its tenant does.
+    pub fn evict_idle(&self, cutoff: u64) {
+        let _mutation = self.enter_mutation();
+        let is_idle = |node: &NodeRef, tenant: &TenantId| {
+            node.tenant_last_access_time
+                .get(tenant.as_ref())
+                .is_some_and(|stamp| stamp < cutoff)
+        };
+        let mut leaves = Vec::new();
+        let mut stack = vec![Arc::clone(&self.root)];
+        while let Some(node) = stack.pop() {
+            stack.extend(node.children.iter().map(|child| Arc::clone(child.value())));
+            if !Arc::ptr_eq(&node, &self.root) {
+                let idle = Tree::leaf_of(&node)
+                    .into_iter()
+                    .filter(|t| is_idle(&node, t));
+                leaves.extend(idle.map(|tenant| (Arc::clone(&node), tenant)));
+            }
+        }
+        for (leaf, tenant) in leaves {
+            let mut next = Some(leaf);
+            while let Some(node) = next.take() {
+                let evict = EvictGuard::lock(&node.leaf_state);
+                let has_longer = node.children.iter().any(|child| {
+                    let tenants = &child.value().tenant_last_access_time;
+                    tenants.contains_key(tenant.as_ref())
+                });
+                let text = node.text.read();
+                let stamps = &node.tenant_last_access_time;
+                let idle = |_: &_, stamp: &u64| !has_longer && *stamp < cutoff;
+                if stamps.remove_if(tenant.as_ref(), idle).is_none() {
+                    break;
+                }
+                let chars = text.char_count() + self.weight_of(&node);
+                drop((text, evict));
+                self.sub_tenant_chars(&tenant, chars);
+                let parent = node.parent.read().as_ref().and_then(Weak::upgrade);
+                if let Some(parent) = parent {
+                    if node.is_empty() {
+                        self.detach_if_empty(&parent, &node);
+                    }
+                    next = (!Arc::ptr_eq(&parent, &self.root)).then_some(parent);
+                }
+            }
+        }
+        self.hashed.retain(|_, node| node.strong_count() > 0);
+    }
+
     /// Evict cache entries until the tree-wide size ([`Self::total_char_size`]) is at or under
     /// `max_size`.
     pub fn evict_tenant_by_size(&self, max_size: usize) {

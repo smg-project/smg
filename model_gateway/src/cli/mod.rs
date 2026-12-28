@@ -583,8 +583,10 @@ struct RoutingArgs {
     #[arg(long, default_value = "tree", value_parser = ["tree", "hash"], help_heading = "Routing Policy")]
     cache_index: String,
 
-    /// Seconds a cache-affinity placement stays routable; should
-    /// approximate serving-engine cache retention
+    /// Seconds a cache-affinity placement, or a prompt prefix in the
+    /// routing trees, stays routable and in memory after its last use;
+    /// should approximate serving-engine cache retention. Applied every
+    /// --eviction-interval; a prefix a mesh peer sends again counts as used
     #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
     cache_ttl_secs: u64,
 
