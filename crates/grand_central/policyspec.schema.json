@@ -348,6 +348,17 @@
           "format": "uint32",
           "minimum": 1,
           "default": 120
+        },
+        "peer_reads": {
+          "description": "How a request names the worker that its own worker reads the rest of a\ncached prefix from. A host that names none refuses the block.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PeerReadSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -366,6 +377,33 @@
           "const": "hash"
         }
       ]
+    },
+    "PeerReadSpec": {
+      "description": "A request names the worker that holds the most of its prompt, of those its\nown worker can read from. A worker takes part where it states an endpoint.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "`false` names no peer, so no worker streams cache events for one.",
+          "type": "boolean",
+          "default": true
+        },
+        "min_tokens": {
+          "description": "The fewest tokens a peer must hold past the worker's own share.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "default": 2048
+        },
+        "domain_label": {
+          "description": "A worker label: only workers of one value of it read from each other.\nAbsent, all workers of one cache identity and one `InferencePool` do.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
     },
     "SignalSpec": {
       "description": "One declared signal: a named value of a worker's report that the\ndocument's stages read beside the rows.",

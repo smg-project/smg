@@ -143,10 +143,7 @@ impl Hasher for TenantHasher {
 pub(super) type TenantHashBuilder = BuildHasherDefault<TenantHasher>;
 
 const TENANT_MAP_INITIAL_CAPACITY: usize = 4;
-/// Halve `Many` above 14 slots once occupancy drops below 25%, leaving 2x hysteresis.
 const TENANT_MAP_MIN_SHRINK_CAPACITY: usize = 14;
-const TENANT_MAP_SHRINK_LOAD_DIVISOR: usize = 4;
-const TENANT_MAP_SHRINK_TARGET_DIVISOR: usize = 2;
 
 pub(super) struct InlineEntry {
     key: TenantKey,
@@ -414,10 +411,10 @@ impl NodeTenants {
                         },
                     );
                     *guard = TenantEntries::Inline(surviving);
-                } else if map.capacity() > TENANT_MAP_MIN_SHRINK_CAPACITY
-                    && map.len() * TENANT_MAP_SHRINK_LOAD_DIVISOR < map.capacity()
-                {
-                    map.shrink_to(map.capacity() / TENANT_MAP_SHRINK_TARGET_DIVISOR);
+                } else {
+                    // Halves a table under 25% load. `shrink_to` compares bucket counts, whereas
+                    // `capacity()` leaves out the slots that removals turned into tombstones.
+                    map.shrink_to((2 * (map.len() + 1)).max(TENANT_MAP_MIN_SHRINK_CAPACITY));
                 }
                 removed
             }
@@ -476,8 +473,7 @@ impl NodeTenants {
         single.into_iter().chain(many)
     }
 
-    /// Collects `(TenantId, u64)` pairs directly under the read guard into one buffer and sorts by
-    /// tenant name after releasing the lock, avoiding a second holder-sized buffer on `Many` nodes.
+    /// Every stamp by tenant name, in one buffer sorted in place after the lock is released.
     pub(super) fn snapshot_sorted(&self) -> Vec<(TenantId, u64)> {
         let mut entries = match &*self.entries.read() {
             TenantEntries::Inline(None) => Vec::new(),
@@ -490,7 +486,7 @@ impl NodeTenants {
                 .map(|(key, stamp)| (Arc::clone(key), stamp.load(Ordering::Relaxed)))
                 .collect(),
         };
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         entries
     }
 

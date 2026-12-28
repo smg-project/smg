@@ -3,6 +3,7 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    hash::BuildHasher,
 };
 
 use kv_index::{
@@ -666,7 +667,7 @@ fn a_string_tree_multi_owner_split_allocates_only_the_cloned_tenant_map() {
 
 #[test]
 fn a_repair_snapshot_allocates_one_holder_buffer_per_multi_owner_node() {
-    let owners = 128usize;
+    let owners = 1_024usize;
     let prefix: Vec<u32> = (0..16).collect();
     let hash = kv_index::hash_token_path(&prefix);
     let tree = TokenTree::new();
@@ -680,7 +681,7 @@ fn a_repair_snapshot_allocates_one_holder_buffer_per_multi_owner_node() {
     });
     assert_eq!(
         ebh_large, 1,
-        "128-owner entry_by_hash made {ebh_large} large allocs, expected 1 holder buffer"
+        "1,024-owner entry_by_hash made {ebh_large} large allocs, expected 1 holder buffer"
     );
 
     let (_, iter_large) = counted(|| {
@@ -690,7 +691,7 @@ fn a_repair_snapshot_allocates_one_holder_buffer_per_multi_owner_node() {
     });
     assert_eq!(
         iter_large, 2,
-        "128-owner iter_entries (root + leaf) made {iter_large} large allocs, expected 2 (1/node)"
+        "1,024-owner iter_entries (root + leaf) made {iter_large} large allocs, expected 2 (1/node)"
     );
 
     let stree = Tree::new();
@@ -707,30 +708,43 @@ fn a_repair_snapshot_allocates_one_holder_buffer_per_multi_owner_node() {
     });
     assert_eq!(
         str_iter_large, 2,
-        "128-owner StringTree iter_entries made {str_iter_large} large allocs, expected 2 (1/node)"
+        "1,024-owner StringTree iter_entries made {str_iter_large} large allocs, expected 2 (1/node)"
     );
 }
 
 #[test]
 fn a_sparse_node_tenants_table_shrinks_without_threshold_thrashing() {
-    let prefix: Vec<u32> = (1000..1016).collect();
-    let keep: Vec<u32> = (2000..2016).collect();
-    let names: Vec<String> = (0..64)
+    let spread: Vec<String> = (0..64)
         .map(|i| format!("http://hyst-pin-{i}:8000"))
         .collect();
+    // Hashes that agree in the low 7 bits probe one run of slots in every table up to 128 buckets,
+    // so a removal inside the run leaves a tombstone.
+    let clustered: Vec<String> = (0..)
+        .map(|i| format!("http://hyst-cluster-{i}:8000"))
+        .filter(|name| rustc_hash::FxBuildHasher.hash_one(name) & 0x7f == 0)
+        .take(64)
+        .collect();
+    for names in [spread, clustered] {
+        assert_table_resizes_once_per_swing(&names);
+    }
+}
+
+fn assert_table_resizes_once_per_swing(names: &[String]) {
+    let prefix: Vec<u32> = (1000..1016).collect();
+    let keep: Vec<u32> = (2000..2016).collect();
     let tids: Vec<std::sync::Arc<str>> = names
         .iter()
         .map(|name| std::sync::Arc::from(name.as_str()))
         .collect();
     let warm = TokenTree::new();
-    for name in &names {
+    for name in names {
         warm.insert_tokens(&keep, name);
     }
     drop(warm);
 
     let measure_band = |init_peak: usize, low: usize, high: usize| -> (u64, u64, u64, u64) {
         let tree = TokenTree::new();
-        for name in &names {
+        for name in names {
             tree.insert_tokens(&keep, name);
         }
         for name in &names[..init_peak] {
@@ -779,10 +793,9 @@ fn a_sparse_node_tenants_table_shrinks_without_threshold_thrashing() {
             }
         });
         let steps = (high - low) as u64;
-        let shrink_calls = evict_calls
-            .checked_sub(steps * base_evict)
-            .expect("evict calls fell below steady-state baseline");
-        (grow_calls, shrink_calls, grow_large, evict_large)
+        let steady = steps * base_evict;
+        assert!(evict_calls >= steady, "evictions fell below steady state");
+        (grow_calls, evict_calls - steady, grow_large, evict_large)
     };
 
     // The smallest shrink band (6 -> 15 -> 6, cap 14 <-> 28, 18 steps) is the worst oscillation:
