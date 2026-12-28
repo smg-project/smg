@@ -13,7 +13,7 @@ use smg_worker::{
     identity::basic::Worker,
     load,
     pd::pairing::PdPairingMode,
-    registry::{self, Generation, PublishedModelAlias, RoutingSnapshot},
+    registry::{self, url_fingerprint, Generation, PublishedModelAlias, RoutingSnapshot},
 };
 use symphony::grammar::GrammarStart;
 
@@ -264,7 +264,33 @@ impl ModelWorkerSnapshot {
         self.lent[pool.index()]
             .get_or_init(|| {
                 let workers = Arc::clone(self.pool(pool));
-                let facts = stated_facts(&workers);
+                let mut facts = stated_facts(&workers);
+                if pool == RoutingPool::GrpcPipelineRegular {
+                    let view = self.routing.model_native_realtime_view().or_else(|| {
+                        self.routing
+                            .native_realtime_view(UNKNOWN_MODEL_ID)
+                            .filter(|v| v.worker_count() == workers.len())
+                    });
+                    if let Some(view) = view {
+                        if view.worker_count() == workers.len() {
+                            for fact in &mut facts {
+                                fact.demands.support.native_realtime = true;
+                            }
+                        } else if let Some(index) = view.member_index() {
+                            let native = view.workers();
+                            for (worker, fact) in workers.iter().zip(&mut facts) {
+                                let matched = worker.is_native_realtime_capable()
+                                    && index
+                                        .worker_by_url_fingerprint(
+                                            native,
+                                            url_fingerprint(worker.url()),
+                                        )
+                                        .is_some_and(|w| Arc::ptr_eq(w, worker));
+                                fact.demands.support.native_realtime = matched;
+                            }
+                        }
+                    }
+                }
                 let summary = self.routing.pool_summary(pool).cloned();
                 let index = self.routing.pool_member_index(pool).cloned();
                 PublishedList::stating_with_summary(workers, facts, summary)

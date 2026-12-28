@@ -1004,7 +1004,7 @@ fn a_lent_trees_walk_writes_its_decision_into_the_room_it_is_lent() {
             &bed.ids,
             &mut { *facts },
             None,
-            ColumnFilter::Ignore,
+            None,
             |_| key,
             || None,
             |_, _| true,
@@ -1527,15 +1527,14 @@ fn deepest_ignores_hard_excluded_holders_in_named_and_column_feeds() {
         // `FillNote::Direct` avoids allocating a pool-sized mask when tracking or ignoring.
         let mut within = Vec::new();
         let mut built = false;
-        let (ign, _) =
-            FillNote::Direct(ColumnFilter::Ignore).resolve(true, 512, &mut within, &mut built);
+        let (ign, _) = FillNote::Direct(None).resolve(true, 512, &mut within, &mut built);
         assert!(matches!(ign, NoteFilter::Skip));
         assert!(within.is_empty() && !built);
-        let (trk, _) = FillNote::Direct(ColumnFilter::Track {
+        let filter = ColumnFilter {
             eligible: Eligible::Places(&[1]),
             excluded: excl,
-        })
-        .resolve(true, 512, &mut within, &mut built);
+        };
+        let (trk, _) = FillNote::Direct(Some(&filter)).resolve(true, 512, &mut within, &mut built);
         assert!(matches!(trk, NoteFilter::Places([1])));
         assert!(within.is_empty() && !built);
 

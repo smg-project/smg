@@ -685,7 +685,17 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
     placed_by_engine_saying::<COUNTED>(
-        engine, policies, model_id, snapshot, pool, ring, wire, inputs, stated, answer,
+        engine,
+        policies,
+        model_id,
+        snapshot,
+        pool,
+        ring,
+        wire,
+        inputs,
+        stated,
+        RealtimeAsk::None,
+        answer,
     )
     .0
 }
@@ -705,6 +715,7 @@ fn placed_by_engine_saying<'k, const COUNTED: bool>(
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
     stated: Stated,
+    realtime: RealtimeAsk,
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> (Result<Placed, SingleMiss>, Option<GivenUp>) {
     let given_up = std::cell::Cell::new(None);
@@ -772,17 +783,7 @@ fn placed_by_engine_saying<'k, const COUNTED: bool>(
         placed.map(|placed| placed.issuing(issued))
     };
     let placed = with_single_request(
-        engine,
-        model_id,
-        snapshot,
-        pool,
-        ring,
-        wire,
-        inputs,
-        stated,
-        RealtimeAsk::None,
-        places,
-        says,
+        engine, model_id, snapshot, pool, ring, wire, inputs, stated, realtime, places, says,
     );
     (placed, given_up.get())
 }
@@ -1092,6 +1093,48 @@ impl OwnPlacer {
         classic_single(registry, policies, model_id, pool, wire, inputs)
             .map(Placed::from)
             .map_err(ClassicMiss::into_single_miss)
+    }
+
+    /// Select a single worker over a caller-pinned snapshot with optional native realtime demand.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the placement's own arguments, behind the placer"
+    )]
+    pub(crate) fn select_native_realtime_uncounted_of(
+        self,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+        native_demand: bool,
+    ) -> Option<Result<Placed, SingleMiss>> {
+        let engine = self.0?;
+        let stated = stated();
+        let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
+        let realtime = if native_demand {
+            RealtimeAsk::NativeGrpc
+        } else {
+            RealtimeAsk::None
+        };
+        Some(
+            placed_by_engine_saying::<false>(
+                engine,
+                policies,
+                model_id,
+                snapshot,
+                pool,
+                ring.lent(),
+                None,
+                &inputs,
+                stated,
+                realtime,
+                Unasked,
+            )
+            .0,
+        )
     }
 
     #[inline(always)]

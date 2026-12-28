@@ -2,6 +2,7 @@
 //! records that carry an address's fingerprint none finds its worker.
 
 use std::{
+    cmp::Reverse,
     collections::hash_map::Entry,
     mem, ptr,
     sync::{Arc, Weak},
@@ -12,7 +13,7 @@ use rustc_hash::FxHashMap;
 
 use super::wire::Checked;
 use crate::{
-    engine::view::{MaskDigest, WireModes, WorkerId},
+    engine::view::{contains_sorted_u32, MaskDigest, WireModes, WorkerId},
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
@@ -57,6 +58,35 @@ pub(crate) struct Held<'a> {
     pub(crate) held: &'a [u32],
 }
 
+/// Handle referencing a cached entry in [`Joins`] for the current run and member generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JoinRef {
+    named: Named,
+    run: usize,
+    of: usize,
+}
+
+/// Optional stalled-mask digest output from gateway projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StalledDigest {
+    /// Total standing stalled digest computed inline (with `by_engine` filled when requested).
+    Inline(MaskDigest),
+    /// Cached join entry whose per-engine digest index is built lazily inside [`Joins`].
+    Cached(JoinRef),
+}
+
+/// Controls whether gateway veto projection accumulates a stalled-mask digest inline or delegates
+/// multi-rank per-engine tracking to a cached join index.
+pub(crate) enum StalledTrack<'a> {
+    /// Accumulate only the total stalled digest (single-rank or exact-rank-only retries).
+    TotalOnly,
+    /// Multi-rank engine retry: prefer [`Joins`] caching on cached joins, else populate inline.
+    ByEngine {
+        place_engines: &'a [u32],
+        by_engine: &'a mut FxHashMap<u32, MaskDigest>,
+    },
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct GatewayPlaces {
     cached: Option<Arc<[u32]>>,
@@ -86,12 +116,6 @@ fn project_places<'a>(
     }
 }
 
-/// Per-request accumulator capturing per-engine stalled digest contributions during projection.
-pub(crate) struct StalledTracker<'a> {
-    pub(crate) place_engines: &'a [u32],
-    pub(crate) by_engine: &'a mut FxHashMap<u32, MaskDigest>,
-}
-
 impl GatewayPlaces {
     #[cfg(test)]
     pub(crate) fn taken<'a>(
@@ -108,13 +132,13 @@ impl GatewayPlaces {
         reach: &'a ListReach,
         asking: Asking,
         vetoes: impl Iterator<Item = StandingVeto>,
-        mut track: Option<StalledTracker<'_>>,
-    ) -> (Taken<'a>, Option<MaskDigest>) {
+        mut track: Option<StalledTrack<'_>>,
+    ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
         self.held.clear();
-        if let Some(tracker) = &mut track {
-            if !tracker.by_engine.is_empty() {
-                tracker.by_engine.clear();
+        if let Some(StalledTrack::ByEngine { by_engine, .. }) = &mut track {
+            if !by_engine.is_empty() {
+                by_engine.clear();
             }
         }
         let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
@@ -129,10 +153,17 @@ impl GatewayPlaces {
                 return;
             }
             self.stalled.push(place);
-            if let Some(tracker) = &mut track {
-                digest.add(place);
-                if let Some(&engine) = tracker.place_engines.get(place as usize) {
-                    tracker.by_engine.entry(engine).or_default().add(place);
+            match &mut track {
+                None => {}
+                Some(StalledTrack::TotalOnly) => digest.add(place),
+                Some(StalledTrack::ByEngine {
+                    place_engines,
+                    by_engine,
+                }) => {
+                    digest.add(place);
+                    if let Some(&engine) = place_engines.get(place as usize) {
+                        by_engine.entry(engine).or_default().add(place);
+                    }
                 }
             }
             if held {
@@ -148,7 +179,7 @@ impl GatewayPlaces {
                 stalled: &self.stalled,
                 held: &self.held,
             }),
-            track.is_some().then_some(digest),
+            track.is_some().then_some(StalledDigest::Inline(digest)),
         )
     }
 
@@ -170,7 +201,7 @@ impl GatewayPlaces {
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "adds optional order-independent stalled digest accumulation to the join lookup"
+        reason = "adds optional order-independent stalled digest tracking to the join lookup"
     )]
     pub(crate) fn taken_under_digest<'a>(
         &'a mut self,
@@ -180,8 +211,8 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
-        track: Option<StalledTracker<'_>>,
-    ) -> (Taken<'a>, Option<MaskDigest>) {
+        track: Option<StalledTrack<'_>>,
+    ) -> (Taken<'a>, Option<StalledDigest>) {
         if vetoes.is_none() {
             return self.taken_digest(reach, asking, std::iter::empty(), track);
         }
@@ -199,8 +230,8 @@ impl GatewayPlaces {
         &'a mut self,
         reach: &'a ListReach,
         asking: Asking,
-        track: Option<StalledTracker<'_>>,
-    ) -> (Taken<'a>, Option<MaskDigest>) {
+        track: Option<StalledTrack<'_>>,
+    ) -> (Taken<'a>, Option<StalledDigest>) {
         self.taken_digest(reach, asking, std::iter::empty(), track)
     }
 
@@ -217,15 +248,10 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
-        mut track: Option<StalledTracker<'_>>,
-    ) -> (Taken<'a>, Option<MaskDigest>) {
+        mut track: Option<StalledTrack<'_>>,
+    ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
         self.held.clear();
-        if let Some(tracker) = &mut track {
-            if !tracker.by_engine.is_empty() {
-                tracker.by_engine.clear();
-            }
-        }
         let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
             Ok(places) => places,
             Err(early) => return (early, None),
@@ -235,25 +261,59 @@ impl GatewayPlaces {
         debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
         debug_assert!(!narrowed || asking.wires != Some(WireModes::NONE));
         let made;
+        let named = (asking.gateway, list.ids.as_ptr().addr() | tag);
+        let mut last_join = None;
         let kept = match joins.held(asking.gateway, tag, places, vetoes, list) {
-            Some(kept) => kept,
+            Some(kept) => {
+                last_join = Some(JoinRef {
+                    named,
+                    run: vetoes.address(),
+                    of: Arc::as_ptr(list.of).addr(),
+                });
+                kept
+            }
             None => match joins.keep(asking.gateway, tag, vetoes, list, |p| {
                 !narrowed || reach.takes(p, asking.gateway, asking.wires)
             }) {
-                Ok(kept) => kept,
+                Ok(kept) => {
+                    last_join = Some(JoinRef {
+                        named,
+                        run: vetoes.address(),
+                        of: Arc::as_ptr(list.of).addr(),
+                    });
+                    kept
+                }
                 Err(kept) => {
                     made = kept;
                     &made
                 }
             },
         };
+        let use_cached_index =
+            last_join.is_some() && matches!(track, Some(StalledTrack::ByEngine { .. }));
+        if !use_cached_index {
+            if let Some(StalledTrack::ByEngine { by_engine, .. }) = &mut track {
+                if !by_engine.is_empty() {
+                    by_engine.clear();
+                }
+            }
+        }
         let mut digest = MaskDigest::EMPTY;
         for StandingVeto { place, held } in kept.standing(now) {
             self.stalled.push(place);
-            if let Some(tracker) = &mut track {
-                digest.add(place);
-                if let Some(&engine) = tracker.place_engines.get(place as usize) {
-                    tracker.by_engine.entry(engine).or_default().add(place);
+            if !use_cached_index {
+                match &mut track {
+                    None => {}
+                    Some(StalledTrack::TotalOnly) => digest.add(place),
+                    Some(StalledTrack::ByEngine {
+                        place_engines,
+                        by_engine,
+                    }) => {
+                        digest.add(place);
+                        if let Some(&engine) = place_engines.get(place as usize) {
+                            by_engine.entry(engine).or_default().add(place);
+                        }
+                    }
                 }
             }
             if held {
@@ -261,13 +321,18 @@ impl GatewayPlaces {
             }
         }
         debug_assert!(self.stalled.is_sorted() && self.held.is_sorted());
+        let out = if let (true, Some(join_ref)) = (use_cached_index, last_join) {
+            Some(StalledDigest::Cached(join_ref))
+        } else {
+            track.is_some().then_some(StalledDigest::Inline(digest))
+        };
         (
             Taken::Held(Held {
                 places,
                 stalled: &self.stalled,
                 held: &self.held,
             }),
-            track.is_some().then_some(digest),
+            out,
         )
     }
 
@@ -295,16 +360,22 @@ type Named = (GatewayId, usize);
 /// A join is named by gateway and the address of the list's ids, which can recur; it is read only
 /// under the same run and generation, whose addresses the table's hold of the run and the join's
 /// weak hold keep from reuse.
+type StalledIndexes = FxHashMap<Named, (usize, usize, StalledIndex)>;
+
 #[derive(Debug, Default)]
 pub(crate) struct Joins {
     joins: FxHashMap<Named, Join>,
     names: Vec<Named>,
     runs: FxHashMap<usize, Hold>,
+    // Kept outside `Join` so `(Named, Join)` stays within its 48-byte memory bound.
+    stalled_indexes: Option<Box<StalledIndexes>>,
     let_go: u64,
     vetoes: usize,
     most: Most,
     #[cfg(test)]
     made: u64,
+    #[cfg(test)]
+    index_builds: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -320,6 +391,53 @@ impl Default for Most {
 struct Hold {
     run: PinnedRun,
     joins: u32,
+}
+
+#[derive(Debug)]
+struct StalledIndex {
+    total: MaskDigest,
+    by_engine: FxHashMap<u32, MaskDigest>,
+    // Sorted descending by `until` so expired entries pop from the tail.
+    expiring: Vec<(Instant, u32, u32)>,
+    last_now: Instant,
+}
+
+impl StalledIndex {
+    fn build(kept: &Kept, place_engines: &[u32], now: Instant) -> Self {
+        let mut total = MaskDigest::EMPTY;
+        let mut by_engine: FxHashMap<u32, MaskDigest> = FxHashMap::default();
+        let mut expiring = Vec::new();
+        for (place, until) in kept.standing_with_end(now) {
+            if let Some(&engine) = place_engines.get(place as usize) {
+                total.add(place);
+                by_engine.entry(engine).or_default().add(place);
+                expiring.push((until, place, engine));
+            }
+        }
+        expiring.sort_unstable_by_key(|a| Reverse(a.0));
+        Self {
+            total,
+            by_engine,
+            expiring,
+            last_now: now,
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some(&(until, place, engine)) = self.expiring.last() {
+            if until > now {
+                break;
+            }
+            self.expiring.pop();
+            self.total.sub(place);
+            if let Entry::Occupied(mut entry) = self.by_engine.entry(engine) {
+                entry.get_mut().sub(place);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -396,6 +514,9 @@ impl Joins {
             Entry::Occupied(mut was) => {
                 let gone = mem::replace(was.get_mut(), join);
                 Self::left(&mut self.runs, &mut self.vetoes, &gone);
+                if let Some(indexes) = &mut self.stalled_indexes {
+                    indexes.remove(&named);
+                }
                 &was.into_mut().kept
             }
             Entry::Vacant(free) => {
@@ -432,6 +553,61 @@ impl Joins {
             || self.vetoes + comes + made.len() > most + goes
     }
 
+    /// Digest of standing `stalled` rows admitted by `excluded_places`/`excluded_engines`,
+    /// reading packed `place_engines` from the generation-scoped cached index once per join.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stalled_digest_excluding(
+        &mut self,
+        key: JoinRef,
+        place_engines: &[u32],
+        stalled: &[u32],
+        excluded_places: &[u32],
+        excluded_engines: &[u32],
+        now: Instant,
+    ) -> Option<MaskDigest> {
+        let join = self.joins.get(&key.named)?;
+        if join.run != key.run || join.of.as_ptr().addr() != key.of {
+            return None;
+        }
+        let indexes = self.stalled_indexes.get_or_insert_with(Box::default);
+        let rebuild = indexes.get(&key.named).is_none_or(|(run, of, index)| {
+            *run != key.run || *of != key.of || now < index.last_now
+        });
+        let index = if rebuild {
+            #[cfg(test)]
+            {
+                self.index_builds += 1;
+            }
+            let built = StalledIndex::build(&join.kept, place_engines, now);
+            indexes.insert(key.named, (key.run, key.of, built));
+            &indexes.get(&key.named)?.2
+        } else {
+            let entry = &mut indexes.get_mut(&key.named)?.2;
+            entry.expire(now);
+            entry.last_now = now;
+            entry
+        };
+        let mut digest = index.total;
+        for &engine in excluded_engines {
+            if let Some(&part) = index.by_engine.get(&engine) {
+                digest.sub_digest(part);
+            }
+        }
+        if !digest.is_empty() {
+            for &place in excluded_places {
+                if let Some(&engine) = place_engines.get(place as usize) {
+                    if !contains_sorted_u32(excluded_engines, engine)
+                        && stalled.binary_search(&place).is_ok()
+                    {
+                        digest.sub(place);
+                    }
+                }
+            }
+        }
+        Some(digest)
+    }
+
     fn evict(&mut self) {
         if self.names.is_empty() {
             return;
@@ -440,6 +616,9 @@ impl Joins {
         let named = self.names.swap_remove(at);
         if let Some(join) = self.joins.remove(&named) {
             Self::left(&mut self.runs, &mut self.vetoes, &join);
+            if let Some(indexes) = &mut self.stalled_indexes {
+                indexes.remove(&named);
+            }
         }
     }
 }

@@ -1535,3 +1535,108 @@ fn a_controller_accepts_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_an
         }
     }
 }
+
+#[test]
+fn stale_tried_engines_at_attempt_zero_takes_no_round_robin_turn() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("round_robin", 1))
+        .expect("above the unbound start");
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: BOOKED.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("encode caps");
+    let workers: Vec<WorkerId> = (0..40)
+        .map(|i| {
+            let key = format!("grpc://stale-rr-{i:02}:50051");
+            let mut facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                wire_modes: WireModes::GRPC,
+                models: vec![BOOKED.to_owned()],
+                dp_size: 1,
+                ..WorkerFacts::default()
+            };
+            facts.labels.insert(
+                REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                encoded.clone(),
+            );
+            written_ready(&store, &objects, facts)
+        })
+        .collect();
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let _hand = open(&store, GATEWAY);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let mut seq = 1_u8;
+    let mut run_frame = |stale: bool| {
+        let mut frame = frame_for(BOOKED, seq, u64::from(seq));
+        seq += 1;
+        if stale {
+            frame.demands = Some(proto::Demands {
+                native_realtime: true,
+                ..proto::Demands::default()
+            });
+            frame.tried_engines = vec![0xDEAD_BEEF_CAFE_0001];
+        }
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("t")
+                .id
+        })
+    };
+    let mut firsts = Vec::new();
+    for _ in 0..8 {
+        firsts.push(run_frame(false));
+        let _ = run_frame(true);
+    }
+    let start = workers
+        .iter()
+        .position(|&id| id == firsts[0])
+        .expect("in pool");
+    let expected: Vec<WorkerId> = (0..8)
+        .map(|i| workers[(start + i) % workers.len()])
+        .collect();
+    assert_eq!(firsts, expected);
+}

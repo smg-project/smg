@@ -19,7 +19,9 @@ use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, UNKNOWN_MOD
 use super::{
     decision_slots::{DecisionCall, Part},
     frame_request::{EntryRequest, FrameRequest},
-    gateway_places::{Asking, GatewayPlaces, Held, Joins, Listed, StalledTracker, Taken},
+    gateway_places::{
+        Asking, GatewayPlaces, Held, Joins, Listed, StalledDigest, StalledTrack, Taken,
+    },
     wire::{spent_keys, Checked, FrameLists, ItemsPlaced, Lists},
 };
 use crate::{
@@ -383,14 +385,23 @@ fn decide_at(
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
-            let track_stalled = (frame.native_realtime()
-                && (!frame.tried().is_empty() || !frame.tried_engines().is_empty())
-                && spec.engine().needs_hard_retry_digest(model, phase))
-            .then(|| StalledTracker {
-                place_engines: records.place_engines(),
-                by_engine: stalled_by_engine,
-            });
-            let (projected, stalled_total) =
+            let has_native_exclusions = frame.native_realtime()
+                && (!frame.tried().is_empty() || !frame.tried_engines().is_empty());
+            let track_stalled =
+                if has_native_exclusions && spec.engine().needs_hard_retry_digest(model, phase) {
+                    let place_engines = records.place_engines();
+                    if !frame.tried_engines().is_empty() && !place_engines.is_empty() {
+                        Some(StalledTrack::ByEngine {
+                            place_engines,
+                            by_engine: stalled_by_engine,
+                        })
+                    } else {
+                        Some(StalledTrack::TotalOnly)
+                    }
+                } else {
+                    None
+                };
+            let (projected, stalled_digest) =
                 taken_of_digest(places, joins, leaving, list, asking, vetoes, track_stalled);
             let decided = match projected {
                 Taken::Held(held) => {
@@ -398,13 +409,13 @@ fn decide_at(
                     let maker = FrameRequest::new(frame, &read, left, list);
                     let maker = maker.held_to(held.places, held.stalled, held.held);
                     let excluded;
-                    let maker = if frame.native_realtime()
-                        && (!frame.tried().is_empty() || !frame.tried_engines().is_empty())
-                    {
+                    let maker = if has_native_exclusions {
                         excluded = resolve_native_exclusions(
                             records,
+                            joins,
+                            now,
                             held.stalled,
-                            stalled_total,
+                            stalled_digest,
                             stalled_by_engine,
                             frame.tried(),
                             frame.tried_engines(),
@@ -771,8 +782,8 @@ fn taken_of_digest<'a>(
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
-    track_stalled: Option<StalledTracker<'_>>,
-) -> (Taken<'a>, Option<MaskDigest>) {
+    track_stalled: Option<StalledTrack<'_>>,
+) -> (Taken<'a>, Option<StalledDigest>) {
     debug_assert_eq!(reach.worker_count(), records.len(), "one list");
     let ids = records.by_id();
     match leaving {
@@ -807,8 +818,10 @@ fn taken_of_digest<'a>(
 #[inline(never)]
 fn resolve_native_exclusions<'a>(
     records: &PoolRecords,
+    joins: &mut Joins,
+    now: Instant,
     stalled: &[u32],
-    stalled_total: Option<MaskDigest>,
+    stalled_digest: Option<StalledDigest>,
     stalled_by_engine: &FxHashMap<u32, MaskDigest>,
     tried: &[u64],
     tried_engines: &[u64],
@@ -835,40 +848,76 @@ fn resolve_native_exclusions<'a>(
         engines.sort_unstable();
         engines.dedup();
     }
-    if places.is_empty() && engines.is_empty() {
+    // Keep `HardExclusions` present (even when empty) when `tried_engines` was non-empty so a
+    // stale compact retry at `attempt = 0` routes to `hard_retry_turns` without altering `attempt`
+    // (which gates admission charging) or consuming a first-attempt round-robin pool turn.
+    if places.is_empty() && engines.is_empty() && tried_engines.is_empty() {
         return None;
     }
-    let stalled_digest = stalled_total.map(|mut digest| {
+    let stalled_digest = stalled_digest.map(|tracked| {
         if stalled.is_empty() {
             return MaskDigest::EMPTY;
         }
         let place_engines = records.place_engines();
-        let single_rank = place_engines.is_empty();
-        for &engine in engines.iter() {
-            if single_rank {
-                if (engine as usize) < records.len() && stalled.binary_search(&engine).is_ok() {
-                    digest.sub(engine);
+        let digest = match tracked {
+            StalledDigest::Cached(key) if !engines.is_empty() => joins
+                .stalled_digest_excluding(key, place_engines, stalled, places, engines, now)
+                .unwrap_or_else(|| {
+                    MaskDigest::from_admitted(
+                        records.fixed(),
+                        stalled,
+                        HardExclusions {
+                            places,
+                            engines,
+                            stalled_digest: None,
+                            written_stalled: false,
+                        },
+                    )
+                }),
+            StalledDigest::Cached(_) => {
+                let mut digest = MaskDigest::EMPTY;
+                for &place in stalled {
+                    digest.add(place);
                 }
-            } else if let Some(&contrib) = stalled_by_engine.get(&engine) {
-                digest.sub_digest(contrib);
-            }
-        }
-        if !digest.is_empty() {
-            for &place in places.iter() {
-                let by_engine = if engines.is_empty() {
-                    false
-                } else if single_rank {
-                    contains_sorted_u32(engines, place)
-                } else {
-                    place_engines
-                        .get(place as usize)
-                        .is_some_and(|engine| contains_sorted_u32(engines, *engine))
-                };
-                if !by_engine && stalled.binary_search(&place).is_ok() {
-                    digest.sub(place);
+                for &place in places.iter() {
+                    if stalled.binary_search(&place).is_ok() {
+                        digest.sub(place);
+                    }
                 }
+                digest
             }
-        }
+            StalledDigest::Inline(mut digest) => {
+                let single_rank = place_engines.is_empty();
+                for &engine in engines.iter() {
+                    if single_rank {
+                        if (engine as usize) < records.len()
+                            && stalled.binary_search(&engine).is_ok()
+                        {
+                            digest.sub(engine);
+                        }
+                    } else if let Some(&contrib) = stalled_by_engine.get(&engine) {
+                        digest.sub_digest(contrib);
+                    }
+                }
+                if !digest.is_empty() {
+                    for &place in places.iter() {
+                        let by_engine = if engines.is_empty() {
+                            false
+                        } else if single_rank {
+                            contains_sorted_u32(engines, place)
+                        } else {
+                            place_engines
+                                .get(place as usize)
+                                .is_some_and(|engine| contains_sorted_u32(engines, *engine))
+                        };
+                        if !by_engine && stalled.binary_search(&place).is_ok() {
+                            digest.sub(place);
+                        }
+                    }
+                }
+                digest
+            }
+        };
         debug_assert_eq!(
             digest,
             MaskDigest::from_admitted(
@@ -903,8 +952,8 @@ fn taken_of_members<'a>(
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
-    track_stalled: Option<StalledTracker<'_>>,
-) -> (Taken<'a>, Option<MaskDigest>) {
+    track_stalled: Option<StalledTrack<'_>>,
+) -> (Taken<'a>, Option<StalledDigest>) {
     let member = |id| world.lists(id) || store.lists(id);
     let vetoes = vetoes.inspect(|veto| {
         let id = records.ids().get(veto.place as usize);

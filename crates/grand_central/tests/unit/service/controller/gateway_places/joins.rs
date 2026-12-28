@@ -53,19 +53,24 @@ impl List {
 }
 
 #[test]
-fn stalled_digest_tracks_only_when_requested_and_matches_admitted_mask() {
+fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
     use rustc_hash::FxHashMap;
 
-    use super::super::StalledTracker;
-    use crate::engine::view::{Candidate, HardExclusions, MaskDigest, Phase};
+    use super::super::{StalledDigest, StalledTrack};
+    use crate::{
+        engine::view::{Candidate, HardExclusions, MaskDigest, Phase},
+        stages::StageRegistry,
+    };
 
     let (store, ids) = fleet(64);
     let list = List::of(&ids);
-    let now = Instant::now();
-    let until = now + Duration::from_secs(60);
-    for &id in ids.iter().take(40) {
+    let base = Instant::now();
+    let short = base + Duration::from_secs(10);
+    let long = base + Duration::from_secs(60);
+    for (i, &id) in ids.iter().take(40).enumerate() {
+        let until = if i % 4 == 0 { short } else { long };
         assert_eq!(
-            store.gateway_veto_noted(ASKER, id, Some(until), Some(until), false, now),
+            store.gateway_veto_noted(ASKER, id, Some(until), Some(until), false, base),
             VetoWrite::Written
         );
     }
@@ -87,65 +92,102 @@ fn stalled_digest_tracks_only_when_requested_and_matches_admitted_mask() {
         plain(ASKER),
         world.gateway_vetoes(ASKER),
         list.listed(),
-        now,
+        base,
         None,
     ) else {
         panic!("expected Held");
     };
     assert_eq!(none, None);
+    assert_eq!(table.index_builds, 0);
 
-    let mut by_engine = FxHashMap::default();
-    let (Taken::Held(held), Some(cached)) = buffers.taken_under_digest(
+    // Exact-rank-only tracking accumulates inline total without building `StalledIndex`.
+    let (Taken::Held(held), Some(StalledDigest::Inline(total_only))) = buffers.taken_under_digest(
         &mut table,
         &list.reach,
         plain(ASKER),
         world.gateway_vetoes(ASKER),
         list.listed(),
-        now,
-        Some(StalledTracker {
-            place_engines: &place_engines,
-            by_engine: &mut by_engine,
-        }),
+        base,
+        Some(StalledTrack::TotalOnly),
     ) else {
-        panic!("expected Held");
+        panic!("expected inline total");
     };
     let expected = MaskDigest::from_admitted(&fixed, held.stalled, HardExclusions::default());
-    assert_eq!(cached, expected);
-    let mut adjusted = cached;
-    for excluded_engine in [0_u32, 3] {
-        if let Some(&contrib) = by_engine.get(&excluded_engine) {
-            adjusted.sub_digest(contrib);
-        }
-    }
-    assert_eq!(
-        adjusted,
-        MaskDigest::from_admitted(
-            &fixed,
-            held.stalled,
-            HardExclusions {
-                places: &[],
-                engines: &[0, 3],
-                stalled_digest: None,
-                written_stalled: false,
-            },
-        )
+    assert_eq!(total_only, expected);
+    assert_eq!(table.index_builds, 0);
+
+    let check_cached =
+        |table: &mut Joins, now: Instant, excl_places: &[u32], excl_engines: &[u32]| {
+            let mut buffers = GatewayPlaces::default();
+            let mut unused_map = FxHashMap::default();
+            let (Taken::Held(held), Some(StalledDigest::Cached(key))) = buffers.taken_under_digest(
+                table,
+                &list.reach,
+                plain(ASKER),
+                world.gateway_vetoes(ASKER),
+                list.listed(),
+                now,
+                Some(StalledTrack::ByEngine {
+                    place_engines: &place_engines,
+                    by_engine: &mut unused_map,
+                }),
+            ) else {
+                panic!("expected cached join ref");
+            };
+            assert!(
+                unused_map.is_empty(),
+                "cached join must not rebuild per-request map"
+            );
+            let got = table
+                .stalled_digest_excluding(
+                    key,
+                    &place_engines,
+                    held.stalled,
+                    excl_places,
+                    excl_engines,
+                    now,
+                )
+                .expect("digest");
+            let want = MaskDigest::from_admitted(
+                &fixed,
+                held.stalled,
+                HardExclusions {
+                    places: excl_places,
+                    engines: excl_engines,
+                    stalled_digest: None,
+                    written_stalled: false,
+                },
+            );
+            assert_eq!(got, want);
+        };
+    check_cached(&mut table, base, &[], &[0]);
+    check_cached(&mut table, base, &[0, 1, 12, 45], &[0, 3]);
+    assert_eq!(table.index_builds, 1);
+    check_cached(
+        &mut table,
+        short + Duration::from_secs(1),
+        &[0, 1, 12],
+        &[0, 3],
     );
+    assert_eq!(table.index_builds, 1, "expiration must not rebuild index");
+    check_cached(&mut table, base, &[0, 1, 12], &[0, 3]);
+    assert_eq!(table.index_builds, 2, "backward clock must rebuild index");
 
     let mut uncached_by_engine = FxHashMap::default();
-    let standing = world.gateway_vetoes(ASKER).standing_among(&list.ids, now);
-    let (Taken::Held(_), Some(uncached)) = buffers.taken_digest(
+    let standing = world.gateway_vetoes(ASKER).standing_among(&list.ids, base);
+    let (Taken::Held(_), Some(StalledDigest::Inline(uncached))) = buffers.taken_digest(
         &list.reach,
         plain(ASKER),
         standing,
-        Some(StalledTracker {
+        Some(StalledTrack::ByEngine {
             place_engines: &place_engines,
             by_engine: &mut uncached_by_engine,
         }),
     ) else {
-        panic!("expected Held");
+        panic!("expected inline uncached digest");
     };
     assert_eq!(uncached, expected);
-    assert_eq!(uncached_by_engine, by_engine);
+    assert!(uncached_by_engine.contains_key(&0));
 
     let validate = |name: &str| {
         let mut doc = PolicySpec::preset(name).expect("preset");
@@ -165,6 +207,23 @@ fn stalled_digest_tracks_only_when_requested_and_matches_admitted_mask() {
     )
     .expect("valid no-healthy spec");
     assert!(!AppliedSpec::validate(&no_healthy)
+        .expect("valid")
+        .engine()
+        .needs_hard_retry_digest(MODEL, Phase::Single));
+
+    // A power-of-two binding with `override: allowed` beside an unused round-robin profile does
+    // not need the digest on its base deciding engine (overrides swap to a named document first).
+    let mixed: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+            "p2c":{"filter":["healthy"],"score":["least-requests"],"pick":"power-of-two"},
+            "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[{"match":{"model":"*"},"profile":"p2c","override":"allowed"}]}"#,
+    )
+    .expect("valid mixed override spec");
+    let catalog = StageRegistry::builtin().naming_profiles();
+    assert!(!AppliedSpec::validate_in(&mixed, &catalog, &[])
         .expect("valid")
         .engine()
         .needs_hard_retry_digest(MODEL, Phase::Single));

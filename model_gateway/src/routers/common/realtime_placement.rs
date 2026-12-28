@@ -2685,12 +2685,9 @@ impl GatewayRealtimePlacer {
         }
         let native_workers = view.workers();
         let has_engine = self.policy_registry.engine().is_some();
-        let fast_filter = filter.transport == RealtimeTransportKind::NativeGrpc
-            && filter.protocol_version == REALTIME_PROTOCOL_VERSION
-            && filter
-                .operation
-                .is_none_or(|op| matches!(op, RealtimeOperation::Transcription));
+        let fast_filter = is_default_native_filter(filter);
         let mut last_summary_snap = None;
+        let mut probed_due = false;
         if fast_filter {
             if let (Some(summary), Some(index), Some(cap)) = (
                 view.summary_arc(),
@@ -2698,7 +2695,6 @@ impl GatewayRealtimePlacer {
                 self.tracker.lookup_model_capacity(model_id, routing),
             ) {
                 let agg_id = Arc::as_ptr(&cap.agg) as usize;
-                let mut probed_due = false;
                 'retry: for _ in 0..4 {
                     let Some((snap, snap_seq)) = summary.try_snapshot_with_sequence() else {
                         continue;
@@ -3003,7 +2999,9 @@ impl GatewayRealtimePlacer {
                     {
                         continue;
                     }
-                    if !indeterminate {
+                    // Tracked breaker transitions bump `snap_seq`, so preserve cursor progress
+                    // when only tracked due deadlines remain unprobed behind a healthy spare.
+                    if !untracked {
                         local.ungated_listeners = next_ungated;
                         local.checked_state = Some(state_key);
                         local.checked_listener_count = local.listeners.len();
@@ -3057,8 +3055,15 @@ impl GatewayRealtimePlacer {
         // Fallback only when a non-BasicWorker, untracked stale state, unprobeable breaker, custom
         // filter, or rapid churn occurs; skip `supports_dp_rank` revalidation when `fast_filter` matches.
         let allow_vetoed_slow = !after_miss && has_engine;
-        let mut probed_slow_due = false;
+        let summary = view.summary_arc();
         let stats = loop {
+            let before_seq = (!probed_due)
+                .then(|| {
+                    summary
+                        .and_then(|s| s.try_snapshot_with_sequence())
+                        .map(|(_, seq)| seq)
+                })
+                .flatten();
             let Some(stats) = classify_native_pool_slow(
                 view,
                 model_id,
@@ -3070,13 +3075,21 @@ impl GatewayRealtimePlacer {
             ) else {
                 return Ok(PoolAction::Proceed);
             };
-            if !fast_filter && !probed_slow_due {
-                probed_slow_due = true;
-                if let Some(summary) = view.summary_arc() {
-                    if summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES)
-                        == BreakerProbeOutcome::Drained
-                    {
-                        continue;
+            if !probed_due {
+                probed_due = true;
+                if let Some(summary) = summary {
+                    match summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES) {
+                        BreakerProbeOutcome::Drained => {
+                            last_summary_snap = None;
+                            continue;
+                        }
+                        BreakerProbeOutcome::InProgress | BreakerProbeOutcome::NoneDue
+                            if before_seq.is_none_or(|seq| !summary.sequence_unchanged(seq)) =>
+                        {
+                            last_summary_snap = None;
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -3455,9 +3468,37 @@ impl GatewayRealtimePlacer {
         asked_again: bool,
     ) -> Result<NativeStep, RealtimePlacementError> {
         let pool = RoutingPool::GrpcPipelineRegular;
-        local.ensure_rank_ids(snapshot.routing_arc(), pool);
+        let routing_arc = snapshot.routing_arc();
+        let pool_len = snapshot.pool(pool).len();
+        let native_view = routing_arc.native_realtime_view(model_id);
+        let all_native = native_view.is_some_and(|view| view.worker_count() == pool_len);
+        // Avoid passing an opaque `admits` closure (which forces a full-pool `hold_ahead` scan
+        // under round-robin) when the snapshot's indexed native demand covers eligibility.
+        let use_indexed_demand = is_default_native_filter(filter)
+            && native_view.is_some_and(|view| {
+                view.all_support(filter.operation)
+                    && (all_native || routing_arc.model_native_realtime_view().is_some())
+            });
+        if use_indexed_demand {
+            local.ensure_exact_ids(routing_arc, pool, request.exclude_workers);
+            local.ensure_engine_ids(routing_arc, pool);
+        } else {
+            local.ensure_rank_ids(routing_arc, pool);
+        }
         let local = &*local;
-        let caller_set: Option<HashSet<&str>> = (request.exclude_workers.len() > 8)
+        let (tried_ids, tried_engines, native_demand) = if use_indexed_demand {
+            let has_exclusions =
+                !local.cached_exact_ids.is_empty() || !local.cached_engine_ids.is_empty();
+            (
+                local.cached_exact_ids.as_slice(),
+                local.cached_engine_ids.as_slice(),
+                !all_native || has_exclusions,
+            )
+        } else {
+            (local.cached_rank_ids.as_slice(), &[][..], false)
+        };
+        let caller_set: Option<HashSet<&str>> = (!use_indexed_demand
+            && request.exclude_workers.len() > 8)
             .then(|| request.exclude_workers.iter().map(String::as_str).collect());
         let candidate_filter = |worker: &dyn Worker| {
             !is_excluded(worker, request.exclude_workers, caller_set.as_ref(), local)
@@ -3466,8 +3507,9 @@ impl GatewayRealtimePlacer {
         let inputs = PlacementInputs {
             headers: request.headers,
             rid: request.request_id,
-            candidate_filter: Some(&candidate_filter),
-            tried_ids: &local.cached_rank_ids,
+            candidate_filter: (!use_indexed_demand).then_some(&candidate_filter as _),
+            tried_ids,
+            tried_engines,
             hold: Some(hold),
             asked_again: asked_again || !request.exclude_workers.is_empty(),
             ..PlacementInputs::default()
@@ -3475,14 +3517,14 @@ impl GatewayRealtimePlacer {
         let callers = self.policy_registry.callers();
         let stated = || callers.states(placement::Stated::nothing(), request.caller);
         let selected = placement::OwnPlacer(Some(engine))
-            .select_single_uncounted(
-                &self.worker_registry,
+            .select_native_realtime_uncounted_of(
                 &self.policy_registry,
                 model_id,
+                snapshot,
                 pool,
                 inputs,
                 stated,
-                None,
+                native_demand,
             )
             .ok_or_else(|| RealtimePlacementError::WorkersUnavailable {
                 model: request.model.to_owned(),
@@ -4165,6 +4207,14 @@ fn classify_native_pool_slow(
         }
     }
     Some(stats)
+}
+
+fn is_default_native_filter(filter: RealtimeRouteFilter) -> bool {
+    filter.transport == RealtimeTransportKind::NativeGrpc
+        && filter.protocol_version == REALTIME_PROTOCOL_VERSION
+        && filter
+            .operation
+            .is_none_or(|op| matches!(op, RealtimeOperation::Transcription))
 }
 
 fn is_excluded(

@@ -23,7 +23,10 @@ use crate::{
         lease_events,
         records::{self, DecisionClock, PoolRecords},
         sticky_sessions::SessionVerdict,
-        view::{AffinityHolder, Constraints, Phase, RequestFacts, Role, Session, WorkerId},
+        view::{
+            AffinityHolder, Constraints, HardExclusions, MaskDigest, Phase, RequestFacts, Role,
+            Session, WorkerId,
+        },
     },
     stages::Lifecycle,
     tracking::lease::{EventKind, Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -33,6 +36,10 @@ thread_local! {
     static MEETING: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
 
     pub(super) static TRIED: Cell<Vec<WorkerId>> = const { Cell::new(Vec::new()) };
+
+    static HARD_PLACES: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+
+    static HARD_ENGINES: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
 
     static IDS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
 }
@@ -699,8 +706,104 @@ pub(super) fn decide_lent(
     whole: impl WholeDecision,
     lent: Option<Lent<'_>>,
 ) -> Decision {
-    let spec = &own.document.spec;
     let cx = request.constraints;
+    decide_lent_inner::<true>(
+        own, request, cx, members, maker, late, loads, now, whole, lent,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves compact native realtime exclusions out of line before running `decide_lent_inner`"
+)]
+fn decide_lent_hard(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    cx: Constraints<'_>,
+    members: &PoolMembers,
+    records: &PoolRecords,
+    maker: &(impl RequestMaker + ?Sized),
+    made: &Made<'_, '_>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    whole: impl WholeDecision,
+    lent: Option<Lent<'_>>,
+) -> Decision {
+    let mut places = HARD_PLACES.take();
+    let mut engines = HARD_ENGINES.take();
+    places.clear();
+    for &id in request.facts.tried {
+        if let Some(place) = records.place_of(id) {
+            places.push(place);
+        }
+    }
+    if places.len() > 1 {
+        places.sort_unstable();
+        places.dedup();
+    }
+    engines.clear();
+    for &id in made.request.tried_engines {
+        if let Some(engine) = records.engine_index_of(id) {
+            engines.push(engine);
+        }
+    }
+    if engines.len() > 1 {
+        engines.sort_unstable();
+        engines.dedup();
+    }
+    let hard =
+        (!places.is_empty() || !engines.is_empty() || !made.request.tried_engines.is_empty())
+            .then_some(HardExclusions {
+                places: &places,
+                engines: &engines,
+                stalled_digest: Some(MaskDigest::EMPTY),
+                written_stalled: false,
+            });
+    let next_cx = if hard.is_some() {
+        Constraints {
+            hard_excluded: hard.as_ref(),
+            ..cx
+        }
+    } else {
+        cx
+    };
+    let decision = decide_lent_inner::<false>(
+        own,
+        request,
+        next_cx,
+        members,
+        maker,
+        Some(made),
+        loads,
+        now,
+        whole,
+        lent,
+    );
+    HARD_PLACES.set(places);
+    HARD_ENGINES.set(engines);
+    decision
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares `decide_lent` body between unexcluded calls and out-of-line native exclusions"
+)]
+fn decide_lent_inner<const CHECK_HARD: bool>(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    cx: Constraints<'_>,
+    members: &PoolMembers,
+    maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    whole: impl WholeDecision,
+    lent: Option<Lent<'_>>,
+) -> Decision {
+    let spec = &own.document.spec;
     // These two declines are repeated in `names_the_shed` in `binding_labels`: a decline added here
     // must be added there too.
     if cx.subset_hint.is_some() {
@@ -715,6 +818,15 @@ pub(super) fn decide_lent(
     let cx = if cx.demands.is_none() {
         &cx
     } else {
+        if CHECK_HARD && cx.demands.native_realtime && cx.hard_excluded.is_none() {
+            if let Some(made) = late {
+                if !request.facts.tried.is_empty() || !made.request.tried_engines.is_empty() {
+                    return decide_lent_hard(
+                        own, request, cx, members, records, maker, made, loads, now, whole, lent,
+                    );
+                }
+            }
+        }
         match held(records, cx, request.facts.phase, &mut meeting) {
             Ok(held) => {
                 narrowed = held;
@@ -750,7 +862,7 @@ pub(super) fn decide_lent(
     };
     let decision = if facts.tried.is_empty()
         || !((records.has_ranks() && !cx.demands.native_realtime)
-            || (turns_retries(&whole) && turned()))
+            || (turns_retries(&whole) && !cx.has_hard_exclusions() && turned()))
     {
         by_facts::<false, _>(
             own, members, records, &live, facts, cx, maker, late, now, whole, lent,
@@ -784,6 +896,10 @@ pub(super) fn decide_pin(
     let cx = &request.constraints;
     if cx.subset_hint.is_some()
         || cx.is_restricted()
+        || (cx.demands.native_realtime
+            && (!request.facts.tried.is_empty()
+                || request.facts.attempt != 0
+                || late.is_some_and(|m| !m.request.tried_engines.is_empty())))
         || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()))
         || request.facts.session_key.is_none()
     {
@@ -1032,14 +1148,10 @@ fn looked_up<A: overlap::Again>(
         },
         room,
     );
-    let column_filter = if tracks_deepest {
-        overlap::ColumnFilter::Track {
-            eligible: overlap::Eligible::from_places(cx.places, records),
-            excluded: cx.hard_excluded.map(|hard| (hard, records.fixed())),
-        }
-    } else {
-        overlap::ColumnFilter::Ignore
-    };
+    let column_filter = tracks_deepest.then(|| overlap::ColumnFilter {
+        eligible: overlap::Eligible::from_places(cx.places, records),
+        excluded: cx.hard_excluded.map(|hard| (hard, records.fixed())),
+    });
     let decision = overlap::decide_hashed_lent::<A>(
         &own.affinity,
         members.affinity().of_rows(rows, spec),
@@ -1048,7 +1160,7 @@ fn looked_up<A: overlap::Again>(
         records.ids(),
         facts,
         cx.places,
-        column_filter,
+        column_filter.as_ref(),
         |page| maker.token_key(page),
         || maker.text_key(),
         |target, _| maker.sends_to(target),

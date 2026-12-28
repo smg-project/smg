@@ -700,6 +700,41 @@ impl SummaryGates {
     }
 }
 
+struct DrainScheduleGuard {
+    summary: Weak<PoolRoutingSummary>,
+    armed: bool,
+}
+
+impl DrainScheduleGuard {
+    fn armed(summary: Weak<PoolRoutingSummary>) -> Self {
+        Self {
+            summary,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn rearm(&mut self) {
+        self.armed = true;
+    }
+}
+
+impl Drop for DrainScheduleGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(summary) = self.summary.upgrade() {
+            if let Some(gated) = &summary.gates {
+                gated.drain_scheduled.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
 struct GatedSummary {
     // Ordered strictly outside `WorkerRuntime::publish_lock -> routing_summaries -> gates`.
     probe_lock: Mutex<()>,
@@ -1020,17 +1055,7 @@ impl PoolRoutingSummary {
         // Best-effort batched breaker recovery: exits once due entries drain or the summary drops,
         // and may terminate safely on runtime shutdown.
         handle.spawn(async move {
-            struct ClearOnDrop(Weak<PoolRoutingSummary>);
-            impl Drop for ClearOnDrop {
-                fn drop(&mut self) {
-                    if let Some(summary) = self.0.upgrade() {
-                        if let Some(gated) = &summary.gates {
-                            gated.drain_scheduled.store(false, Ordering::Release);
-                        }
-                    }
-                }
-            }
-            let _clear = ClearOnDrop(Weak::clone(&weak));
+            let mut clear = DrainScheduleGuard::armed(Weak::clone(&weak));
             let mut ran_batch = false;
             while let Some(summary) = weak.upgrade() {
                 let Some(gated) = &summary.gates else {
@@ -1038,6 +1063,7 @@ impl PoolRoutingSummary {
                 };
                 let min_ms = summary.next_breaker_probe_ms.load(Ordering::Acquire);
                 if min_ms == u64::MAX || super::health::circuit_breaker::now_ms() < min_ms {
+                    clear.disarm();
                     gated.drain_scheduled.store(false, Ordering::Release);
                     let recheck = summary.next_breaker_probe_ms.load(Ordering::Acquire);
                     if recheck != u64::MAX
@@ -1047,6 +1073,7 @@ impl PoolRoutingSummary {
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                             .is_ok()
                     {
+                        clear.rearm();
                         continue;
                     }
                     if ran_batch {
@@ -1085,6 +1112,11 @@ impl PoolRoutingSummary {
         let now = super::health::circuit_breaker::now_ms();
         if now < min_ms {
             return BreakerProbeOutcome::NoneDue;
+        }
+        // Let the scheduled drain task own remaining batches instead of taking synchronous probes
+        // between yields on a single-threaded runtime.
+        if gated.drain_scheduled.load(Ordering::Acquire) {
+            return BreakerProbeOutcome::InProgress;
         }
         let Some(probe) = gated.probe_lock.try_lock() else {
             let _ = self.schedule_breaker_drain(gated);
@@ -6579,5 +6611,45 @@ pub(crate) mod tests {
         );
         assert_eq!(runtime.load_at_window(t1, t1), Some(1));
         assert_eq!(runtime.load_at_window(t0, t1), None);
+    }
+
+    #[test]
+    fn drain_schedule_guard_disarm_preserves_successor_and_probe_yields_to_scheduled_drain() {
+        let summary = PoolRoutingSummary::new_empty(
+            1,
+            DecodeMembers::from_workers(&[]),
+            true,
+            Box::default(),
+        );
+        let gated = summary.gates.as_ref().expect("gated");
+
+        // Disarming when relinquishing ownership must not clear a successor's flag on drop.
+        gated.drain_scheduled.store(true, Ordering::Release);
+        {
+            let mut guard = DrainScheduleGuard::armed(Arc::downgrade(&summary));
+            guard.disarm();
+            gated.drain_scheduled.store(false, Ordering::Release);
+            gated.drain_scheduled.store(true, Ordering::Release);
+        }
+        assert!(gated.drain_scheduled.load(Ordering::Acquire));
+
+        // Rearming clears the flag when dropped without relinquishing ownership.
+        {
+            let mut guard = DrainScheduleGuard::armed(Arc::downgrade(&summary));
+            guard.disarm();
+            guard.rearm();
+        }
+        assert!(!gated.drain_scheduled.load(Ordering::Acquire));
+
+        // A due probe returns `InProgress` immediately without taking `probe_lock` while a drain
+        // task already owns `drain_scheduled`.
+        summary.next_breaker_probe_ms.store(0, Ordering::Release);
+        gated.drain_scheduled.store(true, Ordering::Release);
+        assert_eq!(
+            summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES),
+            BreakerProbeOutcome::InProgress
+        );
+        assert!(!gated.probe_lock.is_locked());
+        gated.drain_scheduled.store(false, Ordering::Release);
     }
 }

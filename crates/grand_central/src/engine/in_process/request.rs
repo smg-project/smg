@@ -461,7 +461,11 @@ impl<'a> PlaceRequest<'a> {
 
     #[inline]
     pub(super) fn retry_facts(&self) -> Option<(Plain, Retried<'a>)> {
-        if self.encode.is_some() || self.asks_decode_again() {
+        if self.encode.is_some()
+            || self.asks_decode_again()
+            || !self.tried_engines.is_empty()
+            || (self.demands.native_realtime && !self.tried.is_empty())
+        {
             return None;
         }
         Some((
@@ -546,7 +550,10 @@ pub(super) fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
 
 #[inline(always)]
 fn states_nothing_more(request: &PlaceRequest<'_>) -> bool {
-    request.attempt == 0 && request.tried.is_empty() && request.demands.is_none()
+    request.attempt == 0
+        && request.tried.is_empty()
+        && request.tried_engines.is_empty()
+        && request.demands.is_none()
 }
 
 #[inline]

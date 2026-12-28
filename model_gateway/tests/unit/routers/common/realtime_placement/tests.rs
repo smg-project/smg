@@ -2786,3 +2786,145 @@ async fn bounded_breaker_probes_skip_when_healthy_and_drain_excess_asynchronousl
     );
     assert!(!summary.is_breaker_probe_in_progress());
 }
+
+#[tokio::test]
+async fn unrelated_due_breaker_preserves_exclusion_cursor_and_churn_slow_path_probes_overloaded() {
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    let (workers, policies, placer) = make_placer();
+    let healthy = register(&workers, native_worker(A, 1));
+    let full = register(&workers, native_worker(B, 1));
+    let overloaded_exp = register(
+        &workers,
+        native_worker("grpc://over-exp:50061", 1).circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            window_duration: Duration::from_secs(60),
+        }),
+    );
+    overloaded_exp.set_overloaded(true);
+    overloaded_exp.record_circuit_breaker_outcome(false);
+    let _hold_full = placer
+        .tracker
+        .try_reserve_pending(full.as_ref(), 1)
+        .expect("occupy full");
+    let snap = workers.get_routing_snapshot(MODEL);
+    let mut local = LocalExclusions::default();
+    assert!(local.insert_listener(B.to_owned()));
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &[], &mut local, false),
+        Ok(PoolAction::Proceed)
+    ));
+    assert!(
+        local.checked_state.is_some(),
+        "tracked due breaker behind healthy spare must still save cursor state"
+    );
+    assert_eq!(local.checked_listener_count, 1);
+    drop(_hold_full);
+
+    // Enable an engine so policy-liftable overloaded workers count, exclude healthy and full, and
+    // force all 4 indexed retries to churn via `CLASSIFY_HOOK` into the slow fallback.
+    let mut spec = PolicySpec::preset("round_robin").expect("preset");
+    spec.generation = 1;
+    policies.set_engine(engine_under(&workers, &spec));
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            CLASSIFY_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _clear = ClearHook;
+    let tracker = Arc::clone(&placer.tracker);
+    let churn_worker = Arc::clone(&healthy);
+    CLASSIFY_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let guard = tracker.try_reserve_pending(churn_worker.as_ref(), 1);
+            drop(guard);
+        }));
+    });
+    let excluded = [A.to_owned(), B.to_owned()];
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &excluded,
+            &mut LocalExclusions::default(),
+            false,
+        ),
+        Ok(PoolAction::Proceed)
+    ));
+    assert!(
+        !overloaded_exp
+            .runtime_state()
+            .expect("rt")
+            .is_published_breaker_open(),
+        "slow fallback under fast_filter churn must probe expired overloaded spare"
+    );
+}
+
+#[tokio::test]
+async fn embedded_round_robin_uses_indexed_demand_and_enforces_hard_exclusions() {
+    let (workers, policies, placer) = make_placer();
+    let mut native = Vec::new();
+    for i in 0..40 {
+        let w = register(&workers, native_worker(&format!("grpc://rr-{i}:50070"), 1));
+        native.push(w);
+    }
+    // Register a non-realtime gRPC worker for the same model so mixed-pool demand is exercised.
+    let plain = register(
+        &workers,
+        BasicWorkerBuilder::new("grpc://rr-plain:50071")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_health_check()),
+    );
+    // Policy intentionally omits `not-tried` to confirm exclusions remain hard, not soft.
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid spec");
+    policies.set_engine(engine_under(&workers, &spec));
+
+    let excluded = [native[0].url().to_owned()];
+    let _hold_first = placer
+        .tracker
+        .try_reserve_pending(native[1].as_ref(), 1)
+        .expect("occupy native[1]");
+    let mut seen = HashSet::new();
+    let mut held = Vec::new();
+    for _ in 0..38 {
+        let placed = placer
+            .place(&RealtimePlacementRequest {
+                exclude_workers: &excluded,
+                setup_timeout: Duration::ZERO,
+                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+            })
+            .await
+            .expect("placed");
+        assert_ne!(placed.worker.url(), plain.url());
+        assert_ne!(placed.worker.url(), native[0].url());
+        assert_ne!(placed.worker.url(), native[1].url());
+        seen.insert(placed.worker.url().to_owned());
+        held.push(placed);
+    }
+    assert_eq!(seen.len(), 38);
+    let exhausted = placer
+        .place(&RealtimePlacementRequest {
+            exclude_workers: &excluded,
+            setup_timeout: Duration::ZERO,
+            ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+        })
+        .await;
+    assert!(matches!(
+        exhausted,
+        Err(RealtimePlacementError::CapacityExhausted { .. })
+    ));
+}

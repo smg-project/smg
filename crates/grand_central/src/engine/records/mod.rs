@@ -47,7 +47,7 @@ use super::{
     framework::{Engine, Scratch},
     view::{
         Candidate, Constraints, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime,
-        Phase, PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Phase, PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -1074,7 +1074,6 @@ impl PoolRecords {
     }
 
     /// Published engine index (`Candidate::engine`) for `id`, in O(1).
-    #[cfg(feature = "controller")]
     #[inline]
     pub(crate) fn engine_index_of(&self, id: WorkerId) -> Option<u32> {
         let place = self.place_of(id)?;
@@ -2595,21 +2594,16 @@ impl Buffers {
 
     #[cold]
     #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "cold helper keeping scoped-read lookup and admitted-only writes out of hot callers"
-    )]
     fn write_for_hard<'f>(
         &mut self,
         engine: &Engine,
         pool: &'f PoolRecords,
         workers: &[Arc<dyn Worker>],
         live: &Live<'f>,
-        model: &str,
-        phase: Phase,
+        facts: &RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> (&mut [Candidate], PoolFacts<'f>, &mut Scratch) {
-        if engine.reads_for(model, phase).1 {
+        if engine.reads_for(facts.model, facts.phase).1 {
             self.write_whole(pool, workers, live)
         } else {
             let (rows, facts) =

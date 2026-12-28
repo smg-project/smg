@@ -505,6 +505,7 @@ struct NativeRealtimeIndex {
     summary: Option<Arc<PoolRoutingSummary>>,
     member_index: Option<Arc<PoolMemberIndex>>,
     operations_mask: u32,
+    all_operations_mask: u32,
     version_mask: u64,
     high_version_ranges: Vec<(u32, u32)>,
     listeners: FxHashMap<Box<str>, NativeListenerMeta>,
@@ -523,6 +524,18 @@ impl<'a> NativeRealtimeView<'a> {
     #[must_use]
     pub fn matches(self, operation: Option<RealtimeOperation>, protocol_version: u32) -> bool {
         self.0.matches(operation, protocol_version)
+    }
+
+    /// Whether every indexed worker supports `operation` (O(1)).
+    #[must_use]
+    pub fn all_support(self, operation: Option<RealtimeOperation>) -> bool {
+        match operation {
+            None => true,
+            Some(op) => {
+                !self.workers().is_empty()
+                    && (self.0.all_operations_mask & realtime_operation_bit(op)) != 0
+            }
+        }
     }
 
     /// Gated O(1) routing-state summary over indexed native Realtime workers.
@@ -590,6 +603,7 @@ impl Default for NativeRealtimeIndex {
             summary: None,
             member_index: None,
             operations_mask: 0,
+            all_operations_mask: u32::MAX,
             version_mask: 0,
             high_version_ranges: Vec::new(),
             listeners: FxHashMap::default(),
@@ -611,9 +625,12 @@ impl NativeRealtimeIndex {
         let Some(caps) = worker.native_realtime_capabilities() else {
             return;
         };
+        let mut op_mask = 0;
         for &op in &caps.operations {
-            self.operations_mask |= realtime_operation_bit(op);
+            op_mask |= realtime_operation_bit(op);
         }
+        self.operations_mask |= op_mask;
+        self.all_operations_mask &= op_mask;
         let low = caps.min_protocol_version;
         let high = caps.max_protocol_version.max(low);
         if low < 64 {
@@ -1232,6 +1249,15 @@ impl RoutingSnapshot {
         } else {
             Some(NativeRealtimeView(index))
         }
+    }
+
+    /// Indexed native Realtime projection when this snapshot belongs to a single model (not fleet).
+    #[must_use]
+    pub fn model_native_realtime_view(&self) -> Option<NativeRealtimeView<'_>> {
+        self.native_realtime
+            .as_deref()
+            .filter(|index| !index.is_fleet)
+            .map(NativeRealtimeView)
     }
 
     /// Canonical native Realtime model IDs (plus `unknown` for wildcard listeners) currently
