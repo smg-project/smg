@@ -143,6 +143,10 @@ impl Hasher for TenantHasher {
 pub(super) type TenantHashBuilder = BuildHasherDefault<TenantHasher>;
 
 const TENANT_MAP_INITIAL_CAPACITY: usize = 4;
+/// Halve `Many` above 14 slots once occupancy drops below 25%, leaving 2x hysteresis.
+const TENANT_MAP_MIN_SHRINK_CAPACITY: usize = 14;
+const TENANT_MAP_SHRINK_LOAD_DIVISOR: usize = 4;
+const TENANT_MAP_SHRINK_TARGET_DIVISOR: usize = 2;
 
 pub(super) struct InlineEntry {
     key: TenantKey,
@@ -410,6 +414,10 @@ impl NodeTenants {
                         },
                     );
                     *guard = TenantEntries::Inline(surviving);
+                } else if map.capacity() > TENANT_MAP_MIN_SHRINK_CAPACITY
+                    && map.len() * TENANT_MAP_SHRINK_LOAD_DIVISOR < map.capacity()
+                {
+                    map.shrink_to(map.capacity() / TENANT_MAP_SHRINK_TARGET_DIVISOR);
                 }
                 removed
             }
@@ -466,6 +474,24 @@ impl NodeTenants {
             ),
         };
         single.into_iter().chain(many)
+    }
+
+    /// Collects `(TenantId, u64)` pairs directly under the read guard into one buffer and sorts by
+    /// tenant name after releasing the lock, avoiding a second holder-sized buffer on `Many` nodes.
+    pub(super) fn snapshot_sorted(&self) -> Vec<(TenantId, u64)> {
+        let mut entries = match &*self.entries.read() {
+            TenantEntries::Inline(None) => Vec::new(),
+            TenantEntries::Inline(Some(entry)) => vec![(
+                Arc::clone(&entry.key),
+                entry.timestamp.load(Ordering::Relaxed),
+            )],
+            TenantEntries::Many(map) => map
+                .iter()
+                .map(|(key, stamp)| (Arc::clone(key), stamp.load(Ordering::Relaxed)))
+                .collect(),
+        };
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
     }
 
     pub(super) fn for_each_key_mut(&mut self, mut visit: impl FnMut(&TenantKey)) {

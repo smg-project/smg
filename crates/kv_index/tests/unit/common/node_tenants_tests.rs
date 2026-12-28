@@ -1,7 +1,7 @@
 use std::{
     hash::BuildHasher,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc, Barrier,
     },
     thread,
@@ -229,10 +229,16 @@ fn ensure_root_node_rows_populates_once_and_allows_shared_lock_updates() {
 
 #[test]
 fn promotion_demotion_preserves_stamps_and_single_visibility() {
-    struct StopOnDrop<'a>(&'a AtomicBool);
-    impl Drop for StopOnDrop<'_> {
+    struct SignalOnDrop<'a> {
+        done: &'a AtomicBool,
+        failed: &'a AtomicBool,
+    }
+    impl Drop for SignalOnDrop<'_> {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
+            self.done.store(true, Ordering::Release);
+            if thread::panicking() {
+                self.failed.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -244,15 +250,35 @@ fn promotion_demotion_preserves_stamps_and_single_visibility() {
     map.insert(t0.clone(), 1);
 
     let rounds: u64 = if cfg!(miri) { 40 } else { 10_000 };
+    let min_work: usize = if cfg!(miri) { 10 } else { 100 };
+    let failed = AtomicBool::new(false);
     let stop = AtomicBool::new(false);
+    let churn_done = AtomicBool::new(false);
+    let reader_done = AtomicBool::new(false);
+    let upserter_done = AtomicBool::new(false);
+    let transitions = AtomicUsize::new(0);
+    let reader_checks = AtomicUsize::new(0);
+    let upserter_checks = AtomicUsize::new(0);
     let start = Barrier::new(4);
 
     thread::scope(|scope| {
         let stamper = scope.spawn(|| {
-            let _stop = StopOnDrop(&stop);
+            let _signal = SignalOnDrop {
+                done: &stop,
+                failed: &failed,
+            };
             start.wait();
             let mut prev_seen = 1u64;
-            for stamp in 2..=rounds {
+            let mut stamp = 2u64;
+            while !failed.load(Ordering::Acquire)
+                && (stamp <= rounds
+                    || (!churn_done.load(Ordering::Acquire)
+                        && transitions.load(Ordering::Acquire) < min_work)
+                    || (!reader_done.load(Ordering::Acquire)
+                        && reader_checks.load(Ordering::Acquire) < min_work)
+                    || (!upserter_done.load(Ordering::Acquire)
+                        && upserter_checks.load(Ordering::Acquire) < min_work))
+            {
                 assert!(map.touch_existing(&t0, stamp), "t0 vanished at {stamp}");
                 let got = map.get(&t0).expect("t0 missing on get");
                 assert!(
@@ -260,24 +286,41 @@ fn promotion_demotion_preserves_stamps_and_single_visibility() {
                     "stamp regressed: got {got}, expected >= max({stamp}, {prev_seen})"
                 );
                 prev_seen = got;
+                stamp += 1;
             }
         });
         let churn = scope.spawn(|| {
-            let _stop = StopOnDrop(&stop);
+            let _signal = SignalOnDrop {
+                done: &churn_done,
+                failed: &failed,
+            };
             start.wait();
-            while !stop.load(Ordering::Acquire) {
+            let mut done = 0usize;
+            while !failed.load(Ordering::Acquire)
+                && (!stop.load(Ordering::Acquire) || done < min_work)
+            {
                 assert!(map.upsert_max(&t1, 10));
+                assert!(map.capacity() > 0, "expected Inline -> Many promotion");
                 assert!(map.upsert_max(&t2, 20));
                 assert!(map.upsert_max(&t3, 30));
                 assert!(map.remove(&t3).is_some());
                 assert!(map.remove(&t2).is_some());
                 assert!(map.remove(&t1).is_some());
+                assert_eq!(map.capacity(), 0, "expected Many -> Inline demotion");
+                done += 1;
+                transitions.store(done, Ordering::Release);
             }
         });
         let reader = scope.spawn(|| {
-            let _stop = StopOnDrop(&stop);
+            let _signal = SignalOnDrop {
+                done: &reader_done,
+                failed: &failed,
+            };
             start.wait();
-            while !stop.load(Ordering::Acquire) {
+            let mut done = 0usize;
+            while !failed.load(Ordering::Acquire)
+                && (!stop.load(Ordering::Acquire) || done < min_work)
+            {
                 assert!(!map.is_empty(), "is_empty was true while t0 owned node");
                 let iter_count = map.iter().filter(|entry| entry.key() == &t0).count();
                 assert_eq!(iter_count, 1, "iter saw t0 {iter_count} times");
@@ -290,15 +333,25 @@ fn promotion_demotion_preserves_stamps_and_single_visibility() {
                     matched_count, 1,
                     "matched_tenants saw t0 {matched_count} times"
                 );
+                done += 1;
+                reader_checks.store(done, Ordering::Release);
             }
         });
         let upserter = scope.spawn(|| {
-            let _stop = StopOnDrop(&stop);
+            let _signal = SignalOnDrop {
+                done: &upserter_done,
+                failed: &failed,
+            };
             start.wait();
             let mut stamp = 1u64;
-            while !stop.load(Ordering::Acquire) {
+            let mut done = 0usize;
+            while !failed.load(Ordering::Acquire)
+                && (!stop.load(Ordering::Acquire) || done < min_work)
+            {
                 assert!(!map.upsert_max(&t0, stamp), "upsert_max re-attached t0");
                 stamp += 1;
+                done += 1;
+                upserter_checks.store(done, Ordering::Release);
             }
         });
         stamper.join().unwrap();
@@ -306,6 +359,12 @@ fn promotion_demotion_preserves_stamps_and_single_visibility() {
         reader.join().unwrap();
         upserter.join().unwrap();
     });
+    assert!(
+        transitions.load(Ordering::Acquire) >= min_work,
+        "expected >= {min_work} promote/demote transitions"
+    );
+    assert!(reader_checks.load(Ordering::Acquire) >= min_work);
+    assert!(upserter_checks.load(Ordering::Acquire) >= min_work);
     assert!(map.get(&t0).expect("t0 final") >= rounds);
 }
 
@@ -523,4 +582,107 @@ fn restamp_race_with_promote_demote_and_removal() {
     map2.restamp(&t0, || clock.fetch_add(1, Ordering::Relaxed));
     let final_ts = map2.get(&t0).expect("t0 final");
     assert!((100..u64::MAX).contains(&final_ts));
+}
+
+#[test]
+fn node_tenants_shrinks_sparse_many_table_with_hysteresis_and_snapshots_sorted() {
+    // 1. Small table stays at floor capacity 14 (catches `>` -> `>=` on min shrink capacity).
+    let small = NodeTenants::new();
+    let small_keys: Vec<_> = (0..10)
+        .map(|i| intern_tenant(&format!("http://nt-small-{i}:8000")))
+        .collect();
+    for (i, key) in small_keys.iter().enumerate() {
+        small.insert(key.clone(), i as u64 + 1);
+    }
+    assert_eq!(small.capacity(), 14);
+    for key in &small_keys[..7] {
+        assert!(small.remove(key).is_some());
+    }
+    assert_eq!(small.capacity(), 14);
+
+    // 2. Exact shrink boundaries: cap 56 stays 56 at len=14 (`14*4 == 56`), halves to 28 at len=13,
+    // halves to 14 at len=6, stays 14 at len=2, demotes to 0 at len=1.
+    let map = NodeTenants::new();
+    let keys: Vec<_> = (0..30)
+        .map(|i| intern_tenant(&format!("http://nt-shrink-{i}:8000")))
+        .collect();
+    for (i, key) in keys.iter().enumerate() {
+        map.insert(key.clone(), i as u64 + 100);
+    }
+    assert_eq!(map.capacity(), 56);
+    for key in &keys[..16] {
+        assert!(map.remove(key).is_some());
+    }
+    assert_eq!(map.capacity(), 56, "len=14 at cap=56 must not shrink");
+    assert!(map.remove(&keys[16]).is_some());
+    assert_eq!(map.capacity(), 28, "len=13 at cap=56 must halve to 28");
+
+    // Hysteresis at shrink boundary (13 <-> 14): alternating insert/remove never resizes.
+    for _ in 0..64 {
+        assert_eq!(map.insert(keys[16].clone(), 200), None);
+        assert_eq!(map.capacity(), 28);
+        assert!(map.remove(&keys[16]).is_some());
+        assert_eq!(map.capacity(), 28);
+    }
+
+    // Hysteresis at grow boundary (28 <-> 29): grows once 28 -> 56, then never shrinks back on 29 -> 28.
+    for key in &keys[1..=16] {
+        map.insert(key.clone(), 300);
+    }
+    assert_eq!(map.capacity(), 56);
+    for _ in 0..64 {
+        assert!(map.remove(&keys[1]).is_some());
+        assert_eq!(map.capacity(), 56);
+        assert_eq!(map.insert(keys[1].clone(), 300), None);
+        assert_eq!(map.capacity(), 56);
+    }
+
+    for key in &keys[1..24] {
+        assert!(map.remove(key).is_some());
+    }
+    assert_eq!(map.capacity(), 14, "len=6 must halve to 14");
+    for key in &keys[24..28] {
+        assert!(map.remove(key).is_some());
+    }
+    assert_eq!(map.capacity(), 14, "len=2 stays at floor 14");
+    assert!(map.remove(&keys[28]).is_some());
+    assert_eq!(map.capacity(), 0, "len=1 demotes to inline");
+    assert_eq!(map.get(&keys[29]), Some(129));
+    assert!(map.remove(&keys[29]).is_some());
+    assert!(map.is_empty());
+
+    // 3. Large peak (1,000 -> 2): shrinks from 1,792 slots down to 14.
+    let big = NodeTenants::new();
+    let big_keys: Vec<_> = (0..1_000)
+        .map(|i| intern_tenant(&format!("http://nt-big-{i}:8000")))
+        .collect();
+    for (i, key) in big_keys.iter().enumerate() {
+        big.insert(key.clone(), i as u64 + 1);
+    }
+    assert!(big.capacity() >= 1_000);
+    for key in &big_keys[2..] {
+        assert!(big.remove(key).is_some());
+    }
+    assert_eq!(big.capacity(), 14);
+    assert_eq!(big.get(&big_keys[0]), Some(1));
+    assert_eq!(big.get(&big_keys[1]), Some(2));
+
+    // 4. `snapshot_sorted` across empty, inline, and many states.
+    let snap_map = NodeTenants::new();
+    assert!(snap_map.snapshot_sorted().is_empty());
+    let z = intern_tenant("http://snap-z:8000");
+    let a = intern_tenant("http://snap-a:8000");
+    let m = intern_tenant("http://snap-m:8000");
+    snap_map.insert(z.clone(), 30);
+    assert_eq!(snap_map.snapshot_sorted(), vec![(Arc::clone(&z), 30)]);
+    snap_map.insert(a.clone(), 10);
+    snap_map.insert(m.clone(), 20);
+    assert_eq!(
+        snap_map.snapshot_sorted(),
+        vec![
+            (Arc::clone(&a), 10),
+            (Arc::clone(&m), 20),
+            (Arc::clone(&z), 30),
+        ]
+    );
 }
