@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     document::spec::{
         AffinitySource, BestParams, KvPressureParams, Needs, PickStage, PrefixAffinityParams,
-        ProfileSpec, ScoreStage, WarmupSliceParams,
+        ProfileSpec, ScoreStage, WarmupSliceParams, MAX_SAMPLE,
     },
     engine::{
         affinity_feed::{Feed, Walk},
@@ -353,10 +353,25 @@ fn queued(row: &Candidate) -> Option<u64> {
 /// turn. A mean prompt stands for the request itself, so one whose text is all held can leave too.
 fn leaves(facts: &RequestFacts<'_>, held: f32, here: u64, there: u64) -> bool {
     let mean = DEFAULT_MEAN_PREFILL_TOKENS;
-    let added =
-        |text: f32, queue: u64| (text + mean as f32) * (2.0 * queue as f32 + text + mean as f32);
-    let size = held.max(facts.prompt_size() as f32);
+    let added = |text: f64, queue: u64| {
+        let text = text + f64::from(mean);
+        text * (2.0 * queue as f64 + text)
+    };
+    let held = f64::from(held);
+    let size = held.max(f64::from(facts.prompt_size()));
     here.saturating_sub(there) > u64::from(mean) && added(size - held, here) > added(size, there)
+}
+
+/// [`MAX_SAMPLE`] of more `rows`: one of each of as many equal runs, counted from a row that the
+/// request draws. So each row is as likely as any other, and none comes twice.
+fn sampled(rows: &[u32], seed: u64) -> [u32; MAX_SAMPLE as usize] {
+    let mut draw = Draw::for_stage(seed, "prefix-affinity-queues");
+    let first = draw.below(rows.len());
+    let start = |run: usize| run * rows.len() / MAX_SAMPLE as usize;
+    std::array::from_fn(|run| {
+        let at = start(run) + draw.below(start(run + 1) - start(run));
+        rows[(first + at) % rows.len()]
+    })
 }
 
 struct QueueGate<'a> {
@@ -368,8 +383,8 @@ struct QueueGate<'a> {
 }
 
 impl QueueGate<'_> {
-    /// The queues of the rows under the gate are read once, behind a holder whose own report would
-    /// move it to an empty one. What this host sent since counts on top at those rows, but on no
+    /// The queues of a sample's rows under the gate are read once, behind a holder whose own report
+    /// would move it to an empty one. What this host sent since counts on top at those rows, but on no
     /// decode's pick, which reads no prompt. At the holder it waits for the next report: the count
     /// does not say how much of it the holder had.
     #[inline(never)]
@@ -381,7 +396,13 @@ impl QueueGate<'_> {
             let sent = self.sent.filter(|_| self.facts.phase != Phase::Decode);
             let pass = sent.map(|sent| sent.pass(self.facts));
             let mut least = u64::MAX;
-            for row in self.rows.1.iter().map(|&i| &self.rows.0[i as usize]) {
+            let drawn;
+            let mut rows = self.rows.1;
+            if rows.len() > MAX_SAMPLE as usize {
+                drawn = sampled(rows, self.facts.seed);
+                rows = &drawn;
+            }
+            for row in rows.iter().map(|&i| &self.rows.0[i as usize]) {
                 let open = self.facts.in_flight(row);
                 let here = queued(row).filter(|&here| here < least);
                 if let Some(here) = here.filter(|_| !self.anyone.over(open as f32)) {

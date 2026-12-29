@@ -249,6 +249,7 @@ The holder then scores 0, where both of these are true:
   A decode pick counts no text as held: `new` is `whole` there, and the first test alone decides.
 
 `least` is over the rows the stage can give the request to: those within the spill bounds with no match counted.
+Of more than 64 kept rows it is over 64 that the request's seed draws, so a holder is then left less often.
 
 A row's backlog is the waiting uncached tokens of its complete report.
 `least` counts [the sent tokens](route-by-load.md#requests-sent-since-the-last-report) of this host's profile on top: whole, or under `spill.uncached_credit` the part left to prefill.

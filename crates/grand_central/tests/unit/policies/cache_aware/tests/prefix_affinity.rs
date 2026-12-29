@@ -376,6 +376,99 @@ fn a_lead_of_exactly_a_mean_prompt_leaves_no_long_queue() {
     }
 }
 
+/// Both moves cost 138,563,899,008, a number that an `f32` rounds up for the holder alone. One more
+/// token there makes the holder's the higher one.
+#[test]
+fn an_exact_tie_of_the_two_costs_stays_at_the_holder() {
+    let count = sent([(0, 0, true), (1, 4_095, true)]);
+    for (waiting, expected) in [(23_031_059, [1.0, 0.5]), (23_031_060, [0.0, 0.5])] {
+        let pool = [
+            reported((0, 2, 70), [8, 6, waiting]),
+            reported((1, 1, 0), [8, 6, 16_777_259]),
+        ];
+        for (at, stage) in queue_stages(&count).iter().enumerate() {
+            let request = (3_104, Phase::Single);
+            let by_feed = scores_by_each_feed(stage.as_ref(), request, &pool, &[holder(0, 70)]);
+            for (feed, scored) in by_feed.iter().enumerate() {
+                assert_eq!(scored, &expected, "{waiting}: stage {at}, feed {feed}");
+            }
+        }
+    }
+}
+
+/// `workers` rows with a queue of 20,000 tokens each, but none at the row `free` and `waiting` at
+/// the row 0, which holds 1,120 tokens.
+fn one_free(workers: u32, free: u32, waiting: u32) -> Vec<Held> {
+    let row = |at| match at {
+        0 => reported((0, 2, 70), [8, u32::from(waiting > 0), waiting]),
+        _ if at == free => reported((at, 2, 0), [8, 0, 0]),
+        _ => reported((at, 2, 0), [8, 6, 20_000]),
+    };
+    (0..workers).map(row).collect()
+}
+
+fn holder_scores(stage: &dyn Scorer, pool: &[Held], seed: u64, feed: usize) -> f32 {
+    let holders = [holder(0, 70)];
+    let rows_named = AffinityRows {
+        mean_in_flight: (feed > 0).then_some(2.0),
+        tree: (feed > 1).then(|| TreeMatch::new(1_120, 3_104)),
+        ..named(&holders, &[], false)
+    };
+    let facts = RequestFacts {
+        prompt_tokens: 3_104,
+        seed,
+        ..RequestFacts::default()
+    };
+    scores_named(stage, &facts, &rows(pool), rows_named)[0]
+}
+
+/// The pass that finds the matches reads the holder's report once more behind a long queue.
+#[test]
+fn a_long_queue_costs_the_reports_of_a_sample_at_most() {
+    for (at, stage) in queue_stages(&sent([])).iter().enumerate() {
+        for (workers, sampled) in [(2, 2), (64, 64), (65, 64), (512, 64)] {
+            for feed in 0..3 {
+                let reads = |waiting| {
+                    let pool = one_free(workers, workers - 1, waiting);
+                    LOAD_READS.set(0);
+                    holder_scores(stage.as_ref(), &pool, 7, feed);
+                    LOAD_READS.get()
+                };
+                let walked = reads(20_000) - reads(0);
+                assert!(
+                    (sampled..=sampled + 1).contains(&walked),
+                    "{workers} workers, stage {at}, feed {feed}: {walked} reports"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn each_request_compares_a_long_queue_with_rows_of_its_own_draw() {
+    let stages = queue_stages(&sent([]));
+    for (workers, free, leaving) in [
+        (64, 1, 400..=400),
+        (64, 63, 400..=400),
+        (65, 1, 385..=399),
+        (65, 64, 385..=399),
+        (512, 1, 30..=70),
+        (512, 300, 30..=70),
+        (512, 511, 30..=70),
+    ] {
+        let pool = one_free(workers, free, 20_000);
+        for (at, stage) in stages.iter().enumerate() {
+            let left =
+                (0..400).filter(|&seed| holder_scores(stage.as_ref(), &pool, seed, 0) == 0.0);
+            let left = left.count();
+            assert!(
+                leaving.contains(&left),
+                "{workers} workers, {free} free, stage {at}: {left} of 400 leave"
+            );
+        }
+    }
+}
+
 /// A decode reads no prompt, so the prompts sent beside it wait at no decode worker.
 #[test]
 fn a_decode_pick_counts_no_send_as_unread_text() {

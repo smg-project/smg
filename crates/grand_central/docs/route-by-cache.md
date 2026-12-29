@@ -147,6 +147,7 @@ For example:
 
 Each time such a session moves, a worker reads a long text again, its queue grows, and its own sessions would leave in turn.
 This rule reads load reports that cover a whole worker and state its waiting tokens, and it has no setting.
+Where a request compares more than 64 workers, it reads the reports of 64, drawn anew for each request.
 A profile has it with the scorers `warmup-slice`, `prefix-affinity`, `kv-pressure` and `least-load` alone, in this order.
 
 `spill.uncached_credit` changes no spill bound: it changes what a sent request adds to [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report).
