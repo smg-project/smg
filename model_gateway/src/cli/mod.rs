@@ -1780,14 +1780,14 @@ struct ModelArgs {
     #[arg(long, value_enum, alias = "runtime", help_heading = "Backend")]
     backend: Option<Backend>,
 
-    /// History storage backend
+    /// History storage backend. With `none`, the Messages route keeps no message threads either
     #[arg(long, default_value = "memory", value_parser = ["memory", "none", "oracle", "postgres", "redis"], help_heading = "Backend")]
     history_backend: String,
 
     /// Most stored responses the memory history backend keeps; the oldest go
     /// first, on every write (a stored response takes about 12 KB). The
     /// Messages thread store keeps that many turns under every history
-    /// backend, the oldest evicted first.
+    /// backend but `none`, the oldest evicted first.
     #[arg(long, default_value_t = 10_000, help_heading = "Backend")]
     history_memory_max_responses: usize,
 
@@ -1802,7 +1802,7 @@ struct ModelArgs {
     /// conversation is kept that long after its last use (created, read or
     /// updated); a background response still running is not dropped by a
     /// count bound. The Messages thread store keeps a turn that long after it
-    /// was written, under every history backend.
+    /// was written, under every history backend but `none`.
     #[arg(long, default_value_t = 86_400, help_heading = "Backend")]
     history_memory_retention_secs: u64,
 
