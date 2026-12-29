@@ -128,14 +128,22 @@ fn bare_http_worker(app_context: &AppContext, url: &str, model: &str) -> Arc<dyn
             .connection_mode(ConnectionMode::Http)
             .build(),
     );
-    app_context.worker_registry.register(Arc::clone(&worker));
+    let registry = &app_context.worker_registry;
+    let id = registry.register_or_replace(Arc::clone(&worker));
+    assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &worker));
     worker
 }
 
 #[tokio::test]
 async fn issue_9777_strict_release_only_unloads_the_departed_workers_unserved_model() {
     let url = "http://strict:8000";
-    for successor in [None, Some("m"), Some("other")] {
+    for (before, after, keep) in [
+        (None, None, false),
+        (None, Some("m"), true),
+        (None, Some("other"), false),
+        // A different model makes the stale selection unserved, but it isn't ours to release.
+        (Some("other"), None, true),
+    ] {
         let app = app_context();
         let old = bare_http_worker(&app, url, "m");
         worker_tokenizer(&app, "m", "/tok/m").await;
@@ -151,16 +159,41 @@ async fn issue_9777_strict_release_only_unloads_the_departed_workers_unserved_mo
         );
         data.keep_only(vec![old]);
         let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let successor = before.map(|model| bare_http_worker(&app, url, model));
         RemoveFromWorkerRegistryStep
             .execute(&mut ctx)
             .await
             .unwrap();
-        if let Some(model) = successor {
+        if let Some(successor) = successor {
+            assert!(Arc::ptr_eq(
+                &app.worker_registry.get_by_url(url).unwrap(),
+                &successor
+            ));
+        }
+        if let Some(model) = after {
             bare_http_worker(&app, url, model);
         }
         ReleaseTokenizerStep.execute(&mut ctx).await.unwrap();
-        assert_eq!(app.tokenizer_registry.contains("m"), successor == Some("m"));
+        assert_eq!(
+            app.tokenizer_registry.contains("m"),
+            keep,
+            "before={before:?} after={after:?}"
+        );
     }
+}
+
+#[tokio::test]
+async fn issue_9777_legacy_release_checks_both_selected_and_removed_models() {
+    let app = app_context();
+    let url = "http://legacy:8000";
+    let selected = bare_http_worker(&app, url, "m");
+    worker_tokenizer(&app, "m", "/tok/m").await;
+    bare_http_worker(&app, url, "other");
+    worker_tokenizer(&app, "other", "/tok/other").await;
+
+    remove(&app, selected).await;
+    assert!(!app.tokenizer_registry.contains("m"));
+    assert!(!app.tokenizer_registry.contains("other"));
 }
 
 async fn settle() {
@@ -686,10 +719,12 @@ async fn a_registration_under_the_release_keeps_the_entry() {
     let first = worker(&app_context, "http://w1:8000", "m", "/tok/m");
     worker_tokenizer(&app_context, "m", "/tok/m").await;
     let id = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
-    remove_from_registries(&app_context, Arc::clone(&first)).await;
+    remove_from_registries(&app_context, first).await;
 
-    let candidates = ReleaseTokenizerStep::candidates(&app_context, &[&first]);
-    assert_eq!(candidates, vec![("m".to_string(), id.clone())]);
+    assert_eq!(
+        ReleaseTokenizerStep::candidate_id(&app_context, "m"),
+        Some(id.clone())
+    );
     worker(&app_context, "http://w2:8000", "m", "/tok/m");
     worker_tokenizer(&app_context, "m", "/tok/m").await;
 
@@ -800,10 +835,10 @@ async fn a_fresh_load_under_the_put_back_drops_the_removed_entry_config() {
             None,
         )),
     );
-    remove_from_registries(&app_context, Arc::clone(&first)).await;
+    remove_from_registries(&app_context, first).await;
     assert_eq!(
-        ReleaseTokenizerStep::candidates(&app_context, &[&first]),
-        vec![("m".to_string(), old.clone())]
+        ReleaseTokenizerStep::candidate_id(&app_context, "m"),
+        Some(old.clone())
     );
 
     let removed = app_context.tokenizer_registry.remove("m").unwrap();
@@ -944,9 +979,11 @@ async fn a_replacement_registered_between_the_look_and_the_release_stays() {
     let only = worker(&app_context, "http://w1:8000", "m", "/tok/m");
     worker_tokenizer(&app_context, "m", "/tok/m").await;
     let id = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
-    remove_from_registries(&app_context, Arc::clone(&only)).await;
-    let candidates = ReleaseTokenizerStep::candidates(&app_context, &[&only]);
-    assert_eq!(candidates, vec![("m".to_string(), id.clone())]);
+    remove_from_registries(&app_context, only).await;
+    assert_eq!(
+        ReleaseTokenizerStep::candidate_id(&app_context, "m"),
+        Some(id.clone())
+    );
 
     app_context
         .tokenizer_registry
@@ -968,9 +1005,11 @@ async fn a_release_under_a_put_backs_load_of_the_same_entry_takes_nothing() {
     let only = worker(&app_context, "http://w1:8000", "m", "/tok/m");
     worker_tokenizer(&app_context, "m", "/tok/m").await;
     let id = app_context.tokenizer_registry.get_by_name("m").unwrap().id;
-    remove_from_registries(&app_context, Arc::clone(&only)).await;
-    let candidates = ReleaseTokenizerStep::candidates(&app_context, &[&only]);
-    assert_eq!(candidates, vec![("m".to_string(), id.clone())]);
+    remove_from_registries(&app_context, only).await;
+    assert_eq!(
+        ReleaseTokenizerStep::candidate_id(&app_context, "m"),
+        Some(id.clone())
+    );
 
     // The loader runs before both writes, so it cannot pause between storing the entry by id
     // and publishing its name. See `test_remove_if_id_leaves_an_entry_not_yet_published`.

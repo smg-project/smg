@@ -7912,6 +7912,7 @@ dependencies = [
  "futures",
  "http",
  "kv-index",
+ "libc",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",

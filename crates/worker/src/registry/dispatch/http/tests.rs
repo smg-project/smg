@@ -1,4 +1,7 @@
-use std::{sync::Barrier, thread};
+use std::thread;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod latency;
 
 use super::{
     HttpDispatchGate,
@@ -121,18 +124,33 @@ fn http_dispatch_replacement_before_fence_cannot_prove_drain() {
 
 #[test]
 fn http_dispatch_concurrent_fence_cannot_miss_an_admitted_handoff() {
-    let gate = HttpDispatchGate::new(1);
-    let start = Barrier::new(2);
-    let (at_close, handoff) = thread::scope(|scope| {
+    // Keep successful reservations alive until the closer has observed every
+    // gate. A split check/increment can otherwise hide behind a later drop.
+    let gates: Vec<_> = (1..=512).map(HttpDispatchGate::new).collect();
+    let start = crate::test_support::TimedBarrier::new(2);
+    let (states, handoffs) = thread::scope(|scope| {
         let send = scope.spawn(|| {
-            start.wait();
-            gate.clone().try_reserve()
+            let mut handoffs = Vec::with_capacity(gates.len());
+            for gate in &gates {
+                start.wait();
+                handoffs.push(gate.clone().try_reserve());
+            }
+            handoffs
         });
-        start.wait();
-        gate.fence();
-        (gate.state(), send.join().unwrap())
+        let mut states = Vec::with_capacity(gates.len());
+        for (i, gate) in gates.iter().enumerate() {
+            start.wait();
+            if i % 2 == 0 {
+                thread::yield_now();
+            }
+            gate.fence();
+            states.push(gate.state());
+        }
+        (states, send.join().unwrap())
     });
-    assert_eq!(at_close, if handoff.is_some() { Pending } else { Drained });
-    drop(handoff);
-    assert_eq!(gate.state(), Drained);
+    for ((gate, at_close), handoff) in gates.iter().zip(states).zip(handoffs) {
+        assert_eq!(at_close, if handoff.is_some() { Pending } else { Drained });
+        drop(handoff);
+        assert_eq!(gate.state(), Drained);
+    }
 }

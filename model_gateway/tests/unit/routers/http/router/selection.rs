@@ -51,6 +51,55 @@ pub(super) fn gate<T>(selection: &HttpSelection<T>) -> &Arc<HttpDispatchGate> {
     selection.tracked_gate().expect("a tracked registration")
 }
 
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn issue_9777_warm_http_binding_and_reservation_allocate_no_bytes() {
+    use std::hint::black_box;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    fn check<T>(bind: impl Fn() -> HttpSelection<T>, open: bool) {
+        let once = || {
+            let selection = black_box(bind());
+            if open {
+                let handoff = selection.reserve().unwrap().unwrap();
+                let upload = handoff.fork_upload();
+                let edge = handoff.first_polled();
+                let relay = edge.fork();
+                drop(black_box((upload, edge, relay)));
+            } else {
+                assert!(selection.reserve().is_err());
+            }
+            drop(selection);
+        };
+        once();
+        let bytes = bytes_allocated_during(|| {
+            for _ in 0..256 {
+                once();
+            }
+        });
+        assert_eq!(bytes, 0, "open={open}");
+    }
+
+    assert!(bytes_allocated_during(|| drop(black_box(vec![1_u8; 256]))) > 0);
+    let router = round_robin(vec![ready("http://a:8000"), ready("http://b:8000")], false);
+    let registry = &router.worker_registry;
+    let model = registry.get_routing_snapshot("m");
+    let fleet = registry.global_generation();
+    let worker = &fleet.pool(RoutingPool::HttpRegular)[0];
+    let placed = || bind_placement(&model, placement::Placed::from(Arc::clone(worker))).unwrap();
+    let first = || regular_at(&fleet, 0).unwrap();
+    check(placed, true);
+    check(first, true);
+    registry.remove_by_url(worker.url()).unwrap();
+    check(placed, false);
+    check(first, false);
+}
+
 #[test]
 fn issue_9777_selection_binds_the_filtered_winner_in_the_original_pool() {
     for engine in [false, true] {

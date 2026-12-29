@@ -222,6 +222,30 @@ fn http_dispatch_strict_fence_upgrades_a_pause_without_another_event() {
 
 #[cfg(feature = "workflow")]
 #[test]
+fn http_dispatch_an_old_target_cannot_fence_or_remove_a_new_revision_of_the_same_id() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let url = "http://replaced:8000";
+    let id = registry.register(ready_worker(url, "m")).unwrap();
+    let old = registry.observe_http_drain(&id).unwrap();
+    let next = ready_worker(url, "m");
+    assert!(registry.replace(&id, next.clone()));
+    let current = registry.observe_http_drain(&id).unwrap();
+    assert_ne!(
+        old.target().registration_revision(),
+        current.target().registration_revision()
+    );
+    assert!(registry.current_http_registration(old.target()).is_none());
+    assert!(registry.fence_http_registration(old.target()).is_none());
+    assert!(registry.remove_http_registration(old.target()).is_none());
+    assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &next));
+    let model = registry.generation("m");
+    let gate = crate::test_support::tracked_http_gate(&model, &next);
+    assert!(Arc::ptr_eq(gate, current.gate()));
+    assert!(gate.clone().try_reserve().is_some());
+}
+
+#[cfg(feature = "workflow")]
+#[test]
 fn http_dispatch_metadata_rebuild_cannot_inherit_a_strict_fence_even_before_handoff() {
     let registry = WorkerRegistry::<RoutingSnapshot>::new();
     let url = "http://carried:8000";

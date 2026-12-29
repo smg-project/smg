@@ -19,6 +19,48 @@ use crate::{
     },
 };
 
+#[tokio::test(start_paused = true)]
+async fn issue_9777_registration_reserves_exactly_five_seconds_for_commit() {
+    use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
+
+    use super::{worker_at, RegisterWorkersStep};
+    use crate::workflow::create_worker_workflow_data;
+
+    let url = "http://commit:8080";
+    let cutoff = Duration::from_secs(5);
+    for wait in [cutoff - Duration::from_nanos(1), cutoff] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut data = create_worker_workflow_data(
+            WorkerSpec::new(url),
+            WorkerRegistrationMode::CreateOnly,
+            app_context_for_tests(RouterConfig::default(), registry.clone()),
+            WorkerJobAsker::Api,
+        );
+        let worker = worker_at(url, "m");
+        data.actual_workers = Some(vec![worker.clone()]);
+        data.host_notes.registration_deadline = Some(Instant::now() + Duration::from_secs(10));
+        let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let cleanup = registry.claim_url_cleanup(url).unwrap();
+        let mut commit = RegisterWorkersStep.execute(&mut context);
+        assert!(futures::poll!(&mut commit).is_pending());
+
+        // Make the claim ready before timeout_at polls again, even at the cutoff.
+        time::advance(wait).await;
+        drop(cleanup);
+        let result = commit.await;
+        if wait < cutoff {
+            result.unwrap();
+            assert!(Arc::ptr_eq(&registry.get_by_url(url).unwrap(), &worker));
+        } else {
+            assert!(
+                matches!(result, Err(wfaas::WorkflowError::StepFailed { message, .. })
+                if message.contains("same-URL cache cleanup"))
+            );
+            assert!(registry.get_id_by_url_or_reservation(url).is_none());
+        }
+    }
+}
+
 async fn register_during_cleanup(startup_secs: u64, release_after: Option<Duration>) {
     let url = serve_json_routes(vec![
         ("/health", StatusCode::OK, serde_json::json!({})),

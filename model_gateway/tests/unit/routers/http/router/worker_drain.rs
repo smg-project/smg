@@ -13,7 +13,7 @@ use crate::{
     middleware::request_id::OWN_REQUEST_ID,
     observability::logging::test_support::test_subscriber,
     routers::common::{
-        placement::tests::{hearing_session_engine, on_first_issue},
+        placement::tests::{hearing_session_engine, on_issue},
         test_support::fast_retry_config,
     },
     tenant::TenantKey,
@@ -191,13 +191,13 @@ async fn issue_9777_drain_fences_preselected_buffered_http_dispatch() {
     assert_no_stale_dispatch(false).await;
 }
 
-async fn observe_pick<T>(
-    action: impl FnOnce() + Send + 'static,
+async fn observe_picks<T>(
+    action: impl FnMut() + Send + 'static,
     work: impl Future<Output = T>,
 ) -> (T, Vec<String>, usize) {
     let sent = SentEvents::default();
     let _subscriber = test_subscriber(sent.clone());
-    let work = on_first_issue(action, work);
+    let work = on_issue(action, work);
     let (result, mut rows) =
         tokio::time::timeout(Duration::from_secs(10), holds::with_rows("smg_", work))
             .await
@@ -207,7 +207,7 @@ async fn observe_pick<T>(
     (result, rows, sent.0.load(Ordering::SeqCst))
 }
 
-fn assert_terminal_fence(response: &Response, rows: &[String], endpoint: &str) {
+fn assert_terminal_fence(response: &Response, rows: &[String], endpoint: &str, retried: bool) {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(!is_retryable_response(response));
     assert_eq!(
@@ -219,13 +219,17 @@ fn assert_terminal_fence(response: &Response, rows: &[String], endpoint: &str) {
         .headers()
         .contains_key(&header_utils::HEADER_ROUTED_WORKER_ID));
     assert_one(rows, ROUTER_ERRORS, endpoint);
+    if retried {
+        assert_one(rows, RETRIES, endpoint);
+    } else {
+        assert!(holds::rows_of(rows, RETRIES).is_empty());
+    }
     for family in [
         WORKER_REQUESTS,
         BREAKER,
         WORKER_ERRORS,
         UPSTREAM,
         DURATIONS,
-        RETRIES,
         EXHAUSTED,
         RESENDS,
     ] {
@@ -301,6 +305,37 @@ async fn issue_9777_cancel_fences_a_queued_regular_before_first_poll() {
     .expect("both fan-outs finish");
 }
 
+fn fence_first(
+    registry: Arc<WorkerRegistry>,
+    url: String,
+    alternate: Option<BasicWorker>,
+) -> impl FnMut() {
+    let mut first = Some((url, alternate));
+    move || {
+        if let Some((url, alternate)) = first.take() {
+            rejoin(&registry, &url);
+            if let Some(other) = alternate {
+                registry.register(Arc::new(other)).unwrap();
+            }
+        }
+    }
+}
+
+fn raw_request(polls: &Arc<AtomicUsize>) -> Request {
+    let seen = Arc::clone(polls);
+    let mut req = tests::streamed_request(&[b"{}"]).map(|_| {
+        Body::from_stream(stream::once(async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, Infallible>(Bytes::from_static(b"{}"))
+        }))
+    });
+    req.headers_mut()
+        .insert(&OWN_REQUEST_ID, HeaderValue::from_static("req-raw"));
+    req.extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
+    req
+}
+
 #[tokio::test]
 async fn issue_9777_raw_route_reselects_before_reading_the_upload_or_refuses_it_unread() {
     for alternate in [false, true] {
@@ -316,27 +351,13 @@ async fn issue_9777_raw_route_reselects_before_reading_the_upload_or_refuses_it_
         let registry = Arc::clone(&router.worker_registry);
         let worker = registry.get_by_url(&url).unwrap();
         let polls = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&polls);
-        let mut req = tests::streamed_request(&[b"{}"]).map(|_| {
-            Body::from_stream(stream::once(async move {
-                seen.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, Infallible>(Bytes::from_static(b"{}"))
-            }))
-        });
-        req.headers_mut()
-            .insert(&OWN_REQUEST_ID, HeaderValue::from_static("req-raw"));
-        req.extensions_mut()
-            .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
-        let (response, rows, sent) = observe_pick(
-            move || {
-                rejoin(&registry, &url);
-                if alternate {
-                    registry
-                        .register(Arc::new(holds::worker_of(&other, "m")))
-                        .unwrap();
-                }
-            },
-            router.route_streaming_request(req, "/generate", false),
+        let (response, rows, sent) = observe_picks(
+            fence_first(
+                registry,
+                url,
+                alternate.then(|| holds::worker_of(&other, "m")),
+            ),
+            router.route_streaming_request(raw_request(&polls), "/generate", false),
         )
         .await;
         let response =
@@ -345,7 +366,7 @@ async fn issue_9777_raw_route_reselects_before_reading_the_upload_or_refuses_it_
             assert_eq!(response.status(), StatusCode::OK, "{heard:?}, {rows:?}");
             assert!(holds::rows_of(&rows, RETRIES).is_empty());
         } else {
-            assert_terminal_fence(&response, &rows, "generate");
+            assert_terminal_fence(&response, &rows, "generate", false);
             assert_eq!(*heard.lock().unwrap(), ["issued", "released Abandoned"]);
         }
         assert_eq!(polls.load(Ordering::SeqCst), usize::from(alternate));
@@ -356,9 +377,28 @@ async fn issue_9777_raw_route_reselects_before_reading_the_upload_or_refuses_it_
     }
 }
 
+const CLIP: &[u8] = b"RIFF-clip";
+
+async fn transcribe(router: &Router) -> Response {
+    let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let mut headers = HeaderMap::new();
+    headers.insert(&OWN_REQUEST_ID, HeaderValue::from_static("req-audio"));
+    let body = TranscriptionRequest {
+        model: "m".into(),
+        ..Default::default()
+    };
+    let audio = AudioFile {
+        bytes: Bytes::from_static(CLIP),
+        file_name: "clip.wav".into(),
+        content_type: Some("audio/wav".into()),
+    };
+    router
+        .route_audio_transcriptions(Some(&headers), &caller, &body, audio, "m")
+        .await
+}
+
 #[tokio::test]
 async fn issue_9777_multipart_fence_only_counts_a_terminal_router_error_or_the_real_retry() {
-    const CLIP: &[u8] = b"RIFF-clip";
     let budget = CLIP.len() as u64;
     // Last attempt, over-budget one-shot, and a move to B (including an identical wire 503).
     for (tries, limit, retry) in [
@@ -386,28 +426,8 @@ async fn issue_9777_multipart_fence_only_counts_a_terminal_router_error_or_the_r
             None => None,
         };
         let replacement = next.as_ref().map(|(url, _)| holds::worker_of(url, "m"));
-        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-        let mut headers = HeaderMap::new();
-        headers.insert(&OWN_REQUEST_ID, HeaderValue::from_static("req-audio"));
-        let body = TranscriptionRequest {
-            model: "m".into(),
-            ..Default::default()
-        };
-        let audio = AudioFile {
-            bytes: Bytes::from_static(CLIP),
-            file_name: "clip.wav".into(),
-            content_type: Some("audio/wav".into()),
-        };
-        let (answer, rows, sent) = observe_pick(
-            move || {
-                rejoin(&registry, &a);
-                if let Some(b) = replacement {
-                    registry.register(Arc::new(b)).unwrap();
-                }
-            },
-            router.route_audio_transcriptions(Some(&headers), &caller, &body, audio, "m"),
-        )
-        .await;
+        let (answer, rows, sent) =
+            observe_picks(fence_first(registry, a, replacement), transcribe(&router)).await;
         assert_eq!(arrivals.load(Ordering::SeqCst), 0);
         assert_eq!(worker.load(), 0);
         assert_eq!(sent, usize::from(retry.is_some()), "{heard:?}, {rows:?}");
@@ -417,7 +437,7 @@ async fn issue_9777_multipart_fence_only_counts_a_terminal_router_error_or_the_r
                 ["issued", "released Abandoned"],
                 "{rows:?}"
             );
-            assert_terminal_fence(&answer, &rows, "transcriptions");
+            assert_terminal_fence(&answer, &rows, "transcriptions", false);
             continue;
         };
         let status = retry.unwrap();

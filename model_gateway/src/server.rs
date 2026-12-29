@@ -4197,7 +4197,7 @@ mod tests {
         // A port read as free is held by nobody until the start binds it, so another case may take
         // it: a failed start is retried on another port.
         let mut tries = 0;
-        let (port, _probes) = loop {
+        let (port, _probes, app) = loop {
             let free = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
             let port = free.local_addr().expect("the port's address").port();
             drop(free);
@@ -4214,7 +4214,7 @@ mod tests {
                 .await
                 .expect("the gateway starts");
             match start_observability(&config, &app, Some(recorder.handle())).await {
-                Ok(probes) => break (port, probes),
+                Ok(probes) => break (port, probes, app),
                 Err(error) => {
                     tries += 1;
                     assert!(tries < 8, "the metrics endpoint starts: {error}");
@@ -4222,10 +4222,33 @@ mod tests {
             }
         };
 
+        // Issue after startup to distinguish the live gateway store from an empty one.
+        let worker_url = "http://receipt:8000";
+        let id = app
+            .worker_registry
+            .register(smg_worker::test_support::ready_worker(worker_url, "m"))
+            .unwrap();
+        let (queue, _receiver) = smg_worker::jobs::queue::testing::QueueTest::recording(&app);
+        smg_worker::jobs::queue::testing::QueueTest::hold_url_for_tests(
+            &queue,
+            worker_url,
+            "UpdateWorker",
+        );
+        app.worker_job_queue.set(queue).unwrap();
+        app.worker_service
+            .delete_worker_with_drain(id.as_str())
+            .await
+            .unwrap();
+
         let url = format!("http://127.0.0.1:{port}/metrics");
         let scrape = http_client().get(url).send().await.expect("a scrape");
         let body = scrape.text().await.expect("the scrape's text");
         assert_eq!(shadow_kinds(&body), [Some(0); 4], "{body}");
+        assert!(
+            body.lines()
+                .any(|line| line == "smg_worker_drain_receipts 1"),
+            "{body}"
+        );
     }
 
     /// A gRPC worker imported from a mesh peer runs no registration workflow

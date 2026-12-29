@@ -7,7 +7,7 @@ use std::{
     panic::panic_any,
     sync::{
         atomic::{AtomicU8, AtomicUsize, Ordering},
-        Arc, Weak,
+        Arc, Condvar, Mutex as StdMutex, Weak,
     },
     time::Duration,
 };
@@ -42,6 +42,58 @@ use crate::{
 
 mod scripted_engine;
 pub use scripted_engine::{Script, ScriptedEngine};
+
+/// A reusable rendezvous for scoped benchmark threads. An absent participant
+/// breaks the round instead of stranding the remaining threads at scope exit.
+/// Use the standard lock so synchronization doesn't warm parking_lot probes.
+pub struct TimedBarrier {
+    parties: usize,
+    state: StdMutex<(usize, usize)>,
+    wake: Condvar,
+}
+
+impl TimedBarrier {
+    pub fn new(parties: usize) -> Self {
+        assert!(parties > 0);
+        Self {
+            parties,
+            state: StdMutex::new((0, 0)),
+            wake: Condvar::new(),
+        }
+    }
+
+    pub fn wait(&self) {
+        self.wait_for(Duration::from_secs(10));
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a broken benchmark round must fail every participant"
+    )]
+    fn wait_for(&self, limit: Duration) {
+        let mut state = self.state.lock().expect("broken benchmark barrier");
+        let (generation, arrived) = *state;
+        if arrived + 1 == self.parties {
+            *state = (generation + 1, 0);
+            self.wake.notify_all();
+            return;
+        }
+        state.1 += 1;
+        let (state, _) = self
+            .wake
+            .wait_timeout_while(state, limit, |s| s.0 == generation)
+            .expect("broken benchmark barrier");
+        // Panic with the lock held so late arrivals cannot complete a failed round.
+        assert_ne!(state.0, generation, "missing benchmark participant");
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "missing benchmark participant")]
+fn timed_barrier_bounds_a_missing_reader() {
+    TimedBarrier::new(2).wait_for(Duration::ZERO);
+}
 
 #[derive(Debug)]
 pub struct Members(Arc<[Arc<dyn Worker>]>);

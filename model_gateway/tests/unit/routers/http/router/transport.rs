@@ -200,20 +200,19 @@ fn form() -> Form {
 }
 
 fn assert_form(request: &Received) {
-    let boundary = request
-        .header("content-type")
-        .unwrap()
+    assert_form_body(
+        request.header("content-type").unwrap(),
+        request.header("content-length").unwrap(),
+        &request.body,
+    );
+}
+
+fn assert_form_body(content_type: &str, length: &str, bytes: &[u8]) {
+    let boundary = content_type
         .strip_prefix("multipart/form-data; boundary=")
         .unwrap();
-    let body = std::str::from_utf8(&request.body).unwrap();
-    assert_eq!(
-        request
-            .header("content-length")
-            .unwrap()
-            .parse::<usize>()
-            .unwrap(),
-        body.len()
-    );
+    let body = std::str::from_utf8(bytes).unwrap();
+    assert_eq!(length.parse::<usize>().unwrap(), body.len());
     assert!(body.starts_with(&format!("--{boundary}\r\n")));
     assert!(body.contains("name=\"file\"; filename=\"clip.wav\""));
     assert!(body.contains(&format!("\r\n\r\nRIFF-clip\r\n--{boundary}\r\n")));
@@ -1083,6 +1082,7 @@ async fn issue_9777_transport_large_bytes_released_before_headers() {
     not(target_env = "musl")
 ))]
 #[test]
+#[expect(clippy::print_stderr, reason = "report ownership metadata cost")]
 fn issue_9777_transport_chunk_ownership_cost_is_independent_of_payload_size() {
     use std::hint::black_box;
 
@@ -1115,8 +1115,75 @@ fn issue_9777_transport_chunk_ownership_cost_is_independent_of_payload_size() {
     };
     assert_eq!(measure(0, 64), 0);
     let one = measure(1, 1);
-    assert_eq!(measure(16 * 1024, 64), 64 * one);
+    let many = measure(16 * 1024, 64);
+    assert_eq!(many, 64 * one);
     assert_eq!(measure(1024 * 1024, 1), one);
+    eprintln!("Upload owner bytes: typed={small} one_chunk={one} 64_chunks={many}");
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "report transport attachment costs by body shape"
+)]
+fn issue_9777_transport_attachment_bytes_at_the_replay_threshold() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let client = client();
+    let (_router, _, gate) = selected(LOCAL);
+    for tracked in [false, true] {
+        let reserve = || tracked.then(|| Arc::clone(&gate).try_reserve().unwrap());
+        let mut multipart =
+            Reserved::build(client.post(LOCAL).multipart(form()), reserve()).unwrap();
+        let opaque = bytes_allocated_during(|| attach_opaque(&mut multipart));
+        drop(multipart);
+        let typed = SIZES.map(|len| {
+            let mut request =
+                Reserved::build(client.post(LOCAL).header(CONTENT_LENGTH, len), reserve()).unwrap();
+            let bytes = vec![42; len];
+            let mut replay = None;
+            let allocated = bytes_allocated_during(|| replay = request.attach_typed(bytes));
+            assert_eq!(replay.is_some(), len < STREAM_UPSTREAM_BODY_OVER);
+            drop((request, replay));
+            allocated
+        });
+        eprintln!("Attachment bytes: tracked={tracked} multipart={opaque} sizes={SIZES:?} typed={typed:?}");
+    }
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "distinguish discarded-head cost from construction"
+)]
+fn issue_9777_transport_discarded_head_releases_its_owner() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let discard = |tracked: bool| {
+        let (router, _, gate) = selected(LOCAL);
+        let bytes = Bytes::from_static(b"unread response");
+        let head = RegularUpstream {
+            response: reqwest::Response::from(http::Response::new(bytes)),
+            drain: tracked.then(|| Arc::clone(&gate).try_reserve().unwrap().first_polled()),
+        };
+        router.worker_registry.remove_by_url(LOCAL).unwrap();
+        assert_eq!(gate.state(), if tracked { Stopped } else { Drained });
+        let allocated = bytes_allocated_during(|| drop(head));
+        assert_eq!(gate.state(), Drained);
+        allocated
+    };
+    let (control, tracked) = (discard(false), discard(true));
+    eprintln!("Discarded head bytes: control={control} tracked={tracked}");
 }
 
 #[cfg(all(

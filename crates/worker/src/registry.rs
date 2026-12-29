@@ -4237,6 +4237,20 @@ impl<G: Generation> WorkerRegistry<G> {
         self.global_routing_snapshot.load_full()
     }
 
+    /// Capacity left in the three ID-keyed maps after single-worker churn.
+    /// Only sample a quiescent, empty test registry.
+    #[cfg(feature = "test-util")]
+    pub fn idle_registration_capacities(&self) -> [usize; 3] {
+        assert!(self.workers.is_empty());
+        assert!(self.worker_origins.is_empty());
+        assert!(self.worker_mutation_locks.is_empty());
+        [
+            self.workers.capacity(),
+            self.worker_origins.capacity(),
+            self.worker_mutation_locks.capacity(),
+        ]
+    }
+
     /// How many fleet generations this registry has built.
     #[cfg(any(test, feature = "test-util"))]
     pub fn fleet_builds(&self) -> usize {

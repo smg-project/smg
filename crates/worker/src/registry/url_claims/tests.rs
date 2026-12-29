@@ -68,6 +68,28 @@ fn http_dispatch_cleanup_excludes_only_a_rejoin_at_the_claimed_url() {
     assert!(registry.claim_url_cleanup(url).is_none());
 }
 
+#[cfg(feature = "workflow")]
+#[test]
+fn http_dispatch_rank_retry_drops_its_provisional_id_before_waiting() {
+    use crate::{identity::builder::rank_url, test_support::connected_zmq_group};
+
+    let registry = Arc::new(Registry::new());
+    let group = connected_zmq_group("ipc:///tmp/decodes", 2);
+    let id = registry.register(group.clone()).unwrap();
+    let url = rank_url(group.url(), 1);
+    let claim = registry.claim_url_cleanup(&url).unwrap();
+    let ranks = while_blocked(
+        &registry,
+        move |registry| registry.expand_connected_zmq_ranks(&id, group.revision(), &group),
+        || {
+            assert!(registry.get_id_by_url_or_reservation(&url).is_none());
+            drop(claim);
+        },
+    )
+    .expect("the rank's provisional ID must not conflict with its own retry");
+    assert_eq!(registry.get_id_by_url(&url).as_ref(), Some(&ranks[1].0));
+}
+
 #[test]
 fn cleanup_waits_for_publication_then_spares_the_new_worker() {
     let registry = Arc::new(Registry::new());

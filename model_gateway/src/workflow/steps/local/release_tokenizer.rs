@@ -2,7 +2,6 @@ use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
 use llm_tokenizer::{registry::TokenizerEntry, LoadOutcome};
-use smg_worker::identity::basic::Worker;
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -33,38 +32,47 @@ impl StepExecutor<WorkerRemovalWorkflowData> for ReleaseTokenizerStep {
         if app_context.router_config.disable_tokenizer_autoload {
             return Ok(StepResult::Skip);
         }
+        // Exact removal narrows the selection to the one removed worker (or none).
         // Legacy removal can select one worker and remove its same-URL replacement.
-        // Exact removal may leave the selected worker untouched.
-        let selected = if context.data.config.exact_http_registration.is_some() {
-            &[][..]
-        } else {
-            context
-                .data
-                .actual_workers_to_remove
-                .as_deref()
-                .unwrap_or_default()
-        };
-        let removed: Vec<_> = selected
+        let selected = context
+            .data
+            .actual_workers_to_remove
+            .as_deref()
+            .unwrap_or_default();
+        let removed = context.data.removed_workers.as_slice();
+        let already_selected = selected
             .iter()
-            .chain(&context.data.removed_workers)
+            .zip(removed)
+            .take_while(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        // Keep registration order for failure cleanup, and snapshot IDs before any release.
+        let models: Vec<_> = selected
+            .iter()
+            .chain(&removed[already_selected..])
+            .flat_map(WorkerRegistry::policy_model_ids)
+            .collect();
+        let mut seen = HashSet::new();
+        let cleanup: Vec<_> = models
+            .iter()
+            .filter(|model| seen.insert(model.as_str()))
+            .map(|model| (model, Self::candidate_id(app_context, model)))
             .collect();
         let mut released = 0usize;
-        for (model_id, entry_id) in Self::candidates(app_context, &removed) {
-            if Self::release(app_context, &model_id, &entry_id) {
+        for (model_id, entry_id) in &cleanup {
+            if entry_id
+                .as_deref()
+                .is_some_and(|id| Self::release(app_context, model_id, id))
+            {
                 released += 1;
             }
         }
-        for model_id in removed
-            .iter()
-            .copied()
-            .flat_map(WorkerRegistry::policy_model_ids)
-        {
+        for (model_id, _) in cleanup {
             app_context
                 .tokenizer_load_failures
-                .clear_if_idle(&model_id, || {
+                .clear_if_idle(model_id, || {
                     !app_context
                         .worker_registry
-                        .contains_canonical_model(&model_id)
+                        .contains_canonical_model(model_id)
                 });
         }
         debug!(
@@ -81,32 +89,23 @@ impl StepExecutor<WorkerRemovalWorkflowData> for ReleaseTokenizerStep {
 }
 
 impl ReleaseTokenizerStep {
-    fn candidates(app_context: &AppContext, removed: &[&Arc<dyn Worker>]) -> Vec<(String, String)> {
-        let mut asked: HashSet<String> = HashSet::new();
-        let mut candidates = Vec::new();
-        let workers = &app_context.worker_registry;
-        let models = removed
-            .iter()
-            .copied()
-            .flat_map(WorkerRegistry::policy_model_ids);
-        for model_id in models {
-            if !asked.insert(model_id.clone()) || workers.contains_canonical_model(&model_id) {
-                continue;
-            }
-            let Some(entry) = app_context.tokenizer_registry.get_by_name(&model_id) else {
-                continue;
-            };
-            if !app_context.worker_loaded_tokenizers.contains(&entry.id) {
-                debug!(
-                    model = %model_id,
-                    tokenizer_id = %entry.id,
-                    "Tokenizer of a model no worker serves kept: no worker's registration loaded it"
-                );
-                continue;
-            }
-            candidates.push((model_id, entry.id));
+    fn candidate_id(app_context: &AppContext, model_id: &str) -> Option<String> {
+        if app_context
+            .worker_registry
+            .contains_canonical_model(model_id)
+        {
+            return None;
         }
-        candidates
+        let entry = app_context.tokenizer_registry.get_by_name(model_id)?;
+        if !app_context.worker_loaded_tokenizers.contains(&entry.id) {
+            debug!(
+                model = %model_id,
+                tokenizer_id = %entry.id,
+                "Tokenizer of a model no worker serves kept: no worker's registration loaded it"
+            );
+            return None;
+        }
+        Some(entry.id)
     }
 
     /// Return true only for a completed release. Matching the published name and ID spares

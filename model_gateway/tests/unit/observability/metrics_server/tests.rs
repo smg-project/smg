@@ -392,9 +392,16 @@ async fn issue_9777_drain_receipt_scrapes_belong_to_the_issuing_gateway() {
                 .iter()
                 .find_map(|line| line.strip_prefix(&format!("{name} ")))
                 .unwrap();
-            assert!(value.parse::<f64>().unwrap() >= 0.0);
+            match name {
+                "smg_worker_drain_receipts" => {
+                    assert_eq!(value.parse::<usize>().unwrap(), occupied)
+                }
+                "smg_worker_drain_oldest_pending_age_seconds" if occupied != 0 => {
+                    assert!(value.parse::<f64>().unwrap() >= 0.0);
+                }
+                _ => assert_eq!(value, "0", "{name}"),
+            }
         }
-        assert!(lines.contains(&format!("smg_worker_drain_receipts {occupied}").as_str()));
     }
     scrape(a, 0).await;
     let url = "http://receipt:8000";

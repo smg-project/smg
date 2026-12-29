@@ -554,7 +554,7 @@ async fn issue_9777_typed_fenced_booking_is_released_without_a_worker_verdict() 
 
         let (response, rows) = holds::with_rows("smg_", app.clone().oneshot(req)).await;
         let response = response.unwrap();
-        assert_terminal_fence(&response, &rows, metrics_labels::ENDPOINT_CHAT);
+        assert_terminal_fence(&response, &rows, metrics_labels::ENDPOINT_CHAT, false);
         assert_eq!(peer.arrivals.load(Ordering::SeqCst), 0);
         assert_eq!(worker.load(), 0);
         assert_eq!(*heard.lock().unwrap(), ["issued", "released Abandoned"]);
@@ -582,6 +582,77 @@ async fn issue_9777_typed_fenced_booking_is_released_without_a_worker_verdict() 
     })
     .await
     .expect("typed handback and fresh selection");
+}
+
+#[tokio::test]
+async fn issue_9777_last_attempt_stops_after_one_local_reselection() {
+    // Chat and retained audio spend one outer retry on A. On the last attempt
+    // (the only attempt for raw), fence both the pick and its local replacement.
+    for (route, endpoint, retried) in [
+        (CHAT, metrics_labels::ENDPOINT_CHAT, true),
+        (AUDIO, "transcriptions", true),
+        ("/generate", "generate", false),
+    ] {
+        let (mut url, first) = counting_worker(route, StatusCode::OK).await;
+        let mut router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024,
+            vec![holds::worker_of(&url, "m")],
+        );
+        router.retry_config = fast_retry_config(2);
+        if route == AUDIO {
+            router.max_buffered_request_bytes = CLIP.len() as u64;
+        }
+        let (policies, heard) = hearing_session_engine();
+        router.policy_registry = Arc::new(policies);
+        let router = Arc::new(router);
+        let registry = Arc::clone(&router.worker_registry);
+        let picks = 2 + usize::from(retried);
+        let mut arrivals = Vec::with_capacity(picks + 1);
+        arrivals.push(first);
+        let mut alternatives = Vec::with_capacity(picks);
+        for _ in 0..picks {
+            let (next, hits) = counting_worker(route, StatusCode::OK).await;
+            arrivals.push(hits);
+            alternatives.push(next);
+        }
+        // Leave a healthy, untried alternative even at the final refusal.
+        let mut alternatives = alternatives.into_iter();
+        let fence = move || {
+            let next = alternatives.next().expect("extra local pick");
+            rejoin(&registry, &url);
+            registry
+                .register(Arc::new(holds::worker_of(&next, "m")))
+                .unwrap();
+            url = next;
+        };
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (answer, rows, sent) = observe_picks(fence, async {
+            match route {
+                CHAT => edge(&router, &InFlightRequestTracker::new())
+                    .oneshot(request("m", false))
+                    .await
+                    .unwrap(),
+                AUDIO => transcribe(&router).await,
+                _ => router
+                    .route_streaming_request(raw_request(&polls), route, false)
+                    .await
+                    .unwrap_or_else(|_| panic!("unexpected buffering")),
+            }
+        })
+        .await;
+        assert_terminal_fence(&answer, &rows, endpoint, retried);
+        assert_refused(answer).await;
+        assert_eq!(
+            *heard.lock().unwrap(),
+            ["issued", "released Abandoned"].repeat(picks)
+        );
+        assert_eq!(sent, 0);
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        for hits in arrivals {
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "{route}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -911,6 +982,91 @@ async fn issue_9777_typed_buffered_edge_is_registration_local() {
             .await
             .unwrap_or_else(|_| panic!("buffered {end:?}"));
     }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::print_stderr,
+    reason = "report loopback teardown time, not a latency gate"
+)]
+async fn issue_9777_http_drain_disconnect_burst_spares_the_successor() {
+    const STREAMS: usize = 8;
+    timeout(LIMIT, async {
+        let mut a = Peer::listen("model-a").await;
+        let mut b = Peer::listen("model-b").await;
+        let mut router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1 << 20,
+            vec![a.worker(), b.worker()],
+        );
+        router.retry_config.max_retries = 1;
+        let router = Arc::new(router);
+        let tracker = InFlightRequestTracker::new();
+        let app = edge(&router, &tracker);
+        let other = b.open_sse(&app).await;
+        let old = a.gate(&router);
+        let mut streams = Vec::with_capacity(STREAMS);
+        for _ in 0..STREAMS {
+            streams.push(a.open_sse(&app).await);
+        }
+        let (mut slow, mut reader) = streams.pop().unwrap();
+        router.worker_registry.remove_by_url(&a.url).unwrap();
+        assert_eq!(old.state(), Stopped);
+        slow.send_data(Bytes::from_static(NEXT.as_bytes()), false)
+            .unwrap();
+
+        router
+            .worker_registry
+            .register(Arc::new(a.worker()))
+            .unwrap();
+        let fresh = a.gate(&router);
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        assert_ne!(old.registration_revision(), fresh.registration_revision());
+        let successor = a.open_sse(&app).await;
+        assert_eq!(tracker.len(), STREAMS + 2);
+
+        // No await between disconnects: all old readers except the slow one
+        // leave before the first relay can observe its closed receiver.
+        let (cancelled, bodies): (Vec<_>, Vec<_>) = streams.into_iter().unzip();
+        let start = Instant::now();
+        drop(bodies);
+        for mut upstream in cancelled {
+            assert_eq!(
+                poll_fn(|cx| upstream.poll_reset(cx)).await.unwrap(),
+                h2::Reason::CANCEL
+            );
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(tracker.len(), 3);
+        assert_eq!(old.state(), Stopped);
+        read_event(&mut reader, NEXT).await;
+        slow.send_data(Bytes::from_static(DONE.as_bytes()), true)
+            .unwrap();
+        assert_eq!(reader.collect().await.unwrap().to_bytes(), DONE);
+        while old.state() != Drained {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tracker.len(), 2);
+        for (mut upstream, mut body) in [other, successor] {
+            upstream
+                .send_data(Bytes::from_static(NEXT.as_bytes()), false)
+                .unwrap();
+            read_event(&mut body, NEXT).await;
+            upstream
+                .send_data(Bytes::from_static(DONE.as_bytes()), true)
+                .unwrap();
+            assert_eq!(body.collect().await.unwrap().to_bytes(), DONE);
+        }
+        assert_eq!(a.arrivals.load(Ordering::SeqCst), STREAMS + 1);
+        assert_eq!(b.arrivals.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.len(), 0);
+        eprintln!(
+            "HTTP/2 disconnect burst: {} resets in {elapsed:?}, {STREAMS} old streams",
+            STREAMS - 1
+        );
+    })
+    .await
+    .expect("old streams reset or finish while the successor and B stay live");
 }
 
 #[tokio::test]

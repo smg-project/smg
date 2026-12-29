@@ -4013,17 +4013,15 @@ fn a_session_key_over_a_prefill_pool_keeps_the_overload_veto() {
 pub(crate) type Heard = Arc<Mutex<Vec<String>>>;
 
 tokio::task_local! {
-    static FIRST_ISSUE: RefCell<Option<Box<dyn FnOnce() + Send>>>;
+    static ON_ISSUE: RefCell<Box<dyn FnMut() + Send>>;
 }
 
-/// Mutate the registry after the engine has picked a target, before the router gets it.
-pub(crate) async fn on_first_issue<T>(
-    action: impl FnOnce() + Send + 'static,
+/// Mutate the registry after each engine pick, before the router gets it.
+pub(crate) async fn on_issue<T>(
+    action: impl FnMut() + Send + 'static,
     work: impl Future<Output = T>,
 ) -> T {
-    FIRST_ISSUE
-        .scope(RefCell::new(Some(Box::new(action))), work)
-        .await
+    ON_ISSUE.scope(RefCell::new(Box::new(action)), work).await
 }
 
 #[derive(Debug)]
@@ -4053,9 +4051,7 @@ impl Lifecycle for Hears {
 
     fn on_decision_issued(&self, _: &Lease, _: &Decision) {
         self.note("issued".to_owned());
-        if let Ok(Some(action)) = FIRST_ISSUE.try_with(RefCell::take) {
-            action();
-        }
+        let _ = ON_ISSUE.try_with(|action| action.borrow_mut()());
     }
 
     fn on_dispatched(&self, _: &Lease, _: &Target, side: Side, _: u32) {

@@ -9,35 +9,53 @@ use counting_alloc::calls_of;
 use smg_worker::{
     connection::engine::NoConnector,
     http_dispatch::{HttpDispatch, HttpDrainState},
-    identity::builder::BasicWorkerBuilder,
-    registry::{RoutingSnapshot, WorkerRegistry},
+    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    registry::{RoutingPool, RoutingSnapshot, WorkerRegistry},
 };
 
 #[test]
 fn http_dispatch_admission_ownership_and_refusal_do_not_allocate() {
     let registry = WorkerRegistry::<RoutingSnapshot>::new();
-    let worker = BasicWorkerBuilder::<NoConnector>::new("http://dispatch:8000").build();
-    let id = registry.register(Arc::new(worker)).unwrap();
+    let worker: Arc<dyn Worker> =
+        Arc::new(BasicWorkerBuilder::<NoConnector>::new("http://dispatch:8000").build());
+    let id = registry.register(Arc::clone(&worker)).unwrap();
     let snapshot = registry.global_generation();
-    let HttpDispatch::Tracked(gate) = snapshot.http_dispatch_at(0).unwrap() else {
-        panic!("expected a tracked HTTP registration");
+    let pool = RoutingPool::HttpRegular;
+    let selected = || {
+        let position = snapshot
+            .pool_member_index(pool)
+            .unwrap()
+            .position_of(snapshot.pool(pool), black_box(&worker))
+            .unwrap();
+        let HttpDispatch::Tracked(gate) = snapshot.http_dispatch_at(position).cloned().unwrap()
+        else {
+            panic!("expected a tracked HTTP registration");
+        };
+        gate
     };
-    let selected = || Arc::clone(black_box(gate));
-    let streamed = || {
-        let handoff = selected().try_reserve().unwrap();
+    let check = |label: &str, operation: &dyn Fn()| {
+        operation(); // Warm the address index and this path before counting.
+        assert_eq!(calls_of(operation), 0, "{label}");
+    };
+    check("binding", &|| drop(black_box(selected())));
+    check("upload and both response owners", &|| {
+        let gate = selected();
+        let handoff = Arc::clone(&gate).try_reserve().unwrap();
         let upload = handoff.fork_upload();
         let downstream = handoff.first_polled();
         let upstream = downstream.fork();
-        drop((upload, downstream, upstream));
-    };
-    streamed();
-    assert_eq!(calls_of(streamed), 0, "upload and both response owners");
-    assert_eq!(
-        calls_of(|| drop(selected().try_reserve().unwrap())),
-        0,
-        "abandoned handoff"
-    );
+        drop(black_box((upload, downstream, upstream, gate)));
+    });
+    check("abandoned handoff", &|| {
+        let gate = selected();
+        let handoff = Arc::clone(&gate).try_reserve().unwrap();
+        drop(black_box((handoff, gate)));
+    });
     registry.remove(&id).unwrap();
-    assert_eq!(gate.state(), HttpDrainState::Drained);
-    assert_eq!(calls_of(|| assert!(selected().try_reserve().is_none())), 0);
+    assert_eq!(selected().state(), HttpDrainState::Drained);
+    check("closed registration", &|| {
+        let gate = selected();
+        assert!(Arc::clone(&gate).try_reserve().is_none());
+        drop(gate);
+    });
 }

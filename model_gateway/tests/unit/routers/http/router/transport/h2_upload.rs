@@ -86,28 +86,35 @@ enum End {
 async fn accept_post<T: std::fmt::Debug>(
     conn: &mut Connection<TcpStream, Bytes>,
     send: impl Future<Output = T>,
-    len: Option<usize>,
 ) -> (http::Request<RecvStream>, SendResponse<Bytes>) {
     let (request, reply) = tokio::select! {
         request = conn.accept() => request.unwrap().unwrap(),
         result = send => panic!("POST ended before headers: {result:?}"),
     };
     assert_eq!(request.method(), http::Method::POST);
+    (request, reply)
+}
+
+fn assert_length(request: &http::Request<RecvStream>, len: Option<usize>) {
     if let Some(len) = len {
         assert_eq!(request.headers()["content-length"], len.to_string());
     } else {
         assert!(!request.headers().contains_key("content-length"));
     }
-    (request, reply)
 }
 
 async fn first_byte(conn: &mut Connection<TcpStream, Bytes>, recv: &mut RecvStream) {
     // Hyper hands the frame to h2, but h2 cannot finish sending it.
     conn.set_initial_window_size(1).unwrap();
+    assert_eq!(blocked_byte(conn, recv).await, 42);
+}
+
+async fn blocked_byte(conn: &mut Connection<TcpStream, Bytes>, recv: &mut RecvStream) -> u8 {
     let first = drive(conn, recv.data()).await.unwrap().unwrap();
-    assert_eq!(first.as_ref(), &[42]);
+    assert_eq!(first.len(), 1);
     assert!(!recv.is_end_stream());
     assert!(poll!(pin!(recv.data())).is_pending());
+    first[0]
 }
 
 async fn finish(
@@ -178,12 +185,8 @@ async fn exchange(input: Input, end: End) {
         dispatch,
     );
     let mut send = Box::pin(execute_reserved(reserved, || {}));
-    let (request, mut reply) = accept_post(
-        &mut conn,
-        &mut send,
-        matches!(input, Input::Sized(_)).then_some(len),
-    )
-    .await;
+    let (request, mut reply) = accept_post(&mut conn, &mut send).await;
+    assert_length(&request, matches!(input, Input::Sized(_)).then_some(len));
     let mut recv = request.into_body();
     if let Some(producer) = &mut producer {
         drive(&mut conn, &mut producer.polled).await.unwrap();
@@ -272,7 +275,8 @@ async fn typed_exchange(len: usize, end: TypedEnd) {
         .unwrap();
     let starts = Cell::new(0);
     let mut send = Box::pin(post.send(vec![42; len], || starts.set(starts.get() + 1)));
-    let (request, mut reply) = accept_post(&mut conn, &mut send, Some(len)).await;
+    let (request, mut reply) = accept_post(&mut conn, &mut send).await;
+    assert_length(&request, Some(len));
     assert_eq!(request.uri().path(), "/generate");
     assert_eq!(request.headers()["content-type"], "application/json");
     assert_eq!(starts.get(), 1);
@@ -337,6 +341,112 @@ async fn issue_9777_transport_h2_typed_post_tracks_blocked_data() {
                 .await
                 .unwrap_or_else(|_| panic!("typed POST timed out: {len} B, {end:?}"));
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Post {
+    Streamed,
+    Form,
+    RebuiltForm,
+    RetriedInline,
+}
+
+async fn early_post(kind: Post) {
+    let (client, url, mut conn) = connected().await;
+    let router = router_with_client(&url, client);
+    let winner = typed_selection(&router);
+    let gate = gate(&winner);
+    let post = winner
+        .admit()
+        .unwrap()
+        .bind(&router, "/generate", None, None)
+        .unwrap();
+    let starts = Cell::new(0);
+    let start = || starts.set(starts.get() + 1);
+    let mut send = pin!(with_rows(RESENDS, async {
+        match kind {
+            Post::Streamed => {
+                post.send_streamed(
+                    Body::from("abc"),
+                    router.max_payload_size,
+                    Arc::new(StreamProgress::new()),
+                    CountAtSend::default(),
+                )
+                .await
+            }
+            Post::Form | Post::RebuiltForm => post.send_form(form(), start, || Some(form())).await,
+            Post::RetriedInline => post.send(b"abc".to_vec(), start).await,
+        }
+    }));
+    let multipart = matches!(kind, Post::Form | Post::RebuiltForm);
+    let retry = matches!(kind, Post::RebuiltForm | Post::RetriedInline);
+    let first = if multipart { b'-' } else { b'a' };
+    let (mut request, mut reply) = accept_post(&mut conn, &mut send).await;
+    conn.set_initial_window_size(1).unwrap();
+    if retry {
+        // Fail before headers, after DATA. The next stream inherits the one-byte
+        // window; reqwest retries are disabled, so only the gateway can rebuild.
+        assert_eq!(blocked_byte(&mut conn, request.body_mut()).await, first);
+        reply.send_reset(h2::Reason::INTERNAL_ERROR);
+        (request, reply) = accept_post(&mut conn, &mut send).await;
+    }
+    let byte = blocked_byte(&mut conn, request.body_mut()).await;
+    assert_eq!(byte, first);
+    assert_eq!(request.uri().path(), "/generate");
+    if !multipart {
+        assert_length(&request, matches!(kind, Post::RetriedInline).then_some(3));
+    }
+    router.worker_registry.remove_by_url(&url).unwrap();
+    assert_eq!(gate.state(), Stopped);
+    reply.send_response(http::Response::new(()), true).unwrap();
+    let (result, rows) = drive(&mut conn, send).await;
+    assert_resends(&rows, usize::from(retry));
+    let head = result.unwrap();
+    assert_eq!(head.response.status(), 200);
+    assert!(head.drain.is_some(), "{kind:?} needs its own admission");
+    drop(head);
+    assert_eq!(
+        gate.state(),
+        Stopped,
+        "{kind:?}: only blocked upload remains"
+    );
+
+    let (head, mut recv) = request.into_parts();
+    conn.set_initial_window_size(65_535).unwrap();
+    recv.flow_control().release_capacity(1).unwrap();
+    let mut body = vec![byte];
+    while let Some(frame) = drive(&mut conn, recv.data()).await {
+        let bytes = frame.unwrap();
+        body.extend_from_slice(&bytes);
+        recv.flow_control().release_capacity(bytes.len()).unwrap();
+    }
+    if multipart {
+        assert_form_body(
+            head.headers[CONTENT_TYPE].to_str().unwrap(),
+            head.headers[CONTENT_LENGTH].to_str().unwrap(),
+            &body,
+        );
+    } else {
+        assert_eq!(body, b"abc");
+    }
+    assert_eq!(gate.state(), Drained, "{kind:?} finished");
+    if !matches!(kind, Post::Streamed) {
+        assert_eq!(starts.get(), 1);
+    }
+}
+
+#[tokio::test]
+async fn issue_9777_transport_h2_early_head_leaves_only_the_bound_post_upload() {
+    for kind in [
+        Post::Streamed,
+        Post::Form,
+        Post::RebuiltForm,
+        Post::RetriedInline,
+    ] {
+        timeout(LIMIT, early_post(kind))
+            .await
+            .unwrap_or_else(|_| panic!("early response timed out: {kind:?}"));
     }
 }
 

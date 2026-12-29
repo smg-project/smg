@@ -100,6 +100,14 @@ fn http_dispatch_mixed_pool_edits_preserve_positions_and_share_unchanged_columns
     );
     registry.register(grpc).unwrap();
     let ext_id = registry.register(external.clone()).unwrap();
+    // Removing from an all-exempt column must update its count even when the
+    // model still contains non-HTTP members.
+    let other_external = BasicWorkerBuilder::new("http://external:2")
+        .runtime_type(RuntimeType::External)
+        .model(ModelCard::new("m"))
+        .build();
+    let other_id = registry.register(Arc::new(other_external)).unwrap();
+    registry.remove(&other_id).unwrap();
     let exempt = registry.generation("m");
     assert!(matches!(
         exempt.http_dispatch,
@@ -119,17 +127,37 @@ fn http_dispatch_mixed_pool_edits_preserve_positions_and_share_unchanged_columns
     let id_a = registry.register(a.clone()).unwrap();
     let id_b = registry.register(b.clone()).unwrap();
     let before = registry.generation("m");
-    let gate_b = tracked_http_gate(&before, &b);
+    // The model appends in registration order; the fleet iterates a map.
+    // Check the first tracked slot, not just the unaffected last one.
+    let a_registration = registry.observe_http_drain(&id_a).unwrap();
+    let b_registration = registry.observe_http_drain(&id_b).unwrap();
+    for published in [&before, &registry.global_generation()] {
+        let pool = RoutingPool::HttpRegular;
+        let at = published
+            .pool_member_index(pool)
+            .unwrap()
+            .position_of(published.pool(pool), &external)
+            .unwrap();
+        assert!(matches!(
+            published.http_dispatch_at(at),
+            Ok(HttpDispatch::Exempt)
+        ));
+        assert!(Arc::ptr_eq(
+            tracked_http_gate(published, &a),
+            a_registration.gate()
+        ));
+        assert!(Arc::ptr_eq(
+            tracked_http_gate(published, &b),
+            b_registration.gate()
+        ));
+    }
+    let gate_b = b_registration.gate();
     let slots = |snapshot: &RoutingSnapshot| match &snapshot.http_dispatch {
         Some(HttpDispatchColumn::Slots(slots)) => Arc::as_ptr(slots),
         _ => panic!("expected a slot array"),
     };
     registry.publish_again();
     assert_eq!(slots(&before), slots(&registry.generation("m")));
-    assert!(Arc::ptr_eq(
-        gate_b,
-        tracked_http_gate(&registry.global_generation(), &b)
-    ));
     registry.batch_membership_atomic(2, || {
         registry.remove(&id_a).unwrap();
         assert!(registry.replace(&ext_id, external.clone()));

@@ -157,6 +157,45 @@ async fn issue_9777_proxy_reselects_after_pause_or_unpublished_replacement() {
     }
 }
 
+#[test]
+fn issue_9777_unpublished_replacement_waits_at_most_250ms() {
+    // The atomic batch cannot cross an await. Drive its reader on a paused clock
+    // inside the synchronous callback, with publication held until it returns.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024,
+        vec![plain_worker("http://a:8000")],
+    );
+    let registry = &router.worker_registry;
+    let selected = router.select_first_worker(None).unwrap();
+    let worker = selected.target();
+    let id = registry.get_id_by_url(worker.url()).unwrap();
+    let reselect = || selected.can_reselect(registry, UNKNOWN_MODEL_ID, None, worker);
+    let mut waiting = std::pin::pin!(reselect());
+    registry.batch_membership_atomic(2, || {
+        assert!(registry.replace(&id, Arc::new(plain_worker(worker.url()))));
+        assert!(selected.reserve().is_err());
+        runtime.block_on(async {
+            let start = tokio::time::Instant::now();
+            assert!(!timeout(Duration::from_secs(1), reselect()).await.unwrap());
+            assert_eq!(start.elapsed(), Duration::from_millis(250));
+            assert!(poll!(&mut waiting).is_pending());
+        });
+    });
+    // Publication wakes the second waiter without another deadline passing.
+    runtime.block_on(async {
+        let start = tokio::time::Instant::now();
+        assert!(waiting.await);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    });
+}
+
 #[tokio::test]
 async fn issue_9777_published_alternative_never_waits_for_a_batched_replacement() {
     use futures_util::FutureExt;
