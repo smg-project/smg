@@ -6,13 +6,11 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     future::Future,
-    num::NonZero,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
     },
     task::Poll,
-    thread::available_parallelism,
     time::{Duration, SystemTime},
 };
 
@@ -25,7 +23,7 @@ use axum::{
     Router,
 };
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{stream, StreamExt};
+use futures::{stream, StreamExt, TryStreamExt};
 use memchr::memmem;
 use openai_protocol::UNKNOWN_MODEL_ID;
 use serde::{Deserialize, Deserializer};
@@ -36,7 +34,6 @@ use serde_json::{
 use smg_external_router::sse::{blank_lines, find_frame_boundary_from, parse_block};
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
-    sync::Semaphore,
     task::block_in_place,
     time::{timeout_at, Instant},
 };
@@ -96,18 +93,14 @@ struct Vertex {
     app: Router,
     workers: Arc<WorkerRegistry>,
     max_payload_size: usize,
-    /// How many more long requests can be set apart, one for each thread of the host.
-    apart: Arc<Semaphore>,
 }
 
 /// Puts the method in front of `app`, the HTTP app with its layers.
 pub(super) fn mount(app: Router, workers: Arc<WorkerRegistry>, max_payload_size: usize) -> Router {
-    let threads = available_parallelism().map_or(8, NonZero::get);
     let vertex = Vertex {
         app: app.clone(),
         workers,
         max_payload_size,
-        apart: Arc::new(Semaphore::new(threads)),
     };
     app.route(SERVICE, post(serve).with_state(vertex))
 }
@@ -246,18 +239,10 @@ impl Vertex {
             if json.len() < LONG_JSON {
                 return Ok(self.with_only_model(json));
             }
-            // With no place left it runs on, so that no call waits here with its upload complete. The
-            // runtime's threads then bound the copies in memory.
-            let place = self.apart.try_acquire();
-            let work = || self.with_only_model(json);
-            Ok(if place.is_ok() {
-                set_apart(work)
-            } else {
-                work()
-            })
+            Ok(set_apart(|| self.with_only_model(json)))
         };
         let mut read = Some(Box::pin(read));
-        Body::from_stream(stream::poll_fn(move |cx| {
+        let pieces = stream::poll_fn(move |cx| {
             let Some(reading) = &mut read else {
                 return Poll::Ready(None);
             };
@@ -271,17 +256,19 @@ impl Vertex {
                 }
                 // An empty chunk tells the route's stall timer that the upload goes on.
                 Poll::Pending if moved.swap(false, Ordering::Relaxed) => {
-                    Poll::Ready(Some(Ok(Bytes::new())))
+                    Poll::Ready(Some(Ok(vec![Bytes::new()])))
                 }
                 Poll::Pending => Poll::Pending,
             }
-        }))
+        });
+        let pieces = pieces.map_ok(|pieces| stream::iter(pieces.into_iter().map(Ok::<_, Status>)));
+        Body::from_stream(pieces.try_flatten())
     }
 
     /// Names the gateway's only model in a request that names none: on a Vertex AI endpoint, the
     /// endpoint is the model. The parser needs the name to choose the vendor's rules. Every other
-    /// byte stays, for the route to judge.
-    fn with_only_model(&self, json: Bytes) -> Bytes {
+    /// byte stays, for the route to judge, which joins these pieces as it joins those of any body.
+    fn with_only_model(&self, mut json: Bytes) -> Vec<Bytes> {
         /// Tells a `null` from a field that is not there.
         fn stated<'de, D: Deserializer<'de>>(value: D) -> Result<Option<&'de RawValue>, D::Error> {
             Deserialize::deserialize(value).map(Some)
@@ -314,18 +301,22 @@ impl Vertex {
             Some(match stated {
                 Some(blank) => {
                     let at = blank.as_ptr().addr() - json.as_ptr().addr();
-                    let rest = &json[at + blank.len()..];
-                    [&json[..at], only.as_bytes(), rest].concat()
+                    (at..at + blank.len(), only)
                 }
                 None => {
-                    let (open, rest) = json.split_at(memchr::memchr(b'{', &json)? + 1);
-                    let empty = rest.trim_ascii_start().starts_with(b"}");
-                    let comma: &[u8] = if empty { b"" } else { b"," };
-                    [open, b"\"model\":", only.as_bytes(), comma, rest].concat()
+                    let at = memchr::memchr(b'{', &json)? + 1;
+                    let empty = json[at..].trim_ascii_start().starts_with(b"}");
+                    let comma = if empty { "" } else { "," };
+                    (at..at, format!("\"model\":{only}{comma}"))
                 }
             })
         };
-        named().map_or_else(|| json.clone(), Bytes::from)
+        let Some((at, name)) = named() else {
+            return vec![json];
+        };
+        let rest = json.split_off(at.end);
+        json.truncate(at.start);
+        vec![json, Bytes::from(name), rest]
     }
 }
 

@@ -8,7 +8,6 @@ use std::{
 
 use axum::Json;
 use chrono::{DateTime, Utc};
-use futures::FutureExt;
 use http::{uri::PathAndQuery, HeaderName};
 use openai_protocol::model_card::ModelCard;
 use prost::Message;
@@ -718,27 +717,6 @@ fn other_tasks_run_while_a_long_request_is_read() {
         })
     }));
     assert_eq!(heard.expect("the task"), Ok(()));
-}
-
-#[tokio::test]
-async fn a_long_request_waits_for_no_other() {
-    let apart = Arc::new(Semaphore::new(1));
-    let vertex = Vertex {
-        app: Router::new(),
-        workers: Arc::new(WorkerRegistry::new()),
-        max_payload_size: LONG_JSON,
-        apart: Arc::clone(&apart),
-    };
-    let read = || {
-        let body = Body::from(framed(" ".repeat(LONG_JSON)));
-        let json = vertex.clone().json_of(body, Arc::default());
-        let json = to_bytes(json, usize::MAX).now_or_never().expect("at once");
-        json.expect("the JSON").len()
-    };
-    assert_eq!(read(), LONG_JSON);
-    let taken = apart.try_acquire().expect("the place is free again");
-    assert_eq!(read(), LONG_JSON);
-    drop(taken);
 }
 
 #[tokio::test]
