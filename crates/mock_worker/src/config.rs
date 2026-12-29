@@ -22,6 +22,7 @@ pub struct Config {
     /// The scheduler proto the gRPC workers serve (`--grpc-wire`); exactly one, as the
     /// gateway tells a worker's runtime by the proto whose health check it answers.
     pub grpc_wire: SchedulerWire,
+    pub zmq_wire: ZmqWire,
     pub zmq_handshake: Option<String>,
     pub zmq_count: u16,
     pub zmq_start_index: u32,
@@ -178,6 +179,25 @@ impl std::str::FromStr for SchedulerWire {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZmqWire {
+    #[default]
+    Vllm,
+    TokenSpeed,
+}
+
+impl std::str::FromStr for ZmqWire {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "vllm" => Ok(Self::Vllm),
+            "tokenspeed" => Ok(Self::TokenSpeed),
+            other => Err(format!("--zmq-wire must be vllm|tokenspeed, got {other}")),
+        }
+    }
+}
+
 #[derive(Default)]
 struct TimingFlags {
     kind: Option<String>,
@@ -246,6 +266,7 @@ impl Default for Config {
             grpc_count: 0,
             grpc_dp_size: 1,
             grpc_wire: SchedulerWire::TokenSpeed,
+            zmq_wire: ZmqWire::Vllm,
             zmq_handshake: None,
             zmq_count: 0,
             zmq_start_index: 0,
@@ -328,6 +349,7 @@ impl Config {
                 "--grpc-count" => cfg.grpc_count = parse(value(&mut args, &flag)?, &flag)?,
                 "--grpc-dp-size" => cfg.grpc_dp_size = parse(value(&mut args, &flag)?, &flag)?,
                 "--grpc-wire" => cfg.grpc_wire = value(&mut args, &flag)?.parse()?,
+                "--zmq-wire" => cfg.zmq_wire = value(&mut args, &flag)?.parse()?,
                 "--zmq-handshake" => cfg.zmq_handshake = Some(value(&mut args, &flag)?),
                 "--zmq-count" => cfg.zmq_count = parse(value(&mut args, &flag)?, &flag)?,
                 "--zmq-step-ms" => cfg.zmq_step_ms = parse(value(&mut args, &flag)?, &flag)?,
@@ -601,6 +623,7 @@ impl Config {
         if cfg.zmq_count > 0 && cfg.context_length == 0 {
             return Err("--context-length must be at least 1 when --zmq-count > 0".to_string());
         }
+        cfg.check_zmq_wire()?;
         if cfg.zmq_lockstep && cfg.zmq_count < 2 {
             return Err(
                 "--zmq-lockstep needs --zmq-count of 2 or more: a lockstep group is several ranks"
@@ -742,6 +765,47 @@ impl Config {
             .or_else(|| self.worker_load_values.get(worker))
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub(crate) fn check_tokenspeed_zmq_rank(&self) -> Result<(), String> {
+        if self.zmq_lockstep {
+            return Err(
+                "--zmq-lockstep is not served on --zmq-wire tokenspeed: TokenSpeed has no \
+                 lockstep waves"
+                    .into(),
+            );
+        }
+        for (bad, flag) in [
+            (self.realistic, "--engine realistic"),
+            (self.zmq_step_ms > 0, "--zmq-step-ms"),
+            (self.zmq_add_delay_ms > 0, "--zmq-add-delay-ms"),
+            (self.replay.script.is_some(), "--script"),
+            (
+                self.kv_events_zmq_base_port.is_some(),
+                "--kv-events-zmq-base-port",
+            ),
+        ] {
+            if bad {
+                return Err(format!("{flag} is not served yet on --zmq-wire tokenspeed"));
+            }
+        }
+        if let Some(role) = self.role {
+            return Err(format!(
+                "--worker-type {} is not served yet on --zmq-wire tokenspeed",
+                role.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_zmq_wire(&self) -> Result<(), String> {
+        if self.zmq_wire != ZmqWire::TokenSpeed {
+            return Ok(());
+        }
+        if self.zmq_count == 0 && !self.zmq_lockstep {
+            return Ok(());
+        }
+        self.check_tokenspeed_zmq_rank()
     }
 
     fn check_load_values(&self) -> Result<(), String> {
@@ -1178,6 +1242,8 @@ pub fn usage() -> String {
        --grpc-kv-events <bool>  serve the gRPC subscription to KV-cache events (default true);\n\
                                 false refuses it as an engine without the call does, while the\n\
                                 engines keep their prefix cache and the load records stay served\n\
+       --zmq-wire <vllm|tokenspeed>  the engine wire the ZMQ ranks speak (default vllm;\n\
+                                tokenspeed serves canned whole-request ranks matching v0.1.1)\n\
        --zmq-handshake <addr>   frontend ipc:// handshake addr (required if --zmq-count > 0)\n\
        --zmq-count <n>          number of ZMQ mock EngineCore ranks (default 0)\n\
        --zmq-start-index <n>    engine index of the first ZMQ rank (default 0)\n\
@@ -3625,6 +3691,52 @@ mod tests {
         let no_period =
             parse(&[&two[..], &["--zmq-lockstep"]].concat()).expect_err("no step period");
         assert!(no_period.contains("--zmq-step-ms"), "{no_period}");
+    }
+
+    #[test]
+    fn zmq_wire_defaults_to_vllm_and_refuses_unserved_tokenspeed_settings() {
+        let base = ["--zmq-handshake", "ipc://unused", "--zmq-count", "1"];
+        assert_eq!(parse(&base).expect("default wire").zmq_wire, ZmqWire::Vllm);
+        assert_eq!(
+            parse(&[&base[..], &["--zmq-wire", "vllm"]].concat())
+                .expect("explicit vllm")
+                .zmq_wire,
+            ZmqWire::Vllm
+        );
+        let ts = [&base[..], &["--zmq-wire", "tokenspeed"]].concat();
+        assert_eq!(
+            parse(&ts).expect("canned tokenspeed").zmq_wire,
+            ZmqWire::TokenSpeed
+        );
+        let unknown = parse(&[&base[..], &["--zmq-wire", "sglang"]].concat())
+            .expect_err("unknown wire is refused");
+        assert!(unknown.contains("--zmq-wire"), "{unknown}");
+
+        let refused_cases: &[(&[&str], &str)] = &[
+            (&["--zmq-lockstep"], "no lockstep waves"),
+            (&["--engine", "realistic"], "--engine realistic"),
+            (&["--zmq-step-ms", "5"], "--zmq-step-ms"),
+            (&["--zmq-add-delay-ms", "10"], "--zmq-add-delay-ms"),
+            (
+                &["--worker-type", "prefill", "--bootstrap-base-port", "9000"],
+                "--worker-type prefill",
+            ),
+            (&["--worker-type", "decode"], "--worker-type decode"),
+            (&["--worker-type", "encode"], "--worker-type encode"),
+            (&["--script", "answers.jsonl"], "--script"),
+            (
+                &["--kv-events-zmq-base-port", "5557"],
+                "--kv-events-zmq-base-port",
+            ),
+        ];
+        for (extra, needle) in refused_cases {
+            let args = [&ts[..], extra].concat();
+            let err = parse(&args).expect_err(&format!("must refuse {extra:?}"));
+            assert!(
+                err.contains(needle) && err.contains("--zmq-wire tokenspeed"),
+                "expected {needle:?} and --zmq-wire tokenspeed in {err:?}"
+            );
+        }
     }
 
     #[test]

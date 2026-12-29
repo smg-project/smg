@@ -20,3 +20,4 @@ pub mod sse;
 mod stated_load;
 pub mod tls;
 pub mod zmq;
+mod zmq_tokenspeed;
