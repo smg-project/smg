@@ -555,11 +555,23 @@ async fn no_fallback_unanswered_releases_engine_issued_ticket_on_one_slot_queue(
     assert!(matches!(res, Err(Unplaced::Shed { .. })), "got {res:?}");
     assert_eq!(gave_up, None);
 
-    // The engine-issued reservation must be gone so a new arrival takes the single slot at once.
+    // The engine-issued reservation must be gone and counted as `end="client"`, not `end="turn"`.
     let mut page = String::new();
     host.engine.render_series(&mut page);
     let waiting = r#"smg_policy_admission_held{admission="batch"} 0"#;
     assert!(page.lines().any(|row| row == waiting), "leaked: {page}");
+    let client_one =
+        r#"smg_policy_admission_tickets_total{admission="batch",band="0",end="client"} 1"#;
+    let turn_zero =
+        r#"smg_policy_admission_tickets_total{admission="batch",band="0",end="turn"} 0"#;
+    assert!(
+        page.lines().any(|row| row == client_one),
+        "expected end=client after unanswered place_saying_without_fallback: {page}"
+    );
+    assert!(
+        page.lines().any(|row| row == turn_zero),
+        "unanswered exit must not count end=turn: {page}"
+    );
     let next = host
         .engine
         .place(&host.request())
@@ -588,6 +600,16 @@ async fn no_fallback_unanswered_releases_engine_issued_ticket_on_one_slot_queue(
     let mut page2 = String::new();
     host.engine.render_series(&mut page2);
     assert!(page2.lines().any(|row| row == waiting), "leaked2: {page2}");
+    let client_two =
+        r#"smg_policy_admission_tickets_total{admission="batch",band="0",end="client"} 2"#;
+    assert!(
+        page2.lines().any(|row| row == client_two),
+        "expected end=client=2 after unanswered hold_without_fallback: {page2}"
+    );
+    assert!(
+        page2.lines().any(|row| row == turn_zero),
+        "unanswered hold_without_fallback must not count end=turn: {page2}"
+    );
     let final_slot = host
         .engine
         .place(&host.request())

@@ -788,7 +788,7 @@ impl<G: Generation> Asked<'_, G> {
         });
         if held.is_none() {
             if let Some(stated) = request.ticket {
-                engine.end_no_fallback_ticket(stated);
+                engine.given_up(stated.id);
             }
         }
         held
@@ -841,7 +841,7 @@ impl<G: Generation> Asked<'_, G> {
             Err((cause, first)) => {
                 if !FALLBACK {
                     if let Some(stated) = request.ticket {
-                        engine.end_no_fallback_ticket(stated);
+                        engine.given_up(stated.id);
                     }
                     return Err(unplaced_given_up());
                 }
