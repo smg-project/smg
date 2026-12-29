@@ -1132,7 +1132,7 @@ These calls belong to a host's own code, not to a spec.
 
 - At a request's first send it asks the live engine: `InProcess::copied_under`, with the `PlaceRequest` that placed the request.
   The answer is the place of the binding whose `shadow` gets a copy, or `None`.
-  A request over a pair's lists and one with a tried worker get none.
+  A request over a pair's lists and a retry get none.
 
 - The second engine places the copy with `InProcess::place`, and the host sends it.
   The host keeps the live request from waiting for the copy, bounds the copies in flight, and counts the ones it drops.
@@ -1167,6 +1167,9 @@ These calls belong to a host's own code, not to a spec.
 - It joins the worker to those groups as it numbers it (`PeerGroups::join`).
   It joins it again when the worker's status or its labels change, and after an edit of the spec.
   It takes the worker out as it takes its number back (`PeerGroups::leave`).
+
+- Under a spec with a [`shadow`](policy-spec.md#a-shadow), a join also keeps which side the worker is on.
+  After an edit of the `shadow`s, and where another `Worker` takes the address, it reads from nobody and nobody reads from it until it joins again.
 
 **A session id the engine issues.**
 

@@ -55,6 +55,20 @@ fn a_shadow_is_taken_where_its_host_sends_the_copies() {
         what: "sending a request's copy to other workers",
     };
     assert_eq!(refused.err(), Some(lacks));
+
+    // What is wrong with the document is told ahead of what the host lacks.
+    let malformed = |change: fn(&mut Value)| {
+        let document = self::document(change);
+        let refused = AppliedSpec::validate_in(&document, &silent, &[]);
+        refused.expect_err("the document is refused").field_path()
+    };
+    let share = |document: &mut Value| document["bindings"][1]["shadow"]["percent"] = json!(0);
+    assert_eq!(malformed(share), "bindings[1].shadow.percent");
+    let beside = |document: &mut Value| {
+        document["bindings"][1]["override"] = json!("allowed");
+        document["bindings"][0]["profile"] = json!("nobody");
+    };
+    assert_eq!(malformed(beside), "bindings[0]");
 }
 
 #[test]
@@ -64,9 +78,9 @@ fn no_worker_can_be_on_both_sides_of_a_shadow() {
     };
     let apart = |at: usize, labels: &str| {
         format!(
-            "bindings[{at}].labels = {labels} is not a set of workers apart from every `shadow`'s: \
-             its labels and the labels of the `shadow` must give one key two different values, as \
-             `lane=live` and `lane=trial` do"
+            "bindings[{at}].labels = {labels} beside bindings[1].shadow.labels = [\"lane=trial\"] \
+             is not a set of workers apart from that `shadow`'s: the two lists must give one key \
+             two different values, as `lane=live` and `lane=trial` do"
         )
     };
     for at in [0, 1] {
@@ -78,6 +92,15 @@ fn no_worker_can_be_on_both_sides_of_a_shadow() {
         assert_eq!(live(at, json!(["lane"])), apart(at, r#"["lane"]"#));
         assert_eq!(live(at, json!(["zone=b"])), apart(at, r#"["zone=b"]"#));
     }
+    let of_two = refused(|document| {
+        document["bindings"][0]["shadow"] = json!({ "labels": ["zone=b", "lane=trial"] });
+        document["bindings"][1]["labels"] = json!(["zone=b"]);
+        document["bindings"][1]["shadow"]["labels"] = json!(["zone=c"]);
+        document["view"]["labels"] = json!(["lane=live", "lane=trial", "zone=b", "zone=c"]);
+    });
+    let named = "bindings[1].labels = [\"zone=b\"] beside bindings[0].shadow.labels = [\"zone=b\", \"lane=trial\"] is not";
+    assert!(of_two.starts_with(named), "{of_two}");
+
     let more = document(|document| {
         document["bindings"][0]["labels"] = json!(["zone=b", "lane=live"]);
         document["bindings"][1]["shadow"]["labels"] = json!(["lane", "lane=trial"]);
@@ -151,6 +174,11 @@ fn a_shadows_own_fields_are_read_by_their_place() {
     assert_eq!(
         shadow("labels", json!(["lane=trial", "lane=trial"])),
         "bindings[1].shadow.labels: \"lane=trial\" appears twice"
+    );
+    assert_eq!(
+        shadow("labels", json!(["lane=live", "lane=trial"])),
+        "bindings[1].shadow.labels = [\"lane=live\", \"lane=trial\"] is not a list that a worker \
+         can carry whole: it has one value of a key"
     );
 }
 

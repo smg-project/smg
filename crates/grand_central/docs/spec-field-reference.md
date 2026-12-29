@@ -453,7 +453,7 @@ A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `labels` | list of strings | One or more; unique, listed in `view.labels` | Required | The workers that get the copies carry every label. |
+| `labels` | list of strings | One or more; unique, listed in `view.labels`, one value of a key | Required | The workers that get the copies carry every label. |
 | `percent` | integer | 1 to 100 | `100` | The percent of routing keys, and of requests with no key, that are copied. |
 
 [A shadow](policy-spec.md#a-shadow) says what it is refused beside.

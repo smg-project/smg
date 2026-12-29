@@ -91,7 +91,7 @@ pub struct AppliedSpec {
     #[cfg(feature = "in-process")]
     refusals: Arc<Refusals>,
     #[cfg(feature = "in-process")]
-    copied: Vec<(u32, CopySpec)>,
+    copied: (Vec<(u32, CopySpec)>, Option<Digest>),
 }
 
 impl AppliedSpec {
@@ -302,7 +302,7 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             refusals: Arc::default(),
             #[cfg(feature = "in-process")]
-            copied: Vec::new(),
+            copied: Default::default(),
         }
     }
 
@@ -429,22 +429,31 @@ impl AppliedSpec {
     #[cfg(feature = "in-process")]
     pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, u8)> {
         let at = self.engine.binding_position(model, Phase::Single)?;
-        let mut copied = self.copied.iter();
-        copied.find_map(|(copied, shadow)| (*copied == at).then_some((at, shadow.percent)))
+        let copied = &self.copied.0;
+        let own = copied.binary_search_by_key(&at, |(copied, _)| *copied);
+        Some((at, copied.get(own.ok()?)?.1.percent))
     }
 
-    /// Whether `worker` is of a set that a `shadow` names.
+    /// What tells the sets of workers that the `shadow`s name from another document's.
     #[cfg(feature = "in-process")]
-    pub(crate) fn gets_copies(&self, worker: &dyn Worker) -> bool {
+    pub(crate) fn copied_sets(&self) -> Option<Digest> {
+        self.copied.1
+    }
+
+    /// Those sets, and whether `worker` is of one. It looks each label up, so ask at a join alone.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn side_of(&self, worker: &dyn Worker) -> Option<(Digest, bool)> {
+        let (copied, sets) = &self.copied;
         let held = &worker.metadata().spec.labels;
         let met = |label: &String| {
+            #[cfg(test)]
+            crate::tests::note_label_read();
             let (key, value) = selector(label);
             held.get(key)
                 .is_some_and(|held| value.is_none_or(|value| value == held))
         };
-        self.copied
-            .iter()
-            .any(|(_, shadow)| shadow.labels.iter().all(met))
+        let of_one = |(_, shadow): &(u32, CopySpec)| shadow.labels.iter().all(met);
+        sets.map(|sets| (sets, copied.iter().any(of_one)))
     }
 
     /// The peer reads of `model`'s index settings, or the default where they write none.

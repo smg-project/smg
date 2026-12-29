@@ -86,11 +86,11 @@ impl<'a> ByKeptName<'a> {
 
 impl InProcess {
     /// The binding whose `shadow` gets a copy of `request`, by its place in the document. Ask at
-    /// the first send, with the request as it was placed: one over a pair's lists and one with a
-    /// tried worker get none. A request with no routing key is drawn anew at each call.
+    /// the first send, with the request as it was placed: one over a pair's lists and a retry get
+    /// none. A request with no routing key is drawn anew at each call.
     #[must_use]
     pub fn copied_under(&self, request: &PlaceRequest<'_>) -> Option<u32> {
-        if !matches!(request.lists, WorkerLists::Single(_)) || !request.tried.is_empty() {
+        if !matches!(request.lists, WorkerLists::Single(_)) || request.is_retry() {
             return None;
         }
         let spec = &self.in_force().spec;

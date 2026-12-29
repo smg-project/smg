@@ -568,8 +568,9 @@ fn a_sessions_rule_that_writes_sticky_header_or_headers_is_told_view_routing_key
 
 #[test]
 fn a_shadow_in_its_old_form_is_told_compare() {
-    const TOLD: &str = "`shadow` names the workers that get a copy of each request: to compare a \
-        second profile's decisions alone, write this value under `compare`";
+    const TOLD: &str = "`shadow` names the workers that get a copy of each request, as \
+        `shadow: { labels: [lane=trial] }`: to compare a second profile's decisions alone, write \
+        this value under `compare`";
     let single = r#""profile":"live","#;
     let pair = r#""plan":"pd-pair","profile":{"prefill":"live","decode":"live"},"#;
     let both = r#""profile":"live","compare":"next","#;
@@ -578,6 +579,7 @@ fn a_shadow_in_its_old_form_is_told_compare() {
         (pair, r#"{"prefill":"next","decode":"next"}"#, ".prefill"),
         (pair, r#"{"decode":"next"}"#, ".decode"),
         (both, r#""next""#, ""),
+        (single, r#""lane=trial""#, ""),
     ] {
         let document = |key: &str| {
             format!(
@@ -592,7 +594,7 @@ fn a_shadow_in_its_old_form_is_told_compare() {
                 refused,
                 format!("not a policy spec in {}: {at}", format.as_str())
             );
-            if live == both {
+            if live == both || value.contains('=') {
                 continue;
             }
             let read = format.read(document("compare").as_bytes());

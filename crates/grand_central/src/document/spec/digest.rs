@@ -167,7 +167,7 @@ impl fmt::Debug for Digest {
 }
 
 impl Digest {
-    #[cfg(all(feature = "controller", any(test, feature = "wasm")))]
+    #[cfg(feature = "in-process")]
     pub(crate) fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
     }

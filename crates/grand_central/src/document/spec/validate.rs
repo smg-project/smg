@@ -1758,7 +1758,7 @@ impl PolicySpec {
         if let Some((model, _)) = reads.filter(|_| !catalog.names_peers()) {
             deferred.note(format!("index.{model}.peer_reads"), "naming a peer");
         }
-        copies::check_shadows(self, catalog.sends_copies())?;
+        copies::check_shadows(self, catalog.sends_copies(), &mut deferred)?;
         let mut depth = HashDepths::default();
         let mut needs = Needs::default();
         let mut build = Engine::builder(catalog.own);

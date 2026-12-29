@@ -1,8 +1,8 @@
 //! A binding's `shadow`: a set of workers of its own that gets a copy of the binding's requests.
 
-use super::{check_unique, selector, At};
+use super::{check_unique, selector, At, Deferred};
 #[cfg(feature = "in-process")]
-use crate::document::spec::{BindingSpec, CopySpec, ExplainSpec};
+use crate::document::spec::{BindingSpec, CopySpec, Digest, ExplainSpec};
 use crate::document::spec::{Match, Override, PlanName, PolicySpec, SpecError};
 
 const NOT_SENT_HERE: &str = "sending a request's copy to other workers";
@@ -10,7 +10,8 @@ const PAIRED: &str = "a `shadow` under a plan of several sides";
 const BESIDE_A_CANARY: &str = "a canary beside a `shadow`";
 const BESIDE_A_NAME: &str = "a request that names its profile beside a `shadow`";
 const BESIDE_A_MATCH: &str = "a match by more than the model in a document with a `shadow`";
-const APART: &str = "a set of workers apart from every `shadow`'s: its labels and the labels of the `shadow` must give one key two different values, as `lane=live` and `lane=trial` do";
+const APART: &str = "a set of workers apart from that `shadow`'s: the two lists must give one key two different values, as `lane=live` and `lane=trial` do";
+const ONE_VALUE: &str = "a list that a worker can carry whole: it has one value of a key";
 
 /// Whether no worker carries both sets: it holds one value of a key, and they ask for two.
 fn apart(one: &[String], other: &[String]) -> bool {
@@ -25,26 +26,29 @@ fn apart(one: &[String], other: &[String]) -> bool {
     })
 }
 
-pub(super) fn check_shadows(spec: &PolicySpec, sent_here: bool) -> Result<(), SpecError> {
+pub(super) fn check_shadows(
+    spec: &PolicySpec,
+    sent_here: bool,
+    deferred: &mut Deferred,
+) -> Result<(), SpecError> {
     let at = |index: usize| At::new(format!("bindings[{index}]"));
     let bindings = || spec.bindings.iter().enumerate();
-    let lacks = |path, what| Err(SpecError::NotInBuild { path, what });
     for (index, binding) in bindings() {
         let Some(shadow) = &binding.shadow else {
             continue;
         };
         let own = at(index);
         if !sent_here {
-            return lacks(own.field("shadow"), NOT_SENT_HERE);
+            deferred.note(own.field("shadow"), NOT_SENT_HERE);
         }
         if binding.plan.unwrap_or_default() != PlanName::Single {
-            return lacks(own.field("shadow"), PAIRED);
+            deferred.note(own.field("shadow"), PAIRED);
         }
         if binding.canary.is_some() {
-            return lacks(own.field("canary"), BESIDE_A_CANARY);
+            deferred.note(own.field("canary"), BESIDE_A_CANARY);
         }
         if binding.profile_override == Override::Allowed {
-            return lacks(own.field("override"), BESIDE_A_NAME);
+            deferred.note(own.field("override"), BESIDE_A_NAME);
         }
         let own = own.sub("shadow");
         if !(1..=100).contains(&shadow.percent) {
@@ -61,17 +65,17 @@ pub(super) fn check_shadows(spec: &PolicySpec, sent_here: bool) -> Result<(), Sp
                 return Err(SpecError::LabelNotListed { path, name });
             }
         }
+        if apart(&shadow.labels, &shadow.labels) {
+            return Err(own.bad("labels", format!("{:?}", shadow.labels), ONE_VALUE));
+        }
         for (index, live) in bindings() {
-            let model = live.matcher.model.clone();
-            let by_model = Match {
-                model,
-                ..Match::default()
-            };
+            let mut by_model = Match::default();
+            by_model.model.clone_from(&live.matcher.model);
             if live.matcher != by_model {
-                return lacks(at(index).field("match"), BESIDE_A_MATCH);
+                deferred.note(at(index).field("match"), BESIDE_A_MATCH);
             }
             if !apart(&live.labels, &shadow.labels) {
-                let labels = format!("{:?}", live.labels);
+                let labels = format!("{:?} beside {path} = {:?}", live.labels, shadow.labels);
                 return Err(at(index).bad("labels", labels, APART));
             }
         }
@@ -108,9 +112,10 @@ impl PolicySpec {
         })
     }
 
-    /// The bindings with a `shadow`, each by its place. The copies' own document names their
-    /// workers by its bindings' `labels`, and copies no request again: its share is 0.
-    pub(crate) fn copied_bindings(&self) -> Vec<(u32, CopySpec)> {
+    /// The bindings with a `shadow`, each by its place, and a digest of the sets of workers they
+    /// name. The copies' own document names the same sets by its bindings' `labels`, and copies no
+    /// request again: its share is 0.
+    pub(crate) fn copied_bindings(&self) -> (Vec<(u32, CopySpec)>, Option<Digest>) {
         let own = |binding: &BindingSpec| CopySpec {
             labels: binding.labels.clone(),
             percent: 0,
@@ -119,7 +124,10 @@ impl PolicySpec {
             let own = self.for_copies.then(|| own(binding));
             Some((at, own.or_else(|| binding.shadow.clone())?))
         };
-        (0..).zip(&self.bindings).filter_map(copied).collect()
+        let copied: Vec<_> = (0..).zip(&self.bindings).filter_map(copied).collect();
+        let sets: Vec<_> = copied.iter().map(|(_, shadow)| &shadow.labels).collect();
+        let sets = (!sets.is_empty()).then(|| Digest::of(format!("{sets:?}").as_bytes()));
+        (copied, sets)
     }
 }
 

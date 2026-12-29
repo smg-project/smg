@@ -96,41 +96,46 @@ fn a_copy_is_asked_for_by_the_binding_that_takes_a_single_request() {
     let every = engine(&copying(100));
     let list = PublishedList::new(pool(2));
     let single = WorkerLists::Single(list.lent());
-    let copied = |engine: &InProcess, model: &str, lists, tried: &[WorkerId]| {
+    let sent = |engine: &InProcess, model: &str, lists, attempt: u8, tried: &[WorkerId]| {
         engine.copied_under(&PlaceRequest {
+            attempt,
             tried,
             ..PlaceRequest::of(model, lists)
         })
     };
-    assert_eq!(copied(&every, "large-1", single, &[]), Some(2));
-    assert_eq!(copied(&every, "tiny-1", single, &[]), None);
+    let copied = |engine: &InProcess, model: &str, lists| sent(engine, model, lists, 0, &[]);
+    assert_eq!(copied(&every, "large-1", single), Some(2));
+    assert_eq!(copied(&every, "tiny-1", single), None);
     // The pair's binding passes a single request on.
-    assert_eq!(copied(&every, "small-1", single, &[]), Some(2));
+    assert_eq!(copied(&every, "small-1", single), Some(2));
 
     let classes = PartnerClasses::default();
     let pair = PairLists::of(list.lent(), list.lent(), &classes, &Open);
     for lists in [WorkerLists::Pair(pair), WorkerLists::None] {
         for model in ["large-1", "small-1"] {
-            assert_eq!(copied(&every, model, lists, &[]), None, "{model} {lists:?}");
+            assert_eq!(copied(&every, model, lists), None, "{model} {lists:?}");
         }
     }
-    let retry = copied(&every, "large-1", single, &[WorkerId(1)]);
-    assert_eq!(retry, None, "its first send took the copy along");
+    // A tried worker that left the list since is counted by the attempt alone.
+    for (attempt, tried) in [(0, &[WorkerId(1)][..]), (1, &[WorkerId(1)]), (1, &[])] {
+        let retry = sent(&every, "large-1", single, attempt, tried);
+        assert_eq!(
+            retry, None,
+            "attempt {attempt}, {tried:?}: its first send took the copy along"
+        );
+    }
 
     let plain = engine(&PolicySpec::preset("random").expect("a preset"));
-    assert_eq!(copied(&plain, "large-1", single, &[]), None);
+    assert_eq!(copied(&plain, "large-1", single), None);
     let copies = copying(100).for_copies().expect("a binding has a shadow");
     let copies = engine(&copies);
-    assert_eq!(
-        copied(&copies, "large-1", single, &[]),
-        None,
-        "a copy of a copy"
-    );
+    assert_eq!(copied(&copies, "large-1", single), None, "a copy of a copy");
 }
 
 #[test]
 fn a_share_copies_a_session_whole_or_not_at_all() {
     let quarter = engine(&copying(25));
+    crate::same_seeds_each_run(0);
     let mut sessions = 0;
     for session in 0..400 {
         let key = format!("session-{session}");
