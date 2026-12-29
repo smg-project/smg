@@ -2768,7 +2768,7 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     let sends = pass.rows();
     let mut raw_waits = [0.0f32; 3];
     let mut walked = Walked::default();
-    ll.walk::<true, true>(
+    ll.walk::<true, true, false>(
         &facts,
         &candidates,
         &[0, 1, 2],
@@ -2819,7 +2819,7 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     credited[1].in_flight = 4;
     let mut raced_waits = [0.0f32; 3];
     let mut raced_walked = Walked::default();
-    ll.walk::<true, true>(
+    ll.walk::<true, true, false>(
         &facts,
         &credited,
         &[0, 1, 2],

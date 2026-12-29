@@ -133,8 +133,7 @@ fn an_ended_request_is_not_owed_again_by_an_estimate() {
     row.load.as_mut().expect("a report").running = 1;
     end_on(&ll, &row, 1);
     send_to(&ll, &row, row.load_sampled_at_micros + 10_000, 100);
-    // Counting the 100 tokens once saves less than the running request that ended.
-    assert_owed(&ll, &facts(), row, 4_100, "one running, and ended");
+    assert_owed(&ll, &facts(), row, 4_000, "one running, and ended");
 }
 
 #[test]

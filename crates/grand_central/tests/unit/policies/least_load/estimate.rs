@@ -204,12 +204,22 @@ fn the_report_delay_and_the_time_limit_date_what_an_estimate_covers() {
 }
 
 #[test]
-fn a_decode_or_an_encode_is_owed_beside_an_estimate() {
-    for role in [Role::Decode, Role::Encode] {
-        let ll = LeastLoad::new(0.15, 1_024, 2_000.0);
-        let row = waiting(role, 1, 4_000, LEAD_MS);
-        send(&ll, &row, 110_000, (4_000, 0));
-        assert_owed(&ll, &facts(), row, 8_000, &format!("{role:?}"));
+fn a_send_counted_ahead_of_its_dispatch_is_owed_beside_an_estimate() {
+    for role in [Role::Single, Role::Prefill, Role::Decode, Role::Encode] {
+        for (since_decision, owed) in [(None, 8_000), (Some(0), 4_000)] {
+            let ll = LeastLoad::new(0.15, 1_024, 2_000.0);
+            let row = waiting(role, 1, 4_000, LEAD_MS);
+            let lease = Lease {
+                issued_micros: 110_000,
+                tokens: 4_000,
+                ..Lease::default()
+            };
+            let target = target_of(&row);
+            ll.sent
+                .dispatched(&lease, &target, Side::Single, since_decision, || true);
+            let case = format!("{role:?}, since the decision: {since_decision:?}");
+            assert_owed(&ll, &facts(), row, owed, &case);
+        }
     }
 }
 
@@ -240,6 +250,30 @@ fn an_estimate_elsewhere_leaves_a_half_measured_pair_of_decoders_as_it_was() {
         let mut scores = [0.0f32; 2];
         ll.score(&facts, &[measured, unmeasured], &kept(2), &mut scores);
         assert_eq!(scores, [1.0, 0.0], "an estimate elsewhere: {estimates}");
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_send_of_no_size_that_lands_as_the_shared_tokens_are_read_keeps_the_whole_sum() {
+    use crate::tracking::rank_credit::tests::on_next_lock_lanes_pause;
+
+    for rows in [2usize, 3] {
+        let ll = Arc::new(LeastLoad::new(0.15, 1_024, 2_000.0));
+        let row = waiting(Role::Single, 2, 4_000, LEAD_MS);
+        send(&ll, &row, 110_000, (4_000, 0));
+        let late = Arc::clone(&ll);
+        on_next_lock_lanes_pause(move || send(&late, &row, 111_000, (0, 0)));
+
+        let peer = |position: u32, tokens: u32| Candidate {
+            position,
+            id: WorkerId(2_000 + u64::from(position)),
+            ..waiting(Role::Single, 0, tokens, 0)
+        };
+        let pool = [row, peer(1, 9_024), peer(2, 20_000)];
+        let mut scores = [0.0f32; 3];
+        ll.score(&facts(), &pool, &kept(rows as u32), &mut scores[..rows]);
+        assert_eq!(scores[0], scores[1], "{rows} rows: {scores:?}");
     }
 }
 

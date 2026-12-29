@@ -19,7 +19,6 @@ pub(crate) fn pick_drawn(
     live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
 ) -> Option<Target> {
-    live.date(facts);
     with_buffers(move |buffers: &mut Buffers| {
         let Buffers { rows, scratch, .. } = buffers;
         if rows.len() < pool.len() {
@@ -64,7 +63,6 @@ pub(crate) fn pick_drawn_ruled(
     facts: &mut RequestFacts<'_>,
     takes: &impl Fn(&dyn Worker) -> bool,
 ) -> Option<Target> {
-    live.date(facts);
     with_buffers(move |buffers: &mut Buffers| {
         let Buffers { rows, scratch, .. } = buffers;
         let unsaid = pool.facts(live, false);

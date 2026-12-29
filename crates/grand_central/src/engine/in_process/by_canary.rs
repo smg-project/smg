@@ -80,7 +80,7 @@ impl<const BY_REQUEST: bool> WholeDecision for ByCanaryApart<'_, BY_REQUEST> {
             &mut restated,
             cx,
         );
-        // The decision instant is the only fact the call updates.
+        // Behind the call, only the decision's instant is read.
         facts.now_micros = restated.now_micros;
         decided
     }

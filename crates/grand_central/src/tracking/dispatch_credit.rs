@@ -221,7 +221,7 @@ impl DispatchCredit {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: impl FnOnce() -> bool,
     ) {
         self.credits().dispatched(
@@ -259,7 +259,7 @@ impl DispatchCredit {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: impl FnOnce() -> bool,
         held: u32,
     ) {
@@ -282,10 +282,10 @@ impl DispatchCredit {
             return size;
         }
         if tokens != 0 {
-            return SendSize::stated(left(tokens, held, self.floor));
+            return size.cut_to(left(tokens, held, self.floor));
         }
         if self.settings.credits_text {
-            return SendSize::estimated(left(size.estimate(), held, self.floor));
+            return size.cut_to(left(size.estimate(), held, self.floor));
         }
         size
     }
@@ -358,7 +358,7 @@ impl DispatchCredit {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: &impl Fn() -> bool,
     ) {
         let (teller, held) = told;
@@ -611,35 +611,31 @@ impl DispatchCreditPass<'_> {
             })
     }
 
-    /// [`Self::counts`] for a row that holds an estimate of its only rank's queue, and how many of
-    /// their tokens the estimate holds too.
-    pub(crate) fn counts_shared(&self, row: &Candidate) -> (DispatchCounts, u64) {
+    /// [`Self::counts`] for a row that holds an estimate of its only rank's queue. The tokens that
+    /// the estimate and the sends both hold leave the cheaper of the two terms: `row`'s waiting
+    /// tokens, or the count.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn reconciled(&self, row: &mut Candidate, terms: &Coefficients) -> DispatchCounts {
         let sampled_at = row.load_sampled_at_micros;
-        let since = self.tally.get(&(row.id, row.dp_rank));
+        let (waiting, sent) = (terms.waiting_uncached_tokens, terms.sent_tokens);
         // A report older than the clock reads 0, which is no date to count from.
-        let (Some(load), Some(since)) = (&row.load, since.filter(|_| sampled_at > 0)) else {
-            return (self.counts(row), 0);
+        let counts_both = sampled_at > 0 && waiting > 0.0 && sent > 0.0;
+        let since = self.tally.get(&(row.id, row.dp_rank));
+        let (Some(load), Some(since)) = (&mut row.load, since.filter(|_| counts_both)) else {
+            return self.counts(row);
         };
         let observed_at = sampled_at + u64::from(load.lone_estimate_lead_ms) * 1_000;
-        since.counts_reconciling_single(
+        let (mut counts, shared, _) = since.counts_reconciling_single(
             self.through(sampled_at),
             self.through(observed_at),
             load.waiting_uncached_tokens.into(),
-        )
-    }
-
-    /// [`Self::counts_shared`], whose shared tokens leave the cheaper of the two terms: `row`'s
-    /// waiting tokens, or the count.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn reconciled(&self, row: &mut Candidate, terms: &Coefficients) -> DispatchCounts {
-        let (waiting, sent) = (terms.waiting_uncached_tokens, terms.sent_tokens);
-        if waiting <= 0.0 || sent <= 0.0 {
-            return self.counts(row);
-        }
-        let (mut counts, shared) = self.counts_shared(row);
-        match &mut row.load {
-            Some(load) if waiting < sent => load.waiting_uncached_tokens -= shared as u32,
-            _ => counts.tokens -= shared,
+            // A report delay dates a send that was counted ahead of its dispatch.
+            self.delay > 0,
+        );
+        if waiting < sent {
+            load.waiting_uncached_tokens -= shared as u32;
+        } else {
+            counts.tokens -= shared;
         }
         counts
     }

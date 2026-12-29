@@ -21,7 +21,7 @@ use crate::{
         framework::{EncodeItems, EncodePlaced},
         records::worker_id,
         view::{Constraints, FixedFacts, Identity, MediaCounts, Phase, RequestFacts},
-        Decided, Decides, DecisionEngine, EncodeLists, EncoderFacts, InProcess, LendsLists,
+        Decided, Decides, DecisionEngine, EncodeLists, EncoderFacts, Engine, InProcess, LendsLists,
         PairAdmission, PairLists, PartnerClasses, PublishedList, Request, RequestMaker,
         WorkerLists,
     },
@@ -88,6 +88,10 @@ impl PairAdmission for Gates {
     }
 }
 
+type Tell = fn(&Engine, &Lease, &Target);
+
+const SENT: Tell = |engine, lease, target| engine.on_dispatched(lease, target, Side::Single, 0);
+
 /// Each worker but the last owes the 4,000 tokens it was sent 5 ms before its estimate of them
 /// arrived, 8,000 if they count twice; the last measures 6,000.
 struct Bed {
@@ -104,7 +108,7 @@ impl Bed {
         size: usize,
         profiles: &Value,
         bindings: &Value,
-        (ty, side): (WorkerType, Side),
+        (ty, tell): (WorkerType, Tell),
     ) -> Self {
         let document: PolicySpec = serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
@@ -168,7 +172,7 @@ impl Bed {
                 dp_rank: 0,
                 pair: None,
             };
-            engine.with_spec(|spec| spec.engine().on_dispatched(&lease, &target, side, 0));
+            engine.with_spec(|spec| tell(spec.engine(), &lease, &target));
         }
         Self {
             engine,
@@ -177,6 +181,23 @@ impl Bed {
             loads: monitor.load_snapshot(),
             monitor,
             now: arrived + Duration::from_millis(1),
+        }
+    }
+
+    fn is_estimated(&self, picked: Option<u32>) -> bool {
+        picked.is_some_and(|at| at as usize + 1 < self.workers.len())
+    }
+
+    fn picks_single(&self) -> Option<u32> {
+        let ask = Ask {
+            singles: &PublishedList::new(Arc::from(self.workers.clone())),
+            pair: None,
+            loads: &self.loads,
+        };
+        let decided = self.engine.decide_under(GatewayId::LOCAL, &ask, self.now);
+        match decided.expect("a decision") {
+            Decided::Alone(pick) => Some(pick.place),
+            Decided::Whole(decided, _) => first_of(&decided.decision),
         }
     }
 }
@@ -234,18 +255,29 @@ async fn each_road_of_a_single_decision_owes_an_estimated_token_once() {
             ]),
         ),
     ] {
-        let bed = Bed::under(2, &profiles, &bindings, (WorkerType::Regular, Side::Single));
-        let ask = Ask {
-            singles: &PublishedList::new(Arc::from(bed.workers.clone())),
-            pair: None,
-            loads: &bed.loads,
-        };
-        let decided = bed.engine.decide_under(GatewayId::LOCAL, &ask, bed.now);
-        let picked = match decided.expect("a decision") {
-            Decided::Alone(pick) => Some(pick.place),
-            Decided::Whole(decided, _) => first_of(&decided.decision),
-        };
-        assert_eq!(picked, Some(0), "{road}");
+        for size in [2, 3] {
+            let bed = Bed::under(size, &profiles, &bindings, (WorkerType::Regular, SENT));
+            let picked = bed.picks_single();
+            assert!(bed.is_estimated(picked), "{road} of {size}: {picked:?}");
+        }
+    }
+}
+
+/// Its gateway has not sent it, so the 4,000 tokens of the estimate are another request's.
+#[cfg(feature = "controller")]
+#[tokio::test]
+async fn a_single_counted_at_its_issue_is_owed_beside_an_estimate() {
+    let profiles = json!({ "p": { "score": ["least-load"], "pick": "best" } });
+    let bindings = json!([{ "match": { "model": "*" }, "profile": "p" }]);
+    let issued: Tell = |engine, lease, target| {
+        engine.single_issued(lease, target, || true, || 0);
+    };
+    for (tell, once) in [(issued, false), (SENT, true)] {
+        for size in [2, 3] {
+            let bed = Bed::under(size, &profiles, &bindings, (WorkerType::Regular, tell));
+            let picked = bed.picks_single();
+            assert_eq!(bed.is_estimated(picked), once, "of {size}: {picked:?}");
+        }
     }
 }
 
@@ -255,15 +287,16 @@ async fn the_prefill_of_a_pair_and_of_an_encode_request_owes_an_estimated_token_
         "p": { "score": ["least-load"], "pick": "best" },
         "turns": { "pick": "round-robin" }
     });
-    let prefill = (WorkerType::Prefill, Side::Prefill);
-    let classes = PartnerClasses::number(1, [&[0u32][..]; 2]);
+    let sent: Tell = |engine, lease, target| engine.on_dispatched(lease, target, Side::Prefill, 0);
+    let prefill = (WorkerType::Prefill, sent);
+    let classes = PartnerClasses::number(1, [&[0u32][..]; 3]);
     for plan in ["pd-pair", "epd"] {
         let mut sides = json!({ "prefill": "p", "decode": "turns" });
         if plan == "epd" {
             sides["encode"] = json!("turns");
         }
         let bindings = json!([{ "match": { "model": "*" }, "plan": plan, "profile": sides }]);
-        let bed = Bed::under(2, &profiles, &bindings, prefill);
+        let bed = Bed::under(3, &profiles, &bindings, prefill);
         let prefills = PublishedList::new(Arc::from(bed.workers.clone()));
         let decodes = PublishedList::new(Arc::from([Arc::clone(&bed.decode)]));
         let pair = PairLists::of(prefills.lent(), decodes.lent(), &classes, &Gates);
@@ -277,7 +310,7 @@ async fn the_prefill_of_a_pair_and_of_an_encode_request_owes_an_estimated_token_
                 class: 1,
                 ..EncoderFacts::default()
             }];
-            let lists = EncodeLists::of(pair, encoders.lent(), &facts, &[1; 2]);
+            let lists = EncodeLists::of(pair, encoders.lent(), &facts, &[1; 3]);
             let one_image = MediaCounts {
                 images: 1,
                 ..MediaCounts::NONE
@@ -300,7 +333,7 @@ async fn the_prefill_of_a_pair_and_of_an_encode_request_owes_an_estimated_token_
             let whole = decided.expect("a decision").whole().expect("a pair").0;
             first_of(&whole.decision)
         };
-        assert_eq!(picked, Some(0), "{plan}");
+        assert!(bed.is_estimated(picked), "{plan}: {picked:?}");
     }
 }
 
@@ -308,12 +341,7 @@ async fn the_prefill_of_a_pair_and_of_an_encode_request_owes_an_estimated_token_
 async fn a_place_drawn_with_or_without_a_rule_owes_an_estimated_token_once() {
     let profiles = json!({ "p": { "score": ["least-load"], "pick": "power-of-two" } });
     let bindings = json!([{ "match": { "model": "*" }, "profile": "p" }]);
-    let bed = Bed::under(
-        16,
-        &profiles,
-        &bindings,
-        (WorkerType::Regular, Side::Single),
-    );
+    let bed = Bed::under(16, &profiles, &bindings, (WorkerType::Regular, SENT));
     bed.engine.set_loads(bed.monitor.subscribe());
     #[expect(
         clippy::disallowed_methods,

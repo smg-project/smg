@@ -8,7 +8,7 @@ use crate::{
     engine::{
         decision::Target,
         framework::{ScoreFront, Scorer, TieBand},
-        view::{Candidate, DecodeKv, LoadRow, RequestFacts, Role, WorkerId},
+        view::{Candidate, LoadRow, RequestFacts, Role, WorkerId},
     },
     policies::standard_filters,
     stages::{
@@ -361,7 +361,7 @@ impl LeastLoad {
 
     /// A measured decoder keeps its KV price. Only count-based prices can deduct ended requests.
     #[inline(always)]
-    fn owed_for(
+    fn owed_for<const ESTIMATES: bool>(
         &self,
         facts: &RequestFacts<'_>,
         (c, r): (&Candidate, &LoadRow),
@@ -377,7 +377,11 @@ impl LeastLoad {
                     return Err(owed);
                 }
             }
-            since.sent_now()
+            if ESTIMATES && r.lone_estimate_lead_ms != 0 {
+                self.sent_beside(c, r, since, at)
+            } else {
+                since.sent_now()
+            }
         } else {
             SentCredit::default()
         };
@@ -397,7 +401,7 @@ impl LeastLoad {
         if ended == 0 || !Self::uses_default_rate(c.role) {
             return None;
         }
-        let (in_flight, sent) = (facts.in_flight(c), since.sent_now());
+        let (in_flight, sent) = (facts.in_flight(c), self.sent_beside(c, r, since, at));
         // Deducting past the report's and sends' excess over `in_flight` would move a running
         // request (priced at its share) into `owed_row`'s unaccounted floor (priced whole).
         let cap = (u64::from(r.running) + u64::from(r.queued) + u64::from(sent.requests))
@@ -417,54 +421,40 @@ impl LeastLoad {
         Some(self.owed_row(&less, in_flight, sent, mean, None))
     }
 
-    /// Lowers the cost of a `single` or `prefill` row that holds an estimate of its only rank's
-    /// queue: a token that the estimate and the row's sends both hold is owed once.
+    /// The sends that a row's report does not hold. A token that an estimate of the row's only rank
+    /// holds too is owed by the estimate alone.
     ///
-    /// A decode counts from its pair's decision, so an estimate need not hold it yet. A send of no
-    /// stated size is shared by its text and priced by the mean, so its row keeps its cost.
+    /// A send of no stated size is shared by its text and priced by the mean, so a row with one
+    /// keeps its whole sum.
     #[cold]
     #[inline(never)]
-    fn owe_estimated_once(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        rows: &[u32],
-        out: &mut [f32],
-    ) {
-        let pass = self.sent.pass(facts);
-        for (cost, &i) in out.iter_mut().zip(rows) {
-            let c = &candidates[i as usize];
-            let estimate = c.load.as_ref().filter(|r| r.lone_estimate_lead_ms != 0);
-            let Some(r) = estimate.filter(|_| matches!(c.role, Role::Single | Role::Prefill))
-            else {
-                continue;
-            };
-            let held = pass.of(c);
-            if held.tokens == 0 || held.unsized_requests != 0 {
-                continue;
+    fn sent_beside(&self, c: &Candidate, r: &LoadRow, since: &RankCredit, at: u64) -> SentCredit {
+        let sampled_at = c.load_sampled_at_micros;
+        // A report older than the clock reads 0, which is no date to count from.
+        if r.lone_estimate_lead_ms != 0 && sampled_at != 0 {
+            let delay = self.sent.report_delay_micros;
+            let arrived_at = sampled_at + u64::from(r.lone_estimate_lead_ms) * 1_000;
+            let (counts, shared, unsized_sends) = since.counts_reconciling_single(
+                at,
+                arrived_at.saturating_sub(delay).max(at),
+                r.waiting_uncached_tokens.into(),
+                delay > 0,
+            );
+            if shared != 0 && unsized_sends == 0 {
+                return SentCredit {
+                    requests: counts.requests,
+                    tokens: counts.tokens - shared,
+                    unsized_requests: 0,
+                };
             }
-            let (counts, shared) = pass.counts_shared(c);
-            let sent = SentCredit {
-                requests: counts.requests,
-                tokens: counts.tokens - shared,
-                unsized_requests: 0,
-            };
-            let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-            let owed = self.owed_row(r, facts.in_flight(c), sent, running_mean, None);
-            let once = if Self::uses_default_rate(c.role) {
-                self.wait_of(r, owed, self.default_throughput)
-            } else if r.live_rate > 0 {
-                self.wait_of(r, owed, r.live_rate as f32)
-            } else {
-                // As the walk leaves it: the peers' mean rate divides it behind this pass.
-                owed
-            };
-            *cost = cost.min(once);
         }
+        since.sent_now()
     }
 
+    /// `ESTIMATES`: a row may hold an estimate. Without it no row is asked, since one more test a
+    /// row costs this loop more than 1 %.
     #[inline(never)]
-    fn walk<const SUMS: bool, const KV: bool>(
+    fn walk<const SUMS: bool, const KV: bool, const ESTIMATES: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
@@ -495,8 +485,10 @@ impl LeastLoad {
                         prefill_mean
                     };
                     let entry = sends.entry(c);
-                    let price =
-                        |active| self.owed_for(facts, (c, report), entry, running_mean, active);
+                    let row = (c, report);
+                    let price = |active| {
+                        self.owed_for::<ESTIMATES>(facts, row, entry, running_mean, active)
+                    };
                     let active = kv.filter(|_| c.role == Role::Decode).and_then(|view| {
                         let slot = c.decode_slot?;
                         #[cfg(feature = "in-process")]
@@ -627,17 +619,19 @@ impl LeastLoad {
         sends: &impl ReportedSends,
         (o0, o1): (&mut f32, &mut f32),
     ) -> TieBand {
-        if let Some(view) = facts.decode_kv {
-            return self.reported_pair_kv(facts, view, (c0, c1), (r0, r1), sends, (o0, o1));
+        let estimated = r0.lone_estimate_lead_ms | r1.lone_estimate_lead_ms != 0;
+        if facts.decode_kv.is_some() || estimated {
+            return self.reported_pair_rare(facts, (c0, c1), (r0, r1), sends, (o0, o1));
         }
-        self.reported_pair_with(facts, (c0, c1), (r0, r1), sends, (None, None, 0), (o0, o1))
+        let kv = (None, None, 0);
+        self.reported_pair_with::<false>(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
     }
 
+    /// [`Self::reported_pair`] beside a decode KV measure or an estimate.
     #[inline(never)]
-    fn reported_pair_kv(
+    fn reported_pair_rare(
         &self,
         facts: &RequestFacts<'_>,
-        view: &DecodeKv<'_>,
         (c0, c1): (&Candidate, &Candidate),
         (r0, r1): (&LoadRow, &LoadRow),
         sends: &impl ReportedSends,
@@ -645,7 +639,7 @@ impl LeastLoad {
     ) -> TieBand {
         let decode_slot = |c: &Candidate| c.decode_slot.filter(|_| c.role == Role::Decode);
         let comparable = c0.decode_comparable() && c1.decode_comparable();
-        let kv = match comparable.then_some(view) {
+        let kv = match facts.decode_kv.filter(|_| comparable) {
             #[cfg(feature = "in-process")]
             Some(view) if view.pool_rows != 2 => {
                 let s0 = decode_slot(c0).and_then(|slot| view.slot(slot));
@@ -670,11 +664,11 @@ impl LeastLoad {
             ),
             None => (None, None, 0),
         };
-        self.reported_pair_with(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
+        self.reported_pair_with::<true>(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
     }
 
     #[inline(always)]
-    fn reported_pair_with(
+    fn reported_pair_with<const ESTIMATES: bool>(
         &self,
         facts: &RequestFacts<'_>,
         (c0, c1): (&Candidate, &Candidate),
@@ -697,7 +691,7 @@ impl LeastLoad {
         };
         let owed = |c: &Candidate, r, active_tokens: Option<u32>| {
             let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-            self.owed_for(
+            self.owed_for::<ESTIMATES>(
                 facts,
                 (c, r),
                 sends.entry(c),
@@ -728,21 +722,22 @@ impl LeastLoad {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();
             if facts.decode_kv.is_some() {
-                self.walk::<WHOLE, true>(facts, candidates, rows, out, &sends, &mut walked);
+                self.walk::<WHOLE, true, true>(facts, candidates, rows, out, &sends, &mut walked);
+            } else if facts.estimates {
+                self.walk::<WHOLE, false, true>(facts, candidates, rows, out, &sends, &mut walked);
             } else {
-                self.walk::<WHOLE, false>(facts, candidates, rows, out, &sends, &mut walked);
+                self.walk::<WHOLE, false, false>(facts, candidates, rows, out, &sends, &mut walked);
             }
         } else {
             let pass = self.sent.reads_unlimited();
             let sends = pass.rows();
             if facts.decode_kv.is_some() {
-                self.walk::<WHOLE, true>(facts, candidates, rows, out, &sends, &mut walked);
+                self.walk::<WHOLE, true, true>(facts, candidates, rows, out, &sends, &mut walked);
+            } else if facts.estimates {
+                self.walk::<WHOLE, false, true>(facts, candidates, rows, out, &sends, &mut walked);
             } else {
-                self.walk::<WHOLE, false>(facts, candidates, rows, out, &sends, &mut walked);
+                self.walk::<WHOLE, false, false>(facts, candidates, rows, out, &sends, &mut walked);
             }
-        }
-        if facts.estimates {
-            self.owe_estimated_once(facts, candidates, rows, out);
         }
         let mean_of = || {
             if WHOLE {
@@ -874,8 +869,7 @@ impl Scorer for LeastLoad {
                         o1,
                     );
                 }
-                // The walk takes no pair of decoders of which one alone is measured.
-                (Some(r0), Some(r1)) if !facts.estimates || pair.0.role == Role::Decode => {
+                (Some(r0), Some(r1)) => {
                     return if self.sent.limited() {
                         let pass = self.sent.pass(facts);
                         let sends = pass.rows();
