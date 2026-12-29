@@ -950,6 +950,10 @@ mod prepared_input_plan {
         request.mm_inputs = Some(Box::default());
         request.extra_mm_inputs = vec![sglang_proto::MultimodalInputs::default()];
         let mut plan = prepared_over(media);
+        let original = plan.deadline;
+        plan.limit_deadline(RequestDeadline::after(Duration::from_secs(600)));
+        assert_eq!(plan.deadline, original);
+        assert!(plan.request_deadline.is_none());
         let limit = RequestDeadline::after(Duration::from_secs(5));
         plan.limit_deadline(limit);
         let job = plan.job(&mut request, &workers).unwrap();
