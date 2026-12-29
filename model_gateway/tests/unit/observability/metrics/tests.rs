@@ -28,12 +28,12 @@ use super::{
     *,
 };
 use crate::{
-    config::types::{PolicyConfig, RouterConfig},
+    config::types::RouterConfig,
     policies::PolicyRegistry,
     routers::common::{
         placement::{
             decode_again, select_pair, select_single,
-            tests::{engine_on, one_pair, pairs_of, MODEL},
+            tests::{engine_on, engine_registry, one_pair, pairs_of, MODEL},
             PlacementInputs, Stated,
         },
         snapshot::{RoutingPool, WorkerRegistry},
@@ -95,7 +95,7 @@ impl Shadowing {
         let workers = WorkerRegistry::new();
         let worker = ready_worker("http://h:1", "m");
         workers.register(worker).expect("the worker registers");
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         policies.set_engine(Box::leak(Box::new(InProcess::new(shadowing_spec()))));
         let engine = policies.engine().expect("the engine that was set");
         Self {
@@ -178,7 +178,7 @@ fn a_pair_bindings_shadow_counts_are_published_by_side() {
         let config = RouterConfig::default();
         let spec = config.hosted_policy(&document, &StageRegistry::builtin());
         let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         engine_on(&policies, spec.expect("the gateway loads a pair's shadows"));
         let engine = policies.engine().expect("the engine that was set");
 
@@ -298,7 +298,7 @@ impl Faulty {
         }
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         let spec = spec.expect("the stages hold the scorer");
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
         let engine = policies.engine().expect("the engine that was set");
         engine.set_registry(Arc::new(PanicsAtItsEvents));
@@ -2145,7 +2145,7 @@ fn gateway_under(model: &str, profile: &str) -> (WorkerRegistry, PolicyRegistry)
     let workers = WorkerRegistry::new();
     let registered = workers.register(ready_worker("http://h:1", model));
     assert!(registered.is_some(), "the worker registers");
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let (_, spec) = spec_of_profile(profile, 1);
     policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
     (workers, policies)
