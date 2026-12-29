@@ -2548,7 +2548,7 @@ impl Subscriber {
             yield_for_flush().await;
             return Stamped::Deferred(batch);
         }
-        let sample = self.current(rank);
+        let sample = self.current(index, rank);
         let stamped_at = tokio::time::Instant::now();
         if self.queue_overdue_refreshes(rank).await {
             return Stamped::Deferred(batch);
@@ -2588,10 +2588,9 @@ impl Subscriber {
         Some(self.source.get()?.load_signal()?.version())
     }
 
-    fn current(&mut self, rank: Option<i32>) -> Option<LoadSample> {
+    fn current(&mut self, index: Option<usize>, rank: Option<i32>) -> Option<LoadSample> {
         // Ahead of the sample: a write that the sample may miss stays unread.
         let version = self.signal_version();
-        let index = self.ranks.iter().position(|&known| Some(known) == rank);
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
             clock.read = version.map(|version| (tokio::time::Instant::now(), version));
         }
@@ -2686,7 +2685,7 @@ impl Subscriber {
             if let Some(refreshed) = refreshed.as_deref_mut() {
                 refreshed.push(rank);
             }
-            let Some(sample) = self.current(Some(rank)) else {
+            let Some(sample) = self.current(Some(index), Some(rank)) else {
                 if trailing_due {
                     if let Some(clock) = self.clocks.get_mut(index) {
                         clock.schedule_trailing_refresh(tokio::time::Instant::now());

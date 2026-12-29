@@ -803,37 +803,51 @@ async fn counts_that_fall_at_each_poll_hold_back_no_batch_and_no_failure() {
 
 #[tokio::test(start_paused = true)]
 async fn a_write_during_a_trailing_refresh_is_read_behind_the_tick() {
-    let engine = Counted::new(2, 5);
-    let (_live, rx) = broadcast::channel(4);
-    let start = tokio::time::Instant::now();
-    let mut sub = engine.subscriber(rx);
-    tokio::time::advance(Duration::from_millis(70)).await;
-    replayed(&mut sub, &[(0, 1), (1, 1)]).await;
-    tokio::time::advance(Duration::from_millis(10)).await;
-    assert_eq!(replayed(&mut sub, &[(0, 2)]).await, [None]);
-    assert_eq!(
-        sub.clocks[0].trailing_refresh_at(),
-        Some(start + DEFAULT_LOAD_TICK),
-        "the refresh and the tick fall together"
-    );
-    tokio::time::advance(STAMP_MAX_GAP).await;
+    for (case, primed, second_runs) in [
+        ("a write ahead of the tick too", &[(0, 1), (1, 1)][..], 6),
+        (
+            "no other write, and no record of the second rank",
+            &[(0, 1)],
+            5,
+        ),
+    ] {
+        let engine = Counted::new(2, 5);
+        let (_live, rx) = broadcast::channel(4);
+        let start = tokio::time::Instant::now();
+        let mut sub = engine.subscriber(rx);
+        tokio::time::advance(Duration::from_millis(70)).await;
+        replayed(&mut sub, primed).await;
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert_eq!(replayed(&mut sub, &[(0, 2)]).await, [None]);
+        assert_eq!(
+            sub.clocks[0].trailing_refresh_at(),
+            Some(start + DEFAULT_LOAD_TICK),
+            "the refresh and the tick fall together"
+        );
+        tokio::time::advance(STAMP_MAX_GAP).await;
 
-    engine.runs(1, 6);
-    engine.ends_at_read.store(true, Ordering::Relaxed);
-    let [first, second] = engine.asked();
-    let mut heard = Vec::new();
-    for _ in 0..3 {
-        let batch = next_batch(&mut sub).await;
-        let running = record_of(&batch).running_requests;
-        heard.push((start.elapsed().as_millis(), batch.dp_rank, running));
-        if heard.len() == 1 {
-            assert_eq!(engine.asked(), [first + 1, second + 1], "one read a rank");
+        if second_runs != 5 {
+            engine.runs(1, second_runs);
         }
+        engine.ends_at_read.store(true, Ordering::Relaxed);
+        let [first, second] = engine.asked();
+        let mut heard = Vec::new();
+        for _ in 0..3 {
+            let batch = next_batch(&mut sub).await;
+            let running = u64::from(record_of(&batch).running_requests);
+            heard.push((start.elapsed().as_millis(), batch.dp_rank, running));
+            if heard.len() == 1 {
+                let once = [first + 1, second + 1];
+                assert_eq!(engine.asked(), once, "{case}: one read a rank");
+            }
+        }
+        let told = [
+            (100, Some(0), 2),
+            (100, Some(1), second_runs),
+            (120, Some(0), 1),
+        ];
+        assert_eq!(heard, told, "{case}");
     }
-    assert_eq!(
-        heard,
-        [(100, Some(0), 2), (100, Some(1), 6), (120, Some(0), 1)]
-    );
 }
 
 #[tokio::test(start_paused = true)]
