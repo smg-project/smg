@@ -99,6 +99,7 @@ async fn replayed_mark_survives_rate_limited_stamps_deferrals_and_load_only_path
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
+        signal_read: None,
     };
 
     let r0 = next_batch(&mut sub).await;

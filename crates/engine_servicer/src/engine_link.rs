@@ -196,7 +196,7 @@ pub(crate) struct EngineLink {
     pub(crate) error: Mutex<Option<String>>,
     pub(crate) liveness: EngineLiveness,
     /// Bumped on connect, when the state drops, and at every write that may move a rank's load
-    /// record; records-only streams wait on it.
+    /// record; the streams that carry load records wait on it.
     pub(crate) load_signal: LoadSignal,
 }
 

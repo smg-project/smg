@@ -326,6 +326,7 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
+        signal_read: None,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -470,6 +471,7 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
+        signal_read: None,
     };
     let _ = tx_bare.send(Live::Batch(Arc::new(LiveBatch::new(
         common::KvEventBatch {
@@ -483,6 +485,114 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
     assert_eq!(no_source.sequence_number, 1);
     assert!(no_source.load.is_none());
     assert_eq!(no_source.publisher_incarnation, INC);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_is_reported_ahead_of_the_load_tick() {
+    struct Counted {
+        running: [AtomicU64; 2],
+        moved: LoadSignal,
+    }
+    impl Counted {
+        fn runs(&self, rank: usize, running: u64) {
+            self.running[rank].store(running, Ordering::Relaxed);
+            self.moved.bump();
+        }
+    }
+    impl LoadSource for Counted {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = usize::try_from(dp_rank?).ok()?;
+            let running = self.running[rank].load(Ordering::Relaxed);
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(running).ok()?,
+                ..Default::default()
+            })
+        }
+
+        fn load_signal(&self) -> Option<LoadSignal> {
+            Some(self.moved.clone())
+        }
+    }
+
+    let engine = Arc::new(Counted {
+        running: [AtomicU64::new(2), AtomicU64::new(5)],
+        moved: LoadSignal::default(),
+    });
+    let relay = KvEventRelay::new(RelayConfig::for_publisher(
+        "tcp://127.0.0.1:1",
+        None,
+        "kv",
+        2,
+    ));
+    let (_live, rx) = broadcast::channel(4);
+    let (source, source_installed) = load_slot(Some(Arc::clone(&engine) as Arc<dyn LoadSource>));
+    let start = tokio::time::Instant::now();
+    let mut sub = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        refilled: false,
+        pending_live: None,
+        rx,
+        generation: 0,
+        incarnation: 0,
+        sent: BTreeMap::new(),
+        ranks: vec![0, 1],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source,
+        source_installed,
+        engine_closed: None,
+        engine_closed_checked: true,
+        records_before_first_batch: true,
+        load_tick: DEFAULT_LOAD_TICK,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+        clocks: vec![RankClock::new(), RankClock::new()],
+        subscribed_at: start,
+        next_tick: None,
+        tick_sleep: None,
+        due: VecDeque::new(),
+        prefer_live: false,
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
+        has_unstamped_buffered: false,
+        signal_read: None,
+    };
+    let mut heard = Vec::new();
+    let mut hear = async |sub: &mut Subscriber| {
+        let batch = next_batch(sub).await;
+        assert!(load_only_marker(&batch));
+        let running = record_of(&batch).running_requests;
+        heard.push((start.elapsed().as_millis(), batch.dp_rank, running));
+    };
+    let wait = || tokio::time::advance(Duration::from_millis(30));
+
+    hear(&mut sub).await;
+    hear(&mut sub).await;
+    wait().await;
+    engine.runs(0, 3);
+    hear(&mut sub).await;
+    wait().await;
+    engine.runs(0, 2);
+    hear(&mut sub).await;
+    engine.runs(0, 1);
+    hear(&mut sub).await;
+    engine.runs(1, 6);
+    hear(&mut sub).await;
+    assert_eq!(
+        heard,
+        [
+            (100, Some(0), 2),
+            (100, Some(1), 5),
+            (200, Some(0), 3),
+            (230, Some(0), 2),
+            (250, Some(0), 1),
+            (300, Some(1), 6),
+        ],
+        "a start waits for the tick; an end goes out at once, one read each 20 ms"
+    );
 }
 
 #[tokio::test]

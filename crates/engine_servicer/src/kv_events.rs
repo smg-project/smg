@@ -21,7 +21,7 @@ use std::{
 };
 
 use engine_zmq_adapter::ZmqEngineClient;
-use engine_zmq_client::codec::TrailingTolerant;
+use engine_zmq_client::{codec::TrailingTolerant, LoadSignal};
 use futures::stream;
 use parking_lot::MutexGuard;
 use smg_grpc_client::common_proto::{self as common};
@@ -619,6 +619,11 @@ mod load_source {
             None
         }
 
+        /// Bumped at every write that may move a record.
+        fn load_signal(&self) -> Option<LoadSignal> {
+            None
+        }
+
         /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
         /// snapshot chunk or a `load_only` batch.
         fn note_engine_progress(&self) {}
@@ -832,6 +837,10 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
         self.0.upgrade()?.engine_link().closed()
     }
 
+    fn load_signal(&self) -> Option<LoadSignal> {
+        Some(self.0.upgrade()?.engine_link().load_signal.clone())
+    }
+
     fn note_engine_progress(&self) {
         if let Some(state) = self.0.upgrade() {
             state.engine_link().note_engine_progress();
@@ -941,6 +950,12 @@ impl RankClock {
         } else {
             false
         }
+    }
+
+    fn ran_more_than(&self, current: &common::EngineLoad) -> bool {
+        self.last_record
+            .as_ref()
+            .is_some_and(|last| last.running_requests > current.running_requests)
     }
 
     pub(crate) fn stamp_gate(&self, now: tokio::time::Instant) -> StampGate {
@@ -1578,6 +1593,17 @@ pub(crate) async fn engine_dead(closed: &mut Option<watch::Receiver<bool>>) {
     std::future::pending::<()>().await;
 }
 
+/// Waits for a write that `read` did not see, and until [`STAMP_MAX_GAP`] behind that read.
+async fn loads_moved(signal: Option<&LoadSignal>, read: Option<(tokio::time::Instant, u64)>) {
+    let Some(signal) = signal else {
+        return std::future::pending().await;
+    };
+    if let Some((at, seen)) = read {
+        signal.changed(seen).await;
+        tokio::time::sleep_until(at + STAMP_MAX_GAP).await;
+    }
+}
+
 /// The receiver count is exact because the send reads it under the lock in which subscribe adds a
 /// receiver; a receiver that lags or drops leaves its claim unmade.
 struct LiveBatch {
@@ -1677,6 +1703,10 @@ impl LoadSource for RevocableLoadSource {
 
     fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
         (!self.1.load(Ordering::Acquire)).then(|| self.0.engine_closed())?
+    }
+
+    fn load_signal(&self) -> Option<LoadSignal> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load_signal())?
     }
 
     fn note_engine_progress(&self) {
@@ -2203,6 +2233,7 @@ impl KvEventRelay {
             last_telemetry_at: BTreeMap::new(),
             yield_before_next: false,
             has_unstamped_buffered: false,
+            signal_read: None,
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -2455,11 +2486,14 @@ struct Subscriber {
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
     yield_before_next: bool,
     has_unstamped_buffered: bool,
+    /// When the records were last read for a write, and the [`LoadSignal`] version before that read.
+    signal_read: Option<(tokio::time::Instant, u64)>,
 }
 
 enum Waited {
     Live(Result<Live, broadcast::error::RecvError>),
     Tick(tokio::time::Instant),
+    LoadsMoved,
     EngineDead,
 }
 
@@ -2538,6 +2572,24 @@ impl Subscriber {
             .iter()
             .filter_map(RankClock::trailing_refresh_at)
             .fold(next_tick, tokio::time::Instant::min)
+    }
+
+    /// A rank that runs fewer requests than its last record says is due a record at once: a
+    /// request's end stores no block, so no KV event carries it.
+    fn refresh_freed_ranks(&mut self) {
+        let Some((source, signal)) = self.source.get().and_then(|s| Some((s, s.load_signal()?)))
+        else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        // The version is taken before the read: a later write is read on the next pass.
+        self.signal_read = Some((now, signal.version()));
+        for (clock, &rank) in self.clocks.iter_mut().zip(&self.ranks) {
+            let current = source.load(Some(rank));
+            if current.is_some_and(|current| clock.ran_more_than(&current)) {
+                clock.trailing_refresh_at = Some(now);
+            }
+        }
     }
 
     fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
@@ -2824,18 +2876,22 @@ impl Subscriber {
                 if sleep.deadline() != wake {
                     sleep.as_mut().reset(wake);
                 }
+                let signal = self.source.get().and_then(|source| source.load_signal());
+                let moved = loads_moved(signal.as_ref(), self.signal_read);
                 if self.prefer_live {
                     tokio::select! {
                         biased;
                         () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
                         received = self.rx.recv() => Waited::Live(received),
                         () = sleep.as_mut() => Waited::Tick(next_tick),
+                        () = moved => Waited::LoadsMoved,
                     }
                 } else {
                     tokio::select! {
                         biased;
                         () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
                         () = sleep.as_mut() => Waited::Tick(next_tick),
+                        () = moved => Waited::LoadsMoved,
                         received = self.rx.recv() => Waited::Live(received),
                     }
                 }
@@ -2847,6 +2903,10 @@ impl Subscriber {
             };
             let received = match waited {
                 Waited::EngineDead => return Some(self.fail_engine_dead()),
+                Waited::LoadsMoved => {
+                    self.refresh_freed_ranks();
+                    continue;
+                }
                 Waited::Tick(mut next_tick) => {
                     if self.has_unstamped_buffered {
                         self.has_unstamped_buffered = false;
