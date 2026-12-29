@@ -1290,6 +1290,14 @@ def _install_mooncake_staging_pool(encoder):
             off, count, pending = 0, 0, None
             aux = getattr(ctx, "aux_data", None) or {}
             orig_sizes = aux.get("original_image_sizes")
+            video_ts = aux.get("video_timestamps")
+            spg_ts = aux.get("second_per_grid_ts")
+            total_items = sum(ctx.items_per_req)
+            slice_video_ts = isinstance(video_ts, (list, tuple)) and len(video_ts) == total_items
+            slice_spg_ts = spg_ts is not None and (
+                (isinstance(spg_ts, (list, tuple)) and len(spg_ts) == total_items)
+                or (bool(getattr(spg_ts, "shape", None)) and int(spg_ts.shape[0]) == total_items)
+            )
             grid = getattr(getattr(ctx, "preprocess_result", None), "grid_thw", None)
             try:
                 for req, n, emb in zip(reqs, ctx.items_per_req, batch.slots):
@@ -1297,6 +1305,10 @@ def _install_mooncake_staging_pool(encoder):
                     req_aux = dict(aux)
                     if orig_sizes is not None:
                         req_aux["original_image_sizes"] = orig_sizes[off:end]
+                    if slice_video_ts:
+                        req_aux["video_timestamps"] = video_ts[off:end]
+                    if slice_spg_ts:
+                        req_aux["second_per_grid_ts"] = spg_ts[off:end]
                     mm_data = emb_data_cls(
                         req["req_id"],
                         req["num_parts"],

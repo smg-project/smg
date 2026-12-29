@@ -838,7 +838,6 @@ class RustPreprocessorBridge:
         has_second_per_grid = None
         has_video_timestamps = None
         all_keys_valid = True
-        keys_from_rust_hashes = True
         total_item_offset = 0
         sg = None
 
@@ -851,7 +850,6 @@ class RustPreprocessorBridge:
             if art_v2 is not None:
                 kind = art_v2.get("kind")
                 if kind == "cache_hit":
-                    keys_from_rust_hashes = False
                     if is_video:
                         raise ValueError("cache_hit artifact is supported for images only")
                     item_keys_hex = art_v2.get("item_keys") or []
@@ -900,7 +898,6 @@ class RustPreprocessorBridge:
                 hit_pinned = None
                 hit_keys = None
                 if is_partial_hit:
-                    keys_from_rust_hashes = False
                     if is_video:
                         raise ValueError("partial_cache_hit artifact is supported for images only")
                     hit_indices = art_v2.get("hit_indices")
@@ -1039,7 +1036,6 @@ class RustPreprocessorBridge:
                                 )
                             )
                     elif req_keys_valid and need_legacy_keys:
-                        keys_from_rust_hashes = False
                         batch_keys = _hash_batch_items(
                             self.stable_identity_ns,
                             modality,
@@ -1054,7 +1050,6 @@ class RustPreprocessorBridge:
                         else:
                             req_keys.extend(batch_keys)
                     else:
-                        keys_from_rust_hashes = False
                         req_keys_valid = False
                     pixels.append(pixel)
                     req_grids.append(grid)
@@ -1121,7 +1116,6 @@ class RustPreprocessorBridge:
                 continue
 
             # Legacy protobuf artifact path (retained for backward compatibility and unit tests).
-            keys_from_rust_hashes = False
             if sg is None:
                 from smg_grpc_proto.generated import sglang_scheduler_pb2 as sg
 
@@ -1224,8 +1218,6 @@ class RustPreprocessorBridge:
             result._smg_batch_rids = tuple(batch_rids)
         if all_keys_valid and len(all_keys) == len(counts):
             result._smg_item_keys = all_keys
-            if keys_from_rust_hashes:
-                result._smg_rank_uniform_keys = True
         if has_cache_hit:
             if self.rank == 0:
                 if rank0_cache_error is None and (
@@ -1624,8 +1616,17 @@ def _resolve_tp_cpu_sync(encoder, tp_size=None):
     return cpu_group, src_rank
 
 
+def _resolve_tp_video_cpu_sync(encoder, tp_size):
+    """Return ``(cpu_group, src_rank)`` for TP > 1 video batch coordination, or ``None``."""
+    cached = getattr(encoder, "_smg_tp_video_cpu_sync", _TP_CPU_SYNC_UNSET)
+    if cached is not _TP_CPU_SYNC_UNSET:
+        return cached
+    return _resolve_tp_cpu_sync(encoder, tp_size)
+
+
 def _negotiate_tp_item_cache(encoder, rank, tp_size):
     """Agree across TP ranks at startup on collective availability and cache activation."""
+    encoder._smg_tp_video_cpu_sync = None
     try:
         import torch
     except ImportError:
@@ -1718,6 +1719,7 @@ def _negotiate_tp_item_cache(encoder, rank, tp_size):
                         tp_size,
                     )
             return None, 0
+        encoder._smg_tp_video_cpu_sync = tp_sync
         if not rank0_wants:
             return None, 0
         return tp_sync, budget_bytes
@@ -1940,6 +1942,26 @@ def _slice_video_preproc_for_forward(preproc, forward_indices, token_counts):
     )
 
 
+def _fused_video_aux_sliceable(ctx, n_items):
+    """Return True when every non-None field in ``ctx.aux_data`` slices cleanly per request."""
+    aux = getattr(ctx, "aux_data", None) or {}
+    for key, val in aux.items():
+        if val is None or key == "original_image_sizes":
+            continue
+        if key == "video_timestamps":
+            if not (isinstance(val, (list, tuple)) and len(val) == n_items):
+                return False
+        elif key == "second_per_grid_ts":
+            if not (
+                (isinstance(val, (list, tuple)) and len(val) == n_items)
+                or (bool(getattr(val, "shape", None)) and int(val.shape[0]) == n_items)
+            ):
+                return False
+        else:
+            return False
+    return True
+
+
 async def _dedup_compute_video_embedding(
     original, encoder, ctx, token_counts, *, keep_on_gpu=False
 ):
@@ -1949,11 +1971,17 @@ async def _dedup_compute_video_embedding(
     n_items = len(token_counts)
     if n_items <= 1 or n_items != ctx.num_items:
         return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+    # Keep SGLang's prefix MM cache in charge of single-request CPU batches when enabled.
+    if (
+        not keep_on_gpu
+        and len(getattr(ctx, "items_per_req", None) or ()) == 1
+        and getattr(getattr(encoder, "server_args", None), "enable_prefix_mm_cache", False)
+    ):
+        return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
 
     preproc = ctx.preprocess_result
     smg_keys = getattr(preproc, "_smg_item_keys", None)
     tp_size = _resolve_encoder_tp_size(encoder)
-    tp_sync = _resolve_tp_cpu_sync(encoder, tp_size) if tp_size > 1 else None
     rank = getattr(encoder, "rank", 0) if tp_size > 1 else 0
 
     def _plan_local():
@@ -1968,8 +1996,15 @@ async def _dedup_compute_video_embedding(
             return None, None
         return groups, build_preproc
 
-    if tp_size > 1 and tp_sync is not None:
+    if tp_size > 1:
+        tp_sync = _resolve_tp_video_cpu_sync(encoder, tp_size)
+        dist = getattr(torch, "distributed", None)
+        all_reduce = getattr(dist, "all_reduce", None)
+        all_gather_obj = getattr(dist, "all_gather_object", None)
+        if tp_sync is None or not (callable(all_reduce) or callable(all_gather_obj)):
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
         decision = torch.zeros(n_items + 1, dtype=torch.uint8)
+        prep_err = torch.zeros(1, dtype=torch.int64)
         groups = build_preproc = None
         if rank == 0:
             try:
@@ -1982,32 +2017,55 @@ async def _dedup_compute_video_embedding(
                     decision[0] = _TP_CACHE_FALLBACK
             except BaseException:
                 decision[0] = _TP_CACHE_ERROR
-                torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
+                dist.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
                 raise
-        torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
+        dist.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
         mode = int(decision[0].item())
         if mode == _TP_CACHE_ERROR:
             raise ValueError("rank 0 video batch dedup preparation failed")
         if mode == _TP_CACHE_FALLBACK:
             return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
         forward_indices = [i for i in range(n_items) if int(decision[i + 1].item()) != 0]
-        if not forward_indices:
-            raise ValueError("TP video batch dedup received empty forward indices")
-        if rank != 0:
-            build_preproc = _slice_video_preproc_for_forward(preproc, forward_indices, token_counts)
-            if build_preproc is None:
-                raise ValueError("TP follower video metadata slicing mismatch")
+        mm_items = None
+        prep_exc = None
+        try:
+            if not forward_indices:
+                raise ValueError("TP video batch dedup received empty forward indices")
+            if rank != 0:
+                build_preproc = _slice_video_preproc_for_forward(
+                    preproc, forward_indices, token_counts
+                )
+                if build_preproc is None:
+                    raise ValueError("TP follower video metadata slicing mismatch")
+            mm_items = encoder._build_model_mm_items(
+                ctx.mm_feature, build_preproc, forward_indices, ctx.modality
+            )
+        except BaseException as exc:
+            prep_err[0] = 1
+            prep_exc = exc
+        try:
+            if callable(all_reduce):
+                all_reduce(prep_err, group=tp_sync[0])
+                any_err = int(prep_err[0].item()) != 0
+            else:
+                flags = [None] * tp_size
+                all_gather_obj(flags, prep_exc is not None, group=tp_sync[0])
+                any_err = any(flags)
+            if any_err:
+                if prep_exc is not None:
+                    raise prep_exc
+                raise ValueError("TP video batch dedup preparation failed on peer rank")
+        finally:
+            prep_exc = None
     else:
-        if tp_size > 1 and not getattr(preproc, "_smg_rank_uniform_keys", False):
-            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
         groups, build_preproc = _plan_local()
         if groups is None:
             return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
         forward_indices = list(groups)
+        mm_items = encoder._build_model_mm_items(
+            ctx.mm_feature, build_preproc, forward_indices, ctx.modality
+        )
 
-    mm_items = encoder._build_model_mm_items(
-        ctx.mm_feature, build_preproc, forward_indices, ctx.modality
-    )
     forward_token_counts = [token_counts[i] for i in forward_indices]
     forward_start = time.perf_counter()
     with torch.inference_mode():
@@ -2018,8 +2076,13 @@ async def _dedup_compute_video_embedding(
             unique_embedding = unique_embedding.cpu()
     emb_shape = getattr(unique_embedding, "shape", None)
     if not emb_shape or int(emb_shape[0]) != sum(forward_token_counts):
+        detail = (
+            f"{int(emb_shape[0]) if emb_shape else 'shapeless'} rows for "
+            f"{sum(forward_token_counts)} tokens of {len(forward_indices)}/{n_items} videos"
+        )
         if tp_size > 1:
-            raise ValueError("TP video embedding token count mismatch")
+            raise ValueError(f"TP video embedding token count mismatch: {detail}")
+        logger.warning("Video batch dedup forward returned %s; recomputing the full batch", detail)
         return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
     if rank != 0:
         return None
@@ -2041,6 +2104,8 @@ async def _dedup_compute_video_embedding(
     active_pool, fused_prestage, _, batch_rids, req_id, items_per_req = _resolve_prestage_target(
         encoder, ctx, preproc, n_items, keep_on_gpu
     )
+    if fused_prestage and not _fused_video_aux_sliceable(ctx, n_items):
+        active_pool, fused_prestage = None, False
     return await _assemble_embedding_slices(
         assembled,
         unique_embedding.device,

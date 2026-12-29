@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import struct
 import sys
@@ -10,7 +11,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace as NS
 
 import pytest
-from smg_grpc_servicer.sglang import epd_encoder
+from smg_grpc_servicer.sglang import epd_encoder, epd_staging_pool
 
 
 class _Dev:
@@ -18,9 +19,10 @@ class _Dev:
         self.type, self.index = kind, index
 
     def __eq__(self, other):
-        return isinstance(other, _Dev) and (self.type, self.index) == (
-            other.type,
-            self.index if self.type != "cpu" else self.index,
+        return (
+            isinstance(other, _Dev)
+            and self.type == other.type
+            and (self.type == "cpu" or self.index == other.index)
         )
 
 
@@ -93,9 +95,8 @@ class _Tensor:
         return _Tensor(self._cur(), dtype=self.dtype, dev=_Dev("cpu"))
 
     def copy_(self, src, non_blocking=False):
-        self._data[self._off : self._off + self._len] = [
-            list(r) if isinstance(r, list) else r for r in src._cur()
-        ]
+        vals = [list(r) if isinstance(r, list) else r for r in src._cur()]
+        self._data[self._off : self._off + self._len] = vals
         return self
 
     def rows(self):
@@ -108,13 +109,12 @@ class _Dec(list):
         return NS(item=lambda v=val: v) if isinstance(idx, int) else val
 
 
-def _install_torch(monkeypatch, *, broadcast=None):
+def _install_torch(monkeypatch, *, dist=None):
     def _empty(shape, dtype="bf16", device="cpu", **_kw):
         dev = device if isinstance(device, _Dev) else _Dev(device)
         if isinstance(shape, int) or len(shape) == 1:
-            return _Tensor(
-                [0.0] * (shape if isinstance(shape, int) else shape[0]), dtype=dtype, dev=dev
-            )
+            n = shape if isinstance(shape, int) else shape[0]
+            return _Tensor([0.0] * n, dtype=dtype, dev=dev)
         return _Tensor([[0.0] * shape[1] for _ in range(shape[0])], dtype=dtype, dev=dev)
 
     def _split(t, sizes, dim=0):
@@ -150,13 +150,13 @@ def _install_torch(monkeypatch, *, broadcast=None):
             frombuffer=_frombuf,
             no_grad=nullcontext,
             inference_mode=nullcontext,
-            distributed=NS(broadcast=broadcast) if broadcast is not None else NS(),
+            distributed=dist if dist is not None else NS(),
         ),
     )
 
 
 def _fake_pool(dev=_Dev("cuda", 0)):
-    pool, nxt = NS(device=dev, prestaged={}), [0]
+    pool, nxt = NS(device=dev, prestaged={}, _buffer=object()), [0]
 
     def _alloc(_nbytes):
         sid = nxt[0]
@@ -171,13 +171,22 @@ def _fake_pool(dev=_Dev("cuda", 0)):
             sid,
         )
 
-    def _reg(t, _p, _nb, _s, _l, *, req_id, owner, event=None):
+    def _reg(t, ptr, _nb, sid, lease, *, req_id, owner, event=None):
+        t.data_ptr = lambda p=ptr: p
         pool.prestaged[req_id] = t
+        pool._claims[req_id] = (sid, lease, event)
 
+    pool._claims = {}
     pool.has_prestaged = lambda rid: rid in pool.prestaged
     pool.try_alloc = _alloc
-    pool.acquire_lease = lambda sid, event=None: NS(disarm=lambda: None, slot_id=sid)
+    pool.acquire_lease = lambda sid, event=None: NS(
+        disarm=lambda: None, mark_ready=lambda: None, _slot_id=sid
+    )
     pool.register_prestaged = _reg
+    pool.claim_prestaged = lambda _ptr, _nb, *, req_id=None, tensor=None: pool._claims.pop(
+        req_id, None
+    )
+    pool.contains_ptr = lambda _p: False
     pool.discard_prestaged = lambda rid: pool.prestaged.pop(rid, None)
     pool.release = lambda _sid: None
     return pool
@@ -187,33 +196,65 @@ def _key(n):
     return bytes([n]) * 32
 
 
-def _enc(*, rank=0, tp=1, sync=None, pool=None, fused=False, cache=None, budget=0):
+def _enc(
+    *,
+    rank=0,
+    tp=1,
+    sync=None,
+    video_sync=epd_encoder._TP_CPU_SYNC_UNSET,
+    pool=None,
+    fused=False,
+    cache=None,
+    budget=0,
+    prefix_cache=False,
+    build_items=None,
+):
     enc = NS(
         rank=rank,
         device=_Dev("cuda", rank),
+        server_args=NS(enable_prefix_mm_cache=prefix_cache),
         _smg_tp_size=tp,
         _smg_item_cache_budget_bytes=budget,
         _smg_mooncake_staging_pool=pool,
         _smg_fused_prestaging_enabled=fused,
-        _build_model_mm_items=lambda _f, pre, idx, _m: (list(idx), pre.mm_inputs),
+        _build_model_mm_items=(
+            build_items
+            if build_items is not None
+            else (lambda _f, pre, idx, _m: (list(idx), pre.mm_inputs))
+        ),
     )
     if cache is not None:
         enc._smg_item_cache = cache
     if tp > 1:
         enc._smg_tp_cpu_sync = sync
+        if video_sync is not epd_encoder._TP_CPU_SYNC_UNSET:
+            enc._smg_tp_video_cpu_sync = video_sync
     return enc
 
 
-def _vctx(tokens, keys, fn, *, mm=None, rid="v0", rids=None, ipr=None, uniform=False, health=False):
+def _vctx(
+    tokens,
+    keys,
+    fn,
+    *,
+    mm=None,
+    grid=None,
+    rid="v0",
+    rids=None,
+    ipr=None,
+    aux=None,
+    health=False,
+):
     n = len(tokens)
-    grid = [[2, 2, 2]] * n
+    grid_rows = [[2, 2, 2]] * n if grid is None else grid
     if mm is None:
-        mm = {"pixel_values_videos": _Tensor([[1.0] * 4] * n), "video_grid_thw": _Tensor(grid)}
-    pre = NS(mm_inputs=mm, grid_thw=_Tensor(grid), token_counts=list(tokens))
+        mm = {
+            "pixel_values_videos": _Tensor([[1.0] * 4] * n),
+            "video_grid_thw": _Tensor(grid_rows),
+        }
+    pre = NS(mm_inputs=mm, grid_thw=_Tensor(grid_rows), token_counts=list(tokens))
     if keys is not None:
         pre._smg_item_keys = list(keys)
-    if uniform:
-        pre._smg_rank_uniform_keys = True
     if rids is not None:
         pre._smg_batch_rids = tuple(rids)
     return NS(
@@ -225,6 +266,7 @@ def _vctx(tokens, keys, fn, *, mm=None, rid="v0", rids=None, ipr=None, uniform=F
         get_feature_fn=fn,
         req_id=rid,
         items_per_req=[n] if ipr is None else list(ipr),
+        aux_data=aux or {},
         use_global_cache=False,
     )
 
@@ -240,7 +282,7 @@ def _feat(seen, row_map, *, dev=_Dev("cuda", 0), seen_mm=None):
     return _fn
 
 
-def _compact_req(rid, *, item_hash="a" * 64, vts=None, spg=None, with_hash=True):
+def _compact_req(rid, *, item_hash="a" * 64, vts=None, spg=None):
     batch = {
         "pixel_dtype": "float32",
         "pixel_shape": [8, 1],
@@ -248,9 +290,8 @@ def _compact_req(rid, *, item_hash="a" * 64, vts=None, spg=None, with_hash=True)
         "pixel_nbytes": 32,
         "grid_thw": [[2, 2, 2]],
         "placeholder_lengths": [1, 1],
+        "item_hashes": [item_hash],
     }
-    if with_hash:
-        batch["item_hashes"] = [item_hash]
     if vts is not None:
         batch["video_timestamps"] = vts
     if spg is not None:
@@ -265,15 +306,13 @@ def _compact_req(rid, *, item_hash="a" * 64, vts=None, spg=None, with_hash=True)
     return {"req_id": rid, "mm_items": [{}], epd_encoder.ARTIFACT_V2_KEY: art}
 
 
-def _bridge_ctx(reqs, fn, *, rank=0, tp=1, sink=None):
+def _bridge_ctx(reqs, fn):
     orig = NS(
         get_num_patches=lambda r, _m: int(r[0]) * int(r[1]) * int(r[2]),
         get_num_tokens=lambda r, _m: (int(r[0]) * int(r[1]) * int(r[2])) // 4,
         supports_modality=lambda _m: True,
     )
-    bridge = epd_encoder.RustPreprocessorBridge(
-        orig, 1024 * 1024, identity_sink=sink, rank=rank, tp_size=tp, item_cache_enabled=False
-    )
+    bridge = epd_encoder.RustPreprocessorBridge(orig, 1024 * 1024, item_cache_enabled=False)
     res, ipr = bridge._materialize_batch(reqs, NS(name="VIDEO"))
     ctx = NS(
         is_health_check=False,
@@ -284,6 +323,7 @@ def _bridge_ctx(reqs, fn, *, rank=0, tp=1, sink=None):
         get_feature_fn=fn,
         req_id=reqs[0]["req_id"],
         items_per_req=ipr,
+        aux_data={},
         use_global_cache=False,
     )
     return res, ctx
@@ -319,7 +359,7 @@ async def test_video_same_request_and_mixed_duplicates_dedup_without_touching_ca
     rv1, rv2 = [[1.0] * 4, [2.0] * 4], [[3.0] * 4, [4.0] * 4, [5.0] * 4]
 
     # 1. [V, V] with ITEM_CACHE_MB=0 + single-request Mooncake pre-staging; unique tensor drops.
-    pool, seen, refs = _fake_pool(), [], []
+    pool, seen, refs = _fake_pool(_Dev("cuda", 0)), [], []
 
     def _track(built):
         t = _feat(seen, {0: rv1})(built)
@@ -331,7 +371,14 @@ async def test_video_same_request_and_mixed_duplicates_dedup_without_touching_ca
     assert seen == [[0]] and out_gpu.rows() == rv1 + rv1 and pool.prestaged["v-gpu"] is out_gpu
     assert refs[0]() is None and metrics == {"forward": ["video"], "cache": []}
 
-    # 2. CPU (ZMQ) path with [V, V] never touches an attached PerItemEmbeddingCache or D2H.
+    # Cross-device staging pool (cuda:0 pool vs cuda:1 embedding) must be skipped cleanly.
+    seen_xd = []
+    fn_xd = _feat(seen_xd, {0: rv1}, dev=_Dev("cuda", 1))
+    out_xd = await _go(_enc(pool=pool), _vctx([2, 2], [kv1, kv1], fn_xd, rid="v-xd"))
+    assert seen_xd == [[0]] and out_xd.device == _Dev("cuda", 1) and "v-xd" not in pool.prestaged
+
+    # 2. CPU (ZMQ) path with [V, V] never touches an attached PerItemEmbeddingCache or D2H,
+    # while prefix-MM-cached single-request CPU batches delegate back to original.
     img_cache = epd_encoder.PerItemEmbeddingCache(1024)
     img_cache.put(_key(99), _Tensor([[9.0] * 4], dev="cpu"))
     for name in ("get", "put", "wait_inflight", "offload_misses"):
@@ -342,33 +389,43 @@ async def test_video_same_request_and_mixed_duplicates_dedup_without_touching_ca
     assert seen_cpu == [[0]] and out_cpu.device.type == "cpu" and out_cpu.rows() == rv1 + rv1
     assert img_cache.hits == img_cache.misses == img_cache.inflight_bytes == 0
     assert len(img_cache) == 1
+    assert (
+        await _go(_enc(prefix_cache=True), _vctx([2, 2], [kv1, kv1], _forbid), gpu=False)
+        == "original"
+    )
+    assert orig_calls == [False]
+    orig_calls.clear()
 
-    # 3. Mixed [V1, V2, V1] slices video_timestamps & second_per_grid_ts without mutating inputs.
+    # 3. Non-prefix [V1, V1, V2] -> [0, 2] slices video_timestamps & second_per_grid_ts by index
+    # (not prefix [:k]) without mutating or rebinding preproc.mm_inputs.
     base = {
         "pixel_values_videos": _Tensor([[1.0] * 4] * 3),
-        "video_grid_thw": _Tensor([[2, 2, 2], [3, 2, 2], [2, 2, 2]]),
+        "video_grid_thw": _Tensor([[2, 2, 2], [2, 2, 2], [3, 2, 2]]),
     }
-    vts = [[0.25, 1.25], [0.5, 1.5, 2.5], [0.25, 1.25]]
+    vts = [[0.25, 1.25], [0.25, 1.25], [0.5, 1.5, 2.5]]
     mm_vts = {**base, "video_timestamps": list(vts)}
     seen_v, v_in = [], []
-    fn_v = _feat(seen_v, {0: rv1, 1: rv2}, seen_mm=v_in)
-    out_v = await _go(_enc(), _vctx([2, 3, 2], [kv1, kv2, kv1], fn_v, mm=mm_vts))
-    assert seen_v == [[0, 1]] and out_v.rows() == rv1 + rv2 + rv1
+    fn_v = _feat(seen_v, {0: rv1, 2: rv2}, seen_mm=v_in)
+    ctx_v = _vctx([2, 2, 3], [kv1, kv1, kv2], fn_v, mm=mm_vts)
+    out_v = await _go(_enc(), ctx_v)
+    assert seen_v == [[0, 2]] and out_v.rows() == rv1 + rv1 + rv2
     assert v_in[0]["video_timestamps"] == [[0.25, 1.25], [0.5, 1.5, 2.5]]
-    assert mm_vts["video_timestamps"] == vts
+    assert ctx_v.preprocess_result.mm_inputs is mm_vts and mm_vts["video_timestamps"] == vts
 
-    mm_spg = {**base, "second_per_grid_ts": _Tensor([1.0, 2.0, 1.0], dtype="f32")}
+    mm_spg = {**base, "second_per_grid_ts": _Tensor([1.0, 1.0, 2.0], dtype="f32")}
     seen_s, s_in = [], []
-    fn_s = _feat(seen_s, {0: rv1, 1: rv2}, seen_mm=s_in)
-    out_s = await _go(_enc(), _vctx([2, 3, 2], [kv1, kv2, kv1], fn_s, mm=mm_spg))
-    assert seen_s == [[0, 1]] and out_s.rows() == rv1 + rv2 + rv1
+    fn_s = _feat(seen_s, {0: rv1, 2: rv2}, seen_mm=s_in)
+    ctx_s = _vctx([2, 2, 3], [kv1, kv1, kv2], fn_s, mm=mm_spg)
+    out_s = await _go(_enc(), ctx_s)
+    assert seen_s == [[0, 2]] and out_s.rows() == rv1 + rv1 + rv2
     assert s_in[0]["second_per_grid_ts"]._data == [1.0, 2.0]
-    assert mm_spg["second_per_grid_ts"]._data == [1.0, 2.0, 1.0] and not orig_calls
+    assert ctx_s.preprocess_result.mm_inputs is mm_spg
+    assert mm_spg["second_per_grid_ts"]._data == [1.0, 1.0, 2.0] and not orig_calls
 
 
 @pytest.mark.asyncio
-async def test_video_fused_burst_prestaging_and_distinct_metadata_fallbacks(monkeypatch):
-    """Fused duplicate video bursts pre-stage per request; distinct timing or bad layouts fallback."""
+async def test_video_fused_staging_slices_timing_metadata_and_handles_fallbacks(monkeypatch):
+    """Fused video pre-staging slices timing metadata per request; bad/distinct inputs fallback."""
     _install_torch(monkeypatch)
     monkeypatch.setattr(epd_encoder, "_prepare_device_sync", lambda _d: (None, None, lambda: None))
     pre_mod = "sglang.srt.disaggregation.encoder.preprocessor"
@@ -382,23 +439,78 @@ async def test_video_fused_burst_prestaging_and_distinct_metadata_fallbacks(monk
     async def _go(enc, ctx):
         return await epd_encoder.cached_compute_direct_embedding(_orig, enc, ctx, keep_on_gpu=True)
 
-    kv, rv = _key(10), [[1.0] * 4, [2.0] * 4]
+    ka, kb = _key(10), _key(11)
+    ra, rb = [[1.0] * 4, [2.0] * 4], [[3.0] * 4, [4.0] * 4, [5.0] * 4]
 
-    # 1. Fused [V]+[V]+[V]+[V] runs ViT once and pre-stages 4 independent Mooncake slots.
-    pool, seen = _fake_pool(), []
-    rids = ("v1", "v2", "v3", "v4")
-    ctx_f = _vctx([2] * 4, [kv] * 4, _feat(seen, {0: rv}), rid="v1", rids=rids, ipr=[1] * 4)
-    out = await _go(_enc(pool=pool, fused=True), ctx_f)
-    assert seen == [[0]] and isinstance(out, epd_encoder._PrestagedBatch)
-    assert out.rids == rids and [s.rows() for s in out.slots] == [rv] * 4
-    assert set(pool.prestaged) == set(rids) and not orig_calls
+    # 1. Fused [A], [A], [B] with video_timestamps + second_per_grid_ts -> real _stage_embeddings
+    # slices grid_thw and timing metadata onto each request's EmbeddingData.
+    staged_batches = []
+    pool = _fake_pool()
+    pool.record_fallback = _forbid
+    monkeypatch.setenv(epd_staging_pool.MOONCAKE_POOL_MB_ENV, "1")
+    monkeypatch.setattr(epd_staging_pool, "MooncakeStagingPool", lambda **_: pool)
+    enc_stage = _enc()
+    enc_stage.transfer_backend = "mooncake"
+    enc_stage.engine = NS(register=lambda *_: None, deregister=lambda *_: None)
+    enc_stage._register_shared_mr = lambda mm_data, emb: setattr(mm_data, "_mr_ptr", id(emb))
+    enc_stage._deregister_shared_mr = lambda _m: None
+    enc_stage._stage_embedding_batch = staged_batches.append
+    enc_stage._stage_embeddings = _forbid
+    enc_stage._smg_embedding_data_cls = lambda rid, np_, pi, grid, mod, emb, **kw: NS(
+        req_id=rid, grid=grid.rows(), modality=mod, embedding=emb, aux=kw
+    )
+    assert epd_staging_pool._install_mooncake_staging_pool(enc_stage) is pool
+    assert enc_stage._smg_fused_prestaging_enabled is True
+
+    vts = [[0.25, 1.25], [0.25, 1.25], [2.0, 3.0, 4.0]]
+    spg = _Tensor([1.0, 1.0, 2.0], dtype="f32")
+    grid = [[2, 2, 2], [2, 2, 2], [3, 2, 2]]
+    seen = []
+    rids = ("va1", "va2", "vb")
+    ctx_f = _vctx(
+        [2, 2, 3],
+        [ka, ka, kb],
+        _feat(seen, {0: ra, 2: rb}),
+        grid=grid,
+        rid="va1",
+        rids=rids,
+        ipr=[1, 1, 1],
+        aux={"video_timestamps": list(vts), "second_per_grid_ts": spg},
+    )
+    out = await _go(enc_stage, ctx_f)
+    assert seen == [[0, 2]] and isinstance(out, epd_encoder._PrestagedBatch)
+    reqs = [{"req_id": r, "num_parts": 1, "part_idx": 0} for r in rids]
+    enc_stage._stage_embeddings(ctx_f, reqs, out, keep_on_gpu=True)
+    assert len(staged_batches) == 1
+    ea1, ea2, eb = staged_batches[0]
+    assert ea1.grid == [[2, 2, 2]] and ea1.embedding.rows() == ra
+    assert ea1.aux["video_timestamps"] == [[0.25, 1.25]]
+    assert ea1.aux["second_per_grid_ts"]._cur() == [1.0]
+    assert ea2.grid == [[2, 2, 2]] and ea2.embedding.rows() == ra
+    assert eb.grid == [[3, 2, 2]] and eb.embedding.rows() == rb
+    assert eb.aux["video_timestamps"] == [[2.0, 3.0, 4.0]]
+    assert eb.aux["second_per_grid_ts"]._cur() == [2.0]
+
+    # Unknown non-None aux metadata (e.g. MiMo audio-in-video) disables fused pre-staging safely.
+    pool_mimo, seen_mimo = _fake_pool(), []
+    ctx_mimo = _vctx(
+        [2, 2],
+        [ka, ka],
+        _feat(seen_mimo, {0: ra}),
+        rid="m1",
+        rids=("m1", "m2"),
+        ipr=[1, 1],
+        aux={"video_audio_embedding": object()},
+    )
+    out_mimo = await _go(_enc(pool=pool_mimo, fused=True), ctx_mimo)
+    assert seen_mimo == [[0]] and not isinstance(out_mimo, epd_encoder._PrestagedBatch)
+    assert out_mimo.rows() == ra + ra and not pool_mimo.prestaged and not orig_calls
 
     # 2. RustPreprocessorBridge -> dedup on identical timing; no dedup on distinct timing.
     eq_reqs = [_compact_req("e1", vts=[[0.25, 1.25]]), _compact_req("e2", vts=[[0.25, 1.25]])]
     seen_eq = []
-    res_eq, ctx_eq = _bridge_ctx(eq_reqs, _feat(seen_eq, {0: rv}))
-    assert getattr(res_eq, "_smg_rank_uniform_keys", False) is True
-    assert (await _go(_enc(), ctx_eq)).rows() == rv + rv and seen_eq == [[0]]
+    _, ctx_eq = _bridge_ctx(eq_reqs, _feat(seen_eq, {0: ra}))
+    assert (await _go(_enc(), ctx_eq)).rows() == ra + ra and seen_eq == [[0]]
 
     distinct_pairs = (
         [_compact_req("d1", vts=[[0.25, 1.25]]), _compact_req("d2", vts=[[0.5, 1.5]])],
@@ -409,49 +521,46 @@ async def test_video_fused_burst_prestaging_and_distinct_metadata_fallbacks(monk
         _, c = _bridge_ctx(pair, _forbid)
         assert await _go(_enc(), c) == "original"
 
-    # 3. Matching mm_items deduplicates; mismatched mm_items & bad layouts fall back cleanly.
+    # 3. Matching mm_items deduplicates; mismatched mm_items & bad layouts fall back;
+    # real _normalize_feature_output raises ValueError on 0-D scalar output.
     seen_mm = []
     mm_ok = NS(mm_items=[object(), object()])
-    out_mm = await _go(_enc(), _vctx([2, 2], [kv, kv], _feat(seen_mm, {0: rv}), mm=mm_ok))
-    assert seen_mm == [[0]] and out_mm.rows() == rv + rv
+    out_mm = await _go(_enc(), _vctx([2, 2], [ka, ka], _feat(seen_mm, {0: ra}), mm=mm_ok))
+    assert seen_mm == [[0]] and out_mm.rows() == ra + ra
 
     base = {
         "pixel_values_videos": _Tensor([[1.0] * 4] * 2),
         "video_grid_thw": _Tensor([[2, 2, 2]] * 2),
     }
     fallbacks = [
-        _vctx([2], [kv], _forbid),
-        _vctx([2, 2], [kv, kv], _forbid, health=True),
+        _vctx([2], [ka], _forbid),
+        _vctx([2, 2], [ka, ka], _forbid, health=True),
         _vctx([2, 2], None, _forbid),
-        _vctx([2, 2], [kv, kv], _forbid, mm=NS(mm_items=[object()])),
+        _vctx([2, 2], [ka, ka], _forbid, mm=NS(mm_items=[object()])),
         _vctx(
-            [2, 2], [kv, kv], _forbid, mm={**base, "local_video_grid_thw": _Tensor([[2, 2, 2]] * 2)}
+            [2, 2], [ka, ka], _forbid, mm={**base, "local_video_grid_thw": _Tensor([[2, 2, 2]] * 2)}
         ),
         _vctx(
             [2, 2],
-            [kv, kv],
+            [ka, ka],
             _forbid,
             mm={**base, "second_per_grid_ts": _Tensor([1.0], dtype="f32")},
         ),
-        _vctx([2, 2], [kv, kv], lambda _b: _Tensor([[1.0] * 4], dev=_Dev("cuda", 0))),
+        _vctx([2, 2], [ka, ka], lambda _b: _Tensor([[1.0] * 4], dev=_Dev("cuda", 0))),
     ]
     for c in fallbacks:
         assert await _go(_enc(), c) == "original"
-    with monkeypatch.context() as mp:
-        mp.setattr(epd_encoder, "_normalize_feature_output", lambda out, **_kw: out)
-        c_empty = _vctx([2, 2], [kv, kv], lambda _b: NS(shape=(), device=_Dev("cuda", 0)))
-        assert await _go(_enc(), c_empty) == "original"
-    assert len(orig_calls) == 4 + len(fallbacks)
+    assert len(orig_calls) == 3 + len(fallbacks)
+    with pytest.raises(ValueError, match="non-scalar"):
+        await _go(_enc(), _vctx([2, 2], [ka, ka], lambda _b: NS(shape=(), device=_Dev("cuda", 0))))
 
 
 @pytest.mark.asyncio
-async def test_video_tp2_lockstep_with_and_without_item_cache_sync(monkeypatch):
-    """TP=2 ranks execute identical unique video indices with Gloo sync or rank-uniform keys."""
+async def test_video_tp2_lockstep_barrier_and_item_cache_zero_coordination(monkeypatch):
+    """TP=2 coordinates decisions and prep barriers so follower failures never strand collectives."""
     monkeypatch.setattr(epd_encoder, "_prepare_device_sync", lambda _d: (None, None, lambda: None))
-    pre_mod = "sglang.srt.disaggregation.encoder.preprocessor"
-    monkeypatch.setitem(sys.modules, pre_mod, NS(EncoderPreprocessResult=NS))
     kv1, kv2 = _key(20), _key(21)
-    rv1, rv2, orig_ranks = [[1.0] * 4, [2.0] * 4], [[3.0] * 4], []
+    rv1, orig_ranks = [[1.0] * 4, [2.0] * 4], []
 
     async def _orig(enc, _c, *, keep_on_gpu=False):
         orig_ranks.append(enc.rank)
@@ -460,123 +569,182 @@ async def test_video_tp2_lockstep_with_and_without_item_cache_sync(monkeypatch):
     async def _go(enc, ctx):
         return await epd_encoder.cached_compute_direct_embedding(_orig, enc, ctx, keep_on_gpu=True)
 
-    # 1. TP=2 with Gloo sync (ITEM_CACHE_MB > 0): dedup mask, fallback, error, empty-mask guard.
-    cpu_g, bcast_buf, hist = object(), [None], []
+    # 1. Startup negotiation at ITEM_CACHE_MB=0 keeps _smg_tp_cpu_sync=None while preserving
+    # _smg_tp_video_cpu_sync for Gloo-coordinated video dedup.
+    cpu_g = object()
+    tp_g = NS(cpu_group=cpu_g, world_size=2, ranks=[0, 1])
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "0")
+    _install_torch(
+        monkeypatch,
+        dist=NS(
+            is_initialized=lambda: True,
+            get_world_size=lambda: 2,
+            get_backend=lambda: "gloo",
+            broadcast=lambda *_a, **_kw: None,
+            all_reduce=lambda *_a, **_kw: None,
+            all_gather_object=lambda out, local, **_kw: out.__setitem__(
+                slice(None), [(0, True, False, False), (1, True, False, False)]
+            ),
+        ),
+    )
+    e_init0 = NS(
+        rank=0,
+        tp_size=2,
+        _smg_tp_group=tp_g,
+        preprocessor=NS(
+            process_batch_mm_items=lambda *_: None,
+            get_num_patches=lambda *_: 1,
+            supports_modality=lambda *_: True,
+            preproc_executor=NS(submit=lambda *_: None),
+        ),
+    )
+    epd_encoder.install_bridge(e_init0, "smg-image-grid-v1", 64 << 20)
+    assert e_init0._smg_item_cache_budget_bytes == 0
+    assert e_init0._smg_tp_cpu_sync is None
+    assert e_init0._smg_tp_video_cpu_sync == (cpu_g, 0)
 
-    def _bcast_fn(rank):
-        def _bcast(tensor, src=0, group=None):
-            assert group is cpu_g and src == 0
-            if rank == 0:
-                bcast_buf[0] = list(tensor)
-                hist.append(list(tensor))
-            else:
-                tensor[:] = bcast_buf[0]
+    # 2. Coordinated TP=2 execution with broadcast + all_reduce pre-forward barrier.
+    import threading
 
-        return _bcast
-
+    hist = []
     sync, pool, vit = (cpu_g, 0), _fake_pool(), {0: [], 1: []}
-    e0 = _enc(rank=0, tp=2, sync=sync, pool=pool, fused=True, budget=1024)
-    e1 = _enc(rank=1, tp=2, sync=sync)
+    # Simulate ITEM_CACHE_MB=0 where _smg_tp_cpu_sync is None and _smg_tp_video_cpu_sync is active.
+    e0 = _enc(rank=0, tp=2, sync=None, video_sync=sync, pool=pool, fused=True, budget=0)
+    e1 = _enc(rank=1, tp=2, sync=None, video_sync=sync, budget=0)
 
-    async def _pair(c0, c1):
-        _install_torch(monkeypatch, broadcast=_bcast_fn(0))
-        o0 = await _go(e0, c0)
-        _install_torch(monkeypatch, broadcast=_bcast_fn(1))
-        return o0, await _go(e1, c1)
+    async def _run_pair(enc0, ctx0, enc1, ctx1):
+        b_bar, r_bar = threading.Barrier(2), threading.Barrier(2)
+        b_shared, r_shared, rank_tls = [None], [0, 0], threading.local()
 
-    rids = ("tv1", "tv2", "tv3", "tv4")
+        def _dispatch_bcast(tensor, src=0, group=None):
+            assert group is cpu_g and src == 0
+            if rank_tls.rank == 0:
+                b_shared[0] = list(tensor)
+                hist.append(list(tensor))
+            b_bar.wait(timeout=2.0)
+            if rank_tls.rank != 0:
+                tensor[:] = b_shared[0]
+
+        def _dispatch_reduce(tensor, group=None):
+            assert group is cpu_g
+            r_shared[rank_tls.rank] = int(tensor[0].item())
+            r_bar.wait(timeout=2.0)
+            tensor[0] = r_shared[0] + r_shared[1]
+
+        _install_torch(monkeypatch, dist=NS(broadcast=_dispatch_bcast, all_reduce=_dispatch_reduce))
+
+        def _worker(rank, enc, ctx):
+            rank_tls.rank = rank
+            try:
+                return ("ok", asyncio.run(_go(enc, ctx)))
+            except BaseException as exc:
+                return ("err", exc)
+
+        return await asyncio.gather(
+            asyncio.to_thread(_worker, 0, enc0, ctx0),
+            asyncio.to_thread(_worker, 1, enc1, ctx1),
+        )
+
+    # Non-prefix fused [V1, V1, V2] with video_timestamps on both ranks exercises follower re-slice.
+    rv2 = [[3.0] * 4]
+    tp_vts = [[0.25, 1.25], [0.25, 1.25], [0.5]]
+    tp_mm0 = {
+        "pixel_values_videos": _Tensor([[1.0] * 4] * 3),
+        "video_grid_thw": _Tensor([[2, 2, 2], [2, 2, 2], [1, 2, 2]]),
+        "video_timestamps": list(tp_vts),
+    }
+    tp_mm1 = {
+        "pixel_values_videos": _Tensor([[1.0] * 4] * 3),
+        "video_grid_thw": _Tensor([[2, 2, 2], [2, 2, 2], [1, 2, 2]]),
+        "video_timestamps": list(tp_vts),
+    }
+    rids, r1_in = ("tv1", "tv2", "tv3"), []
     c0 = _vctx(
-        [2] * 4,
-        [kv1] * 4,
-        _feat(vit[0], {0: rv1}, dev=_Dev("cuda", 0)),
+        [2, 2, 1],
+        [kv1, kv1, kv2],
+        _feat(vit[0], {0: rv1, 2: rv2}, dev=_Dev("cuda", 0)),
+        mm=tp_mm0,
         rid="tv1",
         rids=rids,
-        ipr=[1] * 4,
+        ipr=[1, 1, 1],
+        aux={"video_timestamps": list(tp_vts)},
     )
     c1 = _vctx(
-        [2] * 4,
+        [2, 2, 1],
         None,
-        _feat(vit[1], {0: rv1}, dev=_Dev("cuda", 1)),
+        _feat(vit[1], {0: rv1, 2: rv2}, dev=_Dev("cuda", 1), seen_mm=r1_in),
+        mm=tp_mm1,
         rid="tv1",
         rids=rids,
-        ipr=[1] * 4,
+        ipr=[1, 1, 1],
+        aux={"video_timestamps": list(tp_vts)},
     )
-    o0, o1 = await _pair(c0, c1)
-    assert o1 is None and isinstance(o0, epd_encoder._PrestagedBatch)
-    assert [s.rows() for s in o0.slots] == [rv1] * 4
-    assert vit == {0: [[0]], 1: [[0]]} and hist[-1] == [1, 1, 0, 0, 0]
+    (s0, o0), (s1, o1) = await _run_pair(e0, c0, e1, c1)
+    assert s0 == "ok" and s1 == "ok" and o1 is None and isinstance(o0, epd_encoder._PrestagedBatch)
+    assert [s.rows() for s in o0.slots] == [rv1, rv1, rv2]
+    assert vit == {0: [[0, 2]], 1: [[0, 2]]} and hist[-1] == [1, 1, 0, 1]
+    assert (
+        r1_in[0]["video_timestamps"] == [[0.25, 1.25], [0.5]]
+        and tp_mm1["video_timestamps"] == tp_vts
+    )
 
-    fb = await _pair(_vctx([2, 1], [kv1, kv2], _forbid), _vctx([2, 1], None, _forbid))
-    assert fb == ("orig-0", "orig-1") and hist[-1] == [0, 0, 0] and orig_ranks == [0, 1]
+    # Distinct videos broadcast FALLBACK so both ranks run original.
+    res_fb = await _run_pair(
+        e0, _vctx([2, 1], [kv1, kv2], _forbid), e1, _vctx([2, 1], None, _forbid)
+    )
+    assert res_fb == [("ok", "orig-0"), ("ok", "orig-1")] and hist[-1] == [0, 0, 0]
 
+    # Follower timing-slice OOM (MemoryError) fails BOTH ranks at the pre-forward barrier
+    # so rank 0 NEVER enters get_feature_fn (zero stranded NCCL collectives).
+    class _OomSpg(_Tensor):
+        def __getitem__(self, idx):
+            if isinstance(idx, list):
+                raise MemoryError("rank-1 timing slice oom")
+            return super().__getitem__(idx)
+
+    mm_r0 = {
+        "pixel_values_videos": _Tensor([[1.0] * 4] * 2),
+        "video_grid_thw": _Tensor([[2, 2, 2]] * 2),
+        "second_per_grid_ts": _Tensor([1.0, 1.0], dtype="f32"),
+    }
+    mm_r1 = {
+        "pixel_values_videos": _Tensor([[1.0] * 4] * 2),
+        "video_grid_thw": _Tensor([[2, 2, 2]] * 2),
+        "second_per_grid_ts": _OomSpg([1.0, 1.0], dtype="f32"),
+    }
+    (s_r0, err_r0), (s_r1, err_r1) = await _run_pair(
+        e0,
+        _vctx([2, 2], [kv1, kv1], _forbid, mm=mm_r0),
+        e1,
+        _vctx([2, 2], None, _forbid, mm=mm_r1),
+    )
+    assert s_r0 == "err" and isinstance(err_r0, ValueError) and "peer rank" in str(err_r0)
+    assert s_r1 == "err" and isinstance(err_r1, MemoryError) and "timing slice oom" in str(err_r1)
+
+    # Rank-0 prep failure broadcasts _TP_CACHE_ERROR so follower raises instead of hanging.
     class _Explode(list):
         def __getitem__(self, _i):
             raise RuntimeError("key access failed")
 
-    bad = _vctx([2, 2], [kv1, kv1], _forbid)
-    bad.preprocess_result._smg_item_keys = _Explode([kv1, kv1])
-    _install_torch(monkeypatch, broadcast=_bcast_fn(0))
-    with pytest.raises(RuntimeError, match="key access failed"):
-        await _go(e0, bad)
-    assert hist[-1] == [2, 0, 0]
-    _install_torch(monkeypatch, broadcast=_bcast_fn(1))
-    with pytest.raises(ValueError, match="rank 0 video batch dedup preparation failed"):
-        await _go(e1, _vctx([2, 2], None, _forbid))
+    bad0 = _vctx([2, 2], [kv1, kv1], _forbid)
+    bad0.preprocess_result._smg_item_keys = _Explode([kv1, kv1])
+    (sr0, er0), (sr1, er1) = await _run_pair(e0, bad0, e1, _vctx([2, 2], None, _forbid))
+    assert sr0 == "err" and isinstance(er0, RuntimeError) and hist[-1] == [2, 0, 0]
+    assert sr1 == "err" and isinstance(er1, ValueError) and "preparation failed" in str(er1)
 
-    bcast_buf[0] = [1, 0, 0]
-    with pytest.raises(ValueError, match="empty forward indices"):
-        await _go(e1, _vctx([2, 2], None, _forbid))
-
-    # 2. TP=2 with ITEM_CACHE_MB=0 (tp_sync is None): rank-uniform keys dedup without Gloo;
-    # hashless batches (rank 0 identity_sink={} vs rank 1 None) keep rank_uniform False -> fallback.
+    # Without CPU sync (Gloo unavailable), TP > 1 falls back symmetrically to original.
     _install_torch(monkeypatch)
-    e0_off, e1_off = _enc(rank=0, tp=2, sync=None), _enc(rank=1, tp=2, sync=None)
-    vit_off = {0: [], 1: []}
-    u0_ctx = _vctx(
-        [2, 1, 2],
-        [kv1, kv2, kv1],
-        _feat(vit_off[0], {0: rv1, 1: rv2}, dev=_Dev("cuda", 0)),
-        uniform=True,
-    )
-    u1_ctx = _vctx(
-        [2, 1, 2],
-        [kv1, kv2, kv1],
-        _feat(vit_off[1], {0: rv1, 1: rv2}, dev=_Dev("cuda", 1)),
-        uniform=True,
-    )
-    u0, u1 = await _go(e0_off, u0_ctx), await _go(e1_off, u1_ctx)
-    assert u1 is None and u0.rows() == rv1 + rv2 + rv1 and vit_off == {0: [[0, 1]], 1: [[0, 1]]}
-
     orig_ranks.clear()
-    nh = [
-        _compact_req("nh1", vts=[[0.25, 1.25]], with_hash=False),
-        _compact_req("nh2", vts=[[0.25, 1.25]], with_hash=False),
-    ]
-    r0, c_nh0 = _bridge_ctx(nh, _forbid, rank=0, tp=2, sink={})
-    r1, c_nh1 = _bridge_ctx(nh, _forbid, rank=1, tp=2, sink=None)
-    assert (
-        getattr(r0, "_smg_item_keys", None) is not None
-        and getattr(r1, "_smg_item_keys", None) is None
-    )
-    assert not getattr(r0, "_smg_rank_uniform_keys", False) and not getattr(
-        r1, "_smg_rank_uniform_keys", False
-    )
-    assert (await _go(e0_off, c_nh0), await _go(e1_off, c_nh1)) == ("orig-0", "orig-1")
+    e0_no = _enc(rank=0, tp=2, sync=None, video_sync=None)
+    e1_no = _enc(rank=1, tp=2, sync=None, video_sync=None)
+    assert await _go(e0_no, _vctx([2, 2], [kv1, kv1], _forbid)) == "orig-0"
+    assert await _go(e1_no, _vctx([2, 2], None, _forbid)) == "orig-1"
     assert orig_ranks == [0, 1]
 
-    # Mismatched / shapeless embedding output raises symmetrically on both TP ranks.
-    for enc_r in (e0_off, e1_off):
-        c_mis = _vctx(
-            [2, 2], [kv1, kv1], lambda _b: _Tensor([[0.0] * 4], dev=_Dev("cuda", 0)), uniform=True
-        )
-        with pytest.raises(ValueError, match="TP video embedding token count mismatch"):
-            await _go(enc_r, c_mis)
-        with (
-            monkeypatch.context() as mp,
-            pytest.raises(ValueError, match="TP video embedding token count mismatch"),
-        ):
-            mp.setattr(epd_encoder, "_normalize_feature_output", lambda out, **_kw: out)
-            c_sh = _vctx(
-                [2, 2], [kv1, kv1], lambda _b: NS(shape=(), device=_Dev("cuda", 0)), uniform=True
-            )
-            await _go(enc_r, c_sh)
+    # Feature token-count mismatch at TP=2 raises symmetrically on both ranks.
+    bad_feat = lambda _b: _Tensor([[0.0] * 4], dev=_Dev("cuda", 0))  # noqa: E731
+    (sm0, em0), (sm1, em1) = await _run_pair(
+        e0, _vctx([2, 2], [kv1, kv1], bad_feat), e1, _vctx([2, 2], None, bad_feat)
+    )
+    assert sm0 == sm1 == "err" and isinstance(em0, ValueError) and isinstance(em1, ValueError)
+    assert "TP video embedding token count mismatch" in str(em0) and "mismatch" in str(em1)
