@@ -2342,7 +2342,7 @@ impl Held {
     fn mark_not_ready(&mut self) {
         for m in &mut self.of {
             m.parts.fill(None);
-            let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
+            let was = m.since.mark(NOT_READY);
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }

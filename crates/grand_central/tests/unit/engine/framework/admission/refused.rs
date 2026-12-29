@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU8, Ordering::SeqCst},
 };
 
-use smg_worker::test_support::{panicking_reads, PANIC_ROUTING_STATE};
+use smg_worker::test_support::{panicking_reads, PANIC_METADATA, PANIC_ROUTING_STATE};
 
 use super::{
     super::{has_room, RequestTerms, RETIRED},
@@ -32,7 +32,14 @@ impl Bed {
     /// Four workers under a limit of two sends, beside the one of [`Self::new`] on a request's size.
     fn sized() -> Self {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-        let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+        Self::beside(load_limit(
+            &[(CostTerm::SentRequests, 1.0)],
+            2.0,
+            Some(&tally),
+        ))
+    }
+
+    fn beside(sends: LoadLimitRule) -> Self {
         let request = LoadLimitRule {
             index: 1,
             request_terms: RequestTerms {
@@ -48,12 +55,15 @@ impl Bed {
 
     /// [`Self::new`], with a first worker whose readiness read panics while the mask is up.
     fn panicking() -> (Self, Arc<AtomicU8>) {
+        Self::new().masked()
+    }
+
+    fn masked(mut self) -> (Self, Arc<AtomicU8>) {
         let mask = Arc::new(AtomicU8::new(0));
-        let mut bed = Self::new();
-        let mut workers = bed.room.workers.to_vec();
+        let mut workers = self.room.workers.to_vec();
         workers[0] = panicking_reads(Arc::clone(&workers[0]), Arc::clone(&mask));
-        bed.room.workers = workers.into();
-        (bed, mask)
+        self.room.workers = workers.into();
+        (self, mask)
     }
 
     fn listed(&self) -> (List, Vec<WorkerId>) {
@@ -190,6 +200,34 @@ fn the_count_of_usable_members_is_a_recount_behind_each_change() {
         assert_eq!(bed.usable(), usable);
         room = bed.room;
     }
+}
+
+#[test]
+fn a_member_whose_window_read_panics_leaves_the_usable_ones_and_returns_once() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let (bed, mask) = Bed::beside(LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    })
+    .masked();
+    let (all, ids) = bed.listed();
+    bed.joins(&all, &ids, 0);
+    assert_eq!(bed.usable(), (4, 4));
+    let steps = [
+        (PANIC_METADATA, WorkerStatus::NotReady),
+        (PANIC_METADATA, WorkerStatus::Ready),
+        (0, WorkerStatus::Ready),
+    ];
+    let mut seen = Vec::new();
+    for (second, (panics, status)) in (1..).zip(steps.into_iter().cycle().take(6)) {
+        mask.store(panics, SeqCst);
+        all[0].set_status(status);
+        bed.sweep(second);
+        seen.push(bed.usable());
+    }
+    let each = [(3, 3), (3, 3), (4, 4)];
+    assert_eq!(seen, [each, each].concat(), "the count, beside a recount");
 }
 
 #[test]

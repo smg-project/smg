@@ -845,6 +845,23 @@ impl Since {
             || self.load.stated.iter().any(|s| s.sends.load(SeqCst) != 0)
     }
 
+    /// Every write of a member's marks after its join is here or in [`Self::remark`], so that the
+    /// counts of [`LoadLimits::moved_over`] move with it. Answers the marks before.
+    #[inline]
+    pub(super) fn mark(&self, marks: u64) -> u64 {
+        let was = self.load.over.fetch_or(marks, SeqCst);
+        self.load_limits.moved_over(self.pool, was, was | marks);
+        was
+    }
+
+    /// Fails with the marks that stand where another write came first.
+    #[inline]
+    fn remark(&self, was: u64, next: u64) -> Result<u64, u64> {
+        let over = &self.load.over;
+        over.compare_exchange(was, next, SeqCst, SeqCst)
+            .inspect(|_| self.load_limits.moved_over(self.pool, was, next))
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn crossed(&self) -> u64 {
@@ -902,12 +919,11 @@ impl Since {
         if self.load.over.load(SeqCst) & marks == marks {
             return 0;
         }
-        let was = self.load.over.fetch_or(marks, SeqCst);
+        let was = self.mark(marks);
         let newly_set = marks & !was;
         if newly_set == 0 {
             return 0;
         }
-        load_limits.moved_over(self.pool, was, was | marks);
         self.mark_sizing_dirty();
         match pending {
             Some(pending) => {
@@ -919,7 +935,7 @@ impl Since {
                 load_limits.moved(self.pool, was, was | marks);
             }
         }
-        // Full Dekker fence behind `over.fetch_or(SeqCst)` so any subsequent
+        // Full Dekker fence behind `Self::mark` (`SeqCst`) so any subsequent
         // `Acquire` read of `worker.load()` in `Self::stabilize` is totally
         // ordered against a racing `try_decrement_load(SeqCst)` + `over.load(SeqCst)`.
         fence(SeqCst);
@@ -1111,9 +1127,8 @@ impl Since {
             }
             #[cfg(test)]
             super::tests::run_the_rejudge_step();
-            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+            match self.remark(was, next) {
                 Ok(_) => {
-                    load_limits.moved_over(self.pool, was, next);
                     self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
@@ -1148,9 +1163,8 @@ impl Since {
         loop {
             let moved = was ^ read;
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
-            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+            match self.remark(was, next) {
                 Ok(_) => {
-                    self.load_limits.moved_over(self.pool, was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     let mut gained = false;
                     if was != next {
@@ -1201,8 +1215,7 @@ impl Since {
                 sizing.unregister(slot, &self.load);
             }
         }
-        let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
-        self.load_limits.moved_over(self.pool, was, was | RETIRED);
+        let was = self.mark(UNCOUNTED | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 }
