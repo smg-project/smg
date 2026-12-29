@@ -851,12 +851,14 @@ async fn a_chat_placed_between_an_alias_and_its_fleet_is_handed_back_unread() {
         }
     };
     let route = "/v1/chat/completions";
-    let (_, _, rows) =
+    let (_, body, rows) =
         wait_and_hand_back(&router, streamed(&chat), route, "auth:caller", stand_still).await;
     resume.send(()).expect("the registration waits");
     let registered = registering.expect("started").join().expect("it ends");
     assert!(registered.is_some());
     assert!(registry.global_generation().aliased());
+    let sent = serde_json::to_vec(&chat).expect("a body");
+    assert_eq!(body, sent, "the request comes back unread");
     assert_eq!(
         rows,
         [r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#]

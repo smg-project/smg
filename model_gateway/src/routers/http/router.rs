@@ -3413,8 +3413,11 @@ impl Router {
         };
         let paid = paid_admission.into_inner();
         let of_model = !waited && matches!(selected, Err(Some(SelectionRefusal::OfModel(_))));
-        let (fleet, held_back) = self.worker_registry.fleet_and_held_back_body_edit();
-        if of_model || held_back || self.model_ambiguous(&fleet) {
+        let ambiguous = {
+            let (fleet, held_back) = self.worker_registry.fleet_and_held_back_body_edit();
+            held_back || self.model_ambiguous(&fleet)
+        };
+        if of_model || ambiguous {
             let reason = if of_model {
                 REASON_NO_AVAILABLE_WORKER
             } else {
