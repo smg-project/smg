@@ -471,15 +471,24 @@ async fn http_detection_aborts_before_fallback_probes_when_policy_guard_goes_sta
 
 #[tokio::test(start_paused = true)]
 async fn detect_runtime_step_identifies_slow_sglang_within_step_budget() {
+    const ANSWERS_AFTER: Duration = Duration::from_secs(6);
+    let entered = Arc::new(AtomicBool::new(false));
+    let step_done = AtomicBool::new(false);
+
+    let entered_h = Arc::clone(&entered);
     let router = models_route(json!({
         "object": "list",
         "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
     }))
     .route(
         "/server_info",
-        get(|| async {
-            tokio::time::sleep(Duration::from_secs(6)).await;
-            Json(json!({}))
+        get(move || {
+            let entered = Arc::clone(&entered_h);
+            async move {
+                entered.store(true, Ordering::Release);
+                tokio::time::sleep(ANSWERS_AFTER).await;
+                Json(json!({}))
+            }
         }),
     );
     let (url, server) = serve_router(router).await;
@@ -490,15 +499,31 @@ async fn detect_runtime_step_identifies_slow_sglang_within_step_budget() {
     );
     ctx.data.http_client_handle = Some(worker_client());
 
-    let result = tokio::time::timeout(
-        Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
-        DetectRuntimeStep.execute(&mut ctx),
-    )
-    .await
-    .expect("detection must finish within the step timeout")
-    .unwrap();
+    let (result, ()) = tokio::join!(
+        async {
+            let res = tokio::time::timeout(
+                Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+                DetectRuntimeStep.execute(&mut ctx),
+            )
+            .await;
+            step_done.store(true, Ordering::Release);
+            res
+        },
+        // The clock stands while a request or an answer crosses the real socket.
+        async {
+            assert!(
+                hold_clock_until(&step_done, || entered.load(Ordering::Acquire)).await,
+                "/server_info never reached server"
+            );
+            tokio::time::sleep(ANSWERS_AFTER).await;
+            hold_clock_until(&step_done, || step_done.load(Ordering::Acquire)).await;
+        }
+    );
     server.abort();
 
+    let result = result
+        .expect("detection must finish within the step timeout")
+        .unwrap();
     assert_eq!(result, StepResult::Success);
     assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("sglang"));
 }
