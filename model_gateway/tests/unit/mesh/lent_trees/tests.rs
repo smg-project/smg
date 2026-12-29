@@ -1,5 +1,9 @@
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
 
+use kv_index::TenantId;
 use openai_protocol::model_card::ModelCard;
 use parking_lot::RwLock;
 use smg_grand_central::stages::StageRegistry;
@@ -25,6 +29,7 @@ use crate::{
 const MODEL: &str = "m";
 const HELD: &str = "http://held:8000";
 const LATE: &str = "http://late:8000";
+const OTHER: &str = "http://other:8000";
 const PREFILL: &str = "http://prefill:8000";
 const SAID: &str = "The mesh shares which worker was sent a prompt only for";
 
@@ -46,22 +51,47 @@ async fn gateway(policy: PolicyConfig, grand_central: bool) -> AppContext {
     context
 }
 
-fn register(context: &AppContext, url: &str, worker_type: WorkerType) {
-    let worker: Arc<dyn Worker> = Arc::new(
+fn worker(url: &str, worker_type: WorkerType, cards: Vec<ModelCard>) -> Arc<dyn Worker> {
+    Arc::new(
         BasicWorkerBuilder::new(url)
-            .model(ModelCard::new(MODEL))
+            .models(cards)
             .worker_type(worker_type)
             .health_config(no_health_check())
             .build(),
-    );
+    )
+}
+
+fn register(context: &AppContext, url: &str, worker_type: WorkerType) {
+    let worker = worker(url, worker_type, vec![ModelCard::new(MODEL)]);
     context.worker_registry.register(worker).expect("a worker");
 }
 
-fn handle_of(context: &AppContext) -> LentTreeHandle {
-    LentTreeHandle {
-        policies: Arc::clone(&context.policy_registry),
-        workers: Arc::clone(&context.worker_registry),
-    }
+fn register_with(context: &AppContext, url: &str, cards: Vec<ModelCard>) {
+    let worker = worker(url, WorkerType::Regular, cards);
+    context.worker_registry.register(worker).expect("a worker");
+}
+
+fn handle_of(context: &AppContext) -> Arc<dyn TreeHandle> {
+    handle(&context.policy_registry, &context.worker_registry).expect("the engine's handle")
+}
+
+/// Puts the spec of `policy` in force, with a policy of its own for each model of `labels`.
+fn put(context: &AppContext, policy: PolicyConfig, labels: &[(&str, &str)]) {
+    let policies = &context.policy_registry;
+    let engine = policies.engine().expect("the engine");
+    let settings = RouterConfig {
+        policy,
+        ..RouterConfig::default()
+    };
+    let labels = labels
+        .iter()
+        .map(|&(model, policy)| (model.to_owned(), policy.to_owned()));
+    let next = engine.spec().generation() + 1;
+    let stages = StageRegistry::builtin();
+    let spec = settings.hosted_policy_with_labels(&labels.collect(), next, &stages);
+    let (document, spec) = spec.expect("the settings' own spec");
+    let put = policies.put_pushed(engine, &context.worker_registry, document, spec);
+    assert!(put.is_ok(), "the engine's next number");
 }
 
 fn adapters_of(context: &AppContext) -> Arc<MeshAdapters> {
@@ -74,7 +104,7 @@ fn adapters_of(context: &AppContext) -> Arc<MeshAdapters> {
     )
 }
 
-fn send(context: &AppContext, text: &str) {
+fn send(context: &AppContext, text: &str) -> String {
     let inputs = PlacementInputs {
         text: Some(text),
         ..PlacementInputs::default()
@@ -88,28 +118,57 @@ fn send(context: &AppContext, text: &str) {
         inputs,
         Stated::nothing,
     );
-    placed.expect("a worker");
+    placed.expect("a worker").into_worker().url().to_owned()
 }
 
-fn heard(handle: &LentTreeHandle, kind: TreeKind, text: &str, worker: &str) -> bool {
+fn heard_for(handle: &dyn TreeHandle, model: &str, text: &str, worker: &str) -> bool {
     let node_hash = kv_index::hash_node_path(text);
-    handle.apply_known_remote_insert(MODEL, kind, node_hash, worker)
+    handle.apply_known_remote_insert(model, TreeKind::String, node_hash, worker)
 }
 
-fn repaired(handle: &LentTreeHandle, text: &str, workers: &[&str]) -> usize {
-    let tenants = workers.iter().map(|&worker| (TenantId::from(worker), 1));
-    handle.apply_repair_page(&TreeRepairPage {
+fn heard(handle: &dyn TreeHandle, text: &str, worker: &str) -> bool {
+    heard_for(handle, MODEL, text, worker)
+}
+
+fn page_of(entries: Vec<RepairEntry>) -> TreeRepairPage {
+    TreeRepairPage {
         session_id: Uuid::nil(),
         model_id: MODEL.to_owned(),
         tree_kind: TreeKind::String,
         page_index: 0,
-        entries: vec![RepairEntry::String {
-            path: text.to_owned(),
-            tenants: tenants.collect(),
-        }],
+        entries,
         next_cursor: None,
         is_last: true,
-    })
+    }
+}
+
+/// A peer's page of `text` alone, which the peer knows of `workers`.
+fn repaired(handle: &dyn TreeHandle, text: &str, workers: &[&str]) -> usize {
+    let tenants = workers.iter().map(|&worker| (TenantId::from(worker), 1));
+    handle.apply_repair_page(&page_of(vec![RepairEntry::String {
+        path: text.to_owned(),
+        tenants: tenants.collect(),
+    }]))
+}
+
+/// A peer sent `text` to `worker`, and a repair brought its text.
+fn learns(handle: &dyn TreeHandle, text: &str, worker: &str) {
+    assert!(!heard(handle, text, worker), "it asks for the text");
+    assert_eq!(repaired(handle, text, &[worker]), 1);
+}
+
+/// All that `peer` answers a repair with.
+fn whole(peer: &dyn TreeHandle) -> TreeRepairPage {
+    let stream = peer.open_repair_stream(MODEL, TreeKind::String);
+    page_of(stream.expect("a tree").collect())
+}
+
+async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !holds() {
+        assert!(Instant::now() < end, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// The workers the tree names at the end of `text`, none where it holds a part of it alone.
@@ -129,48 +188,170 @@ fn holders(context: &AppContext, text: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_worker_that_registers_behind_its_prompts_gets_them_by_the_next_delta_or_repair() {
+async fn a_repair_names_the_worker_of_the_delta_and_no_other() {
     let context = gateway(cache_aware(), true).await;
     let handle = handle_of(&context);
-    let (known, unknown) = ("a prompt this gateway holds", "one it never saw");
-    assert_eq!(repaired(&handle, known, &[HELD, LATE]), 1);
-    assert_eq!(holders(&context, known), [HELD]);
-    assert!(heard(&handle, TreeKind::String, known, LATE));
-    assert!(heard(&handle, TreeKind::String, unknown, LATE));
-    assert_eq!(repaired(&handle, unknown, &[LATE]), 0);
-    assert_eq!(
-        holders(&context, known),
-        [HELD],
-        "no unknown worker beside it"
-    );
-    assert!(holders(&context, unknown).is_empty());
-
     register(&context, LATE, WorkerType::Regular);
-    assert!(heard(&handle, TreeKind::String, known, LATE));
-    assert_eq!(holders(&context, known), [HELD, LATE], "by the next delta");
-    let asks = !heard(&handle, TreeKind::String, unknown, LATE);
-    assert!(asks, "a prompt this gateway never saw asks for a repair");
-    assert_eq!(repaired(&handle, unknown, &[LATE]), 1);
-    assert_eq!(holders(&context, unknown), [LATE], "by the repair");
+    let (sent, old) = ("a prompt a peer just sent", "one that it sent long ago");
+    assert!(!heard(&*handle, sent, LATE), "it asks for the text");
+    assert!(holders(&context, sent).is_empty(), "no text, no name");
+    assert_eq!(repaired(&*handle, old, &[HELD]), 0, "no delta told of it");
+    assert_eq!(repaired(&*handle, sent, &[HELD, LATE]), 1);
+    assert_eq!(holders(&context, sent), [LATE], "HELD is older knowledge");
+    assert!(holders(&context, old).is_empty());
+
+    assert!(heard(&*handle, sent, HELD), "the text is known now");
+    assert_eq!(holders(&context, sent), [HELD, LATE]);
+    assert_eq!(repaired(&*handle, sent, &[HELD, LATE]), 0, "none waits");
 }
 
 #[tokio::test]
-async fn a_worker_that_leaves_beside_a_write_is_not_kept() {
+async fn a_flush_is_not_undone_by_a_peers_repair() {
+    let (a, b) = (
+        gateway(cache_aware(), true).await,
+        gateway(cache_aware(), true).await,
+    );
+    let (ha, hb) = (handle_of(&a), handle_of(&b));
+    let (known, waits) = (
+        "a prompt both gateways know",
+        "one whose text is on its way",
+    );
+    for handle in [&ha, &hb] {
+        learns(&**handle, known, HELD);
+    }
+    learns(&*hb, waits, HELD);
+    assert!(!heard(&*ha, waits, HELD), "it asks for the text");
+    let flushed = [HELD.to_owned()];
+    a.policy_registry.clear_cache_for_workers(&flushed);
+    ha.apply_repair_page(&whole(&*hb));
+    for text in [known, waits] {
+        assert!(holders(&a, text).is_empty(), "{text}: its blocks are gone");
+    }
+
+    assert!(!heard(&*ha, known, HELD), "the peer sent it once more");
+    ha.apply_repair_page(&whole(&*hb));
+    assert_eq!(holders(&a, known), [HELD]);
+}
+
+/// The worker restarts at its address, and one gateway sees it ahead of the other.
+#[tokio::test]
+async fn a_replaced_worker_gets_no_prompt_of_the_old_one_from_a_peer() {
+    let (a, b) = (
+        gateway(cache_aware(), true).await,
+        gateway(cache_aware(), true).await,
+    );
+    let (ha, hb) = (handle_of(&a), handle_of(&b));
+    let text = "a prompt the worker that left was sent";
+    for (context, handle) in [(&a, &ha), (&b, &hb)] {
+        register(context, LATE, WorkerType::Regular);
+        learns(&**handle, text, LATE);
+    }
+    for (context, handle, peer) in [(&a, &ha, &hb), (&b, &hb, &ha)] {
+        let registry = &context.worker_registry;
+        registry.remove_by_url(LATE).expect("it leaves");
+        until("the purge", || holders(context, text).is_empty()).await;
+        register(context, LATE, WorkerType::Regular);
+        handle.apply_repair_page(&whole(&**peer));
+        assert!(holders(context, text).is_empty(), "it never saw the prompt");
+    }
+}
+
+/// The tree names the workers of its deepest match alone, so one that the request cannot go to
+/// would hide the worker that holds the prompt's start.
+#[tokio::test]
+async fn a_worker_of_another_model_is_not_named() {
     let context = gateway(cache_aware(), true).await;
     let handle = handle_of(&context);
     register(&context, LATE, WorkerType::Regular);
-    let tree = handle.tree(MODEL, TreeKind::String).expect("a tree");
-    let text = "a prompt of a worker that leaves";
-    handle.write(&tree, LATE, || {
-        context
-            .worker_registry
-            .remove_by_url(LATE)
-            .expect("the removal");
-        tree.insert_text(text, LATE);
-    });
+    register_with(&context, OTHER, vec![ModelCard::new("n")]);
+    for at in 0..8 {
+        let start = format!("{at} {}", "a system prompt. ".repeat(12));
+        let turn = format!("{start} and a turn");
+        learns(&*handle, &start, HELD);
+        assert!(heard(&*handle, &turn, OTHER), "no use, so no repair");
+        assert_eq!(repaired(&*handle, &turn, &[OTHER]), 0);
+        assert_eq!(send(&context, &turn), HELD, "the holder of its start");
+    }
+
+    let text = "a prompt whose text is on its way";
+    assert!(!heard(&*handle, text, LATE), "LATE serves the model yet");
+    let registry = &context.worker_registry;
+    let id = registry.get_id_by_url(LATE).expect("its id");
+    let turned = worker(LATE, WorkerType::Regular, vec![ModelCard::new("n")]);
+    assert!(registry.replace(&id, turned));
+    assert_eq!(repaired(&*handle, text, &[LATE]), 0);
     assert!(holders(&context, text).is_empty());
-    handle.write(&tree, HELD, || tree.insert_text(text, HELD));
-    assert_eq!(holders(&context, text), [HELD]);
+}
+
+#[tokio::test]
+async fn a_worker_of_two_models_is_named_under_the_one_that_was_asked() {
+    let context = gateway(cache_aware(), true).await;
+    let handle = handle_of(&context);
+    register_with(
+        &context,
+        OTHER,
+        vec![ModelCard::new("first"), ModelCard::new("second")],
+    );
+    let text = "a prompt for the second model";
+    assert!(!heard_for(&*handle, "second", text, OTHER));
+    assert_eq!(repaired(&*handle, text, &[]), 1);
+    let trees = context.policy_registry.lent_trees().expect("lent trees");
+    let named = |model| {
+        let held = trees.string_tree(model).get_tenant_char_count();
+        held.contains_key(OTHER)
+    };
+    assert!(named("second") && !named("first"));
+}
+
+/// A request may name a model by an alias, which a binding of its own can route.
+#[tokio::test]
+async fn a_model_whose_requests_read_no_sent_prefix_asks_for_no_repair() {
+    let context = gateway(cache_aware(), true).await;
+    let handle = handle_of(&context);
+    register_with(&context, OTHER, vec![ModelCard::new("n")]);
+    let aliased = ModelCard::new("long").with_alias("short");
+    register_with(&context, LATE, vec![aliased]);
+    let labels = [("n", "round_robin"), ("long", "round_robin")];
+    put(&context, cache_aware(), &labels);
+    let text = "a prompt for a model of its own policy";
+    assert!(heard_for(&*handle, "n", text, OTHER), "no use, no repair");
+    assert!(handle.open_repair_stream("n", TreeKind::String).is_none());
+    assert!(!heard_for(&*handle, MODEL, text, HELD), "cache_aware");
+    assert!(!heard_for(&*handle, "long", text, LATE), "by its alias");
+    assert!(handle
+        .open_repair_stream("long", TreeKind::String)
+        .is_some());
+}
+
+/// Ahead of the thread's next pass: nothing but the reload itself can have turned the log on.
+#[tokio::test]
+async fn the_first_request_behind_a_reload_to_cache_aware_is_shared() {
+    let context = gateway(PolicyConfig::RoundRobin, true).await;
+    let adapters = adapters_of(&context);
+    put(&context, cache_aware(), &[]);
+    send(&context, "the first prompt of the new spec");
+    let shared = || adapters.tree().pending_delta_count_for_test(MODEL) == 1;
+    until("the prompt is shared", shared).await;
+}
+
+#[tokio::test]
+async fn a_worker_that_registers_behind_its_prompts_gets_them_by_their_next_send() {
+    let context = gateway(cache_aware(), true).await;
+    let handle = handle_of(&context);
+    let (known, unknown) = ("a prompt this gateway holds", "one it never saw");
+    learns(&*handle, known, HELD);
+    for text in [known, unknown] {
+        assert!(heard(&*handle, text, LATE), "an unknown worker: no repair");
+        assert_eq!(repaired(&*handle, text, &[LATE]), 0);
+    }
+    assert_eq!(holders(&context, known), [HELD], "no unknown worker");
+    assert!(holders(&context, unknown).is_empty());
+
+    register(&context, LATE, WorkerType::Regular);
+    assert!(heard(&*handle, known, LATE));
+    assert_eq!(holders(&context, known), [HELD, LATE]);
+    learns(&*handle, unknown, LATE);
+    assert_eq!(holders(&context, unknown), [LATE]);
 }
 
 #[tokio::test]
@@ -178,11 +359,12 @@ async fn a_prompt_of_no_use_to_this_gateway_asks_for_no_repair() {
     let text = "a prompt no decision here reads";
     let context = gateway(cache_aware(), true).await;
     let handle = handle_of(&context);
-    assert!(heard(&handle, TreeKind::Token, text, HELD), "a token tree");
-    assert!(heard(&handle, TreeKind::String, text, PREFILL), "a pair");
-    assert_eq!(repaired(&handle, text, &[PREFILL]), 0);
+    let token = handle.apply_known_remote_insert(MODEL, TreeKind::Token, 7, HELD);
+    assert!(token, "a token tree");
+    assert!(heard(&*handle, text, PREFILL), "a pair");
+    assert_eq!(repaired(&*handle, text, &[PREFILL]), 0);
     assert!(handle.open_repair_stream(MODEL, TreeKind::Token).is_none());
-    assert!(!heard(&handle, TreeKind::String, text, HELD), "one of use");
+    assert!(!heard(&*handle, text, HELD), "one of use");
 
     let mut hashed = cache_aware();
     if let PolicyConfig::CacheAware {
@@ -197,8 +379,8 @@ async fn a_prompt_of_no_use_to_this_gateway_asks_for_no_repair() {
         let name = format!("{policy:?}");
         let context = gateway(policy, true).await;
         let handle = handle_of(&context);
-        assert!(heard(&handle, TreeKind::String, text, HELD), "{name}");
-        assert_eq!(repaired(&handle, text, &[HELD]), 0, "{name}");
+        assert!(heard(&*handle, text, HELD), "{name}");
+        assert_eq!(repaired(&*handle, text, &[HELD]), 0, "{name}");
         let stream = handle.open_repair_stream(MODEL, TreeKind::String);
         assert!(stream.is_none(), "{name}");
     }
@@ -209,24 +391,13 @@ async fn a_prompt_of_no_use_to_this_gateway_asks_for_no_repair() {
 async fn a_reload_to_a_spec_that_reads_no_sent_prefix_ends_the_writes() {
     let context = gateway(cache_aware(), true).await;
     let handle = handle_of(&context);
-    let (before, behind) = ("a prompt ahead of the reload", "one behind it");
-    assert_eq!(repaired(&handle, before, &[HELD]), 1);
-    let policies = &context.policy_registry;
-    let engine = policies.engine().expect("the engine");
-    let next = engine.spec().generation() + 1;
-    let settings = RouterConfig {
-        policy: PolicyConfig::RoundRobin,
-        ..RouterConfig::default()
-    };
-    let stages = StageRegistry::builtin();
-    let spec = settings.hosted_policy_with_labels(&BTreeMap::new(), next, &stages);
-    let (document, spec) = spec.expect("the settings' own spec");
-    let put = policies.put_pushed(engine, &context.worker_registry, document, spec);
-    assert!(put.is_ok(), "the engine's next number");
-
-    assert!(policies.lent_trees().is_some(), "the trees stand");
-    assert!(heard(&handle, TreeKind::String, behind, HELD));
-    assert_eq!(repaired(&handle, behind, &[HELD]), 0);
+    let (waits, behind) = ("a prompt ahead of the reload", "one behind it");
+    assert!(!heard(&*handle, waits, HELD), "it asks for the text");
+    put(&context, PolicyConfig::RoundRobin, &[]);
+    assert!(heard(&*handle, behind, HELD));
+    for text in [waits, behind] {
+        assert_eq!(repaired(&*handle, text, &[HELD]), 0);
+    }
     let stream = handle.open_repair_stream(MODEL, TreeKind::String);
     assert!(stream.is_none());
 }
@@ -242,7 +413,7 @@ async fn a_pass_that_panics_costs_one_prompt() {
             .borrow_mut()
             .push((model.to_owned(), delta.node_hash));
     };
-    pass(&trees, publish);
+    trees.keep_sent();
     for text in ["first", "second", "third"] {
         send(&context, text);
     }
@@ -259,7 +430,7 @@ async fn prompts_a_full_log_left_out_are_said_with_their_count() {
     let logs = every_line();
     let context = gateway(cache_aware(), true).await;
     let trees = context.policy_registry.lent_trees().expect("lent trees");
-    pass(&trees, |_, _| ());
+    trees.keep_sent();
     let tree = trees.string_tree(MODEL);
     tree.keep_ends(2);
     for text in ["first", "second", "third", "fourth", "fifth"] {
@@ -289,22 +460,20 @@ async fn the_start_says_once_what_the_mesh_does_not_share() {
     let context = gateway(cache_aware(), true).await;
     let _adapters = adapters_of(&context);
     said(1, "the start");
-    pass(
-        &context.policy_registry.lent_trees().expect("lent trees"),
-        |_, _| (),
-    );
-    said(1, "a later pass");
 }
 
 #[tokio::test]
 async fn the_thread_ends_with_the_adapters() {
     let context = gateway(cache_aware(), true).await;
-    let cell = context.policy_registry.lent_cell();
-    let before = Arc::strong_count(&cell);
+    let trees = context.policy_registry.lent_trees().expect("lent trees");
+    let before = Arc::strong_count(&trees);
     let adapters = adapters_of(&context);
-    assert_eq!(Arc::strong_count(&cell), before + 1, "the thread's");
+    assert!(Arc::strong_count(&trees) > before, "the thread's");
     let ended = Arc::downgrade(&adapters);
     drop(adapters);
     assert!(ended.upgrade().is_none());
-    assert_eq!(Arc::strong_count(&cell), before);
+    until("the thread and the handle end", || {
+        Arc::strong_count(&trees) == before
+    })
+    .await;
 }

@@ -966,8 +966,7 @@ fn every_string_tree_keeps_what_is_sent_from_the_first_call_on() {
     let held = trees.string_tree(MODEL);
     sent_text(&trees, MODEL, "sent ahead of the call");
     assert!(taken(&trees).is_empty());
-    assert!(trees.keep_sent(), "the first call");
-    assert!(!trees.keep_sent(), "a later one");
+    trees.keep_sent();
     held.match_and_insert_with("a tree made ahead of it", |_| Some("http://a:1"));
     sent_text(&trees, "another", "a tree made behind it");
     let sent = [
@@ -1001,6 +1000,130 @@ fn a_reload_beside_a_take_ends_the_old_tree_with_it_and_the_new_one_keeps_what_i
     assert_eq!(taken_beside, named(&[(MODEL, "first"), (MODEL, "second")]));
     assert!(old.upgrade().is_none(), "nothing keeps the old tree");
     assert_eq!(taken(&trees), named(&[(MODEL, "third")]));
+}
+
+const A: &str = "http://a:1";
+const B: &str = "http://b:1";
+
+/// The workers the model's tree names at the end of `text`.
+fn named_at(trees: &LentTrees, text: &str) -> Vec<String> {
+    let found = trees.string_tree(MODEL).match_prefix_with_counts(text);
+    if found.matched_char_count < text.len() {
+        return Vec::new();
+    }
+    let mut named: Vec<_> = found
+        .matched_tenants
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+    named.sort();
+    named
+}
+
+fn credited(trees: &LentTrees, text: &str, worker: &str) -> bool {
+    trees.credit((MODEL, hash_node_path(text)), worker, || true)
+}
+
+#[test]
+fn a_peers_send_names_its_worker_at_once_or_when_its_text_comes() {
+    let trees = owner(document(1_000_000, 3_600));
+    let text = "a prompt a peer sent";
+    assert!(!trees.text_came(text, |_, _| true), "none waits for it");
+    assert!(named_at(&trees, text).is_empty());
+    for worker in [B, A, B] {
+        assert!(!credited(&trees, text, worker), "its text is not here");
+    }
+    assert!(trees.text_came(text, |model, _| model == MODEL));
+    assert_eq!(named_at(&trees, text), [A, B], "each that waited");
+    assert!(!trees.text_came(text, |_, _| true), "once");
+
+    assert!(credited(&trees, text, "http://c:1"), "at once");
+    assert_eq!(named_at(&trees, text), [A, B, "http://c:1"]);
+}
+
+#[test]
+fn a_send_that_the_host_does_not_take_makes_no_tree_and_waits_for_no_text() {
+    let trees = owner(document(1_000_000, 3_600));
+    let (text, other) = ("a prompt of no use here", "one whose worker turned");
+    assert!(trees.credit((MODEL, hash_node_path(text)), A, || false));
+    assert!(trees.stores.lock().is_empty(), "no tree is made");
+    assert!(!trees.text_came(text, |_, _| true));
+
+    assert!(!credited(&trees, other, A));
+    assert!(!trees.text_came(other, |_, worker| worker != A));
+    assert!(named_at(&trees, other).is_empty());
+}
+
+#[test]
+fn a_purge_drops_what_waits_for_its_text() {
+    let trees = owner(document(1_000_000, 3_600));
+    let text = "a prompt sent ahead of a flush";
+    assert!(!credited(&trees, text, A));
+    trees.forget_workers(&[A]);
+    assert!(!trees.text_came(text, |_, _| true));
+    assert!(named_at(&trees, text).is_empty());
+}
+
+/// The worker leaves, and another registers at its address, between the check and the write.
+#[test]
+fn a_purge_beside_a_credit_waits_for_it_and_takes_it_out() {
+    let trees = owner(document(1_000_000, 3_600));
+    let (known, waits) = ("a prompt that is known", "one that waits for its text");
+    trees
+        .string_tree(MODEL)
+        .insert_text_with_hash(known, B, hash_node_path(known));
+    thread::scope(|scope| {
+        let purge_beside = || {
+            let purge = scope.spawn(|| trees.forget_workers(&[A]));
+            // Long enough for a purge that waits for nothing.
+            let bound = Instant::now() + Duration::from_millis(200);
+            while !purge.is_finished() && Instant::now() < bound {
+                thread::yield_now();
+            }
+            assert!(!purge.is_finished(), "it waits for the credit");
+            true
+        };
+        assert!(trees.credit((MODEL, hash_node_path(known)), A, purge_beside));
+    });
+    assert_eq!(named_at(&trees, known), [B]);
+
+    assert!(!credited(&trees, waits, A));
+    thread::scope(|scope| {
+        let purge_beside = |_: &str, _: &str| {
+            let purge = scope.spawn(|| trees.forget_workers(&[A]));
+            thread::sleep(Duration::from_millis(50));
+            !purge.is_finished()
+        };
+        assert!(trees.text_came(waits, purge_beside));
+    });
+    assert!(named_at(&trees, waits).is_empty());
+}
+
+#[test]
+fn a_send_waits_for_its_text_no_longer_than_a_repair_lasts() {
+    let trees = owner(document(1_000_000, 3_600));
+    let text = "a prompt whose text never came in time";
+    for (seconds, comes) in [(29, true), (31, false)] {
+        assert!(!credited(&trees, text, A));
+        for (_, _, at) in trees.awaited.lock().values_mut().flatten() {
+            let ago = Duration::from_secs(seconds);
+            *at = Instant::now().checked_sub(ago).expect("the clock's reach");
+        }
+        assert_eq!(trees.text_came(text, |_, _| true), comes, "{seconds} s");
+        trees.forget_workers(&[A]);
+    }
+}
+
+#[test]
+fn a_full_list_of_sends_that_wait_starts_anew() {
+    let trees = owner(document(1_000_000, 3_600));
+    for hash in 1..=SENT_KEPT as u64 {
+        assert!(!trees.credit((MODEL, hash), A, || true));
+    }
+    assert_eq!(trees.awaited.lock().len(), SENT_KEPT);
+    assert!(!credited(&trees, "the newest", A));
+    assert_eq!(trees.awaited.lock().len(), 1);
+    assert!(trees.text_came("the newest", |_, _| true));
 }
 
 #[test]

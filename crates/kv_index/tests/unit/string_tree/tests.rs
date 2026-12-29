@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    sync::{atomic::AtomicBool, mpsc, Barrier},
+    sync::{atomic::AtomicBool, mpsc, Barrier, Mutex},
     thread::{self, LocalKey},
     time::{Duration, Instant},
 };
@@ -2863,6 +2863,37 @@ fn a_full_log_counts_the_ends_it_leaves_out() {
     assert_eq!(taken(&tree), (kept, 2));
     sends(&tree, "charlie", "t1");
     assert_eq!(taken(&tree), (vec![end("charlie", "t1")], 0));
+}
+
+/// The take starts right behind the log's push, on another thread: it hands the end once the split
+/// lets go of the edge that the new leaf hangs under.
+#[test]
+fn a_take_beside_a_split_hands_the_new_leafs_end() {
+    let tree = Arc::new(Tree::new());
+    tree.keep_ends(8);
+    sends(&tree, "system prompt A", "t1");
+    assert_eq!(taken(&tree), (vec![end("system prompt A", "t1")], 0));
+
+    let (beside, started) = (Arc::clone(&tree), Arc::new(Mutex::new(None)));
+    let kept = Arc::clone(&started);
+    AFTER_END_KEPT_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            let (tell, told) = mpsc::channel();
+            let taker = thread::spawn(move || {
+                let ends = taken(&beside);
+                let _ = tell.send(());
+                ends
+            });
+            // Long enough for a take that waits for nothing to end inside the split.
+            let _ = told.recv_timeout(Duration::from_millis(200));
+            *kept.lock().expect("the lock") = Some(taker);
+        }));
+    });
+    sends(&tree, "system prompt B", "t1");
+    let taker = started.lock().expect("the lock").take();
+    let handed = taker.expect("the hook ran").join().expect("the taker");
+    assert_eq!(handed, (vec![end("system prompt B", "t1")], 0));
+    assert_eq!(taken(&tree), (Vec::new(), 0), "once");
 }
 
 #[test]
@@ -6353,6 +6384,7 @@ thread_local! {
     static AFTER_TOUCH_DRAW_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_SPLIT_PARENT_LINK_HOOK: Hook<SplitNodeHook> = const { Hook::new(None) };
     static AFTER_SPLIT_ATTACH_HOOK: Hook = const { Hook::new(None) };
+    static AFTER_END_KEPT_HOOK: Hook = const { Hook::new(None) };
     static AFTER_MERGE_ATTACH_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_EXTEND_PUBLISH_HOOK: Hook = const { Hook::new(None) };
     static ON_EXTEND_CONTEND_HOOK: Hook = const { Hook::new(None) };
@@ -6399,6 +6431,10 @@ pub(super) fn on_split_link(node: &NodeRef) {
 
 pub(super) fn on_split_attach() {
     fire_hook(true, &AFTER_SPLIT_ATTACH_HOOK);
+}
+
+pub(super) fn on_end_kept() {
+    fire_hook(true, &AFTER_END_KEPT_HOOK);
 }
 
 pub(super) fn on_leaf_touch() {

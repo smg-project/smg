@@ -8,9 +8,11 @@ use std::{
 };
 
 use kv_index::{
-    ModelPlacements, ModelTrees, PlacementMap, TenantId, TokenTree, Tree as StringTree,
+    hash_node_path, ModelPlacements, ModelTrees, PlacementMap, TenantId, TokenTree,
+    Tree as StringTree,
 };
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
+use rustc_hash::FxHashMap;
 use smg_worker::{
     periodic_task::PeriodicTask,
     registry::{event::WorkerEvent, Generation, WorkerRegistry},
@@ -87,8 +89,15 @@ pub enum TreeWord<'a> {
     },
 }
 
-/// How many prompts of text a tree keeps between two takes ([`LentTrees::take_sent`]).
+/// How many prompts of text a tree keeps between two takes ([`LentTrees::take_sent`]), and how many
+/// a host's peers sent wait for their text ([`LentTrees::credit`]).
 const SENT_KEPT: usize = 1 << 14;
+
+/// A repair of the gateway's mesh ends within twenty seconds, its retries included.
+const AWAITED_FOR: Duration = Duration::from_secs(30);
+
+/// By a prompt's path hash, the model, the worker and the time of each peer's send.
+type Awaited = FxHashMap<u64, Vec<(String, TenantId, Instant)>>;
 
 /// The owner of the trees the engine is lent: for each model a token tree, a string tree, a token
 /// tree for each side of its pair, and its placement map under a hash index.
@@ -98,6 +107,7 @@ pub struct LentTrees<H> {
     stores: Mutex<Vec<SizedTrees>>,
     placements: Mutex<Vec<TimedPlacements>>,
     keeps_sent: AtomicBool,
+    awaited: Mutex<Awaited>,
     host: Arc<H>,
 }
 
@@ -216,6 +226,7 @@ impl<H: TreeHost> LentTrees<H> {
             stores: Mutex::new(Vec::new()),
             placements: Mutex::new(Vec::new()),
             keeps_sent: AtomicBool::new(false),
+            awaited: Mutex::default(),
             host: Arc::new(host),
         }
     }
@@ -419,16 +430,13 @@ impl<H: TreeHost> LentTrees<H> {
     }
 
     /// From here on every string tree lent keeps the prompts that requests send, for
-    /// [`Self::take_sent`]; `true` for the first call.
-    pub fn keep_sent(&self) -> bool {
+    /// [`Self::take_sent`].
+    pub fn keep_sent(&self) {
         // Raised ahead of the copy: a tree made beside this call reads it, or is in the copy.
-        let first = !self.keeps_sent.swap(true, Ordering::AcqRel);
-        if first {
-            for (_, tree) in self.string_trees() {
-                tree.keep_ends(SENT_KEPT);
-            }
+        self.keeps_sent.store(true, Ordering::Release);
+        for (_, tree) in self.string_trees() {
+            tree.keep_ends(SENT_KEPT);
         }
-        first
     }
 
     /// Hands `each` the model, the path hash and the worker of every prompt of text sent since the
@@ -448,6 +456,46 @@ impl<H: TreeHost> LentTrees<H> {
             .iter()
             .map(|(trees, _)| trees.string_trees_by_model());
         trees.flatten().collect()
+    }
+
+    /// Names `worker` as the one a peer just sent `model`'s prompt of `path_hash`, if it `takes`
+    /// it. `false` where no tree holds the text: the worker then waits for [`Self::text_came`].
+    pub fn credit(
+        &self,
+        (model, path_hash): (&str, u64),
+        worker: &str,
+        takes: impl FnOnce() -> bool,
+    ) -> bool {
+        // Held over the write: the purge of a worker that leaves meanwhile comes behind it.
+        let mut awaited = self.awaited.lock();
+        let tree = takes().then(|| self.text_tree(model)).flatten();
+        if tree.is_none_or(|tree| tree.insert_tenant_by_hash(path_hash, worker)) {
+            return true;
+        }
+        if awaited.len() >= SENT_KEPT {
+            awaited.clear();
+        }
+        let sent = awaited.entry(path_hash).or_default();
+        sent.retain(|(of, to, _)| (of.as_str(), &**to) != (model, worker));
+        sent.push((model.to_owned(), TenantId::from(worker), Instant::now()));
+        false
+    }
+
+    /// Names the workers that waited for `text` and still take it, and no other: what else a
+    /// repair says of its text is older than the peer's last send. `false` where none waited.
+    pub fn text_came(&self, text: &str, takes: impl Fn(&str, &str) -> bool) -> bool {
+        let path_hash = hash_node_path(text);
+        let mut awaited = self.awaited.lock();
+        let sent = awaited.remove(&path_hash).unwrap_or_default();
+        let taken = sent.iter().filter(|(model, worker, at)| {
+            let takes = at.elapsed() < AWAITED_FOR && takes(model, worker);
+            let tree = takes.then(|| self.text_tree(model)).flatten();
+            tree.is_some_and(|tree| {
+                tree.insert_text_with_hash_unless_named(text, worker, path_hash);
+                true
+            })
+        });
+        taken.count() > 0
     }
 
     /// The string tree of `model`, as the engine is lent it for single requests; `None` where the
@@ -687,6 +735,8 @@ impl<H: TreeHost> LentTrees<H> {
         if let Some(events) = left.unheard() {
             self.host.says(TreeWord::Unheard { events });
         }
+        // A credit under way ends first, and the purge below finds it.
+        self.awaited.lock().clear();
         // The stores are copied out and the lock let go first: a purge walks a
         // tree up to three times a worker, and a table's build asks under this lock.
         let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();

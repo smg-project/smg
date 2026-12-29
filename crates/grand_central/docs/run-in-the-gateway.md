@@ -343,12 +343,17 @@ A fleet that starts together counts 1 at each gateway until its peers turn Ready
 
 A gateway that starts while the Kubernetes API is unreachable turns ready once its watch lists the pods.
 One whose Kubernetes client settings cannot be read never turns ready, with or without a mesh.
+A mesh that knows no other gateway answers 1 once the first dial of each join peer (`--mesh-peer-urls`) has ended, and at once with none.
+
+A gateway that stops leaves the mesh before it drains, so its peers take its part while its last requests still run.
+In a network partition, the mesh alone counts only its own side, so the parts sum to more than the whole until it heals.
+The Ready pods are counted alike on both sides, since every gateway reads the one Kubernetes API.
+A gateway cut off from that API keeps its last count, so its part can be stale.
 
 ### What a mesh shares of cached prompts
 
 Under `--enable-mesh`, gateways tell each other once a second which worker they sent a prompt to.
 A request that arrives at another gateway can then go to the worker that holds its prefix.
-A gateway that runs the classic policies shares with one that runs Grand Central.
 
 | A request | Shared |
 |---|---|
@@ -357,13 +362,19 @@ A gateway that runs the classic policies shares with one that runs Grand Central
 | Placed on a prefill-decode pair | Not yet |
 
 The start says the same in one warning.
-A gateway drops what it hears of a worker that it does not know: once that worker registers, the prompt's next turn or the next repair brings it.
-A mesh that knows no other gateway answers 1 once the first dial of each join peer (`--mesh-peer-urls`) has ended, and at once with none.
 
-A gateway that stops leaves the mesh before it drains, so its peers take its part while its last requests still run.
-In a network partition, the mesh alone counts only its own side, so the parts sum to more than the whole until it heals.
-The Ready pods are counted alike on both sides, since every gateway reads the one Kubernetes API.
-A gateway cut off from that API keeps its last count, so its part can be stale.
+- **A late gateway:** one that joins learns a prompt when another gateway next sends it, not all prompts at once.
+- **Workers:** a gateway drops what it hears of a worker that it does not know, or that does not serve the prompt's model.
+- **`/flush_cache`:** it empties the record of the gateway that takes the call.
+  Its peers keep theirs, so they still send to the flushed worker, and share each send again.
+  A prompt that a peer sent within about two seconds before the flush can still name the worker.
+- **Classic gateways:** one that runs the classic policies shares with one that runs Grand Central.
+  Where a worker serves several models, the two kinds share the prompts of its first model alone.
+
+**Prompts cross the mesh.**
+A gateway sends a hash of each prompt.
+A peer that lacks the text asks another gateway, whose answer carries the prompts of that model whole.
+Without `--mesh-tls-ca-cert`, `--mesh-tls-cert` and `--mesh-tls-key` they cross the network in clear text, as between classic gateways.
 
 ## What the start refuses
 

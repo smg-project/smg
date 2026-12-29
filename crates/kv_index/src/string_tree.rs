@@ -131,6 +131,8 @@ impl Ends {
         if log.push(end).is_err() {
             self.left_out.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(test)]
+        tests::on_end_kept();
     }
 }
 
@@ -940,8 +942,10 @@ impl Tree {
                         }
                         let suffix = &remaining[shared_bytes..];
                         if let Some(suffix_first) = suffix.chars().next() {
-                            let leaf = self.make_leaf(&new_node, suffix, &tenant_id, naming);
-                            new_node.children.insert(suffix_first, leaf);
+                            let leaf = self.make_leaf(&new_node, suffix, &tenant_id, Naming::None);
+                            new_node.children.insert(suffix_first, Arc::clone(&leaf));
+                            // A take reads the end's path, so the leaf is linked first.
+                            self.record(&leaf, naming);
                         }
                         // Populate the split node's child link before exposing it via
                         // `matched_node.parent`, so upward readers never see a half-linked split.

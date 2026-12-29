@@ -92,7 +92,7 @@ impl MeshAdapters {
             td_ns,
             repair_req_ns,
             repair_page_ns,
-            lent.unwrap_or(tree_handle),
+            lent.clone().map_or(tree_handle, |lent| lent as _),
             peers,
             node_name,
         );
@@ -101,7 +101,7 @@ impl MeshAdapters {
         // Only after the adapter subscribes to `td:` may policies write to it; otherwise the first
         // delta races the subscription setup and is dropped.
         policy_registry.set_mesh_tree_sync(Some(tree.clone()));
-        let shares = super::lent_trees::share_sent(&policy_registry, &tree);
+        let shares = lent.map(|lent| lent.share_sent(&tree));
         Arc::new(Self {
             worker,
             tree,
