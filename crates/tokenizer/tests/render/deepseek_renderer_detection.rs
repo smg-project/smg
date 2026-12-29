@@ -1106,10 +1106,9 @@ DEFAULT_REASONING_EFFORT = "high""#;
     }
 
     #[test]
-    fn v41_tools_attach_to_a_mid_conversation_system_message() {
-        // The engine's V4.1 rule: tools attach to the FIRST system message wherever
-        // it is, even when the conversation opens with a user turn — unlike
-        // V3.2/V4, which only rewrite a *leading* system/developer message.
+    fn v41_tools_go_on_a_system_message_at_the_start_not_on_a_mid_conversation_one() {
+        // DeepSeek's API's V4.1 rule, as V3.2 and V4 have it: the tools go on a system message at
+        // the start, not on the first system message wherever it stands (the checkpoint's rule).
         let (_tmp, tok) = write_dir(Some(&["DeepseekV41ForCausalLM"]));
         let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
         let messages = vec![
@@ -1137,13 +1136,15 @@ DEFAULT_REASONING_EFFORT = "high""#;
         };
         let out = tokenizer.apply_chat_template(&messages, params).unwrap();
         assert!(out.contains("get_weather"), "tool name missing: {out}");
-        // Tools must land on the existing mid-conversation system message's
-        // own content, not on a synthesized leading one.
-        assert!(
-            out.contains("S\n\n## Tools"),
-            "tools not attached to the mid-conversation system message: {out}"
-        );
         assert_eq!(out.matches("## Tools").count(), 1, "{out}");
+        assert!(
+            out.starts_with(&format!("{V41_BOS}{V41_DEFAULT_EFFORT_HEADER}\n\n## Tools")),
+            "tools not on a system message at the start: {out}"
+        );
+        assert!(
+            out.contains("<\u{FF5C}System\u{FF5C}>S<\u{FF5C}User\u{FF5C}>q"),
+            "the mid-conversation system message carries the tools: {out}"
+        );
     }
 
     #[test]

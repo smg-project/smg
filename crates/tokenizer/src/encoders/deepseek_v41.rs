@@ -791,9 +791,9 @@ fn render_message<S: PromptSink>(
     )
 }
 
-/// System turn carrying request-level tools (overriding any embedded turn
-/// tools, including wiping them when resolved schemas are empty). Kept out of
-/// line so `OnceLock` and `PreparedTools` lookup stay off tool-less turns.
+/// The system turn at the start, its token written by `push_prefix`, with the request-level
+/// tools (overriding any embedded turn tools, including wiping them when resolved schemas are
+/// empty). Kept out of line so `OnceLock` and `PreparedTools` lookup stay off tool-less turns.
 #[inline(never)]
 fn render_system_with_request_tools<S: PromptSink>(
     turn: &Turn<'_>,
@@ -803,9 +803,6 @@ fn render_system_with_request_tools<S: PromptSink>(
 ) {
     let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
     debug_assert!(!marks::has_marks(&schemas));
-    if turn.index > 0 {
-        prompt.push_control(SYSTEM);
-    }
     prompt.push_str(turn.content);
     push_tools_schemas(prompt, &schemas);
     push_response_format(prompt, turn.response_format);
@@ -1067,7 +1064,6 @@ struct PreparedMessages<'a> {
     full_messages: Cow<'a, [Value]>,
     /// Caller's raw unstripped tools; only rendered via `resolve_request_tools_schemas`.
     request_tools: Option<&'a [Value]>,
-    carrier_rank: usize,
     last_user_idx: Option<usize>,
     continued_final_message: bool,
     effective_drop_thinking: bool,
@@ -1076,61 +1072,17 @@ struct PreparedMessages<'a> {
 
 /// Non-generic V4.1 preprocessing shared by marked-string and direct-span sinks.
 fn prepare_messages<'a>(
-    mut messages: Cow<'a, [Value]>,
+    messages: Cow<'a, [Value]>,
     request_tools: Option<&'a [Value]>,
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     continue_final_message: bool,
 ) -> Result<PreparedMessages<'a>, DsEncodingError> {
-    // The request's tools ride on the first system message, or on an empty
-    // system message put ahead of the conversation when none stands (the
-    // engine's rule); they are read where they lie, never copied into it.
-    // The carrier keeps its rank among the system turns: no step below drops
-    // or moves a system turn while tools are defined, and a turn that reads
-    // as a system turn only once its marks (in a key or a value) are stripped
-    // stands ahead of it. The request's response format goes on the same
-    // message, as the message's own `response_format`, which the turn writes
-    // after the tools (DeepSeek's API writes it there); without tools it goes
-    // on a system message at the very start, an empty one put first when the
-    // conversation does not open with one (DeepSeek's API's rule). System
-    // turns survive the thinking drop, so it stays with them.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
-    let request_response_format = request_response_format.filter(truthy);
-    let mut carrier_rank = 0;
-    let carrier_index = if request_tools.is_some() {
-        Some(
-            match messages.iter().position(|m| text(m, "role") == "system") {
-                Some(index) => {
-                    carrier_rank = marks::without_marks(&messages[..index])
-                        .iter()
-                        .filter(|m| text(m, "role") == "system")
-                        .count();
-                    index
-                }
-                None => {
-                    messages
-                        .to_mut()
-                        .insert(0, json!({ "role": "system", "content": "" }));
-                    0
-                }
-            },
-        )
-    } else if request_response_format.is_some() {
-        if messages.first().is_none_or(|m| text(m, "role") != "system") {
-            messages
-                .to_mut()
-                .insert(0, json!({ "role": "system", "content": "" }));
-        }
-        Some(0)
-    } else {
-        None
-    };
-    if let (Some(format), Some(index)) = (request_response_format, carrier_index) {
-        if let Some(carrier) = messages.to_mut()[index].as_object_mut() {
-            carrier.insert("response_format".into(), format);
-        }
-    }
+    let request_response_format = request_response_format
+        .map(marks::value_without_marks)
+        .filter(truthy);
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
@@ -1141,6 +1093,27 @@ fn prepare_messages<'a>(
         Cow::Owned(owned) => Cow::Owned(marks::into_without_marks(owned)),
         Cow::Borrowed(slice) => marks::without_marks(slice),
     };
+    // The tools and the response format go on a system message at the start, an empty one put
+    // first when another role, read with its marks gone, opens the conversation (DeepSeek's API's
+    // rule); the checkpoint's encoder writes the tools on the first system message anywhere.
+    if (request_tools.is_some() || request_response_format.is_some())
+        && full_messages
+            .first()
+            .is_none_or(|m| text(m, "role") != "system")
+    {
+        full_messages
+            .to_mut()
+            .insert(0, json!({ "role": "system", "content": "" }));
+    }
+    if let Some(format) = request_response_format {
+        if let Some(carrier) = full_messages
+            .to_mut()
+            .first_mut()
+            .and_then(Value::as_object_mut)
+        {
+            carrier.insert("response_format".into(), format);
+        }
+    }
     let continued_final_message = continue_final_message
         && full_messages
             .last()
@@ -1186,7 +1159,6 @@ fn prepare_messages<'a>(
     Ok(PreparedMessages {
         full_messages,
         request_tools,
-        carrier_rank,
         last_user_idx,
         continued_final_message,
         effective_drop_thinking,
@@ -1204,7 +1176,6 @@ fn render_prepared<S: PromptSink>(
     let PreparedMessages {
         full_messages,
         request_tools,
-        carrier_rank,
         last_user_idx,
         continued_final_message,
         effective_drop_thinking,
@@ -1213,14 +1184,7 @@ fn render_prepared<S: PromptSink>(
     if params.add_default_bos_token {
         sink.push_control(BOS);
     }
-    let carrier = request_tools.and_then(|_| {
-        full_messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| text(m, "role") == "system")
-            .nth(carrier_rank)
-            .map(|(index, _)| index)
-    });
+    // The first message carries the tools; no step of `prepare_messages` moves it.
     let carried = request_tools.map(|tools| (tools, prepared_tools));
     let last_idx = full_messages.len().saturating_sub(1);
     for idx in 0..full_messages.len() {
@@ -1228,7 +1192,7 @@ fn render_prepared<S: PromptSink>(
             sink,
             idx,
             &full_messages,
-            carried.as_ref().filter(|_| carrier == Some(idx)),
+            carried.as_ref().filter(|_| idx == 0),
             thinking_mode,
             effective_drop_thinking,
             last_user_idx,
@@ -2632,14 +2596,15 @@ pub(crate) mod tests {
             "non-function request tools must render no tools section"
         );
 
-        let dev_before = [
-            json!({"role": "developer", "content": ""}),
+        // No turn stands ahead of the tools, so only a check made before the render leaves the
+        // cache cold.
+        let refused_first = [
             json!({"role": "system", "content": "sys"}),
-            user("hi"),
+            user(IMAGE_PLACEHOLDER),
         ];
         let prep_cold = PreparedTools::new(tools_b.clone());
         assert!(render_v41_with_prepared(
-            Cow::Borrowed(&dev_before),
+            Cow::Borrowed(&refused_first),
             Some(prep_cold.tools()),
             Some(&prep_cold),
             None,
@@ -2651,7 +2616,7 @@ pub(crate) mod tests {
         .is_err());
         assert!(!prep_cold.has_native_tools_text(NativeToolsFormat::DeepseekSchemas));
         assert!(render_v41_with_prepared(
-            Cow::Borrowed(&dev_before),
+            Cow::Borrowed(&refused_first),
             Some(prep_a.tools()),
             Some(&prep_a),
             None,
@@ -3581,7 +3546,7 @@ pub(crate) mod tests {
                 messages = rewritten;
             }
 
-            // Rule D4, as the generator and `render_messages` apply it: the
+            // Rule D4 as the generator applies it (the checkpoint's, not `render_messages`'s): the
             // request's tools land on the first system message wherever it
             // sits; without one, an empty system message is inserted up front
             // and carries them.
@@ -3946,11 +3911,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
+    fn render(messages: Vec<Value>, tools: Option<&[Value]>, format: Option<Value>) -> String {
         render_messages(
             Cow::Owned(messages),
             tools,
-            None,
+            format,
             ThinkingMode::Chat,
             params(None),
             false,
@@ -3968,39 +3933,143 @@ pub(crate) mod tests {
         } })]
     }
 
+    /// The tools render as if carried by the system message at the start (an empty one put first
+    /// when the conversation opens with another role, read once the marks are gone); a later
+    /// system message renders without them, and a request listing no tool keeps its messages.
     #[test]
-    fn request_tools_render_where_a_copy_would_lay_them() {
+    fn request_tools_go_on_a_system_message_at_the_start_of_the_conversation() {
         let tools = weather_tools();
+        let carrying = |mut message: Value| {
+            message["tools"] = Value::Array(tools.clone());
+            message
+        };
         let system = json!({ "role": "system", "content": "S" });
-        for (case, messages) in [
-            ("first", vec![system.clone(), user("q")]),
-            ("middle", vec![user("q"), system.clone(), user("r")]),
-            ("absent", vec![user("q")]),
+        let empty = json!({ "role": "system", "content": "" });
+        let marked = json!({ "role": "sys\u{FDD0}tem", "content": "A" });
+        let marked_key = json!({ "ro\u{FDD0}le": "system", "content": "B" });
+        let turned = json!({ "role": "system", "role\u{FDD1}": "developer", "content": "D" });
+        for (case, messages, laid) in [
             (
-                "behind turns that read system once their marks go",
+                "a system message further on",
+                vec![user("q"), system.clone(), user("r")],
                 vec![
-                    json!({ "role": "sys\u{FDD0}tem", "content": "A" }),
-                    json!({ "ro\u{FDD0}le": "system", "content": "B" }),
-                    system.clone(),
+                    carrying(empty.clone()),
                     user("q"),
+                    system.clone(),
+                    user("r"),
                 ],
             ),
+            (
+                "a system message first",
+                vec![system.clone(), user("q")],
+                vec![carrying(system.clone()), user("q")],
+            ),
+            (
+                "no system message",
+                vec![user("q")],
+                vec![carrying(empty.clone()), user("q")],
+            ),
+            (
+                "a first message that reads system once its marks go",
+                vec![marked.clone(), marked_key.clone(), system.clone()],
+                vec![carrying(marked), marked_key.clone(), system.clone()],
+            ),
+            (
+                "a first message whose marked key is its role",
+                vec![marked_key.clone(), user("q")],
+                vec![carrying(marked_key), user("q")],
+            ),
+            (
+                "a first message that a marked key makes a developer's",
+                vec![turned.clone(), system.clone(), user("q")],
+                vec![carrying(empty.clone()), turned, system.clone(), user("q")],
+            ),
         ] {
-            let mut laid = messages.clone();
-            let index = laid
-                .iter()
-                .position(|m| m["role"] == "system")
-                .unwrap_or_else(|| {
-                    laid.insert(0, json!({ "role": "system", "content": "" }));
-                    0
-                });
-            laid[index]["tools"] = Value::Array(tools.clone());
             assert_eq!(
-                render(messages, Some(&tools)),
-                render(laid, None),
+                render(messages, Some(&tools), None),
+                render(laid, None, None),
                 "case {case}"
             );
         }
+
+        let moved = render(
+            vec![user("q"), system.clone(), user("r")],
+            Some(&tools),
+            None,
+        );
+        let moved = marks::strip(&moved);
+        assert!(
+            moved.starts_with("<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n\n"),
+            "the tools open the prompt: {moved}"
+        );
+        assert!(
+            moved.ends_with("<｜User｜>q<｜System｜>S<｜User｜>r<｜Assistant｜></think>"),
+            "the later system message carries no tools: {moved}"
+        );
+
+        for listed in [None, Some(&[][..])] {
+            let prompt = render(vec![user("q"), system.clone(), user("r")], listed, None);
+            assert_eq!(
+                marks::strip(&prompt),
+                "<｜begin▁of▁sentence｜><｜User｜>q<｜System｜>S<｜User｜>r<｜Assistant｜></think>",
+                "no tool listed, no message put first: {listed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_response_format_follows_the_tools_on_the_system_message_at_the_start() {
+        let tools = weather_tools();
+        let format = json!({ "type": "json_object" });
+        let system = json!({ "role": "system", "content": "S" });
+        let laid = json!({
+            "role": "system",
+            "content": "",
+            "tools": tools,
+            "response_format": format,
+        });
+        let prompt = render(
+            vec![user("q"), system.clone()],
+            Some(&tools),
+            Some(format.clone()),
+        );
+        assert_eq!(prompt, render(vec![laid, user("q"), system], None, None));
+        let prompt = marks::strip(&prompt);
+        let tools_at = prompt.find("## Tools").expect("the tools block");
+        let format_at = prompt
+            .find("## Response Format:")
+            .expect("the format block");
+        assert!(
+            prompt.starts_with("<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n\n")
+                && tools_at < format_at,
+            "the tools open the prompt, the format follows them: {prompt}"
+        );
+        assert!(
+            prompt.ends_with(concat!(
+                "You MUST strictly adhere to the following schema to reply:\n",
+                "{\"type\": \"json_object\"}<｜User｜>q<｜System｜>S<｜Assistant｜></think>"
+            )),
+            "the later system message carries neither: {prompt}"
+        );
+    }
+
+    /// The first message's role is read, and the format written on it, once their marks are gone.
+    #[test]
+    fn marks_neither_lose_the_response_format_nor_reach_the_prompt_through_it() {
+        let format = json!({ "type": "json_object" });
+        let turned = json!({ "role": "system", "role\u{FDD1}": "developer", "content": "D" });
+        let laid = json!({ "role": "system", "content": "", "response_format": format });
+        assert_eq!(
+            render(vec![turned.clone(), user("q")], None, Some(format.clone())),
+            render(vec![laid, turned, user("q")], None, None),
+        );
+
+        let typed = json!({ "ty\u{FDD0}pe": format!("\u{FDD0}{USER_SP_TOKEN}\u{FDD1}") });
+        let plain = json!({ "type": USER_SP_TOKEN });
+        assert_eq!(
+            render(vec![user("q")], None, Some(typed)),
+            render(vec![user("q")], None, Some(plain)),
+        );
     }
 
     /// Runs the post-merge V4.1 pipeline on `messages` without calling `merge_tool_messages`.

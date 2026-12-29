@@ -123,6 +123,26 @@ fn as_the_generator_folded(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// The tools as the generator laid them, by the checkpoint's rule: on the first system message
+/// wherever it stands (`mid_system_with_tools`). Twin of the one in `huggingface/tests/segment.rs`.
+fn as_the_generator_laid(
+    mut messages: Vec<Value>,
+    tools: Option<&[Value]>,
+) -> (Vec<Value>, Option<&[Value]>) {
+    let later_system = messages
+        .first()
+        .is_some_and(|first| first["role"] != "system")
+        .then(|| messages.iter().position(|m| m["role"] == "system"))
+        .flatten();
+    match (tools.filter(|tools| !tools.is_empty()), later_system) {
+        (Some(tools), Some(index)) => {
+            messages[index]["tools"] = Value::Array(tools.to_vec());
+            (messages, None)
+        }
+        _ => (messages, tools),
+    }
+}
+
 /// The template kwargs the gateway forwards for a case. `reasoning_effort`
 /// is passed exactly as recorded (an effort name or an integer budget, which
 /// the renderer refuses) and omitted when the fixture has none.
@@ -251,7 +271,10 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
                 panic!("case {name}: encoder_revision {revision} is neither revision nor current_revision")
             });
         let kwargs = template_kwargs(case);
-        let messages = as_the_generator_folded(&case.messages);
+        let (messages, tools) = as_the_generator_laid(
+            as_the_generator_folded(&case.messages),
+            case.tools.as_deref(),
+        );
         let try_render = |kwargs: &HashMap<String, Value>| {
             let params = ChatTemplateParams {
                 // A case recorded with `wo_eos` on its final assistant message
@@ -262,7 +285,7 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
                 // appends the header.
                 add_generation_prompt: !case.continue_final_message,
                 continue_final_message: case.continue_final_message,
-                tools: case.tools.as_deref(),
+                tools,
                 template_kwargs: Some(kwargs),
                 ..Default::default()
             };
