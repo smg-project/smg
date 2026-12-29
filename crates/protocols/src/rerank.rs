@@ -636,10 +636,6 @@ pub(crate) mod fast_json {
 }
 
 impl GenerationRequest for RerankRequest {
-    fn second_send(&self) -> crate::common::SecondSend {
-        crate::second_send::judged(self, &[])
-    }
-
     fn rid(&self) -> Option<&str> {
         self.rid.as_ref().and_then(StringOrArray::first)
     }

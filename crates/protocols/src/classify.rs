@@ -82,10 +82,6 @@ fn validate_classify_request_slow(req: &ClassifyRequest) -> Result<(), Validatio
 impl Normalizable for ClassifyRequest {}
 
 impl GenerationRequest for ClassifyRequest {
-    fn second_send(&self) -> crate::common::SecondSend {
-        crate::second_send::judged(self, &[Some(&self.other)])
-    }
-
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
     }

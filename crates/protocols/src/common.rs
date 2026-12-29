@@ -313,17 +313,14 @@ impl CachePartition<'_> {
     }
 }
 
-/// What it would do to send a request to a second server too, the worst last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Whether a request may go to a second server too, as a host sends it to try that server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SecondSend {
     /// The second server does the model's work again, and nothing else.
     Harmless,
-    /// Nobody has judged this kind of request, or something in it.
+    /// The request, or something in it, is not known to be plain.
     Unjudged,
-    /// The second server would get a credential of the client, call a service or fetch a file that
-    /// the request names, or take over the cache that another server holds for it.
-    ReachesOut,
 }
 
 /// Trait for unified access to generation request properties
@@ -378,7 +375,7 @@ pub trait GenerationRequest: Send + Sync {
         None
     }
 
-    /// What a second send of the request would do.
+    /// Whether a second send of the request does no harm.
     fn second_send(&self) -> SecondSend {
         SecondSend::Unjudged
     }

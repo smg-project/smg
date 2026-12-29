@@ -1470,9 +1470,7 @@ impl GenerateRequest {
 
 impl GenerationRequest for GenerateRequest {
     fn second_send(&self) -> crate::common::SecondSend {
-        let sampling = self.sampling_params.as_ref();
-        let inner = sampling.and_then(|own| own.custom_params.as_ref());
-        crate::second_send::judged(self, &[Some(&self.other), inner])
+        crate::second_send::judged(self)
     }
 
     fn rid(&self) -> Option<&str> {

@@ -1181,10 +1181,6 @@ fn validate_input_shapes(
 }
 
 impl GenerationRequest for EmbeddingRequest {
-    fn second_send(&self) -> crate::common::SecondSend {
-        crate::second_send::judged(self, &[Some(&self.other)])
-    }
-
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
     }

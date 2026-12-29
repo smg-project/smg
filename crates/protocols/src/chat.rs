@@ -4180,8 +4180,7 @@ impl<'v_a> ValidateArgs<'v_a> for ChatCompletionRequest {
 
 impl GenerationRequest for ChatCompletionRequest {
     fn second_send(&self) -> crate::common::SecondSend {
-        let inner = self.stream_options.as_ref().map(|own| &own.other);
-        crate::second_send::judged(self, &[Some(&self.other), inner])
+        crate::second_send::judged(self)
     }
 
     fn rid(&self) -> Option<&str> {

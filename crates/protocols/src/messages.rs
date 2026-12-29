@@ -1499,8 +1499,7 @@ impl CreateMessageRequest {
 
 impl GenerationRequest for CreateMessageRequest {
     fn second_send(&self) -> common::SecondSend {
-        let inner = self.output_config.as_ref().map(|own| &own.other);
-        crate::second_send::judged(self, &[Some(&self.other), inner])
+        crate::second_send::judged(self)
     }
 
     fn cache_partition(&self) -> CachePartition<'_> {

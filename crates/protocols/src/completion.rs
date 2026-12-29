@@ -1704,8 +1704,7 @@ impl CompletionRequest {
 
 impl GenerationRequest for CompletionRequest {
     fn second_send(&self) -> SecondSend {
-        let inner = self.stream_options.as_ref().map(|own| &own.other);
-        crate::second_send::judged(self, &[Some(&self.other), inner])
+        crate::second_send::judged(self)
     }
 
     fn rid(&self) -> Option<&str> {
