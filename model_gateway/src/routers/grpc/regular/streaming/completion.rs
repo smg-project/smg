@@ -20,7 +20,7 @@ use super::{CompletionChunkFrame, StreamingProcessor};
 use crate::{
     observability::metrics::{metrics_labels, LocalStopAbort, Metrics},
     routers::{
-        common::{prefill_admission::PrefillLoadGuard, sse::SseSender},
+        common::{prefill_load::PrefillLoadGuard, sse::SseSender},
         grpc::{
             common::response_formatting::{known_spec_drafted, CompletionTokenTracker},
             context,

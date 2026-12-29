@@ -21,7 +21,7 @@ use crate::{
             },
             pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{self, CountAtSend, Placed},
-            prefill_admission::PrefillLoadGuard,
+            prefill_load::PrefillLoadGuard,
             retry::mark_non_retryable,
             snapshot::WorkerRegistry,
         },
