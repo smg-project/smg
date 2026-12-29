@@ -1,5 +1,8 @@
 use std::{
+    future::Future,
+    pin::pin,
     sync::{mpsc, Arc},
+    task::{Context, Waker},
     time::{Duration, Instant},
 };
 
@@ -60,15 +63,17 @@ fn reads(worker: &Arc<dyn Worker>) -> [bool; 3] {
     ]
 }
 
+type Read = fn(&dyn Worker) -> bool;
+
+const EACH: [(&str, Read); 3] = [
+    ("is_available", |w| w.is_available()),
+    ("is_healthy_and_eligible", |w| w.is_healthy_and_eligible()),
+    ("routing_state", |w| w.routing_state().eligible()),
+];
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_transport_takes_the_worker_out_and_every_read_brings_it_back() {
-    type Read = fn(&dyn Worker) -> bool;
-    let each: [(&str, Read); 3] = [
-        ("is_available", |w| w.is_available()),
-        ("is_healthy_and_eligible", |w| w.is_healthy_and_eligible()),
-        ("routing_state", |w| w.routing_state().eligible()),
-    ];
-    for (name, read) in each {
+    for (name, read) in EACH {
         let worker = ready("grpc://engine:1");
         let rt = runtime(&worker);
         let summary = PoolRoutingSummary::from_workers(std::slice::from_ref(&worker))
@@ -127,7 +132,6 @@ async fn a_failure_ahead_of_the_end_of_another_veto_is_seen_by_the_same_read() {
             const { std::cell::RefCell::new(None) };
     }
     const BEFORE_BREAKER_MOVE: u8 = 16;
-    type Read = fn(&dyn Worker) -> bool;
     let each: [(&str, bool, Read); 3] = [
         ("is_available", false, |w| w.is_available()),
         ("routing_state", false, |w| w.routing_state().eligible()),
@@ -170,6 +174,96 @@ async fn a_failure_ahead_of_the_end_of_another_veto_is_seen_by_the_same_read() {
         assert!(read(worker.as_ref()), "{name}");
     }
     assert!(admitted.is_empty(), "{admitted:?}");
+}
+
+std::thread_local! {
+    static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Lets `change` happen in the middle of the next read: behind its status, ahead of its stall. It
+/// lets `skipped` such places go by first.
+fn meanwhile(skipped: usize, change: impl FnOnce() + 'static) -> Unhook {
+    std::thread_local! {
+        static SKIP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    const BEFORE_STALL_READ: u8 = 18;
+    SKIP.set(skipped);
+    MEANWHILE.set(Some(Box::new(change)));
+    SUMMARY_HOOK.set(Some(|point| {
+        if point == BEFORE_STALL_READ {
+            if let Some(left) = SKIP.get().checked_sub(1) {
+                SKIP.set(left);
+                return;
+            }
+            if let Some(change) = MEANWHILE.take() {
+                change();
+            }
+        }
+    }));
+    Unhook
+}
+
+/// Whether `read` lets a worker in that starts to drain under a cooldown, in a read that outlasts
+/// the cooldown. The worker is out from the start: by that cooldown, or by a wedge that ends under
+/// one that `begins` in the read.
+fn outlasted(read: Read, skipped: usize, begins: bool, published: bool) -> bool {
+    let worker = ready("grpc://engine:1");
+    if begins {
+        worker.set_stall(Some(StallReason::Wedged));
+    } else {
+        fail(&worker);
+    }
+    let other = Arc::clone(&worker);
+    let _unhook = meanwhile(skipped, move || {
+        if begins {
+            fail(&other);
+            other.set_stall(None);
+        }
+        other.set_status(WorkerStatus::Draining);
+        let passed = pin!(advance(COOLDOWN));
+        let _ = passed.poll(&mut Context::from_waker(Waker::noop()));
+        if published {
+            assert!(!other.is_available(), "another reader publishes the end");
+        }
+    });
+    let admitted = read(worker.as_ref());
+    assert!(MEANWHILE.take().is_none(), "the read was raced");
+    assert!(!runtime(&worker).in_transport_cooldown(), "it is over");
+    assert_eq!(reads(&worker), [false; 3], "the worker drains");
+    admitted
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_drains_under_a_cooldown_stays_out_of_a_read_that_outlasts_the_cooldown() {
+    let mut admitted = Vec::new();
+    for (begins, published) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (name, read) in EACH {
+            if outlasted(read, 0, begins, published) {
+                admitted.push((name, begins, published));
+            }
+        }
+    }
+    assert!(admitted.is_empty(), "{admitted:?}");
+
+    // This one takes the facts twice under a published cooldown: the second time decides.
+    let twice: Read = |w| w.is_healthy_and_eligible();
+    assert!(!outlasted(twice, 1, false, false));
+    assert!(!outlasted(twice, 1, false, true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_overload_that_ends_under_a_cooldown_lets_no_read_in() {
+    let worker = ready("grpc://engine:1");
+    worker.set_overloaded(true);
+    let other = Arc::clone(&worker);
+    let _unhook = meanwhile(0, move || {
+        fail(&other);
+        other.set_overloaded(false);
+    });
+    let state = worker.routing_state();
+    assert!(MEANWHILE.take().is_none(), "the read was raced");
+    assert!(!state.overloaded && state.stalled, "{state:?}");
 }
 
 #[tokio::test(start_paused = true)]

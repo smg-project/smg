@@ -251,7 +251,7 @@ const _: () = assert!(matches!(
 
 const PENDING_CODE: u8 = 2;
 const DRAINING_CODE: u8 = 5;
-const OVERLOADED_CODE: u8 = 6;
+pub(super) const OVERLOADED_CODE: u8 = 6;
 const UNREACHABLE_CODE: u8 = 7;
 const WEDGED_CODE: u8 = 8;
 const _: () = {
@@ -1825,6 +1825,7 @@ impl WorkerRuntime {
     }
 
     pub fn stall_reason(&self) -> Option<StallReason> {
+        summary_hook(18);
         StallReason::from_u8(self.stall.load(Ordering::Acquire) & STALL_REASON_MASK)
     }
 
@@ -1868,6 +1869,11 @@ impl WorkerRuntime {
     pub fn in_transport_cooldown(&self) -> bool {
         let until = self.transport_cooldown_until_ms.load(Ordering::Acquire);
         until != 0 && until > super::health::liveness::now_ms()
+    }
+
+    /// Whether a cooldown ran at `at_ms` or later: its end only moves later.
+    pub(crate) fn cooled_since(&self, at_ms: u64) -> bool {
+        self.transport_cooldown_until_ms.load(Ordering::Acquire) > at_ms
     }
 
     pub(crate) fn clear_transport_cooldown(&self) {
