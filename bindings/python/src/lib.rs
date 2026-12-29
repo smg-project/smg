@@ -1004,7 +1004,7 @@ impl Router {
             .collect()
     }
 
-    /// The join peers of `mesh_peer_urls`, each an `ip:port`. The binary's
+    /// The join peers of `mesh_peer_urls` given as an `ip:port`. The binary's
     /// flag takes the entries space- or comma-separated (clap splits the
     /// list); the Python launcher hands each argument through as typed, so
     /// the comma list is split here for both. An empty entry (an empty
@@ -1017,17 +1017,25 @@ impl Router {
         entries
             .iter()
             .flat_map(|entry| entry.split(','))
-            .map(|url| {
+            .filter_map(|url| {
                 if url.trim().is_empty() {
-                    return Err(String::from(
+                    return Some(Err(String::from(
                         "Invalid mesh peer URL '': an entry of mesh_peer_urls is empty; \
-                         every entry is an ip:port",
-                    ));
+                         every entry is an ip:port or a host:port",
+                    )));
                 }
-                url.parse::<std::net::SocketAddr>()
+                config::parse_mesh_peer(url)
                     .map_err(|e| format!("Invalid mesh peer URL '{url}': {e}"))
+                    .transpose()
             })
             .collect()
+    }
+
+    /// The others, each a `host:port`; `parse_mesh_peer_urls` checks them.
+    fn mesh_peer_names(entries: &[String]) -> Vec<String> {
+        let urls = entries.iter().flat_map(|entry| entry.split(','));
+        let is_name = |url: &&str| url.parse::<std::net::SocketAddr>().is_err();
+        urls.filter(is_name).map(str::to_owned).collect()
     }
 
     fn parse_mesh_socket_addr(
@@ -2686,6 +2694,7 @@ impl Router {
             } else {
                 None
             },
+            mesh_peer_names: Self::mesh_peer_names(&self.mesh_peer_urls),
             webrtc_bind_addr,
             webrtc_stun_server: self.webrtc_stun_server.clone(),
             secret_sources: Self::secret_sources(
@@ -3148,6 +3157,12 @@ mod tests {
             .expect("a comma list");
         assert_eq!(separate, comma);
         assert_eq!(separate.len(), 2);
+        let named = ["smg-1.smg:1,10.0.0.2:2".to_string()];
+        assert_eq!(
+            Router::parse_mesh_peer_urls(&named),
+            Ok(vec!["10.0.0.2:2".parse().unwrap()])
+        );
+        assert_eq!(Router::mesh_peer_names(&named), ["smg-1.smg:1"]);
         for bad in [
             vec![String::new()],
             vec!["10.0.0.1:1,".to_string()],

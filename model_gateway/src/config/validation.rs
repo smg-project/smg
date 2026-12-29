@@ -318,6 +318,19 @@ pub fn bind_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
     parse_bind_host(host).map(|ip| SocketAddr::new(ip, port))
 }
 
+/// The socket address of a `--mesh-peer-urls` entry, or `None` for one that names its host.
+pub fn parse_mesh_peer(entry: &str) -> Result<Option<SocketAddr>, String> {
+    if let Ok(address) = entry.parse() {
+        return Ok(Some(address));
+    }
+    entry
+        .rsplit_once(':')
+        .filter(|(host, _)| matches!(url::Host::parse(host), Ok(url::Host::Domain(_))))
+        .filter(|(_, port)| port.parse::<u16>().is_ok_and(|port| port != 0))
+        .map(|_| None)
+        .ok_or_else(|| "expected ip:port or host:port".to_owned())
+}
+
 pub(crate) fn parse_listen_ip(value: &str) -> Result<IpAddr, String> {
     value.trim().parse::<IpAddr>().map_err(|_| {
         format!("invalid listen IP '{value}': expected an IP address such as 10.0.0.7 or fd00::1")

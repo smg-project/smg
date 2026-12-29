@@ -498,6 +498,7 @@ async fn app_from_config(config: RouterConfigBuilder, port: u16) -> (Router, App
         shutdown_settle_secs: None,
         control_plane_auth: None,
         mesh_server_config: None,
+        mesh_peer_names: Vec::new(),
         webrtc_bind_addr: None,
         webrtc_stun_server: None,
     };

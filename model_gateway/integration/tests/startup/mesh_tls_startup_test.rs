@@ -33,6 +33,8 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
 enum Mesh {
     Mtls,
     Plain,
+    /// As `Plain`, with the peer URLs naming their host.
+    PlainByName,
 }
 
 struct Gateway {
@@ -86,7 +88,7 @@ impl Gateway {
                     mesh_handshake(self.mesh_port, certs, Some(probe)),
                     Ok(Handshake::Accepted(_))
                 ),
-                Mesh::Plain => connect(self.mesh_port).is_ok(),
+                Mesh::Plain | Mesh::PlainByName => connect(self.mesh_port).is_ok(),
             };
             ready || self.log().contains("Mesh server failed")
         });
@@ -136,9 +138,14 @@ fn spawn_gateway(
             .arg(&key);
     }
     if !peers.is_empty() {
+        let host = if mesh == Mesh::PlainByName {
+            "localhost"
+        } else {
+            &ip
+        };
         command
             .arg("--mesh-peer-urls")
-            .args(peers.iter().map(|port| format!("{IP}:{port}")));
+            .args(peers.iter().map(|port| format!("{host}:{port}")));
     }
     if !worker_urls.is_empty() {
         command.arg("--worker-urls").args(worker_urls);
@@ -863,6 +870,21 @@ fn a_gateway_joins_through_its_second_peer_url_when_the_first_is_dead() {
 }
 
 #[test]
+fn a_gateway_joins_a_peer_url_that_names_its_host() {
+    let certs = TestCertificates::generate().expect("test certificates");
+    let probe = certs.node_identity("probe").expect("probe identity");
+    let (a, b) = spawn_pair(&certs, &probe, Mesh::PlainByName, &[], &[]);
+    assert!(
+        wait_until(MESH_TIMEOUT, || status_on(&a, "nodeb").as_deref()
+            == Some("Alive")),
+        "{} did not join {} by name\n{}",
+        b.name,
+        a.name,
+        logs(&[&a, &b])
+    );
+}
+
+#[test]
 fn a_bad_entry_of_the_peer_urls_refuses_the_start_in_any_position() {
     let _serial = serial();
     let certs = TestCertificates::generate().expect("test certificates");
@@ -891,7 +913,7 @@ fn a_bad_entry_of_the_peer_urls_refuses_the_start_in_any_position() {
     let log = &launch.log;
     assert!(
         launch.bound.is_none(),
-        "the HTTP port answered although the second peer URL is no socket address\n{log}"
+        "the HTTP port answered although the second peer URL has no port number\n{log}"
     );
     assert!(
         launch.status.is_some(),

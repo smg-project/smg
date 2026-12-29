@@ -3605,7 +3605,7 @@ class RouterArgs:
             default=[],
             help=(
                 "Mesh listeners of other members to join, as ip:port (a hostname is"
-                " refused), separate values or one comma-separated list"
+                " looked up), separate values or one comma-separated list"
             ),
         )
         mesh_group.add_argument(

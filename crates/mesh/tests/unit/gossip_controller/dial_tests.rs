@@ -18,7 +18,10 @@ use super::{
     join_peer_name, ClusterState, DialOutcome, DialResult, DialTarget, Dialer, GossipController,
     JoinState, NodeState, NodeStatus, PeerKey, Probe, RetryManager, INIT_PEER_NAME,
 };
-use crate::service::gossip::{gossip_server::Gossip, GossipMessage};
+use crate::{
+    dialer::RPC_TIMEOUT,
+    service::gossip::{gossip_server::Gossip, GossipMessage},
+};
 
 fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &str) -> bool {
     let address = address.to_string();
@@ -509,6 +512,172 @@ async fn a_successful_first_join_still_dials_a_second_unheld_join_peer() {
     assert!(join.unprobed.is_empty(), "{:?}", join.unprobed);
     assert_eq!(held(&b_table), ["A", "B", "D"]);
     assert_eq!(held(&d_table), ["A", "B", "D"]);
+}
+
+#[tokio::test]
+async fn a_named_join_peer_is_retried_until_none_of_its_addresses_fails() {
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let d_socket = non_listening_socket();
+    let d_addr = d_socket.local_addr().expect("D's address");
+    let e_socket = non_listening_socket();
+    let e_addr = e_socket.local_addr().expect("E's address");
+    let (b, b_table, _) = serving_member("B", Vec::new()).await;
+    let b = b.with_init_peer_names(vec!["smg:39527".into()]);
+    let held = |table: &ClusterState| table.read().keys().cloned().collect::<Vec<_>>();
+    let mut retries = HashMap::new();
+    let mut join = JoinState::new(1);
+
+    let first = round_peer(&b, 0, &mut join, &retries).expect("the named join peer");
+    assert_eq!(first.node.address, "smg:39527");
+    let outcome = GossipController::dial_with_backoff(
+        &mut retries,
+        &first.key,
+        || b.dial_each(&first, vec![d_addr, e_addr, a_addr]),
+        || b.has_another_member(),
+    )
+    .await;
+    let DialOutcome::Failed { error, .. } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    let error = error.to_string();
+    for addr in [d_addr, e_addr] {
+        assert!(error.contains(&format!("smg:39527 at {addr}")), "{error}");
+    }
+    b.seek(&mut join, &first, &outcome);
+    assert_eq!(held(&b_table), ["A", "B"], "A is dialed behind D and E");
+    assert_eq!(
+        (join.unprobed.len(), &join.unjoined),
+        (0, &HashSet::from([0]))
+    );
+
+    let d_listener = d_socket.listen(128).expect("D starts listening");
+    let (_, d_table, _) = serve_on_listener("D", d_listener, Vec::new()).await;
+    expire_backoff(&mut retries, &PeerKey::Join(0));
+    let again = round_peer(&b, 2, &mut join, &retries).expect("the named join peer again");
+    assert_eq!(again.node.address, "smg:39527", "to be looked up again");
+    let outcome = GossipController::dial_with_backoff(
+        &mut retries,
+        &again.key,
+        || b.dial_each(&again, vec![d_addr, a_addr]),
+        || b.has_another_member(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, DialOutcome::Connected { live: true }),
+        "{outcome:?}"
+    );
+    b.seek(&mut join, &again, &outcome);
+    assert!(join.unjoined.is_empty());
+    assert_eq!(held(&d_table), ["A", "B", "D"]);
+}
+
+#[tokio::test]
+async fn dead_addresses_of_a_name_hold_a_joined_node_for_one_dial() {
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let (b, b_table, _) = serving_member("B", Vec::new()).await;
+    let b = b.with_init_peer_names(vec!["smg:39527".into()]);
+    // The kernel takes the connects of all three; nobody answers them.
+    let silent = [(); 3].map(|()| std::net::TcpListener::bind("127.0.0.1:0").expect("a port"));
+    let [c_addr, d_addr, e_addr] = silent.each_ref().map(|s| s.local_addr().expect("bound"));
+    b_table.write().insert("C".into(), at("C", c_addr.port()));
+    let peer = round_peer(&b, 0, &mut JoinState::new(1), &HashMap::new()).expect("the name");
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let error = b
+        .dial_each(&peer, vec![c_addr, d_addr, e_addr, a_addr])
+        .await
+        .expect_err("D does not answer")
+        .to_string();
+    let stood = start.elapsed();
+    assert!(stood < RPC_TIMEOUT + Duration::from_secs(1), "{stood:?}");
+    assert!(error.contains(&d_addr.to_string()), "{error}");
+    assert!(!error.contains(&c_addr.to_string()), "C is held: {error}");
+
+    let start = tokio::time::Instant::now();
+    b.dial_each(&peer, vec![c_addr])
+        .await
+        .expect("a name whose addresses are held has joined");
+    assert_eq!(start.elapsed(), Duration::ZERO, "C is not dialed");
+}
+
+/// `localhost` stands for `::1`, where nobody listens, and for A.
+#[tokio::test]
+async fn a_joined_node_reaches_a_live_address_listed_behind_a_dead_one() {
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let (b, b_table, _) = serving_member("B", Vec::new()).await;
+    let b = b.with_init_peer_names(vec![format!("localhost:{}", a_addr.port())]);
+    b_table.write().insert("C".into(), node("C"));
+    let peer = round_peer(&b, 0, &mut JoinState::new(1), &HashMap::new()).expect("the name");
+    for _ in 0..64 {
+        let _ = b.dial(&peer).await;
+        if b_table.read().contains_key("A") {
+            return;
+        }
+    }
+    panic!("the dead address was dialed first in all 64 passes");
+}
+
+#[tokio::test]
+async fn an_address_and_a_name_in_one_list_are_both_dialed() {
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let dead = non_listening_socket();
+    let dead_addr = dead.local_addr().expect("the dead address");
+    let name = format!("localhost:{}", a_addr.port());
+    let (b, b_table, _) = serving_member("B", vec![dead_addr]).await;
+    let b = b.with_init_peer_names(vec![name.clone()]);
+    let mut retries = HashMap::new();
+    let mut join = JoinState::new(2);
+    let mut dialed = Vec::new();
+    for round in 0..2 {
+        let peer = round_peer(&b, round, &mut join, &retries).expect("a join peer");
+        let outcome = GossipController::dial_with_backoff(
+            &mut retries,
+            &peer.key,
+            || b.dial(&peer),
+            || b.has_another_member(),
+        )
+        .await;
+        b.seek(&mut join, &peer, &outcome);
+        dialed.push((peer.key, peer.node.address));
+    }
+    assert_eq!(
+        dialed,
+        [
+            (PeerKey::Join(0), dead_addr.to_string()),
+            (PeerKey::Join(1), name)
+        ]
+    );
+    assert!(b_table.read().contains_key("A"), "A is behind the name");
+}
+
+#[tokio::test]
+async fn a_join_peer_name_that_does_not_resolve_ends_its_first_dial_and_is_retried() {
+    let (b, _, _) = serving_member("B", Vec::new()).await;
+    let b = b.with_init_peer_names(vec!["smg.invalid:39527".into()]);
+    let mut retries = HashMap::new();
+    let mut join = JoinState::new(1);
+    let first = round_peer(&b, 0, &mut join, &retries).expect("the named join peer");
+    let outcome = GossipController::dial_with_backoff(
+        &mut retries,
+        &first.key,
+        || b.dial(&first),
+        || b.has_another_member(),
+    )
+    .await;
+    assert!(
+        matches!(&outcome, DialOutcome::Failed { error, .. }
+            if error.to_string().contains("smg.invalid:39527")),
+        "{outcome:?}"
+    );
+    b.seek(&mut join, &first, &outcome);
+    assert!(b.peers_sought.load(Ordering::Acquire));
+    assert_eq!(join.unjoined, HashSet::from([0]));
+    let next = round_peer(&b, 1, &mut join, &retries).expect("a peer");
+    assert_eq!(
+        (next.key, next.node.address),
+        (first.key, first.node.address)
+    );
 }
 
 #[tokio::test]

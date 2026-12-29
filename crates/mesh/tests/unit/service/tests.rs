@@ -1095,6 +1095,31 @@ async fn a_node_joins_through_its_second_join_peer_when_the_first_is_dead() {
     handler_b.shutdown();
 }
 
+#[tokio::test]
+async fn a_node_joins_a_peer_given_by_host_name() {
+    init();
+    let (addr_a, handler_a) = plain_node("A").await;
+    let (listener_b, addr_b) = bind_node().await;
+    let (server, handler_b) = MeshServerBuilder::new("B".into(), addr_b, addr_b, Vec::new())
+        .with_init_peer_names(vec![format!("localhost:{}", addr_a.port())])
+        .build();
+    assert!(!handler_b.peers_sought(), "a join peer not dialed");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server bounded by handler shutdown"
+    )]
+    tokio::spawn(server.start_with_listener(listener_b));
+
+    wait_for(
+        || handler_a.state.read().len() == 2 && handler_b.state.read().len() == 2,
+        Duration::from_secs(20),
+        "B joins A by name",
+    )
+    .await;
+    handler_a.shutdown();
+    handler_b.shutdown();
+}
+
 struct SwitchableProxy {
     addr: SocketAddr,
     backend: watch::Sender<Option<SocketAddr>>,
