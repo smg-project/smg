@@ -133,6 +133,42 @@ async fn a_decode_workers_recovery_hands_out_no_turn_on_a_prefill_value_that_age
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_request_that_ends_hands_out_no_turn_on_a_capacity_that_aged_out() {
+    let load_limits = json!({
+        "single": [{ "limit": "signal.held", "metrics": [{ "name": "sent.requests" }] }],
+    });
+    // `place` reads the real clock: seconds, so that a slow machine ages nothing out.
+    let queues = json!([{ "priority": -1, "size": 1, "timeout_ms": 60_000 }]);
+    let mut document = declaring(queued(
+        holding(stock("round_robin"), 1, load_limits, 1),
+        queues,
+    ));
+    let signal = json!({ "unit": "tokens", "max_age_ms": 10_000 });
+    let signal = serde_json::from_value(signal).expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    for (age, fresh) in [(9, true), (11, false)] {
+        let engine = hosted(&document);
+        let members = PublishedList::new(pool(1));
+        let place = || {
+            let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+            engine.place(&request)
+        };
+        publish_reports(engine, &stating(&[1.0]));
+        let mut running = place().expect("the worker states room for one request");
+        running.sent(Side::Single);
+        let Err(Unplaced::Held(ticket)) = place() else {
+            panic!("the one place is taken");
+        };
+        let turned = || engine.tickets.turned_for(ticket.id, MODEL, FIRST);
+        tokio::time::advance(Duration::from_secs(age)).await;
+        drop(running);
+        assert_eq!(turned(), fresh, "a capacity {age} s old, valid for 10 s");
+        publish_reports(engine, &stating(&[1.0]));
+        assert!(turned(), "the next report states the capacity again");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_load_limit_of_signals_alone_is_fed_by_the_reports_its_admission_asks() {
     let load_limits = json!({
         "single": [{ "limit": 100, "metrics": [{ "name": "signal.held" }] }],
