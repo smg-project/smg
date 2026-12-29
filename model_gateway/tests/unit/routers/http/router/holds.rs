@@ -2660,9 +2660,12 @@ async fn igw_grpc_switch_setup(
     let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
     let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
     let grpc_hits = Arc::new(AtomicUsize::new(0));
-    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
-        .await
-        .expect("igw gateway");
+    let gateway = Box::pin(Gateway::from_config(
+        &ServerConfig::minimal(router_config),
+        &ctx,
+    ))
+    .await
+    .expect("igw gateway");
     gateway.register_router(
         router_ids::HTTP_REGULAR,
         Arc::clone(&http_router) as Arc<dyn RouterTrait>,
