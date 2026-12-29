@@ -230,43 +230,60 @@ fn a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
     assert_eq!(whole(text), (64, 200));
 }
 
+/// 64 blocks of a prompt of 312, each way a host states them, with the request's hashes and without.
 #[test]
-fn a_match_of_every_hash_counts_as_the_whole_of_a_prompt_that_goes_on_behind_them() {
-    let asked = |hashed, prompt_tokens| RequestFacts {
-        prompt_tokens,
-        ..facts(hashed)
+fn a_match_cut_short_counts_as_the_whole_prompt_and_a_measured_one_by_its_share() {
+    let pool = rows(&[candidate(0, 0, 0), candidate(1, 0, 0)]);
+    let follows = |cut, threshold| {
+        let params = PrefixAffinityParams {
+            threshold: Some(threshold),
+            source: Some(AffinitySource::Predictor),
+            ..PrefixAffinityParams::default()
+        };
+        let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)));
+        let held = AffinityFacts {
+            predicted_blocks: 64,
+            cut,
+            ..AffinityFacts::default()
+        };
+        let column = [held, AffinityFacts::default()];
+        let holders = [AffinityHolder {
+            predicted_blocks: 64,
+            ..AffinityHolder::default()
+        }];
+        let walked = AffinityRows {
+            cut,
+            ..named(&holders, &[], false)
+        };
+        let drawn = AffinityRows {
+            mean_in_flight: Some(0.0),
+            ..walked
+        };
+        let mut seen = Vec::new();
+        for hashed in [0, 64] {
+            for (affinity, named) in [(&column[..], None), (&[], Some(walked)), (&[], Some(drawn))]
+            {
+                let long = RequestFacts {
+                    prompt_tokens: 5_000,
+                    affinity,
+                    named,
+                    ..facts(hashed)
+                };
+                let mut out = [0.0; 2];
+                stage.score(&long, &pool, &kept(2), &mut out);
+                let said = stage.said(&long, &pool, 0);
+                assert_eq!(said.of, 312);
+                seen.push((out == [1.0, 0.5], said.blocks));
+            }
+        }
+        assert_eq!(seen, [seen[0]; 6], "cut {cut}, threshold {threshold}");
+        seen[0]
     };
-    let clears = |hashed, tokens, held, threshold| {
-        let whole = Gates::of(None, None, Some(16)).whole(&asked(hashed, tokens));
-        whole.clears(held, threshold)
-    };
-    assert!(clears(64, 5_000, 64, 0.99));
-    assert!(!clears(64, 5_000, 64, 1.0), "nor does a short prompt's");
-    assert!(!clears(64, 5_000, 63, 0.3), "it ends ahead of the last");
-    assert!(clears(64, 3_000, 63, 0.3), "1,008 tokens of 3,000");
-    assert!(!clears(64, 1_039, 64, 0.99), "no whole block is unhashed");
-    assert!(clears(64, 1_040, 64, 0.99));
-    assert!(!clears(0, 5_000, 64, 0.3), "a request with no hash");
-
-    let params = PrefixAffinityParams {
-        source: Some(AffinitySource::Predictor),
-        ..PrefixAffinityParams::default()
-    };
-    let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)));
-    let column = [AffinityFacts {
-        predicted_blocks: 64,
-        ..AffinityFacts::default()
-    }];
-    let long = RequestFacts {
-        affinity: &column,
-        ..asked(64, 5_000)
-    };
-    let said = stage.said(&long, &rows(&[candidate(0, 0, 0)]), 0);
-    assert_eq!(
-        (said.blocks, said.of, said.source),
-        (64, 312, OverlapSource::Predictor),
-        "the pick still states the part known to be held"
-    );
+    let (followed, missed) = ((true, 64), (false, 0));
+    assert_eq!(follows(true, 0.99), followed, "the part known is stated");
+    assert_eq!(follows(true, 1.0), missed, "as a short prompt's");
+    assert_eq!(follows(false, 0.3), missed, "1,024 tokens of 5,000");
+    assert_eq!(follows(false, 0.2), followed);
 }
 
 fn built_in() -> Engine {

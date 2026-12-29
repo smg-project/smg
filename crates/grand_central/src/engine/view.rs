@@ -601,6 +601,9 @@ pub struct AffinityFacts {
     /// Blocks the index holds for the worker: what a warm-up stage reads
     /// thinness from, against the fleet's level.
     pub indexed_blocks: u32,
+    /// Whether the predicted match is of every block that the engine's record keys of a longer
+    /// prompt, so where it ends is unknown. A tree measures where its match ends: `false`.
+    pub(crate) cut: bool,
 }
 
 /// What a host that names rows feeds a decision in place of the affinity
@@ -651,6 +654,8 @@ pub struct AffinityRows<'a> {
     /// nothing for a naming that stands as made, which every naming of a
     /// host outside this crate is. The in-process engine alone says more.
     pub(crate) cap: Cap,
+    /// As [`AffinityFacts::cut`], for every holder: one read of the record names them.
+    pub(crate) cut: bool,
 }
 
 /// What a host says of the cap on the holders it names
@@ -792,8 +797,12 @@ impl<'a> AffinityRows<'a> {
         };
         let at = self.holders.partition_point(|holder| holder.row < index);
         let found = &self.holders[at.min(last)];
-        let holder = if found.row == index { found } else { &NOBODY };
-        holder.facts()
+        let named = found.row == index;
+        let holder = if named { found } else { &NOBODY };
+        AffinityFacts {
+            cut: named & self.cut,
+            ..holder.facts()
+        }
     }
 
     /// Whether row `index` is named among the holders, whatever its whole
@@ -1664,19 +1673,6 @@ impl<'a> RequestFacts<'a> {
         let from_tokens = blocks_within(self.prompt_size(), self.hash_kind, block).max(1);
         let from_hashes = u32::try_from(self.block_hashes.len()).unwrap_or(u32::MAX);
         from_tokens.max(from_hashes)
-    }
-
-    /// The match in blocks that counts as the whole prompt, since its end is unknown: every hashed
-    /// block of a prompt with a whole block behind them. `u32::MAX` for any other prompt.
-    pub(crate) fn cut_at(&self, view_block: u32) -> u32 {
-        let hashed = u32::try_from(self.block_hashes.len()).unwrap_or(u32::MAX);
-        let block = self.block_size_or(view_block).max(1);
-        let goes_on = blocks_within(self.prompt_size(), self.hash_kind, block) > hashed;
-        if hashed > 0 && goes_on {
-            hashed
-        } else {
-            u32::MAX
-        }
     }
 
     /// The size of one of the request's blocks: the request's own where its

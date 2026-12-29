@@ -2,7 +2,7 @@ use super::*;
 
 fn cursor(reads: &Reads<'_>) -> Option<(usize, u32)> {
     match reads {
-        Reads::Named(NamedWalk(walk)) => Some((walk.at, walk.last)),
+        Reads::Named(NamedWalk(walk, _)) => Some((walk.at, walk.last)),
         Reads::Column(_) => None,
     }
 }
@@ -16,6 +16,7 @@ fn a_read_behind_a_draw_searches_the_rows_named_and_keeps_no_cursor() {
     });
     let whole = AffinityRows {
         holders: &holders,
+        cut: true,
         ..AffinityRows::default()
     };
     let drawn = AffinityRows {

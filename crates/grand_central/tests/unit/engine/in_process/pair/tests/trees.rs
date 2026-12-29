@@ -490,6 +490,28 @@ fn a_side_in_its_tree_stands_beside_a_side_in_the_record() {
     }
 }
 
+/// Prompts of twenty blocks share five, and four are hashed: a tree measures 0.25, and the record
+/// cannot say where its match ends.
+#[test]
+fn a_side_in_its_tree_keeps_the_share_it_measured_beside_a_record_cut_short() {
+    for walks in [0, 1] {
+        let mut document = aware();
+        document.view.max_block_hashes = 4;
+        let mut pages = [None; 2];
+        pages[walks] = Some(16);
+        let lent = Lent::under(document, pages, None);
+        let mut went = [BTreeSet::new(), BTreeSet::new()];
+        for tail in 1..18_u32 {
+            let sent = [tokens(1_000, 5), tokens(10_000 * tail, 15)].concat();
+            let ((prefill, decode), _) = lent.decide(&sent, u64::from(tail));
+            went[0].insert(prefill);
+            went[1].insert(decode);
+        }
+        assert!(went[walks].len() > 1, "side {walks} walks: {went:?}");
+        assert_eq!(went[1 - walks].len(), 1, "side {walks} walks: {went:?}");
+    }
+}
+
 #[test]
 fn a_request_that_names_no_entry_reads_the_record_on_both_sides() {
     let lent = Lent::of([Some(16); 2]);

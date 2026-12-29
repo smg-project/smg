@@ -233,7 +233,7 @@ Excess active KV already allocated for pre-enqueue transfers is absorbed before 
 - A hit the index names counts at any depth.
 
 - A predicted hit must exceed `threshold`.
-  One of all `view.max_block_hashes` blocks counts as the whole of a longer prompt, since nothing says where it ends.
+  One that the engine's record cuts at `view.max_block_hashes` blocks counts as the whole of a longer prompt, since nothing says where it ends.
   Under a small setting, long prompts that share only their instructions then follow each other.
 
 - For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or UTF-8 bytes over the request's.

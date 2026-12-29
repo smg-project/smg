@@ -502,6 +502,7 @@ fn a_holder_named_outside_the_places_is_not_handed() {
                 drawn_idle_peer: false,
                 tree: None,
                 cap: Cap::Unsaid,
+                cut: false,
             }),
             ..facts(seed)
         };
