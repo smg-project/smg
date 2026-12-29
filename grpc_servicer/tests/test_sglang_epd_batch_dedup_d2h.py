@@ -1,6 +1,7 @@
 """Tests for same-batch image miss deduplication, pre-ViT in-flight D2H reuse, and TP lockstep."""
 
 import asyncio
+import logging
 import sys
 import threading
 import time
@@ -313,11 +314,24 @@ async def test_same_request_duplicate_image_misses_run_vit_once_and_fan_out(monk
         out_cpu = await _run(_enc(c_cpu), [2, 2], [ka, ka], _feat(seen_cpu, ra), gpu=False)
         assert seen_cpu == [[0]] and out_cpu.device.type == "cpu" and out_cpu.rows() == ra * 2
 
-    # 3. Defensive identity guard: same key with mismatched token counts never collapses.
-    with _open_cache() as (c_g, _):
-        seen_g = []
-        out_g = await _run(_enc(c_g), [2, 3], [ka, ka], _feat(seen_g, {0: ra, 1: rb}))
-        assert seen_g == [[0, 1]] and out_g.shape == (5, 4)
+    # 3. Defensive identity guard: mismatched token counts never collapse (cold, cached, in-flight).
+    with _open_cache() as (c_g, rels):
+        seen_g, enc_g = [], _enc(c_g, res=lambda _n: object())
+        out_g = await _run(enc_g, [2, 3], [ka, ka], _feat(seen_g, {0: ra, 1: rb}))
+        assert seen_g == [[0, 1]] and out_g.shape == (5, 4) and not c_g._pinned_keys
+        _wait_until(lambda: c_g.contains(ka))
+        # Resident 2-row ka satisfies slot 0 only; slot 1 rejects shape mismatch and runs ViT.
+        seen_res = []
+        out_res = await _run(enc_g, [2, 3], [ka, ka], _feat(seen_res, {1: rb}))
+        assert seen_res == [[1]] and out_res.rows() == ra + rb and not c_g._pinned_keys
+        # In-flight 2-row kb satisfies slot 0 after D2H only; slot 1 rejects mismatch and runs ViT.
+        kc = _key(3)
+        rel_c = _block_d2h(c_g, rels, enc_g, kc, ra)
+        seen_inf = []
+        out_inf = await _run_while_blocked(
+            c_g, kc, rel_c.set, _run(enc_g, [2, 3], [kc, kc], _feat(seen_inf, {1: rb}))
+        )
+        assert seen_inf == [[1]] and out_inf.rows() == ra + rb and not c_g._pinned_keys
 
 
 @pytest.mark.asyncio
@@ -387,16 +401,15 @@ async def test_inflight_d2h_reuse_skips_vit_and_promotes_partial_hits(monkeypatc
 
     with _open_cache() as (cache, rels):
         enc = _enc(cache, res=lambda _n: object())
-        assert cache.inflight_keys([ka, kb]) == []
+        assert not cache._inflight
         ent, rel1 = threading.Event(), threading.Event()
         rels.append(rel1)
         await _run(enc, [2], [ka], _feat([], ra, on_to=lambda *_a: (ent.set(), rel1.wait(2.0))))
-        assert ent.wait(2.0) and cache.inflight_keys([kb, ka, ka]) == [ka]
+        assert ent.wait(2.0) and ka in cache._inflight
 
         # [ka, ka] arriving while ka is in-flight skips ViT with balanced eviction pins.
-        misses_before = cache.misses
         reused = await _run_while_blocked(cache, ka, rel1.set, _run(enc, [2, 2], [ka, ka]))
-        assert reused.rows() == ra * 2 and cache.misses == misses_before and not cache._pinned_keys
+        assert reused.rows() == ra * 2 and not cache._pinned_keys
 
         # Mixed in-flight hit + duplicate cold miss: awaits kh, runs ViT once for [kb, kb].
         r2 = _block_d2h(cache, rels, enc, kh, rh)
@@ -413,18 +426,27 @@ async def test_inflight_d2h_reuse_skips_vit_and_promotes_partial_hits(monkeypatc
         )
         assert (await _run_while_blocked(cache, kp, r3.set, coro)).rows() == rh + rb
         assert not cache._pinned_keys
-    assert cache.inflight_keys([ka]) == []
+
+    # Resident LRU hit is touched before waiting so an in-flight publish evicts older entries.
+    with _open_cache(24) as (lru, rels):
+        enc_lru = _enc(lru, budget=24)
+        lru.put(ka, _Tensor(ra, dev="cpu"))  # 16 B (LRU head)
+        lru.put(kb, _Tensor(rb, dev="cpu"))  # 8 B (MRU tail)
+        r_lru = _block_d2h(lru, rels, enc_lru, kh, rh)  # 8 B pending
+        both = await _run_while_blocked(lru, kh, r_lru.set, _run(enc_lru, [2, 1], [ka, kh]))
+        assert both.rows() == ra + rh and lru.contains(ka) and lru.contains(kh)
+        assert not lru.contains(kb)
 
 
 @pytest.mark.asyncio
-async def test_inflight_d2h_timeout_clear_and_eviction_fall_back_to_vit(monkeypatch):
+async def test_inflight_d2h_timeout_clear_and_eviction_fall_back_to_vit(monkeypatch, caplog):
     """Bounded D2H waits fall back cleanly to ViT on timeout, cache clear, or immediate eviction."""
     _install_torch(monkeypatch)
     monkeypatch.setattr(epd_encoder, "_INFLIGHT_D2H_WAIT_SECONDS", 0.03)
     ka, kb, kc = _key(30), _key(31), _key(32)
     ra, rb, dev = [[1.0] * 4], [[2.0] * 4], _Dev("cuda", 0)
 
-    # 1. Partial timeout (ka completes, kb times out) + 2. cache.clear() wakeup fallback.
+    # 1. Partial timeout (ka completes, kb times out and logs) + 2. cache.clear() immediate wakeup.
     with _open_cache() as (cache, rels):
         enc, b_ent, b_rel = _enc(cache), threading.Event(), threading.Event()
         rels.append(b_rel)
@@ -437,15 +459,18 @@ async def test_inflight_d2h_timeout_clear_and_eviction_fall_back_to_vit(monkeypa
         _wait_until(lambda: cache.contains(ka))
 
         seen_to, t0 = [], time.monotonic()
-        out_to = await _run(enc, [1, 1], [ka, kb], _feat(seen_to, rb))
+        with caplog.at_level(logging.DEBUG, logger=epd_encoder.__name__):
+            out_to = await _run(enc, [1, 1], [ka, kb], _feat(seen_to, rb))
         assert (time.monotonic() - t0) < 0.5 and seen_to == [[1]]
         assert out_to.rows() == ra + rb and not cache._inflight_waiters
+        assert any("D2H wait timed out" in rec.message for rec in caplog.records)
 
-        seen_clr = []
+        monkeypatch.setattr(epd_encoder, "_INFLIGHT_D2H_WAIT_SECONDS", 1.0)
+        seen_clr, t_clr = [], time.monotonic()
         out_clr = await _run_while_blocked(
             cache, kb, cache.clear, _run(enc, [1], [kb], _feat(seen_clr, rb))
         )
-        assert out_clr.rows() == rb and seen_clr == [[0]]
+        assert (time.monotonic() - t_clr) < 0.5 and out_clr.rows() == rb and seen_clr == [[0]]
 
     # 3. Post-publish eviction before probe falls back cleanly to ViT.
     monkeypatch.setattr(epd_encoder, "_INFLIGHT_D2H_WAIT_SECONDS", 1.0)

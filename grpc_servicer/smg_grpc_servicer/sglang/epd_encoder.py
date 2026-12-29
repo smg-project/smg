@@ -1737,7 +1737,10 @@ def _dedup_miss_indices(keys, token_counts, miss_indices):
 async def _prepare_rank0_cache_plan(
     encoder, ctx, preproc, token_counts, smg_keys, pinned_embs, has_cache_hit, protected_keys
 ):
-    """Resolve rank-0 cache hits and deduplicated misses, awaiting in-flight D2H before ViT."""
+    """Resolve rank-0 hits and misses, returning ``(mode, cache, keys, items, miss_groups)``.
+
+    ``miss_groups`` maps each unique miss's first index to all indices with its key and token count.
+    """
     rank0_cache_error = getattr(preproc, "_smg_rank0_cache_error", None)
     if rank0_cache_error is not None:
         raise ValueError(rank0_cache_error)
@@ -1790,42 +1793,53 @@ async def _prepare_rank0_cache_plan(
                         cached_items[idx] = reused
 
         if cache is not None:
-            # Wait for active off-loop D2H copies before probing so requests arriving during
-            # the D2H window reuse the published host tensor and skip ViT forward.
-            unresolved_keys = [
-                keys[idx] for idx, existing in enumerate(cached_items) if existing is None
-            ]
-            inflight_fn = getattr(cache, "inflight_keys", None)
-            wait_fn = getattr(cache, "wait_inflight", None)
-            if unresolved_keys and callable(inflight_fn) and callable(wait_fn):
-                inflight = inflight_fn(unresolved_keys)
-                if inflight:
-                    await wait_fn(inflight, timeout=_INFLIGHT_D2H_WAIT_SECONDS)
-
             reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
             can_pin = reserve_cpu is not None and callable(getattr(cache, "unpin_keys", None))
-            missed_identities = set()
-            for idx, existing in enumerate(cached_items):
-                if existing is not None:
-                    continue
-                identity = (keys[idx], token_counts[idx])
-                if identity in resolved_hits:
-                    cached_items[idx] = resolved_hits[identity]
-                    continue
-                if identity in missed_identities:
-                    continue
-                val = cache.get(keys[idx], pin=True) if can_pin else cache.get(keys[idx])
-                if val is not None:
-                    if can_pin:
-                        try:
-                            protected_keys.append(keys[idx])
-                        except BaseException:
-                            cache.unpin_keys((keys[idx],))
-                            raise
-                    resolved_hits[identity] = val
-                    cached_items[idx] = val
-                else:
-                    missed_identities.add(identity)
+            mismatched_identities = set()
+
+            def _probe_indices(indices):
+                missed_identities = set()
+                for idx in indices:
+                    if cached_items[idx] is not None:
+                        continue
+                    identity = (keys[idx], token_counts[idx])
+                    if identity in resolved_hits:
+                        cached_items[idx] = resolved_hits[identity]
+                        continue
+                    if identity in missed_identities or identity in mismatched_identities:
+                        continue
+                    val = cache.get(keys[idx], pin=True) if can_pin else cache.get(keys[idx])
+                    if val is not None:
+                        shape = getattr(val, "shape", None)
+                        if not shape or int(shape[0]) != token_counts[idx]:
+                            if can_pin:
+                                cache.unpin_keys((keys[idx],))
+                            mismatched_identities.add(identity)
+                            continue
+                        if can_pin:
+                            try:
+                                protected_keys.append(keys[idx])
+                            except BaseException:
+                                cache.unpin_keys((keys[idx],))
+                                raise
+                        resolved_hits[identity] = val
+                        cached_items[idx] = val
+                    else:
+                        missed_identities.add(identity)
+
+            # Probe and protect resident hits first so an in-flight publish cannot evict a needed
+            # LRU entry before lookup, then await any remaining in-flight D2H keys and re-probe.
+            _probe_indices(range(len(cached_items)))
+            pending_indices = [
+                idx
+                for idx, existing in enumerate(cached_items)
+                if existing is None and (keys[idx], token_counts[idx]) not in mismatched_identities
+            ]
+            wait_fn = getattr(cache, "wait_inflight", None)
+            if pending_indices and callable(wait_fn):
+                pending_keys = [keys[idx] for idx in pending_indices]
+                if await wait_fn(pending_keys, timeout=_INFLIGHT_D2H_WAIT_SECONDS) is not False:
+                    _probe_indices(pending_indices)
 
         miss_indices = [i for i, cached in enumerate(cached_items) if cached is None]
         pixel_item_indices = getattr(preproc, "_smg_pixel_item_indices", None)

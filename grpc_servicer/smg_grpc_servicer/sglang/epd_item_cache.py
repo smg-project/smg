@@ -190,40 +190,50 @@ class PerItemEmbeddingCache:
             evicted, self._pending_evictions = self._pending_evictions, []
             return evicted, resident
 
-    def inflight_keys(self, keys):
-        """Return deduplicated keys from ``keys`` with an active off-loop D2H copy."""
-        if not keys:
-            return []
-        with self._lock:
-            if self._closed or not self._inflight:
-                return []
-            return list(dict.fromkeys(key for key in keys if key in self._inflight))
-
     async def wait_inflight(self, keys, timeout=None):
-        """Await completion of any in-flight D2H copies for ``keys`` up to ``timeout`` seconds."""
+        """Await active off-loop D2H copies for ``keys`` up to ``timeout`` seconds.
+
+        Returns True when at least one key was waited on or already became resident,
+        and False when no key was in-flight or resident (or the cache is closed).
+        """
         if not keys or (timeout is not None and timeout <= 0):
-            return
+            return False
         loop = asyncio.get_running_loop()
         pending = []
+        any_resident = False
         try:
             with self._lock:
                 if self._closed:
-                    return
+                    return False
+                if not self._inflight:
+                    return any(key in self._entries for key in keys)
                 seen = set()
                 for key in keys:
-                    if key not in seen and key in self._inflight:
-                        seen.add(key)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if key in self._inflight:
                         fut = loop.create_future()
                         pending.append((key, fut))
                         self._inflight_waiters.setdefault(key, []).append((loop, fut))
+                    elif key in self._entries:
+                        any_resident = True
             if not pending:
-                return
+                return any_resident
             await asyncio.wait_for(
                 asyncio.gather(*(fut for _, fut in pending)),
                 timeout=timeout,
             )
-        except (asyncio.TimeoutError, MemoryError):  # noqa: UP041 - Python 3.10
-            return
+            return True
+        except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
+            logger.debug(
+                "Item-cache in-flight D2H wait timed out after %.0f ms (%d keys)",
+                (timeout or 0.0) * 1000.0,
+                len(pending),
+            )
+            return True
+        except MemoryError:
+            return True
         finally:
             if pending:
                 with self._lock:
