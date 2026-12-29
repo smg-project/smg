@@ -4178,11 +4178,28 @@ pub(crate) fn step_passes_for_test(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc as sync_mpsc;
+
     use super::*;
 
     impl Engine {
         fn kv_incarnation(&self) -> u64 {
             self.shared.kv_incarnation.load(Ordering::Acquire)
+        }
+
+        pub(crate) async fn hold_kv_replay(
+            &self,
+        ) -> (sync_mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+            let shared = Arc::clone(&self.shared);
+            let (locked_tx, locked_rx) = oneshot::channel();
+            let (release_tx, release_rx) = sync_mpsc::channel();
+            let handle = tokio::task::spawn_blocking(move || {
+                let _guard = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+            locked_rx.await.expect("barrier thread locked kv_replay");
+            (release_tx, handle)
         }
     }
 
@@ -5514,10 +5531,10 @@ mod tests {
     async fn reset_prefix_cache_idle_clears_pool_mirror_and_publishes_cleared() {
         use futures::StreamExt;
 
-        let engine = Engine::spawn(reset_params(0.0));
+        let engine = Engine::spawn(reset_params(1.0));
         let mut published = engine.subscribe_published();
         let prompt: Vec<u32> = (1..=64).collect();
-        assert_eq!(finish_req(&engine, "warm", &prompt, 1).await, 0);
+        assert_eq!(finish_req(&engine, "warm", &prompt, 2).await, 0);
         let warm = tokio::time::timeout(Duration::from_secs(5), published.next())
             .await
             .expect("warm batch")
@@ -5525,6 +5542,7 @@ mod tests {
         assert!(!is_cleared(&warm.batch.events[0]));
         assert_eq!(engine.cache_keys().len(), 4);
         let gen_tp = engine.load_truth().gen_throughput;
+        assert!(gen_tp > 0.0, "warm decode produces nonzero throughput");
 
         assert!(engine.reset_prefix_cache(false).await);
         assert!(engine.cache_keys().is_empty());

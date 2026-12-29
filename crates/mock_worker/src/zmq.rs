@@ -5589,6 +5589,18 @@ mod tests {
         }
     }
 
+    fn assert_utility_failed(res: engine_zmq_client::Result<OpaqueValue>, needle: &str) {
+        match res {
+            Err(Error::UtilityCallFailed { message }) => {
+                assert!(
+                    message.contains(needle),
+                    "expected {needle:?} in {message:?}"
+                );
+            }
+            other => panic!("expected UtilityCallFailed({needle:?}), got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn zmq_reset_prefix_cache_clears_idle_rank_publishes_kv_event_and_checks_args() {
         let mut r = ResetRank::start(4_911, 0.0).await;
@@ -5610,15 +5622,17 @@ mod tests {
             r.call_reset(vec![0.into()]).await.expect("1-arg"),
             true.into()
         );
-        assert!(r
-            .call_reset(vec![false.into(), false.into(), false.into()])
-            .await
-            .is_err());
-        assert!(r
-            .client
-            .call_utility(&r.eid, "no_such_method", vec![], Duration::from_secs(5))
-            .await
-            .is_err());
+        assert_utility_failed(
+            r.call_reset(vec![false.into(), false.into(), false.into()])
+                .await,
+            "expected at most 2 arguments",
+        );
+        assert_utility_failed(
+            r.client
+                .call_utility(&r.eid, "no_such_method", vec![], Duration::from_secs(5))
+                .await,
+            "the mock engine has no such method",
+        );
         r.finish().await;
     }
 
@@ -5697,16 +5711,12 @@ mod tests {
             Duration::from_secs(10),
         );
         tokio::pin!(reset_fut);
-        let probe_err = tokio::select! {
+        let probe_res = tokio::select! {
             biased;
             res = &mut reset_fut => panic!("reset returned during 5s pass: {res:?}"),
             res = r.client.call_utility(&r.eid, "probe_unblocked", vec![], Duration::from_secs(2)) => res,
-        }
-        .expect_err("unknown method answers without waiting for slow pass");
-        assert!(
-            probe_err.to_string().contains("no such method"),
-            "{probe_err}"
-        );
+        };
+        assert_utility_failed(probe_res, "no such method");
 
         assert!(send_engine_dead("zmq:4913"));
         let reset_res = within(reset_fut, "dead utility").await;
@@ -5789,7 +5799,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zmq_reset_prefix_cache_canned_rank_drain_and_servicer_flush_retry() {
         use smg_grpc_client::common_proto::FlushCacheRequest;
 
@@ -5819,24 +5829,35 @@ mod tests {
                 .expect("2-arg"),
             true.into()
         );
-        assert!(canned
-            .client
-            .call_utility(
-                &ceid,
-                "reset_prefix_cache",
-                vec![false.into(); 3],
-                Duration::from_secs(5),
-            )
-            .await
-            .is_err());
+        assert_utility_failed(
+            canned
+                .client
+                .call_utility(
+                    &ceid,
+                    "reset_prefix_cache",
+                    vec![false.into(); 3],
+                    Duration::from_secs(5),
+                )
+                .await,
+            "expected at most 2 arguments",
+        );
         drop((open, canned));
 
-        let mut dr = ResetRank::start(4_915, 200.0).await;
+        let mut dr = ResetRank::start(4_915, 0.0).await;
         {
-            let mut draining = dr
+            let (release_pass, holder) = dr.engine.hold_kv_replay().await;
+            let draining = dr
                 .submit("drain-req", &(1..=16).collect::<Vec<_>>(), 20)
                 .await;
-            let _ = within(draining.next(), "drain first").await;
+            within(
+                async {
+                    while dr.engine.cache_keys().len() != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                },
+                "pass parked at kv_replay barrier",
+            )
+            .await;
             let drain_reset = dr.client.call_utility(
                 &dr.eid,
                 "reset_prefix_cache",
@@ -5844,15 +5865,34 @@ mod tests {
                 Duration::from_secs(5),
             );
             tokio::pin!(drain_reset);
-            let probe_err = tokio::select! {
+            let probe_res = tokio::select! {
                 biased;
-                res = &mut drain_reset => panic!("drain reset finished before probe: {res:?}"),
+                res = &mut drain_reset => panic!("drain reset finished while pass held: {res:?}"),
                 res = dr.client.call_utility(&dr.eid, "probe_unblocked", vec![], Duration::from_secs(2)) => res,
-            }
-            .expect_err("probe confirms reset is pending in utilities");
-            assert!(probe_err.to_string().contains("no such method"));
+            };
+            assert_utility_failed(probe_res, "no such method");
             drop(draining);
             let _ = dr.stop.take().expect("stop").send(());
+            within(
+                async {
+                    while LIVE_RANKS
+                        .get()
+                        .is_some_and(|ranks| ranks.lock().unwrap().contains_key("zmq:4915"))
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                },
+                "rank commits to drain",
+            )
+            .await;
+            assert!(
+                !dr.task.as_ref().expect("task").is_finished(),
+                "writer stays alive while utility task holds out_tx"
+            );
+            drop(release_pass);
+            within(holder, "barrier thread exits")
+                .await
+                .expect("holder join");
             let drain_reply = within(drain_reset, "drained utility")
                 .await
                 .expect("pending utility reply delivered before rank exits");
