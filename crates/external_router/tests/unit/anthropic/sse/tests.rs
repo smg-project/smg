@@ -134,3 +134,39 @@ fn test_decode_events_split_across_chunks() {
     let parsed: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(parsed["index"], 1);
 }
+
+#[tokio::test]
+async fn block_start_rejects_index_above_u32() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut enc = SseEncoder::new();
+    let mut global_index = 0;
+    let mut processor =
+        EventProcessor::new(&tx, &mut enc, &mut global_index, true, |_| String::new());
+    let result = processor
+        .process(
+            "content_block_start",
+            r#"{"index":4294967296,"content_block":{"type":"text"}}"#,
+        )
+        .await;
+    assert!(matches!(result, Err(StreamFailure::BadFrame(_))));
+}
+
+#[tokio::test]
+async fn block_delta_and_stop_reject_out_of_range_indexes() {
+    for event_type in ["content_block_delta", "content_block_stop"] {
+        for index in [MAX_UPSTREAM_BLOCK_INDEX as u64 + 1, u32::MAX as u64] {
+            let (tx, _rx) = mpsc::channel(8);
+            let mut enc = SseEncoder::new();
+            let mut global_index = 1;
+            let mut processor =
+                EventProcessor::new(&tx, &mut enc, &mut global_index, true, |_| String::new());
+            let data = format!(r#"{{"index":{index},"delta":{{"text":"x"}}}}"#);
+            let result = processor.process(event_type, &data).await;
+            assert!(
+                matches!(result, Err(StreamFailure::BadFrame(_))),
+                "{event_type} index {index}"
+            );
+            assert_eq!(global_index, 1);
+        }
+    }
+}

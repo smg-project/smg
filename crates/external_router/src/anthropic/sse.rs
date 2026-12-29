@@ -487,20 +487,17 @@ where
     }
 
     async fn handle_block_start(&mut self, parsed: &mut Value) -> Result<(), StreamFailure> {
-        let upstream_index = parsed.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-
-        if upstream_index > MAX_UPSTREAM_BLOCK_INDEX {
-            return Err(StreamFailure::BadFrame(format!(
-                "Upstream content block index {upstream_index} exceeds maximum ({MAX_UPSTREAM_BLOCK_INDEX})"
-            )));
-        }
+        let upstream_index = parse_block_index(parsed)?;
 
         let block_type = parsed
             .get("content_block")
             .and_then(|cb| cb.get("type"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let client_index = self.index_base + upstream_index;
+        let client_index = self
+            .index_base
+            .checked_add(upstream_index)
+            .ok_or_else(|| StreamFailure::BadFrame("Content block index overflow".to_string()))?;
 
         while self.upstream_blocks.len() <= upstream_index as usize {
             self.upstream_blocks.push(BlockAccumulator::Text {
@@ -565,8 +562,11 @@ where
     }
 
     async fn handle_block_delta(&mut self, parsed: &mut Value) -> Result<(), StreamFailure> {
-        let upstream_index = parsed.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let client_index = self.index_base + upstream_index;
+        let upstream_index = parse_block_index(parsed)?;
+        let client_index = self
+            .index_base
+            .checked_add(upstream_index)
+            .ok_or_else(|| StreamFailure::BadFrame("Content block index overflow".to_string()))?;
 
         if let Some(delta) = parsed.get("delta") {
             if let Some(block) = self.upstream_blocks.get_mut(upstream_index as usize) {
@@ -579,8 +579,14 @@ where
     }
 
     async fn handle_block_stop(&mut self, parsed: &Value) -> Result<(), StreamFailure> {
-        let upstream_index = parsed.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let client_index = self.index_base + upstream_index;
+        let upstream_index = parse_block_index(parsed)?;
+        let client_index = self
+            .index_base
+            .checked_add(upstream_index)
+            .ok_or_else(|| StreamFailure::BadFrame("Content block index overflow".to_string()))?;
+        let next_index = client_index
+            .checked_add(1)
+            .ok_or_else(|| StreamFailure::BadFrame("Content block index overflow".to_string()))?;
 
         let event = serde_json::json!({
             "type": "content_block_stop",
@@ -596,7 +602,7 @@ where
             }
         }
 
-        *self.global_index = (*self.global_index).max(client_index + 1);
+        *self.global_index = (*self.global_index).max(next_index);
         Ok(())
     }
 
@@ -612,6 +618,16 @@ where
             self.usage = serde_json::from_value(usage.clone()).ok();
         }
     }
+}
+
+fn parse_block_index(parsed: &Value) -> Result<u32, StreamFailure> {
+    let upstream_index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0);
+    if upstream_index > u64::from(MAX_UPSTREAM_BLOCK_INDEX) {
+        return Err(StreamFailure::BadFrame(format!(
+            "Upstream content block index {upstream_index} exceeds maximum ({MAX_UPSTREAM_BLOCK_INDEX})"
+        )));
+    }
+    Ok(upstream_index as u32)
 }
 
 fn resolve_event(frame: SseFrame<'_>) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
