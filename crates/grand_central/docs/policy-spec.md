@@ -1773,8 +1773,14 @@ The second binding takes none of them.
 
 - With no such family the draw keeps the placed families' sizes, and the drawn family sheds the request.
 
-- A provider's request reads no binding.
-  Neither does a call the gateway sends to every worker, or to the first healthy one.
+- A request for a model that an external provider serves reads its binding for one thing: the rate limits of its `admission`.
+  The provider's router picks the worker, by no profile and no label.
+  [The rate limit page](rate-limit.md#a-model-that-an-external-provider-serves) says how such requests are counted.
+
+- Such a request never waits: the admission's load limits and `scheduler` are not asked.
+  A binding of `pd-pair` or `epd` takes none of these requests.
+
+- A call the gateway sends to every worker, or to the first healthy one, reads no binding.
 
 - The gateway's regular HTTP router states a request that names no model under the one model it serves, typed or streamed through unread: that model's binding holds it.
   Where it serves several, it states the wildcard `unknown`, and a labelled binding that names a model does not take it.

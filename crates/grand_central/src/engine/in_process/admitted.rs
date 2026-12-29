@@ -602,19 +602,43 @@ pub(super) fn charge_keeping(
     asker: Option<&Asker>,
     now: Instant,
 ) -> Result<Charged, Decision> {
-    let engine = own.document.spec.engine();
-    let listed = engine.admitted().and_then(|admitted| {
-        let at = engine.binding_position_of(facts, facts.phase)?;
-        let (list, enforces, place) = admitted.kept_of(at)?;
-        Some((admitted, at, list, enforces, place))
-    });
-    let Some(listed) = listed else {
+    let Some(listed) = listed_of(own, facts) else {
         return Ok(Charged::NONE);
     };
     charge_at(own, listed, facts, body_tokens, pools, late, asker, now)
 }
 
+/// [`charge_keeping`] for a host that sizes its body here, and only where a limit counts tokens.
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
+)]
+pub(super) fn charge_sizing(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    size: impl FnOnce() -> u32,
+    made: &Made<'_, '_>,
+) -> Result<Charged, Decision> {
+    let Some(listed) = listed_of(own, facts) else {
+        return Ok(Charged::NONE);
+    };
+    let (.., counted) = listed;
+    let tokens = if counted.is_some() { size() } else { 0 };
+    let now = Instant::now();
+    charge_at(own, listed, facts, tokens, FIRST, Some(made), None, now)
+}
+
 type Listed<'d> = (&'d Arc<Admitted>, u32, &'d [Limit], bool, Option<usize>);
+
+/// The rate limits of the binding that takes the request, and the place that counts tokens.
+#[inline(always)]
+fn listed_of<'d>(own: Loaded<'_, 'd>, facts: &RequestFacts<'_>) -> Option<Listed<'d>> {
+    let engine = own.document.spec.engine();
+    let admitted = engine.admitted()?;
+    let at = engine.binding_position_of(facts, facts.phase)?;
+    let (list, enforces, place) = admitted.kept_of(at)?;
+    Some((admitted, at, list, enforces, place))
+}
 
 #[inline(always)]
 #[expect(
@@ -769,17 +793,12 @@ pub(super) fn charge_looking<'d>(
     late: Option<&Made<'_, '_>>,
     now: Instant,
 ) -> Result<Looked<'d>, Decision> {
-    let engine = own.document.spec.engine();
-    let listed = engine.admitted().and_then(|admitted| {
-        let at = engine.binding_position_of(facts, facts.phase)?;
-        let (list, enforces, place) = admitted.kept_of(at)?;
-        Some((admitted, at, list, enforces, place))
-    });
-    let Some(listed) = listed else {
+    let Some(listed) = listed_of(own, facts) else {
         return Ok(Looked::Kept(Charged::NONE));
     };
     let (admitted, at, list, enforces, place) = listed;
     let estimated = place.filter(|&place| admitted.estimates_at(place));
+    let engine = own.document.spec.engine();
     let reads = || engine.profile_reads_affinity(facts.model, facts.phase);
     let first = || facts.attempt == 0 && first_ask(late);
     let sized = estimated.filter(|_| body_tokens != 0);
