@@ -194,7 +194,11 @@ fn the_limits_in_enforce_of_one_admission_answer_alike_by_amount() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_written_block_of_an_admission_that_is_on_asks_its_hosts_word() {
-    let silent = || StageRegistry::builtin().stating_tenants();
+    let silent = || {
+        StageRegistry::builtin()
+            .holding_requests()
+            .stating_tenants()
+    };
     let answers = silent().answering_refusal_blocks();
     let lacks = |path: &str| SpecError::NotInBuild {
         path: path.to_owned(),
@@ -343,7 +347,7 @@ fn reached_profiles_covers_direct_shadow_canary_override_and_empty_bindings() {
         },
         "bindings": [{
             "profile": "direct",
-            "shadow": "shadowed",
+            "compare": "shadowed",
             "canary": { "profile": "canaried", "percent": 10 }
         }]
     }))

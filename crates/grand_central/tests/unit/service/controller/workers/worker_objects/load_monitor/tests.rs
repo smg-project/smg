@@ -1868,3 +1868,36 @@ async fn pushed_records_forwards_stream_connected_to_clear_verification() {
     assert_eq!(report.verified_dp_rank_count(), None);
     assert!(replica.stopped().await);
 }
+
+#[tokio::test(start_paused = true)]
+async fn pushed_records_forwards_stream_retired_to_withdraw_pushed_load() {
+    let mut replica = Replica::new();
+    replica.register(facts(A));
+    replica.role.send_replace(Some(1));
+    assert!(comes(|| replica.polls() == 1).await);
+
+    let worker = replica
+        .workers
+        .holder()
+        .registry()
+        .get_by_url(A)
+        .expect("worker");
+    let pushed = EngineLoad {
+        running_requests: 3,
+        load_only: true,
+        ..Default::default()
+    };
+    let now = time::Instant::now().into_std();
+    Arc::clone(&replica.pushed).push_load(&worker, 0, &pushed, now);
+    replica.pushed.monitor.flush_pushed_for_test();
+    assert!(replica.loads.borrow().report(A).is_some());
+
+    replica.pushed.stream_retired(&worker);
+    assert!(
+        replica.loads.borrow().report(A).is_none(),
+        "PushedRecords must forward stream_retired while leading"
+    );
+
+    assert!(replica.stopped().await);
+    replica.pushed.stream_retired(&worker);
+}

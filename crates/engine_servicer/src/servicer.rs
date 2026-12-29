@@ -13,8 +13,8 @@ use std::{
 use engine_zmq_adapter::{is_leftover_handshake_socket, ZmqEngineClient};
 use engine_zmq_client::protocol::handshake::EngineCoreReadyResponse;
 use futures::FutureExt;
-use tokio::net::TcpListener;
-use tokio_stream::{wrappers::TcpListenerStream, StreamExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_stream::{wrappers::TcpListenerStream, Stream, StreamExt};
 use tonic::{service::Routes, transport, Status};
 use tonic_health::pb::health_server::HealthServer;
 use tracing::{info, warn};
@@ -25,6 +25,7 @@ use crate::{
     kv_events::{KvEventRelay, LoadFromState, LoadSource, RankLoads},
     load_tracker::LoadTracker,
     metrics::{MetricsListener, ServicerMetrics, ServicerState, Snapshot},
+    realtime::{RealtimeAccounting, RealtimeAccountingSnapshot},
     requests::RequestRegistry,
     ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
 };
@@ -33,6 +34,30 @@ use crate::{
 thread_local! {
     pub(crate) static AFTER_LOADS_ENGINE_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// HTTP/2 server builder sized for multi-megabyte inline media payloads (16 MiB stream window,
+/// 64 MiB connection window, 1 MiB max frame) instead of hyper's 1 MiB / 16 KiB defaults.
+pub(crate) fn grpc_server_builder() -> transport::Server {
+    transport::Server::builder()
+        .initial_stream_window_size(Some(16 * 1024 * 1024))
+        .initial_connection_window_size(Some(64 * 1024 * 1024))
+        .max_frame_size(Some(1024 * 1024))
+}
+
+/// Incoming TCP stream setting `TCP_NODELAY` on every accepted connection; tonic only sets it on
+/// listeners it owns, so an external listener would otherwise coalesce lightly loaded frames.
+pub(crate) fn nodelay_incoming(
+    listener: TcpListener,
+) -> impl Stream<Item = std::io::Result<TcpStream>> + Send {
+    TcpListenerStream::new(listener).map(|conn| {
+        if let Ok(stream) = &conn {
+            if let Err(error) = stream.set_nodelay(true) {
+                warn!(%error, "could not set TCP_NODELAY on an accepted connection");
+            }
+        }
+        conn
+    })
 }
 
 pub(crate) async fn serve_with_grace<E: std::fmt::Display>(
@@ -111,6 +136,7 @@ pub(crate) struct Shared {
     pub(crate) started: Instant,
     pub(crate) started_at: SystemTime,
     pub(crate) loads: LoadTracker,
+    realtime: OnceLock<RealtimeAccounting>,
 }
 
 impl Shared {
@@ -133,7 +159,16 @@ impl Shared {
             started: Instant::now(),
             started_at: SystemTime::now(),
             loads,
+            realtime: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_realtime(&self, accounting: RealtimeAccounting) {
+        let _ = self.realtime.set(accounting);
+    }
+
+    pub(crate) fn realtime_load(&self) -> Option<RealtimeAccountingSnapshot> {
+        self.realtime.get().map(RealtimeAccounting::snapshot)
     }
 
     pub(crate) fn engine(&self) -> Result<&ZmqEngineClient, Status> {
@@ -394,6 +429,7 @@ impl Shared {
         Snapshot {
             active: self.registry.active(),
             state: Some(self.lifecycle_state()),
+            realtime: self.realtime_load(),
         }
     }
 
@@ -532,30 +568,11 @@ impl Server {
                 // purely graceful shutdown forever, so the drain grace bounds
                 // it and the server future is dropped (connections closed)
                 // after.
-                let graceful = transport::Server::builder()
-                    // Router-preprocessed media arrives as multi-megabyte
-                    // inline tensors; hyper's server defaults (1 MiB stream
-                    // and connection windows, 16 KiB frames) would stall each
-                    // such message on window updates. Size the windows and
-                    // frames for them (grpc-core's BDP probing gets the
-                    // Python servicer there on its own).
-                    .initial_stream_window_size(Some(16 * 1024 * 1024))
-                    .initial_connection_window_size(Some(64 * 1024 * 1024))
-                    .max_frame_size(Some(1024 * 1024))
+                let graceful = grpc_server_builder()
                     .add_routes(routes)
                     .add_service(HealthServer::new(health))
                     .serve_with_incoming_shutdown(
-                        // tonic sets TCP_NODELAY only on listeners it owns; on
-                        // this one Nagle would coalesce per-token frames into
-                        // bursts whenever a connection is lightly loaded.
-                        TcpListenerStream::new(listener).map(|conn| {
-                            if let Ok(stream) = &conn {
-                                if let Err(error) = stream.set_nodelay(true) {
-                                    warn!(%error, "could not set TCP_NODELAY on an accepted connection");
-                                }
-                            }
-                            conn
-                        }),
+                        nodelay_incoming(listener),
                         shutdown.clone().map(|_| ()),
                     );
                 let result = serve_with_grace(graceful, shutdown).await;

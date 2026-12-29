@@ -68,6 +68,13 @@ const LIMIT_TOKENS: Family = Family {
     kind: "counter",
     help: "Tokens of a rate limit's charged requests at their ends, by kind.",
 };
+/// Without an `admission` label: a frame that is sent names a lease alone.
+#[cfg(feature = "controller")]
+const PREEMPT_TRIES: Family = Family {
+    name: "smg_policy_admission_preempt_tries_total",
+    kind: "counter",
+    help: "A controller's tries to have a gateway put a placed request out: frames sent, requests put out, named tries lost as they did not end as put-out, and names untold as no gateway's list took them.",
+};
 /// Count once at the first decision. Omit tenant labels because a spec may name 65,536 tenants.
 const TENANT_CUTS: Family = Family {
     name: "smg_policy_tenant_priority_cut_total",
@@ -158,6 +165,18 @@ impl Engine {
         if self.cuts_bands() {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
             let _ = writeln!(out, "{name} {count}");
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn render_preempt_tries(&self, counts: [u64; 4], out: &mut String) {
+        if self.admitted().is_none() {
+            return;
+        }
+        let Family { name, kind, help } = PREEMPT_TRIES;
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for (result, count) in ["sent", "put-out", "lost", "untold"].iter().zip(counts) {
+            let _ = writeln!(out, "{name}{{result=\"{result}\"}} {count}");
         }
     }
 

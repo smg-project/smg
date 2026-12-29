@@ -390,7 +390,7 @@ fn enforced_past_bound_fallback_budget_refuses_tokens_and_trues_up_without_corru
         tokens_out: 0,
         tokens_cached: 0,
     };
-    true_up(&limits, false, word, counts, || MINUTE + 2 * SECOND);
+    true_up(&limits, false, word, counts, false, || MINUTE + 2 * SECOND);
     assert_eq!(
         judge_marking(&limits, overflow, 51, MINUTE + 2 * SECOND, |_| ()),
         Err(NoRoom {

@@ -25,10 +25,10 @@ use super::{
 use crate::{
     app_context::{
         worker_follower_tests::{
-            after_answer_wait, controller_config, counted_in, each_side_is_shadowed,
-            gateway_no_controller_answers, hold_controller, placed_without_controller,
-            proven_from_its_first_lead, shadowed_pair, shadows_in, side_shadows_in, tell_over,
-            until_one_waits, Refusal, ANSWER_WAIT_MS, SIDES,
+            after_answer_wait, controller_config, controller_shutdown, counted_in,
+            each_side_is_shadowed, gateway_no_controller_answers, hold_controller,
+            placed_without_controller, proven_from_its_first_lead, shadowed_pair, shadows_in,
+            side_shadows_in, tell_over, until_one_waits, Refusal, ANSWER_WAIT_MS, SIDES,
         },
         AppContext,
     },
@@ -44,7 +44,7 @@ use crate::{
                 hold::{holding_spec, holding_spec_by},
                 HOLD_TIMEOUT_CODE, NO_PLAN_BOUND_CODE,
             },
-            prefill_admission::PrefillLoadGuard,
+            prefill_load::PrefillLoadGuard,
             snapshot::test_support::grpc_worker,
         },
         grpc::{
@@ -154,9 +154,7 @@ async fn served_behind(document: PolicySpec, ahead: fn(&Controller)) -> Served {
                 bound.send(parts).is_ok(),
                 "the case waits for the controller"
             );
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
             served.await.expect("the controller stops clean");
         });
     });
@@ -1401,6 +1399,7 @@ fn routing_of(rid: &str) -> RoutingSnapshot {
         language_model_reads_grids: true,
         cache_partition: CachePartitionDemand::default(),
         runtime_pin: None,
+        compiled_reading: false,
     }
 }
 
@@ -1950,9 +1949,7 @@ async fn a_request_its_controller_holds_waits_past_the_bound(mode: WorkerSelecti
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2071,9 +2068,7 @@ async fn a_gateway_that_starts_again_gives_back_the_request_it_left(mode: Worker
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateways = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2163,7 +2158,7 @@ fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
                         "metrics":[{{"name":"sent.requests"}}]
                     }}]
                 }},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
                 "profile":{{"prefill":"p","decode":"p"}},"admission":"batch",
@@ -2194,9 +2189,7 @@ async fn a_gateway_that_starts_again_gives_back_the_decode_a_sessions_rule_kept(
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateways = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -3117,7 +3110,7 @@ fn shadowed() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"live":{"filter":["healthy"],"pick":"round-robin"},
                     "next":{"filter":["healthy"],"pick":"round-robin"}},
-        "bindings":[{"match":{"model":"*"},"profile":"live","shadow":"next"}]}"#;
+        "bindings":[{"match":{"model":"*"},"profile":"live","compare":"next"}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 
@@ -3220,7 +3213,7 @@ fn canaried(by: Draw) -> PolicySpec {
         "bindings": [{
             "match": { "model": "*" },
             "profile": "live",
-            "shadow": "twin",
+            "compare": "twin",
             "canary": canary,
         }],
     });

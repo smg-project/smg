@@ -6,7 +6,9 @@ use std::sync::Arc;
 use axum::response::Response;
 use serde_json::json;
 use smg_grpc_client::vllm_proto as vllm;
-use smg_worker::{health::liveness, identity::basic::Worker};
+use smg_worker::{
+    health::liveness, identity::basic::Worker, metrics::writers::Metrics as WorkerMetrics,
+};
 use uuid::Uuid;
 
 use crate::routers::{
@@ -16,7 +18,7 @@ use crate::routers::{
         backend_client::get_backend_client,
         context::EncodeWorkerAssignment,
         proto_wrapper::{ProtoGenerateRequest, ProtoGenerateResponse},
-        utils::tonic_ext::TonicStatusExt,
+        utils::tonic_ext::{LogStatus, TonicStatusExt},
     },
 };
 
@@ -94,6 +96,7 @@ impl PushEncodePlan {
             })?;
         let mut client = backend.as_ref().clone();
         let encoder = ProtoGenerateRequest::Vllm(Box::new(encoder));
+        WorkerMetrics::record_worker_request(worker.as_ref());
         let mut stream = client
             .generate_with_cache_session(encoder, None, count)
             .await
@@ -134,7 +137,8 @@ impl PushEncodePlan {
 
 /// A failed dial's status names the encoder's address for the log; the client's answer omits it.
 fn encode_start_failure(status: &tonic::Status) -> Response {
-    tracing::warn!(error = %status, "The encoder did not start the encode call");
+    tracing::warn!(error = %LogStatus(status), "The encoder did not start the encode call");
+    tracing::debug!(error = %status, "Worker failure text");
     status.to_http_error("ec_encode_failed", status.client_message().to_string())
 }
 

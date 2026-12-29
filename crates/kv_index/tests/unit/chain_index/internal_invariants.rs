@@ -98,13 +98,10 @@ fn resolving_an_offset_past_a_runs_length_returns_none() {
         .expect("store");
     let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
     assert_eq!(
-        index.resolve(
-            BlockRef {
-                run: run_id,
-                offset: 3,
-            },
-            None,
-        ),
+        index.resolve(BlockRef {
+            run: run_id,
+            offset: 3,
+        }),
         Some((
             BlockRef {
                 run: run_id,
@@ -114,13 +111,10 @@ fn resolving_an_offset_past_a_runs_length_returns_none() {
         ))
     );
     assert_eq!(
-        index.resolve(
-            BlockRef {
-                run: run_id,
-                offset: 4,
-            },
-            None,
-        ),
+        index.resolve(BlockRef {
+            run: run_id,
+            offset: 4,
+        }),
         None
     );
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use kv_index::{
     compute_content_hash, request_prefix_hashes, ChainBlockMap, ChainIndex, ContentHash,
-    ShardedChainIndex, StoredBlock,
+    ReferenceIndexer, ShardedChainIndex, StoredBlock,
 };
 
 mod common;
@@ -241,4 +241,126 @@ fn mid_run_matching_store_past_held_prefix_splits_and_restores_full_score() {
         scores_of(&index, &base_contents),
         BTreeMap::from([(w0, 8), (w1, 8)])
     );
+}
+
+/// Workers 0 and 1 stored `base`, eight blocks. Worker 1 stored blocks 4 and 5 under second names
+/// and dropped 4 to 7 by their first: it holds four, and can still name block 5 as a parent.
+struct PastThePrefix {
+    index: ChainIndex,
+    reference: ReferenceIndexer,
+    maps: [ChainBlockMap; 3],
+    base: Vec<StoredBlock>,
+    /// The six first blocks of `base`, then another one.
+    diverged: Vec<StoredBlock>,
+    second_name: StoredBlock,
+}
+
+impl PastThePrefix {
+    fn new() -> Self {
+        let index = ChainIndex::new();
+        for worker in 0..3 {
+            assert_eq!(index.intern_worker(&format!("w{worker}")), Ok(worker));
+        }
+        let base = chain_contents(40, 8);
+        let mut case = Self {
+            index,
+            reference: ReferenceIndexer::new(),
+            maps: Default::default(),
+            diverged: blocks_of(&extended_contents(&base[..6], 41, 1)),
+            base: blocks_of(&base),
+            second_name: blocks_of(&chain_contents(42, 1))[0],
+        };
+        let base = case.base.clone();
+        case.store(0, &base, None);
+        case.store(1, &base, None);
+        case.second_name.content_hash = base[5].content_hash;
+        let first_of_two = StoredBlock {
+            seq_hash: blocks_of(&chain_contents(43, 1))[0].seq_hash,
+            content_hash: base[4].content_hash,
+        };
+        case.store(1, &[first_of_two, case.second_name], Some(base[3]));
+        case.remove(1, &base[4..]);
+        assert_eq!(case.index.worker_block_count(1), 4);
+        assert_eq!(case.index.stats().partial_entries, 1);
+        case
+    }
+
+    fn store(&mut self, worker: u32, blocks: &[StoredBlock], parent: Option<StoredBlock>) {
+        let parent = parent.map(|block| block.seq_hash);
+        let map = &mut self.maps[worker as usize];
+        let stored = self.index.apply_stored(worker, blocks, parent, map);
+        assert!(stored.is_ok(), "index store failed: {stored:?}");
+        let stored = self.reference.apply_stored(worker, blocks, parent);
+        assert!(stored.is_ok(), "reference store failed: {stored:?}");
+    }
+
+    fn remove(&mut self, worker: u32, blocks: &[StoredBlock]) {
+        let names: Vec<_> = blocks.iter().map(|block| block.seq_hash).collect();
+        let map = &mut self.maps[worker as usize];
+        self.index.apply_removed(worker, &names, map);
+        self.reference.apply_removed(worker, &names);
+    }
+
+    /// Worker 1 stores the last block of `diverged` where the run of `base` goes on otherwise.
+    fn diverge(&mut self) {
+        let last = self.diverged[6];
+        self.store(1, &[last], Some(self.second_name));
+        assert_eq!(self.index.stats().splits_by_mid_run_store, 1);
+        assert_eq!(self.index.worker_block_count(1), 5);
+    }
+
+    fn assert_scores(&self, blocks: &[StoredBlock], scores: &[(u32, u32)]) {
+        let query: Vec<_> = blocks.iter().map(|block| block.content_hash).collect();
+        let scores: BTreeMap<_, _> = scores.iter().copied().collect();
+        assert_eq!(scores_of(&self.index, &query), scores, "index");
+        assert_eq!(self.reference.find_matches(&query), scores, "reference");
+    }
+}
+
+#[test]
+fn a_diverging_store_past_a_prefix_holder_scores_once_the_gap_is_held() {
+    let mut case = PastThePrefix::new();
+    case.diverge();
+    let (base, diverged) = (case.base.clone(), case.diverged.clone());
+    case.store(1, &base[4..6], Some(base[3]));
+    case.assert_scores(&diverged, &[(0, 6), (1, 7)]);
+    case.assert_scores(&base, &[(0, 8), (1, 6)]);
+
+    let before = case.index.stats();
+    case.store(2, &diverged, None);
+    let after = case.index.stats();
+    assert_eq!(after.runs_live, before.runs_live, "no second copy");
+    assert_eq!(after.blocks_live, before.blocks_live);
+    case.assert_scores(&diverged, &[(0, 6), (1, 7), (2, 7)]);
+}
+
+#[test]
+fn a_diverging_store_past_a_prefix_holder_joins_the_child_another_worker_hung_there() {
+    let mut case = PastThePrefix::new();
+    let (base, diverged) = (case.base.clone(), case.diverged.clone());
+    case.store(2, &diverged, None);
+    case.diverge();
+    let stats = case.index.stats();
+    assert_eq!(stats.runs_live, 3, "prefix, suffix and one child");
+    assert_eq!(stats.blocks_live, 9);
+    case.store(1, &base[4..6], Some(base[3]));
+    case.assert_scores(&diverged, &[(0, 6), (1, 7), (2, 7)]);
+}
+
+#[test]
+fn the_suffix_of_a_diverging_store_goes_with_its_last_holder() {
+    let mut case = PastThePrefix::new();
+    case.diverge();
+    assert_eq!(case.index.stats().runs_live, 3);
+    let (base, diverged) = (case.base.clone(), case.diverged.clone());
+    case.remove(0, &base[6..]);
+    let stats = case.index.stats();
+    assert_eq!(stats.runs_live, 2, "the suffix carries no child");
+    assert_eq!(stats.blocks_live, 7);
+
+    case.remove(0, &base[..6]);
+    case.remove(1, &base[..4]);
+    case.remove(1, &diverged[6..]);
+    assert_eq!(case.index.stats().runs_live, 0);
+    assert!(case.index.is_empty());
 }

@@ -15,6 +15,8 @@ mod net;
 )]
 #[path = "../common/replicas.rs"]
 mod replicas;
+#[path = "../common/shutdown.rs"]
+mod shutdown;
 
 use std::{
     ffi::OsStr,
@@ -28,6 +30,7 @@ use net::{http_get, loopback};
 use openai_protocol::worker::RuntimeType;
 use replicas::{Lease, Record, Replica};
 use smg_grand_central::{
+    engine::WorkerId,
     service::{
         controller::{Config, Controller, Listener, Scope, State, SERVICE_NAME},
         elector::ElectionSettings,
@@ -36,8 +39,8 @@ use smg_grand_central::{
             worker_event::Event,
         },
     },
-    store::{WorkerRow, WorkerStatus},
-    tracking::LeaseId,
+    store::{GatewayId, LeaseRecord, LeaseState, PickRecord, WorkerRow, WorkerStatus},
+    tracking::{Lease as TrackedLease, LeaseId, Outcome, Side, TransportClass},
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request};
@@ -522,9 +525,7 @@ async fn the_store_holds_the_rows_the_door_answered() {
     let (store, workers) = (controller.store(), controller.workers());
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(30), readiness.wait_for(State::Leader)).await,
@@ -693,9 +694,7 @@ async fn a_control_listener_its_operator_did_not_name_takes_no_registration() {
     let store = controller.store();
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(30), readiness.wait_for(State::Leader)).await,
@@ -740,9 +739,7 @@ async fn a_registered_worker_is_ready_after_its_first_passing_check() {
     let engine_url = format!("grpc://{engine}");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(30), readiness.wait_for(State::Leader)).await,
@@ -842,4 +839,127 @@ async fn a_registered_worker_is_ready_after_its_first_passing_check() {
     .await
     .expect("the case and the drain end within 120 s");
     served.expect("a clean drain");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_controller_auto_removes_a_draining_worker_after_its_last_lease_ends() {
+    let mut cfg = config();
+    cfg.decide_shards = 1;
+    let mut controller = Controller::bind(cfg).await.expect("bind");
+    for name in ["gateway", "control"] {
+        controller
+            .identity_as_told(name)
+            .expect("a listener of the configuration");
+    }
+    let addresses = controller.addresses();
+    let (store, workers) = (controller.store(), controller.workers());
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let case = async {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(30), readiness.wait_for(State::Leader)).await,
+            Ok(Some(State::Leader)),
+            "the lone replica leads within 30 s"
+        );
+        let control = addresses.of(Scope::Control).expect("control");
+        let gateway_addr = addresses.of(Scope::Gateway).expect("gateway");
+        let mut operator = client(control).await;
+        let mut gateway = client(gateway_addr).await;
+
+        let url = "http://127.0.0.1:9/drain-auto";
+        let mut spec = unchecked(url);
+        spec.drain_settle_secs = Some(60);
+        let mut add = ask(spec, Mode::Add);
+        add.wait_ready = true;
+        let registered = row_of(
+            &operator
+                .register_worker(stated(add))
+                .await
+                .expect("registered")
+                .into_inner(),
+        );
+        let mut watch = gateway
+            .watch_workers(stated(proto::WatchWorkersRequest::default()))
+            .await
+            .expect("watch")
+            .into_inner();
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), watch.message())
+            .await
+            .expect("snapshot arrives")
+            .expect("stream ok")
+            .expect("snapshot event");
+        assert!(matches!(snapshot.event, Some(Event::Snapshot(_))));
+
+        let at = Instant::now();
+        let id = WorkerId(registered.id);
+        let lease_id = LeaseId(1);
+        let mut lease = TrackedLease::default();
+        lease.id = lease_id;
+        lease.side = Side::Single;
+        lease.booked = id;
+        lease.generation = 1;
+        store
+            .issue(LeaseRecord {
+                lease,
+                gateway: GatewayId(1),
+                request: 1,
+                target: id,
+                picked: PickRecord::default(),
+                decode: None,
+                untold: true,
+                term: store.term(),
+                issued_at: at,
+                dispatch_deadline: at + Duration::from_secs(30),
+                state: LeaseState::ISSUED,
+            })
+            .expect("active lease filed");
+
+        let mut drain = proto::DeregisterWorkerRequest::default();
+        drain.worker_id = registered.id;
+        drain.revision = registered.revision;
+        drain.drain = true;
+        let draining = operator
+            .deregister_worker(stated(drain))
+            .await
+            .expect("draining")
+            .into_inner();
+        assert!(matches!(draining.event, Some(Event::Status(_))));
+
+        let watched_status = tokio::time::timeout(Duration::from_secs(5), watch.message())
+            .await
+            .expect("status arrives")
+            .expect("stream ok")
+            .expect("status event");
+        assert_eq!(watched_status, draining);
+
+        let mut outcome = Outcome::reported(200, TransportClass::Ok);
+        outcome.served = id;
+        assert!(store.completed(GatewayId(1), lease_id, &outcome));
+
+        let watched_removed = tokio::time::timeout(Duration::from_secs(5), watch.message())
+            .await
+            .expect("auto-removal arrives after last Completed")
+            .expect("stream ok")
+            .expect("removed event");
+        assert!(
+            matches!(
+                watched_removed.event,
+                Some(Event::Removed(ref removed))
+                    if removed.worker_id == registered.id && removed.draining
+            ),
+            "expected Removed(draining=true), got {watched_removed:?}"
+        );
+        assert_eq!(workers.read_row_under(url), None);
+
+        stop.send(()).expect("the serve still runs");
+    };
+    let (served, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(serve, case)
+    }))
+    .await
+    .expect("the case ends within 60 s");
+    served.expect("a clean shutdown");
 }

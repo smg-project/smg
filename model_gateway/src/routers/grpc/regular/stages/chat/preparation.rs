@@ -6,7 +6,6 @@ use openai_protocol::{
     common::{ResponseFormat, Tool, ToolChoice, ToolChoiceValue},
     profile::ProviderProfile,
 };
-use tracing::{error, warn};
 
 use crate::routers::{
     common::snapshot::RoutingPool,
@@ -66,7 +65,8 @@ impl ChatPreparationStage {
 }
 
 /// On failure only, check the same content and, if planning failed, the same media order
-/// with the canonical profile's visible tools. A profile mismatch alone proves nothing.
+/// with the canonical profile's visible tools and canonical tool-reference contract.
+/// A profile mismatch alone proves nothing.
 fn content_refusal(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
@@ -76,9 +76,16 @@ fn content_refusal(
 ) -> Response {
     let mut response = error::bad_request("unsupported_content_part", message);
     let canonical = ProviderProfile::for_model(&request.model);
-    if canonical != provider {
+    let tool_references_differ = provider.supports_chat_tool_references_for(request)
+        != canonical.supports_chat_tool_references(&request.model);
+    if canonical != provider || tool_references_differ {
         let original = utils::request_as_rendered_for(request, canonical);
-        if utils::validate_chat_template_content_parts(&original, canonical, media_listing).is_ok()
+        if utils::validate_canonical_chat_template_content_parts(
+            &original,
+            canonical,
+            media_listing,
+        )
+        .is_ok()
             && accepts_plan(&original)
         {
             response.extensions_mut().insert(ProfileContentRefusal);
@@ -233,11 +240,10 @@ pub(crate) async fn prepare_chat_like(
                     // Only a refusal typed as the request's own is the client's to fix: WARN and
                     // mark it reported; every other failure keeps ERROR and stays unmarked.
                     let refused = e.is_refusal();
-                    if refused {
-                        warn!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
-                    } else {
-                        error!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
-                    }
+                    e.log(
+                        "ChatPreparationStage::execute",
+                        "Failed to process chat messages",
+                    );
                     let answer = e.answer();
                     return Err(if refused {
                         utils::reported(answer)
@@ -319,7 +325,10 @@ pub(crate) async fn prepare_chat_like(
                 ) == Some(false)
             },
             request.stream,
-            &processed_messages.text,
+            ctx.state
+                .replay_turn
+                .as_deref()
+                .unwrap_or(&processed_messages.text),
             !matches!(tool_call_constraint, Ok(symphony::Prepared::None))
                 || own_format_constrains(request),
             &stop_decoder,

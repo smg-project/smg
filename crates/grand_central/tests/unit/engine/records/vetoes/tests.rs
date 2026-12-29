@@ -214,7 +214,7 @@ fn a_decision_with_a_shadow_behind_it_is_decided_under_a_veto_too() {
         profile.filter.push("shown".into());
     }
     document.profiles.insert("twin".into(), stock);
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let shown = AppliedSpec::validate_in(&document, &catalog, &[]);
     let shown = shown.expect("the catalog holds the stage");
     let workers = fleet(4);
@@ -367,7 +367,7 @@ fn with_a_shown_shadow(mut document: PolicySpec) -> (AppliedSpec, Seen) {
     let mut next = next.expect("the preset's profile");
     next.filter.push("shown".into());
     document.profiles.insert("zz-next".into(), next);
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("zz-next".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("zz-next".into()));
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     (spec.expect("the catalog holds the stage"), seen)
 }

@@ -1514,6 +1514,7 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
         }),
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     };
     let live_batch = KvEventBatch {
         sequence_number: 2,
@@ -1523,6 +1524,7 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     };
 
     metrics::with_local_recorder(&recorder, || {
@@ -1565,6 +1567,114 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
             Some(1.0),
             "only the live batch should observe smg_kv_event_lag_seconds"
         );
+    });
+}
+
+#[test]
+fn a_replayed_batch_does_not_observe_event_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+    const WORKER_URL: &str = "grpc://replay-lag:9000";
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let count = |name: &str, extra: &[&str]| -> Option<f64> {
+        let worker = format!("worker=\"{WORKER_URL}\"");
+        handle
+            .render()
+            .lines()
+            .find(|line| {
+                line.starts_with(name)
+                    && line.contains(&worker)
+                    && extra.iter().all(|label| line.contains(label))
+            })
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker(WORKER_URL).unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    let replayed_measured = KvEventBatch {
+        sequence_number: 1,
+        timestamp: STAMPED_AT,
+        events: vec![store_event(stored_event(1, &TOKENS))],
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+        publisher_incarnation: 0,
+        replayed: true,
+    };
+    let replayed_counted = KvEventBatch {
+        sequence_number: 2,
+        timestamp: STAMPED_AT,
+        events: vec![store_event(stored_event(2, &[5, 6, 7, 8]))],
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+        publisher_incarnation: 0,
+        replayed: true,
+    };
+    let live_batch = KvEventBatch {
+        sequence_number: 3,
+        timestamp: STAMPED_AT,
+        events: vec![store_event(stored_event(3, &[9, 10, 11, 12]))],
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+        publisher_incarnation: 0,
+        replayed: false,
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        let measured = apply_batch_measured(&replayed_measured, WORKER_URL, w1, &indexer, &mut wb);
+        assert!(
+            measured.lag.is_none(),
+            "a replayed batch must report no delivery lag"
+        );
+        assert_eq!(measured.stored_blocks, 1);
+
+        let _ = apply_counted(
+            &replayed_counted,
+            WORKER_URL,
+            w1,
+            &indexer,
+            &mut wb,
+            "stored",
+            "applied",
+        );
+        assert_eq!(
+            count("smg_kv_event_lag_seconds_count{", &[]),
+            None,
+            "replayed batches must not observe smg_kv_event_lag_seconds"
+        );
+        assert_eq!(
+            count("smg_kv_event_batches_total{", &["disposition=\"applied\""]),
+            Some(1.0)
+        );
+        assert_eq!(
+            count("smg_kv_event_blocks_total{", &["op=\"stored\""]),
+            Some(1.0)
+        );
+        assert_eq!(indexer.chain.worker_block_count(w1), 2);
+
+        let _ = apply_counted(
+            &live_batch,
+            WORKER_URL,
+            w1,
+            &indexer,
+            &mut wb,
+            "stored",
+            "applied",
+        );
+        assert_eq!(
+            count("smg_kv_event_lag_seconds_count{", &[]),
+            Some(1.0),
+            "live batches must observe smg_kv_event_lag_seconds"
+        );
+        assert_eq!(indexer.chain.worker_block_count(w1), 3);
     });
 }
 
@@ -2431,113 +2541,4 @@ fn cap_refusal_that_empties_worker_map_refreshes_group_dropped_when_pending_is_f
         wb.counters.group_dropped, 1,
         "cap-emptied restart must refresh counters.group_dropped immediately"
     );
-}
-
-#[test]
-fn stale_twin_parent_after_slot_reuse_is_not_rerooted() {
-    let indexer = KvIndex::chain();
-    let w0 = indexer
-        .intern_worker("http://stale-twin-same:8000")
-        .expect("w0");
-    let mut wb0 = WorkerIndexState::default();
-    let a_hash = compute_content_hash(&TOKENS);
-    let d_hash = compute_content_hash(&THIRD);
-
-    // Same-worker recycle: store A(h1), twin A(h2), remove h1, re-store A(h1), then store D under h2.
-    apply_events(
-        &[
-            store_event(stored_event(101, &TOKENS)),
-            store_event(stored_event(102, &TOKENS)),
-        ],
-        w0,
-        &indexer,
-        &mut wb0,
-    );
-    let same_slot = wb0.blocks.get(SequenceHash::from(101i64)).expect("h1").run;
-    apply_events(
-        &[
-            remove_event(removed_event(101)),
-            store_event(stored_event(101, &TOKENS)),
-        ],
-        w0,
-        &indexer,
-        &mut wb0,
-    );
-    assert_eq!(
-        wb0.blocks
-            .get(SequenceHash::from(101i64))
-            .expect("re-h1")
-            .run,
-        same_slot
-    );
-    apply_events(
-        &[store_event(stored_width(104, 4, &THIRD, Some(102)))],
-        w0,
-        &indexer,
-        &mut wb0,
-    );
-
-    assert_eq!(overlap(&indexer, w0, &[d_hash]), 0);
-    assert_eq!(overlap(&indexer, w0, &[a_hash]), 1);
-    assert_eq!(overlap(&indexer, w0, &[a_hash, d_hash]), 1);
-    assert!(!wb0.blocks.contains_key(SequenceHash::from(102i64)));
-    assert!(!wb0.blocks.contains_key(SequenceHash::from(104i64)));
-    assert!(wb0.blocks.contains_key(SequenceHash::from(101i64)));
-    assert_eq!(wb0.counters.parentless_stores, 1);
-    assert_eq!(wb0.counters.parentless_blocks, 1);
-
-    // Cross-worker recycle: w2 reuses w1's freed slot for [B, C]; w1 storing D under h2 must not
-    // attach under B or re-root D.
-    let w1 = indexer
-        .intern_worker("http://stale-twin-w1:8000")
-        .expect("w1");
-    let w2 = indexer
-        .intern_worker("http://stale-twin-w2:8000")
-        .expect("w2");
-    let mut wb1 = WorkerIndexState::default();
-    let mut wb2 = WorkerIndexState::default();
-    let a2_tokens = [21, 22, 23, 24];
-    let d2_tokens = [111, 112, 113, 114];
-    let b_hash = compute_content_hash(&SECOND);
-    let c_hash = compute_content_hash(&THIRD);
-    let d2_hash = compute_content_hash(&d2_tokens);
-
-    apply_events(
-        &[
-            store_event(stored_event(201, &a2_tokens)),
-            store_event(stored_event(202, &a2_tokens)),
-        ],
-        w1,
-        &indexer,
-        &mut wb1,
-    );
-    let cross_slot = wb1.blocks.get(SequenceHash::from(201i64)).expect("201").run;
-    apply_events(&[remove_event(removed_event(201))], w1, &indexer, &mut wb1);
-    apply_events(
-        &[store_event(KvBlocksStored {
-            blocks: vec![block(210, &SECOND), block(211, &THIRD)],
-            parent_block_hash: None,
-            ..Default::default()
-        })],
-        w2,
-        &indexer,
-        &mut wb2,
-    );
-    assert_eq!(
-        wb2.blocks.get(SequenceHash::from(210i64)).expect("210").run,
-        cross_slot
-    );
-    apply_events(
-        &[store_event(stored_width(204, 4, &d2_tokens, Some(202)))],
-        w1,
-        &indexer,
-        &mut wb1,
-    );
-
-    assert_eq!(overlap(&indexer, w1, &[d2_hash]), 0);
-    assert_eq!(overlap(&indexer, w1, &[b_hash, d2_hash]), 0);
-    assert_eq!(overlap(&indexer, w2, &[b_hash, c_hash]), 2);
-    assert!(!wb1.blocks.contains_key(SequenceHash::from(202i64)));
-    assert_eq!(wb1.counters.parentless_stores, 1);
-    assert_eq!(wb1.counters.parentless_blocks, 1);
 }

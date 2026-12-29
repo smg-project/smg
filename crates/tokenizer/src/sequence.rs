@@ -93,9 +93,6 @@ pub struct Sequence {
     /// it ends through `Decoder::finish_decode` (else `finish_unseeded_decode`).
     seeded: bool,
     prefix_mismatches: u32,
-    saved_ids: Vec<TokenIdType>,
-    saved_prefix: String,
-    saved_prefix_index: usize,
 }
 
 impl std::fmt::Debug for Sequence {
@@ -163,9 +160,6 @@ impl Sequence {
             prefix_index: 0,
             cached_prefix: String::new(),
             skip_special_tokens: skip,
-            saved_ids: Vec::new(),
-            saved_prefix: String::new(),
-            saved_prefix_index: 0,
         }
     }
 
@@ -208,9 +202,6 @@ impl Sequence {
             prefix_index: len,
             cached_prefix: String::new(),
             skip_special_tokens,
-            saved_ids: Vec::new(),
-            saved_prefix: String::new(),
-            saved_prefix_index: 0,
         }
     }
 
@@ -232,9 +223,6 @@ impl Sequence {
         self.cached_prefix.clear();
         self.prefix_mismatches = 0;
         self.seeded = false;
-        self.saved_ids.clear();
-        self.saved_prefix.clear();
-        self.saved_prefix_index = 0;
         match &mut self.incremental {
             DecoderSlot::Incremental(decoder) => decoder.reset(),
             DecoderSlot::Other(ColdByteFallback(Some(stream))) => stream.reset(),
@@ -378,172 +366,6 @@ impl Sequence {
     }
 
     #[inline]
-    pub(crate) fn pending_mark_pos(&self) -> usize {
-        match &self.incremental {
-            DecoderSlot::Incremental(decoder) => decoder.pending_mark_pos(),
-            DecoderSlot::Other(ColdByteFallback(Some(stream))) => stream.pending_mark_pos(),
-            DecoderSlot::Other(ColdByteFallback(None)) => {
-                if self.saved_ids.is_empty() {
-                    self.token_ids.len().saturating_sub(self.prefix_index)
-                } else {
-                    self.saved_ids.len().saturating_sub(self.saved_prefix_index)
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn append_token_with_marks_into(
-        &mut self,
-        token_id: TokenIdType,
-        marks: &mut Vec<(usize, usize)>,
-        resolved: &mut Vec<std::ops::Range<usize>>,
-        out: &mut String,
-    ) -> Result<(bool, usize)> {
-        if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
-            let res = decoder.step_with_marks_into(token_id, marks, resolved, out)?;
-            self.total_tokens += 1;
-            return Ok(res);
-        }
-        if let DecoderSlot::Other(ColdByteFallback(Some(stream))) = &mut self.incremental {
-            let res = stream.step_with_marks_into(token_id, marks, resolved, out)?;
-            self.total_tokens += 1;
-            return Ok(res);
-        }
-        self.append_token_window_with_marks_into(token_id, marks, resolved, out)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn append_token_window_with_marks_into(
-        &mut self,
-        id: TokenIdType,
-        marks: &mut Vec<(usize, usize)>,
-        resolved: &mut Vec<std::ops::Range<usize>>,
-        out: &mut String,
-    ) -> Result<(bool, usize)> {
-        let had_saved = !self.saved_ids.is_empty();
-        let pending_before = if had_saved {
-            self.saved_ids.len().saturating_sub(self.saved_prefix_index)
-        } else {
-            self.token_ids.len().saturating_sub(self.prefix_index)
-        };
-        if pending_before == 0 && marks.is_empty() {
-            let appended = self.append_token_into_window(id, out)?;
-            if !appended && self.token_ids.len() > self.prefix_index {
-                self.saved_ids.clear();
-                self.saved_ids.extend_from_slice(&self.token_ids);
-                self.saved_prefix.clear();
-                self.saved_prefix.push_str(&self.cached_prefix);
-                self.saved_prefix_index = self.prefix_index;
-            }
-            return Ok((appended, 0));
-        }
-        if had_saved {
-            self.saved_ids.push(id);
-        } else {
-            self.saved_ids.clear();
-            self.saved_ids.extend_from_slice(&self.token_ids);
-            self.saved_ids.push(id);
-            self.saved_prefix.clear();
-            self.saved_prefix.push_str(&self.cached_prefix);
-            self.saved_prefix_index = self.prefix_index;
-        }
-        let before = out.len();
-        let step = self.tokenizer.decode_step_into(
-            id,
-            &mut self.token_ids,
-            &mut self.cached_prefix,
-            &mut self.prefix_index,
-            self.skip_special_tokens,
-            self.eager_stop_matching,
-            out,
-        )?;
-        self.total_tokens += 1;
-        self.prefix_mismatches += u32::from(step.prefix_mismatch);
-        let mut prior = 0;
-        if step.appended {
-            let flush = WindowFlush {
-                ids: &self.saved_ids,
-                prefix_index: self.saved_prefix_index,
-                old_prefix: &self.saved_prefix,
-                emitted: &out[before..],
-                skip_special_tokens: self.skip_special_tokens,
-            };
-            prior = resolve_window_marks(
-                self.tokenizer.as_ref(),
-                &flush,
-                None,
-                pending_before,
-                marks,
-                resolved,
-            );
-            self.saved_ids.clear();
-            self.saved_prefix.clear();
-            self.saved_prefix_index = 0;
-        } else if self.prefix_index == self.token_ids.len() {
-            for _ in marks.drain(..) {
-                resolved.push(0..0);
-            }
-            self.saved_ids.clear();
-            self.saved_prefix.clear();
-            self.saved_prefix_index = 0;
-        }
-        Ok((step.appended, prior))
-    }
-
-    pub(crate) fn finish_with_marks_into(
-        &mut self,
-        marks: &mut Vec<(usize, usize)>,
-        resolved: &mut Vec<std::ops::Range<usize>>,
-        out: &mut String,
-    ) -> Result<bool> {
-        if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
-            if self.total_tokens > self.token_ids.len() {
-                return decoder.finish_with_marks_into(marks, resolved, out);
-            }
-            decoder.reset();
-            for _ in marks.drain(..) {
-                resolved.push(0..0);
-            }
-            return Ok(false);
-        }
-        if let DecoderSlot::Other(ColdByteFallback(Some(stream))) = &mut self.incremental {
-            return stream.finish_with_marks_into(marks, resolved, out);
-        }
-        if !marks.is_empty() && self.saved_ids.is_empty() {
-            self.saved_ids.extend_from_slice(&self.token_ids);
-            self.saved_prefix.clear();
-            self.saved_prefix.push_str(&self.cached_prefix);
-            self.saved_prefix_index = self.prefix_index;
-        }
-        let text = self.finish_other()?;
-        if !marks.is_empty() {
-            let flush = WindowFlush {
-                ids: &self.saved_ids,
-                prefix_index: self.saved_prefix_index,
-                old_prefix: &self.saved_prefix,
-                emitted: &text,
-                skip_special_tokens: self.skip_special_tokens,
-            };
-            resolve_window_marks(
-                self.tokenizer.as_ref(),
-                &flush,
-                Some(!self.seeded),
-                0,
-                marks,
-                resolved,
-            );
-        }
-        self.saved_ids.clear();
-        self.saved_prefix.clear();
-        self.saved_prefix_index = 0;
-        let non_empty = !text.is_empty();
-        out.push_str(&text);
-        Ok(non_empty)
-    }
-
-    #[inline]
     pub fn tokenizer(&self) -> &Arc<dyn TokenizerTrait> {
         &self.tokenizer
     }
@@ -607,126 +429,6 @@ impl Sequence {
     pub fn skip_special_tokens(&self) -> bool {
         self.skip_special_tokens
     }
-}
-
-pub(crate) struct WindowFlush<'a> {
-    pub(crate) ids: &'a [TokenIdType],
-    pub(crate) prefix_index: usize,
-    pub(crate) old_prefix: &'a str,
-    pub(crate) emitted: &'a str,
-    pub(crate) skip_special_tokens: bool,
-}
-
-fn fallback_window_offset(
-    tokenizer: &dyn TokenizerTrait,
-    flush: &WindowFlush<'_>,
-    prefix_len: usize,
-    token_boundary: usize,
-) -> usize {
-    let pending_len = flush.ids.len().saturating_sub(flush.prefix_index);
-    if token_boundary == 0 || flush.emitted.is_empty() {
-        return 0;
-    }
-    let take = token_boundary.min(pending_len);
-    if take >= pending_len {
-        return flush.emitted.len();
-    }
-    let Ok(decoded) = tokenizer.decode(
-        &flush.ids[..flush.prefix_index + take],
-        flush.skip_special_tokens,
-    ) else {
-        return 0;
-    };
-    let mut split_at = prefix_len.min(decoded.len());
-    while !decoded.is_char_boundary(split_at) && split_at > 0 {
-        split_at -= 1;
-    }
-    let part = &decoded[split_at..];
-    if flush.emitted.starts_with(part) {
-        return part.len();
-    }
-    let mut common = 0;
-    for (a, b) in part.chars().zip(flush.emitted.chars()) {
-        if a != b {
-            break;
-        }
-        common += a.len_utf8();
-    }
-    common
-}
-
-pub(crate) fn resolve_window_marks(
-    tokenizer: &dyn TokenizerTrait,
-    flush: &WindowFlush<'_>,
-    finish: Option<bool>,
-    pending_before: usize,
-    marks: &mut Vec<(usize, usize)>,
-    resolved: &mut Vec<std::ops::Range<usize>>,
-) -> usize {
-    if flush.emitted.is_empty() {
-        for _ in marks.drain(..) {
-            resolved.push(0..0);
-        }
-        return 0;
-    }
-    let mut query_boundaries = Vec::with_capacity(1 + marks.len() * 2);
-    query_boundaries.push(pending_before);
-    for &(s, e) in marks.iter() {
-        query_boundaries.push(s);
-        query_boundaries.push(e);
-    }
-    query_boundaries.sort_unstable();
-    query_boundaries.dedup();
-    let query = crate::traits::WindowOwnersQuery {
-        ids: flush.ids,
-        prefix_index: flush.prefix_index,
-        prefix: flush.old_prefix,
-        emitted: flush.emitted,
-        skip_special_tokens: flush.skip_special_tokens,
-        finish,
-        query_boundaries: Some(&query_boundaries),
-    };
-    if let Some(owners) = tokenizer.decode_window_owners(&query) {
-        let map_boundary = |k: usize| -> usize {
-            owners
-                .pending_dense
-                .get(k)
-                .copied()
-                .or_else(|| owners.pending_dense.last().copied())
-                .unwrap_or(0) as usize
-        };
-        let prior_dense = map_boundary(pending_before);
-        let prior = owners
-            .byte_owners
-            .partition_point(|&(_, end)| (end as usize) <= prior_dense);
-        for (s, e) in marks.drain(..) {
-            let ds = map_boundary(s);
-            let de = map_boundary(e);
-            let start = owners
-                .byte_owners
-                .partition_point(|&(_, end)| (end as usize) <= ds);
-            let end = owners
-                .byte_owners
-                .partition_point(|&(start_tok, _)| (start_tok as usize) < de)
-                .max(start);
-            resolved.push(start..end);
-        }
-        return prior;
-    }
-    let prefix_len = if flush.old_prefix.is_empty() && flush.prefix_index > 0 {
-        tokenizer
-            .decode(&flush.ids[..flush.prefix_index], flush.skip_special_tokens)
-            .map_or(0, |s| s.len())
-    } else {
-        flush.old_prefix.len()
-    };
-    let prior = fallback_window_offset(tokenizer, flush, prefix_len, pending_before);
-    for (s, e) in marks.drain(..) {
-        let start = fallback_window_offset(tokenizer, flush, prefix_len, s);
-        let end = fallback_window_offset(tokenizer, flush, prefix_len, e).max(start);
-        resolved.push(start..end);
-    }
-    prior
 }
 
 #[cfg(test)]

@@ -14,5 +14,6 @@ mod query_path_refusals_test;
 mod request_formats_test;
 #[cfg(feature = "provider-openai")]
 mod responses_api_test;
+mod responses_recorded_routes_test;
 mod stored_responses_query_test;
 mod streaming_tests;

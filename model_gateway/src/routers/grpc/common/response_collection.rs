@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::response::Response;
 use smg_grpc_client::is_request_timeout;
 use smg_worker::identity::basic::Worker;
-use tracing::error as trace_error;
+use tracing::{debug, error as trace_error};
 
 use crate::{
     observability::metrics::metrics_labels,
@@ -11,7 +11,7 @@ use crate::{
         common::{
             attempt_ledger::mark_pending_charge,
             pd_failure::{PdSide, SidePhase},
-            prefill_admission::PrefillLoadGuard,
+            prefill_load::PrefillLoadGuard,
             retry::mark_non_retryable,
         },
         error,
@@ -25,7 +25,9 @@ use crate::{
             utils::{
                 account_pd_side_failure, dead_rendezvous_of, mark_error_reason,
                 stream_failure::UpstreamClass,
-                tonic_ext::{is_receive_bound_refusal, is_the_engines_own_report, TonicStatusExt},
+                tonic_ext::{
+                    is_receive_bound_refusal, is_the_engines_own_report, LogStatus, TonicStatusExt,
+                },
                 DeadRendezvous,
             },
         },
@@ -293,12 +295,13 @@ async fn collect_stream_responses<S: FanoutChild>(
                     }
                     None => None,
                 };
+                debug!(worker = %worker_name, error = %status, "Worker failure text");
                 match &rendezvous {
                     Some(DeadRendezvous(port)) => trace_error!(
                         function = "collect_stream_responses",
                         worker = %worker_name,
                         grpc_code = ?status.code(),
-                        error = ?status,
+                        error = %LogStatus(&status),
                         prefill = prefill.map_or("none", |prefill| prefill.redacted_url()),
                         bootstrap_host = port.host.as_str(),
                         bootstrap_port = port.port,
@@ -311,7 +314,7 @@ async fn collect_stream_responses<S: FanoutChild>(
                         function = "collect_stream_responses",
                         worker = %worker_name,
                         grpc_code = ?status.code(),
-                        error = ?status,
+                        error = %LogStatus(&status),
                         "Worker stream error"
                     ),
                 }

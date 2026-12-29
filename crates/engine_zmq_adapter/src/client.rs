@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    hash::{BuildHasher, RandomState},
     num::NonZeroUsize,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::Duration,
 };
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use engine_zmq_client::{
     check_engine_layouts,
     codec::{add_request_capacity, tensor::encode_with_aux_frames, OpaqueValue},
@@ -23,7 +25,10 @@ use engine_zmq_client::{
         cache_hits::CacheHits,
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
-        sglang::{request::SglangRequest, takes_dispatch_notices, SglangProtocol},
+        sglang::{
+            request::{GenerateLayout, SglangRequest},
+            takes_dispatch_notices, SglangProtocol,
+        },
         tokenspeed::{
             request::TokenSpeedRequestType, wire_carries_control_calls, TokenSpeedProtocol,
         },
@@ -41,17 +46,17 @@ use smg_grpc_client::{
     trtllm_proto, vllm_proto as vllm,
 };
 use tokio::{sync::watch, time::Instant};
+use tonic::metadata::MetadataValue;
 
 #[cfg(unix)]
 use crate::sockets::{is_leftover_handshake_socket, unlink_stale_socket};
 use crate::{
-    abort_status::engine_abort_status,
     eos::EosTokenIds,
     pin_yield::PinYieldNote,
     sglang::{
         aggregate_control, cache_partition_fields_arg, constraint_ref as sglang_constraint_ref,
         control_outcome, encode_media_refs, fan_out_sglang_requests, room_residue_rank,
-        send_answer_tag_as_schema as sglang_send_answer_tag_as_schema,
+        scheduler_abort_status, send_answer_tag_as_schema as sglang_send_answer_tag_as_schema,
         translate_embed_request_sglang, translate_request_sglang, RankPlacement, SglangConnection,
         SglangGenerateStream, SglangProfileStart,
     },
@@ -60,7 +65,8 @@ use crate::{
     sockets::{ensure_ipc_socket_dir, zmq_socket_addresses, Handshake},
     stream::{RequestDeadline, ZmqGenerateStream},
     structured_outputs::{
-        refuse_unenforceable_constraint, StructuredOutputsBackendConfig, StructuredOutputsSupport,
+        refuse_unenforceable_constraint_by, ConstraintRef, StructuredOutputsBackendConfig,
+        StructuredOutputsSupport,
     },
     tokenspeed::{
         constraint_ref as tokenspeed_constraint_ref, fan_out_tokenspeed_requests, loads_by_rank,
@@ -77,7 +83,7 @@ use crate::{
     vllm::{
         constraint_ref as vllm_constraint_ref, fan_out_requests, has_media, kv_transfer_params,
         now_secs, pulls_on_do_remote_prefill, ranked_candidate_count, refuse_greedy_choices,
-        refuse_too_many_stop_token_ids,
+        refuse_too_many_stop_token_ids, release_of,
         send_answer_tag_as_schema as vllm_send_answer_tag_as_schema, translate_media,
         translate_request_with_media, translated_from_processed, validate_token_ids,
         ProcessedMedia, StopIdCaps, TranslatedMedia, VllmGenerateStream, VocabBounds,
@@ -139,6 +145,29 @@ pub(crate) fn default_structured_outputs_support(dialect: ZmqDialect) -> Structu
             StructuredOutputsBackendConfig::Other.into()
         }
     }
+}
+
+/// Whether an engine may run an xgrammar before 0.2.7, by the versions its release allows; a
+/// version that tells nothing (a source build's) counts as current.
+fn xgrammar_before_0_2_7(dialect: ZmqDialect, engines: &[ConnectedEngine]) -> bool {
+    engines.iter().any(|engine| {
+        let ready = &engine.ready_response;
+        match dialect {
+            ZmqDialect::Vllm => release_of(&ready.vllm_version).is_some_and(|it| it < (0, 31, 0)),
+            ZmqDialect::Sglang => {
+                SglangProtocol::read_layout(ready).generate == GenerateLayout::Before0_5_21
+            }
+            // Its first candidates of 1.4.0 still pin 0.1.32.
+            ZmqDialect::Trtllm => {
+                let version = &ready.vllm_version;
+                let version = version.strip_prefix("trtllm-").unwrap_or(version);
+                version.starts_with("1.4.0rc")
+                    || release_of(version).is_some_and(|it| it < (1, 4, 0))
+            }
+            // Its one supported commit pins 0.2.9.
+            ZmqDialect::TokenSpeed => false,
+        }
+    })
 }
 
 /// What a refused request must still release: NIXL's `do_remote_prefill` marks a PD decode side
@@ -206,8 +235,27 @@ impl ZmqBackend {
     }
 }
 
+const OWN_REPORT_METADATA_KEY: &str = "smg-zmq-own-report";
+
+/// Random for each process, so that no worker can send it.
+static OWN_REPORT_MARK: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0));
+
+/// Marks a status whose words are this side's, not an engine's, so a log may show them.
+pub(crate) fn own_report(mut status: tonic::Status) -> tonic::Status {
+    let mark = MetadataValue::from(*OWN_REPORT_MARK);
+    status.metadata_mut().insert(OWN_REPORT_METADATA_KEY, mark);
+    status
+}
+
+pub fn is_own_report(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(OWN_REPORT_METADATA_KEY)
+        .is_some_and(|mark| *mark == MetadataValue::from(*OWN_REPORT_MARK))
+}
+
 pub(crate) fn no_engine() -> tonic::Status {
-    tonic::Status::unavailable("no connected ZMQ engine")
+    own_report(tonic::Status::unavailable("no connected ZMQ engine"))
 }
 
 fn only_on(operation: &str, backend: &str) -> tonic::Status {
@@ -227,6 +275,7 @@ pub(crate) struct ZmqConnectionMeta {
     /// Lives here rather than on the client so every clone shares the one adoption.
     tokenizer_eos: OnceLock<EosTokenIds>,
     structured_outputs: OnceLock<StructuredOutputsSupport>,
+    xgrammar_before_0_2_7: bool,
     vocab_bounds: OnceLock<VocabBounds>,
     remote_kv_local_tail: OnceLock<NonZeroUsize>,
     supported_tasks: tokio::sync::OnceCell<Arc<[String]>>,
@@ -237,6 +286,8 @@ pub(crate) struct ZmqConnectionMeta {
     request_timeout: OnceLock<Duration>,
     per_image: PerImageItems,
     ranks_take_dispatch_notices: bool,
+    ranks_support_compact_managed_layout: bool,
+    ranks_support_b64_envelope: bool,
     tokenspeed: TokenSpeedHandshakes,
     tokenspeed_session_cache: OnceLock<SessionCache>,
     stop_id_caps: StopIdCaps,
@@ -362,6 +413,8 @@ pub struct ZmqEngineClient {
     meta: Arc<ZmqConnectionMeta>,
 }
 
+/// Hex-encode raw protobuf bytes for older managed plugins that do not advertise `"b64"`
+/// envelope support in their handshake.
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -370,6 +423,36 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Encode raw protobuf bytes with a `b64:` prefix so SGLang's `SamplingParams.custom_params`
+/// stays within its JSON-scalar `msgspec` schema (`bool | int | float | str | null`) while
+/// shrinking the wire payload from 2x hex to 1.33x base64.
+fn b64_encode_prefixed(bytes: &[u8]) -> String {
+    let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
+    let mut out = String::with_capacity(encoded_len.saturating_add(4));
+    out.push_str("b64:");
+    STANDARD.encode_string(bytes, &mut out);
+    out
+}
+
+/// Validated decode layout forwarded to the native SGLang scheduler without re-encoding protobuf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedDecodeInput {
+    /// Unpadded prompt token ids moved onto the engine's tokenized request.
+    pub unpadded_ids: Vec<u32>,
+    /// Validated wire-encoded [`managed::PreparedDecodeInput`] bytes forwarded verbatim.
+    pub manifest_bytes: Vec<u8>,
+}
+
+impl ManagedDecodeInput {
+    /// Construct a decode input from already-validated token ids and wire-encoded manifest bytes.
+    pub fn new(unpadded_ids: Vec<u32>, manifest_bytes: Vec<u8>) -> Self {
+        Self {
+            unpadded_ids,
+            manifest_bytes,
+        }
+    }
 }
 
 /// The counts index `encoder_urls` as SGLang's `num_items_assigned` indexes its `encoder_urls`.
@@ -400,10 +483,24 @@ impl ZmqEngineClient {
     /// Submit one managed SGLang request through the native plugin.
     pub async fn generate_sglang_managed(
         &self,
+        req: sglang_proto::GenerateRequest,
+        binding: &managed::InputBinding,
+        external: Option<&ManagedExternalEncode>,
+        manifest: Option<ManagedDecodeInput>,
+    ) -> Result<SglangGenerateStream, tonic::Status> {
+        self.generate_sglang_managed_with_trace(req, binding, external, manifest, None)
+            .await
+    }
+
+    /// [`Self::generate_sglang_managed`] with the caller's W3C trace context carried in the
+    /// request's trailing ZMQ metadata frame.
+    pub async fn generate_sglang_managed_with_trace(
+        &self,
         mut req: sglang_proto::GenerateRequest,
         binding: &managed::InputBinding,
         external: Option<&ManagedExternalEncode>,
-        manifest: Option<&managed::PreparedDecodeInput>,
+        manifest: Option<ManagedDecodeInput>,
+        trace_headers: Option<BTreeMap<String, String>>,
     ) -> Result<SglangGenerateStream, tonic::Status> {
         use prost::Message;
         let client = self.sglang_client("managed Generate")?;
@@ -418,25 +515,33 @@ impl ZmqEngineClient {
                 .sglang_managed
                 .as_ref()
                 .is_none_or(|cap| {
-                    cap.version != 1 || cap.role != role || cap.layout != binding.layout_contract
+                    cap.version != 1
+                        || cap.role != role
+                        || !cap.supports_layout(&binding.layout_contract)
                 })
         }) {
             return Err(tonic::Status::failed_precondition(
                 "native scheduler lacks matching managed plugin capability",
             ));
         }
-        if let Some(input) = manifest {
+        let manifest_bytes = if let Some(input) = manifest {
+            if input.manifest_bytes.is_empty() {
+                return Err(tonic::Status::invalid_argument(
+                    "empty managed decode manifest",
+                ));
+            }
             req.tokenized
                 .as_mut()
                 .ok_or_else(|| tonic::Status::invalid_argument("missing managed tokenized input"))?
-                .input_ids
-                .clone_from(&input.unpadded_ids);
-        }
+                .input_ids = input.unpadded_ids;
+            Some(input.manifest_bytes)
+        } else {
+            None
+        };
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             sglang_send_answer_tag_as_schema(sp, support);
-            refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)?;
         }
         let original_text = req.tokenized.as_ref().map(|t| t.original_text.clone());
         let bootstrap = binding
@@ -475,6 +580,7 @@ impl ZmqEngineClient {
         };
         let mut native =
             translate_request_sglang(req, &connection).map_err(tonic::Status::invalid_argument)?;
+        native.trace_headers = trace_headers.filter(|headers| !headers.is_empty());
         native.bootstrap_host = Some(bootstrap.host.clone());
         native.bootstrap_port = Some(bootstrap_port);
         native.bootstrap_room = Some(bootstrap.room);
@@ -522,21 +628,29 @@ impl ZmqEngineClient {
                 native.encoder_urls = Some(ext.encoder_urls.clone());
             }
         }
+        let use_b64 = self.meta.ranks_support_b64_envelope;
+        let encode_envelope = |bytes: &[u8]| {
+            if use_b64 {
+                b64_encode_prefixed(bytes)
+            } else {
+                hex_encode(bytes)
+            }
+        };
         let mut envelope = vec![
             (OpaqueValue::from("role"), OpaqueValue::from(role)),
             (
                 OpaqueValue::from("binding"),
-                OpaqueValue::from(hex_encode(&binding.encode_to_vec())),
+                OpaqueValue::from(encode_envelope(&binding.encode_to_vec())),
             ),
             (
                 OpaqueValue::from("text_only"),
                 OpaqueValue::from(external.is_some_and(|ext| !ext.has_media())),
             ),
         ];
-        if let Some(manifest) = manifest {
+        if let Some(manifest_bytes) = manifest_bytes {
             envelope.push((
                 OpaqueValue::from("manifest"),
-                OpaqueValue::from(hex_encode(&manifest.encode_to_vec())),
+                OpaqueValue::from(encode_envelope(&manifest_bytes)),
             ));
         }
         let mut custom = match native.sampling_params.custom_params.take() {
@@ -642,6 +756,24 @@ impl ZmqEngineClient {
             .engines
             .iter()
             .all(|engine| takes_dispatch_notices(&engine.ready_response));
+        let ranks_support_compact_managed_layout = !transport.engines.is_empty()
+            && transport.engines.iter().all(|engine| {
+                engine
+                    .ready_response
+                    .sglang_managed
+                    .as_ref()
+                    .is_some_and(|cap| {
+                        cap.supports_layout(smg_grpc_client::sglang_managed::LAYOUT_COMPACT)
+                    })
+            });
+        let ranks_support_b64_envelope = !transport.engines.is_empty()
+            && transport.engines.iter().all(|engine| {
+                engine
+                    .ready_response
+                    .sglang_managed
+                    .as_ref()
+                    .is_some_and(|cap| cap.envelope.as_deref() == Some("b64"))
+            });
         let tokenspeed = match dialect {
             ZmqDialect::TokenSpeed => {
                 let handshakes = TokenSpeedHandshakes::declared(&transport.engines);
@@ -676,6 +808,7 @@ impl ZmqEngineClient {
                 StopIdCaps::default()
             }
         };
+        let xgrammar_before_0_2_7 = xgrammar_before_0_2_7(dialect, &transport.engines);
         let backend = match dialect {
             ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
             ZmqDialect::TokenSpeed => {
@@ -691,6 +824,7 @@ impl ZmqEngineClient {
                 eos,
                 tokenizer_eos: OnceLock::new(),
                 structured_outputs: OnceLock::new(),
+                xgrammar_before_0_2_7,
                 vocab_bounds: OnceLock::new(),
                 remote_kv_local_tail: OnceLock::new(),
                 supported_tasks: tokio::sync::OnceCell::new(),
@@ -701,6 +835,8 @@ impl ZmqEngineClient {
                 request_timeout: OnceLock::new(),
                 per_image,
                 ranks_take_dispatch_notices,
+                ranks_support_compact_managed_layout,
+                ranks_support_b64_envelope,
                 tokenspeed,
                 tokenspeed_session_cache: OnceLock::new(),
                 stop_id_caps,
@@ -750,9 +886,23 @@ impl ZmqEngineClient {
             .unwrap_or_else(|| default_structured_outputs_support(self.dialect()))
     }
 
+    fn refuse_unenforceable_constraint(
+        &self,
+        constraint: Option<ConstraintRef<'_>>,
+        support: StructuredOutputsSupport,
+    ) -> Result<(), tonic::Status> {
+        refuse_unenforceable_constraint_by(constraint, support, self.meta.xgrammar_before_0_2_7)
+            .map_err(constraint_refused_status)
+    }
+
     /// Set once: a later call changes nothing.
     pub fn set_request_timeout(&self, timeout: Duration) {
         let _ = self.meta.request_timeout.set(timeout);
+    }
+
+    /// Whether every connected scheduler rank advertised the compact v2 managed EPD layout.
+    pub fn ranks_support_compact_managed_layout(&self) -> bool {
+        self.meta.ranks_support_compact_managed_layout
     }
 
     pub fn note_engine_truncates_long_prompts(&self) {
@@ -1014,6 +1164,36 @@ impl ZmqEngineClient {
         epochs
     }
 
+    /// The peer endpoint of each rank, in the order dispatch numbers the ranks, and the cache identity
+    /// they share; `None` unless every engine declared an endpoint and all of them one identity.
+    pub fn peer_prefix(&self) -> Option<(Vec<String>, String)> {
+        let numbered = self.engines().iter().map(|engine| {
+            let rank = self.rank_of_engine(engine.engine_id.engine_index()?)?;
+            Some((rank, &engine.ready_response))
+        });
+        let mut ranks = numbered.collect::<Option<Vec<_>>>()?;
+        ranks.sort_unstable_by_key(|&(rank, _)| rank);
+        let identity = ranks
+            .first()?
+            .1
+            .peer_prefix_identity
+            .as_ref()
+            .filter(|id| !id.is_empty())?;
+        let endpoints = ranks
+            .iter()
+            .map(|(_, ready)| {
+                (ready.peer_prefix_identity.as_ref() == Some(identity)).then(|| {
+                    ready
+                        .peer_prefix_endpoint
+                        .as_ref()
+                        .filter(|ep| !ep.is_empty())
+                        .cloned()
+                })?
+            })
+            .collect::<Option<_>>()?;
+        Some((endpoints, identity.clone()))
+    }
+
     /// [`Self::generate_vllm`] with one unmerged stream per choice of the `n > 1` fan-out, each
     /// tagged with its proto `index`, so a caller can end one choice without the others.
     pub async fn generate_vllm_streams(
@@ -1090,8 +1270,7 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             vllm_send_answer_tag_as_schema(sp, support);
             refuse_greedy_choices(sp).map_err(tonic::Status::invalid_argument)?;
-            refuse_unenforceable_constraint(vllm_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(vllm_constraint_ref(sp), support)?;
         }
         // After the media translation: an SHM payload must be read (and so unlinked) even when the
         // request is then refused, and the translation says which positions the media fills.
@@ -1296,11 +1475,14 @@ impl ZmqEngineClient {
                 "Generate is unavailable on TokenSpeed encode workers",
             ));
         }
+        // The hint is advice: unlike a cache session, one the engine does not read is left out.
+        if !declared.takes_peer_holder {
+            req.peer_prefix_hint = None;
+        }
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             tokenspeed_send_answer_tag_as_schema(sp, support);
-            refuse_unenforceable_constraint(tokenspeed_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(tokenspeed_constraint_ref(sp), support)?;
         }
         let connection = TokenSpeedConnection {
             grid_tensors,
@@ -1483,8 +1665,7 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             sglang_send_answer_tag_as_schema(sp, support);
-            refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)?;
         }
         let max_model_len = self.prompt_bound()?;
         let placement = if self.meta.engine_places_by_rendezvous_room.get().is_none() {
@@ -1617,7 +1798,7 @@ impl ZmqEngineClient {
                         .as_deref()
                         .unwrap_or("no reason reported")
                 );
-                return Err(engine_abort_status(output.finish_status, message));
+                return Err(scheduler_abort_status(&output, message));
             }
             let embedding = output.embedding.unwrap_or_default();
             return Ok(sglang_proto::EmbedResponse {
@@ -1656,8 +1837,7 @@ impl ZmqEngineClient {
         };
         let support = self.structured_outputs_support();
         trtllm_send_answer_tag_as_schema(&mut req, support);
-        refuse_unenforceable_constraint(trtllm_constraint_ref(&req), support)
-            .map_err(constraint_refused_status)?;
+        self.refuse_unenforceable_constraint(trtllm_constraint_ref(&req), support)?;
         let max_model_len = self.prompt_bound()?;
         let mut streams = Vec::new();
         for (index, sub) in fan_out_trtllm_requests(req).enumerate() {
@@ -1796,6 +1976,17 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.closed(),
             ZmqBackend::Sglang(client) => client.closed(),
             ZmqBackend::Trtllm(client) => client.closed(),
+        }
+    }
+
+    /// Wait until queued stream-drop aborts are handed to the input socket or the client stops.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn flush_aborts(&self) {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.flush_aborts().await,
+            ZmqBackend::TokenSpeed(client) => client.flush_aborts().await,
+            ZmqBackend::Sglang(client) => client.flush_aborts().await,
+            ZmqBackend::Trtllm(client) => client.flush_aborts().await,
         }
     }
 
@@ -2464,7 +2655,7 @@ fn zmq_status_of(error: &engine_zmq_client::Error) -> tonic::Status {
     // A terminal `Shared(Decode)` is INTERNAL while a later submit on the same dead client is
     // UNAVAILABLE, on purpose: a protocol mismatch is not cured by replaying on another worker.
     if is_served_elsewhere(error) {
-        tonic::Status::unavailable(error.to_string())
+        own_report(tonic::Status::unavailable(error.to_string()))
     } else {
         tonic::Status::internal(error.to_string())
     }
@@ -2634,6 +2825,11 @@ mod tests {
             version: 1,
             role: "decode".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: vec![
+                smg_grpc_client::sglang_managed::LAYOUT.into(),
+                smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into(),
+            ],
+            envelope: Some("b64".into()),
         });
         let (client, engine, directory) =
             crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
@@ -2729,6 +2925,438 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_decode_forwards_raw_manifest_bytes_and_b64_envelope_without_reencoding() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, OpaqueValue},
+            protocol::sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+        };
+        use prost::Message;
+
+        let (client, mut engine, _directory, binding) = managed_decode_pair().await;
+        let expected_binding_wire = binding.encode_to_vec();
+        let mut seen_remainders = [false; 3];
+        let mut streams = Vec::new();
+
+        for (idx, extra_token_count) in [0usize, 1, 2, 3, 4].into_iter().enumerate() {
+            let mut ids = vec![101u32, 151_655, 202];
+            ids.extend((0..extra_token_count).map(|n| 1_000 + n as u32));
+            let manifest = managed::PreparedDecodeInput {
+                version: 1,
+                binding: Some(binding.clone()),
+                unpadded_ids: ids.clone(),
+                padded_ids: ids.iter().map(|&id| i64::from(id)).collect(),
+                image_token_id: 151_655,
+                ..Default::default()
+            };
+
+            // Append a valid proto3 unknown varint field (field 120, wire type 0) so the raw
+            // wire bytes differ from `manifest.encode_to_vec()`, proving zero re-encode.
+            let mut raw_wire = manifest.encode_to_vec();
+            raw_wire.extend_from_slice(&[0xc0, 0x07, (idx as u8) + 1]);
+            assert_ne!(
+                raw_wire,
+                manifest.encode_to_vec(),
+                "raw wire bytes must differ from canonical re-encoding"
+            );
+            seen_remainders[raw_wire.len() % 3] = true;
+
+            let rid = format!("managed-decode-b64-{idx}");
+            let mut req = managed_decode_request();
+            req.request_id = rid;
+            let stream = client
+                .generate_sglang_managed(
+                    req,
+                    &binding,
+                    None,
+                    Some(ManagedDecodeInput::new(ids.clone(), raw_wire.clone())),
+                )
+                .await
+                .expect("managed decode submission succeeds");
+            streams.push(stream);
+
+            let frame = engine.recv_request().await.unwrap();
+            assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+            let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+            assert_eq!(
+                wire.input_ids, ids,
+                "unpadded_ids must replace placeholder tokenized.input_ids"
+            );
+
+            let Some(OpaqueValue::Map(custom)) = wire.sampling_params.custom_params else {
+                panic!("expected custom_params map");
+            };
+            let Some((_, OpaqueValue::Map(envelope))) = custom
+                .iter()
+                .find(|(k, _)| k.as_str() == Some("__smg_managed_epd_v1"))
+            else {
+                panic!("expected __smg_managed_epd_v1 map");
+            };
+
+            let binding_encoded = envelope
+                .iter()
+                .find(|(k, _)| k.as_str() == Some("binding"))
+                .and_then(|(_, v)| v.as_str())
+                .expect("binding must be encoded as a b64: string");
+            let binding_body = binding_encoded
+                .strip_prefix("b64:")
+                .expect("binding must carry b64: prefix");
+            assert_eq!(
+                STANDARD.decode(binding_body).expect("valid binding base64"),
+                expected_binding_wire,
+                "binding base64 payload must round-trip"
+            );
+
+            let manifest_encoded = envelope
+                .iter()
+                .find(|(k, _)| k.as_str() == Some("manifest"))
+                .and_then(|(_, v)| v.as_str())
+                .expect("manifest must be encoded as a b64: string");
+            let manifest_body = manifest_encoded
+                .strip_prefix("b64:")
+                .expect("manifest must carry b64: prefix");
+            match raw_wire.len() % 3 {
+                0 => assert!(!manifest_body.ends_with('=')),
+                1 => assert!(manifest_body.ends_with("==")),
+                _ => assert!(manifest_body.ends_with('=') && !manifest_body.ends_with("==")),
+            }
+            let decoded_manifest_bytes = STANDARD
+                .decode(manifest_body)
+                .expect("valid manifest base64");
+            assert_eq!(
+                decoded_manifest_bytes, raw_wire,
+                "manifest bytes must be forwarded verbatim without protobuf re-encoding"
+            );
+            assert_eq!(
+                managed::PreparedDecodeInput::decode(decoded_manifest_bytes.as_slice())
+                    .expect("forwarded manifest bytes decode to PreparedDecodeInput"),
+                manifest
+            );
+        }
+        assert_eq!(
+            seen_remainders,
+            [true, true, true],
+            "test must cover all len % 3 == 0, 1, 2 Base64 padding branches"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_decode_rejects_empty_manifest_bytes() {
+        let (client, mut engine, _directory, binding) = managed_decode_pair().await;
+        let err = client
+            .generate_sglang_managed(
+                managed_decode_request(),
+                &binding,
+                None,
+                Some(ManagedDecodeInput::new(vec![1, 2], Vec::new())),
+            )
+            .await
+            .err()
+            .expect("empty manifest bytes must be refused");
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(
+            err.message().contains("empty managed decode manifest"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), engine.recv_request())
+                .await
+                .is_err(),
+            "refused decode request must not reach the engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_decode_accepts_v2_layout_and_legacy_plugin_refuses_v2() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, OpaqueValue},
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            },
+        };
+        use prost::Message;
+
+        let (client, mut engine, _directory, mut binding) = managed_decode_pair().await;
+        assert!(client.ranks_support_compact_managed_layout());
+        binding.layout_contract = smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into();
+        let expected_ids = vec![101u32, 151_655, 151_655, 202];
+        let compact_manifest = managed::PreparedDecodeInput {
+            version: 1,
+            binding: Some(binding.clone()),
+            unpadded_ids_le: expected_ids
+                .iter()
+                .flat_map(|id| id.to_le_bytes())
+                .collect(),
+            derive_padded_ids: true,
+            image_token_id: 151_655,
+            ..Default::default()
+        };
+        let compact_wire = compact_manifest.encode_to_vec();
+        let mut req = managed_decode_request();
+        req.tokenized.as_mut().unwrap().input_ids = vec![999];
+        let _stream = client
+            .generate_sglang_managed(
+                req,
+                &binding,
+                None,
+                Some(ManagedDecodeInput::new(
+                    expected_ids.clone(),
+                    compact_wire.clone(),
+                )),
+            )
+            .await
+            .expect("compact decode submission succeeds");
+        let frame = engine.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(
+            wire.input_ids, expected_ids,
+            "compact unpadded_ids must overwrite placeholder tokenized.input_ids"
+        );
+        let Some(OpaqueValue::Map(custom)) = wire.sampling_params.custom_params else {
+            panic!("expected custom_params map");
+        };
+        let Some((_, OpaqueValue::Map(envelope))) = custom
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("__smg_managed_epd_v1"))
+        else {
+            panic!("expected __smg_managed_epd_v1 map");
+        };
+        let manifest_encoded = envelope
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("manifest"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("manifest must be encoded as a b64: string");
+        assert_eq!(
+            STANDARD
+                .decode(
+                    manifest_encoded
+                        .strip_prefix("b64:")
+                        .expect("manifest must carry b64: prefix"),
+                )
+                .expect("valid manifest base64"),
+            compact_wire
+        );
+
+        // Legacy plugin omitting layouts refuses v2 binding cleanly while accepting v1.
+        let mut legacy_ready = default_ready_response();
+        legacy_ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "decode".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: Some("b64".into()),
+        });
+        let (legacy_client, _legacy_engine, _legacy_dir) =
+            crate::test_support::connected_pair_declaring(RuntimeType::Sglang, legacy_ready).await;
+        assert!(!legacy_client.ranks_support_compact_managed_layout());
+        assert_eq!(
+            legacy_client
+                .generate_sglang_managed(
+                    managed_decode_request(),
+                    &binding,
+                    None,
+                    Some(ManagedDecodeInput::new(expected_ids, compact_wire)),
+                )
+                .await
+                .err()
+                .expect("legacy engine must reject v2 binding")
+                .code(),
+            Code::FailedPrecondition
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_decode_falls_back_to_hex_when_engine_omits_b64_envelope() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, OpaqueValue},
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            },
+        };
+        use prost::Message;
+
+        let mut ready = default_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "decode".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: None,
+        });
+        let (client, mut engine, _directory) =
+            crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-legacy".into(),
+            decode_rid: "managed-decode".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 5,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let ids = vec![10u32, 151_655, 20];
+        let manifest = managed::PreparedDecodeInput {
+            version: 1,
+            binding: Some(binding.clone()),
+            unpadded_ids: ids.clone(),
+            padded_ids: vec![10, 1_000_001, 20],
+            image_token_id: 151_655,
+            ..Default::default()
+        };
+        let mut raw_wire = manifest.encode_to_vec();
+        raw_wire.extend_from_slice(&[0xc0, 0x07, 0x09]);
+
+        let _stream = client
+            .generate_sglang_managed(
+                managed_decode_request(),
+                &binding,
+                None,
+                Some(ManagedDecodeInput::new(ids.clone(), raw_wire.clone())),
+            )
+            .await
+            .expect("legacy-plugin decode submission succeeds");
+
+        let frame = engine.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(wire.input_ids, ids);
+
+        let Some(OpaqueValue::Map(custom)) = wire.sampling_params.custom_params else {
+            panic!("expected custom_params map");
+        };
+        let Some((_, OpaqueValue::Map(envelope))) = custom
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("__smg_managed_epd_v1"))
+        else {
+            panic!("expected __smg_managed_epd_v1 map");
+        };
+        let binding_hex = envelope
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("binding"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("binding must be encoded as legacy hex");
+        assert_eq!(binding_hex, hex_encode(&binding.encode_to_vec()));
+        let manifest_hex = envelope
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("manifest"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("manifest must be encoded as legacy hex");
+        assert_eq!(manifest_hex, hex_encode(&raw_wire));
+    }
+
+    #[tokio::test]
+    async fn managed_decode_falls_back_to_hex_when_any_rank_omits_b64_envelope() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, OpaqueValue},
+            mock_engine::connect_to_frontend,
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            },
+            EngineId,
+        };
+        use prost::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let mut ready_b64 = engine_zmq_client::mock_engine::sglang_ready_response();
+        ready_b64.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "decode".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: Some("b64".into()),
+        });
+        let mut ready_legacy = ready_b64.clone();
+        ready_legacy.sglang_managed.as_mut().unwrap().envelope = None;
+
+        let (client, rank0, rank1) = tokio::join!(
+            ZmqEngineClient::connect(
+                &handshake,
+                &input,
+                &output,
+                2,
+                "m".to_string(),
+                crate::eos::EosTokenIds::default(),
+                RuntimeType::Sglang,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_b64),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(1), ready_legacy),
+        );
+        let client = client.unwrap();
+        let mut rank0 = rank0.unwrap();
+        let _rank1 = rank1.unwrap();
+
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-mixed".into(),
+            decode_rid: "managed-decode".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 6,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let ids = vec![10u32, 151_655, 20];
+        let manifest = managed::PreparedDecodeInput {
+            version: 1,
+            binding: Some(binding.clone()),
+            unpadded_ids: ids.clone(),
+            padded_ids: vec![10, 1_000_001, 20],
+            image_token_id: 151_655,
+            ..Default::default()
+        };
+        let raw_wire = manifest.encode_to_vec();
+
+        let mut req = managed_decode_request();
+        // Pin to rank 0 (which declares b64) while rank 1 omits it: hex fallback still applies.
+        req.data_parallel_rank = Some(0);
+        let _stream = client
+            .generate_sglang_managed(
+                req,
+                &binding,
+                None,
+                Some(ManagedDecodeInput::new(ids, raw_wire.clone())),
+            )
+            .await
+            .expect("mixed-rank decode submission succeeds");
+
+        let frame = rank0.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        let Some(OpaqueValue::Map(custom)) = wire.sampling_params.custom_params else {
+            panic!("expected custom_params map");
+        };
+        let Some((_, OpaqueValue::Map(envelope))) = custom
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("__smg_managed_epd_v1"))
+        else {
+            panic!("expected __smg_managed_epd_v1 map");
+        };
+        let binding_hex = envelope
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("binding"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("binding must fall back to legacy hex on mixed ranks");
+        assert_eq!(binding_hex, hex_encode(&binding.encode_to_vec()));
+        let manifest_hex = envelope
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("manifest"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("manifest must fall back to legacy hex on mixed ranks");
+        assert_eq!(manifest_hex, hex_encode(&raw_wire));
+    }
+
+    #[tokio::test]
     async fn managed_prefill_stamps_num_items_assigned_for_images_and_videos() {
         use engine_zmq_client::{
             codec::decode_msgpack,
@@ -2743,6 +3371,8 @@ mod tests {
             version: 1,
             role: "prefill".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: Some("b64".into()),
         });
         let (client, mut engine, _directory) =
             crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
@@ -2837,6 +3467,8 @@ mod tests {
             version: 1,
             role: "prefill".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: Some("b64".into()),
         });
         let (client, rank0, rank1) = tokio::join!(
             ZmqEngineClient::connect(
@@ -2885,6 +3517,109 @@ mod tests {
         let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
         assert_eq!(wire.routed_dp_rank, Some(1));
         assert_eq!(wire.disagg_prefill_dp_rank, Some(1));
+    }
+
+    #[tokio::test]
+    async fn managed_generate_forwards_trace_headers_in_metadata_frame_and_omits_when_empty() {
+        use engine_zmq_client::{
+            codec::decode_msgpack,
+            mock_engine::{connect_to_frontend, sglang_ready_response},
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{RequestMeta, SglangRequestType},
+            },
+            EngineId,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let mut ready = sglang_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "prefill".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: Some("b64".into()),
+        });
+        let (client, engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &handshake,
+                &input,
+                &output,
+                1,
+                "model".to_string(),
+                crate::eos::EosTokenIds::default(),
+                RuntimeType::Sglang,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready),
+        );
+        let client = client.unwrap();
+        let mut engine = engine.unwrap();
+
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-trace".into(),
+            decode_rid: "decode-trace".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 11,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let ext = ManagedExternalEncode::single("http://enc:30000", 1, 0);
+        let headers = BTreeMap::from([
+            (
+                "traceparent".to_string(),
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+            ),
+            ("tracestate".to_string(), "vendor=a".to_string()),
+        ]);
+
+        let mut req = managed_decode_request();
+        req.request_id = "prefill-trace".into();
+        req.tokenized.as_mut().unwrap().original_text = "media prompt".into();
+        let _stream = client
+            .generate_sglang_managed_with_trace(
+                req.clone(),
+                &binding,
+                Some(&ext),
+                None,
+                Some(headers.clone()),
+            )
+            .await
+            .unwrap();
+        let frame = engine.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        assert_eq!(
+            frame.len(),
+            3,
+            "trace headers ride in trailing metadata frame"
+        );
+        let meta: RequestMeta = decode_msgpack(&frame[2]).unwrap();
+        assert_eq!(meta.trace_headers, Some(headers));
+
+        for (rid, trace) in [
+            ("prefill-empty-trace", Some(BTreeMap::new())),
+            ("prefill-no-trace", None),
+        ] {
+            let mut empty_req = req.clone();
+            empty_req.request_id = rid.into();
+            let _stream = client
+                .generate_sglang_managed_with_trace(empty_req, &binding, Some(&ext), None, trace)
+                .await
+                .unwrap();
+            let frame = engine.recv_request().await.unwrap();
+            assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+            assert_eq!(
+                frame.len(),
+                2,
+                "absent or empty trace headers must omit metadata frame"
+            );
+        }
     }
 
     #[test]
@@ -2942,6 +3677,10 @@ mod tests {
             closed.message().contains("client is shutting down"),
             "{closed:?}"
         );
+        assert!(
+            is_own_report(&closed),
+            "a log may show the client's own words"
+        );
         assert_eq!(
             zmq_status(engine_zmq_client::Error::EngineCoreDead).code(),
             Code::Unavailable
@@ -2951,6 +3690,10 @@ mod tests {
             message: "bad frame".to_string(),
         });
         assert_eq!(engine_failure.code(), Code::Internal, "{engine_failure:?}");
+        assert!(
+            !is_own_report(&engine_failure),
+            "its text may quote an output"
+        );
     }
 
     #[test]
@@ -3314,6 +4057,117 @@ mod tests {
                 .strip_prefix("tcp://127.0.0.1:")
                 .unwrap_or_else(|| panic!("a data-plane address on the worker's host: {address}"));
             assert_ne!(bound.parse::<u16>().unwrap(), 0, "{address}");
+        }
+    }
+
+    #[test]
+    fn one_rank_that_may_run_an_older_xgrammar_is_enough() {
+        let rank = |index, version: &str| ConnectedEngine {
+            engine_id: EngineId::from_engine_index(index),
+            ready_response: EngineCoreReadyResponse {
+                vllm_version: version.to_string(),
+                ..default_ready_response()
+            },
+        };
+        let old = |versions: [&str; 2]| {
+            let ranks = [rank(0, versions[0]), rank(1, versions[1])];
+            xgrammar_before_0_2_7(ZmqDialect::Vllm, &ranks)
+        };
+        assert!(old(["0.31.0", "0.30.0"]));
+        assert!(!old(["0.31.0", "0.31.0"]));
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_pins_an_older_xgrammar_is_sent_no_schema_it_would_drop() {
+        use engine_zmq_client::protocol::vllm::structured_outputs::StructuredOutputBackend;
+        use smg_grpc_client::trtllm_proto as trtllm;
+
+        use crate::test_support::connected_pair_declaring;
+
+        let record = r#"{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":"integer"}}"#;
+        let tag = format!(
+            r#"{{"format":{{"type":"tag","begin":"<tool_call>","content":{{"type":"json_schema","json_schema":{record}}},"end":"</tool_call>"}}}}"#
+        );
+        for (runtime, version, refused) in [
+            (RuntimeType::Vllm, "0.30.0", true),
+            (RuntimeType::Vllm, "0.31.0", false),
+            (RuntimeType::Vllm, "0.1.dev1+g4cc0dd4", false),
+            (RuntimeType::Sglang, "sglang-0.5.20", true),
+            (RuntimeType::Sglang, "sglang-0.5.21", false),
+            (RuntimeType::Trtllm, "trtllm-1.3.0", true),
+            (RuntimeType::Trtllm, "1.3.0", true),
+            (RuntimeType::Trtllm, "trtllm-1.4.0rc2", true),
+            (RuntimeType::Trtllm, "trtllm-1.4.0", false),
+        ] {
+            let ready = EngineCoreReadyResponse {
+                vllm_version: version.to_string(),
+                ..default_ready_response()
+            };
+            let (client, _engine, _dir) = connected_pair_declaring(runtime, ready).await;
+            client.set_structured_outputs_support(
+                StructuredOutputsBackendConfig::Pinned(StructuredOutputBackend::Xgrammar).into(),
+            );
+            let outcome = match runtime {
+                RuntimeType::Vllm => {
+                    let request = vllm::GenerateRequest {
+                        request_id: "r".to_string(),
+                        input: Some(vllm::generate_request::Input::Tokenized(
+                            vllm::TokenizedInput {
+                                input_ids: vec![1, 2, 3],
+                                ..Default::default()
+                            },
+                        )),
+                        sampling_params: Some(vllm::SamplingParams {
+                            constraint: Some(vllm::sampling_params::Constraint::StructuralTag(
+                                tag.clone(),
+                            )),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    client.generate_vllm_streams(request).await.err()
+                }
+                RuntimeType::Sglang => {
+                    let request = sglang_proto::GenerateRequest {
+                        request_id: "r".to_string(),
+                        tokenized: Some(sglang_proto::TokenizedInput {
+                            input_ids: vec![1, 2, 3],
+                            ..Default::default()
+                        }),
+                        sampling_params: Some(sglang_proto::SamplingParams {
+                            constraint: Some(
+                                sglang_proto::sampling_params::Constraint::StructuralTag(
+                                    tag.clone(),
+                                ),
+                            ),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    client.generate_sglang_streams(request).await.err()
+                }
+                _ => {
+                    let request = trtllm::GenerateRequest {
+                        request_id: "r".to_string(),
+                        tokenized: Some(trtllm::TokenizedInput {
+                            input_token_ids: vec![1, 2, 3],
+                            ..Default::default()
+                        }),
+                        guided_decoding: Some(trtllm::GuidedDecodingParams {
+                            guide_type: trtllm::guided_decoding_params::GuideType::StructuralTag
+                                as i32,
+                            guide: tag.clone(),
+                        }),
+                        max_tokens: 8,
+                        ..Default::default()
+                    };
+                    client.generate_trtllm_streams(request, None).await.err()
+                }
+            };
+            let named = outcome
+                .as_ref()
+                .map(|status| status.message().contains("enforced from xgrammar 0.2.7"));
+            assert_eq!(named, refused.then_some(true), "{version}: {outcome:?}");
         }
     }
 
@@ -4274,6 +5128,52 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (client, _engines) = connected_ranks(dir.path(), 2).await;
         assert_eq!(client.cache_trace_epochs(), vec!["capture-0", "capture-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_client_names_its_ranks_peer_endpoints_only_where_all_share_an_identity() {
+        let stated = |said: [(u32, Option<&'static str>, Option<&'static str>); 2]| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let ready = said.map(|(rank, endpoint, identity)| EngineCoreReadyResponse {
+                data_parallel_rank: rank,
+                peer_prefix_endpoint: endpoint.map(str::to_string),
+                peer_prefix_identity: identity.map(str::to_string),
+                ..default_ready_response()
+            });
+            let client = tokenspeed_ranks(dir.path(), ready.to_vec()).await;
+            client.peer_prefix()
+        };
+        let shared = |endpoints: [&str; 2]| {
+            let endpoints = endpoints.map(str::to_string).to_vec();
+            Some((endpoints, "aa".to_string()))
+        };
+        let in_order = stated([(0, Some("a:1"), Some("aa")), (1, Some("a:1/1"), Some("aa"))]).await;
+        assert_eq!(in_order, shared(["a:1", "a:1/1"]));
+        let swapped = stated([(1, Some("a:1/1"), Some("aa")), (0, Some("a:1"), Some("aa"))]).await;
+        assert_eq!(swapped, shared(["a:1", "a:1/1"]));
+        let unusable_ranks =
+            stated([(2, Some("a:1"), Some("aa")), (1, Some("a:2"), Some("aa"))]).await;
+        assert_eq!(unusable_ranks, shared(["a:1", "a:2"]), "engine order");
+        assert_eq!(
+            stated([(0, Some("a:1"), Some("aa")), (1, Some("a:2"), Some("bb"))]).await,
+            None
+        );
+        assert_eq!(
+            stated([(0, Some("a:1"), Some("aa")), (1, None, Some("aa"))]).await,
+            None
+        );
+        assert_eq!(
+            stated([(0, Some("a:1"), Some("aa")), (1, Some(""), Some("aa"))]).await,
+            None
+        );
+        assert_eq!(
+            stated([(0, Some("a:1"), None), (1, Some("a:2"), None)]).await,
+            None
+        );
+        assert_eq!(
+            stated([(0, Some("a:1"), Some("")), (1, Some("a:2"), Some(""))]).await,
+            None
+        );
     }
 
     fn vllm_request(
@@ -5499,5 +6399,28 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected_rows
         );
+    }
+
+    #[tokio::test]
+    async fn flush_aborts_delivers_dropped_vllm_stream_abort_before_client_drop() {
+        for iteration in 0..10 {
+            let id = format!("flush-vllm-{iteration}");
+            let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+            let streams = client
+                .generate_vllm_streams(vllm_request(&id, None, false))
+                .await
+                .expect("submit vllm request");
+            let add = next_add(&mut engine).await;
+            assert_eq!(add.request_id, id);
+
+            drop(streams);
+            client.flush_aborts().await;
+            drop(client);
+
+            match tokio::time::timeout(Duration::from_secs(2), engine.recv()).await {
+                Ok(Ok(EngineInbound::Abort(ids))) => assert_eq!(ids, vec![id]),
+                other => panic!("iteration {iteration}: expected Abort, got {other:?}"),
+            }
+        }
     }
 }

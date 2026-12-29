@@ -175,7 +175,7 @@ pub(crate) trait Turn {
         Vec::new()
     }
 
-    /// `None` where another writer moved the row, or where the log left the term ahead of the row's
+    /// `None` where another writer moved the row, or where the turn's lead ended ahead of the row's
     /// event; the routine then asks [`Self::check_term`].
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange>;
 
@@ -183,7 +183,7 @@ pub(crate) trait Turn {
 
     fn connect(&self, id: WorkerId, revision: u64);
 
-    /// Returns `false` where another writer moved the row, or the log left the turn's term ahead of
+    /// Returns `false` where another writer moved the row, or the turn's lead ended ahead of
     /// the status's event.
     fn drain(&self, id: WorkerId, revision: u64) -> bool;
 
@@ -212,7 +212,7 @@ fn asks_events(facts: &WorkerFacts, engine: &Engine) -> bool {
             .is_some_and(|model| engine.needs_for(model, phase_of(facts.role)).events)
 }
 
-const fn phase_of(role: Role) -> Phase {
+pub(super) const fn phase_of(role: Role) -> Phase {
     match role {
         Role::Single => Phase::Single,
         Role::Prefill => Phase::Prefill,

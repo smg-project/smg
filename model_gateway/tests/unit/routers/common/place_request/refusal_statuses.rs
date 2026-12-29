@@ -15,7 +15,7 @@ use crate::{
         common::{
             placement::{
                 select_single, single_failure,
-                tests::{engine_on, http_registry, MODEL},
+                tests::{engine_on, engine_registry, http_registry, MODEL},
                 PlacementFailure, NO_PLAN_BOUND_CODE, UNKNOWN_PROFILE_CODE,
             },
             retry::is_retryable_response,
@@ -51,7 +51,7 @@ fn refused_for_good(answer: &Response, status: StatusCode, code: &str) {
 #[test]
 fn a_single_request_no_binding_takes_is_answered_501_with_no_hint() {
     let registry = http_registry(&["http://h:1"]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     engine_on(
         &policies,
         bound_by(serde_json::json!({"match": {"model": "other"}, "profile": "p"})),

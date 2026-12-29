@@ -17,8 +17,8 @@ use crate::{
         types::{PolicyConfig, RoutingKeyOverrideConfig, RoutingMode},
         RouterConfig,
     },
+    kv_events::index_backend::KvIndex,
     middleware::TenantRequestMeta,
-    policies::kv_index::index_backend::KvIndex,
     routers::{
         common::{
             place_request::{
@@ -552,7 +552,7 @@ async fn an_encode_requests_item_is_placed_by_the_encode_profile_of_the_binding_
 
 fn shadowed_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let sides = |named: bool| {
-        let shadow = r#","shadow":{"prefill":"twin","decode":"twin"}"#;
+        let shadow = r#","compare":{"prefill":"twin","decode":"twin"}"#;
         let shadow = if named { shadow } else { "" };
         let profiles = r#"{"encode":"items","prefill":"first","decode":"later"}"#;
         format!(r#""plan":"epd","profile":{profiles}{shadow}"#)
@@ -1103,6 +1103,7 @@ fn epd_after_prefill_decode_again_does_not_double_count_encoder_overload() {
             language_model_reads_grids: true,
             cache_partition: CachePartitionDemand::default(),
             runtime_pin: None,
+            compiled_reading: false,
         };
         let ledger = AttemptLedger::default();
         let request = RequestAgain {

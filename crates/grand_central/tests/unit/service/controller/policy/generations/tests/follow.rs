@@ -20,6 +20,7 @@ use super::{
 use crate::{
     document::{
         operator::{
+            spec_file::Door,
             test_support::{faulting, standing, stock, with_line, Logged, LEAST_LOAD, RANDOM},
             ApplyOutcome, Format, SpecRejected,
         },
@@ -42,12 +43,17 @@ use crate::{
     },
     stages::registry::StageRegistry,
     store::{Journal, MembershipChange, MemoryStore, Position, WorkerRow, WorkerStatus},
+    tests::logs::{subscribe, ThreadSubscriber},
 };
 
 #[test]
 fn a_standby_runs_its_leaders_generation_under_the_leaders_number() {
     let (led, leader) = generations();
-    assert_eq!(leader.standing_sent(), None, "no document is held yet");
+    assert_eq!(
+        leader.standing_sent(),
+        worker_wire::generation_told(0),
+        "no document is held yet"
+    );
     yaml(&leader, RANDOM).expect("a valid document");
     yaml(&leader, LEAST_LOAD).expect("a changed document");
     let told = sent(&leader);
@@ -325,26 +331,20 @@ fn a_refused_generation_sent_again_is_refused_from_memory() {
     assert_eq!(standing(&store).0, 2);
 }
 
-fn warnings() -> (
-    impl Fn() -> usize,
-    (tracing::Dispatch, tracing::subscriber::DefaultGuard),
-) {
+fn warnings() -> (impl Fn() -> usize, ThreadSubscriber) {
     let lines = Logged::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // With one dispatcher alive, tracing caches a callsite's interest from the
-    // first thread to meet it; with two, each thread asks its own.
-    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let kept = tracing::subscriber::set_default(subscriber);
+    let kept = subscribe(subscriber);
     let said = move || {
         String::from_utf8_lossy(&lines.0.lock())
             .matches("this replica's spec file differs from the spec its leader runs")
             .count()
     };
-    (said, (second, kept))
+    (said, kept)
 }
 
 fn synced(door: &Generations, term: u64) {
@@ -362,6 +362,21 @@ fn following_with(elector: &Elector, leader: &Generations, file: &[u8]) -> Gener
     followed(&door, &sent(leader)).expect("above no generation");
     synced(&door, 9);
     door
+}
+
+#[test]
+fn a_file_that_moves_is_compared_with_the_leaders_spec_once_it_rests() {
+    let (_journal, door, lag) = synced_door();
+    lag.of_one_take();
+    let (said, _kept) = warnings();
+    Door::restless(&door, true);
+    lag.applied(Instant::now());
+    synced(&door, 3);
+    assert_eq!(said(), 0, "its last document may be gone");
+    Door::restless(&door, false);
+    assert_eq!(said(), 1, "at rest, it is the one that differs");
+    Door::restless(&door, false);
+    assert_eq!(said(), 1);
 }
 
 #[test]
@@ -980,7 +995,7 @@ impl Standby {
     }
 
     fn send(&self, entries: &[Entry], bare: bool) -> Result<(), Halt> {
-        let held = self.leader.2.standing_sent().filter(|_| !bare);
+        let held = (!bare).then(|| self.leader.2.standing_sent());
         let number = |told: &proto::GenerationEvent| told.status.as_ref().map(|s| s.generation);
         for entry in entries {
             let mut event = worker_wire::replication(entry);
@@ -1031,7 +1046,7 @@ profiles:
     pick: random
 bindings:
   - profile: default
-    shadow: audit/default
+    compare: audit/default
 ";
     let spec: PolicySpec = serde_yaml::from_str(AUDITED).expect("valid audit fixture");
     let digest = spec.digest().expect("digest").to_string();
@@ -1096,11 +1111,7 @@ bindings:
             proto::ApplyMode::Audit as i32
         );
         assert_eq!(
-            door.standing_sent()
-                .expect("held")
-                .status
-                .expect("status")
-                .mode,
+            door.standing_sent().status.expect("status").mode,
             proto::ApplyMode::Audit as i32
         );
 

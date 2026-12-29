@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use axum::response::Response;
 use futures::future::try_join_all;
 use llm_multimodal::{ImageDetail, MediaContentPart};
-use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_grpc_client::sglang_managed::proto;
 use smg_grpc_client::{
@@ -24,9 +23,11 @@ use smg_grpc_client::{
 use smg_worker::identity::basic::WorkerType;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
+    health::liveness,
     identity::basic::{
         is_tls_policy_current, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard,
     },
+    metrics::writers::Metrics as WorkerMetrics,
     pd::prepared_input,
     worker::EngineDial,
 };
@@ -41,7 +42,7 @@ use super::{
 #[cfg(test)]
 use crate::routers::grpc::context;
 use crate::routers::{
-    common::placement::CountAtSend,
+    common::{attempt_ledger::Charges, placement::CountAtSend},
     error,
     grpc::{
         backend_client::{
@@ -199,7 +200,11 @@ impl EncodeDispatchPlan {
 }
 
 impl PreparedEncodeJob {
-    pub(crate) async fn dispatch(self, count: CountAtSend) -> std::result::Result<(), String> {
+    pub(crate) fn worker(&self) -> &Arc<dyn Worker> {
+        &self.worker
+    }
+
+    pub(crate) async fn dispatch(self, count: CountAtSend) -> Result<(), EncodeDispatchFailure> {
         let _load = WorkerLoadGuard::with_key(Arc::clone(&self.worker), None);
         self.item
             .dispatch(
@@ -237,7 +242,7 @@ impl PreparedEncodeItem {
         target: EncodeTarget,
         bootstrap_room: i64,
         count: CountAtSend,
-    ) -> std::result::Result<(), String> {
+    ) -> Result<(), EncodeDispatchFailure> {
         match &mut self {
             Self::TokenSpeed {
                 item,
@@ -276,16 +281,12 @@ impl PreparedEncodeItem {
                 match target {
                     // Refuse before checkout too, so a revoked worker cannot replace a keyed pool.
                     EncodeTarget::Grpc if !is_tls_policy_current(worker) => {
-                        Err(STALE_POOL_TLS_POLICY.to_string())
+                        Err(STALE_POOL_TLS_POLICY.to_string().into())
                     }
                     EncodeTarget::Grpc => {
-                        send_tokenspeed_encode_rpc(
-                            worker.base_url(),
-                            EngineDial::for_worker(worker)?,
-                            request,
-                            count,
-                        )
-                        .await
+                        let dial = EngineDial::for_worker(worker).map_err(str::to_string)?;
+                        WorkerMetrics::record_worker_request(worker);
+                        send_tokenspeed_encode_rpc(worker.base_url(), dial, request, count).await
                     }
                     EncodeTarget::Zmq { rendezvous } => {
                         send_tokenspeed_encode_frame(worker, &rendezvous, request, count).await
@@ -627,17 +628,18 @@ fn to_prepared_detail(detail: ImageDetail) -> PreparedDetail {
     }
 }
 
+/// Computes a 32-byte BLAKE3 routing digest for a prepared media item and its detail tier.
 fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
-    let mut hasher = Sha256::new();
-    hasher.update(item.modality.to_le_bytes());
-    hasher.update((item.url.len() as u64).to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&item.modality.to_le_bytes());
+    hasher.update(&(item.url.len() as u64).to_le_bytes());
     hasher.update(item.url.as_bytes());
-    hasher.update([match detail {
+    hasher.update(&[match detail {
         None | Some(ImageDetail::Auto) => 0,
         Some(ImageDetail::Low) => 1,
         Some(ImageDetail::High) => 2,
     }]);
-    hasher.finalize().to_vec()
+    hasher.finalize().as_bytes().to_vec()
 }
 
 impl PreparedInputPlan {
@@ -663,7 +665,7 @@ impl PreparedInputPlan {
         let p = prefill
             .prepared_input()
             .ok_or_else(|| tonic::Status::unavailable("missing P capability"))?;
-        decode
+        let d = decode
             .prepared_input()
             .ok_or_else(|| tonic::Status::unavailable("missing D capability"))?;
         let mut seen_urls = HashSet::with_capacity(assignments.len());
@@ -724,6 +726,13 @@ impl PreparedInputPlan {
                     }
                 }
             });
+        let layout_contract = if p.supports_layout(prepared_input::LAYOUT_COMPACT)
+            && d.supports_layout(prepared_input::LAYOUT_COMPACT)
+        {
+            prepared_input::LAYOUT_COMPACT
+        } else {
+            prepared_input::LAYOUT
+        };
         let parts: Vec<PreparedInputPart> = PreparedAttempt {
             prefill_rid: &prefill_rid,
             decode_rid: &decode_rid,
@@ -734,7 +743,7 @@ impl PreparedInputPlan {
             prefill_host: &p.bootstrap_host,
             encoder_receive_endpoints,
         }
-        .lay_on(generation, media)
+        .lay_on_with_layout(generation, media, layout_contract)
         .into_iter()
         .map(|part| {
             // The wire module names the encoder of a part by its place in the list it got.
@@ -780,8 +789,15 @@ impl PreparedInputPart {
         self,
         timeout: Duration,
         count: CountAtSend,
+        charges: &Charges,
     ) -> Result<(), EncodeDispatchFailure> {
-        send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count).await
+        let result =
+            send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count, charges)
+                .await;
+        if result.is_ok() {
+            liveness::on_sibling_contact(&self.worker);
+        }
+        result
     }
 }
 
@@ -797,19 +813,33 @@ impl PreparedInputJob {
         self.deadline
     }
 
+    /// Distinct encode workers that actually received parts in this prepared job.
+    pub(crate) fn encoders(&self) -> Arc<[Arc<dyn Worker>]> {
+        let mut encoders: Vec<Arc<dyn Worker>> = Vec::new();
+        for part in &self.parts {
+            if !encoders.iter().any(|seen| Arc::ptr_eq(seen, &part.worker)) {
+                encoders.push(Arc::clone(&part.worker));
+            }
+        }
+        encoders.into()
+    }
+
+    /// Dispatch every prepared encode part concurrently, sharing `charges` so one request charges
+    /// each encode worker at most one circuit-breaker failure.
     pub(crate) async fn dispatch(
         mut self,
         count: CountAtSend,
+        charges: Charges,
     ) -> Result<(), EncodeDispatchFailure> {
         let timeout = self.timeout;
         if self.parts.len() == 1 {
             if let Some(part) = self.parts.pop() {
-                return part.dispatch(timeout, count).await;
+                return part.dispatch(timeout, count, &charges).await;
             }
         }
         let counts = count.legs(self.parts.len());
         let sends = self.parts.into_iter().zip(counts);
-        try_join_all(sends.map(|(part, count)| part.dispatch(timeout, count)))
+        try_join_all(sends.map(|(part, count)| part.dispatch(timeout, count, &charges)))
             .await
             .map(|_| ())
     }

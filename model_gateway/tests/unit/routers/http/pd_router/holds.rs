@@ -360,7 +360,7 @@ pub(super) fn smallest_first_pair_spec() -> &'static str {
         "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
         "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-            "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+            "scheduler":{"retry_after_s":{"min":1,"max":5},
                 "queues":[{"size":10,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#
 }
@@ -376,7 +376,7 @@ pub(super) fn fit_pair_spec(order: &str) -> String {
             "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"gate":{{"load_limits":{{"decode":[{rules}]}},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":1,"max":5}},
+                "scheduler":{{"retry_after_s":{{"min":1,"max":5}},
                     "queues":[{{"size":10,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"{order}"}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}}]}}"#
     )
@@ -388,7 +388,7 @@ fn sent_uncached_pair_spec(role: &str) -> String {
             "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin","sent_report_delay_ms":600000}}}},
             "admissions":{{"gate":{{"load_limits":{{"{role}":[{{"limit":60,"metrics":[{{"name":"sent.uncached_tokens"}}]}}]}},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":1,"max":5}},
+                "scheduler":{{"retry_after_s":{{"min":1,"max":5}},
                     "queues":[{{"size":4,"timeout_ms":60000}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}}]}}"#
     )
@@ -907,7 +907,7 @@ async fn standalone_http_count_tokens_smallest_first_orders_mixed_hinted_and_unh
         "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
         "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-            "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+            "scheduler":{"retry_after_s":{"min":1,"max":5},
                 "queues":[{"size":10,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
         "bindings":[
             {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
@@ -1036,7 +1036,7 @@ async fn standalone_http_count_tokens_charges_warmed_pair_prefill_sent_tokens_li
         "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
         "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
-            "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+            "scheduler":{"retry_after_s":{"min":1,"max":5},
                 "queues":[{"size":4,"timeout_ms":60000}]}}},
         "bindings":[
             {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},

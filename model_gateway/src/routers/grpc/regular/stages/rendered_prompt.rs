@@ -28,11 +28,12 @@ pub(crate) async fn prepare_rendered_prompt(
     ctx: &mut RequestContext,
     tokenizer: &Arc<dyn Tokenizer>,
     text: &mut String,
-    prompt_encoding: PromptEncoding,
+    mut prompt_encoding: PromptEncoding,
     media: Option<MediaContext>,
     wire_pools: &'static [RoutingPool],
     stage: &'static str,
 ) -> Result<RenderedPrompt, Response> {
+    ctx.state.replay_turn = prompt_encoding.take_replay();
     let encoding =
         match utils::encode_prompt_blocking(tokenizer.clone(), text, prompt_encoding).await {
             Ok(encoding) => encoding,
@@ -163,20 +164,19 @@ pub(crate) async fn prepare_rendered_prompt(
                 }
                 Err(e) => {
                     let response = multimodal::processing_failed_response(&e);
+                    // The text may name the media's URL, signature included.
+                    debug!(function = stage, error = %format!("{e:#}"), "Multimodal failure text");
+                    let code = error::extract_error_code_from_response(&response);
                     // The request's own media fault is the client's to fix: one WARN, the answer
                     // marked reported; every other failure keeps ERROR and stays unmarked.
                     if multimodal::is_request_media_fault(&e) {
-                        warn!(
-                            function = stage,
-                            error = %format!("{e:#}"),
-                            "Multimodal processing failed"
-                        );
+                        warn!(function = stage, code, "Multimodal processing failed");
                         return Err(utils::reported(response));
                     }
+                    let error = multimodal::loggable_failure(&e);
                     error!(
                         function = stage,
-                        error = %format!("{e:#}"),
-                        "Multimodal processing failed"
+                        code, error, "Multimodal processing failed"
                     );
                     return Err(response);
                 }

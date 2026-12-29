@@ -55,7 +55,7 @@ pub struct TrtllmModelInfo {
     /// when the launcher cannot tell).
     pub guided_decoding_backend: String,
     /// `older` for an xgrammar that predates the `optional`, `plus`, `star` and `token` nodes and
-    /// refuses a tag carrying one; empty otherwise.
+    /// refuses a tag carrying one, `xgrammar-0.2.7` from that release on; empty otherwise.
     pub structural_tag_vocabulary: String,
     pub max_running_requests: i32,
     pub kv_events_endpoint: String,
@@ -170,6 +170,7 @@ impl TrtllmServicerServer {
                 // Images cross as the caller's bytes; the engine decodes them.
                 processes_media: false,
                 reports_cache_hits: false,
+                serves_realtime: false,
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;
@@ -188,7 +189,11 @@ impl TrtllmServicerServer {
             })
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
-        );
+        )
+        .add_service(crate::realtime::unsupported_server(
+            "trtllm",
+            "TensorRT-LLM",
+        ));
         let connect_state = Arc::clone(&state);
         let server = servicer::Server::start(
             "smg-trtllm-servicer",

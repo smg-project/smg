@@ -577,6 +577,7 @@ impl Leader {
             rate_limit_copies: false,
             deltas: None,
             rate_limit_fallbacks: false,
+            snapshot_generation: false,
             copying: None,
             source: self.replication(),
             standby: STANDBY.to_owned(),
@@ -1610,7 +1611,7 @@ fn a_stream_sends_a_generation_with_the_document_its_door_holds() {
     let sent = batch(feed.look(leader.at));
     assert_eq!(cases(&sent), ["term", "generation", "generation"]);
     assert_eq!(generation(&sent.events[1]), worker_wire::generation_told(1));
-    assert_eq!(Some(generation(&sent.events[2])), documents.standing_sent());
+    assert_eq!(generation(&sent.events[2]), documents.standing_sent());
     let sent = batch(leader.feed(START, RING).look(leader.at));
     assert_eq!(generation(&sent.events[2]), worker_wire::generation_told(2));
 }
@@ -1625,10 +1626,14 @@ fn a_snapshots_first_part_states_the_generation_that_stands_at_its_send() {
     let lost = past_the_head(&leader);
     let mut feed = leader.feed(lost, RING);
     feed.source = feed.source.telling(Arc::clone(&documents));
+    feed.snapshot_generation = true;
     assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
     let rows = batch(feed.look(leader.at));
     let part = rows.snapshot.as_ref().expect("the rows' part");
-    assert_eq!((part.part, part.generation.as_ref()), (0, None));
+    assert_eq!(
+        (part.part, part.generation.as_deref()),
+        (0, Some(&worker_wire::generation_told(0)))
+    );
     documents
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
@@ -1637,7 +1642,7 @@ fn a_snapshots_first_part_states_the_generation_that_stands_at_its_send() {
     assert_eq!((part.part, part.generation.as_ref()), (1, None));
     let next = batch(feed.look(leader.at));
     assert_eq!(cases(&next), ["generation"]);
-    assert_eq!(Some(generation(&next.events[0])), documents.standing_sent());
+    assert_eq!(generation(&next.events[0]), documents.standing_sent());
 
     let mut feed = leader.feed(past_the_head(&leader), RING);
     feed.source = feed.source.telling(Arc::clone(&documents));
@@ -1645,10 +1650,7 @@ fn a_snapshots_first_part_states_the_generation_that_stands_at_its_send() {
     let rows = batch(feed.look(leader.at));
     let part = rows.snapshot.as_ref().expect("the rows' part");
     assert_eq!(part.part, 0);
-    assert_eq!(
-        part.generation.as_deref(),
-        documents.standing_sent().as_ref()
-    );
+    assert_eq!(part.generation.as_deref(), Some(&documents.standing_sent()));
 }
 
 fn first_copy(leader: &Leader, objects: &Objects<Members>) -> (Position, Vec<WorkerRow>) {
@@ -1921,4 +1923,44 @@ fn a_take_the_log_rejects_admits_no_feed_and_syncs_no_standby() {
     assert!(!lag.unsynced_at(again));
     lag.tell(Some((&of(refused), 2)));
     assert!(lag.unsynced_at(again), "the rejected take");
+}
+
+#[test]
+fn a_snapshot_without_a_held_document_still_states_the_leaders_generation_number() {
+    use crate::service::controller::decision_slots::tests::preset;
+
+    for rate_limit_copies in [false, true] {
+        for applied in [0_u64, 1] {
+            for negotiated in [false, true] {
+                let leader = Leader::leading();
+                if applied != 0 {
+                    leader
+                        .store
+                        .apply(preset("random", applied))
+                        .expect("above the unbound start");
+                }
+                let documents = door(&leader);
+                let source = leader.replication().telling(documents);
+                let lost = past_the_head(&leader);
+                let mut feed = if rate_limit_copies {
+                    rate_limits::follows_from(&source, &leader, lost, true)
+                } else {
+                    let mut feed = leader.feed(lost, RING);
+                    feed.source = source;
+                    feed
+                };
+                feed.snapshot_generation = negotiated;
+                assert!(batch(feed.look(leader.at)).resync_required);
+                let first = batch(feed.look(leader.at));
+                let part = first.snapshot.as_ref().expect("part zero");
+                assert_eq!(part.part, 0);
+                let expected = negotiated.then(|| worker_wire::generation_told(applied));
+                assert_eq!(
+                    part.generation.as_deref(),
+                    expected.as_ref(),
+                    "copies={rate_limit_copies}, applied={applied}, negotiated={negotiated}"
+                );
+            }
+        }
+    }
 }

@@ -138,7 +138,7 @@ Every word here is one the crate's own pages use.
 | index | A model's prefix index, set under `index` by a model pattern: its `kind` is `tree`, the default, or `hash`. The design says tree index and hash index. | Under `source: index`, the index of cache events alone. |
 | column | In the cache stages, an entry for every worker a decision may choose: what that worker holds of the request's prefix. Rows cover only the holders, or a sample. | |
 | spill rule | The limits `spill.abs` and `spill.rel` of `prefix-affinity`: the stage favors the deepest holders that are within them. The pages also say spill gate. | |
-| KV pressure gate | A profile's limits on the spread and the peak of reported active KV occupancy, set by `kv-pressure`; `prefix-affinity` and `warmup-slice` read the gate. | |
+| KV pressure gate | A profile's limits on a worker's reported active KV occupancy, its own and above the coldest worker's, set by `kv-pressure`; `prefix-affinity` and `warmup-slice` read the gate. | |
 | warming worker | A young worker, or one with a thin cache, to which `warmup-slice` gives a share of the misses. | |
 | hash ring | A ring on which each key has an owner, then the ring's next members; `consistent-hash` favors the owner, then its successors. | |
 | `bounded_load` | The block of `consistent-hash` that sets a load bound, by `factor` and `abs_margin`; a key's owner over the bound can be passed over. | |
@@ -162,13 +162,13 @@ Every word here is one the crate's own pages use.
 
 ## Trying a change safely
 
-[A shadow profile](policy-spec.md#a-shadow-profile), [A canary profile](policy-spec.md#a-canary-profile) and [An audit](guarantees.md#an-audit) have the rules.
+[A compare profile](policy-spec.md#a-compare-profile), [A canary profile](policy-spec.md#a-canary-profile) and [An audit](guarantees.md#an-audit) have the rules.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| shadow | A second profile that decides next to the live one; its decision is only counted. | |
+| compare profile | A second profile that decides next to the live one; its decision is only counted. The design pages and the engine call it a shadow. | |
 | canary | A second profile that decides a share of a binding's requests; its decision serves the request. | |
-| audit | An apply in the mode `AUDIT`: the new spec serves no request, and its profiles run as shadows next to the running spec's bindings. | |
+| audit | An apply in the mode `AUDIT`: the new spec serves no request, and its profiles run as compare profiles next to the running spec's bindings. | |
 | digest | A `sha256:` digest of a spec's parsed content; an apply can name the current digest as a guard, in `expected_digest`. | |
 
 ## Holding requests
@@ -188,9 +188,8 @@ Every word here is one the crate's own pages use.
 | `reopen_at_percent` | The percent of a worker's ceiling at which an overloaded worker has capacity again; 90 by default. | |
 | ticket | A held request's place in the queue. | |
 | turn | The moment a held request may go on to its profile. | A step of a `round-robin` rotation, and a suffix that `strip_lineage` takes off a key. |
-| `count-only` | The mode of a scheduler or of a rate limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |
-| `enforce` | The mode in which a scheduler also holds, and a rate limit also refuses. | The apply mode `ENFORCE`. |
-| `would-hold` | A count under `count-only`: a request of a held band that the load limits would hold. | |
+| `count-only` | The mode of a rate limit that judges and counts, and refuses nothing; no log line comes at a request. | |
+| `enforce` | The mode in which a rate limit also refuses. | The apply mode `ENFORCE`. |
 | `share` | The part of each worker's ceiling and of a rate limit's budget that one host may use. | The `share` of `warmup-slice`, its part of the cache misses, and a canary's share of a binding's requests. |
 
 ## Rate limits

@@ -6,6 +6,8 @@ use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use ndarray::Array2;
 
 use super::qwen_vl_base::pixel_norm;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use crate::pixel_convert::VerifiedBf16Affine;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
@@ -40,6 +42,7 @@ struct Params {
     patch: usize,
     merge: usize,
     temporal: usize,
+    pad_before_resize: bool,
     factor: usize,
     min_pixels: usize,
     max_pixels: usize,
@@ -194,6 +197,7 @@ impl Params {
             patch,
             merge,
             temporal,
+            pad_before_resize: false,
             factor,
             min_pixels,
             max_pixels,
@@ -263,6 +267,19 @@ impl Params {
         patches / (self.merge * self.merge)
     }
 
+    fn video_budget_frames(self, frames: usize) -> Result<usize, TransformError> {
+        if frames == 0 {
+            return Err(TransformError::EmptyBatch);
+        }
+        if self.pad_before_resize {
+            frames
+                .checked_next_multiple_of(self.temporal)
+                .ok_or_else(|| overflow_error("GLM frame count"))
+        } else {
+            Ok(frames)
+        }
+    }
+
     fn geometry(
         self,
         frames: usize,
@@ -274,8 +291,9 @@ impl Params {
         }
         let align =
             |value: usize| product(&[value.div_ceil(self.factor), self.factor], "GLM alignment");
-        let aligned_frames = (round_half_to_even(frames as f64 / self.temporal as f64) as usize
-            * self.temporal)
+        let aligned_frames = (round_half_to_even(frames as f64 / self.temporal as f64) as usize)
+            .checked_mul(self.temporal)
+            .ok_or_else(|| overflow_error("GLM frame alignment"))?
             .max(self.temporal);
         let volume = |n: usize, h: usize, w: usize| {
             (n as u128)
@@ -775,8 +793,11 @@ fn wire_len(elements: &[usize], element_size: usize) -> Result<usize, TransformE
         .ok_or_else(|| shape("GLM image batch size overflow"))
 }
 
-/// The merged blocks go to the pool in bands by the rule [`EncoderInput::into_bytes_as`] splits its
-/// patch rows by: at least 32 patches a band.
+/// Measured wire crossover: 512 px stays serial, 640 px and up split at grain 32.
+pub(in crate::vision) const WIRE_PATCHES_SPLIT_MIN_BYTES: usize = 4 << 20;
+/// Fine grain above the byte gate so >= 256 patches fill all 8 threads without a two-task valley.
+pub(in crate::vision) const WIRE_PATCHES_GRAIN: usize = 32;
+
 fn write_image_wire(
     rgb: &[u8],
     geometry: Geometry,
@@ -785,7 +806,12 @@ fn write_image_wire(
     band: &mut [u8],
 ) -> Result<(), TransformError> {
     let (grid_h, grid_w) = params.patch_grid(geometry);
-    let tasks = execution::task_count(band.len(), grid_h * grid_w, 32);
+    let tasks = execution::task_count_above(
+        WIRE_PATCHES_SPLIT_MIN_BYTES,
+        band.len(),
+        grid_h * grid_w,
+        WIRE_PATCHES_GRAIN,
+    );
     write_image_wire_in_bands(rgb, geometry, params, writer, band, tasks)
 }
 
@@ -797,6 +823,15 @@ fn write_image_wire_in_bands(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    if params.patch == 14 && params.temporal == 2 {
+        if let Some(affine) = writer.bf16_affine_params() {
+            if try_write_image_wire_bf16_fused(rgb, geometry, params, writer, band, tasks, affine)?
+            {
+                return Ok(());
+            }
+        }
+    }
     if writer.uses_bf16_affine_twin(params.patch, params.temporal, band.len()) {
         write_image_wire_in_bands_twin14(rgb, geometry, params, writer, band, tasks)
     } else if splits_short_rows(params.patch) {
@@ -804,6 +839,216 @@ fn write_image_wire_in_bands(
     } else {
         write_image_wire_in_bands_of::<false, _>(rgb, geometry, params, writer, band, tasks)
     }
+}
+
+fn checked_wire_band(
+    rgb: &[u8],
+    geometry: Geometry,
+    params: Params,
+    element_size: usize,
+    band_len: usize,
+) -> Result<(usize, usize, usize, usize), TransformError> {
+    let (content_h, content_w) = geometry.content;
+    validate_rgb(content_w, content_h, rgb.len())?;
+    let (grid_h, grid_w) = params.patch_grid(geometry);
+    let (block_rows, block_cols) = (grid_h / params.merge, grid_w / params.merge);
+    let blocks = product(&[block_rows, block_cols], "GLM merged block count")?;
+    let block_bytes = product(
+        &[params.merge, params.merge, params.features(), element_size],
+        "GLM merged block bytes",
+    )?;
+    if product(&[blocks, block_bytes], "GLM image wire bytes")? != band_len {
+        return Err(shape(format!(
+            "GLM image wire band holds {band_len} bytes, {blocks} merged blocks of {block_bytes} needed"
+        )));
+    }
+    Ok((block_rows, block_cols, blocks, block_bytes))
+}
+
+fn block_band_size(blocks: usize, tasks: usize) -> usize {
+    blocks.div_ceil(tasks).max(1)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+fn try_write_image_wire_bf16_fused(
+    rgb: &[u8],
+    geometry: Geometry,
+    params: Params,
+    writer: &WireWriter,
+    band: &mut [u8],
+    tasks: usize,
+    affine: VerifiedBf16Affine,
+) -> Result<bool, TransformError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::pixel_convert::avx2::write_bf16_affine_patch_grid;
+
+    const PATCH: usize = 14;
+    const TEMPORAL: usize = 2;
+
+    if params.patch != PATCH || params.temporal != TEMPORAL {
+        return Ok(false);
+    }
+    let (block_rows, block_cols, blocks, block_bytes) =
+        checked_wire_band(rgb, geometry, params, writer.element_size(), band.len())?;
+    let (content_h, content_w) = geometry.content;
+    let merged_patch = params.merge * PATCH;
+    let full_br = (content_h / merged_patch).min(block_rows);
+    let full_bc = (content_w / merged_patch).min(block_cols);
+    if full_br == 0 || full_bc == 0 {
+        return Ok(false);
+    }
+    let twin = writer.uses_bf16_affine_twin(PATCH, TEMPORAL, band.len());
+    let all_wrote = AtomicBool::new(true);
+    #[cfg(test)]
+    let stats = tests::current_wire_band_stats();
+
+    let call_fused = |src: &[u8], cols: usize, start: usize, dst: &mut [u8]| {
+        let wrote = if twin {
+            write_bf16_affine_patch_grid::<PATCH, TEMPORAL, true>(
+                src,
+                content_w,
+                params.merge,
+                cols,
+                start,
+                dst,
+                affine,
+            )
+        } else {
+            write_bf16_affine_patch_grid::<PATCH, TEMPORAL, false>(
+                src,
+                content_w,
+                params.merge,
+                cols,
+                start,
+                dst,
+                affine,
+            )
+        };
+        if wrote {
+            #[cfg(test)]
+            if let Some(stats) = stats {
+                stats.record_fused(dst.len() / block_bytes);
+            }
+        } else {
+            all_wrote.store(false, Ordering::Relaxed);
+        }
+    };
+
+    let write_edge = |first_block: usize, dst: &mut [u8], scratch: &mut [u8; 3 * PATCH * PATCH]| {
+        #[cfg(test)]
+        if let Some(stats) = stats {
+            stats.record_edge(dst.len() / block_bytes);
+        }
+        if twin {
+            write_wire_blocks::<true, _>(
+                rgb,
+                geometry.content,
+                params,
+                &TwinBf16(writer),
+                (block_cols, first_block),
+                dst,
+                block_bytes,
+                scratch,
+            );
+        } else {
+            write_wire_blocks::<true, _>(
+                rgb,
+                geometry.content,
+                params,
+                writer,
+                (block_cols, first_block),
+                dst,
+                block_bytes,
+                scratch,
+            );
+        }
+    };
+
+    if full_bc == block_cols && full_br == block_rows {
+        if tasks <= 1 {
+            #[cfg(test)]
+            if let Some(stats) = stats {
+                stats.record_task(blocks);
+            }
+            call_fused(rgb, block_cols, 0, band);
+        } else {
+            let band_blocks = block_band_size(blocks, tasks);
+            execution::scope(|spawner| {
+                let call_fused = &call_fused;
+                for (index, sub) in band.chunks_mut(band_blocks * block_bytes).enumerate() {
+                    #[cfg(test)]
+                    if let Some(stats) = stats {
+                        stats.record_task(sub.len() / block_bytes);
+                    }
+                    spawner.spawn(move |_| call_fused(rgb, block_cols, index * band_blocks, sub));
+                }
+            });
+        }
+        return Ok(all_wrote.load(Ordering::Relaxed));
+    }
+
+    let write_block_range = |start_block: usize, mut rem_blocks: usize, mut slice: &mut [u8]| {
+        let mut scratch = [0u8; 3 * PATCH * PATCH];
+        let mut br = start_block / block_cols;
+        let mut c0 = start_block % block_cols;
+        let mut block = start_block;
+        while rem_blocks > 0 {
+            if br >= full_br {
+                write_edge(block, slice, &mut scratch);
+                break;
+            }
+            let seg_blocks = (block_cols - c0).min(rem_blocks);
+            let c1 = c0 + seg_blocks;
+            let (seg, rest) = slice.split_at_mut(seg_blocks * block_bytes);
+            slice = rest;
+            let fused_end = c1.min(full_bc);
+            if c0 < fused_end {
+                let rgb_row = &rgb[br * merged_patch * content_w * 3..];
+                call_fused(
+                    rgb_row,
+                    full_bc,
+                    c0,
+                    &mut seg[..(fused_end - c0) * block_bytes],
+                );
+            }
+            if fused_end < c1 {
+                let edge_c0 = c0.max(full_bc);
+                write_edge(
+                    br * block_cols + edge_c0,
+                    &mut seg[(edge_c0 - c0) * block_bytes..],
+                    &mut scratch,
+                );
+            }
+            block += seg_blocks;
+            rem_blocks -= seg_blocks;
+            br += 1;
+            c0 = 0;
+        }
+    };
+
+    if tasks <= 1 {
+        #[cfg(test)]
+        if let Some(stats) = stats {
+            stats.record_task(blocks);
+        }
+        write_block_range(0, blocks, band);
+    } else {
+        let band_blocks = block_band_size(blocks, tasks);
+        execution::scope(|spawner| {
+            let write_block_range = &write_block_range;
+            for (index, sub) in band.chunks_mut(band_blocks * block_bytes).enumerate() {
+                let start = index * band_blocks;
+                let count = (blocks - start).min(band_blocks);
+                #[cfg(test)]
+                if let Some(stats) = stats {
+                    stats.record_task(count);
+                }
+                spawner.spawn(move |_| write_block_range(start, count, sub));
+            }
+        });
+    }
+    Ok(all_wrote.load(Ordering::Relaxed))
 }
 
 #[inline(never)]
@@ -890,7 +1135,12 @@ fn write_image_wire_f16(
     band: &mut [u8],
 ) -> Result<(), TransformError> {
     let (grid_h, grid_w) = params.patch_grid(geometry);
-    let tasks = execution::task_count(band.len(), grid_h * grid_w, 32);
+    let tasks = execution::task_count_above(
+        WIRE_PATCHES_SPLIT_MIN_BYTES,
+        band.len(),
+        grid_h * grid_w,
+        WIRE_PATCHES_GRAIN,
+    );
     if splits_short_rows(params.patch) {
         write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &formula, band, tasks)
     } else {
@@ -965,24 +1215,8 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool, W: RunWriter>(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
-    let (grid_h, grid_w) = params.patch_grid(geometry);
-    let (block_rows, block_cols) = (grid_h / params.merge, grid_w / params.merge);
-    let blocks = product(&[block_rows, block_cols], "GLM merged block count")?;
-    let block_bytes = product(
-        &[
-            params.merge,
-            params.merge,
-            params.features(),
-            writer.element_size(),
-        ],
-        "GLM merged block bytes",
-    )?;
-    if product(&[blocks, block_bytes], "GLM image wire bytes")? != band.len() {
-        return Err(shape(format!(
-            "GLM image wire band holds {} bytes, {blocks} merged blocks of {block_bytes} needed",
-            band.len()
-        )));
-    }
+    let (_block_rows, block_cols, blocks, block_bytes) =
+        checked_wire_band(rgb, geometry, params, writer.element_size(), band.len())?;
     let scratch_len = 3 * params.patch * params.patch;
     let scratch = || {
         let mut planes = Vec::new();
@@ -1004,11 +1238,17 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool, W: RunWriter>(
             planes,
         );
     };
+    #[cfg(test)]
+    let stats = tests::current_wire_band_stats();
     if tasks <= 1 {
+        #[cfg(test)]
+        if let Some(stats) = stats {
+            stats.record_task(blocks);
+        }
         write_blocks(0, band, &mut scratch()?);
         return Ok(());
     }
-    let band_blocks = blocks.div_ceil(tasks).max(1);
+    let band_blocks = block_band_size(blocks, tasks);
     let mut scratches = (0..blocks.div_ceil(band_blocks))
         .map(|_| scratch())
         .collect::<Result<Vec<_>, _>>()?;
@@ -1016,6 +1256,10 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool, W: RunWriter>(
         let write_blocks = &write_blocks;
         let bands = band.chunks_mut(band_blocks * block_bytes);
         for (index, (band, planes)) in bands.zip(&mut scratches).enumerate() {
+            #[cfg(test)]
+            if let Some(stats) = stats {
+                stats.record_task(band.len() / block_bytes);
+            }
             spawner.spawn(move |_| write_blocks(index * band_blocks, band, planes));
         }
     });
@@ -1122,7 +1366,8 @@ fn preprocess_video_frames<F: RgbSource>(
         .ok_or(TransformError::EmptyBatch)?
         .dimensions();
     let mut values = Vec::new();
-    let patches = encode::<true, _>(frames, frames.len(), params, pixels, &mut values)?;
+    let budget_frames = params.video_budget_frames(frames.len())?;
+    let patches = encode::<true, _>(frames, budget_frames, params, pixels, &mut values)?;
     let fps = clip.sample_fps;
     if !fps.is_finite() || fps <= 0.0 {
         return Err(shape(format!("GLM video fps must be positive, got {fps}")));
@@ -1298,6 +1543,36 @@ impl Glm53FlashProcessor {
             pixels,
             f16_formula,
         })
+    }
+
+    /// Size the video canvas for the frame count padded to a temporal multiple, as GLM-5.4
+    /// (`glm_loop`) repeats an odd trailing frame before resizing. Ignored for image processors.
+    #[must_use]
+    pub fn with_pad_before_resize(mut self, pad: bool) -> Self {
+        self.params.pad_before_resize = pad && self.modality == Modality::Video;
+        self
+    }
+
+    fn video_num_tokens(
+        &self,
+        width: u32,
+        height: u32,
+        frames: usize,
+    ) -> Result<usize, TransformError> {
+        let params = self.params_for(Modality::Video)?;
+        let budget = params.video_budget_frames(frames)?;
+        let geometry = params.input_geometry(
+            self.pixels.do_resize,
+            budget,
+            true,
+            height as usize,
+            width as usize,
+        )?;
+        let (grid_h, grid_w) = params.patch_grid(geometry);
+        let grid_t = frames.div_ceil(params.temporal);
+        let count = product(&[grid_t, grid_h, grid_w], "GLM patch count")?;
+        product(&[count, params.features()], "GLM patch output size")?;
+        Ok(params.tokens(count))
     }
 
     fn image_geometry(
@@ -1504,6 +1779,15 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         let (params, geometry) = self.image_geometry(width, height)?;
         let (grid_h, grid_w) = params.patch_grid(geometry);
         Ok(params.tokens(grid_h * grid_w))
+    }
+
+    fn calculate_video_num_tokens(
+        &self,
+        width: u32,
+        height: u32,
+        frames: usize,
+    ) -> Option<Result<usize, TransformError>> {
+        (self.modality == Modality::Video).then(|| self.video_num_tokens(width, height, frames))
     }
 
     fn model_name(&self) -> &'static str {
@@ -1932,6 +2216,8 @@ mod tests {
             } else {
                 (0, whole)
             };
+            let bf16_fused = kernels && patch == 14;
+            let split_wires = if bf16_fused { 2 } else { 3 };
             let before = split_counts();
             execution::on_caller(|| {
                 assert_the_one_pass_wire_is_the_written_bytes(&processor, &[&image], &label);
@@ -1939,7 +2225,7 @@ mod tests {
             let after = split_counts();
             assert_eq!(
                 (after.short - before.short, after.whole - before.whole),
-                (3 * expected.0, 3 * expected.1),
+                (split_wires * expected.0, split_wires * expected.1),
                 "{label}: (short, whole) splits through preprocess_wire"
             );
             let (params, geometry) = processor.image_geometry(width, height).unwrap();
@@ -1959,12 +2245,13 @@ mod tests {
                 write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut one_task, 1)
                     .unwrap();
                 let after = split_counts();
+                let fused_band = bf16_fused && dtype == EncoderDtype::BFloat16;
                 assert_eq!(
                     (after.short - before.short, after.whole - before.whole),
-                    expected,
+                    if fused_band { (0, 0) } else { expected },
                     "{label} {dtype}: (short, whole) splits of the band writer"
                 );
-                if kernels && (8..16).contains(&patch) {
+                if kernels && !fused_band && (8..16).contains(&patch) {
                     // At patch 14 the 140x84 content leaves only the bottom-right sub-patch's final
                     // row with fewer than 48 bytes (2 steps).
                     let expected_steps = if patch == 14 {
@@ -2993,6 +3280,535 @@ mod tests {
         }
     }
 
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    pub(super) struct WireBandStats {
+        fused_calls: AtomicUsize,
+        fused_blocks: AtomicUsize,
+        edge_blocks: AtomicUsize,
+        tasks: AtomicUsize,
+        max_task_blocks: AtomicUsize,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct WireBandSnapshot {
+        fused_calls: usize,
+        fused_blocks: usize,
+        edge_blocks: usize,
+        tasks: usize,
+        max_task_blocks: usize,
+    }
+
+    impl WireBandStats {
+        const fn new() -> Self {
+            Self {
+                fused_calls: AtomicUsize::new(0),
+                fused_blocks: AtomicUsize::new(0),
+                edge_blocks: AtomicUsize::new(0),
+                tasks: AtomicUsize::new(0),
+                max_task_blocks: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset(&self) {
+            self.fused_calls.store(0, Ordering::Relaxed);
+            self.fused_blocks.store(0, Ordering::Relaxed);
+            self.edge_blocks.store(0, Ordering::Relaxed);
+            self.tasks.store(0, Ordering::Relaxed);
+            self.max_task_blocks.store(0, Ordering::Relaxed);
+        }
+
+        fn snapshot(&self) -> WireBandSnapshot {
+            WireBandSnapshot {
+                fused_calls: self.fused_calls.load(Ordering::Relaxed),
+                fused_blocks: self.fused_blocks.load(Ordering::Relaxed),
+                edge_blocks: self.edge_blocks.load(Ordering::Relaxed),
+                tasks: self.tasks.load(Ordering::Relaxed),
+                max_task_blocks: self.max_task_blocks.load(Ordering::Relaxed),
+            }
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        pub(super) fn record_fused(&self, blocks: usize) {
+            self.fused_calls.fetch_add(1, Ordering::Relaxed);
+            self.fused_blocks.fetch_add(blocks, Ordering::Relaxed);
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        pub(super) fn record_edge(&self, blocks: usize) {
+            self.edge_blocks.fetch_add(blocks, Ordering::Relaxed);
+        }
+
+        pub(super) fn record_task(&self, blocks: usize) {
+            self.tasks.fetch_add(1, Ordering::Relaxed);
+            self.max_task_blocks.fetch_max(blocks, Ordering::Relaxed);
+        }
+    }
+
+    thread_local! {
+        static WIRE_BAND_STATS_SINK: Cell<Option<&'static WireBandStats>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn current_wire_band_stats() -> Option<&'static WireBandStats> {
+        WIRE_BAND_STATS_SINK.with(Cell::get)
+    }
+
+    fn with_wire_band_stats<R>(
+        sink: &'static WireBandStats,
+        work: impl FnOnce() -> R,
+    ) -> (WireBandSnapshot, R) {
+        struct Reset(Option<&'static WireBandStats>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                WIRE_BAND_STATS_SINK.with(|cell| cell.set(self.0));
+            }
+        }
+        sink.reset();
+        let _reset = Reset(WIRE_BAND_STATS_SINK.with(|cell| cell.replace(Some(sink))));
+        let out = work();
+        (sink.snapshot(), out)
+    }
+
+    #[test]
+    fn glm53_bf16_fused_band_writer_matches_reference_counts_bands_and_falls_back() {
+        use crate::{
+            buffer_pool::BufferPool,
+            pixel_convert::{patch_grid_probe, twin14_probe},
+        };
+
+        let can_dispatch = {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+            {
+                false
+            }
+        };
+
+        let proc = Glm53FlashProcessor::new();
+        let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
+        static WORKER_STATS: WireBandStats = WireBandStats::new();
+
+        // Both sides of the 16 MiB twin bound: exact 1 call at tasks=1, exact worker calls at tasks=4.
+        for (w, h, tasks, expect_calls) in [
+            (112u32, 112u32, 1usize, usize::from(can_dispatch)),
+            (112, 112, 4, if can_dispatch { 4 } else { 0 }),
+            (1344, 1036, 1, usize::from(can_dispatch)),
+            (1568, 896, 1, usize::from(can_dispatch)),
+            (1568, 896, 4, if can_dispatch { 4 } else { 0 }),
+        ] {
+            let image = crate::test_support::lcg_rgb_image(w, h, w * 13 + h);
+            let (params, geometry) = proc.image_geometry(w, h).unwrap();
+            let (grid_h, grid_w) = params.patch_grid(geometry);
+            let len = grid_h * grid_w * params.features() * writer.element_size();
+            let rgb = image.as_rgb8().unwrap().as_raw();
+            let mut want = vec![0x5Au8; len];
+            write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &writer, &mut want, 1)
+                .unwrap();
+            let (calls, got) = if tasks == 1 {
+                execution::on_caller(|| {
+                    let before = patch_grid_probe::count();
+                    let mut got = vec![0xA5u8; len];
+                    write_image_wire_in_bands(rgb, geometry, params, &writer, &mut got, tasks)
+                        .unwrap();
+                    (patch_grid_probe::count() - before, got)
+                })
+            } else {
+                let (snap, got) = with_wire_band_stats(&WORKER_STATS, || {
+                    let mut got = vec![0xA5u8; len];
+                    write_image_wire_in_bands(rgb, geometry, params, &writer, &mut got, tasks)
+                        .unwrap();
+                    got
+                });
+                (snap.fused_calls, got)
+            };
+            assert_eq!(got, want, "GLM aligned {w}x{h} tasks={tasks}");
+            assert_eq!(calls, expect_calls, "GLM call count {w}x{h} tasks={tasks}");
+        }
+
+        // Padded 225x197 at tasks=4: block-split into 4 tasks of 18 blocks, 56 fused and 16 edge.
+        {
+            let image = crate::test_support::lcg_rgb_image(225, 197, 31);
+            let (params, geometry) = proc.image_geometry(225, 197).unwrap();
+            let (grid_h, grid_w) = params.patch_grid(geometry);
+            let len = grid_h * grid_w * params.features() * writer.element_size();
+            let rgb = image.as_rgb8().unwrap().as_raw();
+            let mut want = vec![0x5Au8; len];
+            write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &writer, &mut want, 1)
+                .unwrap();
+            let (snap, got) = with_wire_band_stats(&WORKER_STATS, || {
+                let mut got = vec![0xA5u8; len];
+                write_image_wire_in_bands(rgb, geometry, params, &writer, &mut got, 4).unwrap();
+                got
+            });
+            assert_eq!(got, want, "GLM padded 225x197 tasks=4");
+            assert_eq!(snap.tasks, 4, "GLM padded 225x197 tasks=4 task count");
+            assert_eq!(
+                snap.max_task_blocks, 18,
+                "GLM padded 225x197 tasks=4 max task blocks"
+            );
+            assert_eq!(
+                snap.fused_blocks,
+                if can_dispatch { 7 * 8 } else { 0 },
+                "GLM padded 225x197 tasks=4 fused blocks"
+            );
+            assert_eq!(
+                snap.edge_blocks,
+                if can_dispatch { 72 - 7 * 8 } else { 0 },
+                "GLM padded 225x197 tasks=4 edge blocks"
+            );
+        }
+
+        // Short RGB slice: 112x112 matches default min_pixels (content 112x112 = 37,632 B) so
+        // the intact slice succeeds and removing one byte exercises the boundary on both roads.
+        {
+            let image = crate::test_support::lcg_rgb_image(112, 112, 37);
+            let (params, geometry) = proc.image_geometry(112, 112).unwrap();
+            assert_eq!(geometry.content, (112, 112));
+            let rgb = image.as_rgb8().unwrap().as_raw();
+            let short_rgb = &rgb[..rgb.len() - 1];
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+                let w = WireWriter::new(&proc.pixels.norm, dtype).unwrap();
+                let len = canvas_elements(params, geometry).unwrap() * w.element_size();
+                for tasks in [1usize, 4usize] {
+                    let mut out = vec![0xA5u8; len];
+                    write_image_wire_in_bands(rgb, geometry, params, &w, &mut out, tasks)
+                        .expect("intact 112x112 RGB must succeed");
+                    let err =
+                        write_image_wire_in_bands(short_rgb, geometry, params, &w, &mut out, tasks)
+                            .expect_err("one-byte-short RGB must fail");
+                    assert!(
+                        matches!(err, TransformError::InvalidShape { .. }),
+                        "short RGB {dtype:?} tasks={tasks}: expected InvalidShape, got {err:?}"
+                    );
+                }
+            }
+        }
+
+        // Dirty-pool reuse >= SMALLEST across aligned, padded <=16 MiB, and padded >16 MiB
+        // (right+bottom 1920x1080, bottom-only 1568x897, right-only 1569x896).
+        let big_cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":true,"max_image_tokens":16000,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1}"#,
+        )
+        .unwrap();
+        let big_proc = Glm53FlashProcessor::from_config_for(&big_cfg, Modality::Image).unwrap();
+        static DIRTY_POOL: BufferPool = BufferPool::new();
+        for (label, p, w, h, seed, expect_row_calls, over_twin_bound) in [
+            ("aligned", &proc, 224u32, 224u32, 23u32, 1usize, false),
+            ("padded", &proc, 225, 197, 29, 197 / 28, false),
+            (
+                "padded_over16m_both",
+                &big_proc,
+                1920,
+                1080,
+                59,
+                1080 / 28,
+                true,
+            ),
+            (
+                "padded_over16m_bottom",
+                &proc,
+                1568,
+                897,
+                61,
+                897 / 28,
+                true,
+            ),
+            ("padded_over16m_right", &proc, 1569, 896, 67, 896 / 28, true),
+        ] {
+            let img = crate::test_support::lcg_rgb_image(w, h, seed);
+            let want = p
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert!(
+                want.len() >= buffer_pool::SMALLEST,
+                "GLM {label} wire {} must meet SMALLEST",
+                want.len()
+            );
+            assert_eq!(
+                want.len() > WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
+                over_twin_bound,
+                "GLM {label} wire {} bound mismatch",
+                want.len()
+            );
+            let (seeded_ptr, calls, twin_calls, got) = buffer_pool::with_pool(&DIRTY_POOL, || {
+                let mut seeded = buffer_pool::take(want.len());
+                seeded.fill(0xA5);
+                let seeded_ptr = seeded.as_ptr();
+                buffer_pool::recycle(seeded);
+                let (calls, twin_calls, out) = execution::on_caller(|| {
+                    let before = patch_grid_probe::count();
+                    let before_twin = twin14_probe::count();
+                    let out = p
+                        .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                        .unwrap()
+                        .unwrap()
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::BFloat16)
+                        .unwrap();
+                    (
+                        patch_grid_probe::count() - before,
+                        twin14_probe::count() - before_twin,
+                        out,
+                    )
+                });
+                (seeded_ptr, calls, twin_calls, out)
+            });
+            assert_eq!(
+                got.as_ptr(),
+                seeded_ptr,
+                "GLM {label} {w}x{h} must reuse the seeded dirty pool buffer"
+            );
+            assert_eq!(got, want, "GLM dirty-pool {label} {w}x{h} mismatch");
+            assert_eq!(
+                calls,
+                if can_dispatch { expect_row_calls } else { 0 },
+                "GLM {label} {w}x{h} band call count"
+            );
+            if over_twin_bound {
+                assert_eq!(twin_calls, 0, "GLM {label} >16 MiB must stay off twin14");
+            }
+        }
+
+        // Merge sizes other than 2 (merge_size=1 and merge_size=3, aligned and padded).
+        for (label, merge, do_resize, w, h, seed, expect_calls) in [
+            ("merge1_14x14", 1usize, false, 14u32, 14u32, 71u32, 1usize),
+            ("merge1_56x28", 1, false, 56, 28, 73, 1),
+            ("merge1_45x31", 1, true, 45, 31, 79, 31 / 14),
+            ("merge3_42x42", 3, false, 42, 42, 83, 1),
+            ("merge3_84x42", 3, false, 84, 42, 89, 1),
+            ("merge3_45x43", 3, true, 45, 43, 97, 43 / 42),
+        ] {
+            let cfg = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":{do_resize},"patch_size":14,"merge_size":{merge},"temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}}"#
+            ))
+            .unwrap();
+            let p = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+            let img = crate::test_support::lcg_rgb_image(w, h, seed);
+            let want = p
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            let (calls, got) = execution::on_caller(|| {
+                let before = patch_grid_probe::count();
+                let out = p
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                (patch_grid_probe::count() - before, out)
+            });
+            assert_eq!(got, want, "GLM {label} {w}x{h} bytes mismatch");
+            assert_eq!(
+                calls,
+                if can_dispatch { expect_calls } else { 0 },
+                "GLM {label} {w}x{h} call count"
+            );
+        }
+
+        // Fallbacks: other wires, temporal != 2, patch != 14, ThreeOp norm -> 0 fused band calls.
+        let small = crate::test_support::lcg_rgb_image(56, 56, 41);
+        for dtype in [EncoderDtype::Float32, EncoderDtype::Float16] {
+            let want = proc
+                .preprocess(&[&small])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            let (calls, got) = execution::on_caller(|| {
+                let before = patch_grid_probe::count();
+                let out = proc
+                    .preprocess_wire(&[&small], dtype)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(dtype)
+                    .unwrap();
+                (patch_grid_probe::count() - before, out)
+            });
+            assert_eq!(calls, 0, "GLM {dtype:?} must fall back");
+            assert_eq!(got, want, "GLM {dtype:?} bytes mismatch");
+        }
+        assert!(
+            proc.preprocess_wire(&[&small], EncoderDtype::Uint8)
+                .is_none(),
+            "GLM Uint8 preprocess_wire must return None"
+        );
+        for (label, json) in [
+            (
+                "temporal_1",
+                r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":1,"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}"#,
+            ),
+            (
+                "patch_12",
+                r#"{"do_resize":false,"patch_size":12,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}"#,
+            ),
+            (
+                "three_op",
+                r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304,"image_mean":[0.025,0.025,0.025],"image_std":[0.885,0.885,0.885]}"#,
+            ),
+        ] {
+            let cfg = PreProcessorConfig::from_json(json).unwrap();
+            let p = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+            let img = crate::test_support::lcg_rgb_image(48, 48, 53);
+            let img = if label == "patch_12" {
+                img
+            } else {
+                small.clone()
+            };
+            let want = p
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            let (calls, got) = execution::on_caller(|| {
+                let before = patch_grid_probe::count();
+                let out = p
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                (patch_grid_probe::count() - before, out)
+            });
+            assert_eq!(calls, 0, "GLM {label} must fall back");
+            assert_eq!(got, want, "GLM {label} bytes mismatch");
+        }
+    }
+
+    #[test]
+    fn glm53_bf16_fused_padded_split_matches_old_road_tasks_and_block_counts() {
+        let can_dispatch = {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+            {
+                false
+            }
+        };
+        let cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":true,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_image_tokens":1,"max_image_tokens":16000}"#,
+        )
+        .unwrap();
+        let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+        let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
+        static SPLIT_STATS: WireBandStats = WireBandStats::new();
+
+        let cases: &[(u32, u32, usize, usize, usize)] = &[
+            (330, 250, 1, 1, 108),
+            (330, 250, 2, 2, 54),
+            (330, 250, 3, 3, 36),
+            (330, 250, 5, 5, 22),
+            (330, 250, 8, 8, 14),
+            (400, 300, 1, 1, 165),
+            (400, 300, 2, 2, 83),
+            (400, 300, 3, 3, 55),
+            (400, 300, 5, 5, 33),
+            (400, 300, 8, 8, 21),
+            (640, 480, 8, 8, 52),
+            (1280, 720, 8, 8, 150),
+            (1920, 1080, 8, 8, 337),
+            (336, 252, 8, 8, 14),
+            (420, 308, 8, 8, 21),
+            (1990, 10, 1, 1, 72),
+            (1990, 10, 2, 2, 36),
+            (1990, 10, 3, 3, 24),
+            (1990, 10, 5, 5, 15),
+            (1990, 10, 8, 8, 9),
+            (10, 1990, 1, 1, 72),
+            (10, 1990, 2, 2, 36),
+            (10, 1990, 3, 3, 24),
+            (10, 1990, 5, 5, 15),
+            (10, 1990, 8, 8, 9),
+            (28, 28, 1, 1, 1),
+            (28, 28, 2, 1, 1),
+            (28, 28, 3, 1, 1),
+            (28, 28, 5, 1, 1),
+            (28, 28, 8, 1, 1),
+            (2016, 2016, 8, 8, 648),
+        ];
+
+        for &(w, h, tasks, expected_tasks, expected_max_blocks) in cases {
+            let image = crate::test_support::lcg_rgb_image(w, h, w.wrapping_mul(31) ^ h);
+            let (params, geometry) = proc.image_geometry(w, h).unwrap();
+            assert_eq!(geometry.content, (h as usize, w as usize), "{w}x{h}");
+            let (grid_h, grid_w) = params.patch_grid(geometry);
+            let (block_rows, block_cols) = (grid_h / params.merge, grid_w / params.merge);
+            let blocks = block_rows * block_cols;
+            let merged_patch = params.merge * params.patch;
+            let full_br = (geometry.content.0 / merged_patch).min(block_rows);
+            let full_bc = (geometry.content.1 / merged_patch).min(block_cols);
+            let has_full = full_br > 0 && full_bc > 0;
+            let full_blocks = full_br * full_bc;
+            let len = grid_h * grid_w * params.features() * writer.element_size();
+            let rgb = image.as_rgb8().unwrap().as_raw();
+            let (old_stats, want) = with_wire_band_stats(&SPLIT_STATS, || {
+                let mut out = vec![0x5Au8; len];
+                write_image_wire_in_bands_of::<true, _>(
+                    rgb, geometry, params, &writer, &mut out, tasks,
+                )
+                .unwrap();
+                out
+            });
+            let (got_stats, got) = with_wire_band_stats(&SPLIT_STATS, || {
+                let mut out = vec![0xA5u8; len];
+                write_image_wire_in_bands(rgb, geometry, params, &writer, &mut out, tasks).unwrap();
+                out
+            });
+            assert_eq!(got, want, "GLM split bytes {w}x{h} tasks={tasks}");
+            assert_eq!(
+                old_stats.tasks, expected_tasks,
+                "old road tasks {w}x{h} tasks={tasks}"
+            );
+            assert_eq!(
+                old_stats.max_task_blocks, expected_max_blocks,
+                "old road max task blocks {w}x{h} tasks={tasks}"
+            );
+            assert_eq!(
+                got_stats.tasks, expected_tasks,
+                "GLM task count {w}x{h} tasks={tasks}"
+            );
+            assert_eq!(
+                got_stats.max_task_blocks, expected_max_blocks,
+                "GLM largest task {w}x{h} tasks={tasks}"
+            );
+            let expect_fused = if can_dispatch && has_full {
+                full_blocks
+            } else {
+                0
+            };
+            let expect_edge = if can_dispatch && has_full && full_blocks < blocks {
+                blocks - full_blocks
+            } else {
+                0
+            };
+            assert_eq!(
+                got_stats.fused_blocks, expect_fused,
+                "GLM fused blocks {w}x{h} tasks={tasks}"
+            );
+            assert_eq!(
+                got_stats.edge_blocks, expect_edge,
+                "GLM edge blocks {w}x{h} tasks={tasks}"
+            );
+        }
+    }
+
     #[test]
     fn patch14_temporal2_bf16_twin_wire_bound_to_block_and_per_image_batch() {
         use crate::pixel_convert::twin14_probe;
@@ -3467,5 +4283,186 @@ mod tests {
         }
         assert_eq!(checked_rgb_len(usize::MAX, 1), None);
         assert!(validate_rgb(usize::MAX, 1, 0).is_err());
+    }
+
+    #[test]
+    fn pad_before_resize_aligns_odd_frame_video_canvas_budget() {
+        let cfg =
+            PreProcessorConfig::from_json(r#"{"do_resize":true,"max_video_tokens":36}"#).unwrap();
+        let default_proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Video).unwrap();
+        let padded_proc = default_proc.clone().with_pad_before_resize(true);
+        let clip = VideoClipOptions::sampled_at(2.0);
+
+        let five: Vec<DynamicImage> = (0..5)
+            .map(|k| crate::test_support::lcg_rgb_image(224, 224, 10 + k))
+            .collect();
+        let mut six = five.clone();
+        six.push(five[4].clone());
+
+        let unpadded = default_proc.preprocess_video(&five, &clip).unwrap();
+        let padded = padded_proc.preprocess_video(&five, &clip).unwrap();
+        let explicit_six = default_proc.preprocess_video(&six, &clip).unwrap();
+
+        let grid = |out: &PreprocessedEncoderInputs| match out.model_specific.get("video_grid_thw")
+        {
+            Some(ModelSpecificValue::IntTensor { data, shape }) => (data.clone(), shape.clone()),
+            other => panic!("expected video_grid_thw IntTensor, got {other:?}"),
+        };
+        assert_eq!(
+            padded.feature_token_counts,
+            explicit_six.feature_token_counts
+        );
+        assert_eq!(grid(&padded), grid(&explicit_six));
+        assert_eq!(
+            padded.encoder_input.write_as(EncoderDtype::Uint8),
+            explicit_six.encoder_input.write_as(EncoderDtype::Uint8)
+        );
+        assert!(
+            padded.feature_token_counts[0] < unpadded.feature_token_counts[0],
+            "expected padded 5-frame budget ({}) < unpadded ({})",
+            padded.feature_token_counts[0],
+            unpadded.feature_token_counts[0]
+        );
+
+        let three_small: Vec<DynamicImage> = (0..3)
+            .map(|k| crate::test_support::lcg_rgb_image(10, 10, 30 + k))
+            .collect();
+        let mut four_small = three_small.clone();
+        four_small.push(three_small[2].clone());
+        let unpadded_small = default_proc.preprocess_video(&three_small, &clip).unwrap();
+        let padded_small = padded_proc.preprocess_video(&three_small, &clip).unwrap();
+        let explicit_four = default_proc.preprocess_video(&four_small, &clip).unwrap();
+        assert_eq!(
+            padded_small.feature_token_counts,
+            explicit_four.feature_token_counts
+        );
+        assert_eq!(padded_small.feature_token_counts, vec![18]);
+        assert_eq!(unpadded_small.feature_token_counts, vec![32]);
+
+        let img_proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image)
+            .unwrap()
+            .with_pad_before_resize(true);
+        assert!(!img_proc.params.pad_before_resize);
+    }
+
+    #[test]
+    fn calculate_video_num_tokens_matches_encoder_and_enforces_limits() {
+        let img_proc =
+            Glm53FlashProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Image)
+                .unwrap();
+        assert!(img_proc.calculate_video_num_tokens(224, 224, 2).is_none());
+
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let default_vid =
+            Glm53FlashProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+                .unwrap();
+        let padded_vid = default_vid.clone().with_pad_before_resize(true);
+
+        for (w, h, n) in [(448u32, 336u32, 5usize), (448, 336, 6), (10, 10, 3)] {
+            let frames: Vec<DynamicImage> = (0..n)
+                .map(|_| crate::test_support::create_test_image(w, h, Rgb([4, 5, 6])))
+                .collect();
+            for proc in [&default_vid, &padded_vid] {
+                let out = proc.preprocess_video(&frames, &clip).unwrap();
+                assert_eq!(
+                    proc.calculate_video_num_tokens(w, h, n).unwrap().unwrap(),
+                    out.feature_token_counts[0],
+                    "{w}x{h} n={n} pad={}",
+                    proc.params.pad_before_resize
+                );
+            }
+        }
+        assert_eq!(
+            padded_vid
+                .calculate_video_num_tokens(1920, 1080, 120)
+                .unwrap()
+                .unwrap(),
+            161_460
+        );
+
+        for (json_cfg, w, h, n, expected) in [
+            (
+                r#"{"do_resize":true,"max_video_tokens":36}"#,
+                224u32,
+                224u32,
+                5usize,
+                None,
+            ),
+            (
+                r#"{"do_resize":true,"patch_expand_factor":2,"temporal_patch_size":3}"#,
+                252,
+                252,
+                5,
+                Some(200),
+            ),
+            (r#"{"do_resize":false}"#, 56, 56, 3, None),
+        ] {
+            let cfg = PreProcessorConfig::from_json(json_cfg).unwrap();
+            let frames: Vec<DynamicImage> = (0..n)
+                .map(|_| crate::test_support::create_test_image(w, h, Rgb([7, 8, 9])))
+                .collect();
+            for pad in [false, true] {
+                let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Video)
+                    .unwrap()
+                    .with_pad_before_resize(pad);
+                let out = proc.preprocess_video(&frames, &clip).unwrap();
+                let est = proc.calculate_video_num_tokens(w, h, n).unwrap().unwrap();
+                assert_eq!(est, out.feature_token_counts[0], "{json_cfg} pad={pad}");
+                if let Some(expected) = expected {
+                    assert_eq!(est, expected, "{json_cfg} pad={pad}");
+                }
+            }
+        }
+        assert_eq!(
+            default_vid
+                .calculate_video_num_tokens(252, 252, 5)
+                .unwrap()
+                .unwrap(),
+            243
+        );
+
+        let no_resize = Glm53FlashProcessor::from_config_for(
+            &PreProcessorConfig::from_json(r#"{"do_resize":false}"#).unwrap(),
+            Modality::Video,
+        )
+        .unwrap();
+        assert!(matches!(
+            no_resize.calculate_video_num_tokens(50, 50, 2),
+            Some(Err(TransformError::ShapeError(_)))
+        ));
+
+        for (w, h) in [(7000u32, 7000u32), (8000, 8000), (8192, 8192)] {
+            let err = padded_vid
+                .calculate_video_num_tokens(w, h, 2)
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("536870912"), "{w}x{h}: {err}");
+        }
+        assert!(padded_vid
+            .calculate_video_num_tokens(4000, 3000, 2)
+            .unwrap()
+            .is_ok());
+
+        for proc in [&default_vid, &padded_vid] {
+            assert!(matches!(
+                proc.calculate_video_num_tokens(224, 224, 0),
+                Some(Err(TransformError::EmptyBatch))
+            ));
+            for (w, h, n) in [
+                (0u32, 224u32, 2usize),
+                (224, 0, 2),
+                (224, 224, usize::MAX / 2),
+                (224, 224, usize::MAX),
+            ] {
+                assert!(
+                    matches!(
+                        proc.calculate_video_num_tokens(w, h, n),
+                        Some(Err(TransformError::ShapeError(_)))
+                    ),
+                    "{w}x{h} n={n}"
+                );
+            }
+        }
     }
 }

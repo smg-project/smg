@@ -36,8 +36,24 @@ fn two_sides_that_name_two_values_of_one_place_are_refused() {
         );
     assert_eq!(
         value,
-        r#"["tree",180,67108864,120] and ["tree",180,67108864,60]"#
+        r#"["tree",null,67108864,120] and ["tree",null,67108864,60]"#
     );
+
+    let lasting = |ttl| {
+        let mut side = cache_aware(0.3, 64, 1.5, 120, 67_108_864);
+        if let PolicySettings::CacheAware { cache_ttl_secs, .. } = &mut side {
+            *cache_ttl_secs = ttl;
+        }
+        side
+    };
+    let agreeing = RoutingSettings {
+        mode: ModeSettings::PrefillDecode {
+            prefill_policy: Some(lasting(Some(86_400))),
+            decode_policy: Some(lasting(None)),
+        },
+        ..config(PolicySettings::RoundRobin)
+    };
+    assert!(agreeing.policy_document().is_ok(), "both mean 24 hours");
 
     let sized = |blocks: usize| {
         let mut side = cache_aware(0.3, 64, 1.5, 120, 67_108_864);

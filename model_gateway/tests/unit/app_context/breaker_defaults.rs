@@ -52,9 +52,7 @@ async fn a_stock_gateway_matches_a_stock_controller_and_a_breaker_override_misma
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let check = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));

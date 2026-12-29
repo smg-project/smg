@@ -11,6 +11,15 @@ use super::{Admitted, Bookings, Part, Standing, SHARDS};
 
 thread_local! {
     static LOOKUPS: Cell<u32> = const { Cell::new(0) };
+    static PREEMPTION_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn visited_for_preemption() {
+    PREEMPTION_VISITS.with(|count| count.set(count.get() + 1));
+}
+
+pub(crate) fn preemption_visits() -> usize {
+    PREEMPTION_VISITS.with(Cell::get)
 }
 
 pub(super) fn looked_up() {
@@ -173,7 +182,6 @@ fn a_validated_spec_leaves_its_booking_table_unallocated() {
     let admission: Admission = serde_json::from_value(json!({
         "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -231,7 +239,6 @@ fn a_kept_pair_offer_leaves_when_both_distinct_sides_end_and_stays_on_duplicate_
             "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [
                 { "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true },

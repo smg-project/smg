@@ -44,6 +44,7 @@ On this page:
 - [A host's first steps](#a-hosts-first-steps)
 - [The wire types and the proto](#the-wire-types-and-the-proto)
 - [The ports a host implements](#the-ports-a-host-implements)
+- [The transport hook of a gRPC channel](#the-transport-hook-of-a-grpc-channel)
 - [Versioning](#versioning)
 - [Where things are](#where-things-are)
 - [How this page stays true](#how-this-page-stays-true)
@@ -335,6 +336,76 @@ task opens the worker's place in the sink, and `model_left` when a model's
 last events subscription is gone. A subscription for the pushed load records
 alone (`SubscriptionKind::Loads`) calls none of the three.
 
+## The transport hook of a gRPC channel
+
+`EngineDial::with_transport_hook` hands a gRPC channel (`Channel` of
+`smg-grpc-client`) a function that hears when the connection its clones share
+ends or a dial fails, and when a reply confirms the connection. The channel
+calls the hook on the thread that saw the change, inside the poll that saw it,
+and holds locks meanwhile:
+
+| Change | Where the hook runs | What is locked |
+|---|---|---|
+| `Connected`: a call other than a health check, `GetLoads`, `Generate`, `SubscribeKvEvents` or a realtime session ends in OK after a whole message. At most once for a connection, and not for one that was shared when a failed dial was told. | The poll that reads the reply's trailers. | The report lock (`Shared::notify_lock` in `channel.rs`). |
+| `Failed`: the shared connection ends. | The connection's own task. | The report lock. |
+| `Failed`: a dial fails, or its connection has ended by the time it is shared. | The poll of the call that dials. | The report lock and the dial lock (`Shared::dial`). The first dial of `connect_channel_with` holds the report lock alone. |
+
+**The rule.** The hook runs under the report lock, usually on a worker of the
+runtime, and every other report on the channel blocks a thread until it returns.
+So it may do only one of these, once, and must then return:
+
+- `store` to a `std::sync::atomic` type;
+- `try_send` the `TransportState` itself on a tokio `mpsc` channel;
+- `notify_one` on a tokio `Notify`.
+
+At the other end only a tokio task may wait, with its own waker. The list is
+closed, because anything else can run host code in the hook, for example a
+`Drop`. A host's `WorkerReadinessObserver` must keep to the list too: the
+worker's own hook can run it.
+
+**Everything else is forbidden.** It can wait for a worker or a lock that the
+hook itself holds up, and if it panics, the call that reported panics with it.
+Examples that hung, not a complete list:
+
+- waiting for a call, a task or a timer, also in `block_in_place`;
+- polling a call once;
+- taking a lock that is held over a call, on any channel;
+- a `send` on a full channel, or on a tokio `watch` that is borrowed.
+
+**The pattern.** The hook only calls `notify_one`, and a task asks the peer:
+
+```rust
+use std::{sync::Arc, time::Duration};
+
+use smg_worker::worker::EngineDial;
+use tokio::{sync::Notify, time};
+
+fn dial(changed: Arc<Notify>) -> EngineDial {
+    EngineDial::default().with_transport_hook(Some(Arc::new(move |_| changed.notify_one())))
+}
+
+/// `answers` makes a call on the channel, such as a health check.
+async fn react(changed: Arc<Notify>, answers: impl AsyncFn() -> bool) {
+    loop {
+        changed.notified().await;
+        let mut pause = Duration::from_millis(100);
+        while time::timeout(Duration::from_secs(5), answers()).await != Ok(true) {
+            // The peer does not answer.
+            time::sleep(pause).await;
+            pause = (2 * pause).min(Duration::from_secs(10));
+        }
+        // The peer answers.
+    }
+}
+```
+
+The task asks for itself because a state can be out of date when the hook hears
+it. `answers` holds a clone of the channel, and that keeps the connection open
+after the host has dropped its own. So spawn `react`, keep its `JoinHandle`, and
+`abort` it to let the connection close.
+
+A hook type that runs outside the lock is planned.
+
 ## The constrained decoding labels
 
 A gateway that shapes a request's grammar itself reads three labels of a
@@ -344,9 +415,9 @@ worker's spec wins over the report.
 
 | Label | Values | A worker without it |
 |---|---|---|
-| `constrained_decoding` | `requested`, `always` | Reads as `requested`: a grammar only when the request asks for one. Another value fails the registration. |
+| `constrained_decoding` | `requested`, `always` | Reads as `requested`: a grammar only when the request asks for one, by a forced call, a JSON answer or a strict tool a chat request lets the model call. Another value fails the registration. |
 | `constrained_decoding_start` | `first_token`, `after_reasoning` | Names no start. Another value reads the same. |
-| `structural_tag_vocabulary` | `older` | Takes the current vocabulary. |
+| `structural_tag_vocabulary` | `older`, `xgrammar-0.2.7` | Takes the current vocabulary, but a `requested` worker gets no grammar for a strict tool under `auto`: only `xgrammar-0.2.7` says that the engine compiles one, and servicers report it for that release and every later one. Another value reads the same, a later release's name such as `xgrammar-0.2.9` included, so setting one turns that grammar off. |
 
 `constrained_decoding_start` says where the engine starts a grammar on a
 prompt that leaves the model inside its thought. A forced tool call or a JSON
@@ -428,6 +499,7 @@ is always there.
 | `load` | `runtime` | A worker's requests in flight, the load monitor, the snapshots it publishes, the fleet's capacity and the merge of scraped metrics. |
 | `pd` | | The prepared-input capability a worker reports and its pair rule, and what a worker's runtime and labels state of its end of the encode handoff. With `runtime`: what a prefill or decode worker says of its side of a pair, and the rules over workers that carry the capability. |
 | `periodic_task` | `runtime` | A task on a thread of its own. |
+| `realtime` | | The native gRPC Realtime capability descriptor, protocol version, transport kind and label encoding. |
 | `registry` | `runtime` | The registry and its events. |
 | `runtime` | `runtime` | A worker's shared runtime state: what a replacement at the same address inherits. |
 | `test_support` | `runtime`, `test-util` | What a test builds its workers with. |
@@ -443,5 +515,8 @@ is always there.
   differ.
 - No test holds the ports table. A change that adds or removes a port edits
   its row by hand.
+- No test compares the transport hook section with the channel. A change to when
+  or where `crates/grpc_client/src/channel.rs` or its `channel/connection.rs`
+  calls the hook, or to the locks that are held then, edits the section by hand.
 
 When either fails, change this page in the same pull request.

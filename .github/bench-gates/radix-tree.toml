@@ -1,4 +1,4 @@
-# Regression gate for `cargo bench -p smg --bench radix_tree_benchmark`, run by
+# Regression gate for `cargo bench -p smg-gateway-benches --bench radix_tree_benchmark`, run by
 # .github/workflows/benchmark-radix-tree.yml on pull requests through scripts/bench_gate.py.
 #
 # The gate runs the single-threaded ids of the `benchmark_summary` group the push-to-main job
@@ -70,7 +70,7 @@ filter = "^benchmark_summary/(indexer|string|token)_(match|insert|store)_"
 # pull request has them (bench_gate.py build --sources-from), so a row added here cannot move the
 # gated rows through the binary's inlining (symphony.toml records the case). A new row goes to a
 # bench target of its own.
-sources = ["model_gateway/benches/radix_tree_benchmark.rs"]
+sources = ["model_gateway/benches/radix_tree_benchmark.rs", "model_gateway/benches/Cargo.toml"]
 
 [[gate]]
 pattern = "^benchmark_summary/"

@@ -14,7 +14,7 @@ fn a_shadow_beside_a_request_match_decides_behind_the_requests_its_canary_leaves
           "short":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long",
-           "shadow":"other","canary":{"profile":"next","percent":50}},
+           "compare":"other","canary":{"profile":"next","percent":50}},
           {"match":{"model":"*"},"profile":"short"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let engine = hosted(engine_of(&document));
@@ -70,7 +70,7 @@ fn a_canary_draws_a_session_by_its_key_where_another_binding_names_a_shadow() {
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
            "sessions":"sticky",
            "canary":{"profile":"next","percent":50}},
-          {"match":{"model":"*"},"profile":"turns","shadow":"twin"}]}"#;
+          {"match":{"model":"*"},"profile":"turns","compare":"twin"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let engine = keyed_by_binding(&document, StageRegistry::builtin());
     let members = PublishedList::new(pool(4));
@@ -132,7 +132,7 @@ fn a_request_beside_a_shadowed_binding_is_named_its_holders_by_its_own_word() {
     document.bindings.push(aware);
     document.bindings[1].profile = Some("plain".into());
     for binding in &mut document.bindings {
-        binding.shadow = Some(ShadowSpec::Profile("twin".to_owned()));
+        binding.compare = Some(ShadowSpec::Profile("twin".to_owned()));
     }
     let engine = hosted(engine_of(&document));
     let members = PublishedList::new(pool(4));
@@ -170,7 +170,7 @@ fn a_shadow_beside_a_key_and_a_rule_is_counted_for_each_request_of_its_binding()
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
            "sessions":"sticky",
-           "shadow":"twin"},
+           "compare":"twin"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let engine = keyed_by_binding(&document, StageRegistry::builtin());
@@ -230,7 +230,7 @@ fn a_shadow_that_shows_its_rows_decides_behind_a_request_beside_a_match() {
           "seen":{"filter":["healthy","shown"],"pick":"random"},
           "short":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long","shadow":"seen"},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long","compare":"seen"},
           {"match":{"model":"*"},"profile":"short"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let mut catalog = StageRegistry::builtin();
@@ -299,7 +299,7 @@ fn a_request_beside_a_shadowed_binding_is_named_its_holders_from_its_profiles_ow
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings[0].profile = Some("indexed".into());
     document.bindings.push(rest);
-    document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
+    document.bindings[1].compare = Some(ShadowSpec::Profile("plain".to_owned()));
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
     assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");

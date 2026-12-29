@@ -246,7 +246,7 @@ def choose_counter(requested: str) -> tuple[str, str]:
 
 def build_decision_paths(repo: Path = REPO) -> Path:
     cmd = (
-        "cargo bench -p smg --features test-util,jemalloc-stats --bench decision_paths "
+        "cargo bench -p smg-gateway-benches --features decision-paths-bench,jemalloc-stats --bench decision_paths "
         "--no-run --message-format=json-render-diagnostics"
     ).split()
     prev = os.environ.get("CARGO_INCREMENTAL")

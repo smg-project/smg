@@ -1,5 +1,5 @@
 # Passthrough behind the overload filter: the first worker of the
-# gateway's list under the load limit of 8 waiting requests. The shadow ignores overload, so
+# gateway's list under the load limit of 8 waiting requests. The compare profile ignores overload, so
 # it names the list's first worker on every request.
 apiVersion: smg.policy/v1
 admissions:
@@ -18,4 +18,4 @@ bindings:
   - match: { model: "*" }
     profile: first
     admission: worker_load
-    shadow: listed
+    compare: listed

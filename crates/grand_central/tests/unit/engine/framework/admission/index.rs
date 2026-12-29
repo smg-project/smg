@@ -26,9 +26,9 @@ use smg_worker::{
 };
 
 use super::{
-    load_limit, look, worker_id, Admitted, DecisionClock, DispatchCredit, IncrementalSink, Key,
-    LoadLimits, Part, QueuedSample, Role, SentSettings, Target, WorkerId, WorkerVerdict,
-    COUNT_ONLY, FIRST, MODEL, QUEUED,
+    load_limit, look, queued_and_sent, worker_id, Admitted, DecisionClock, DispatchCredit,
+    IncrementalSink, Key, LoadLimits, Part, QueuedSample, Role, SentSettings, Target, WorkerId,
+    WorkerVerdict, COUNT_ONLY, FIRST, MODEL, QUEUED,
 };
 use crate::{
     engine::framework::admission::{over_bit, DeferredDrops, UNCOUNTED, UNREPORTED},
@@ -1357,6 +1357,106 @@ fn reactivated_since_keeps_memberships_nonzero_before_sync_senders() {
         );
         drop((pub_a2, pub_b1, d_pub));
     }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn sweep_rebind_reads_kept_snapshot_for_mixed_load_limit() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let incoming = ready_worker("http://sweep-mixed-rebind:8000", MODEL);
+    let outgoing = ready_worker("http://sweep-mixed-rebind:8000", MODEL);
+    assert!(registry.register(Arc::clone(&incoming)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "mixed",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("mixed admission");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    monitor.apply_pushed_load(&incoming, 0, &QueuedSample(6), now);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let id = worker_id(&*incoming);
+    assert_eq!(worker_id(&*outgoing), id);
+    let key = (id, 0);
+
+    let standing_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&incoming)]);
+    let standing_token = Arc::new(());
+    admitted.staffed_published(
+        &limits,
+        0,
+        (&standing_list, Some(&standing_token), &[id], None, 0),
+        None,
+        &clock,
+        now,
+    );
+
+    let outgoing_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&outgoing)]);
+    let outgoing_token = Arc::new(());
+    admitted.staffed_published(
+        &limits,
+        0,
+        (&outgoing_list, Some(&outgoing_token), &[id], None, 0),
+        None,
+        &clock,
+        now,
+    );
+
+    admitted.reported(&s0, &clock, now);
+    assert!(
+        admitted.kept.lock().workers[&key].holds(&outgoing),
+        "outgoing registration must win before its publication token expires"
+    );
+
+    drop(outgoing_token);
+    let (_deferred, faults) = admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(faults, 0);
+    assert!(
+        !limits.open(),
+        "sweep rebind must read kept.latest so an overloaded worker stays closed under a mixed limit"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, key),
+        Some(true),
+        "sweep rebind must keep the overloaded worker vetoed under a mixed limit"
+    );
+    {
+        let kept = admitted.kept.lock();
+        let held = kept.workers.get(&key).expect("held survives");
+        assert!(held.holds(&incoming));
+        assert!(
+            held.report.is_some(),
+            "sweep rebind must load the surviving registration's report from kept.latest"
+        );
+        assert!(
+            kept.retry.is_empty(),
+            "successful sweep rebind must clear the retry key"
+        );
+    }
+    let mut uses = Vec::new();
+    admitted.uses(|u| {
+        if u.admission == "mixed" {
+            uses.push((u.used, u.ceiling, u.workers));
+        }
+    });
+    assert_eq!(uses, [(6.0, 5.0, 1)]);
+    assert!(index_matches_bindings(&admitted));
+    drop((outgoing_list, standing_list, standing_token));
 }
 
 #[test]

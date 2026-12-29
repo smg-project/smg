@@ -246,7 +246,7 @@ A client's retry carries no mark, and counts as a second request.
 ## A held request
 
 An [admission](policy-spec.md#admissions) is a named part of a spec that can make requests wait.
-In `enforce` mode it puts low-priority requests in its queues, called a hold, while the workers are too busy.
+With a written `scheduler` it puts low-priority requests in its queues, called a hold, while the workers are too busy.
 
 The hold uses the request's [priority after its tenant's cap](policy-spec.md#tenants).
 A queue holds the request only if its range includes that number.
@@ -255,7 +255,7 @@ A held request has a ticket, its place in the hold, and waits until its turn com
 Each queue caps how many tickets it keeps.
 
 A gateway can make requests wait in a hold only while its priority scheduler is off.
-That scheduler is the gateway's own queue by priority, turned on with `--priority-scheduler-enabled`; with it on, the gateway refuses a spec in `enforce`.
+That scheduler is the gateway's own queue by priority, turned on with `--priority-scheduler-enabled`; with it on, the gateway refuses a spec with a written `scheduler`.
 Under a controller, the controller keeps the hold, and each held request waits at its gateway.
 The controller tells the gateway when a request's turn has come, and the gateway then asks again.
 
@@ -334,9 +334,9 @@ A refusal says which stage or check removed the last worker.
 - A pool is the workers that serve one model, or one side of them: the prefill, the decode or the encode workers.
 - A worker at its ceiling is *overloaded*.
 - A failed HTTP poll leaves the record and its sample time intact.
-  A withdrawn record adds no measured capacity, and no limit that reads a record vetoes the worker until it reports again.
+  A withdrawn record adds no measured capacity, treats absent report metrics as zero, and still enforces local sends against known ceilings.
 - A load limit that reads `sent.` terms alone counts every worker, with or without a report.
-- Under `enforce`, only limits that count sends can make low-priority requests wait for capacity, up to the queue timeout.
+- With a written `scheduler`, only limits that count sends can make low-priority requests wait for capacity, up to the queue timeout.
 - A pool can still serve requests when `smg_policy_admission_load_limit_workers` reads 0 and `smg_policy_admission_load_limit_use_ratio` reads 1.
 - A gateway under a controller hears no load report at all: such a load limit of its own engine makes no request wait there, and shows no gauge.
 
@@ -352,8 +352,8 @@ A [plugin](policy-spec.md#plugins)'s `failure` setting says what its stage does 
 | Picker | The combined scores rank the workers. | Picks none, and the request is refused. |
 
 A *profile* is one named way to choose a worker, and the profile that serves a binding's requests is its live one.
-A *shadow* profile is a second one that decides each request too: its decision is only counted.
-A plugin named in a live profile and in a shadow profile has one breaker, so the shadow's failures count on it too.
+A *compare* profile is a second one that decides each request too: its decision is only counted.
+A plugin named in a live profile and in a compare profile has one breaker, so the compare profile's failures count on it too.
 
 ## A new spec is refused
 
@@ -362,6 +362,7 @@ A plugin named in a live profile and in a shadow profile has one breaker, so the
 | The gateway's start | The gateway does not start, and says which field is wrong. |
 | The gateway's spec file (`--policy-spec`), read again | The running spec stays. The gateway logs a warning that begins `an edit of the policy spec file is refused`, with the error, and adds 1 to `smg_policy_spec_apply_total{result="rejected"}`. |
 | The controller's spec file (`--spec-file`), read again | The running spec stays. The controller logs a warning, `policy spec rejected: the running generation stays`, with the error, and adds 1 to `smg_policy_spec_apply_total{result="rejected"}`. |
+| The controller's spec file on a standby, read again | Nothing is applied or counted. The standby logs one warning for each state of the file, and `smg_grand_central_spec_file_fault` reads 1 until a reading passes. |
 | A spec applied by a call (`ApplyPolicySpec`) | The running spec stays; the answer gives the first issue, with its field path where it has one. |
 | A spec the controller sends to a gateway | That gateway keeps its old spec, while the controller decides under the new one. The list below says how to see it. |
 

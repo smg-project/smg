@@ -88,9 +88,7 @@ async fn a_controller_probes_a_worker_and_reads_its_load_through_a_hosts_client(
     let (store, holder, loads) = (controller.store(), controller.workers(), controller.loads());
     pending(&holder, &store, &key, told.model).expect("the store takes the write");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let reads = async {
         until("the probe's verdict makes the row ready", || {
             let row = holder.read_row_under(&key)?;
@@ -128,9 +126,7 @@ async fn a_worker_its_hosts_client_finds_unable_to_serve_is_not_ready_until_it_c
     pending(&holder, &store, &key, told.model).expect("the store takes the write");
     let status = || holder.read_row_under(&key).map(|row| row.status);
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let verdicts = async {
         until("the worker is probed three times", || {
             (told.asked("health") >= 3).then_some(())

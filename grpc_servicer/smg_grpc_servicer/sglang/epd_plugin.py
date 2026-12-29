@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import importlib
 import logging
 import os
 import sys
@@ -14,11 +17,29 @@ ENABLE_ENV = "SMG_SGLANG_EPD"
 ROLE_ENV = "SMG_SGLANG_MANAGED_EPD_ROLE"
 EVENTS_ENV = "SMG_SGLANG_MANAGED_EPD_EVENTS"
 _SCHEDULER = "sglang.srt.managers.scheduler.Scheduler"
-_MM_INPUTS = "sglang.srt.managers.schedule_batch.MultimodalInputs"
+_MM_INPUTS_MODULES = (
+    "sglang.srt.managers.req_types",
+    "sglang.srt.managers.schedule_batch",
+)
 _ENCODER = "sglang.srt.disaggregation.encoder.server.MMEncoder"
 _registered_role = None
 _sender = None
 _context = None
+
+
+def _resolve_mm_inputs_release_target() -> str:
+    """Resolve ``MultimodalInputs.release_features`` across SGLang module layouts."""
+    for module_name in _MM_INPUTS_MODULES:
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name != module_name:
+                raise
+            continue
+        mm_inputs = getattr(module, "MultimodalInputs", None)
+        if isinstance(mm_inputs, type) and callable(getattr(mm_inputs, "release_features", None)):
+            return f"{module_name}.MultimodalInputs.release_features"
+    raise ValueError("managed EPD missing MultimodalInputs.release_features")
 
 
 def register():
@@ -73,6 +94,7 @@ def register():
                 completion_queue = "process_disagg_prefill_inflight_queue"
                 if not hasattr(Scheduler, completion_queue):
                     raise ValueError("managed EPD missing Scheduler prefill completion queue")
+            mm_release_target = _resolve_mm_inputs_release_target()
             hooks.extend(
                 [
                     (
@@ -97,7 +119,7 @@ def register():
                         HookType.AFTER,
                     ),
                     (
-                        f"{_MM_INPUTS}.release_features",
+                        mm_release_target,
                         release_mm_features_owner,
                         HookType.AFTER,
                     ),
@@ -163,21 +185,31 @@ async def cached_direct_embedding(original, encoder, ctx, *args, **kwargs):
 
 async def await_encoder_forward(original, encoder, *args, **kwargs):
     """Retain dispatch/encode owners while GPU readiness waits outside the control loop."""
-    result = await original(encoder, *args, **kwargs)
-    if result is None or not result.is_cuda:
+    from .epd_video_inflight import _confirm_device_ready, _EphemeralVideoPublishScope
+
+    with _EphemeralVideoPublishScope() as publish_scope:
+        result = await original(encoder, *args, **kwargs)
+        if result is None:
+            return None
+        if not result.is_cuda:
+            if publish_scope:
+                dev = getattr(result, "device", None)
+                if getattr(dev, "type", "cpu") == "cpu" or await _confirm_device_ready(dev):
+                    publish_scope.commit()
+            return result
+        import torch
+
+        from .epd_encoder import run_uninterruptible
+
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(result.device))
+        try:
+            await run_uninterruptible(None, ready.synchronize)
+        except RuntimeError:
+            ready.synchronize()
+            raise
+        publish_scope.commit()
         return result
-    import torch
-
-    from .epd_encoder import run_uninterruptible
-
-    ready = torch.cuda.Event()
-    ready.record(torch.cuda.current_stream(result.device))
-    try:
-        await run_uninterruptible(None, ready.synchronize)
-    except RuntimeError:
-        ready.synchronize()
-        raise
-    return result
 
 
 def encoder_initialized(result, encoder, *args, **kwargs):
@@ -197,14 +229,15 @@ def advertise(result, scheduler):
     import msgspec
 
     native.verify_contract(scheduler)
-    return msgspec.structs.replace(
-        result,
-        sglang_managed={
-            "version": 1,
-            "role": os.environ[ROLE_ENV],
-            "layout": native.LAYOUT,
-        },
-    )
+    managed = {
+        "version": 1,
+        "role": os.environ[ROLE_ENV],
+        "layout": native.LAYOUT,
+        "envelope": "b64",
+    }
+    if native.supports_compact_layout():
+        managed["layouts"] = [native.LAYOUT, native.LAYOUT_COMPACT]
+    return msgspec.structs.replace(result, sglang_managed=managed)
 
 
 def initialized(result, scheduler, *args, **kwargs):
@@ -230,8 +263,36 @@ def initialized(result, scheduler, *args, **kwargs):
     return None
 
 
-def _decode_hex_field(raw, label):
-    """Decode a bounded hex-encoded protobuf payload from the managed control envelope."""
+def _select_b64_decoder():
+    """Choose C ``binascii.a2b_base64(strict_mode=True)`` on Python 3.11+, else ``base64.b64decode``."""
+    try:
+        binascii.a2b_base64("", strict_mode=True)
+    except TypeError:
+        return lambda payload: base64.b64decode(payload, validate=True)
+    return lambda payload: binascii.a2b_base64(payload, strict_mode=True)
+
+
+_B64_DECODE_STRICT = _select_b64_decoder()
+
+
+def _decode_envelope_bytes(raw, label):
+    """Decode a bounded b64-prefixed or legacy hex protobuf payload."""
+    if not isinstance(raw, str):
+        raise ValueError(f"managed {label} must be str, got {type(raw).__name__}")
+    if raw.startswith("b64:"):
+        max_b64_len = 4 + ((native.MAX_MANIFEST_BYTES + 2) // 3) * 4
+        if len(raw) > max_b64_len:
+            raise ValueError(f"managed {label} exceeds byte bound")
+        payload = raw[4:]
+        if len(payload) % 4 != 0 or payload.endswith("==="):
+            raise ValueError(f"invalid base64 managed {label}")
+        try:
+            decoded = _B64_DECODE_STRICT(payload)
+        except ValueError as exc:
+            raise ValueError(f"invalid base64 managed {label}") from exc
+        if len(decoded) > native.MAX_MANIFEST_BYTES:
+            raise ValueError(f"managed {label} exceeds byte bound")
+        return decoded
     if len(raw) > native.MAX_MANIFEST_BYTES * 2:
         raise ValueError(f"managed {label} exceeds byte bound")
     return bytes.fromhex(raw)
@@ -246,7 +307,7 @@ def _envelope(req):
     if not isinstance(envelope, dict) or envelope.get("role") != os.environ[ROLE_ENV]:
         raise ValueError("managed request role mismatch")
     binding = native._proto().InputBinding.FromString(
-        _decode_hex_field(envelope.get("binding", ""), "binding")
+        _decode_envelope_bytes(envelope.get("binding", ""), "binding")
     )
     return envelope, binding
 
@@ -270,7 +331,7 @@ def prepare_request(original, scheduler, recv_req, *args, **kwargs):
         envelope, binding = _envelope(recv_req)
         if envelope["role"] == "decode" and envelope.get("manifest"):
             manifest = native._proto().PreparedDecodeInput.FromString(
-                _decode_hex_field(envelope["manifest"], "manifest")
+                _decode_envelope_bytes(envelope["manifest"], "manifest")
             )
             if recv_req.mm_inputs is not None or recv_req.need_wait_for_mm_inputs:
                 raise ValueError("managed D refuses raw media or encoder dispatch")
@@ -278,10 +339,13 @@ def prepare_request(original, scheduler, recv_req, *args, **kwargs):
                 manifest,
                 require_mrope=getattr(scheduler.model_config, "model_is_mrope", True),
             )
+            unpadded_ids = getattr(recv_req.mm_inputs, "input_ids", None)
+            if unpadded_ids is None:
+                unpadded_ids = native.extract_unpadded_ids(manifest)
             if isinstance(recv_req.input_ids, array):
-                recv_req.input_ids = array(recv_req.input_ids.typecode, manifest.unpadded_ids)
+                recv_req.input_ids = array(recv_req.input_ids.typecode, unpadded_ids)
             else:
-                recv_req.input_ids = list(manifest.unpadded_ids)
+                recv_req.input_ids = list(unpadded_ids)
             recv_req.input_text = None
             logging.getLogger(__name__).info(
                 "managed D metadata bound rid=%s room=%s images=%s",
@@ -375,6 +439,9 @@ def before_queue(original, scheduler, req, *args, **kwargs):
         manifest = native.export_layout(
             req, binding, require_mrope=getattr(scheduler.model_config, "model_is_mrope", True)
         )
+        raw = manifest.SerializeToString()
+        if len(raw) > native.MAX_MANIFEST_BYTES:
+            raise ValueError("managed P manifest exceeds byte limit")
     except Exception as error:
         req.set_finish_with_abort(f"managed layout refused: {error}")
         return original(scheduler, req, *args, **kwargs)
@@ -382,9 +449,7 @@ def before_queue(original, scheduler, req, *args, **kwargs):
         import zmq
 
         try:
-            _sender.send_multipart(
-                [req.rid.encode(), manifest.SerializeToString()], flags=zmq.NOBLOCK
-            )
+            _sender.send_multipart([req.rid.encode(), raw], flags=zmq.NOBLOCK)
         except zmq.ZMQError:
             logging.getLogger(__name__).exception(
                 "managed metadata publication failed rid=%s", req.rid

@@ -414,7 +414,7 @@ fn forty_messages() -> Vec<serde_json::Value> {
         .collect()
 }
 
-const PIN_SEGMENTED_ENCODE_CALLS: usize = 828;
+const PIN_SEGMENTED_ENCODE_CALLS: usize = 2;
 
 #[test]
 fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
@@ -444,16 +444,12 @@ fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
     assert_eq!(
         calls,
         PIN_SEGMENTED_ENCODE_CALLS,
-        "encoding the segments of a forty-turn render ({} ids; about twenty segments per turn, \
-         every piece of a tag's attributes one of them) allocated {calls} times: the direct \
-         encoder's encodes make almost all of it (an ids list per piece; the units live inline), the \
-         ids buffer sized up front at one id per three bytes makes one and its regrowths on \
-         this one-id-per-byte vocabulary the rest of its share, special_tokens() stays unbuilt on \
-         the direct path, and nothing is made per \
-         segment by the segmented encode itself; a list per segment (the checkpoint's cut of \
-         a segment shorter than its bounds, or a vector around the text) moves this up by the \
-         segment count (about 760), an eager special_tokens() build by 1, a tighter or looser sizing rule by the regrowths it saves \
-         or adds, and a change of the encoder by what its encodes make",
+        "encoding the segments of a forty-turn render ({} ids) allocated {calls} times: after the \
+         warm-up render fills the per-tokenizer static-tag ID cache, PieceSession writes dynamic \
+         segments directly into the single ids buffer sized at one id per three bytes (1 initial \
+         allocation plus 1 regrowth on this one-id-per-byte vocabulary, with special_tokens() \
+         unbuilt on the direct path); losing static-tag cache hits moves this up by about 700, a \
+         Vec per segment moves it back near 125, and an eager special_tokens() build adds 1",
         ids.token_ids().len()
     );
 }
@@ -2331,8 +2327,8 @@ fn deepseek_v41_zero_copy_fast_road_and_merge_shapes() {
     }
 }
 
-/// Through `HuggingFaceTokenizer` (`DeepseekV41ForCausalLM`), 100 KB renders skip `to_vec()` and
-/// preserve `wo_eos` parity. Today: 6 calls borrowed (string) and 7 owned (single text part).
+/// Through `HuggingFaceTokenizer` (`DeepseekV41ForCausalLM`), 100 KB renders skip `to_vec()`,
+/// preserve `wo_eos` parity, and allocate only the prompt text and control-span buffers.
 #[test]
 fn deepseek_v41_tokenizer_entry_skips_message_clone() {
     use serde_json::json;
@@ -2394,7 +2390,7 @@ fn deepseek_v41_tokenizer_entry_skips_message_clone() {
         });
         assert_eq!(out_own.text, out_bor.text);
 
-        // `continue_final_message: true` inserts `wo_eos` without mutating borrowed input.
+        // `continue_final_message: true` omits trailing EOS without mutating borrowed input.
         let cont_msgs = vec![
             json!({ "role": "user", "content": "hi" }),
             json!({ "role": "assistant", "content": "partial" }),
@@ -2423,7 +2419,7 @@ fn deepseek_v41_tokenizer_entry_skips_message_clone() {
 
         assert_eq!(
             (calls_bor, calls_own),
-            (6, 7),
+            (2, 2),
             "warm 100 KB V4.1 gateway entry borrowed str vs owned single-part allocs"
         );
     })
@@ -2854,7 +2850,7 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         "41 extra fields (40 keys + unused_payload) must add 0 allocs ({extra_calls} vs {plain_calls})"
     );
     assert_eq!(
-        plain_calls, 8,
+        plain_calls, 4,
         "100 KB single-turn XTML render made {plain_calls} allocs"
     );
     // `plain_calls` catches extra reallocations (including joined-output regrowth);
@@ -2907,7 +2903,7 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         "20-turn in-order tool run must stay on the no-clone road ({d_extra_calls} vs {d_calls})"
     );
     assert_eq!(
-        d_calls, 34,
+        d_calls, 27,
         "20-turn tool XTML render made {d_calls} allocs"
     );
 }

@@ -100,7 +100,12 @@ fn placed(values: Value) -> Result<PolicySpec, Refused> {
         let path = refused.path().to_string();
         let message = refused.into_inner().to_string();
         let message = match renamed {
-            Some(hint) if message.starts_with("unknown field") => hint,
+            Some(hint)
+                if message.starts_with("unknown field")
+                    || message.starts_with("invalid type: string") =>
+            {
+                hint
+            }
             _ => message,
         };
         let path = if path == "." { String::new() } else { path };
@@ -173,12 +178,25 @@ fn renamed(path: &serde_path_to_error::Path) -> Option<String> {
         Segment::Map { key } => Some(key.as_str()),
         _ => None,
     });
-    match [keys.next(), keys.next(), keys.next(), keys.next()] {
-        [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None] => RENAMED
+    match [
+        keys.next(),
+        keys.next(),
+        keys.next(),
+        keys.next(),
+        keys.next(),
+    ] {
+        [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None, None] => RENAMED
             .iter()
             .find(|(old, _)| *old == key)
             .map(|(old, new)| format!("the key `{old}` is written `{new}`")),
-        [Some(Some("sessions")), Some(Some(_)), Some(Some(key @ ("sticky_header" | "headers"))), None] => {
+        [Some(Some("admissions")), Some(Some(_)), Some(Some("scheduler")), Some(Some("mode")), None] => {
+            Some("the key `mode` was removed: a written `scheduler` always enforces".to_owned())
+        }
+        [Some(Some("bindings")), Some(None), Some(Some("shadow")), None | Some(Some("prefill" | "decode")), None] => Some(
+            "`shadow` names the workers that get a copy of each request, as `shadow: { labels: [lane=trial] }`: to compare a second profile's decisions alone, write this value under `compare`"
+                .to_owned(),
+        ),
+        [Some(Some("sessions")), Some(Some(_)), Some(Some(key @ ("sticky_header" | "headers"))), None, None] => {
             Some(format!(
                 "the key `{key}` moved to `view.routing_key.sources`"
             ))

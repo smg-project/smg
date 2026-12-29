@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use smg_data_connector::{
     with_request_context, ConditionalStore, RequestContext as StorageRequestContext, ResponseId,
     ResponseStorage, ResponseStorageError, StorageFailure, StoredResponse,
-    TERMINAL_RESPONSE_STATUSES,
+    TERMINAL_RESPONSE_STATUSES, UNSTORED_RETENTION,
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -55,9 +55,6 @@ const TERMINAL_WRITE_RETRIES: u32 = 30;
 pub(crate) fn terminal_write_window(watch: Duration) -> Duration {
     watch.saturating_mul(TERMINAL_WRITE_RETRIES)
 }
-
-/// Match the public API's roughly ten-minute polling window after a `store: false` response ends.
-pub(crate) const UNSTORED_RETENTION: Duration = Duration::from_secs(10 * 60);
 
 /// The gateway and the store's conditional writes must agree on which statuses close a record.
 pub(crate) fn is_terminal(status: &str) -> bool {
@@ -351,12 +348,12 @@ fn retire_unstored(
                 .await
         };
         let expired = under_context(request_context.clone(), expire).await;
-        // Stores without deadlines return Ok by default. A deadline error leaves only our timer.
+        // Stores without deadlines return Ok by default.
         if let Err(e) = expired {
             warn!(
                 response_id = %id,
                 error = %e,
-                "Failed to set the store's deadline on the unstored background response record; only this gateway's timer retires it"
+                "Failed to set the store's deadline on the unstored background response record"
             );
         }
         tokio::time::sleep(after).await;
@@ -725,12 +722,14 @@ async fn drive_watching<F>(
                 }
             }
             Ok(Err(error)) => {
-                info!(response_id = %id, error = %error, "Background response failed");
+                info!(response_id = %id, code = error["code"].as_str(), "Background response failed");
+                debug!(response_id = %id, %error, "Background response error text");
                 close_retrying(&storage, &id, "failed", Some(error), request_context, watch).await;
             }
             Err(panic) => {
                 let message = panic_message(panic.as_ref());
-                warn!(response_id = %id, panic = %message, "Background response task panicked");
+                warn!(response_id = %id, "Background response task panicked");
+                debug!(response_id = %id, panic = %message, "Background response panic text");
                 let error = json!({
                     "code": "server_error",
                     "message": format!("The response's task panicked: {message}"),

@@ -27,6 +27,7 @@ use smg_worker::identity::basic::Worker;
 use smg_worker::UNKNOWN_MODEL_ID;
 
 use self::list_rows::{ListRows, RowsByAddress, RowsById};
+use super::peer_groups::PeerGroups;
 #[cfg(test)]
 use crate::tracking::prefix_predictor::tests::note_walk_steps;
 use crate::{
@@ -61,7 +62,7 @@ const TABLE_STANDS_MICROS: u64 = 1_000_000;
 
 /// The index numbers a table maps. An index hands numbers out from zero and
 /// takes them back, so a number at or past this one is read as not indexed.
-const NUMBERS: usize = 1 << 16;
+pub(super) const NUMBERS: usize = 1 << 16;
 
 const HOLDERS_STREAM: u64 = 0x3c6e_f372_fe94_f82b;
 
@@ -84,6 +85,11 @@ pub trait CacheIndex: Send + Sync {
     /// `None` while it holds no place for it; the place is made ahead of the first block, so a
     /// number says nothing of what was heard.
     fn worker_number(&self, address: &str) -> Option<u32>;
+
+    /// Which of its workers read from each other. A host that keeps the default names no peer.
+    fn peers(&self) -> Option<&PeerGroups> {
+        None
+    }
 
     /// A lookup it changed under names nobody, so a number never names its former worker.
     fn numbers_reused(&self) -> u64 {
@@ -489,6 +495,10 @@ impl Affinity {
         self.mode.fetch_or(Self::ASKS_CONTROLLER, Ordering::Release);
     }
 
+    pub(super) fn index(&self, model: &str) -> Option<Arc<dyn CacheIndex>> {
+        self.indexes.get()?.index(model)
+    }
+
     #[inline]
     fn local_block_size(&self, model: &str) -> Option<u32> {
         self.indexes.get()?.block_size(model)
@@ -823,6 +833,7 @@ struct RecordRead {
     tick: u16,
     blocks: u32,
     depth: u32,
+    cut: bool,
     whole: bool,
     fresh: bool,
     epochs: RecordEpochs,
@@ -1239,7 +1250,7 @@ fn rows_by_id(ids: &[WorkerId]) -> FxHashMap<WorkerId, u32> {
     ascending.iter().filter_map(found).collect()
 }
 
-fn set(mask: &mut [u64], at: usize) {
+pub(super) fn set(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
         *word |= 1 << (at % 64);
     }
@@ -1318,14 +1329,7 @@ impl Table {
         // The index is its workers' model's, by the id they registered
         // under: a request may name the model by another.
         let registered = first.model_id();
-        let mut named = None;
-        first.any_model(&mut |card| {
-            let id = card.id == model;
-            if id || (named.is_none() && card.matches(model)) {
-                named = Some(card.id.clone());
-            }
-            id
-        });
+        let named = first.canonical_model_id(model);
         let named = named.as_deref().unwrap_or(registered);
         table.canonical = (named != model).then(|| named.into());
         let settings = spec.index_for(named);
@@ -1402,7 +1406,7 @@ impl Table {
             table.placed = Some(Placed {
                 map,
                 boundaries: spec.boundaries().iter().map(tokens).collect(),
-                ttl: Duration::from_secs(u64::from(settings.ttl_s)),
+                ttl: Duration::from_secs(u64::from(settings.ttl_seconds())),
             });
             table.by_address = kept.by_address(workers);
         }
@@ -1863,6 +1867,7 @@ impl Table {
         *depth = NamedDepth {
             overlap: max_overlap,
             predicted: max_predicted,
+            cut: read.is_some_and(|read| read.cut),
             complete: index_complete,
         };
         read
@@ -2004,6 +2009,14 @@ impl Table {
         depth.map_or(0, count)
     }
 
+    /// Whether a match of `depth` blocks ends at the last hash of a prompt that goes on for a whole
+    /// block or more, so it may be longer.
+    fn cut(&self, depth: u32, facts: &RequestFacts<'_>) -> bool {
+        let block = facts.block_size_or(self.block).max(1);
+        depth as usize == facts.block_hashes.len()
+            && blocks_within(facts.prompt_size(), facts.hash_kind, block) > depth
+    }
+
     fn read_record(
         &self,
         record: &PrefixRecord,
@@ -2021,6 +2034,7 @@ impl Table {
                 tick,
                 blocks: 0,
                 depth: 0,
+                cut: false,
                 whole: true,
                 fresh: false,
                 epochs: record.epochs(),
@@ -2129,10 +2143,12 @@ impl Table {
             fresh = false;
             committed = 0;
         }
+        let depth = self.depth_of(blocks, facts);
         let read = RecordRead {
             tick,
             blocks,
-            depth: self.depth_of(blocks, facts),
+            depth,
+            cut: self.cut(depth, facts),
             whole: blocks as usize == keys.len(),
             fresh,
             // Acquire against the leaves' Release: a raise read here was
@@ -2417,7 +2433,7 @@ impl Table {
                 continue;
             };
             if let Some(entry) = column.write(row) {
-                entry.predicted_blocks = blocks;
+                (entry.predicted_blocks, entry.cut) = (blocks, read.cut);
                 column.note(row, blocks, mask);
             }
         }
@@ -2434,7 +2450,7 @@ fn is_set(mask: &[u64], at: usize) -> bool {
         .is_some_and(|word| word & (1 << (at % 64)) != 0)
 }
 
-fn unset(mask: &mut [u64], at: usize) {
+pub(super) fn unset(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
         *word &= !(1 << (at % 64));
     }
@@ -6272,12 +6288,14 @@ impl Table {
             drawn_idle_peer: false,
             tree: None,
             cap: Cap::Unsaid,
+            cut: buffers.depth.cut,
         }
     }
 
     fn named_with<'b>(&self, buffers: &'b Buffers, tree: Option<TreeMatch>) -> AffinityRows<'b> {
         AffinityRows {
             tree,
+            cut: false,
             ..self.named_rows(buffers)
         }
     }

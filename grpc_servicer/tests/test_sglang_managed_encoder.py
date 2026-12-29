@@ -1,14 +1,17 @@
 """Tests for managed SGLang encoder ownership, zero-copy bridge, and launcher config."""
 
 import asyncio
+import ctypes
 import gc
 import json
+import math
 import os
 import struct
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from http import HTTPStatus
 from types import SimpleNamespace
 
@@ -228,11 +231,19 @@ async def test_serve_native_ipc_roundtrip_and_clean_shutdown(tmp_path):
     }
     task = asyncio.create_task(epd_encoder.serve_native(cfg, backend))
     try:
-        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {"ready": True}
+        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
+            "ready": True,
+            "heartbeat": True,
+        }
         await push.send_json({"sequence": 1, "operation": "cancel", "rid": "missing"})
         assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
             "sequence": 1,
             "result": None,
+        }
+        await push.send_json({"sequence": 2, "operation": "ping"})
+        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
+            "sequence": 2,
+            "result": {"pong": True},
         }
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -241,6 +252,60 @@ async def test_serve_native_ipc_roundtrip_and_clean_shutdown(tmp_path):
         push.close()
         pull.close()
         ctx.term()
+
+
+@pytest.mark.asyncio
+async def test_serve_native_heartbeat_handshake_and_ping_pong(monkeypatch):
+    """serve_native advertises heartbeat support on ready and answers ping with pong."""
+    backend = SimpleNamespace(encoder=_FakeEncoder(), scheduler=SimpleNamespace())
+    owner = epd_encoder.NativeEncoder({"max_receivers": 2}, backend)
+    assert await owner.dispatch({"operation": "ping", "sequence": 1}, b"") == {"pong": True}
+
+    published = []
+    pong_sent = asyncio.Event()
+    incoming = [json.dumps({"sequence": 7, "operation": "ping"}).encode("utf-8")]
+
+    async def _recv_multipart():
+        if incoming:
+            return [incoming.pop(0)]
+        await asyncio.wait_for(pong_sent.wait(), timeout=2)
+        raise asyncio.CancelledError
+
+    def _send_json(payload):
+        async def _emit():
+            published.append(payload)
+            if payload.get("sequence") == 7:
+                pong_sent.set()
+
+        return asyncio.create_task(_emit())
+
+    sock = SimpleNamespace(
+        setsockopt=lambda *_a: None,
+        connect=lambda *_a: None,
+        close=lambda *_a: None,
+        recv_multipart=_recv_multipart,
+        send_json=_send_json,
+    )
+    zmq_asyncio = SimpleNamespace(
+        Context=lambda: SimpleNamespace(socket=lambda *_: sock, term=lambda: None)
+    )
+    zmq_mod = SimpleNamespace(PULL=1, PUSH=2, LINGER=3, asyncio=zmq_asyncio)
+    monkeypatch.setitem(sys.modules, "zmq", zmq_mod)
+    monkeypatch.setitem(sys.modules, "zmq.asyncio", zmq_asyncio)
+
+    cfg = {
+        "native_commands": "ipc:///tmp/cmd.sock",
+        "native_events": "ipc:///tmp/evt.sock",
+        "max_control_bytes": 4096,
+        "max_artifact_bytes": 4096,
+        "max_receivers": 2,
+    }
+    with pytest.raises(asyncio.CancelledError):
+        await epd_encoder.serve_native(cfg, backend)
+    assert published == [
+        {"ready": True, "heartbeat": True},
+        {"sequence": 7, "result": {"pong": True}},
+    ]
 
 
 def test_launcher_complete_and_window_validation():
@@ -302,10 +367,20 @@ def test_launcher_complete_and_window_validation():
 )
 def test_plugin_register_hooks_by_role(monkeypatch, queue):
     """Attach the release hook to the completion queue exposed by this scheduler."""
+
+    class _MultimodalInputs:
+        def release_features(self):
+            pass
+
     monkeypatch.setitem(
         sys.modules,
         "sglang.srt.managers.scheduler",
         SimpleNamespace(Scheduler=SimpleNamespace(**({queue: lambda: []} if queue else {}))),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.req_types",
+        SimpleNamespace(MultimodalInputs=_MultimodalInputs),
     )
     registered = []
     monkeypatch.setitem(
@@ -330,8 +405,169 @@ def test_plugin_register_hooks_by_role(monkeypatch, queue):
         for target, hook, kind in registered
         if hook is epd_plugin.release_inflight_owners
     ] == [(f"sglang.srt.managers.scheduler.Scheduler.{queue}", "after")]
+    assert [
+        (target, kind)
+        for target, hook, kind in registered
+        if hook is epd_plugin.release_mm_features_owner
+    ] == [("sglang.srt.managers.req_types.MultimodalInputs.release_features", "after")]
     assert any(t.endswith("._add_request_to_queue") for t in targets)
     assert any(t.endswith("._get_multimodal_inputs") for t in targets)
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected_target"),
+    [
+        ("req_types_only", "sglang.srt.managers.req_types.MultimodalInputs.release_features"),
+        ("reexport", "sglang.srt.managers.req_types.MultimodalInputs.release_features"),
+        (
+            "legacy_schedule_batch",
+            "sglang.srt.managers.schedule_batch.MultimodalInputs.release_features",
+        ),
+        (
+            "partial_req_types",
+            "sglang.srt.managers.schedule_batch.MultimodalInputs.release_features",
+        ),
+        (
+            "class_without_release_features",
+            "sglang.srt.managers.schedule_batch.MultimodalInputs.release_features",
+        ),
+        ("missing", None),
+        ("non_class", None),
+    ],
+)
+def test_plugin_resolves_mm_inputs_release_features_across_sglang_layouts(
+    monkeypatch, layout, expected_target
+):
+    """Resolve MultimodalInputs.release_features across req_types and legacy schedule_batch."""
+
+    class _MultimodalInputs:
+        def release_features(self):
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.scheduler",
+        SimpleNamespace(
+            Scheduler=SimpleNamespace(process_disagg_prefill_transfer_queue=lambda: [])
+        ),
+    )
+    if layout == "req_types_only":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", SimpleNamespace())
+    elif layout == "reexport":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "legacy_schedule_batch":
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", None)
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "partial_req_types":
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", SimpleNamespace())
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "class_without_release_features":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=type("MultimodalInputs", (), {})),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.schedule_batch",
+            SimpleNamespace(MultimodalInputs=_MultimodalInputs),
+        )
+    elif layout == "non_class":
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(MultimodalInputs=SimpleNamespace(release_features=lambda: None)),
+        )
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", SimpleNamespace())
+    else:
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", SimpleNamespace())
+
+    registered = []
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.plugins.hook_registry",
+        SimpleNamespace(
+            HookRegistry=SimpleNamespace(register=lambda *a: registered.append(a)),
+            HookType=SimpleNamespace(AROUND="around", AFTER="after"),
+        ),
+    )
+    monkeypatch.setattr(epd_plugin, "_registered_role", None)
+    monkeypatch.setenv(epd_plugin.ROLE_ENV, "prefill")
+
+    if expected_target is None:
+        with pytest.raises(ValueError, match="missing MultimodalInputs.release_features"):
+            epd_plugin.register()
+        assert not registered
+        assert epd_plugin._registered_role is None
+        return
+
+    epd_plugin.register()
+    mm_hooks = [
+        (target, kind)
+        for target, hook, kind in registered
+        if hook is epd_plugin.release_mm_features_owner
+    ]
+    assert mm_hooks == [(expected_target, "after")]
+
+
+def test_plugin_mm_inputs_resolution_propagates_dependency_import_error(monkeypatch):
+    """Do not swallow transitive missing-dependency errors when resolving MultimodalInputs."""
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.scheduler",
+        SimpleNamespace(
+            Scheduler=SimpleNamespace(process_disagg_prefill_transfer_queue=lambda: [])
+        ),
+    )
+    registered = []
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.plugins.hook_registry",
+        SimpleNamespace(
+            HookRegistry=SimpleNamespace(register=lambda *a: registered.append(a)),
+            HookType=SimpleNamespace(AROUND="around", AFTER="after"),
+        ),
+    )
+    attempted = []
+    failure = ModuleNotFoundError("dependency missing", name="missing_dependency")
+
+    def fail_import(name):
+        attempted.append(name)
+        raise failure
+
+    monkeypatch.setattr(epd_plugin.importlib, "import_module", fail_import)
+    monkeypatch.setattr(epd_plugin, "_registered_role", None)
+    monkeypatch.setenv(epd_plugin.ROLE_ENV, "prefill")
+
+    with pytest.raises(ModuleNotFoundError) as raised:
+        epd_plugin.register()
+    assert raised.value is failure
+    assert attempted == ["sglang.srt.managers.req_types"]
+    assert not registered
+    assert epd_plugin._registered_role is None
 
 
 @pytest.mark.asyncio
@@ -540,7 +776,10 @@ async def test_serve_native_bounded_shutdown_on_hung_task(tmp_path, monkeypatch)
     }
     task = asyncio.create_task(epd_encoder.serve_native(cfg, backend))
     try:
-        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {"ready": True}
+        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
+            "ready": True,
+            "heartbeat": True,
+        }
         await push.send_json(
             {
                 "sequence": 1,
@@ -596,6 +835,7 @@ def test_launcher_pd_item_limits_and_high_token_windows(monkeypatch):
     assert cfg["max_images"] == 1024
     assert cfg["max_control_bytes"] == 256 * 1024**2
     assert cfg["mm_item_limits"] == "image=64,video=2"
+    assert cfg["partial_cache_hit"] is True
     assert cfg["processor_options"]["engine_item_limits"] == {"image": 64, "video": 2}
     assert cfg["processor_options"]["fetch_timeout_ms"] == 10_000
     assert cfg["processor_options"]["video_fetch_timeout_ms"] == 30_000
@@ -814,7 +1054,7 @@ def test_materialized_video_and_timing_metadata(monkeypatch):
     assert torch.equal(result.mm_inputs["video_grid_thw"], torch.tensor([[2, 2, 2]]))
 
 
-def test_encoder_main_sets_mooncake_send_timeout_default(monkeypatch):
+def test_encoder_main_initializes_tracing_and_sets_mooncake_send_timeout(monkeypatch):
     args = SimpleNamespace(
         nnodes=1,
         pp_size=1,
@@ -844,26 +1084,29 @@ def test_encoder_main_sets_mooncake_send_timeout_default(monkeypatch):
         SimpleNamespace(EVENTS_ENV="E", ROLE_ENV="R", load_role_hooks=lambda: None),
     )
     monkeypatch.setattr(epd_launcher, "ROLE_ENV", "SMG_TEST_ROLE")
-    seen_env = []
-    monkeypatch.setattr(
-        epd_launcher,
-        "serve",
-        lambda cfg, a: asyncio.sleep(
-            0, result=seen_env.append(os.environ.get("SGLANG_ENCODER_SEND_TIMEOUT"))
-        ),
+    events = []
+    monkeypatch.setitem(
+        sys.modules,
+        "smg.servicer",
+        SimpleNamespace(init_servicer_tracing=lambda: events.append("tracing")),
     )
+
+    async def fake_serve(_cfg, _args):
+        events.append(("serve", os.environ.get("SGLANG_ENCODER_SEND_TIMEOUT")))
+
+    monkeypatch.setattr(epd_launcher, "serve", fake_serve)
     # Record unset variables so teardown restores direct launcher writes.
     for name in (epd_launcher.ROLE_ENV, "SGLANG_ENCODER_SEND_TIMEOUT"):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
     before_keys = set(os.environ)
     epd_launcher.encoder_main(args)
-    assert seen_env == ["15"]
+    assert events == ["tracing", ("serve", "15")]
     assert set(os.environ) - before_keys <= {epd_launcher.ROLE_ENV, "SGLANG_ENCODER_SEND_TIMEOUT"}
 
     monkeypatch.setenv("SGLANG_ENCODER_SEND_TIMEOUT", "42")
     epd_launcher.encoder_main(args)
-    assert seen_env == ["15", "42"]
+    assert events == ["tracing", ("serve", "15"), "tracing", ("serve", "42")]
 
 
 @pytest.mark.asyncio
@@ -1156,19 +1399,28 @@ async def test_mixed_cache_hit_keeps_its_cpu_charge_after_eviction(monkeypatch):
         get_feature_fn=lambda _: miss,
     )
     original_cat = torch.cat
+    original_copy = torch.Tensor.copy_
+    observed_hit_copy = []
 
-    def concatenate(tensors, *args, **kwargs):
-        assert cache.get(b"hit") is None
-        assert reservations[0][1]() is not None
-        return original_cat(tensors, *args, **kwargs)
+    def forbid_cat(*args, **kwargs):
+        raise AssertionError("direct slice assembly must not call torch.cat")
+
+    def track_copy(dst, src, *args, **kwargs):
+        if src.data_ptr() == hit.data_ptr():
+            assert cache.get(b"hit") is None
+            assert reservations[0][1]() is not None
+            observed_hit_copy.append(True)
+        return original_copy(dst, src, *args, **kwargs)
 
     async def fallback(*args, **kwargs):
         pytest.fail("the managed item-cache path should handle the request")
 
-    monkeypatch.setattr(torch, "cat", concatenate)
+    monkeypatch.setattr(torch, "cat", forbid_cat)
+    monkeypatch.setattr(torch.Tensor, "copy_", track_copy)
     output = await epd_encoder.cached_compute_direct_embedding(
         fallback, encoder, ctx, keep_on_gpu=True
     )
+    assert observed_hit_copy == [True]
     assert torch.equal(output, original_cat((hit, miss)))
     assert [nbytes for nbytes, _ in reservations] == [hit.nbytes, miss.nbytes]
     assert all(lease() is None for _, lease in reservations)
@@ -1634,6 +1886,7 @@ async def test_early_cache_hit_mixed_batch_and_eviction_race(monkeypatch):
     assert items_per_req == [1, 1]
     assert sink["r-hit"] == [key_a_hex]
     assert getattr(preproc, "_smg_pixel_item_indices") == [1]
+    assert preproc._smg_batch_rids == ("r-hit", "r-miss")
 
     def get_feature_fn(mm_items):
         forward_calls.append(len(mm_items))
@@ -3276,7 +3529,7 @@ async def test_serve_runs_warmup_before_serve_native_and_validates_warmup_env(
     with pytest.raises(ServicerConfigError, match=WARMUP_ENV):
         await epd_launcher.serve(base_cfg(), args)
 
-    # Fatal server exit during warmup cancels warmup, skips serve_native(), and releases resources.
+    # Non-fatal server exit during warmup cancels warmup, skips serve_native(), and releases resources.
     order.clear()
     monkeypatch.delenv(WARMUP_ENV, raising=False)
     monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _args, _max_active: backend)
@@ -3299,19 +3552,45 @@ async def test_serve_runs_warmup_before_serve_native_and_validates_warmup_env(
     )
 
     class FailingServer(FakeServer):
-        def last_error(self):
-            return "startup watchdog fired" if not stall_queue.empty() else None
+        def running(self):
+            return stall_queue.empty()
+
+        def stop(self, _timeout):
+            order.append("server_stop")
 
     monkeypatch.setitem(
         sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=FailingServer)
     )
     monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _args, _max_active: stall_backend)
-    with pytest.raises(RuntimeError, match="startup watchdog fired"):
+    with pytest.raises(RuntimeError, match="server exited"):
         await epd_launcher.serve(base_cfg(), args)
 
     assert "serve_native" not in order
+    assert "server_stop" in order
     assert "backend_stop" in order
     assert "release_prepared" in order
+
+    # Fatal server.last_error() during warmup reaps followers and exits immediately even at active=0.
+    order.clear()
+
+    class _FatalExit(BaseException):
+        pass
+
+    def fake_exit(code):
+        assert "server_stop" not in order
+        assert "backend_stop" not in order
+        raise _FatalExit(code)
+
+    monkeypatch.setattr(epd_launcher.os, "_exit", fake_exit)
+    monkeypatch.setattr(
+        FailingServer,
+        "last_error",
+        lambda self: "startup watchdog fired" if not stall_queue.empty() else None,
+    )
+    with pytest.raises(_FatalExit) as exc:
+        await epd_launcher.serve(base_cfg(), args)
+    assert exc.value.args == (1,)
+    assert "serve_native" not in order
 
 
 @pytest.mark.asyncio
@@ -3746,6 +4025,67 @@ def test_compact_video_timestamps_sglang_prefill_prompt_and_mrope_parity():
         )
 
 
+def test_compact_glm_video_timestamps_backward_compat_with_base_get_mm_data():
+    """Engine-gated check: BaseMultimodalProcessor.get_mm_data ignores extra video_timestamps."""
+    torch = pytest.importorskip("torch")
+    schedule_batch = pytest.importorskip("sglang.srt.managers.schedule_batch")
+    base_processor = pytest.importorskip("sglang.srt.multimodal.processors.base_processor")
+    glm4v = pytest.importorskip("sglang.srt.multimodal.processors.glm4v")
+
+    raw_pixels = torch.ones((8, 12), dtype=torch.bfloat16)
+    raw_bytes = bytes(raw_pixels.view(torch.uint8).numpy().tobytes())
+    bridge = epd_encoder.RustPreprocessorBridge(
+        original=SimpleNamespace(
+            get_num_patches=lambda row, _mod: int(row[0]) * int(row[1]) * int(row[2]),
+            get_num_tokens=lambda row, _mod: (int(row[0]) * int(row[1]) * int(row[2])) // 4,
+        ),
+        max_artifact_bytes=1024 * 1024,
+    )
+    req = {
+        "req_id": "glm-vts-compat",
+        "mm_items": [{}],
+        epd_encoder.ARTIFACT_V2_KEY: {
+            "kind": "compact",
+            "shm_name": None,
+            "shm_nbytes": 0,
+            "inline_pixels": raw_bytes,
+            "batches": [
+                {
+                    "pixel_dtype": "bfloat16",
+                    "pixel_shape": [8, 12],
+                    "pixel_offset": 0,
+                    "pixel_nbytes": len(raw_bytes),
+                    "grid_thw": [[2, 2, 2]],
+                    "placeholder_lengths": [1, 1],
+                    "video_timestamps": [[0.0, 1.0]],
+                    "item_hashes": ["b" * 64],
+                }
+            ],
+        },
+    }
+    res, items_per_req = bridge._materialize_batch([req], schedule_batch.Modality.VIDEO)
+    assert items_per_req == [1]
+    assert res.mm_inputs["video_timestamps"] == [[0.0, 1.0]]
+    assert "second_per_grid_ts" not in res.mm_inputs
+
+    proc = object.__new__(glm4v.Glm4vImageProcessor)
+    proc.IM_TOKEN_ID = 154854
+    proc.VIDEO_TOKEN_ID = 154855
+    proc.IM_START_TOKEN_ID = 154830
+    proc.IM_END_TOKEN_ID = 154831
+    proc.hf_config = SimpleNamespace(vision_config=SimpleNamespace(spatial_merge_size=2))
+
+    out = base_processor.BaseMultimodalProcessor.get_mm_data(
+        proc,
+        prompt=[1, 154832, 154855, 154833, 2],
+        embeddings={schedule_batch.Modality.VIDEO: torch.zeros((2, 8), dtype=torch.bfloat16)},
+        video_grid_thw=res.mm_inputs["video_grid_thw"],
+        video_timestamps=res.mm_inputs["video_timestamps"],
+    )
+    assert len(out.mm_items) == 1
+    assert out.mm_items[0].modality == schedule_batch.Modality.VIDEO
+
+
 def test_compact_video_timestamps_validation_rejects_malformed_and_conflicting(monkeypatch):
     """Malformed, conflicting, non-video, or mixed video_timestamps batches fail loudly."""
     pytest.importorskip("torch")
@@ -3803,3 +4143,2783 @@ def test_compact_video_timestamps_validation_rejects_malformed_and_conflicting(m
             [_req({**base, "video_timestamps": [[0.25, 1.25]]}), _req(base)],
             SimpleNamespace(name="VIDEO"),
         )
+
+
+def _v41_compact_request(req_id, raw_bytes, shape, grid_thw, lengths, hashes, *, dtype="float32"):
+    batch = {
+        "pixel_dtype": dtype,
+        "pixel_shape": shape,
+        "pixel_offset": 0,
+        "pixel_nbytes": len(raw_bytes),
+        "grid_thw": grid_thw,
+        "placeholder_lengths": lengths,
+        "item_hashes": hashes,
+    }
+    first = {
+        epd_encoder.ARTIFACT_V2_KEY: {
+            "kind": "compact",
+            "shm_name": None,
+            "shm_nbytes": 0,
+            "inline_pixels": raw_bytes,
+            "batches": [batch],
+        }
+    }
+    return {"req_id": req_id, "mm_items": [first, *([None] * (len(grid_thw) - 1))]}
+
+
+def _v41_fake_encoder(hf_config, *, dtype="bfloat16", supports_mod=lambda _m: True):
+    preproc = SimpleNamespace(
+        process_batch_mm_items=lambda *_a, **_kw: None,
+        get_num_patches=lambda grid, _mod: int(grid[0]) * int(grid[1]) * int(grid[2]),
+        supports_modality=supports_mod,
+        preproc_executor=SimpleNamespace(submit=lambda *_a, **_kw: None),
+    )
+    return SimpleNamespace(
+        preprocessor=preproc,
+        model_type="deepseek_v41",
+        model_config=SimpleNamespace(hf_config=hf_config, revision="rev-v41", dtype=dtype),
+        server_args=SimpleNamespace(tp_size=1, revision="rev-v41"),
+        rank=0,
+        cache_namespace="base-ns",
+    )
+
+
+def test_resolve_visual_dtype_handles_deepseek_v41_vision_and_skips_fp8():
+    """Vision dtype resolution handles model.vision without .dtype and skips unsupported FP8 params."""
+    torch = pytest.importorskip("torch")
+    fp8 = SimpleNamespace(dtype=getattr(torch, "float8_e4m3fn", "torch.float8_e4m3fn"))
+    fp32 = torch.nn.Parameter(torch.ones((1,), dtype=torch.float32))
+    bf16 = torch.nn.Parameter(torch.zeros((2, 2), dtype=torch.bfloat16))
+
+    def _vision(*params):
+        return SimpleNamespace(vision=SimpleNamespace(parameters=lambda: iter(params)))
+
+    assert (
+        epd_launcher._resolve_visual_dtype(
+            SimpleNamespace(visual=SimpleNamespace(dtype=torch.float16)), "bfloat16"
+        )
+        == "float16"
+    )
+    assert epd_launcher._resolve_visual_dtype(_vision(fp8, fp32, bf16), "float32") == "bfloat16"
+    assert epd_launcher._resolve_visual_dtype(_vision(fp8, fp32), "bfloat16") == "bfloat16"
+    assert epd_launcher._resolve_visual_dtype(_vision(fp32), "bfloat16") == "float32"
+    assert epd_launcher._resolve_visual_dtype(_vision(fp8), "bfloat16") == "bfloat16"
+
+
+def test_stable_identity_namespace_fingerprints_flattened_deepseek_v41_vision():
+    """Flattened DeepSeek-V4.1 vision_* fields affect item identity without changing other models."""
+
+    def _enc(model_type, **hf_fields):
+        return SimpleNamespace(
+            model_type=model_type,
+            _embedding_dtype="bfloat16",
+            model_config=SimpleNamespace(
+                revision="rev1",
+                dtype="bfloat16",
+                hf_config=SimpleNamespace(model_type=model_type, vision_config=None, **hf_fields),
+            ),
+        )
+
+    v41_base = dict(
+        vision_n_layers=32,
+        vision_dim=1024,
+        vision_n_heads=16,
+        vision_inter_dim=2816,
+        vision_patch_size=14,
+        vision_rope_theta=10000,
+        vision_downsample_ratio=3,
+        vision_min_pixels=295936,
+        vision_max_wh_ratio=None,
+    )
+    assert epd_encoder._build_stable_identity_namespace(
+        _enc("deepseek_v41", vision_max_n_token=1024, **v41_base), "smg-image-grid-v1"
+    ) != epd_encoder._build_stable_identity_namespace(
+        _enc("deepseek_v41", vision_max_n_token=512, **v41_base), "smg-image-grid-v1"
+    )
+    assert epd_encoder._build_stable_identity_namespace(
+        _enc("qwen3_vl"), "smg-image-grid-v1"
+    ) == epd_encoder._build_stable_identity_namespace(
+        _enc("qwen3_vl", vision_patch_size=14, vision_downsample_ratio=3, vision_max_n_token=1024),
+        "smg-image-grid-v1",
+    )
+
+
+def _install_fake_v41_sglang_modules(monkeypatch):
+    class _FakeEncoderPreprocessOutput(dict):
+        def __init__(self, values=None, *, mm_items):
+            super().__init__(values or {})
+            self.mm_items = list(mm_items)
+            if not self.mm_items:
+                raise ValueError("EncoderPreprocessOutput requires at least one item")
+
+    class _FakeMmItem:
+        def __init__(self, *, modality, feature, model_specific_data):
+            self.modality, self.feature = modality, feature
+            self.model_specific_data = dict(model_specific_data)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        SimpleNamespace(
+            EncoderPreprocessResult=SimpleNamespace,
+            EncoderPreprocessOutput=_FakeEncoderPreprocessOutput,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.multimodal.encoder_preprocessing",
+        SimpleNamespace(EncoderPreprocessOutput=_FakeEncoderPreprocessOutput),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.req_types",
+        SimpleNamespace(MultimodalDataItem=_FakeMmItem, MultimodalProcessorOutput=SimpleNamespace),
+    )
+    return _FakeEncoderPreprocessOutput, _FakeMmItem
+
+
+def test_deepseek_v41_bridge_materializes_per_image_items_and_rejects_invalid(monkeypatch):
+    """DeepSeek-V4.1 bridge emits EncoderPreprocessOutput per-image items and refuses video/bad shapes."""
+    torch = pytest.importorskip("torch")
+    FakeOutput, _ = _install_fake_v41_sglang_modules(monkeypatch)
+
+    bridge = epd_encoder.RustPreprocessorBridge(
+        None,
+        64 * 1024 * 1024,
+        model_type="deepseek_v41",
+        v41_vision=(2, 3),
+        item_cache_enabled=True,
+    )
+    assert bridge.supports_modality(SimpleNamespace(name="IMAGE")) is True
+    assert bridge.supports_modality(SimpleNamespace(name="VIDEO")) is False
+
+    raw_tensor = torch.arange(33 * 3 * 2 * 2, dtype=torch.float32).reshape(33, 3, 2, 2)
+    raw_bytes = raw_tensor.numpy().tobytes()
+    request = _v41_compact_request(
+        "v41-req-1", raw_bytes, [33, 3, 2, 2], [[1, 3, 3], [1, 4, 6]], [4, 8], ["h0", "h1"]
+    )
+    result, items_per_req = bridge._materialize_batch([request], SimpleNamespace(name="IMAGE"))
+    assert items_per_req == [2]
+    assert result.token_counts == [4, 8]
+    assert result.grid_thw.tolist() == [[1, 3, 3], [1, 4, 6]]
+    assert isinstance(result.mm_inputs, FakeOutput)
+    item0, item1 = result.mm_inputs.mm_items
+    assert item0.model_specific_data == {"n_vit_h": 3, "n_vit_w": 3}
+    assert item1.model_specific_data == {"n_vit_h": 4, "n_vit_w": 6}
+    assert torch.equal(item0.feature, raw_tensor[:9])
+    assert torch.equal(item1.feature, raw_tensor[9:])
+
+    # Fused multi-request batches slice per-image items from the concatenated pixel_values tensor
+    # so per-batch buffers are not retained alongside the concatenated copy.
+    req_a = _v41_compact_request(
+        "v41-req-a", raw_tensor[:9].numpy().tobytes(), [9, 3, 2, 2], [[1, 3, 3]], [4], ["ha"]
+    )
+    req_b = _v41_compact_request(
+        "v41-req-b", raw_tensor[9:].numpy().tobytes(), [24, 3, 2, 2], [[1, 4, 6]], [8], ["hb"]
+    )
+    fused, fused_items = bridge._materialize_batch([req_a, req_b], SimpleNamespace(name="IMAGE"))
+    assert fused_items == [1, 1]
+    cat_ptr = fused.mm_inputs["pixel_values"].untyped_storage().data_ptr()
+    assert [it.feature.untyped_storage().data_ptr() for it in fused.mm_inputs.mm_items] == [
+        cat_ptr,
+        cat_ptr,
+    ]
+    assert torch.equal(fused.mm_inputs.mm_items[0].feature, raw_tensor[:9])
+    assert torch.equal(fused.mm_inputs.mm_items[1].feature, raw_tensor[9:])
+
+    assert (
+        epd_encoder._compute_image_item_keys(
+            SimpleNamespace(), SimpleNamespace(preprocess_result=result, num_items=2)
+        )
+        is None
+    )
+
+    with pytest.raises(ValueError, match="DeepSeek-V4.1 encoder supports image modality only"):
+        bridge._materialize_batch([request], SimpleNamespace(name="VIDEO"))
+
+    bad_tokens = _v41_compact_request(
+        "v41-bad-tok", raw_bytes, [33, 3, 2, 2], [[1, 3, 3], [1, 4, 6]], [5, 8], ["h0", "h1"]
+    )
+    with pytest.raises(ValueError, match="token count 5 disagrees"):
+        bridge._materialize_batch([bad_tokens], SimpleNamespace(name="IMAGE"))
+
+    bad_grid = _v41_compact_request(
+        "v41-bad-t", raw_bytes[: 9 * 3 * 2 * 2 * 4], [9, 3, 2, 2], [[2, 3, 3]], [4], ["h0"]
+    )
+    with pytest.raises(ValueError, match="invalid DeepSeek-V4.1 grid row"):
+        bridge._materialize_batch([bad_grid], SimpleNamespace(name="IMAGE"))
+
+
+@pytest.mark.asyncio
+async def test_deepseek_v41_cached_direct_embedding_list_output_and_mixed_hit_miss(monkeypatch):
+    """DeepSeek-V4.1 handles list[Tensor] get_image_feature and mixed cache_hit + compact batches."""
+    torch = pytest.importorskip("torch")
+    from smg_grpc_servicer.sglang.config_view import v41_image_tokens
+
+    FakeOutput, _ = _install_fake_v41_sglang_modules(monkeypatch)
+    bridge = epd_encoder.RustPreprocessorBridge(
+        None,
+        64 * 1024 * 1024,
+        model_type="deepseek_v41",
+        v41_vision=(2, 3),
+        item_cache_enabled=True,
+    )
+    pinned_hit = torch.full((4, 8), 7.0, dtype=torch.float32)
+    miss_bytes = (
+        torch.arange(33 * 3 * 2 * 2, dtype=torch.float32).reshape(33, 3, 2, 2).numpy().tobytes()
+    )
+    hit_req = {
+        "req_id": "v41-hit",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "cache_hit",
+                    "item_keys": ["11" * 32],
+                    "grid_thw": [[1, 3, 3]],
+                    "token_counts": [4],
+                    "pinned_embeddings": [pinned_hit],
+                }
+            }
+        ],
+    }
+    miss_req = _v41_compact_request(
+        "v41-miss", miss_bytes, [33, 3, 2, 2], [[1, 3, 3], [1, 4, 6]], [4, 8], ["m0", "m1"]
+    )
+    preproc, items_per_req = bridge._materialize_batch(
+        [hit_req, miss_req], SimpleNamespace(name="IMAGE")
+    )
+    assert items_per_req == [1, 2]
+    assert type(preproc.mm_inputs) is dict
+    assert len(preproc._smg_pixel_mm_items) == 2
+    assert preproc._smg_pixel_item_indices == [1, 2]
+
+    forwarded_items = []
+
+    class _FakeV41Encoder:
+        _smg_tp_size = 1
+        _smg_item_cache_budget_bytes = 16 * 1024 * 1024
+
+        def __init__(self):
+            self._smg_item_cache = epd_encoder.PerItemEmbeddingCache(16 * 1024 * 1024)
+
+        def _build_model_mm_items(self, _mm_feature, build_preproc, indices, _modality):
+            assert isinstance(build_preproc.mm_inputs, FakeOutput)
+            assert len(build_preproc.mm_inputs.mm_items) == len(build_preproc.grid_thw)
+            return [build_preproc.mm_inputs.mm_items[i] for i in indices]
+
+    def fake_get_image_feature(mm_items):
+        forwarded_items.append(
+            [(it.model_specific_data, tuple(it.feature.shape)) for it in mm_items]
+        )
+        return [
+            torch.full(
+                (
+                    v41_image_tokens(
+                        it.model_specific_data["n_vit_h"], it.model_specific_data["n_vit_w"], 3
+                    ),
+                    8,
+                ),
+                float(it.model_specific_data["n_vit_h"]),
+                dtype=torch.float32,
+            )
+            for it in mm_items
+        ]
+
+    encoder = _FakeV41Encoder()
+    preseeded = torch.full((4, 8), 9.0, dtype=torch.float32)
+    encoder._smg_item_cache.put(preproc._smg_item_keys[1], preseeded)
+
+    async def should_not_fallback(*_a, **_kw):
+        raise AssertionError("original fallback must not run on managed V4.1 cache path")
+
+    ctx = SimpleNamespace(
+        preprocess_result=preproc,
+        mm_feature=preproc.mm_inputs["pixel_values"],
+        modality=SimpleNamespace(name="IMAGE"),
+        num_items=3,
+        is_health_check=False,
+        get_feature_fn=fake_get_image_feature,
+    )
+    combined = await epd_encoder.cached_compute_direct_embedding(
+        should_not_fallback, encoder, ctx, keep_on_gpu=False
+    )
+    assert forwarded_items == [[({"n_vit_h": 4, "n_vit_w": 6}, (24, 3, 2, 2))]]
+    assert combined.shape == (16, 8)
+    assert torch.equal(combined[0:4], pinned_hit)
+    assert torch.equal(combined[4:8], preseeded)
+    assert torch.equal(combined[8:16], torch.full((8, 8), 4.0, dtype=torch.float32))
+    assert encoder._smg_item_cache.contains(preproc._smg_item_keys[2])
+
+    # Two-miss list output with matching total (5+7 == 4+8) is refused before caching.
+    two_miss_preproc, _ = bridge._materialize_batch([miss_req], SimpleNamespace(name="IMAGE"))
+    bad_enc = _FakeV41Encoder()
+    bad_ctx = SimpleNamespace(
+        preprocess_result=two_miss_preproc,
+        mm_feature=two_miss_preproc.mm_inputs["pixel_values"],
+        modality=SimpleNamespace(name="IMAGE"),
+        num_items=2,
+        is_health_check=False,
+        get_feature_fn=lambda _items: [torch.ones((5, 8)), torch.ones((7, 8))],
+    )
+    with pytest.raises(ValueError, match="item 0 returned 5 rows, expected 4"):
+        await epd_encoder.cached_compute_direct_embedding(
+            should_not_fallback, bad_enc, bad_ctx, keep_on_gpu=False
+        )
+    assert not bad_enc._smg_item_cache.contains(two_miss_preproc._smg_item_keys[0])
+    assert not bad_enc._smg_item_cache.contains(two_miss_preproc._smg_item_keys[1])
+
+    with pytest.raises(ValueError, match="returned 1 tensors for 2 items"):
+        epd_encoder._normalize_feature_output([torch.zeros((12, 8))], expected_token_counts=[4, 8])
+    with pytest.raises(ValueError, match="empty embedding sequence"):
+        epd_encoder._normalize_feature_output([])
+    with pytest.raises(ValueError, match="non-scalar tensors"):
+        epd_encoder._normalize_feature_output([torch.tensor(1.0)])
+    with pytest.raises(ValueError, match="non-scalar tensors"):
+        epd_encoder._normalize_feature_output(["not-a-tensor"])
+
+
+@pytest.mark.asyncio
+async def test_deepseek_v41_startup_fails_fast_on_missing_container_or_geometry(
+    monkeypatch, tmp_path
+):
+    """Startup fails fast if EncoderPreprocessOutput or V4.1 geometry is absent, and forwards geometry."""
+    from smg_grpc_servicer.sglang import model_artifacts
+
+    with pytest.raises(ValueError, match="positive vision_patch_size and vision_downsample_ratio"):
+        epd_encoder.install_bridge(
+            _v41_fake_encoder(SimpleNamespace(model_type="deepseek_v41")),
+            "smg-image-grid-v1",
+            64 * 1024 * 1024,
+        )
+
+    monkeypatch.setattr(
+        epd_encoder,
+        "_import_encoder_preprocess_output",
+        lambda: (_ for _ in ()).throw(
+            ValueError("managed deepseek_v41 encoder requires SGLang EncoderPreprocessOutput")
+        ),
+    )
+    with pytest.raises(ValueError, match="EncoderPreprocessOutput"):
+        epd_encoder.install_bridge(
+            _v41_fake_encoder(
+                SimpleNamespace(
+                    model_type="deepseek_v41", vision_patch_size=14, vision_downsample_ratio=3
+                )
+            ),
+            "smg-image-grid-v1",
+            64 * 1024 * 1024,
+        )
+
+    captured = {}
+
+    def _fake_server(_cfg_json, proc_opts, _tok_dir, _max_art_bytes):
+        captured["processor_options"] = dict(proc_opts)
+        return SimpleNamespace(
+            reserve_cpu_bytes=lambda _n: None,
+            drain=lambda: None,
+            active=lambda: 0,
+            running=lambda: True,
+            last_error=lambda: None,
+            stop=lambda _t: None,
+        )
+
+    def _make_backend(hf_config):
+        return SimpleNamespace(
+            encoder=SimpleNamespace(
+                _smg_item_cache_budget_bytes=0,
+                preprocessor=SimpleNamespace(max_artifact_bytes=epd_launcher.MAX_CONTEXT_BYTES),
+                model_config=SimpleNamespace(hf_config=hf_config),
+                model=SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16")),
+            ),
+            scheduler=SimpleNamespace(max_batch_size=8),
+            tp_processes=[],
+            start=lambda: None,
+            stop=lambda: asyncio.sleep(0),
+        )
+
+    monkeypatch.setitem(
+        sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=_fake_server)
+    )
+    monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _args: ("/m", "/t"))
+    monkeypatch.setattr(epd_encoder, "serve_native", lambda *_a: asyncio.sleep(0))
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / "sock"))
+    monkeypatch.setenv("SMG_WARMUP", "off")
+    args = SimpleNamespace(model_path="m", served_model_name=None, host="127.0.0.1", port=30000)
+
+    def _cfg():
+        return dict(
+            max_active=16,
+            max_context_bytes=epd_launcher.MAX_CONTEXT_BYTES,
+            max_control_bytes=256 * 1024**2,
+            max_artifact_bytes=64 * 1024**2,
+            max_receivers=8,
+            embedding_dtype="bfloat16",
+            embedding_backend="mooncake",
+            processor_options={"model_id": "m"},
+            shutdown_timeout_seconds=30.0,
+        )
+
+    monkeypatch.setattr(
+        epd_encoder,
+        "launch_runtime",
+        lambda _a, _m: _make_backend(
+            SimpleNamespace(
+                model_type="deepseek_v41", vision_patch_size=16, vision_downsample_ratio=2
+            )
+        ),
+    )
+    await epd_launcher.serve(_cfg(), args)
+    assert captured["processor_options"]["vision_patch_size"] == 16
+    assert captured["processor_options"]["vision_downsample_ratio"] == 2
+
+    monkeypatch.setattr(
+        epd_encoder,
+        "launch_runtime",
+        lambda _a, _m: _make_backend(SimpleNamespace(model_type="deepseek_v41")),
+    )
+    with pytest.raises(ValueError, match="positive vision_patch_size and vision_downsample_ratio"):
+        await epd_launcher.serve(_cfg(), args)
+
+
+def test_deepseek_v41_real_sglang_config_and_mm_encoder_build_items():
+    """Verify real SGLang DeepseekV41Config flattening and MMEncoder._build_model_mm_items contract."""
+    torch = pytest.importorskip("torch")
+    server_mod = pytest.importorskip("sglang.srt.disaggregation.encoder.server")
+    v41_cfg_mod = pytest.importorskip("sglang.srt.configs.deepseek_v41")
+    ep_mod = pytest.importorskip("sglang.srt.multimodal.encoder_preprocessing")
+    from smg_grpc_servicer.sglang import prepared_input as native
+
+    _, _, Modality, _ = native._import_mm_types()
+
+    hf_config = v41_cfg_mod.DeepseekV41Config(
+        architectures=["DeepseekV41ForCausalLM"],
+        image_token_id=129264,
+        vision_config={
+            "model_type": "deepseek_v41_vision",
+            "num_hidden_layers": 32,
+            "hidden_size": 1024,
+            "num_attention_heads": 16,
+            "intermediate_size": 2816,
+            "patch_size": 14,
+            "rope_theta": 10000,
+            "downsample_ratio": 3,
+            "max_image_tokens": 1024,
+            "min_pixels": 295936,
+            "max_wh_ratio": None,
+        },
+    )
+    assert getattr(hf_config, "vision_config", None) is None
+    assert hf_config.model_type == "deepseek_v41"
+    assert native._has_vision_model(hf_config) is True
+    assert (
+        native._has_vision_model(
+            v41_cfg_mod.DeepseekV41Config(architectures=["DeepseekV41ForCausalLM"])
+        )
+        is False
+    )
+
+    fake_encoder = _v41_fake_encoder(
+        hf_config, dtype=torch.bfloat16, supports_mod=lambda mod: mod == Modality.IMAGE
+    )
+    epd_encoder.install_bridge(fake_encoder, "smg-image-grid-v1", 64 * 1024 * 1024)
+    assert fake_encoder.preprocessor.model_type == "deepseek_v41"
+    assert fake_encoder.preprocessor.v41_vision == (14, 3)
+
+    total_patches = 34 * 45 + 39 * 39
+    raw_bytes = bytes(
+        torch.zeros((total_patches, 3, 14, 14), dtype=torch.bfloat16)
+        .view(torch.uint8)
+        .numpy()
+        .tobytes()
+    )
+    request = _v41_compact_request(
+        "v41-real-sglang",
+        raw_bytes,
+        [total_patches, 3, 14, 14],
+        [[1, 34, 45], [1, 39, 39]],
+        [194, 184],
+        ["real-h0", "real-h1"],
+        dtype="bfloat16",
+    )
+    preproc, items_per_req = fake_encoder.preprocessor._materialize_batch([request], Modality.IMAGE)
+    assert items_per_req == [2]
+    assert isinstance(preproc.mm_inputs, ep_mod.EncoderPreprocessOutput)
+
+    built = server_mod.MMEncoder._build_model_mm_items(
+        fake_encoder, preproc.mm_inputs["pixel_values"], preproc, [0, 1], Modality.IMAGE
+    )
+    assert [(tuple(it.feature.shape), it.model_specific_data) for it in built] == [
+        ((34 * 45, 3, 14, 14), {"n_vit_h": 34, "n_vit_w": 45}),
+        ((39 * 39, 3, 14, 14), {"n_vit_h": 39, "n_vit_w": 39}),
+    ]
+    if hasattr(built[0], "processor_fingerprint"):
+        assert built[0].processor_fingerprint == fake_encoder.cache_namespace
+
+    built_subset = server_mod.MMEncoder._build_model_mm_items(
+        fake_encoder, preproc.mm_inputs["pixel_values"], preproc, [1], Modality.IMAGE
+    )
+    assert len(built_subset) == 1
+    assert tuple(built_subset[0].feature.shape) == (39 * 39, 3, 14, 14)
+    assert built_subset[0].model_specific_data == {"n_vit_h": 39, "n_vit_w": 39}
+    if hasattr(built_subset[0], "processor_fingerprint"):
+        assert built_subset[0].processor_fingerprint == fake_encoder.cache_namespace
+
+
+def _install_mini_torch_if_absent(monkeypatch):
+    """Install a lightweight torch stand-in when PyTorch is absent so bridge tests always run."""
+    try:
+        import torch  # noqa: F401
+    except ModuleNotFoundError:
+        pass
+    else:
+        return None
+
+    class _MiniTensor:
+        def __init__(self, data, dtype, shape):
+            self.data = data
+            self.dtype = dtype
+            self.shape = tuple(shape)
+            self.ndim = len(self.shape)
+
+        def __len__(self):
+            return self.shape[0] if self.shape else 0
+
+        def reshape(self, shape):
+            return _MiniTensor(self.data, self.dtype, shape)
+
+        def tolist(self):
+            return list(self.data)
+
+        def __getitem__(self, slc):
+            if isinstance(slc, slice):
+                start, stop, _ = slc.indices(self.shape[0])
+                return _MiniTensor(
+                    self.data[start:stop], self.dtype, (stop - start, *self.shape[1:])
+                )
+            return self.data[slc]
+
+    def _frombuffer(buf, *, dtype, count, offset=0):
+        width = {"float32": 4, "float16": 2, "bfloat16": 2, "int64": 8}[dtype]
+        return _MiniTensor(bytes(buf[offset : offset + count * width]), dtype, (count,))
+
+    def _tensor(rows, *, dtype):
+        shape = (len(rows), len(rows[0])) if rows else (0,)
+        return _MiniTensor(list(rows), dtype, shape)
+
+    def _cat(tensors, dim=0):
+        assert dim == 0
+        first = tensors[0]
+        if isinstance(first.data, (bytes, bytearray)):
+            joined = b"".join(t.data for t in tensors)
+            return _MiniTensor(
+                joined, first.dtype, (sum(t.shape[0] for t in tensors), *first.shape[1:])
+            )
+        joined = [row for t in tensors for row in t.data]
+        return _MiniTensor(joined, first.dtype, (len(joined), *first.shape[1:]))
+
+    fake = SimpleNamespace(
+        float32="float32",
+        float16="float16",
+        bfloat16="bfloat16",
+        int64="int64",
+        frombuffer=_frombuffer,
+        tensor=_tensor,
+        cat=_cat,
+        empty=lambda shape, dtype="bfloat16": _MiniTensor(b"", dtype, shape),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    return fake
+
+
+def test_partial_cache_hit_materialize_interleaves_hits_and_misses_and_fuses_batches(monkeypatch):
+    """RustPreprocessorBridge interleaves partial_cache_hit slots in order across standard and V4.1."""
+    _install_mini_torch_if_absent(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        SimpleNamespace(EncoderPreprocessResult=SimpleNamespace),
+    )
+
+    ns = epd_encoder._build_stable_identity_namespace(
+        SimpleNamespace(model_type="qwen3_vl", _embedding_dtype="bfloat16"), "smg-image-grid-v1"
+    )
+    key0 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "11" * 32, [1, 2, 2])
+    key2 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "33" * 32, [1, 4, 4])
+    key_miss1 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "22" * 32, [1, 2, 4])
+    key_miss3 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "44" * 32, [1, 6, 6])
+    key_solo_hit = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "55" * 32, [1, 2, 2])
+    key_solo_miss = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "66" * 32, [1, 2, 2])
+
+    emb0, emb2, emb_solo = object(), object(), object()
+    miss_px1 = struct.pack("8f", *[1.0] * 8)
+    miss_px3 = struct.pack("36f", *[3.0] * 36)
+    solo_px = struct.pack("4f", *[5.0] * 4)
+
+    partial_req = {
+        "req_id": "r-partial",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "partial_cache_hit",
+                    "hit_indices": [0, 2],
+                    "miss_indices": [1, 3],
+                    "item_keys": [key0.hex(), key2.hex()],
+                    "grid_thw": [[1, 2, 2], [1, 4, 4]],
+                    "token_counts": [4, 16],
+                    "pinned_embeddings": [emb0, emb2],
+                    "shm_name": None,
+                    "shm_nbytes": 0,
+                    "inline_pixels": miss_px1 + miss_px3,
+                    "batches": [
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [8, 1],
+                            "pixel_offset": 0,
+                            "pixel_nbytes": len(miss_px1),
+                            "grid_thw": [[1, 2, 4]],
+                            "placeholder_lengths": [8],
+                            "item_hashes": ["22" * 32],
+                        },
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [36, 1],
+                            "pixel_offset": len(miss_px1),
+                            "pixel_nbytes": len(miss_px3),
+                            "grid_thw": [[1, 6, 6]],
+                            "placeholder_lengths": [36],
+                            "item_hashes": ["44" * 32],
+                        },
+                    ],
+                }
+            },
+            None,
+            None,
+            None,
+        ],
+    }
+
+    sink = {}
+    bridge = epd_encoder.RustPreprocessorBridge(
+        None, 1024 * 1024, stable_identity_ns=ns, identity_sink=sink, tp_size=1
+    )
+    res, items_per_req = bridge._materialize_batch([partial_req], SimpleNamespace(name="IMAGE"))
+    assert items_per_req == [4]
+    assert res.grid_thw.tolist() == [[1, 2, 2], [1, 2, 4], [1, 4, 4], [1, 6, 6]]
+    assert res.token_counts == [4, 8, 16, 36]
+    assert res._smg_pinned_embeddings == [emb0, None, emb2, None]
+    assert res._smg_pixel_item_indices == [1, 3]
+    assert res._smg_item_keys == [key0, key_miss1, key2, key_miss3]
+    assert sink["r-partial"] == [k.hex() for k in (key0, key_miss1, key2, key_miss3)]
+    assert res.mm_inputs["pixel_values"].shape == (44, 1)
+
+    # Fuse [cache_hit(1), partial_cache_hit(4), compact(1)] in one batch.
+    hit_req = {
+        "req_id": "r-hit",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "cache_hit",
+                    "item_keys": [key_solo_hit.hex()],
+                    "grid_thw": [[1, 2, 2]],
+                    "token_counts": [4],
+                    "pinned_embeddings": [emb_solo],
+                }
+            }
+        ],
+    }
+    compact_req = {
+        "req_id": "r-compact",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "compact",
+                    "shm_name": None,
+                    "shm_nbytes": 0,
+                    "inline_pixels": solo_px,
+                    "batches": [
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [4, 1],
+                            "pixel_offset": 0,
+                            "pixel_nbytes": len(solo_px),
+                            "grid_thw": [[1, 2, 2]],
+                            "placeholder_lengths": [4],
+                            "item_hashes": ["66" * 32],
+                        }
+                    ],
+                }
+            }
+        ],
+    }
+    fused, fused_counts = bridge._materialize_batch(
+        [hit_req, partial_req, compact_req], SimpleNamespace(name="IMAGE")
+    )
+    assert fused_counts == [1, 4, 1]
+    assert fused._smg_pinned_embeddings == [emb_solo, emb0, None, emb2, None, None]
+    assert fused._smg_pixel_item_indices == [2, 4, 5]
+    assert fused._smg_item_keys == [
+        key_solo_hit,
+        key0,
+        key_miss1,
+        key2,
+        key_miss3,
+        key_solo_miss,
+    ]
+    assert fused.mm_inputs["pixel_values"].shape == (48, 1)
+
+    # DeepSeek-V4.1 partial_cache_hit builds `_smg_pixel_mm_items` only for misses.
+    FakeOutput, _ = _install_fake_v41_sglang_modules(monkeypatch)
+    v41_bridge = epd_encoder.RustPreprocessorBridge(
+        None,
+        64 * 1024 * 1024,
+        model_type="deepseek_v41",
+        v41_vision=(2, 3),
+        item_cache_enabled=True,
+    )
+    v41_miss_bytes = b"\x00" * (24 * 3 * 2 * 2 * 4)
+    v41_partial = {
+        "req_id": "v41-partial",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "partial_cache_hit",
+                    "hit_indices": [0, 2],
+                    "miss_indices": [1],
+                    "item_keys": ["11" * 32, "33" * 32],
+                    "grid_thw": [[1, 3, 3], [1, 3, 3]],
+                    "token_counts": [4, 4],
+                    "pinned_embeddings": [emb0, emb2],
+                    "shm_name": None,
+                    "shm_nbytes": 0,
+                    "inline_pixels": v41_miss_bytes,
+                    "batches": [
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [24, 3, 2, 2],
+                            "pixel_offset": 0,
+                            "pixel_nbytes": len(v41_miss_bytes),
+                            "grid_thw": [[1, 4, 6]],
+                            "placeholder_lengths": [8],
+                            "item_hashes": ["22" * 32],
+                        }
+                    ],
+                }
+            },
+            None,
+            None,
+        ],
+    }
+    v41_res, v41_counts = v41_bridge._materialize_batch(
+        [v41_partial], SimpleNamespace(name="IMAGE")
+    )
+    assert v41_counts == [3]
+    assert type(v41_res.mm_inputs) is dict
+    assert v41_res._smg_v41_output_cls is FakeOutput
+    assert v41_res._smg_pixel_item_indices == [1]
+    assert v41_res._smg_pinned_embeddings == [emb0, None, emb2]
+    assert len(v41_res._smg_pixel_mm_items) == 1
+    assert v41_res._smg_pixel_mm_items[0].model_specific_data == {"n_vit_h": 4, "n_vit_w": 6}
+
+    # Invalid partial_cache_hit layouts are rejected explicitly.
+    with pytest.raises(ValueError, match="images only"):
+        bridge._materialize_batch([partial_req], SimpleNamespace(name="VIDEO"))
+    for bad_patch in (
+        {"hit_indices": [0, 1], "miss_indices": [1, 3]},
+        {"hit_indices": [2, 0], "miss_indices": [1, 3]},
+        {"hit_indices": [], "miss_indices": [0, 1, 2, 3]},
+        {"token_counts": [4, 0]},
+    ):
+        bad_art = {**partial_req["mm_items"][0][epd_encoder.ARTIFACT_V2_KEY], **bad_patch}
+        bad_req = {
+            "req_id": "r-bad",
+            "mm_items": [{epd_encoder.ARTIFACT_V2_KEY: bad_art}, None, None, None],
+        }
+        with pytest.raises(ValueError, match="partial_cache_hit"):
+            bridge._materialize_batch([bad_req], SimpleNamespace(name="IMAGE"))
+
+
+@pytest.mark.asyncio
+async def test_native_encoder_partial_cache_hit_pins_and_unlinks_shm_on_eviction(monkeypatch):
+    """NativeEncoder.execute pins hits for partial_cache_hit and unlinks SHM on race eviction."""
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "4")
+    dispatched = []
+    unlinked = []
+    reserved = []
+    monkeypatch.setattr(epd_encoder, "_unlink_shm_best_effort", lambda name: unlinked.append(name))
+
+    async def fake_execute_pipeline(encoder, submitter, native, **_kw):
+        dispatched.append(dict(native["mm_items"][0][epd_encoder.ARTIFACT_V2_KEY]))
+
+    server_mod = SimpleNamespace(
+        meta_registry=SimpleNamespace(publish=lambda *a, **kw: asyncio.sleep(0))
+    )
+    runtime_mod = SimpleNamespace(execute_encode_pipeline=fake_execute_pipeline)
+    for name, mod in [
+        ("sglang", SimpleNamespace()),
+        ("sglang.srt", SimpleNamespace()),
+        ("sglang.srt.disaggregation", SimpleNamespace()),
+        (
+            "sglang.srt.disaggregation.encoder",
+            SimpleNamespace(server=server_mod, runtime=runtime_mod),
+        ),
+        ("sglang.srt.disaggregation.encoder.server", server_mod),
+        ("sglang.srt.disaggregation.encoder.runtime", runtime_mod),
+        ("sglang.srt.managers", SimpleNamespace()),
+        (
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(Modality=SimpleNamespace(IMAGE="img", VIDEO="vid")),
+        ),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    class _FakeTensor:
+        def __init__(self, nbytes):
+            self.nbytes = nbytes
+            self.shape = (4, nbytes // 4)
+            self.is_cuda = False
+            self.device = SimpleNamespace(type="cpu")
+
+        def numel(self):
+            return self.nbytes
+
+        def element_size(self):
+            return 1
+
+    class _FakeEncoderCache(_FakeEncoder):
+        tp_size = 1
+        transfer_backend = "zmq"
+        _embedding_dims = {"img": 4}
+        _element_size = 2
+
+        def __init__(self):
+            super().__init__()
+            self._smg_item_cache = epd_encoder.PerItemEmbeddingCache(4 * 1024 * 1024)
+            self._smg_req_item_identities = {}
+
+    enc = _FakeEncoderCache()
+    key0 = b"\x11" * 32
+    key2 = b"\x33" * 32
+    emb0 = _FakeTensor(32)
+    emb2 = _FakeTensor(64)
+    enc._smg_item_cache.put(key0, emb0)
+    enc._smg_item_cache.put(key2, emb2)
+
+    owner = epd_encoder.NativeEncoder(
+        {"max_receivers": 2},
+        SimpleNamespace(encoder=enc, scheduler=SimpleNamespace()),
+        reserve_cpu=lambda n: reserved.append(n) or object(),
+    )
+
+    # 1. All hit keys present: pins both embeddings, reserves host bytes, attaches inline pixels.
+    receipt = await owner.execute(
+        {
+            "rid": "r-partial-ok",
+            "prefill_host": "10.0.0.1",
+            "remaining_ms": 5000,
+            "embedding_tokens": 12,
+            "item_count": 3,
+            "modality": "image",
+            "artifact_v2": {
+                "kind": "partial_cache_hit",
+                "hit_indices": [0, 2],
+                "miss_indices": [1],
+                "item_keys": [key0.hex(), key2.hex()],
+                "grid_thw": [[1, 2, 2], [1, 2, 2]],
+                "token_counts": [4, 4],
+                "shm_name": None,
+                "shm_nbytes": 0,
+                "batches": [{"grid_thw": [[1, 2, 2]]}],
+            },
+        },
+        b"miss-pixels",
+    )
+    assert receipt["released"] is True
+    assert receipt["error"] is None
+    assert len(dispatched) == 1
+    art_sent = dispatched[0]
+    assert art_sent["pinned_embeddings"] == [emb0, emb2]
+    assert art_sent["inline_pixels"] == b"miss-pixels"
+    # 12 tokens * 4 dims * 2 bytes * (tp_size=1 + 1) = 192 staging bytes + 32 + 64 pinned bytes.
+    assert reserved == [288]
+
+    # 2. Race eviction of one hit key: returns cache_miss without running pipeline and unlinks SHM.
+    missing_hex = "99" * 32
+    miss_receipt = await owner.execute(
+        {
+            "rid": "r-partial-evicted",
+            "prefill_host": "10.0.0.1",
+            "remaining_ms": 5000,
+            "embedding_tokens": 12,
+            "item_count": 3,
+            "modality": "image",
+            "artifact_v2": {
+                "kind": "partial_cache_hit",
+                "hit_indices": [0, 2],
+                "miss_indices": [1],
+                "item_keys": [key0.hex(), missing_hex],
+                "grid_thw": [[1, 2, 2], [1, 2, 2]],
+                "token_counts": [4, 4],
+                "shm_name": "smg-epd-evicted-miss",
+                "shm_nbytes": 16,
+                "batches": [{"grid_thw": [[1, 2, 2]]}],
+            },
+        },
+        b"",
+    )
+    assert miss_receipt["released"] is True
+    assert miss_receipt["cache_miss"] is True
+    assert missing_hex in miss_receipt["cache_evicted"]
+    assert len(dispatched) == 1, "pipeline must not execute on partial_cache_hit race eviction"
+    assert "r-partial-evicted" not in owner.entries
+    assert unlinked == ["smg-epd-evicted-miss"]
+
+    # 3. Non-image modality or malformed indices reject before entry registration and unlink SHM.
+    bad_cases = [
+        (
+            "r-partial-video",
+            "video",
+            [0],
+            [1],
+            [key0.hex()],
+            [[1, 2, 2]],
+            [4],
+            "smg-epd-bad-video",
+        ),
+        (
+            "r-partial-overlap",
+            "image",
+            [0],
+            [0],
+            [key0.hex()],
+            [[1, 2, 2]],
+            [4],
+            "smg-epd-bad-overlap",
+        ),
+        (
+            "r-partial-key-mismatch",
+            "image",
+            [0],
+            [1],
+            [key0.hex(), key2.hex()],
+            [[1, 2, 2]],
+            [4],
+            "smg-epd-bad-keys",
+        ),
+    ]
+    for rid, modality, hit_idx, miss_idx, keys, grids, counts, shm_name in bad_cases:
+        with pytest.raises(epd_encoder.Rejected) as exc_info:
+            await owner.execute(
+                {
+                    "rid": rid,
+                    "prefill_host": "10.0.0.1",
+                    "remaining_ms": 5000,
+                    "embedding_tokens": 12,
+                    "item_count": 2,
+                    "modality": modality,
+                    "artifact_v2": {
+                        "kind": "partial_cache_hit",
+                        "hit_indices": hit_idx,
+                        "miss_indices": miss_idx,
+                        "item_keys": keys,
+                        "grid_thw": grids,
+                        "token_counts": counts,
+                        "shm_name": shm_name,
+                        "shm_nbytes": 16,
+                        "batches": [{"grid_thw": [[1, 2, 2]]}],
+                    },
+                },
+                b"",
+            )
+        assert exc_info.value.code == epd_encoder.grpc.StatusCode.INVALID_ARGUMENT
+        assert rid not in owner.entries
+        assert shm_name in unlinked
+
+
+@pytest.mark.asyncio
+async def test_partial_cache_hit_end_to_end_cached_direct_embedding(monkeypatch):
+    """partial_cache_hit runs ViT only for misses, preserves order, and populates cache."""
+    torch = pytest.importorskip("torch")
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "4")
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        SimpleNamespace(EncoderPreprocessResult=SimpleNamespace),
+    )
+
+    ns = epd_encoder._build_stable_identity_namespace(
+        SimpleNamespace(model_type="qwen3_vl", _embedding_dtype="bfloat16"), "smg-image-grid-v1"
+    )
+    forward_indices = []
+
+    class FakeEncoder(_FakeEncoder):
+        tp_size = 1
+        _has_native_item_cache = True
+        _embedding_dims = {"img": 4}
+
+        def __init__(self):
+            super().__init__()
+            self._smg_item_cache = epd_encoder.PerItemEmbeddingCache(4 * 1024 * 1024)
+            self.preprocessor = SimpleNamespace(
+                get_num_patches=lambda row, _mod: int(row[0]) * int(row[1]) * int(row[2])
+            )
+
+        def _build_model_mm_items(self, mm_feature, preprocess_result, indices, modality):
+            grid = preprocess_result.grid_thw
+            offsets = [0]
+            cur = 0
+            for row in grid.tolist():
+                cur += self.preprocessor.get_num_patches(row, modality)
+                offsets.append(cur)
+            return [(idx, mm_feature[offsets[idx] : offsets[idx + 1]]) for idx in indices]
+
+    enc = FakeEncoder()
+    key0 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "11" * 32, [1, 2, 2])
+    key2 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "33" * 32, [1, 2, 2])
+    emb0 = torch.full((1, 4), 42.0)
+    emb2 = torch.full((1, 4), 30.0)
+    enc._smg_item_cache.put(key0, emb0)
+    enc._smg_item_cache.put(key2, emb2)
+
+    bytes_m1 = struct.pack("4f", 1.0, 2.0, 3.0, 4.0)
+    bytes_m3 = struct.pack("4f", 5.0, 5.0, 5.0, 5.0)
+    req = {
+        "req_id": "r-partial-e2e",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "partial_cache_hit",
+                    "hit_indices": [0, 2],
+                    "miss_indices": [1, 3],
+                    "item_keys": [key0.hex(), key2.hex()],
+                    "grid_thw": [[1, 2, 2], [1, 2, 2]],
+                    "token_counts": [1, 1],
+                    "pinned_embeddings": [emb0, emb2],
+                    "shm_name": None,
+                    "shm_nbytes": 0,
+                    "inline_pixels": bytes_m1 + bytes_m3,
+                    "batches": [
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [8, 1],
+                            "pixel_offset": 0,
+                            "pixel_nbytes": len(bytes_m1) + len(bytes_m3),
+                            "grid_thw": [[1, 2, 2], [1, 2, 2]],
+                            "placeholder_lengths": [1, 1],
+                            "item_hashes": ["22" * 32, "44" * 32],
+                        }
+                    ],
+                }
+            },
+            None,
+            None,
+            None,
+        ],
+    }
+
+    bridge = epd_encoder.RustPreprocessorBridge(
+        enc.preprocessor, 4096, stable_identity_ns=ns, tp_size=1
+    )
+    preproc, items_per_req = bridge._materialize_batch([req], SimpleNamespace(name="IMAGE"))
+    assert items_per_req == [4]
+
+    def get_feature_fn(mm_items):
+        forward_indices.append([idx for idx, _ in mm_items])
+        return torch.cat(
+            [feat.sum(dim=0, keepdim=True).expand(1, 4).clone() for _, feat in mm_items]
+        )
+
+    async def fallback(*_a, **_kw):
+        raise AssertionError("original must not run on partial_cache_hit")
+
+    ctx = SimpleNamespace(
+        is_health_check=False,
+        modality=SimpleNamespace(name="IMAGE"),
+        num_items=4,
+        mm_feature=preproc.mm_inputs["pixel_values"],
+        preprocess_result=preproc,
+        get_feature_fn=get_feature_fn,
+    )
+    out = await epd_encoder.cached_compute_direct_embedding(fallback, enc, ctx, keep_on_gpu=False)
+    assert forward_indices == [[0, 1]], "ViT must execute only on the two remapped miss items"
+    assert torch.equal(out[0:1], torch.full((1, 4), 42.0))
+    assert torch.equal(out[1:2], torch.full((1, 4), 10.0))
+    assert torch.equal(out[2:3], torch.full((1, 4), 30.0))
+    assert torch.equal(out[3:4], torch.full((1, 4), 20.0))
+    assert enc._smg_item_cache.contains(preproc._smg_item_keys[1])
+    assert enc._smg_item_cache.contains(preproc._smg_item_keys[3])
+
+
+_FAKE_DTYPE_WIDTH = {"uint8": 1, "float16": 2, "bfloat16": 2, "float32": 4, "int64": 8}
+
+
+class _HitFakeDevice:
+    """Minimal device-agnostic stand-in for ``torch.device`` in torch-less CI."""
+
+    def __init__(self, spec, index=None):
+        if isinstance(spec, _HitFakeDevice):
+            self.type, self.index = spec.type, spec.index
+        elif ":" in str(spec):
+            kind, idx = str(spec).split(":", 1)
+            self.type, self.index = kind, int(idx)
+        else:
+            self.type, self.index = str(spec), index
+
+    def __eq__(self, other):
+        return (
+            isinstance(other, _HitFakeDevice)
+            and self.type == other.type
+            and self.index == other.index
+        )
+
+    def __repr__(self):
+        return f"device(type={self.type!r}, index={self.index!r})"
+
+
+class _HitFakeTensor:
+    """Byte-backed tensor stand-in supporting slices, pinning, and copy tracking."""
+
+    def __init__(self, buf, offset, shape, dtype, device, *, pinned=False, recorder=None):
+        self._buf, self._offset = buf, offset
+        self.shape, self.dtype = tuple(shape), dtype
+        self.device, self._pinned, self._recorder = _HitFakeDevice(device), bool(pinned), recorder
+        self._elem_size = _FAKE_DTYPE_WIDTH[dtype]
+        self.nbytes = math.prod(self.shape) * self._elem_size
+        self.ndim = len(self.shape)
+        self._base_addr = (
+            ctypes.addressof((ctypes.c_ubyte * len(buf)).from_buffer(buf)) if len(buf) else 0
+        )
+
+    def numel(self):
+        return math.prod(self.shape)
+
+    def element_size(self):
+        return self._elem_size
+
+    def data_ptr(self):
+        return self._base_addr + self._offset
+
+    def is_pinned(self):
+        return self._pinned
+
+    def is_contiguous(self):
+        return True
+
+    def contiguous(self):
+        return self
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self if self.device.type == "cpu" else self.to(device="cpu", copy=True)
+
+    def clone(self, memory_format=None):
+        del memory_format
+        if self._recorder is not None:
+            self._recorder["clones"].append(self.shape)
+        return _HitFakeTensor(
+            bytearray(self.raw_bytes()),
+            0,
+            self.shape,
+            self.dtype,
+            self.device,
+            recorder=self._recorder,
+        )
+
+    def to(self, device=None, copy=False, non_blocking=False, memory_format=None):
+        del memory_format
+        target = self.device if device is None else _HitFakeDevice(device)
+        if self._recorder is not None:
+            self._recorder["to_calls"].append((self.device, target, copy, non_blocking))
+        if not copy and target == self.device:
+            return self
+        return _HitFakeTensor(
+            bytearray(self.raw_bytes()), 0, self.shape, self.dtype, target, recorder=self._recorder
+        )
+
+    def __getitem__(self, slc):
+        assert isinstance(slc, slice)
+        start = 0 if slc.start is None else slc.start
+        stop = self.shape[0] if slc.stop is None else slc.stop
+        row_bytes = (math.prod(self.shape[1:]) if len(self.shape) > 1 else 1) * self._elem_size
+        return _HitFakeTensor(
+            self._buf,
+            self._offset + start * row_bytes,
+            (stop - start, *self.shape[1:]),
+            self.dtype,
+            self.device,
+            pinned=self._pinned,
+            recorder=self._recorder,
+        )
+
+    def view(self, dtype):
+        width = _FAKE_DTYPE_WIDTH[dtype]
+        assert self.nbytes % width == 0
+        return _HitFakeTensor(
+            self._buf,
+            self._offset,
+            (self.nbytes // width,),
+            dtype,
+            self.device,
+            pinned=self._pinned,
+            recorder=self._recorder,
+        )
+
+    def reshape(self, shape):
+        shape = tuple(shape)
+        assert math.prod(shape) * self._elem_size == self.nbytes
+        return _HitFakeTensor(
+            self._buf,
+            self._offset,
+            shape,
+            self.dtype,
+            self.device,
+            pinned=self._pinned,
+            recorder=self._recorder,
+        )
+
+    def copy_(self, src, non_blocking=False):
+        assert self.nbytes == src.nbytes
+        if self._recorder is not None:
+            self._recorder["copies"].append(
+                (self.device, src.device, src.is_pinned(), non_blocking, self.nbytes)
+            )
+        self._buf[self._offset : self._offset + self.nbytes] = src._buf[
+            src._offset : src._offset + src.nbytes
+        ]
+        return self
+
+    def raw_bytes(self):
+        return bytes(self._buf[self._offset : self._offset + self.nbytes])
+
+
+def _install_hit_fake_torch(
+    monkeypatch,
+    *,
+    device_type="cuda",
+    event_cls=None,
+    device_mod=None,
+    stream_sync=None,
+    device_sync=None,
+):
+    """Install a device-agnostic fake ``torch`` module forbidding ``torch.cat`` on the hit path."""
+    monkeypatch.delenv(epd_encoder.MOONCAKE_POOL_MB_ENV, raising=False)
+    rec = {
+        "copies": [],
+        "to_calls": [],
+        "clones": [],
+        "empty_calls": [],
+        "events_synced": 0,
+        "stream_syncs": 0,
+        "device_syncs": 0,
+    }
+
+    class _SimpleEvent:
+        def record(self, _stream=None):
+            return None
+
+        def query(self):
+            return True
+
+        def synchronize(self):
+            rec["events_synced"] += 1
+
+    def _default_stream_sync():
+        rec["stream_syncs"] += 1
+        if stream_sync is not None:
+            stream_sync()
+
+    def _default_device_sync(_dev=None):
+        rec["device_syncs"] += 1
+        if device_sync is not None:
+            device_sync()
+
+    resolved_device_mod = (
+        device_mod
+        if device_mod is not None
+        else SimpleNamespace(
+            Event=event_cls or _SimpleEvent,
+            current_stream=lambda _dev: SimpleNamespace(synchronize=_default_stream_sync),
+            synchronize=_default_device_sync,
+            current_device=lambda: 0,
+        )
+    )
+
+    def _empty(shape, dtype="float32", device="cpu"):
+        shape = (shape,) if isinstance(shape, int) else tuple(shape)
+        dev = _HitFakeDevice(device)
+        rec["empty_calls"].append((shape, dtype, dev))
+        return _HitFakeTensor(
+            bytearray(math.prod(shape) * _FAKE_DTYPE_WIDTH[dtype]),
+            0,
+            shape,
+            dtype,
+            dev,
+            recorder=rec,
+        )
+
+    def _split(tensor, sizes, dim=0):
+        assert dim == 0
+        out, off = [], 0
+        for sz in sizes:
+            out.append(tensor[off : off + sz])
+            off += sz
+        return tuple(out)
+
+    def _get_device_module(dev_type):
+        if dev_type == device_type and dev_type != "cpu":
+            return resolved_device_mod
+        raise RuntimeError(f"unsupported device module {dev_type}")
+
+    fake_torch = SimpleNamespace(
+        Tensor=_HitFakeTensor,
+        device=_HitFakeDevice,
+        uint8="uint8",
+        float32="float32",
+        contiguous_format="contiguous",
+        no_grad=nullcontext,
+        inference_mode=nullcontext,
+        empty=_empty,
+        split=_split,
+        cat=lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("hot path must not allocate via torch.cat")
+        ),
+        get_device_module=_get_device_module,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    return fake_torch, rec
+
+
+def _make_hit_tensor(fill_byte, rows, cols, device, *, pinned=False, recorder=None):
+    """Build a deterministic byte-filled fake tensor of shape ``(rows, cols)``."""
+    return _HitFakeTensor(
+        bytearray([fill_byte]) * (rows * cols * 4),
+        0,
+        (rows, cols),
+        "float32",
+        device,
+        pinned=pinned,
+        recorder=recorder,
+    )
+
+
+def _make_hit_ctx(
+    keys, token_counts, feature_map, *, device, recorder, items_per_req=None, req_id="req-hit"
+):
+    """Build a minimal EncodeContext stand-in for ``cached_compute_direct_embedding``."""
+
+    def _get_feature_fn(mm_items):
+        chunks = [feature_map[idx] for idx in mm_items]
+        buf = bytearray()
+        for c in chunks:
+            buf.extend(c.raw_bytes())
+        return _HitFakeTensor(
+            buf,
+            0,
+            (sum(c.shape[0] for c in chunks), chunks[0].shape[1]),
+            chunks[0].dtype,
+            device,
+            recorder=recorder,
+        )
+
+    ctx = SimpleNamespace(
+        req_id=req_id,
+        is_health_check=False,
+        modality=SimpleNamespace(name="IMAGE"),
+        num_items=len(keys),
+        mm_feature=None,
+        preprocess_result=SimpleNamespace(
+            _smg_item_keys=list(keys), token_counts=list(token_counts)
+        ),
+        get_feature_fn=_get_feature_fn,
+    )
+    if items_per_req is not None:
+        ctx.items_per_req = list(items_per_req)
+    return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("device_spec", ["cuda:0", "npu:1", "xpu:0", "musa:0", "cpu"])
+async def test_item_cache_device_agnostic_single_multi_and_partial_hit_without_extra_copies(
+    monkeypatch, device_spec
+):
+    """All device backends assemble single/multi/partial hits into one buffer with zero torch.cat."""
+    is_cpu = device_spec == "cpu"
+    dev_type, dev_idx = (
+        ("cpu", None) if is_cpu else (device_spec.split(":")[0], int(device_spec.split(":")[1]))
+    )
+    _fake_torch, rec = _install_hit_fake_torch(monkeypatch, device_type=dev_type)
+    dev = _HitFakeDevice(dev_type, dev_idx)
+    cache = epd_encoder.PerItemEmbeddingCache(4096)
+    forward_indices = []
+    encoder = SimpleNamespace(
+        tp_size=1,
+        device=dev_type,
+        gpu_id=dev_idx,
+        _smg_item_cache_budget_bytes=cache.max_bytes,
+        _smg_item_cache=cache,
+        _build_model_mm_items=lambda _f, _p, idxs, _m: (
+            forward_indices.append(list(idxs)) or list(idxs)
+        ),
+    )
+    t0 = _make_hit_tensor(0x11, 2, 4, dev, recorder=rec)
+    t1 = _make_hit_tensor(0x22, 3, 4, dev, recorder=rec)
+    t2 = _make_hit_tensor(0x33, 1, 4, dev, recorder=rec)
+    k0, k1, k2 = b"k0" * 16, b"k1" * 16, b"k2" * 16
+
+    async def fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle image requests")
+
+    # 1. Full miss returns miss_embedding directly with zero torch.cat or extra clones.
+    out_miss = await epd_encoder.cached_compute_direct_embedding(
+        fallback,
+        encoder,
+        _make_hit_ctx([k0, k1], [2, 3], {0: t0, 1: t1}, device=dev, recorder=rec),
+        keep_on_gpu=True,
+    )
+    assert forward_indices == [[0, 1]] and out_miss.device == dev
+    assert out_miss.raw_bytes() == t0.raw_bytes() + t1.raw_bytes()
+    assert rec["clones"] == []
+
+    # Replace k0 with a pinned host buffer on accelerators to verify non-blocking H2D + sync.
+    if not is_cpu:
+        cache.put(k0, _make_hit_tensor(0x11, 2, 4, "cpu", pinned=True, recorder=rec))
+
+    # 2. Consecutive single-item hits allocate distinct target buffers without clone/to/cat.
+    rec["copies"].clear()
+    rec["to_calls"].clear()
+    rec["empty_calls"].clear()
+    hit_a = await epd_encoder.cached_compute_direct_embedding(
+        fallback, encoder, _make_hit_ctx([k0], [2], {}, device=dev, recorder=rec), keep_on_gpu=True
+    )
+    hit_b = await epd_encoder.cached_compute_direct_embedding(
+        fallback, encoder, _make_hit_ctx([k0], [2], {}, device=dev, recorder=rec), keep_on_gpu=True
+    )
+    assert forward_indices == [[0, 1]]
+    assert hit_a.device == dev and hit_b.device == dev
+    assert hit_a.raw_bytes() == t0.raw_bytes() and hit_b.raw_bytes() == t0.raw_bytes()
+    assert hit_a.data_ptr() != hit_b.data_ptr(), "consecutive single hits must not alias"
+    assert rec["clones"] == [] and rec["to_calls"] == []
+    assert [nb for *_r, nb, _n in rec["copies"]] == [not is_cpu, not is_cpu]
+    if not is_cpu:
+        assert rec["events_synced"] >= 2, "pinned H2D must await device event off-loop"
+
+    # 3. Multi-item hit [k1 (pageable), k0 (pinned on accel)] uses one target buffer, no torch.cat.
+    rec["copies"].clear()
+    rec["empty_calls"].clear()
+    out_multi = await epd_encoder.cached_compute_direct_embedding(
+        fallback,
+        encoder,
+        _make_hit_ctx([k1, k0], [3, 2], {}, device=dev, recorder=rec),
+        keep_on_gpu=True,
+    )
+    assert out_multi.device == dev and out_multi.shape == (5, 4)
+    assert out_multi.raw_bytes() == t1.raw_bytes() + t0.raw_bytes()
+    assert len(rec["empty_calls"]) == 1, "multi-hit must allocate exactly one target buffer"
+    assert [nb for *_r, nb, _n in rec["copies"]] == [False, not is_cpu]
+
+    # 4. Partial-hit [k0 (hit), k2 (miss)] assembles into one target buffer with zero torch.cat.
+    rec["copies"].clear()
+    rec["empty_calls"].clear()
+    out_partial = await epd_encoder.cached_compute_direct_embedding(
+        fallback,
+        encoder,
+        _make_hit_ctx([k0, k2], [2, 1], {1: t2}, device=dev, recorder=rec),
+        keep_on_gpu=True,
+    )
+    assert forward_indices == [[0, 1], [1]]
+    assert out_partial.device == dev and out_partial.shape == (3, 4)
+    assert out_partial.raw_bytes() == t0.raw_bytes() + t2.raw_bytes()
+    assert len(rec["empty_calls"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("device_spec", ["cuda:0", "npu:0"])
+async def test_item_cache_direct_prestaged_mooncake_pool_avoids_second_device_copy(
+    monkeypatch, device_spec
+):
+    """Single-request cache hits stage straight into MooncakeStagingPool with zero GPU->GPU copy."""
+    dev_type, dev_idx = device_spec.split(":")[0], int(device_spec.split(":")[1])
+    _fake_torch, rec = _install_hit_fake_torch(monkeypatch, device_type=dev_type)
+    dev = _HitFakeDevice(dev_type, dev_idx)
+    registered, staged_batches = {}, []
+    engine = SimpleNamespace(
+        register=lambda ptr, n: registered.__setitem__(ptr, n),
+        deregister=lambda ptr: registered.pop(ptr, None),
+    )
+    cache = epd_encoder.PerItemEmbeddingCache(8192)
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device=dev_type,
+        gpu_id=dev_idx,
+        engine=engine,
+        _smg_item_cache_budget_bytes=cache.max_bytes,
+        _smg_item_cache=cache,
+        _register_shared_mr=lambda *_a: pytest.fail("pool must handle staging"),
+        _deregister_shared_mr=lambda *_a: None,
+        _stage_embedding_batch=lambda embs: staged_batches.extend(embs),
+        _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
+    )
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 4096)
+    pool = epd_encoder._install_mooncake_staging_pool(encoder)
+    assert pool is not None
+
+    k0, k1, k2 = b"a" * 32, b"b" * 32, b"c" * 32
+    h0 = _make_hit_tensor(0x41, 2, 4, "cpu", pinned=True, recorder=rec)
+    h1 = _make_hit_tensor(0x42, 1, 4, "cpu", pinned=True, recorder=rec)
+    cache.put(k0, h0)
+    cache.put(k1, h1)
+
+    async def fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle request")
+
+    try:
+        # 1. Single-request all-hit populates pool slot directly; register_shared_mr does zero copy.
+        rec["copies"].clear()
+        ctx_hit = _make_hit_ctx(
+            [k0, k1], [2, 1], {}, device=dev, recorder=rec, items_per_req=[2], req_id="r-hit"
+        )
+        mm_emb = await epd_encoder.cached_compute_direct_embedding(
+            fallback, encoder, ctx_hit, keep_on_gpu=True
+        )
+        assert pool.hits == 1 and pool.direct_hits == 0 and pool.in_flight_slots == 1
+        assert pool.contains_ptr(mm_emb.data_ptr()) and len(rec["copies"]) == 2
+
+        rec["copies"].clear()
+        view_emb = mm_emb[0:3]
+        mm_data = SimpleNamespace(req_id="r-hit", embedding=view_emb, _mr_ptr=None)
+        encoder._register_shared_mr(mm_data, view_emb)
+        assert rec["copies"] == [] and pool.hits == 1 and pool.direct_hits == 1
+        assert mm_data._mr_ptr == view_emb.data_ptr()
+        assert mm_data.embedding.raw_bytes() == h0.raw_bytes() + h1.raw_bytes()
+        assert mm_emb._smg_prestaged_lease.lease is None, (
+            "claim must transfer lease ownership off mm_emb"
+        )
+        assert ctx_hit.preprocess_result._smg_prestaged_lease.lease is None, (
+            "claim must transfer lease ownership off encode request context"
+        )
+
+        encoder._stage_embedding_batch([mm_data])
+        del mm_emb, view_emb
+        gc.collect()
+        assert pool.in_flight_slots == 1, "mm_data lease must hold slot until deregister"
+        encoder._deregister_shared_mr(mm_data)
+        assert pool.in_flight_slots == 0
+
+        # 2. Single-request partial-hit also pre-stages directly into pool with zero second copy.
+        m2 = _make_hit_tensor(0x43, 1, 4, dev, recorder=rec)
+        ctx_partial = _make_hit_ctx(
+            [k0, k2],
+            [2, 1],
+            {1: m2},
+            device=dev,
+            recorder=rec,
+            items_per_req=[2],
+            req_id="r-partial",
+        )
+        mm_partial = await epd_encoder.cached_compute_direct_embedding(
+            fallback, encoder, ctx_partial, keep_on_gpu=True
+        )
+        rec["copies"].clear()
+        mm_data_p = SimpleNamespace(req_id="r-partial", embedding=mm_partial, _mr_ptr=None)
+        encoder._register_shared_mr(mm_data_p, mm_partial)
+        assert rec["copies"] == [] and pool.direct_hits == 2
+        assert mm_data_p.embedding.raw_bytes() == h0.raw_bytes() + m2.raw_bytes()
+        encoder._deregister_shared_mr(mm_data_p)
+        assert pool.in_flight_slots == 0
+
+        # 3. Unclaimed pre-staged tensor + request context reclaims its slot cleanly on abort/GC.
+        ctx_unclaimed = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="r-unclaimed"
+        )
+        unclaimed = await epd_encoder.cached_compute_direct_embedding(
+            fallback, encoder, ctx_unclaimed, keep_on_gpu=True
+        )
+        assert pool.in_flight_slots == 1
+        del unclaimed, ctx_unclaimed
+        gc.collect()
+        assert pool.in_flight_slots == 0
+
+        # 4. Fused multi-request batch skips pre-staging so per-request slices stage independently.
+        hits_before = pool.hits
+        fused = await epd_encoder.cached_compute_direct_embedding(
+            fallback,
+            encoder,
+            _make_hit_ctx(
+                [k0, k1], [2, 1], {}, device=dev, recorder=rec, items_per_req=[1, 1], req_id="r-f"
+            ),
+            keep_on_gpu=True,
+        )
+        assert pool.hits == hits_before and not pool.contains_ptr(fused.data_ptr())
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_prestaged_view_ownership_allocation_identity_and_stage_abort_cleanup(monkeypatch):
+    """Request-owned pre-staged leases survive dropping ``out`` and reject unmatched slab views."""
+    import inspect
+
+    _fake_torch, rec = _install_hit_fake_torch(monkeypatch, device_type="cuda")
+    dev = _HitFakeDevice("cuda", 0)
+    registered = {}
+    engine = SimpleNamespace(
+        register=lambda ptr, n: registered.__setitem__(ptr, n),
+        deregister=lambda ptr: registered.pop(ptr, None),
+    )
+    cache = epd_encoder.PerItemEmbeddingCache(8192)
+    stage_fail = [False]
+
+    async def _orig_stage_embeddings(_ctx, _reqs, _emb, *, keep_on_gpu=False):
+        if stage_fail[0]:
+            raise RuntimeError("staging aborted before register")
+        return []
+
+    fallback_regs = []
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device="cuda",
+        gpu_id=0,
+        engine=engine,
+        _smg_item_cache_budget_bytes=cache.max_bytes,
+        _smg_item_cache=cache,
+        _register_shared_mr=lambda mm, emb: fallback_regs.append((mm.req_id, emb.data_ptr())),
+        _deregister_shared_mr=lambda *_a: None,
+        _stage_embeddings=_orig_stage_embeddings,
+        _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
+    )
+    # 256-byte one-slot pool (matches MooncakeStagingPool._ALIGN = 256).
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 256)
+    pool = epd_encoder._install_mooncake_staging_pool(encoder)
+    assert pool is not None
+    assert inspect.iscoroutinefunction(encoder._stage_embeddings)
+
+    k0, k1 = b"v" * 32, b"w" * 32
+    h0 = _make_hit_tensor(0x55, 2, 4, "cpu", pinned=True, recorder=rec)
+    h1 = _make_hit_tensor(0xAA, 2, 4, "cpu", pinned=True, recorder=rec)
+    cache.put(k0, h0)
+    cache.put(k1, h1)
+
+    async def fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle request")
+
+    try:
+        # 1. Dropping ``out1`` while ``ctx1`` and ``view1 = out1[:]`` stay alive keeps slot 0 pinned.
+        ctx1 = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-1"
+        )
+        out1 = await epd_encoder.cached_compute_direct_embedding(
+            fallback, encoder, ctx1, keep_on_gpu=True
+        )
+        view1 = out1[:]
+        del out1
+        gc.collect()
+        assert pool.in_flight_slots == 1, "encode request must retain lease while view1 is live"
+
+        # A second hit in the 1-slot pool must fall back off-pool instead of overwriting view1.
+        ctx2 = _make_hit_ctx(
+            [k1], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-2"
+        )
+        out2 = await epd_encoder.cached_compute_direct_embedding(
+            fallback, encoder, ctx2, keep_on_gpu=True
+        )
+        assert not pool.contains_ptr(out2.data_ptr())
+        assert view1.raw_bytes() == h0.raw_bytes(), "second hit must not overwrite live view1"
+
+        # Same-size reshaped view for req-1 claims the verified lease and retains it past staging.
+        reshaped1 = view1.reshape((4, 2))
+        mm_data1 = SimpleNamespace(req_id="req-1", embedding=reshaped1, _mr_ptr=None)
+        encoder._register_shared_mr(mm_data1, reshaped1)
+        assert pool.direct_hits == 1 and mm_data1.embedding.raw_bytes() == h0.raw_bytes()
+        assert ctx1.preprocess_result._smg_prestaged_lease.lease is None
+        await encoder._stage_embeddings(ctx1, [{"req_id": "req-1"}], reshaped1)
+        assert pool.in_flight_slots == 1, "verified lease must survive _stage_embeddings exit"
+        out_other = await epd_encoder.cached_compute_direct_embedding(
+            fallback,
+            encoder,
+            _make_hit_ctx(
+                [k1], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-2b"
+            ),
+            keep_on_gpu=True,
+        )
+        assert not pool.contains_ptr(out_other.data_ptr())
+        assert mm_data1.embedding.raw_bytes() == h0.raw_bytes()
+        encoder._deregister_shared_mr(mm_data1)
+        assert pool.in_flight_slots == 0
+
+        # 2. Aborted request's stale view and mismatched sub-slices are rejected before orig_register.
+        ctx3 = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-aborted"
+        )
+        out3 = await epd_encoder.cached_compute_direct_embedding(
+            fallback, encoder, ctx3, keep_on_gpu=True
+        )
+        stale_view = out3[:]
+        stale_ptr = stale_view.data_ptr()
+        del out3, ctx3
+        gc.collect()
+        assert pool.in_flight_slots == 0
+
+        ctx4 = _make_hit_ctx(
+            [k1], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-live-4"
+        )
+        out4 = await epd_encoder.cached_compute_direct_embedding(
+            fallback, encoder, ctx4, keep_on_gpu=True
+        )
+        assert out4.data_ptr() == stale_ptr and out4.nbytes == stale_view.nbytes
+
+        mm_stale = SimpleNamespace(req_id="req-aborted", embedding=stale_view, _mr_ptr=None)
+        with pytest.raises(ValueError, match="unmatched Mooncake staging slab view"):
+            encoder._register_shared_mr(mm_stale, stale_view)
+        mm_sub = SimpleNamespace(req_id="req-live-4", embedding=out4[0:1], _mr_ptr=None)
+        with pytest.raises(ValueError, match="unmatched Mooncake staging slab view"):
+            encoder._register_shared_mr(mm_sub, out4[0:1])
+        assert fallback_regs == [] and pool.direct_hits == 1
+        mm_data4 = SimpleNamespace(req_id="req-live-4", embedding=out4, _mr_ptr=None)
+        encoder._register_shared_mr(mm_data4, out4)
+        assert pool.direct_hits == 2 and mm_data4.embedding.raw_bytes() == h1.raw_bytes()
+        encoder._deregister_shared_mr(mm_data4)
+        assert pool.in_flight_slots == 0
+
+        # 3. _stage_embeddings abort eagerly discards unclaimed pre-staged slot even while ctx lives.
+        ctx5 = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-stage-abort"
+        )
+        out5 = await epd_encoder.cached_compute_direct_embedding(
+            fallback, encoder, ctx5, keep_on_gpu=True
+        )
+        assert pool.in_flight_slots == 1
+        stage_fail[0] = True
+        with pytest.raises(RuntimeError, match="staging aborted"):
+            await encoder._stage_embeddings(ctx5, [{"req_id": "req-stage-abort"}], out5)
+        assert pool.in_flight_slots == 0, "stage abort must discard unclaimed pre-staged slot"
+        assert ctx5.preprocess_result._smg_prestaged_lease.lease is None
+        assert out5._smg_prestaged_lease.lease is None
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_stage_embeddings_wrapper_preserves_sync_sglang_0_5_23_batch_encode(monkeypatch):
+    """Sync MMEncoder._stage_embeddings (SGLang 0.5.23) stays sync when called by batch_encode."""
+    import inspect
+
+    _fake_torch, rec = _install_hit_fake_torch(monkeypatch, device_type="cuda")
+    dev = _HitFakeDevice("cuda", 0)
+    engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
+    cache = epd_encoder.PerItemEmbeddingCache(8192)
+    staged_items = []
+    stage_fail = [False]
+
+    class _SyncStagingEncoder:
+        rank = 0
+        tp_size = 1
+        transfer_backend = "mooncake"
+        device = "cuda"
+        gpu_id = 0
+
+        def __init__(self):
+            self.engine = engine
+            self._smg_item_cache_budget_bytes = cache.max_bytes
+            self._smg_item_cache = cache
+
+        def _build_model_mm_items(self, _f, _p, idxs, _m):
+            return list(idxs)
+
+        def _register_shared_mr(self, _mm, _emb):
+            pytest.fail("pool must handle staging")
+
+        def _deregister_shared_mr(self, _mm):
+            return None
+
+        def _stage_embedding_batch(self, embs):
+            staged_items.extend(embs)
+
+        def _stage_embeddings(self, ctx, requests, mm_embedding, *, keep_on_gpu=False):
+            if stage_fail[0]:
+                raise RuntimeError("sync staging aborted")
+            mm_data = SimpleNamespace(
+                req_id=requests[0]["req_id"], embedding=mm_embedding, _mr_ptr=None
+            )
+            if keep_on_gpu:
+                self._register_shared_mr(mm_data, mm_embedding[0 : mm_embedding.shape[0]])
+            self._stage_embedding_batch([mm_data])
+            return [(mm_embedding.nbytes, mm_embedding.shape[0], mm_embedding.shape[1], None, None)]
+
+        async def batch_encode(self, ctx, requests):
+            async def fallback(*_a, **_kw):
+                pytest.fail("item cache path must handle request")
+
+            mm_emb = await epd_encoder.cached_compute_direct_embedding(
+                fallback, self, ctx, keep_on_gpu=True
+            )
+            # Mirrors SGLang 0.5.23 server.py: returns sync _stage_embeddings without awaiting.
+            return self._stage_embeddings(ctx, requests, mm_emb, keep_on_gpu=True)
+
+    enc = _SyncStagingEncoder()
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 4096)
+    pool = epd_encoder._install_mooncake_staging_pool(enc)
+    assert pool is not None
+    assert not inspect.iscoroutinefunction(enc._stage_embeddings)
+
+    k0 = b"s" * 32
+    h0 = _make_hit_tensor(0x3C, 2, 4, "cpu", pinned=True, recorder=rec)
+    cache.put(k0, h0)
+    try:
+        ctx_ok = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="sync-1"
+        )
+        results = await enc.batch_encode(ctx_ok, [{"req_id": "sync-1"}])
+        assert isinstance(results, list) and not inspect.isawaitable(results)
+        assert len(results) == 1 and results[0][0] == h0.nbytes
+        assert len(staged_items) == 1 and pool.direct_hits == 1
+        assert staged_items[0].embedding.raw_bytes() == h0.raw_bytes()
+        enc._deregister_shared_mr(staged_items[0])
+        assert pool.in_flight_slots == 0
+
+        stage_fail[0] = True
+        ctx_abort = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="sync-abort"
+        )
+        with pytest.raises(RuntimeError, match="sync staging aborted"):
+            await enc.batch_encode(ctx_abort, [{"req_id": "sync-abort"}])
+        assert pool.in_flight_slots == 0, "sync stage abort must discard unclaimed slot"
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_missing_device_sync_api_forbids_async_copy_and_prestaging(monkeypatch):
+    """Non-CPU backends without Event or synchronize stay synchronous and bypass pooled staging."""
+    _fake_torch, rec = _install_hit_fake_torch(
+        monkeypatch, device_type="npu", device_mod=SimpleNamespace()
+    )
+    dev = _HitFakeDevice("npu", 0)
+    orig_copy = _HitFakeTensor.copy_
+    deferred_async_writes = []
+
+    def _delayed_nonblocking_copy(self, src, non_blocking=False):
+        if non_blocking and self.device.type != "cpu":
+            rec["copies"].append(
+                (self.device, src.device, src.is_pinned(), non_blocking, self.nbytes)
+            )
+            payload = src.raw_bytes()
+            dst_buf, dst_off, dst_len = self._buf, self._offset, self.nbytes
+            deferred_async_writes.append(
+                lambda: dst_buf.__setitem__(slice(dst_off, dst_off + dst_len), payload)
+            )
+            return self
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(_HitFakeTensor, "copy_", _delayed_nonblocking_copy)
+
+    fallback_registered = {}
+    fallback_deregistered = []
+    engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device="npu",
+        gpu_id=0,
+        engine=engine,
+        _register_shared_mr=lambda mm, emb: (
+            fallback_registered.__setitem__(mm.req_id, emb.raw_bytes()),
+            setattr(mm, "_mr_ptr", emb.data_ptr()),
+        ),
+        _deregister_shared_mr=lambda mm: (
+            fallback_deregistered.append(mm._mr_ptr),
+            setattr(mm, "_mr_ptr", None),
+        ),
+    )
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 2048)
+    pool = epd_encoder._install_mooncake_staging_pool(encoder)
+    assert pool is not None
+    pinned_hit = _make_hit_tensor(0x55, 2, 4, "cpu", pinned=True, recorder=rec)
+    dev_miss = _make_hit_tensor(0x34, 1, 4, dev, recorder=rec)
+    try:
+        confirmed = [False]
+        assert await epd_encoder._sync_and_confirm(None, None, confirmed) == (False, False)
+        assert confirmed == [False], "missing sync API must never report copy confirmation"
+
+        rec["copies"].clear()
+        out = await epd_encoder._assemble_embedding_slices(
+            [pinned_hit, dev_miss],
+            dev,
+            staging_pool=pool,
+            req_id="req-no-sync",
+            owner=SimpleNamespace(),
+        )
+        assert pool.hits == 0 and pool.in_flight_slots == 0
+        assert not pool.contains_ptr(out.data_ptr())
+        assert [nb for *_r, nb, _n in rec["copies"]] == [False, False], (
+            "must not submit non_blocking copies without a usable completion fence"
+        )
+        expected = pinned_hit.raw_bytes() + dev_miss.raw_bytes()
+        assert out.raw_bytes() == expected
+
+        # _register_shared_mr must also bypass pooled async copy without a completion fence.
+        mm_data = SimpleNamespace(req_id="req-no-sync", embedding=out, _mr_ptr=None)
+        encoder._register_shared_mr(mm_data, out)
+        assert deferred_async_writes == [], "no unfenced non_blocking copy may be submitted"
+        assert pool.hits == 0 and pool.fallbacks == 1 and pool.in_flight_slots == 0
+        assert fallback_registered == {"req-no-sync": expected}
+        assert mm_data._mr_ptr == out.data_ptr()
+
+        encoder._deregister_shared_mr(mm_data)
+        assert fallback_deregistered == [out.data_ptr()] and mm_data._mr_ptr is None
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_event_api_falls_back_to_stream_and_device_fences(monkeypatch):
+    """Incomplete events fall back to stream/device fences after copy submission and on rollback."""
+    stream_syncs = [0]
+    device_syncs = [0]
+    pending_writes = []
+    dev_sync_observed_pending = []
+    fail_device_sync = [False]
+
+    class _NoSyncEvent:
+        def record(self, _stream=None):
+            return None
+
+    class _NoRecordEvent:
+        def synchronize(self):
+            return None
+
+    active_event_cls = [_NoSyncEvent]
+
+    def _run_stream_sync():
+        stream_syncs[0] += 1
+        while pending_writes:
+            pending_writes.pop(0)()
+
+    def _run_device_sync(_dev=None):
+        device_syncs[0] += 1
+        dev_sync_observed_pending.append(len(pending_writes))
+        if fail_device_sync[0]:
+            raise RuntimeError("device sync failed")
+        while pending_writes:
+            pending_writes.pop(0)()
+
+    incomplete_mod = SimpleNamespace(
+        Event=lambda: active_event_cls[0](),
+        current_stream=lambda _dev: SimpleNamespace(synchronize=_run_stream_sync),
+        synchronize=_run_device_sync,
+    )
+    _fake_torch, rec = _install_hit_fake_torch(
+        monkeypatch, device_type="cuda", device_mod=incomplete_mod
+    )
+    orig_copy = _HitFakeTensor.copy_
+
+    def _deferred_nonblocking_copy(self, src, non_blocking=False):
+        if non_blocking and self.device.type != "cpu":
+            rec["copies"].append(
+                (self.device, src.device, src.is_pinned(), non_blocking, self.nbytes)
+            )
+            payload = src.raw_bytes()
+            dst_buf, dst_off, dst_len = self._buf, self._offset, self.nbytes
+            pending_writes.append(
+                lambda: dst_buf.__setitem__(slice(dst_off, dst_off + dst_len), payload)
+            )
+            return self
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(_HitFakeTensor, "copy_", _deferred_nonblocking_copy)
+
+    dev = _HitFakeDevice("cuda", 0)
+    event, stream, dev_sync = epd_encoder._prepare_device_sync(dev)
+    assert event is None and stream is not None and callable(dev_sync)
+
+    # Direct rollback drain with an incomplete event still falls through to stream/device fences.
+    assert epd_encoder._drain_device_copy(event=_NoSyncEvent(), stream=stream, device_sync=dev_sync)
+    assert stream_syncs[0] == 1
+
+    # 1. Assembly with event missing synchronize() defers copy until device_sync runs AFTER copy.
+    engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device="cuda",
+        gpu_id=0,
+        engine=engine,
+        _register_shared_mr=lambda *_a: pytest.fail("pool must handle staging"),
+        _deregister_shared_mr=lambda *_a: None,
+    )
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 2048)
+    pool = epd_encoder._install_mooncake_staging_pool(encoder)
+    assert pool is not None
+    pinned_hit = _make_hit_tensor(0x44, 2, 4, "cpu", pinned=True, recorder=rec)
+    try:
+        owner = SimpleNamespace()
+        out = await epd_encoder._assemble_embedding_slices(
+            [pinned_hit], dev, staging_pool=pool, req_id="req-nosync-ev", owner=owner
+        )
+        assert device_syncs[0] == 1 and dev_sync_observed_pending == [1]
+        assert not pending_writes and pool.in_flight_slots == 1
+        assert out.raw_bytes() == pinned_hit.raw_bytes()
+        pool.discard_prestaged("req-nosync-ev")
+        assert pool.in_flight_slots == 0
+
+        # 2. Fallback MR registration with event missing record() and failing device_sync still
+        #    drains via the unused issuing stream and releases the slot.
+        active_event_cls[0] = _NoRecordEvent
+        fail_device_sync[0] = True
+        stream_syncs[0] = 0
+        dev_src = _make_hit_tensor(0x77, 2, 4, dev, recorder=rec)
+        mm_fb = SimpleNamespace(req_id="req-fb-drain", embedding=dev_src, _mr_ptr=None)
+        with pytest.raises(RuntimeError, match="device sync failed"):
+            encoder._register_shared_mr(mm_fb, dev_src)
+        assert stream_syncs[0] == 1 and not pending_writes, (
+            "rollback must drain pending write via unused stream after device_sync fails"
+        )
+        assert pool.in_flight_slots == 0 and not pool._pinned_failed_slots
+    finally:
+        pending_writes.clear()
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_unreleased(
+    monkeypatch,
+):
+    """Only requests participating in an unconfirmed failed batch are quarantined and unreleased."""
+    import weakref
+
+    active_reservations = [0]
+
+    class _Reservation:
+        def __init__(self, nbytes):
+            self.nbytes = nbytes
+            active_reservations[0] += nbytes
+
+        def __del__(self):
+            active_reservations[0] -= self.nbytes
+
+    class _BrokenEvent:
+        def record(self, _stream=None):
+            return None
+
+        def query(self):
+            return False
+
+        def synchronize(self):
+            raise RuntimeError("event sync failed")
+
+    _fake_torch, rec = _install_hit_fake_torch(
+        monkeypatch,
+        device_type="cuda",
+        event_cls=_BrokenEvent,
+        stream_sync=lambda: (_ for _ in ()).throw(RuntimeError("stream sync failed")),
+        device_sync=lambda: (_ for _ in ()).throw(RuntimeError("device sync failed")),
+    )
+    dev = _HitFakeDevice("cuda", 0)
+    cache = epd_encoder.PerItemEmbeddingCache(96)
+    hit_key = b"z" * 32
+    other_key = b"x" * 32
+    hit_tensor = _make_hit_tensor(0x66, 2, 4, "cpu", pinned=True, recorder=rec)
+    other_tensor = _make_hit_tensor(0x22, 2, 4, "cpu", pinned=True, recorder=rec)
+    miss_tensor = _make_hit_tensor(0x99, 2, 4, dev, recorder=rec)
+    evicted_ref = weakref.ref(hit_tensor)
+    cache.put(hit_key, hit_tensor)
+    cache.put(other_key, other_tensor)
+    del hit_tensor, other_tensor
+
+    async def _noop_async(_rid):
+        return None
+
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device="cuda",
+        gpu_id=0,
+        _smg_item_cache_budget_bytes=96,
+        _smg_item_cache=cache,
+        _smg_reserve_cpu_bytes=lambda n: _Reservation(n),
+        _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
+        abandon_request=_noop_async,
+        release_request=_noop_async,
+        clear_abandoned_request=lambda _rid: None,
+    )
+
+    class _GridTensor:
+        def __init__(self, rows):
+            self.rows = [list(r) for r in rows]
+            self.dtype = "int64"
+            self.ndim = 2
+            self.shape = (len(self.rows), 3)
+
+        def __len__(self):
+            return len(self.rows)
+
+        def __getitem__(self, idx):
+            if isinstance(idx, list):
+                return _GridTensor([self.rows[i] for i in idx])
+            return self.rows[idx]
+
+    class _FakePreprocessResult:
+        def __init__(self, mm_inputs, grid_thw, token_counts):
+            self.mm_inputs = mm_inputs
+            self.grid_thw = grid_thw
+            self.token_counts = token_counts
+
+    bridge = epd_encoder.RustPreprocessorBridge(
+        SimpleNamespace(get_num_patches=lambda _r, _m: 4),
+        max_artifact_bytes=1024,
+        stable_identity_ns=b"ns",
+        tp_size=1,
+        item_cache_enabled=True,
+    )
+
+    async def _fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle request")
+
+    cancel_gate = asyncio.Event()
+    failed_done = asyncio.Event()
+    cancelled_after_fail = [False]
+    forward_calls = []
+
+    async def _fake_execute_pipeline(enc, _submitter, native, **_kw):
+        rid = native["req_id"]
+        if rid == "rid-delivered":
+            # Independently delivered hit sharing ``hit_key`` completes cleanly.
+            entry = native_encoder.entries[rid]
+            entry.delivered.set()
+            return
+        if rid == "rid-cancelled":
+            # Unrelated overlapping request waits until failed batch completes, then cancels.
+            cancel_gate.set()
+            await asyncio.wait_for(failed_done.wait(), timeout=2.0)
+            cancelled_after_fail[0] = True
+            raise asyncio.CancelledError
+        # Materialize a mixed V2 batch (compact miss + ID-cache hit) via a single-pass iterator,
+        # placing the ID-cache-hit request second so partial-hit assembly must use _smg_batch_rids.
+        pinned = native["mm_items"][0][epd_encoder.ARTIFACT_V2_KEY]["pinned_embeddings"]
+        req_first = {
+            "req_id": "rid-fused-first",
+            "mm_items": [
+                {
+                    epd_encoder.ARTIFACT_V2_KEY: {
+                        "kind": "compact",
+                        "shm_name": None,
+                        "shm_nbytes": 0,
+                        "inline_pixels": bytes(16),
+                        "batches": [
+                            {
+                                "pixel_dtype": "float32",
+                                "pixel_shape": [4, 1],
+                                "pixel_offset": 0,
+                                "pixel_nbytes": 16,
+                                "grid_thw": [[1, 2, 2]],
+                                "placeholder_lengths": [2],
+                                "item_hashes": ["aa" * 32],
+                            }
+                        ],
+                    }
+                }
+            ],
+        }
+        req_second = {
+            "req_id": rid,
+            "mm_items": [
+                {
+                    epd_encoder.ARTIFACT_V2_KEY: {
+                        "kind": "cache_hit",
+                        "item_keys": [hit_key.hex()],
+                        "grid_thw": [[1, 2, 2]],
+                        "token_counts": [2],
+                        "pinned_embeddings": [pinned[0]],
+                    }
+                }
+            ],
+        }
+        orig_cat = _fake_torch.cat
+        _fake_torch.int64 = "int64"
+        _fake_torch.float16 = "float16"
+        _fake_torch.bfloat16 = "bfloat16"
+        _fake_torch.frombuffer = lambda buf, dtype, count, offset=0: _HitFakeTensor(
+            bytearray(buf), offset, (count,), dtype, "cpu", recorder=rec
+        )
+        _fake_torch.tensor = lambda rows, dtype=None: _GridTensor(rows)
+        _fake_torch.cat = lambda seq, dim=0: _GridTensor([r for g in seq for r in g.rows])
+        try:
+            preproc, items_per_req = bridge._materialize_batch(
+                iter([req_first, req_second]), SimpleNamespace(name="IMAGE")
+            )
+        finally:
+            _fake_torch.cat = orig_cat
+        assert preproc._smg_batch_rids == ("rid-fused-first", rid)
+        ctx = SimpleNamespace(
+            req_id="rid-fused-first",
+            is_health_check=False,
+            modality=SimpleNamespace(name="IMAGE"),
+            num_items=2,
+            mm_feature=preproc.mm_inputs["pixel_values"],
+            preprocess_result=preproc,
+            items_per_req=items_per_req,
+            get_feature_fn=lambda mm_items: forward_calls.append(list(mm_items)) or miss_tensor,
+        )
+        try:
+            await epd_encoder.cached_compute_direct_embedding(_fallback, enc, ctx, keep_on_gpu=True)
+        finally:
+            failed_done.set()
+
+    published_errors = []
+    fake_server = SimpleNamespace(
+        meta_registry=SimpleNamespace(
+            publish=lambda rid, *a, error=None: asyncio.sleep(
+                0, result=published_errors.append((rid, error))
+            )
+        )
+    )
+    fake_runtime = SimpleNamespace(execute_encode_pipeline=_fake_execute_pipeline)
+    fake_preprocessor = SimpleNamespace(EncoderPreprocessResult=_FakePreprocessResult)
+    fake_req_types = SimpleNamespace(
+        Modality=SimpleNamespace(from_str=lambda s: SimpleNamespace(name=s.upper()))
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.encoder.server", fake_server)
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.encoder.runtime", fake_runtime)
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.disaggregation.encoder.preprocessor", fake_preprocessor
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", fake_req_types)
+
+    native_encoder = epd_encoder.NativeEncoder(
+        {"max_images": 16},
+        SimpleNamespace(encoder=encoder, scheduler=None, send_sockets=None),
+        reserve_cpu=lambda n: _Reservation(n),
+    )
+
+    def _cmd(rid, key_bytes):
+        return {
+            "rid": rid,
+            "remaining_ms": 5000,
+            "prefill_host": "127.0.0.1:0",
+            "num_parts": 1,
+            "part_idx": 0,
+            "item_count": 1,
+            "embedding_tokens": 2,
+            "modality": "image",
+            "artifact_v2": {"kind": "cache_hit", "item_keys": [key_bytes.hex()]},
+        }
+
+    cancel_task = None
+    try:
+        # Start overlapping cancelled hit on another key, run failed fused batch (non-first hit),
+        # and run an independently delivered hit sharing the exact same cached tensor.
+        cancel_task = asyncio.create_task(
+            native_encoder.execute(_cmd("rid-cancelled", other_key), b"")
+        )
+        await asyncio.wait_for(cancel_gate.wait(), timeout=2.0)
+        failed_receipt = await native_encoder.execute(_cmd("rid-fused-hit", hit_key), b"")
+        cancel_receipt = await asyncio.wait_for(cancel_task, timeout=2.0)
+        delivered_receipt = await native_encoder.execute(_cmd("rid-delivered", hit_key), b"")
+
+        assert forward_calls == [[0]], (
+            "mixed batch must execute the partial-hit ViT forward path for the compact miss"
+        )
+        assert failed_receipt["released"] is False, (
+            "non-first ID-cache hit in failed fused batch must report released=False"
+        )
+        assert "event sync failed" in failed_receipt["error"]
+        assert cancelled_after_fail[0] is True, (
+            "overlapping request must cancel after failed_done instead of timing out"
+        )
+        assert cancel_receipt["released"] is True and cancel_receipt["error"] == "CancelledError", (
+            "overlapping cancelled hit outside the failed batch must still release cleanly"
+        )
+        assert delivered_receipt["released"] is True and delivered_receipt["error"] is None, (
+            "independently delivered hit sharing a cached tensor must not be quarantined"
+        )
+        # Evict hit_key from cache so only the quarantined copy retains it.
+        cache.put(b"e" * 32, _make_hit_tensor(0x11, 2, 4, "cpu", recorder=rec))
+        cache.put(b"f" * 32, _make_hit_tensor(0x12, 2, 4, "cpu", recorder=rec))
+        cache.put(b"g" * 32, _make_hit_tensor(0x13, 2, 4, "cpu", recorder=rec))
+        await asyncio.sleep(0.05)
+        gc.collect()
+        assert evicted_ref() is not None, "evicted ID-cache hit must remain pinned"
+        assert active_reservations[0] == 32, (
+            "only the quarantined entry's 32-byte reservation should remain charged"
+        )
+    finally:
+        if cancel_task is not None and not cancel_task.done():
+            cancel_task.cancel()
+            await asyncio.gather(cancel_task, return_exceptions=True)
+        with epd_encoder._PINNED_UNCONFIRMED_COPY_REFS_LOCK:
+            epd_encoder._PINNED_UNCONFIRMED_COPY_REFS.clear()
+        for _ in range(50):
+            gc.collect()
+            if active_reservations[0] == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert active_reservations[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_prestaged_slot_discarded_when_metrics_fails_or_rank0_releases(monkeypatch):
+    """Pre-staging cleans up on post-assembly metrics failure and in ``_release_rank0_request``."""
+    _fake_torch, rec = _install_hit_fake_torch(monkeypatch, device_type="cuda")
+    dev = _HitFakeDevice("cuda", 0)
+    engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
+    cache = epd_encoder.PerItemEmbeddingCache(4096)
+
+    async def _noop_async(_rid):
+        return None
+
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device="cuda",
+        gpu_id=0,
+        engine=engine,
+        _smg_item_cache_budget_bytes=cache.max_bytes,
+        _smg_item_cache=cache,
+        _register_shared_mr=lambda *_a: None,
+        _deregister_shared_mr=lambda *_a: None,
+        _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
+        abandon_request=_noop_async,
+        release_request=_noop_async,
+        clear_abandoned_request=lambda _rid: None,
+    )
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 256)
+    pool = epd_encoder._install_mooncake_staging_pool(encoder)
+    assert pool is not None
+
+    k0 = b"m" * 32
+    cache.put(k0, _make_hit_tensor(0x33, 2, 4, "cpu", pinned=True, recorder=rec))
+
+    async def _fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle request")
+
+    try:
+        # 1. Metrics failure right after all-hit assembly immediately discards pre-staged slot.
+        orig_metrics = epd_encoder._record_item_cache_metrics
+        monkeypatch.setattr(
+            epd_encoder,
+            "_record_item_cache_metrics",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("metrics boom")),
+        )
+        ctx_m = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-metrics-err"
+        )
+        with pytest.raises(RuntimeError, match="metrics boom"):
+            await epd_encoder.cached_compute_direct_embedding(
+                _fallback, encoder, ctx_m, keep_on_gpu=True
+            )
+        assert pool.in_flight_slots == 0, "metrics failure must discard pre-staged slot immediately"
+
+        # 2. Failure after cached_compute_direct_embedding returns (before _stage_embeddings) is
+        #    reclaimed by _release_rank0_request even while the returned tensor stays referenced.
+        monkeypatch.setattr(epd_encoder, "_record_item_cache_metrics", orig_metrics)
+        ctx_r = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-pre-stage-err"
+        )
+        held_result = await epd_encoder.cached_compute_direct_embedding(
+            _fallback, encoder, ctx_r, keep_on_gpu=True
+        )
+        assert pool.in_flight_slots == 1
+        await epd_encoder._release_rank0_request(encoder, "req-pre-stage-err")
+        assert pool.in_flight_slots == 0, (
+            "_release_rank0_request must discard unclaimed pre-staged slot even if tensor is held"
+        )
+        assert held_result._smg_prestaged_lease.lease is None
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_unpooled_assembly_failure_drains_stream_while_retaining_source_ownership(
+    monkeypatch,
+):
+    """Unpooled post-submission failure drains via backup fences or pins sources when all fail."""
+    import weakref
+
+    dev = _HitFakeDevice("cuda", 0)
+    evicted_ref = [None]
+    active_reservations = [0]
+    drain_observations = []
+    mode = {"fail_record": True, "fail_event_sync": False, "fail_stream": False, "fail_dev": False}
+
+    class _Reservation:
+        def __init__(self, nbytes):
+            self.nbytes = nbytes
+            active_reservations[0] += nbytes
+
+        def __del__(self):
+            active_reservations[0] -= self.nbytes
+
+    class _FaultEvent:
+        def record(self, _stream=None):
+            if mode["fail_record"]:
+                raise RuntimeError("event.record failed")
+
+        def query(self):
+            return False
+
+        def synchronize(self):
+            if mode["fail_record"]:
+                pytest.fail("unrecorded event must not synchronize")
+            if mode["fail_event_sync"]:
+                raise RuntimeError("event.synchronize failed")
+
+    def _on_stream_sync():
+        drain_observations.append(("stream", evicted_ref[0]() is not None, active_reservations[0]))
+        if mode["fail_stream"]:
+            raise RuntimeError("stream.synchronize failed")
+
+    def _on_device_sync():
+        drain_observations.append(("device", evicted_ref[0]() is not None, active_reservations[0]))
+        if mode["fail_dev"]:
+            raise RuntimeError("device.synchronize failed")
+
+    _fake_torch, rec = _install_hit_fake_torch(
+        monkeypatch,
+        device_type="cuda",
+        event_cls=_FaultEvent,
+        stream_sync=_on_stream_sync,
+        device_sync=_on_device_sync,
+    )
+
+    async def fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle request")
+
+    def _make_setup():
+        cache = epd_encoder.PerItemEmbeddingCache(32)
+        enc = SimpleNamespace(
+            tp_size=1,
+            device="cuda",
+            gpu_id=0,
+            _smg_item_cache_budget_bytes=32,
+            _smg_item_cache=cache,
+            _smg_reserve_cpu_bytes=lambda n: _Reservation(n),
+            _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
+        )
+        hit = _make_hit_tensor(0x77, 2, 4, "cpu", pinned=True, recorder=rec)
+        evicted_ref[0] = weakref.ref(hit)
+        cache.put(b"u" * 32, hit)
+        del hit
+        miss = _make_hit_tensor(0x88, 2, 4, dev, recorder=rec)
+        ctx = _make_hit_ctx(
+            [b"u" * 32, b"v" * 32],
+            [2, 2],
+            {1: miss},
+            device=dev,
+            recorder=rec,
+            items_per_req=[1, 1],
+        )
+        return enc, ctx
+
+    async def _flush_gc_until_zero():
+        for _ in range(50):
+            gc.collect()
+            if active_reservations[0] == 0:
+                return
+            await asyncio.sleep(0.01)
+
+    try:
+        # 1. event.record() failure drains via stream.synchronize() while sources stay alive.
+        enc1, ctx1 = _make_setup()
+        with pytest.raises(RuntimeError, match="event.record failed"):
+            await epd_encoder.cached_compute_direct_embedding(
+                fallback, enc1, ctx1, keep_on_gpu=True
+            )
+        assert drain_observations == [("stream", True, 32)]
+        del enc1, ctx1
+        await _flush_gc_until_zero()
+        assert active_reservations[0] == 0
+
+        # 2. event.synchronize() failure falls back to backup stream/device fence cleanly.
+        drain_observations.clear()
+        mode.update(fail_record=False, fail_event_sync=True, fail_stream=True, fail_dev=False)
+        enc2, ctx2 = _make_setup()
+        with pytest.raises(RuntimeError, match="event.synchronize failed"):
+            await epd_encoder.cached_compute_direct_embedding(
+                fallback, enc2, ctx2, keep_on_gpu=True
+            )
+        assert drain_observations == [("stream", True, 32), ("device", True, 32)]
+        del enc2, ctx2
+        await _flush_gc_until_zero()
+        assert active_reservations[0] == 0
+
+        # 3. When event, stream, and device sync ALL fail, evicted tensor + reservation stay pinned.
+        drain_observations.clear()
+        mode.update(fail_record=False, fail_event_sync=True, fail_stream=True, fail_dev=True)
+        enc3, ctx3 = _make_setup()
+        with pytest.raises(RuntimeError, match="event.synchronize failed"):
+            await epd_encoder.cached_compute_direct_embedding(
+                fallback, enc3, ctx3, keep_on_gpu=True
+            )
+        assert drain_observations == [("stream", True, 32), ("device", True, 32)]
+        del enc3, ctx3
+        await asyncio.sleep(0.05)
+        gc.collect()
+        assert evicted_ref[0]() is not None, "unconfirmed evicted host tensor must stay pinned"
+        assert active_reservations[0] >= 32, "unconfirmed CPU reservation must stay pinned"
+    finally:
+        with epd_encoder._PINNED_UNCONFIRMED_COPY_REFS_LOCK:
+            epd_encoder._PINNED_UNCONFIRMED_COPY_REFS.clear()
+        await _flush_gc_until_zero()
+        assert active_reservations[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_prestaged_pending_device_event_handoff_and_sync_failure_quarantine(monkeypatch):
+    """Pending device events from pageable-hit + device-miss pre-staging fence before publication."""
+    dev = _HitFakeDevice("cuda", 0)
+    pending_writes = []
+    fail_sync = [False]
+
+    class _DelayedEvent:
+        def __init__(self):
+            self._captured = []
+            self.synced = False
+
+        def record(self, _stream=None):
+            self._captured.extend(pending_writes)
+            pending_writes.clear()
+
+        def query(self):
+            return self.synced
+
+        def synchronize(self):
+            if fail_sync[0]:
+                raise RuntimeError("fence sync failed")
+            while self._captured:
+                self._captured.pop(0)()
+            self.synced = True
+
+    _fake_torch, rec = _install_hit_fake_torch(
+        monkeypatch, device_type="cuda", event_cls=_DelayedEvent
+    )
+    orig_copy = _HitFakeTensor.copy_
+
+    def _delayed_copy(self, src, non_blocking=False):
+        if non_blocking and self.device == src.device and self.device.type != "cpu":
+            rec["copies"].append(
+                (self.device, src.device, src.is_pinned(), non_blocking, self.nbytes)
+            )
+            payload = src.raw_bytes()
+            dst_buf, dst_off, dst_len = self._buf, self._offset, self.nbytes
+
+            def _commit():
+                dst_buf[dst_off : dst_off + dst_len] = payload
+
+            pending_writes.append(_commit)
+            return self
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(_HitFakeTensor, "copy_", _delayed_copy)
+
+    async def fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle request")
+
+    def _make_encoder(*, with_stage_batch):
+        cache = epd_encoder.PerItemEmbeddingCache(8192)
+        published = []
+        engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
+        enc = SimpleNamespace(
+            rank=0,
+            tp_size=1,
+            transfer_backend="mooncake",
+            device="cuda",
+            gpu_id=0,
+            engine=engine,
+            _smg_item_cache_budget_bytes=cache.max_bytes,
+            _smg_item_cache=cache,
+            _register_shared_mr=lambda *_a: pytest.fail("pool must handle staging"),
+            _deregister_shared_mr=lambda *_a: None,
+            _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
+        )
+        if with_stage_batch:
+            enc._stage_embedding_batch = lambda embs: published.extend(
+                (m.req_id, m.embedding.raw_bytes()) for m in embs
+            )
+        monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 4096)
+        pool = epd_encoder._install_mooncake_staging_pool(enc)
+        return enc, pool, cache, published
+
+    k0, k1 = b"p" * 32, b"q" * 32
+    pageable_hit = _make_hit_tensor(0x21, 2, 4, "cpu", pinned=False, recorder=rec)
+    dev_miss = _make_hit_tensor(0x65, 1, 4, dev, recorder=rec)
+    expected = pageable_hit.raw_bytes() + dev_miss.raw_bytes()
+
+    # 1. With _stage_embedding_batch: record() captures write; batch staging fences before publish.
+    enc_b, pool_b, cache_b, published_b = _make_encoder(with_stage_batch=True)
+    cache_b.put(k0, pageable_hit)
+    try:
+        ctx_b = _make_hit_ctx(
+            [k0, k1],
+            [2, 1],
+            {1: dev_miss},
+            device=dev,
+            recorder=rec,
+            items_per_req=[2],
+            req_id="rb",
+        )
+        out_b = await epd_encoder.cached_compute_direct_embedding(
+            fallback, enc_b, ctx_b, keep_on_gpu=True
+        )
+        assert not pending_writes, "assembly must record its event to capture pending D2D writes"
+        assert out_b.raw_bytes() != expected, "delayed D2D copy must not be committed before sync"
+        mm_b = SimpleNamespace(req_id="rb", embedding=out_b, _mr_ptr=None)
+        enc_b._register_shared_mr(mm_b, out_b)
+        assert pool_b.direct_hits == 1 and mm_b._smg_staging_event is not None
+        assert mm_b.embedding.raw_bytes() != expected
+        enc_b._stage_embedding_batch([mm_b])
+        assert mm_b._smg_staging_event is None and published_b == [("rb", expected)]
+        enc_b._deregister_shared_mr(mm_b)
+        assert pool_b.in_flight_slots == 0
+    finally:
+        pool_b.close()
+
+    # 2. Without _stage_embedding_batch: register fences recorded event, or quarantines on failure.
+    enc_s, pool_s, cache_s, _ = _make_encoder(with_stage_batch=False)
+    cache_s.put(k0, pageable_hit)
+    try:
+        ctx_ok = _make_hit_ctx(
+            [k0, k1],
+            [2, 1],
+            {1: dev_miss},
+            device=dev,
+            recorder=rec,
+            items_per_req=[2],
+            req_id="rs-ok",
+        )
+        out_ok = await epd_encoder.cached_compute_direct_embedding(
+            fallback, enc_s, ctx_ok, keep_on_gpu=True
+        )
+        assert not pending_writes and out_ok.raw_bytes() != expected
+        mm_ok = SimpleNamespace(req_id="rs-ok", embedding=out_ok, _mr_ptr=None)
+        enc_s._register_shared_mr(mm_ok, out_ok)
+        assert mm_ok._smg_staging_event is None and mm_ok.embedding.raw_bytes() == expected
+        enc_s._deregister_shared_mr(mm_ok)
+        assert pool_s.in_flight_slots == 0
+
+        # Sync failure in register_shared_mr must disarm lease and quarantine the slot.
+        k2 = b"r" * 32
+        dev_miss_err = _make_hit_tensor(0x7A, 1, 4, dev, recorder=rec)
+        expected_err = pageable_hit.raw_bytes() + dev_miss_err.raw_bytes()
+        ctx_err = _make_hit_ctx(
+            [k0, k2],
+            [2, 1],
+            {1: dev_miss_err},
+            device=dev,
+            recorder=rec,
+            items_per_req=[2],
+            req_id="rs-err",
+        )
+        out_err = await epd_encoder.cached_compute_direct_embedding(
+            fallback, enc_s, ctx_err, keep_on_gpu=True
+        )
+        assert not pending_writes and out_err.raw_bytes() != expected_err
+        fail_sync[0] = True
+        mm_err = SimpleNamespace(req_id="rs-err", embedding=out_err, _mr_ptr=None)
+        with pytest.raises(RuntimeError, match="fence sync failed"):
+            enc_s._register_shared_mr(mm_err, out_err)
+        del out_err, ctx_err, mm_err
+        gc.collect()
+        assert pool_s.in_flight_slots == 1 and len(pool_s._pinned_failed_slots) == 1
+    finally:
+        pending_writes.clear()
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            epd_encoder._PINNED_FAILED_SLABS.clear()
+        pool_s.close()
+
+
+@pytest.mark.asyncio
+async def test_prestaged_assembly_rollback_handles_cancel_sync_error_and_executor_shutdown(
+    monkeypatch,
+):
+    """Pre-staged assembly releases slots on confirmed cancel/shutdown sync and quarantines on fault."""
+    dev = _HitFakeDevice("cuda", 0)
+    sync_gate = threading.Event()
+    fail_event_sync = [None]
+    fail_backup_sync = [False]
+    sync_calls = []
+
+    class _ControlledEvent:
+        def record(self, _stream=None):
+            return None
+
+        def query(self):
+            return sync_gate.is_set()
+
+        def synchronize(self):
+            sync_calls.append(1)
+            assert sync_gate.wait(timeout=5.0)
+            if fail_event_sync[0] is not None:
+                raise fail_event_sync[0]
+
+    def _maybe_fail_backup():
+        if fail_backup_sync[0]:
+            raise RuntimeError("backup sync failed")
+
+    _fake_torch, rec = _install_hit_fake_torch(
+        monkeypatch,
+        device_type="cuda",
+        event_cls=_ControlledEvent,
+        stream_sync=_maybe_fail_backup,
+        device_sync=_maybe_fail_backup,
+    )
+    engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
+    pool = epd_encoder.MooncakeStagingPool(device=dev, size_bytes=2048, engine=engine)
+    pinned_slice = _make_hit_tensor(0x99, 2, 4, "cpu", pinned=True, recorder=rec)
+    try:
+        # 1. Cancellation during async H2D finishes event.synchronize() and releases slot.
+        task = asyncio.create_task(
+            epd_encoder._assemble_embedding_slices(
+                [pinned_slice], dev, staging_pool=pool, req_id="r-cancel", owner=SimpleNamespace()
+            )
+        )
+        await asyncio.sleep(0.01)
+        assert pool.in_flight_slots == 1
+        task.cancel()
+        await asyncio.sleep(0.01)
+        assert not task.done(), "cancellation must wait for in-flight H2D sync before unwinding"
+        sync_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+        assert pool.in_flight_slots == 0, "confirmed sync on cancel must release staging slot"
+
+        # 2. Unrecoverable device sync error quarantines slot without calling event.synchronize twice.
+        sync_calls.clear()
+        fail_event_sync[0] = RuntimeError("device fault")
+        fail_backup_sync[0] = True
+        with pytest.raises(RuntimeError, match="device fault"):
+            await epd_encoder._assemble_embedding_slices(
+                [pinned_slice], dev, staging_pool=pool, req_id="r-fault", owner=SimpleNamespace()
+            )
+        assert len(sync_calls) == 1 and pool.in_flight_slots == 1
+
+        # 3. Executor-shutdown RuntimeError before _run falls back to sync and releases slot.
+        sync_calls.clear()
+        fail_event_sync[0] = None
+        fail_backup_sync[0] = False
+
+        async def _executor_shutdown(*_a, **_kw):
+            raise RuntimeError("cannot schedule new futures after shutdown")
+
+        monkeypatch.setattr(epd_encoder, "run_uninterruptible", _executor_shutdown)
+        with pytest.raises(RuntimeError, match="cannot schedule"):
+            await epd_encoder._assemble_embedding_slices(
+                [pinned_slice], dev, staging_pool=pool, req_id="r-shutdown", owner=SimpleNamespace()
+            )
+        assert len(sync_calls) == 1
+        assert pool.in_flight_slots == 1, (
+            "confirmed slot must release (only prior quarantined slot left)"
+        )
+    finally:
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            epd_encoder._PINNED_FAILED_SLABS.clear()
+        with epd_encoder._PINNED_UNCONFIRMED_COPY_REFS_LOCK:
+            epd_encoder._PINNED_UNCONFIRMED_COPY_REFS.clear()
+        pool.close()

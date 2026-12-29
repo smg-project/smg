@@ -61,6 +61,16 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
+- Z.AI profile support for GLM-5.4 (`glm-5.4` / `glm_loop`), matching GLM-5.3-Flash sampling
+  defaults, `temperature` in `[0, 1]`, `do_sample` boolean validation, `tool_reference` content
+  parts, forced thinking (refusing `thinking.type: disabled`), and three-tier effort mapping
+  (`minimal`/`medium`/`xhigh` -> `low`/`high`/`max`, refusing `none`) across Chat and gRPC
+  Responses. Adds `ProviderProfile::supports_chat_tool_references_for`, which honors the resolved
+  Flash / GLM-5.4 decision recorded by `prepare_resolved_chat` across worker-card aliases before
+  falling back to `supports_chat_tool_references`, and
+  `ProviderProfile::validate_responses_reasoning_effort` for gRPC Responses effort validation.
+  It returns the level the model takes, or refuses `none`, for GLM-5.3 too: the model cannot
+  switch thinking off, and its template read the value as its deepest level.
 - `ProviderProfile::for_resolved_model`, `ProviderProfile::responses_reasoning_effort`,
   `ProviderProfile::prepare_resolved_chat`, and (under `axum`)
   `validated::validation_error_response`. The first selects the profile a route applies given a
@@ -114,7 +124,8 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   kind), 32 markers a request at most, each made from a digest of the part's reference that reads
   1,024 bytes at most. `CreateMessageRequest` and `CountMessageTokensRequest` state the same for
   images, documents, container uploads, images and documents nested in tool and MCP tool results,
-  and web-fetch result documents. The gateway's HTTP routes key chat and Messages requests on it.
+  and web-fetch result documents. `DecisionsRequest` states the same for `input_image` parts. The
+  gateway's HTTP routes key chat, Messages and Decisions requests on it.
 - `into_chat_tools` and the by-value `From<CustomTool> for Tool` and `From<InputSchema> for Value`:
   a caller that owns a Messages request's tools converts them into chat tools without copying the
   schemas (the properties and the additional fields move in); the by-reference forms stay for a

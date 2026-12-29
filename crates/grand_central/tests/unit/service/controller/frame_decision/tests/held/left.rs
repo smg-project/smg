@@ -291,7 +291,7 @@ fn a_load_limit_of_whole_sends_reads_whole_under_a_profile_that_credits() {
     assert_eq!(swept(store), (vec![WHOLE], 0), "one whole prompt stands");
 }
 
-fn pair_sizing_spec(plan: &str, mode: &str, prefill_cap: u32, decode_cap: u32) -> AppliedSpec {
+fn pair_sizing_spec(plan: &str, prefill_cap: u32, decode_cap: u32) -> AppliedSpec {
     let encode = if plan == "epd" {
         r#", "encode": "d""#
     } else {
@@ -318,7 +318,6 @@ fn pair_sizing_spec(plan: &str, mode: &str, prefill_cap: u32, decode_cap: u32) -
                 "decode": [{{ "limit": {decode_cap}, "metrics": [{{ "name": "sent.uncached_tokens" }}] }}]
               }},
               "scheduler": {{
-                "mode": "{mode}",
                 "retry_after_s": {{ "min": 1, "max": 2 }},
                 "queues": [{{ "priority": -1, "size": 8, "timeout_ms": 60000 }}]
               }}
@@ -453,7 +452,7 @@ fn pair_answered((store, objects): &Bed, frame: proto::DecideRequest, encode: bo
 #[test]
 fn a_pair_part_stands_at_prefill_tokens_left_and_decode_whole() {
     for (plan, encode) in [("pd-pair", false), ("epd", true)] {
-        let spec = pair_sizing_spec(plan, "enforce", 16_384, 32_768);
+        let spec = pair_sizing_spec(plan, 16_384, 32_768);
         let (bed, prefill, decode) = pair_holding_head(spec, encode);
         let store = &bed.0;
         let hand = open(store, GATEWAY);
@@ -503,7 +502,7 @@ fn a_pair_part_stands_at_prefill_tokens_left_and_decode_whole() {
 
 #[test]
 fn a_held_pair_request_passes_where_a_prefill_part_of_tokens_left_ends() {
-    let spec = pair_sizing_spec("pd-pair", "enforce", 8_192, 32_768);
+    let spec = pair_sizing_spec("pd-pair", 8_192, 32_768);
     let (bed, prefill, _) = pair_holding_head(spec, false);
     let store = &bed.0;
     let hand = open(store, GATEWAY);
@@ -536,8 +535,8 @@ fn a_held_pair_request_passes_where_a_prefill_part_of_tokens_left_ends() {
 }
 
 #[test]
-fn a_pair_under_count_only_counts_at_its_prefill_estimate() {
-    let spec = pair_sizing_spec("pd-pair", "count-only", 4_096, 32_768);
+fn a_pair_counts_and_holds_at_its_prefill_estimate() {
+    let spec = pair_sizing_spec("pd-pair", 4_096, 32_768);
     let (bed, prefill, _) = pair_holding_head(spec, false);
     let store = &bed.0;
     let hand = open(store, GATEWAY);
@@ -546,14 +545,18 @@ fn a_pair_under_count_only_counts_at_its_prefill_estimate() {
     let first_sent = sent(&first, proto::Side::Prefill, 0);
     lifecycle::dispatched(store, &hand, &first_sent, Instant::now()).expect("the frame reads");
     swept(store);
-    let _second = pair_leased(&bed, pair_prompt_of(2, false, None, false), false);
+    let second = pair_answered(&bed, pair_prompt_of(2, false, None, false), false);
+    assert!(
+        matches!(second, Decision::Queue(_)),
+        "over 4096 holds: {second:?}"
+    );
     let mut judged = [0u64; 2];
     store.with_snapshot(|world| {
         world.front().admission_counts(|count| {
             if count.band == Some(-100) {
                 match count.result {
                     AdmissionResult::Passed => judged[0] += count.count,
-                    AdmissionResult::WouldHold => judged[1] += count.count,
+                    AdmissionResult::Held => judged[1] += count.count,
                     _ => {}
                 }
             }
@@ -590,7 +593,6 @@ fn a_sized_pair_with_a_token_rate_limit_charges_and_books_at_its_estimate() {
             "decode": [{ "limit": 32768, "metrics": [{ "name": "sent.uncached_tokens" }] }]
           },
           "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60000 }]
           }
@@ -670,7 +672,6 @@ fn an_unmatched_pair_request_is_declined_not_held_on_a_saturated_limit() {
             "decode": [{ "limit": 32768, "metrics": [{ "name": "sent.uncached_tokens" }] }]
           },
           "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60000 }]
           }
@@ -705,7 +706,7 @@ fn an_unmatched_pair_request_is_declined_not_held_on_a_saturated_limit() {
 
 #[test]
 fn a_pair_frame_of_no_stated_block_size_is_sized_over_a_cache_group() {
-    let spec = pair_sizing_spec("pd-pair", "enforce", 16_384, 32_768);
+    let spec = pair_sizing_spec("pd-pair", 16_384, 32_768);
     let store = Arc::new(MemoryStore::new());
     let workers = WorkerObjects::new(Arc::clone(&store));
     store.lend_cache_indexes(workers.cache_indexes());
@@ -780,7 +781,6 @@ fn a_pair_sizing_step_ignores_an_ineligible_cached_prefill() {
             "decode": [{ "limit": 32768, "metrics": [{ "name": "sent.uncached_tokens" }] }]
           },
           "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60000 }]
           }
@@ -875,7 +875,6 @@ fn a_pair_sizing_step_credits_a_shallower_eligible_cached_prefill() {
                     "decode": [{{ "limit": 32768, "metrics": [{{ "name": "sent.uncached_tokens" }}] }}]
                   }},
                   "scheduler": {{
-                    "mode": "enforce",
                     "retry_after_s": {{ "min": 1, "max": 2 }},
                     "queues": [{{ "priority": -1, "size": 8, "timeout_ms": 60000 }}]
                   }}

@@ -229,19 +229,34 @@ pub trait VisionPreProcessor: Send + Sync {
 
     /// Calculate the number of vision tokens for a given image size.
     ///
-    /// This is used to determine how many placeholder tokens to insert
-    /// in the text input before the image has been fully processed. A size
-    /// its resize rule refuses is the error the preprocessing reports for it,
-    /// never a count of zero or one taken from other settings; the arithmetic
-    /// itself cannot fail.
+    /// Used to insert placeholder tokens before processing. A size its resize
+    /// rule refuses is the error preprocessing reports, never zero or one from
+    /// other settings; pixel-layout refusals (not passed here) are reported by
+    /// preprocessing. The arithmetic itself cannot fail.
     ///
     /// # Arguments
     /// * `width` - Image width after preprocessing
     /// * `height` - Image height after preprocessing
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError>;
 
+    /// Video vision tokens for `frames` frames of `width`x`height`, or `None` when unsupported.
+    /// Checks geometry and decoder limits only; callers enforce memory reservations separately.
+    fn calculate_video_num_tokens(
+        &self,
+        _width: u32,
+        _height: u32,
+        _frames: usize,
+    ) -> Option<Result<usize, TransformError>> {
+        None
+    }
+
     /// Managed SGLang compact encoding requires an estimate before allocating image tensors.
     fn image_input_elements(&self, _width: u32, _height: u32) -> Option<usize> {
+        None
+    }
+
+    /// Effective `(patch_size, downsample_ratio)` for startup geometry checks when applicable.
+    fn patch_downsample_geometry(&self) -> Option<(usize, usize)> {
         None
     }
 
