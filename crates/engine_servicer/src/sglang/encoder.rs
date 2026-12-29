@@ -913,8 +913,9 @@ pub struct EncoderConfig {
     pub model_type: String,
     #[serde(default)]
     pub mm_item_limits: String,
-    /// `Some(0)` means the engine's per-item embedding cache is off, so no pre-decode entry is
-    /// kept; absent or `null` keeps the pre-decode index on.
+    /// Rank-zero per-item embedding cache budget in bytes.
+    /// `Some(0)` disables the pre-decode index; `Some(n > 0)` enables it (including for
+    /// `tp_size > 1`); `None` keeps the legacy default (enabled for `tp_size == 1` only).
     #[serde(default)]
     pub item_cache_bytes: Option<u64>,
     /// Effective per-request image item limit enforced by the worker media pipeline
@@ -1693,8 +1694,10 @@ impl EncoderRuntime {
             .collect();
 
         let can_pre_decode_cache = modality == EncoderModality::Image
-            && self.config.capabilities.tp_size == 1
-            && self.config.item_cache_bytes != Some(0);
+            && self
+                .config
+                .item_cache_bytes
+                .map_or(self.config.capabilities.tp_size == 1, |bytes| bytes > 0);
         let source_keys: Vec<Option<[u8; 32]>> = if can_pre_decode_cache {
             items
                 .iter()
