@@ -1746,7 +1746,8 @@ fn an_opening_that_waited_empties_no_row_a_newer_feed_or_another_stream_has() {
     let before = new.applied(f.lower, (upper, 1)).expect("the row's state");
     let newest = f.feed().generation;
     f.sink.hand_over(upper, &before, newest - 1);
-    assert_eq!(blocks(), 1, "the newer feed's");
+    f.first.resync(f.lower, Some(1), ResyncReason::DataLoss);
+    assert_eq!(blocks(), 1, "the newer feed's, and still its own");
 
     let other = f.other(OTHER);
     assert_eq!(f.write(rank_facts(UPPER, OTHER, 1)), upper);
