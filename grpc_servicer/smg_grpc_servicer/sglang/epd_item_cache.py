@@ -246,13 +246,27 @@ class PerItemEmbeddingCache:
                             if not waiters:
                                 self._inflight_waiters.pop(key, None)
 
-    def get(self, key, *, pin=False):
-        """Look up a cached item embedding, mark MRU, and optionally pin against eviction."""
+    def get(self, key, *, pin=False, expected_rows=None):
+        """Look up a cached item embedding, mark MRU, and optionally pin against eviction.
+
+        When ``expected_rows`` is set, entries whose leading dimension differs are rejected
+        before updating LRU order or acquiring an eviction pin.
+        """
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
                 self.misses += 1
                 return None
+            if expected_rows is not None:
+                shape = getattr(entry, "shape", None)
+                if shape is not None and (not shape or int(shape[0]) != expected_rows):
+                    logger.warning(
+                        "Item-cache entry has %s rows but the item needs %d; ignoring hit",
+                        shape[0] if shape else 0,
+                        expected_rows,
+                    )
+                    self.misses += 1
+                    return None
             self._entries.move_to_end(key)
             if pin:
                 self._pinned_keys[key] = self._pinned_keys.get(key, 0) + 1

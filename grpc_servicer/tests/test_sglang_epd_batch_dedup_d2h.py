@@ -314,7 +314,9 @@ async def test_same_request_duplicate_image_misses_run_vit_once_and_fan_out(monk
         out_cpu = await _run(_enc(c_cpu), [2, 2], [ka, ka], _feat(seen_cpu, ra), gpu=False)
         assert seen_cpu == [[0]] and out_cpu.device.type == "cpu" and out_cpu.rows() == ra * 2
 
-    # 3. Defensive identity guard: mismatched token counts never collapse (cold, cached, in-flight).
+    # 3. Defensive identity guard: mismatched token counts never collapse (cold, cached, in-flight),
+    # never promote wrong-sized LRU entries, never leak pins on shape error, and reject native pins.
+    monkeypatch.setattr(epd_encoder, "_INFLIGHT_D2H_WAIT_SECONDS", 1.0)
     with _open_cache() as (c_g, rels):
         seen_g, enc_g = [], _enc(c_g, res=lambda _n: object())
         out_g = await _run(enc_g, [2, 3], [ka, ka], _feat(seen_g, {0: ra, 1: rb}))
@@ -324,7 +326,13 @@ async def test_same_request_duplicate_image_misses_run_vit_once_and_fan_out(monk
         seen_res = []
         out_res = await _run(enc_g, [2, 3], [ka, ka], _feat(seen_res, {1: rb}))
         assert seen_res == [[1]] and out_res.rows() == ra + rb and not c_g._pinned_keys
-        # In-flight 2-row kb satisfies slot 0 after D2H only; slot 1 rejects mismatch and runs ViT.
+        # Native cache_hit pin rejects wrong-sized entry with cache_miss (evicted key).
+        pin_out = []
+        pinned, evicted = epd_encoder._pin_cached_embeddings(
+            enc_g, [ka.hex()], pin_keys=pin_out, expected_token_counts=[3]
+        )
+        assert pinned is None and ka.hex() in evicted and not pin_out and not c_g._pinned_keys
+        # In-flight 2-row kc satisfies slot 0 after D2H only; slot 1 rejects mismatch and runs ViT.
         kc = _key(3)
         rel_c = _block_d2h(c_g, rels, enc_g, kc, ra)
         seen_inf = []
@@ -332,6 +340,30 @@ async def test_same_request_duplicate_image_misses_run_vit_once_and_fan_out(monk
             c_g, kc, rel_c.set, _run(enc_g, [2, 3], [kc, kc], _feat(seen_inf, {1: rb}))
         )
         assert seen_inf == [[1]] and out_inf.rows() == ra + rb and not c_g._pinned_keys
+
+    # Shape access raising MemoryError never leaks an eviction pin on a full 1-entry cache.
+    class _BrokenShape(_Tensor):
+        fail_shape = False
+
+        @property
+        def shape(self):
+            if self.fail_shape:
+                raise MemoryError("shape access oom")
+            return self._shape
+
+        @shape.setter
+        def shape(self, val):
+            self._shape = val
+
+    with _open_cache(8) as (c_oom, _):
+        bad_t = _BrokenShape([[1.0] * 4], dev="cpu")
+        bad_t.numel = lambda: 4
+        c_oom.put(ka, bad_t)
+        bad_t.fail_shape = True
+        enc_oom = _enc(c_oom, budget=8, res=lambda _n: object())
+        with pytest.raises(MemoryError, match="shape access oom"):
+            await _run(enc_oom, [1], [ka])
+        assert not c_oom._pinned_keys and c_oom.put(kb, _Tensor([[2.0] * 4], dev="cpu")) == 1
 
 
 @pytest.mark.asyncio
@@ -427,7 +459,8 @@ async def test_inflight_d2h_reuse_skips_vit_and_promotes_partial_hits(monkeypatc
         assert (await _run_while_blocked(cache, kp, r3.set, coro)).rows() == rh + rb
         assert not cache._pinned_keys
 
-    # Resident LRU hit is touched before waiting so an in-flight publish evicts older entries.
+    # Resident LRU hit is touched before waiting so an in-flight publish evicts older entries;
+    # wrong-sized LRU head is NOT promoted, so pending publish evicts it instead of valid entries.
     with _open_cache(24) as (lru, rels):
         enc_lru = _enc(lru, budget=24)
         lru.put(ka, _Tensor(ra, dev="cpu"))  # 16 B (LRU head)
@@ -437,34 +470,79 @@ async def test_inflight_d2h_reuse_skips_vit_and_promotes_partial_hits(monkeypatc
         assert both.rows() == ra + rh and lru.contains(ka) and lru.contains(kh)
         assert not lru.contains(kb)
 
+    with _open_cache(24) as (lru2, rels):
+        enc_lru2 = _enc(lru2, budget=24)
+        lru2.put(kb, _Tensor(rb, dev="cpu"))  # 8 B wrong-sized (1 row, LRU head)
+        lru2.put(ka, _Tensor(ra, dev="cpu"))  # 16 B valid (2 rows, MRU tail)
+        r_lru2 = _block_d2h(lru2, rels, enc_lru2, kh, rh)  # 8 B pending
+        seen_lru2, pre_vit_state = [], []
+
+        def _feat_lru2(items):
+            seen_lru2.append(list(items))
+            pre_vit_state.append((lru2.contains(ka), lru2.contains(kb), lru2.contains(kh)))
+            return _Tensor(ra)
+
+        out_lru2 = await _run_while_blocked(
+            lru2, kh, r_lru2.set, _run(enc_lru2, [2, 1], [kb, kh], _feat_lru2)
+        )
+        assert seen_lru2 == [[0]] and out_lru2.rows() == ra + rh
+        assert pre_vit_state == [(True, False, True)]
+        _wait_until(lambda: lru2.contains(kb) and lru2.inflight_bytes == 0)
+        assert lru2.get(kb).rows() == ra and lru2.contains(kh)
+
+    # Cancelling while awaiting in-flight D2H releases resident eviction pins and waiter entries.
+    with _open_cache() as (c_can, rels):
+        enc_can = _enc(c_can, res=lambda _n: object())
+        c_can.put(ka, _Tensor(ra, dev="cpu"))
+        _block_d2h(c_can, rels, enc_can, kp, rb)
+        t_can = asyncio.create_task(_run(enc_can, [2, 1], [ka, kp]))
+        deadline = time.monotonic() + 2.0
+        while kp not in c_can._inflight_waiters:
+            assert time.monotonic() < deadline
+            await asyncio.sleep(0.005)
+        assert c_can._pinned_keys == {ka: 1}
+        t_can.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_can
+        assert not c_can._pinned_keys and not c_can._inflight_waiters
+
 
 @pytest.mark.asyncio
 async def test_inflight_d2h_timeout_clear_and_eviction_fall_back_to_vit(monkeypatch, caplog):
     """Bounded D2H waits fall back cleanly to ViT on timeout, cache clear, or immediate eviction."""
     _install_torch(monkeypatch)
-    monkeypatch.setattr(epd_encoder, "_INFLIGHT_D2H_WAIT_SECONDS", 0.03)
+    monkeypatch.setattr(epd_encoder, "_INFLIGHT_D2H_WAIT_SECONDS", 0.05)
     ka, kb, kc = _key(30), _key(31), _key(32)
     ra, rb, dev = [[1.0] * 4], [[2.0] * 4], _Dev("cuda", 0)
 
-    # 1. Partial timeout (ka completes, kb times out and logs) + 2. cache.clear() immediate wakeup.
+    # 1. Partial timeout: BOTH ka and kb start in flight; releasing only ka after waiter
+    # registration exercises post-timeout re-probe (ka hits, kb times out and runs ViT).
     with _open_cache() as (cache, rels):
-        enc, b_ent, b_rel = _enc(cache), threading.Event(), threading.Event()
-        rels.append(b_rel)
+        enc = _enc(cache)
+        a_ent, a_rel = threading.Event(), threading.Event()
+        b_ent, b_rel = threading.Event(), threading.Event()
+        rels.extend((a_rel, b_rel))
         d2h = epd_encoder._prepare_d2h_copy_stream(enc, dev)
+        src_a = _Tensor(ra, dev=dev, on_to=lambda *_a: (a_ent.set(), a_rel.wait(2.0)))
         src_b = _Tensor(rb, dev=dev, on_to=lambda *_a: (b_ent.set(), b_rel.wait(2.0)))
-        assert cache.offload_misses(
-            [(ka, _Tensor(ra, dev=dev), 8), (kb, src_b, 8)], *d2h, dev, None
-        )
-        assert b_ent.wait(2.0)
-        _wait_until(lambda: cache.contains(ka))
+        assert cache.offload_misses([(ka, src_a, 8), (kb, src_b, 8)], *d2h, dev, None)
+        assert a_ent.wait(2.0)
 
         seen_to, t0 = [], time.monotonic()
         with caplog.at_level(logging.DEBUG, logger=epd_encoder.__name__):
-            out_to = await _run(enc, [1, 1], [ka, kb], _feat(seen_to, rb))
+            t_to = asyncio.create_task(_run(enc, [1, 1], [ka, kb], _feat(seen_to, rb)))
+            deadline = time.monotonic() + 2.0
+            while ka not in cache._inflight_waiters or kb not in cache._inflight_waiters:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.002)
+            a_rel.set()
+            assert b_ent.wait(2.0)
+            out_to = await asyncio.wait_for(t_to, timeout=2.0)
         assert (time.monotonic() - t0) < 0.5 and seen_to == [[1]]
         assert out_to.rows() == ra + rb and not cache._inflight_waiters
         assert any("D2H wait timed out" in rec.message for rec in caplog.records)
 
+        # 2. cache.clear() wakes waiter immediately well under 1.0 s timeout and falls back to ViT.
         monkeypatch.setattr(epd_encoder, "_INFLIGHT_D2H_WAIT_SECONDS", 1.0)
         seen_clr, t_clr = [], time.monotonic()
         out_clr = await _run_while_blocked(

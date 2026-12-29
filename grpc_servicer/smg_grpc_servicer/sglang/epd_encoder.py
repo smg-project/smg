@@ -249,17 +249,49 @@ def _evicted_with_cache(encoder, missing_keys):
     return evicted
 
 
-def _pin_cached_embeddings(encoder, item_keys_hex, *, pin_keys=None):
+def _get_validated_cache_entry(cache, key, *, can_pin, expected_rows):
+    """Look up ``key`` in ``cache``, validating row count before promoting or leaking a pin."""
+    if isinstance(cache, PerItemEmbeddingCache):
+        return cache.get(key, pin=can_pin, expected_rows=expected_rows)
+    val = cache.get(key, pin=True) if can_pin else cache.get(key)
+    if val is None or expected_rows is None:
+        return val
+    try:
+        shape = getattr(val, "shape", None)
+        valid = shape is None or (bool(shape) and int(shape[0]) == expected_rows)
+    except BaseException:
+        if can_pin:
+            cache.unpin_keys((key,))
+        raise
+    if not valid:
+        if can_pin:
+            cache.unpin_keys((key,))
+        logger.warning(
+            "Item-cache entry has %s rows but the item needs %d; ignoring hit",
+            shape[0] if shape else 0,
+            expected_rows,
+        )
+        return None
+    return val
+
+
+def _pin_cached_embeddings(encoder, item_keys_hex, *, pin_keys=None, expected_token_counts=None):
     """Pin cached host embeddings for ``item_keys_hex``, or return evicted keys on any miss."""
     cache = _active_item_cache(encoder)
     if cache is None or not item_keys_hex:
         return None, _evicted_with_cache(encoder, item_keys_hex)
     can_pin = pin_keys is not None and callable(getattr(cache, "unpin_keys", None))
+    check_rows = (
+        expected_token_counts
+        if isinstance(expected_token_counts, list)
+        and len(expected_token_counts) == len(item_keys_hex)
+        else None
+    )
     pinned = []
     missing = []
     acquired = []
     try:
-        for key_hex in item_keys_hex:
+        for idx, key_hex in enumerate(item_keys_hex):
             if not isinstance(key_hex, str):
                 missing.append(key_hex)
                 continue
@@ -268,7 +300,14 @@ def _pin_cached_embeddings(encoder, item_keys_hex, *, pin_keys=None):
             except ValueError:
                 missing.append(key_hex)
                 continue
-            tensor = cache.get(key_bytes, pin=True) if can_pin else cache.get(key_bytes)
+            expected_rows = (
+                check_rows[idx]
+                if check_rows is not None and type(check_rows[idx]) is int and check_rows[idx] > 0
+                else None
+            )
+            tensor = _get_validated_cache_entry(
+                cache, key_bytes, can_pin=can_pin, expected_rows=expected_rows
+            )
             if tensor is None:
                 missing.append(key_hex)
             else:
@@ -1795,7 +1834,6 @@ async def _prepare_rank0_cache_plan(
         if cache is not None:
             reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
             can_pin = reserve_cpu is not None and callable(getattr(cache, "unpin_keys", None))
-            mismatched_identities = set()
 
             def _probe_indices(indices):
                 missed_identities = set()
@@ -1806,16 +1844,12 @@ async def _prepare_rank0_cache_plan(
                     if identity in resolved_hits:
                         cached_items[idx] = resolved_hits[identity]
                         continue
-                    if identity in missed_identities or identity in mismatched_identities:
+                    if identity in missed_identities:
                         continue
-                    val = cache.get(keys[idx], pin=True) if can_pin else cache.get(keys[idx])
+                    val = _get_validated_cache_entry(
+                        cache, keys[idx], can_pin=can_pin, expected_rows=token_counts[idx]
+                    )
                     if val is not None:
-                        shape = getattr(val, "shape", None)
-                        if not shape or int(shape[0]) != token_counts[idx]:
-                            if can_pin:
-                                cache.unpin_keys((keys[idx],))
-                            mismatched_identities.add(identity)
-                            continue
                         if can_pin:
                             try:
                                 protected_keys.append(keys[idx])
@@ -1830,11 +1864,7 @@ async def _prepare_rank0_cache_plan(
             # Probe and protect resident hits first so an in-flight publish cannot evict a needed
             # LRU entry before lookup, then await any remaining in-flight D2H keys and re-probe.
             _probe_indices(range(len(cached_items)))
-            pending_indices = [
-                idx
-                for idx, existing in enumerate(cached_items)
-                if existing is None and (keys[idx], token_counts[idx]) not in mismatched_identities
-            ]
+            pending_indices = [idx for idx, existing in enumerate(cached_items) if existing is None]
             wait_fn = getattr(cache, "wait_inflight", None)
             if pending_indices and callable(wait_fn):
                 pending_keys = [keys[idx] for idx in pending_indices]
@@ -3023,7 +3053,10 @@ class NativeEncoder:
                         )
                     else:
                         pinned, evicted = _pin_cached_embeddings(
-                            encoder, item_keys_hex, pin_keys=pin_out
+                            encoder,
+                            item_keys_hex,
+                            pin_keys=pin_out,
+                            expected_token_counts=artifact_v2.get("token_counts"),
                         )
                     if pinned is None:
                         return {"released": True, "cache_miss": True, "cache_evicted": evicted}
@@ -3059,7 +3092,10 @@ class NativeEncoder:
                             "invalid managed partial_cache_hit item_keys",
                         )
                     pinned, evicted = _pin_cached_embeddings(
-                        encoder, item_keys_hex, pin_keys=pin_out
+                        encoder,
+                        item_keys_hex,
+                        pin_keys=pin_out,
+                        expected_token_counts=artifact_v2.get("token_counts"),
                     )
                     if pinned is None:
                         if shm_name is not None:
