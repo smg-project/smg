@@ -301,19 +301,28 @@ async fn goaway_before_headers(fenced: bool) {
         .write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         .await
         .unwrap();
+    // A TCP accept can win before the client has sent its HTTP/2 preface.
+    // Keep polling the send through the entire handshake and upload.
+    let retry = async {
+        let (socket, _) = wire.listener.accept().await.unwrap();
+        assert!(!fenced, "a fenced attempt dialed again after GOAWAY");
+        let mut conn = h2::server::handshake(socket).await.unwrap();
+        let (request, reply) = conn.accept().await.unwrap().unwrap();
+        assert_eq!(request.method(), http::Method::POST);
+        let mut body = request.into_body();
+        assert_eq!(drive(&mut conn, body.data()).await.unwrap().unwrap(), "abc");
+        assert!(drive(&mut conn, body.data()).await.is_none());
+        (conn, reply)
+    };
     let (result, rows) = tokio::select! {
-        result = &mut send => result,
-        incoming = wire.listener.accept() => {
-            assert!(!fenced, "a fenced attempt dialed again after GOAWAY");
-            let mut conn = h2::server::handshake(incoming.unwrap().0).await.unwrap();
-            let (request, mut reply) = accept_post(&mut conn, &mut send).await;
-            let mut body = request.into_body();
-            assert_eq!(drive(&mut conn, body.data()).await.unwrap().unwrap(), "abc");
+        biased;
+        (mut conn, mut reply) = retry => {
             router.worker_registry.remove_by_url(&wire.url).unwrap();
             assert_eq!(gate.state(), Stopped);
             reply.send_response(http::Response::new(()), true).unwrap();
             drive(&mut conn, send).await
         }
+        result = &mut send => result,
     };
     assert_eq!(starts.get(), 1);
     assert_resends(&rows, usize::from(!fenced));
