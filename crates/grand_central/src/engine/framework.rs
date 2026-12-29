@@ -4237,14 +4237,14 @@ fn join_named(
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
 ) -> f32 {
-    let mean = mean_in_flight(facts, candidates, kept);
+    let loads = mean_in_flight(facts, candidates, kept);
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
         if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
             kept.push(row);
         }
     }
-    mean
+    loads
 }
 
 fn join_or_none(
@@ -4254,7 +4254,7 @@ fn join_or_none(
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
 ) -> Option<f32> {
-    let mean = mean_in_flight(facts, candidates, kept);
+    let loads = mean_in_flight(facts, candidates, kept);
     let drawn = kept.len();
     for holder in named.holders {
         let row = holder.row;
@@ -4270,7 +4270,7 @@ fn join_or_none(
             kept.push(row);
         }
     }
-    Some(mean)
+    Some(loads)
 }
 
 #[cold]
@@ -4329,10 +4329,10 @@ fn order_joined<const AGAIN: bool>(
     out: &mut Targets,
 ) {
     let mean = if AGAIN {
-        let Some(mean) = buf.join_or_none(after, &named, candidates, keep) else {
+        let Some(loads) = buf.join_or_none(after, &named, candidates, keep) else {
             return;
         };
-        mean
+        loads
     } else {
         buf.join_named(after, &named, candidates, keep)
     };

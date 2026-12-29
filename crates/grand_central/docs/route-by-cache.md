@@ -130,24 +130,26 @@ A holder stops being preferred where its requests in flight pass both spill boun
 At a mean of 16 requests in flight both bounds are 24: 1.5 times 16, and 16 plus a margin of 8.
 Load then decides where the request goes.
 
-A holder also stops being preferred where too much unread text waits: prompt text that its queue holds and its cache does not.
-Both of these must be true:
+The longest match also stops deciding where unread text waits: prompt text that a worker's queue holds and its cache does not.
+Where more than 1,024 unread tokens wait at a worker with the longest match, each worker gets a price instead.
+The price is what the request adds to the waiting of all requests there.
+It grows with the unread text in the worker's queue and with the part of the prompt that this worker must still read.
+So a worker that holds nearly the whole prompt is nearly as cheap as one that holds all of it.
 
-- Over 1,024 more unread tokens wait there than at the worker with the least, of those that hold less of the prompt and are within the spill bounds.
-- Waiting there costs the workers more than reading the match again at that other worker.
-
-For the second, the request counts at its holder with its new text alone, and at the other worker with its whole prompt.
-What this gateway sent the other worker since its last report counts as unread there too, as [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report) has it.
-The holder counts by its report alone, since that count does not say how much of a sent prompt the holder had.
-What it was sent since counts from its next report on, and only the spill bounds limit it meanwhile.
+The workers with the lowest price come first, together with those within a margin of it: one more mean prompt, 1,024 tokens, in its queue.
+Among them the load decides.
+A worker past a KV limit gets the price of one that holds nothing.
 For example:
 
-- A new agent task of 3,100 tokens, 1,100 of them shared instructions, leaves its holder once about 1,300 tokens wait there and none at another worker.
-- A long session that adds 250 tokens to 16,000 stays, even behind 100,000.
+- A new agent task has 3,100 tokens, 1,100 of them shared instructions.
+  Once 1,024 tokens wait at each worker that holds them, a worker without a queue is as good, and from about 2,700 on it is better.
+- A long session that adds 250 tokens to 16,000 stays at its worker even behind 100,000, unless another worker holds nearly as much.
 
-Each time such a session moves, a worker reads a long text again, its queue grows, and its own sessions would leave in turn.
+A session that moves makes a worker read a long text again, so its queue grows, and its own sessions would leave in turn.
+What this gateway sent a worker since its last report counts as unread too, each request at most with the text that this one would read there.
+
 This rule reads load reports that cover a whole worker and state its waiting tokens, and it has no setting.
-Where a request compares more than 64 workers, it reads the reports of 64, drawn anew for each request.
+Where a request has more than 64 workers to choose from, the rule compares 64 at most, drawn anew for each request.
 A profile has it with the scorers `warmup-slice`, `prefix-affinity`, `kv-pressure` and `least-load` alone, in this order.
 
 `spill.uncached_credit` changes no spill bound: it changes what a sent request adds to [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report).
@@ -172,6 +174,8 @@ Each request sent starts the `accounting_ttl_ms` time again.
 
 - Where a worker that `prefix-affinity` would prefer for a request is past either limit, it prefers none for that request, and load decides.
   Every other request keeps the worker that holds its prefix.
+- Behind a long queue, such a worker is first priced as if it held nothing.
+  So a worker with room that holds part of the prompt is preferred to it.
 - `warmup-slice` passes over a worker past either limit: it gives that worker no share of the misses, and counts it neither as a holder nor as the least loaded.
 
 A limit at 1 or above is off, so the stage written with no settings leaves both off.

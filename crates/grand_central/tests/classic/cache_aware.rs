@@ -1,4 +1,4 @@
-use std::{ops::Range, time::Instant};
+use std::{collections::BTreeSet, ops::Range, time::Instant};
 
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 use serde::Deserialize;
@@ -14,6 +14,8 @@ use smg_grand_central::{
 };
 
 use crate::{Outcome, Recorded, Replayed};
+
+mod prices;
 
 pub const POLICY: &str = "cache_aware";
 
@@ -1459,10 +1461,11 @@ fn a_host_counts_its_sends_to_a_free_worker_behind_the_requests_of_other_hosts()
     let backlog = busy(6, 20_000);
     let reports = [backlog, backlog, backlog, backlog, busy(0, 0)];
     let instructions = ([1_000, 1_120], 1_984);
-    for picked in picks_beside("one report interval", reports, 0..4, instructions, 13) {
+    for picked in picks_beside("one report interval", reports, 0..4, instructions, 9) {
         let (moved, stayed) = picked.split_at(5);
         assert!(moved.iter().all(|&worker| worker == 4), "{picked:?}");
-        assert!(stayed.iter().all(|&worker| worker < 4), "{picked:?}");
+        let holders: BTreeSet<_> = stayed.iter().copied().collect();
+        assert_eq!(holders, BTreeSet::from([0, 1, 2, 3]), "{picked:?}");
     }
 }
 

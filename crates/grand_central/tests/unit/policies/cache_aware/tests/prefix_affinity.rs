@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 
 #[test]
@@ -88,7 +90,7 @@ fn a_local_spill_does_not_mask_a_holders_backend_queue() {
     pool[0].0.load = Some(LoadRow {
         queue_complete: true,
         queued: 1,
-        waiting_uncached_tokens: DEFAULT_MEAN_PREFILL_TOKENS + 1,
+        waiting_uncached_tokens: 2 * DEFAULT_MEAN_PREFILL_TOKENS,
         ..LoadRow::default()
     });
     assert_eq!(scores(&stage, &facts(16), &pool), vec![1.0, 0.5, 0.0]);
@@ -97,7 +99,7 @@ fn a_local_spill_does_not_mask_a_holders_backend_queue() {
         queue_complete: true,
         ..LoadRow::default()
     });
-    assert_eq!(scores(&stage, &facts(16), &pool), vec![0.0, 0.5, 0.0]);
+    assert_eq!(scores(&stage, &facts(16), &pool), vec![0.5, 1.0, 0.0]);
 }
 
 const SAMPLED: u64 = 1_000;
@@ -163,6 +165,23 @@ fn queue_stages(count: &Arc<DispatchCredit>) -> [Box<dyn Scorer>; 3] {
     ]
 }
 
+/// Asserts the scores of [`queue_stages`] over each feed.
+fn assert_by_each_feed(
+    case: &str,
+    count: &Arc<DispatchCredit>,
+    request: (u32, Phase),
+    pool: &[Held],
+    holders: &[AffinityHolder],
+    expected: &[f32],
+) {
+    for (at, stage) in queue_stages(count).iter().enumerate() {
+        let by_feed = scores_by_each_feed(stage.as_ref(), request, pool, holders);
+        for (feed, scored) in by_feed.iter().enumerate() {
+            assert_eq!(scored, expected, "{case}: stage {at}, feed {feed}");
+        }
+    }
+}
+
 /// `stage` over the rows by each feed: a column, the rows named, those of a draw, and both of these
 /// by a tree where it can name the holders.
 fn scores_by_each_feed(
@@ -200,102 +219,111 @@ fn scores_by_each_feed(
     scored
 }
 
+/// The scores of a holder and of a row that holds nothing. Within the margin both lead.
 #[test]
-fn every_pass_leaves_a_holder_only_where_the_move_costs_less_than_its_queue() {
+fn every_pass_gives_the_lead_to_the_row_with_the_lowest_price() {
     let none = (0, 0, true);
     let (busy, running) = ([8, 6, 20_000], [8, 0, 0]);
     let (agent, own) = (3_104, |requests| (requests, 3_104, true));
-    for (case, size, (open, blocks, sends, load), (peer_open, peer_sends, peer), leaves) in [
+    let (stays, either, leaves) = ([1.0, 0.5], [1.0, 1.0], [0.5, 1.0]);
+    for (case, size, (open, blocks, sends, load), (peer_open, peer_sends, peer), expected) in [
         (
-            "another worker has no queue",
+            "no queue at the other",
             agent,
             (2, 70, none, busy),
             (2, none, running),
-            true,
+            leaves,
         ),
         (
-            "a queue nearly as long",
+            "one nearly as long",
             agent,
             (2, 70, none, busy),
             (2, none, [8, 5, 16_000]),
-            false,
+            stays,
         ),
         (
-            "a queue half as long",
+            "one half as long",
             agent,
             (2, 70, none, busy),
             (2, none, [8, 3, 8_000]),
-            true,
+            leaves,
         ),
         (
-            "a long text to read again",
+            "a long text to read",
             16_256,
             (2, 1_000, none, busy),
             (2, none, running),
-            false,
+            stays,
         ),
         (
             "a text held whole",
             384,
             (2, 24, none, busy),
             (2, none, running),
-            true,
+            leaves,
         ),
         (
-            "less than is held",
+            "within the margin",
             agent,
-            (2, 70, none, [8, 1, 1_110]),
+            (2, 70, none, [8, 1, 2_733]),
             (2, none, running),
-            false,
+            either,
         ),
         (
-            "a short lead",
+            "past the margin",
             agent,
-            (2, 1, none, [8, 1, 1_500]),
-            (2, none, [8, 1, 600]),
-            false,
+            (2, 70, none, [8, 1, 2_734]),
+            (2, none, running),
+            leaves,
         ),
         (
             "no tokens stated",
             agent,
             (2, 70, none, busy),
             (2, none, [8, 4, 0]),
-            false,
+            stays,
         ),
         (
-            "own sends to a holder with no queue",
+            "own sends to a holder",
             agent,
             (5, 70, own(5), [14, 0, 0]),
             (0, none, running),
-            false,
+            stays,
         ),
         (
-            "own sends to a holder with a short queue",
+            "own sends, short queue",
             agent,
             (5, 70, own(5), [8, 1, 900]),
             (0, none, running),
-            false,
+            stays,
         ),
         (
-            "sends to the other that its report lists",
+            "sends the report lists",
             agent,
             (2, 70, none, busy),
             (5, (5, agent, false), running),
-            true,
+            leaves,
         ),
         (
-            "sends to the other that ended",
+            "sends that ended",
             agent,
             (2, 70, none, busy),
             (0, own(5), running),
-            true,
+            leaves,
         ),
         (
-            "whole prompts to the other",
+            "own sends to the other",
+            agent,
+            (2, 70, none, busy),
+            (4, own(4), running),
+            leaves,
+        ),
+        (
+            "more of them",
             agent,
             (2, 70, none, busy),
             (5, own(5), running),
-            false,
+            stays,
         ),
     ] {
         let count = sent([sends, peer_sends]);
@@ -303,41 +331,174 @@ fn every_pass_leaves_a_holder_only_where_the_move_costs_less_than_its_queue() {
             reported((0, open, blocks), load),
             reported((1, peer_open, 0), peer),
         ];
-        let holders = [holder(0, blocks)];
-        let expected = if leaves { [0.0, 0.5] } else { [1.0, 0.5] };
-        for (at, stage) in queue_stages(&count).iter().enumerate() {
-            let by_feed =
-                scores_by_each_feed(stage.as_ref(), (size, Phase::Single), &pool, &holders);
-            for (feed, scored) in by_feed.iter().enumerate() {
-                assert_eq!(scored, &expected, "{case}: stage {at}, feed {feed}");
-            }
-        }
+        assert_by_each_feed(
+            case,
+            &count,
+            (size, Phase::Single),
+            &pool,
+            &[holder(0, blocks)],
+            &expected,
+        );
+    }
+}
+
+/// Each row by its own match: 16,000 of 16,256 tokens at the row 0, behind a queue.
+#[test]
+fn a_row_that_holds_nearly_or_all_the_text_takes_the_lead_from_a_long_queue() {
+    for (case, other, peer, expected) in [
+        ("one block short, free", 999, [8, 0, 0], [0.5, 1.0, 0.5]),
+        ("half of it, free", 500, [8, 0, 0], [1.0, 0.5, 0.5]),
+        ("all of it, free", 1_000, [8, 0, 0], [0.5, 1.0, 0.5]),
+        (
+            "all of it, a queue as long",
+            1_000,
+            [8, 6, 20_000],
+            [1.0, 1.0, 0.5],
+        ),
+        (
+            "one block short, a queue as long",
+            999,
+            [8, 6, 20_000],
+            [1.0, 1.0, 0.5],
+        ),
+    ] {
+        let pool = [
+            reported((0, 2, 1_000), [8, 6, 20_000]),
+            reported((1, 2, other), peer),
+            reported((2, 2, 0), [8, 0, 0]),
+        ];
+        let holders = [holder(0, 1_000), holder(1, other)];
+        assert_by_each_feed(
+            case,
+            &sent([]),
+            (16_256, Phase::Single),
+            &pool,
+            &holders,
+            &expected,
+        );
     }
 }
 
 #[test]
-fn a_holder_leaves_only_for_a_row_that_can_take_the_request() {
-    let count = sent([]);
+fn only_a_row_that_can_take_the_request_takes_the_lead() {
     for (free, expected) in [
         ([8, 6, 20_000], [1.0, 0.0, 0.5]),
-        ([8, 1, 100], [0.0, 0.0, 0.5]),
+        ([8, 1, 100], [0.5, 0.0, 1.0]),
     ] {
         let pool = [
-            reported((0, 0, 70), [8, 2, 2_048]),
+            reported((0, 0, 70), [8, 3, 4_096]),
             reported((1, 30, 0), [30, 0, 0]),
             reported((2, 0, 0), free),
         ];
-        for (at, stage) in queue_stages(&count).iter().enumerate() {
-            let by_feed = scores_by_each_feed(
-                stage.as_ref(),
-                (3_104, Phase::Single),
-                &pool,
-                &[holder(0, 70)],
-            );
-            for (feed, scored) in by_feed.iter().enumerate() {
-                assert_eq!(scored, &expected, "{free:?}: stage {at}, feed {feed}");
-            }
+        let holders = [holder(0, 70)];
+        assert_by_each_feed(
+            "a row over the bounds",
+            &sent([]),
+            (3_104, Phase::Single),
+            &pool,
+            &holders,
+            &expected,
+        );
+    }
+}
+
+/// The row 1 holds the longest match and has a partial report, so it has no price.
+#[test]
+fn a_deepest_holder_without_a_whole_report_leads_beside_the_lowest_price() {
+    let mut pool = [
+        reported((0, 2, 70), [8, 3, 4_096]),
+        reported((1, 2, 70), [8, 6, 20_000]),
+        reported((2, 2, 0), [8, 6, 20_000]),
+    ];
+    pool[1].0.load.as_mut().expect("a report").queue_complete = false;
+    assert_by_each_feed(
+        "a partial report",
+        &sent([]),
+        (3_104, Phase::Single),
+        &pool,
+        &[holder(0, 70), holder(1, 70)],
+        &[1.0, 1.0, 0.5],
+    );
+}
+
+/// By its price the row that holds nothing would lead beside the longest match.
+#[test]
+fn a_queue_at_a_shorter_match_starts_no_prices() {
+    let shorter = |at| reported((at, 2, 40), [8, 6, 20_000]);
+    let longest = |at| reported((at, 2, 70), [8, 1, 900]);
+    let none = reported((2, 2, 0), [8, 0, 0]);
+    let stage = &queue_stages(&sent([]))[0];
+    for (pool, holders, expected) in [
+        (
+            [shorter(0), longest(1), none],
+            [holder(0, 40), holder(1, 70)],
+            [0.5, 1.0, 0.5],
+        ),
+        (
+            [longest(0), shorter(1), none],
+            [holder(0, 70), holder(1, 40)],
+            [1.0, 0.5, 0.5],
+        ),
+    ] {
+        let request = (3_104, Phase::Single);
+        for scored in scores_by_each_feed(stage.as_ref(), request, &pool, &holders) {
+            assert_eq!(scored, expected);
         }
+    }
+}
+
+/// The draw alone would lead with the row 0 for some of the seeds. The row 1 holds more and is free.
+#[test]
+fn a_draw_behind_a_queue_gives_no_lead_to_a_row_that_holds_nothing() {
+    let params = PrefixAffinityParams {
+        temperature: Some(1.0),
+        ..PrefixAffinityParams::default()
+    };
+    let stage = PrefixAffinity::tempered(&params, Gates::of(Some(&params), None, Some(16)))
+        .with_backend_queue(Some(sent([])));
+    let pool = [
+        reported((0, 2, 70), [8, 1, 1_500]),
+        reported((1, 2, 80), [32, 0, 0]),
+        reported((2, 2, 0), [8, 1, 2_000]),
+    ];
+    let holders = [holder(0, 70), holder(1, 80)];
+    let hashes = [0; 194];
+    for seed in 0..100 {
+        let facts = RequestFacts {
+            block_hashes: &hashes,
+            seed,
+            ..RequestFacts::default()
+        };
+        let scored = scores_named(&stage, &facts, &rows(&pool), named(&holders, &[], false));
+        assert_eq!(scored, [0.5, 1.0, 0.5], "seed {seed}");
+    }
+}
+
+/// Under blocks of 128 a prompt of 64 tokens is no longer than it is: the holder has all of it.
+#[test]
+fn a_prompt_shorter_than_a_block_is_priced_by_its_own_length() {
+    let params = PrefixAffinityParams::default();
+    let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(128)))
+        .with_backend_queue(Some(sent([])));
+    let holders = [holder(0, 0)];
+    let facts = RequestFacts {
+        prompt_tokens: 64,
+        ..RequestFacts::default()
+    };
+    for (waiting, expected) in [(18_154, [1.0, 1.0]), (18_155, [0.5, 1.0])] {
+        let pool = [
+            reported((0, 2, 0), [8, 6, waiting]),
+            reported((1, 2, 0), [8, 6, 16_000]),
+        ];
+        let tree = AffinityRows {
+            tree: Some(TreeMatch::head(64, 64)),
+            ..named(&holders, &[], false)
+        };
+        assert_eq!(
+            scores_named(&stage, &facts, &rows(&pool), tree),
+            expected,
+            "{waiting}"
+        );
     }
 }
 
@@ -359,86 +520,72 @@ fn two_holders_alike_stay_alike_whichever_row_comes_first() {
     }
 }
 
-/// The two queues differ by exactly a mean prompt, above the integers that an `f32` tells apart.
+/// On a decode only the queues count. They differ by a mean prompt and by one token more, above the
+/// integers that an `f32` tells apart.
 #[test]
-fn a_lead_of_exactly_a_mean_prompt_leaves_no_long_queue() {
-    let count = sent([]);
-    let pool = [
-        reported((0, 2, 70), [8, 6, 16_778_239]),
-        reported((1, 2, 0), [8, 6, 16_777_215]),
-    ];
-    for (at, stage) in queue_stages(&count).iter().enumerate() {
-        let request = (3_104, Phase::Decode);
-        let by_feed = scores_by_each_feed(stage.as_ref(), request, &pool, &[holder(0, 70)]);
-        for (feed, scored) in by_feed.iter().enumerate() {
-            assert_eq!(scored, &[1.0, 0.5], "stage {at}, feed {feed}");
-        }
-    }
-}
-
-/// Both moves cost 138,563,899,008, a number that an `f32` rounds up for the holder alone. One more
-/// token there makes the holder's the higher one.
-#[test]
-fn an_exact_tie_of_the_two_costs_stays_at_the_holder() {
-    let count = sent([(0, 0, true), (1, 4_095, true)]);
-    for (waiting, expected) in [(23_031_059, [1.0, 0.5]), (23_031_060, [0.0, 0.5])] {
+fn a_lead_of_a_mean_prompt_is_the_margin_at_any_length() {
+    for (waiting, expected) in [(16_778_239, [1.0, 1.0]), (16_778_240, [0.5, 1.0])] {
         let pool = [
             reported((0, 2, 70), [8, 6, waiting]),
-            reported((1, 1, 0), [8, 6, 16_777_259]),
+            reported((1, 2, 0), [8, 6, 16_777_215]),
         ];
-        for (at, stage) in queue_stages(&count).iter().enumerate() {
-            let request = (3_104, Phase::Single);
-            let by_feed = scores_by_each_feed(stage.as_ref(), request, &pool, &[holder(0, 70)]);
-            for (feed, scored) in by_feed.iter().enumerate() {
-                assert_eq!(scored, &expected, "{waiting}: stage {at}, feed {feed}");
-            }
-        }
+        assert_by_each_feed(
+            "a decode",
+            &sent([]),
+            (3_104, Phase::Decode),
+            &pool,
+            &[holder(0, 70)],
+            &expected,
+        );
     }
 }
 
-/// The move costs 9,520,576,669,679,975 and staying two more. An `f64` rounds both to one number.
+/// The holder's price is 2 above the other's with the margin. An `f64` rounds both to one number.
 #[test]
-fn a_move_that_costs_two_less_of_nine_quadrillion_is_made() {
-    let pool = [
-        reported((0, 2, 1), [8, 6, 1_584_728_772]),
-        reported((1, 2, 0), [8, 6, 1_584_720_307]),
-    ];
-    for (at, stage) in queue_stages(&sent([])).iter().enumerate() {
-        let request = (3_000_001, Phase::Single);
-        let by_feed = scores_by_each_feed(stage.as_ref(), request, &pool, &[holder(0, 1)]);
-        for (feed, scored) in by_feed.iter().enumerate() {
-            assert_eq!(scored, &[0.0, 0.5], "stage {at}, feed {feed}");
-        }
+fn a_price_of_ten_quadrillion_is_exact() {
+    for (waiting, expected) in [(1_499_203_555, [1.0, 1.0]), (1_499_203_556, [0.5, 1.0])] {
+        let pool = [
+            reported((0, 2, 1), [8, 6, waiting]),
+            reported((1, 2, 0), [8, 6, 1_499_194_523]),
+        ];
+        let request = (3_000_009, Phase::Single);
+        assert_by_each_feed(
+            "a long prompt",
+            &sent([]),
+            request,
+            &pool,
+            &[holder(0, 1)],
+            &expected,
+        );
     }
 }
 
 /// A host that states neither tokens nor bytes: the prompt is as long as its 194 blocks.
 #[test]
-fn a_prompt_of_hashes_alone_counts_its_blocks_in_the_costs() {
+fn a_prompt_of_hashes_alone_counts_its_blocks_in_the_price() {
     let hashes = [0; 194];
-    let pool = [
-        reported((0, 2, 70), [8, 1, 1_500]),
-        reported((1, 2, 0), [8, 0, 0]),
-    ];
     let facts = RequestFacts {
         block_hashes: &hashes,
         ..RequestFacts::default()
     };
     let holders = [holder(0, 70)];
-    for (at, stage) in queue_stages(&sent([])).iter().enumerate() {
-        let column = scores(stage.as_ref(), &facts, &pool);
-        let by_name = scores_named(
-            stage.as_ref(),
-            &facts,
-            &rows(&pool),
-            named(&holders, &[], false),
-        );
-        assert_eq!([column, by_name], [[0.0, 0.5]; 2], "stage {at}");
+    for (waiting, expected) in [(2_733, [1.0, 1.0]), (2_734, [0.5, 1.0])] {
+        let pool = [
+            reported((0, 2, 70), [8, 1, waiting]),
+            reported((1, 2, 0), [8, 0, 0]),
+        ];
+        for (at, stage) in queue_stages(&sent([])).iter().enumerate() {
+            let named = named(&holders, &[], false);
+            let by_name = scores_named(stage.as_ref(), &facts, &rows(&pool), named);
+            let column = scores(stage.as_ref(), &facts, &pool);
+            assert_eq!([column, by_name], [expected; 2], "{waiting}: stage {at}");
+        }
     }
 }
 
+/// The margin of 8 tokens a request holds the row 0 in front, over the bounds of the count alone.
 #[test]
-fn no_margin_is_said_to_hold_a_row_that_left_for_its_queue() {
+fn the_margin_is_said_of_a_row_it_holds_and_not_of_one_that_lost_by_its_price() {
     let params = PrefixAffinityParams {
         spill: Some(SpillParams {
             prefix_margin_tokens: Some(8),
@@ -448,11 +595,19 @@ fn no_margin_is_said_to_hold_a_row_that_left_for_its_queue() {
     };
     let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
         .with_backend_queue(Some(sent([])));
-    let holders = [holder(0, 8)];
-    for (waiting, held) in [(0, true), (2_048, false)] {
+    let holders = [holder(0, 8), holder(1, 8)];
+    for (queues, expected, held) in [
+        ([0, 0], [1.0, 1.0, 0.5], true),
+        ([0, 2_048], [1.0, 0.5, 1.0], true),
+        ([2_048, 0], [0.0, 1.0, 1.0], false),
+    ] {
+        let row = |at: u32, open, blocks, waiting| {
+            reported((at, open, blocks), [8, u32::from(waiting > 0), waiting])
+        };
         let pool = rows(&[
-            reported((0, 12, 8), [8, u32::from(waiting > 0), waiting]),
-            reported((1, 0, 0), [8, 0, 0]),
+            row(0, 12, 8, queues[0]),
+            row(1, 6, 8, queues[1]),
+            row(2, 0, 0, 0),
         ]);
         for mean_in_flight in [None, Some(6.0)] {
             let facts = RequestFacts {
@@ -462,10 +617,10 @@ fn no_margin_is_said_to_hold_a_row_that_left_for_its_queue() {
                 }),
                 ..facts(16)
             };
-            let mut out = [0.0; 2];
-            stage.score(&facts, &pool, &kept(2), &mut out);
-            assert_eq!(out[0], f32::from(u8::from(held)), "{waiting} tokens wait");
-            assert_eq!(stage.said(&facts, &pool, 0).margin_held, held);
+            let mut out = [0.0; 3];
+            stage.score(&facts, &pool, &kept(3), &mut out);
+            assert_eq!(out, expected, "{queues:?}");
+            assert_eq!(stage.said(&facts, &pool, 0).margin_held, held, "{queues:?}");
         }
     }
 }
@@ -502,18 +657,21 @@ fn named_scores(
 }
 
 /// The last `holders` rows hold the text, and 20,000 tokens wait at the last `long` of them. The
-/// decayed pass reads a holder's report three times for its own scores, and the rule adds the sample.
+/// decayed pass reads each row's report once, and each holder's twice more for its own scores.
 #[test]
-fn a_long_queue_costs_one_report_a_holder_and_a_sample_at_most() {
+fn a_long_queue_costs_the_reports_of_the_holders_and_of_64_rows_at_most() {
     let stages = queue_stages(&sent([]));
     for (workers, holders, long) in [
+        (16, 1, 0),
         (16, 1, 1),
         (16, 16, 1),
         (64, 64, 64),
         (65, 1, 1),
         (65, 65, 1),
+        (512, 1, 0),
         (512, 1, 1),
         (512, 40, 40),
+        (512, 512, 0),
         (512, 512, 1),
         (512, 512, 512),
     ] {
@@ -526,55 +684,95 @@ fn a_long_queue_costs_one_report_a_holder_and_a_sample_at_most() {
             .collect();
         let named: Vec<_> = (others..workers).map(|at| holder(at, 70)).collect();
         for (at, stage) in stages.iter().enumerate() {
-            let decayed = at == 2;
-            let score = |at| match at {
-                _ if at < others => 0.5,
-                _ if at >= free && others > 0 => 0.0,
-                _ if at >= free && free > 0 && decayed => 0.5,
-                _ => 1.0,
-            };
-            let expected: Vec<f32> = (0..workers).map(score).collect();
-            let most = if decayed {
-                3 * holders + workers.min(64)
+            let own = if at == 2 {
+                workers + 2 * holders
             } else {
-                holders + others.min(64)
+                holders
             };
+            let most = own + if long > 0 { workers.min(64) } else { 0 };
             for feed in 0..4 {
                 LOAD_READS.set(0);
                 let scored = named_scores(stage.as_ref(), &pool, &named, 7, feed);
-                let case = format!("{holders} of {workers} hold, stage {at}, feed {feed}");
-                assert_eq!(scored, expected, "{case}");
                 let read = LOAD_READS.get();
+                let case =
+                    format!("{holders} of {workers} hold, {long} wait, stage {at}, feed {feed}");
                 assert!(
                     read <= most as usize,
                     "{case}: {read} reports, {most} at most"
+                );
+                let leads = scored.iter().position(|&score| score == 1.0);
+                let first = if long == 0 { others } else { 0 };
+                assert!(
+                    leads.is_some_and(|at| at as u32 >= first),
+                    "{case}: {scored:?}"
+                );
+                assert!(
+                    long == 0 || free == 0 || leads.is_some_and(|at| (at as u32) < free),
+                    "{case}"
                 );
             }
         }
     }
 }
 
+/// Forty rows hold 1,120 tokens and have no queue. The last row holds 16,000 of 16,256 behind 20,000,
+/// and the one before it nearly as many: these two are read however many rows come first.
+#[test]
+fn many_short_holders_hide_no_long_one_from_the_prices() {
+    let count = sent([]);
+    for (near_waits, expected) in [(100_000, [0.5, 1.0]), (0, [1.0, 0.5])] {
+        let row = |at| match at {
+            199 => reported((at, 2, 1_000), [8, 6, 20_000]),
+            198 => reported((at, 2, 990), [8, near_waits.min(6), near_waits]),
+            0..40 => reported((at, 2, 70), [8, 0, 0]),
+            _ => reported((at, 2, 0), [8, 0, 0]),
+        };
+        let pool: Vec<Held> = (0..200).map(row).collect();
+        let mut holders: Vec<_> = (0..40).map(|at| holder(at, 70)).collect();
+        holders.extend([holder(198, 990), holder(199, 1_000)]);
+        for seed in 0..50 {
+            for (at, stage) in queue_stages(&count).iter().enumerate() {
+                let facts = RequestFacts {
+                    prompt_tokens: 16_256,
+                    seed,
+                    ..RequestFacts::default()
+                };
+                let named = named(&holders, &[], false);
+                let scored = scores_named(stage.as_ref(), &facts, &rows(&pool), named);
+                assert_eq!(scored[198..], expected, "seed {seed}, stage {at}");
+                assert!(
+                    scored[..198].iter().all(|&score| score < 1.0),
+                    "seed {seed}, stage {at}"
+                );
+            }
+        }
+    }
+}
+
+/// Of more than 64 rows a request compares some, each as likely as any other.
 #[test]
 fn each_request_compares_a_long_queue_with_rows_of_its_own_draw() {
     let stages = queue_stages(&sent([]));
     for (workers, free, leaving) in [
         (64, 1, 400..=400),
         (64, 63, 400..=400),
-        (65, 1, 385..=399),
-        (65, 64, 385..=399),
-        (512, 1, 30..=70),
-        (512, 300, 30..=70),
-        (512, 511, 30..=70),
+        (65, 1, 100..=175),
+        (65, 64, 100..=175),
+        (512, 1, 8..=45),
+        (512, 300, 8..=45),
+        (512, 511, 8..=45),
     ] {
         let pool = one_free(workers, free, 20_000);
         for (at, stage) in stages.iter().enumerate() {
-            let left = (0..400).filter(|&seed| {
-                named_scores(stage.as_ref(), &pool, &[holder(0, 70)], seed, 0)[0] == 0.0
+            let led = (0..400).filter(|&seed| {
+                let scored = named_scores(stage.as_ref(), &pool, &[holder(0, 70)], seed, 0);
+                assert!(scored[0] == 1.0 || scored[free as usize] == 1.0);
+                scored[0] < 1.0
             });
-            let left = left.count();
+            let led = led.count();
             assert!(
-                leaving.contains(&left),
-                "{workers} workers, {free} free, stage {at}: {left} of 400 leave"
+                leaving.contains(&led),
+                "{workers} workers, {free} free, stage {at}: {led} of 400 leave"
             );
         }
     }
@@ -583,41 +781,44 @@ fn each_request_compares_a_long_queue_with_rows_of_its_own_draw() {
 /// A decode reads no prompt, so the prompts sent beside it wait at no decode worker.
 #[test]
 fn a_decode_pick_counts_no_send_as_unread_text() {
-    let (free, busy, some) = ([2, 0, 0], [8, 6, 16_000], (5, 3_104, true));
+    let (free, busy, some) = ([2, 0, 0], [8, 2, 4_000], (5, 3_104, true));
     for (phase, holder_load, sends, expected) in [
         (Phase::Decode, free, [some, (0, 0, true)], [1.0, 0.5]),
-        (Phase::Decode, busy, [(0, 0, true), some], [0.0, 0.5]),
+        (Phase::Decode, busy, [(0, 0, true), some], [0.5, 1.0]),
         (Phase::Prefill, busy, [(0, 0, true), some], [1.0, 0.5]),
     ] {
-        let count = sent(sends);
         let pool = [reported((0, 5, 70), holder_load), reported((1, 5, 0), free)];
-        for (at, stage) in queue_stages(&count).iter().enumerate() {
-            let request = (3_104, phase);
-            let by_feed = scores_by_each_feed(stage.as_ref(), request, &pool, &[holder(0, 70)]);
-            for (feed, scored) in by_feed.iter().enumerate() {
-                assert_eq!(scored, &expected, "{phase:?}: stage {at}, feed {feed}");
-            }
-        }
+        let case = format!("{phase:?}");
+        assert_by_each_feed(
+            &case,
+            &sent(sends),
+            (3_104, phase),
+            &pool,
+            &[holder(0, 70)],
+            &expected,
+        );
     }
 }
 
+/// Sends to a holder count what this request would read there, 256 tokens and a mean prompt each.
 #[test]
-fn a_runner_up_leaves_behind_a_queue_that_the_deepest_holder_waits_in() {
-    let params = PrefixAffinityParams {
-        proportional: Some(true),
-        ..PrefixAffinityParams::default()
-    };
-    let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
-        .with_backend_queue(Some(sent([])));
-    let busy = [8, 6, 20_000];
-    let pool = [
-        reported((0, 2, 1_000), busy),
-        reported((1, 2, 100), busy),
-        reported((2, 2, 0), [8, 0, 0]),
-    ];
-    let holders = [holder(0, 1_000), holder(1, 100)];
-    for scored in scores_by_each_feed(&stage, (16_256, Phase::Single), &pool, &holders) {
-        assert_eq!(scored, [1.0, 0.0, 0.5]);
+fn a_send_counts_no_more_than_this_request_would_read_at_that_row() {
+    for (sends, expected) in [(3, [0.5, 1.0, 0.5]), (4, [1.0, 1.0, 0.5])] {
+        let count = sent([(0, 0, true), (sends, 16_256, true)]);
+        let pool = [
+            reported((0, 2, 1_000), [8, 6, 5_000]),
+            reported((1, 5, 1_000), [8, 0, 0]),
+            reported((2, 5, 0), [8, 6, 20_000]),
+        ];
+        let holders = [holder(0, 1_000), holder(1, 1_000)];
+        assert_by_each_feed(
+            &format!("{sends} sends"),
+            &count,
+            (16_256, Phase::Single),
+            &pool,
+            &holders,
+            &expected,
+        );
     }
 }
 

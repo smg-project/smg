@@ -736,7 +736,7 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     let now = Instant::now();
     let backlogged_rank = EngineLoad {
         waiting_requests: 1,
-        waiting_uncached_tokens: Some(DEFAULT_MEAN_PREFILL_TOKENS + 1),
+        waiting_uncached_tokens: Some(2 * DEFAULT_MEAN_PREFILL_TOKENS),
         dp_rank_count: Some(2),
         ..Default::default()
     };
@@ -834,10 +834,10 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     let (full_holder, full_peer, full_scores) = score_pushed();
     assert_eq!(
         full_holder.complete_queue_tokens(),
-        Some(DEFAULT_MEAN_PREFILL_TOKENS + 1)
+        Some(2 * DEFAULT_MEAN_PREFILL_TOKENS)
     );
     assert_eq!(full_peer.complete_queue_tokens(), Some(0));
-    assert_eq!(full_scores, [0.0, 0.5]);
+    assert_eq!(full_scores, [0.5, 1.0]);
 }
 
 #[tokio::test]

@@ -238,29 +238,37 @@ Excess active KV already allocated for pre-enqueue transfers is absorbed before 
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
-The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also leaves a holder for its queue.
-The holder then scores 0, where both of these are true:
+The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also prices each worker where a holder waits.
+A holder waits where its report states over 1,024 waiting uncached tokens.
+The stage asks this of the deepest holders.
+With a `temperature`, a `decay` or an `accounting_ttl_ms` it asks each holder.
+Then the scores come from prices, not from the match:
 
-- Its backlog is above the least one by more than 1,024 tokens.
+- A row's price is `text * (2 * queue + text)`.
+  `text` is the request's tokens that the row lacks, plus 1,024.
+  On a decode pick, which reads no prompt, it is 1,024.
+  `queue` is the row's waiting uncached tokens, plus [what this host's profile sent it since that report](route-by-load.md#requests-sent-since-the-last-report).
 
-- `(new + 1024) * (2 * here + new + 1024)` is above `(whole + 1024) * (2 * least + whole + 1024)`.
-  `whole` is the request's tokens, `new` those the holder lacks, `here` its backlog and `least` the least one.
-  The difference is then above the held tokens too.
-  A decode pick counts no text as held: `new` is `whole` there, and the first test alone decides.
+- A sent request counts its tokens as the tally has them, but `text` at most.
+  It counts only while this host has it open, and not at all on a decode pick.
 
-`least` is over the rows the stage can give the request to: those within the spill bounds with no match counted.
-Of more than 64 kept rows it is over 64 that the request's seed draws, so a holder is then left less often.
-Rows that hold the deepest match are left out, except under a `decay`: they read nothing again, and the other scorers choose among them.
+- The rows score 1 whose price is no higher than any row's would be with 1,024 more tokens in its queue.
+  The others score 0.5.
+  A row over the spill bounds scores 0 and is not compared.
+  With `spill.prefix_margin_tokens`, each row has the bounds of its own match.
 
-A row's backlog is the waiting uncached tokens of its complete report.
-`least` counts [the sent tokens](route-by-load.md#requests-sent-since-the-last-report) of this host's profile on top: whole, or under `spill.uncached_credit` the part left to prefill.
-It counts none for a row where this host has no request open, and none on a decode pick, which reads no prompt.
+- A row past a KV limit has the price of one that holds nothing.
+  Its active KV is taken against the lowest among the reports the stage reads there.
+  Where it scores 1 all the same, every row scores alike, by the rule of [`kv-pressure`](#kv-pressure).
 
-`here` is the report's alone, since the count does not say how much of a sent prompt the holder had.
-What this host sent a holder since that report counts from the next one on, and only the spill bounds limit the holder meanwhile.
-A holder whose report has no queue is not left.
+- A row whose report is missing or partial, or lists a queue without its tokens, has no price.
+  It scores 1 where it is one of the deepest holders, and else 0.5.
 
-A row whose report is missing or partial, or lists a queue without its tokens, has no backlog: it is not left, and no holder is compared with it.
+- Of more than 64 kept rows, the stage reads 64 at most: 16 with the longest match, 16 that hold over half of it, and 32 others.
+  Those stand at even steps from a row the seed draws.
+  A row it does not read scores as one without a price.
+
+A `decay` or a `proportional` score applies where no holder waits.
 Other scorer sequences do not opt into this rule by reading load reports for another purpose.
 
 Under a `decay` above zero a holder's backlog takes from its match:
@@ -401,6 +409,8 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - Where a worker that holds the prefix and has the highest score for a request is past a limit, `prefix-affinity` scores every worker alike, so load decides.
   Any other request is scored as if the limits were off.
+
+- Where a holder waits, a worker past a limit first loses its match in [the price](#prefix-affinity).
 
 - `warmup-slice` passes over a worker past a limit: it neither warms, nor counts as a holder, nor as the least loaded.
 
