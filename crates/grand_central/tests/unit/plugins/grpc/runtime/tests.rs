@@ -25,6 +25,7 @@ use super::{
 use crate::{
     plugins::{grpc::config::Transport, shared::OpenDecisions},
     service::proto,
+    tests::logs::subscribe,
     tracking::lease,
 };
 
@@ -1339,11 +1340,9 @@ async fn an_outage_says_one_line_until_a_call_stood() {
 
 #[tokio::test(start_paused = true)]
 async fn a_telling_that_panics_is_told_once_an_outage() {
-    // `Errors` counts this thread's errors. Keep a second subscriber registered, or a parallel
-    // test with no subscriber can decide whether the call site logs by reaching it first.
+    // `Errors` counts this thread's errors.
     let errors = Errors::default();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(errors.clone());
+    let _kept = subscribe(errors.clone());
     let (events, lane, raise) = told(1);
     let steps = vec![
         Step::Refused,
@@ -1360,8 +1359,7 @@ async fn a_telling_that_panics_is_told_once_an_outage() {
 #[tokio::test(start_paused = true)]
 async fn a_streak_of_panicked_turns_says_one_line_until_a_call_stood() {
     let errors = Errors::default();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(errors.clone());
+    let _kept = subscribe(errors.clone());
     let (_events, lane, raise) = told(0);
     let steps = vec![
         Step::Panics,
