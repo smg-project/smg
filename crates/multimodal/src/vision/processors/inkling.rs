@@ -527,7 +527,7 @@ fn write_rgb_patches<E: Copy, C: PatchCells<E>>(
                 }
                 continue;
             }
-            if layout.temporal_patch_size == 2 {
+            if C::PAIRED_SLOTS && layout.temporal_patch_size == 2 {
                 let (slot0, slot1) = patch_out.split_at_mut(slot_len);
                 for dy in 0..layout.patch_size {
                     let r_off = dy * row_elem_len;
@@ -612,9 +612,19 @@ trait PatchCells<E> {
     /// The elements one channel of a pixel takes.
     const CHANNEL: usize;
 
+    /// Whether `temporal_patch_size == 2` writes both temporal slots in one pass over the source
+    /// row; when `false`, slot 0 is written once and copied into further slots.
+    const PAIRED_SLOTS: bool = false;
+
     fn write_pixels(&self, pixels: &[[u8; 3]], dst: &mut [E]);
 
-    fn write_pixels_twin(&self, pixels: &[[u8; 3]], dst0: &mut [E], dst1: &mut [E]);
+    fn write_pixels_twin(&self, pixels: &[[u8; 3]], dst0: &mut [E], dst1: &mut [E])
+    where
+        E: Copy,
+    {
+        self.write_pixels(pixels, dst0);
+        dst1.copy_from_slice(dst0);
+    }
 
     fn padding(&self, count: usize) -> Vec<E>;
 }
@@ -673,22 +683,6 @@ impl<E: Copy, const N: usize> PatchCells<E> for ChannelTables<E, N> {
         }
     }
 
-    fn write_pixels_twin(&self, pixels: &[[u8; 3]], dst0: &mut [E], dst1: &mut [E]) {
-        for (pixel, (o0, o1)) in pixels.iter().zip(
-            dst0.chunks_exact_mut(3 * N)
-                .zip(dst1.chunks_exact_mut(3 * N)),
-        ) {
-            let cell = [
-                self.table[0][usize::from(pixel[0])],
-                self.table[1][usize::from(pixel[1])],
-                self.table[2][usize::from(pixel[2])],
-            ];
-            let flat = cell.as_flattened();
-            o0.copy_from_slice(flat);
-            o1.copy_from_slice(flat);
-        }
-    }
-
     fn padding(&self, count: usize) -> Vec<E> {
         vec![self.pad; count].into_flattened().into_flattened()
     }
@@ -711,6 +705,7 @@ impl PackedWords {
 
 impl PatchCells<u8> for PackedWords {
     const CHANNEL: usize = 2;
+    const PAIRED_SLOTS: bool = true;
 
     fn write_pixels(&self, pixels: &[[u8; 3]], dst: &mut [u8]) {
         let (quads, rem) = pixels.as_chunks::<4>();
