@@ -5735,8 +5735,9 @@ mod tests {
             .expect("holder join");
         drop(slow);
 
-        // Raw output socket check: a pass shorter than OUTPUT_LINGER (1s) finishes while the
-        // output socket lingers after ENGINE_CORE_DEAD, yet no utility reply follows the dead frame.
+        // Raw output socket check: hold pass 1 behind the barrier until ENGINE_CORE_DEAD is
+        // received, reject any utility reply before the sentinel, then release during OUTPUT_LINGER
+        // (1s) and verify no utility reply follows the dead frame.
         {
             use engine_zmq_client::protocol::vllm::output::decode_engine_core_outputs;
             use zeromq::prelude::SocketRecv;
@@ -5745,18 +5746,21 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
             let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-            let (_stop, mut tasks) =
-                spawn_ranks(Arc::new(linear_cfg(true, 400.0)), &hs, &[raw_index]);
+            let mut raw_cfg = linear_cfg(true, 0.0);
+            raw_cfg.engine.block_size = 16;
+            let (_stop, mut tasks) = spawn_ranks(Arc::new(raw_cfg), &hs, &[raw_index]);
             let task = tasks.pop().expect("rank task");
             let mut transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
                 .await
                 .expect("raw hs");
+            let raw_engine = find_rank_engine("zmq:4917").await;
             let eid = transport.engines[0].engine_id.clone();
             let layout = VllmProtocol::read_layout(&transport.engines[0].ready_response);
             let mut input_recv = transport.input_recv;
             #[expect(clippy::disallowed_methods, reason = "aborted before test returns")]
             let recv_driver = tokio::spawn(async move { while input_recv.recv().await.is_ok() {} });
 
+            let (release_raw, raw_holder) = raw_engine.hold_kv_replay().await;
             send_raw_add(
                 &mut transport.input_send,
                 &eid,
@@ -5766,9 +5770,15 @@ mod tests {
                 20,
             )
             .await;
-            let _ = within(transport.output_socket.recv(), "raw first token")
-                .await
-                .expect("raw token");
+            within(
+                async {
+                    while raw_engine.cache_keys().len() != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                },
+                "raw pass parked at kv_replay barrier",
+            )
+            .await;
             for (cid, method, args) in [
                 (1i64, "reset_prefix_cache", vec![false.into(), false.into()]),
                 (2i64, "probe_unblocked", vec![]),
@@ -5792,18 +5802,40 @@ mod tests {
                     .expect("recv")
                     .into_vec();
                 if let Ok(EngineCoreOutputs::Utility(u)) = decode_engine_core_outputs(&frames) {
-                    assert_eq!(u.output.call_id, 2);
+                    assert_eq!(u.output.call_id, 2, "reset reply arrived while pass held");
                     break;
                 }
             }
             assert!(send_engine_dead("zmq:4917"));
-            assert_dead_frame_then_quiet(
-                &mut transport.output_socket,
-                &layout,
-                task,
-                "dead-utility",
-            )
-            .await;
+            loop {
+                let frames = within(transport.output_socket.recv(), "dead sentinel")
+                    .await
+                    .expect("recv")
+                    .into_vec();
+                if frames.len() == 1 && frames[0].as_ref() == ENGINE_CORE_DEAD_SENTINEL {
+                    break;
+                }
+                if let Ok(EngineCoreOutputs::Utility(u)) = decode_engine_core_outputs(&frames) {
+                    panic!(
+                        "unexpected utility reply (call_id={}) ahead of ENGINE_CORE_DEAD",
+                        u.output.call_id
+                    );
+                }
+            }
+            drop(release_raw);
+            within(raw_holder, "raw barrier thread exits")
+                .await
+                .expect("raw holder join");
+            within(task, "dead-utility rank exit")
+                .await
+                .expect("dead-utility rank task");
+            let stray =
+                tokio::time::timeout(Duration::from_millis(150), transport.output_socket.recv())
+                    .await;
+            assert!(
+                stray.is_err(),
+                "no message may follow ENGINE_CORE_DEAD, got {stray:?}"
+            );
             recv_driver.abort();
         }
     }
