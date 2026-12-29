@@ -24,7 +24,8 @@ use super::{
 use crate::{
     app_context::{testing::app_context_for_tests, AppContext},
     config::RouterConfig,
-    policies::{kv_index::event_monitor::KvEventMonitor, CacheAwarePolicy},
+    kv_events::event_monitor::KvEventMonitor,
+    policies::CacheAwarePolicy,
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
     workflow::data::{WorkerRegistrationMode, WorkerRemovalWorkflowData},
 };

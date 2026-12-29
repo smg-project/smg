@@ -545,21 +545,21 @@ impl CacheIndex for KvIndex {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/policies/kv_index/index_backend/apply_tests.rs"]
+#[path = "../../tests/unit/kv_events/index_backend/apply_tests.rs"]
 mod apply_tests;
 
 #[cfg(test)]
-#[path = "../../../tests/unit/policies/kv_index/index_backend/exactness.rs"]
+#[path = "../../tests/unit/kv_events/index_backend/exactness.rs"]
 mod exactness;
 
 #[cfg(test)]
-#[path = "../../../tests/unit/policies/kv_index/index_backend/mock_streams.rs"]
+#[path = "../../tests/unit/kv_events/index_backend/mock_streams.rs"]
 mod mock_streams;
 
 #[cfg(test)]
-#[path = "../../../tests/unit/policies/kv_index/index_backend/reference.rs"]
+#[path = "../../tests/unit/kv_events/index_backend/reference.rs"]
 mod reference;
 
 #[cfg(test)]
-#[path = "../../../tests/unit/policies/kv_index/index_backend/tests.rs"]
+#[path = "../../tests/unit/kv_events/index_backend/tests.rs"]
 mod tests;

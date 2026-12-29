@@ -21,9 +21,12 @@ use smg_worker::{
 };
 
 use super::super::{index_sink::RowId, IndexSink, KvEventMonitor, OpenRow};
-use crate::policies::{
-    kv_index::index_backend::KvIndex, test_support::make_workers, CacheAwareConfig,
-    CacheAwarePolicy, CacheNamespace, LoadBalancingPolicy, SelectWorkerInfo,
+use crate::{
+    kv_events::index_backend::KvIndex,
+    policies::{
+        test_support::make_workers, CacheAwareConfig, CacheAwarePolicy, CacheNamespace,
+        LoadBalancingPolicy, SelectWorkerInfo,
+    },
 };
 
 const BLOCK_SIZE: usize = 4;
