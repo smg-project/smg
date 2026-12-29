@@ -2925,7 +2925,7 @@ mod tests {
         const SLOW_TOKENS: usize = 5;
         const SLOW_REPEATS: usize = 5;
         const FAST_MS: u64 = 15;
-        const SLOW_MS: u64 = 250;
+        const SLOW_MS: u64 = 500;
         let decode_wave = Arc::new(AtomicUsize::new(0));
         let decode_wave_srv = Arc::clone(&decode_wave);
         let (slow_rep, slow_log) = run_with_concurrent_sse_stub(
