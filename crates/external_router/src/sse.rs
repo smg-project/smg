@@ -219,6 +219,15 @@ impl SseDecoder {
         Ok(())
     }
 
+    /// Append what fits of `chunk` and leave the rest in it; drain `next_frame` between two calls.
+    pub fn push_part(&mut self, chunk: &mut &[u8]) -> Result<(), SseDecodeError> {
+        let room = self.max_size - self.buffered_len();
+        let (part, rest) = chunk.split_at(chunk.len().min(room.max(1)));
+        self.push(part)?;
+        *chunk = rest;
+        Ok(())
+    }
+
     /// Yield the next complete SSE frame, owned. Call in a loop until `None`, then `compact()`.
     pub fn next_frame(&mut self) -> Option<Result<SseFrame<'static>, SseDecodeError>> {
         loop {

@@ -220,6 +220,7 @@ fn a_collected_answer_that_says_it_failed_goes_on_unchanged_and_has_no_times() {
         r#"{"text":"boom","meta_info":{"finish_reason":"error"}}"#,
         r#"{"text":"cut","meta_info":{"finish_reason":{"type":"abort"}}}"#,
         r#"[{"meta_info":{"finish_reason":"length"}},{"meta_info":{"finish_reason":"abort"}}]"#,
+        r#"{"object":"\u0065rror","message":"out of memory"}"#,
         r#"{"error":"#,
     ] {
         assert_eq!(whole(failure), None, "{failure}");

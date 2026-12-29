@@ -274,6 +274,24 @@ fn test_decode_buffer_overflow_auto_compacts() {
 }
 
 #[test]
+fn a_chunk_over_the_limit_passes_in_parts_and_a_frame_over_it_does_not() {
+    let mut dec = SseDecoder::with_max_size(16);
+    let mut chunk: &[u8] = b"data: first\n\ndata: second\n\ndata: third\n\ndata: a frame too long";
+    let mut data = Vec::new();
+    let end = loop {
+        if let Err(end) = dec.push_part(&mut chunk) {
+            break end;
+        }
+        while let Some(frame) = dec.next_frame() {
+            data.push(frame.unwrap().data.into_owned());
+        }
+    };
+    assert!(matches!(end, SseDecodeError::BufferOverflow));
+    assert_eq!(data, ["first", "second", "third"]);
+    assert_eq!(dec.buffered_len(), 16);
+}
+
+#[test]
 fn test_decode_compact() {
     let mut dec = SseDecoder::new();
     dec.push(b"data: first\n\ndata: second\n\npartial").unwrap();

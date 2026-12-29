@@ -1,4 +1,4 @@
-use super::AnswerTimes;
+use super::{states_failure, AnswerTimes};
 
 const CHAT: &str = "/v1/chat/completions";
 const ROLE: &str = r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#;
@@ -58,7 +58,11 @@ fn no_first_token_is_taken_where_the_worker_may_have_held_it_back() {
     let message = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}"#;
     let mut late = vec![EMPTY; 16];
     late.push(TEXT);
-    let cases: [(&str, bool, &[&str]); 6] = [
+    let mut late_behind_no_data = vec![""; 16];
+    late_behind_no_data.push(TEXT);
+    let cases: [(&str, bool, &[&str]); 8] = [
+        (CHAT, false, &late_behind_no_data),
+        (CHAT, false, &[ROLE, "[DONE]", TEXT]),
         (CHAT, false, &[ROLE, CALL, TEXT]),
         (CHAT, true, &[ROLE, TEXT]),
         (CHAT, false, &late),
@@ -70,7 +74,9 @@ fn no_first_token_is_taken_where_the_worker_may_have_held_it_back() {
         let at = first_token_at(route, hides_first_token, events);
         assert_eq!(at, None, "{route} {hides_first_token} {events:?}");
     }
-    assert_eq!(first_token_at(CHAT, false, &late[1..]), Some(15));
+    for late in [late, late_behind_no_data] {
+        assert_eq!(first_token_at(CHAT, false, &late[1..]), Some(15));
+    }
 }
 
 #[test]
@@ -95,6 +101,36 @@ fn a_first_token_is_found_wherever_the_chunks_and_lines_part() {
             }
         }
     }
+}
+
+#[test]
+fn events_that_are_small_on_their_own_are_read_however_many_arrive_at_once() {
+    let long = TEXT.replace("\"a\"", &format!("\"{}\"", "a".repeat((1 << 20) - 100)));
+    let wide = EMPTY.replace(
+        "{}",
+        &format!("{{\"content\":null{}}}", " ".repeat(600_000)),
+    );
+    for events in [
+        format!("data: {long}\n\ndata: [DONE]\n\n{}", " ".repeat(100)),
+        format!("data: {wide}\n\ndata: {wide}\n\ndata: {TEXT}\n\n"),
+    ] {
+        assert!(events.len() > 1 << 20);
+        let mut times = AnswerTimes::sent_now(CHAT, false).expect("a timed route");
+        times.read(events.as_bytes());
+        let (first, _) = times.ended().expect("no failure of the worker's");
+        assert!(first.is_some());
+    }
+}
+
+#[test]
+fn a_block_without_data_is_no_event_and_costs_none() {
+    let mut times = AnswerTimes::sent_now(CHAT, false).expect("a timed route");
+    for _ in 0..20 {
+        times.read(b": keep-alive\n\nevent: ping\n\nid: 7\n\n");
+    }
+    times.read(format!("data: {TEXT}\n\n").as_bytes());
+    let (first, _) = times.ended().expect("no failure of the worker's");
+    assert!(first.is_some());
 }
 
 #[test]
@@ -143,13 +179,60 @@ fn a_failure_in_the_place_of_the_first_token_gives_no_times() {
 }
 
 #[test]
-fn a_failure_behind_the_first_output_is_not_read() {
-    let message = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}"#;
-    for (route, output) in [(CHAT, TEXT), (CHAT, CALL), ("/v1/messages", message)] {
-        let mut times = AnswerTimes::sent_now(route, false).expect("a timed route");
-        times.read(format!("data: {output}\n\n").as_bytes());
+fn a_failure_with_letters_written_as_escapes_is_one() {
+    for failure in [
+        r#"{"object":"\u0065rror"}"#,
+        r#"{"type":"er\u0072or","message":"out of memory"}"#,
+        r#"{"\u0065rror":{"message":"out of memory"}}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"\u0061bor\u0074"}]}"#,
+        r#"{"text":"","meta_info":{"finish_reason":{"type":"fai\u006Ced"}}}"#,
+    ] {
+        assert!(states_failure(failure.as_bytes()), "collected: {failure}");
+        let mut times = AnswerTimes::sent_now(CHAT, false).expect("a timed route");
+        times.read(format!("data: {ROLE}\n\ndata: {failure}\n\n").as_bytes());
+        assert_eq!(times.ended(), None, "streamed: {failure}");
+    }
+    let good = r#"{"choices":[{"text":"\u0065rror \u00e9","finish_reason":"stop"}]}"#;
+    assert!(!states_failure(good.as_bytes()));
+    assert_eq!(first_token_at(CHAT, false, &[ROLE, good]), Some(1));
+}
+
+#[test]
+fn a_failure_is_read_behind_all_that_does_not_end_the_search() {
+    const MESSAGES: &str = "/v1/messages";
+    let delta = |text: &str| format!("data: {{\"delta\":{{\"text\":\"{text}\"}}}}\n\n");
+    let prompt = format!("data: {TEXT}\n\n");
+    let error = "data: {\"error\":{\"message\":\"out of memory\"}}\n\n";
+    let named = "event: error\ndata: {}\n\n";
+    for (route, hides_first_token, ahead, failure) in [
+        (MESSAGES, false, delta(""), error),
+        (MESSAGES, false, delta("a").repeat(15), error),
+        (MESSAGES, false, String::new(), named),
+        ("/v1/completions", true, prompt, error),
+        (CHAT, false, "data:\n\n".to_owned(), error),
+        (CHAT, false, "event: ping\n\n: a\n\n".to_owned(), error),
+    ] {
+        let mut times = AnswerTimes::sent_now(route, hides_first_token).expect("a timed route");
+        times.read(ahead.as_bytes());
+        times.read(failure.as_bytes());
+        assert_eq!(times.ended(), None, "{route} {ahead:?} {failure:?}");
+    }
+}
+
+#[test]
+fn a_failure_behind_the_end_of_the_search_is_not_read() {
+    let sixteen = format!("data: {TEXT}\n\n").repeat(16);
+    for (route, hides_first_token, ahead) in [
+        (CHAT, false, format!("data: {TEXT}\n\n")),
+        (CHAT, false, format!("data: {CALL}\n\n")),
+        (CHAT, false, "data: {not json\n\n".to_owned()),
+        (CHAT, true, sixteen.clone()),
+        ("/v1/messages", false, sixteen),
+    ] {
+        let mut times = AnswerTimes::sent_now(route, hides_first_token).expect("a timed route");
+        times.read(ahead.as_bytes());
         times.read(b"data: {\"error\":{\"message\":\"out of memory\"}}\n\n");
-        assert!(times.ended().is_some(), "{route} {output}");
+        assert!(times.ended().is_some(), "{route} {ahead:?}");
     }
 }
 

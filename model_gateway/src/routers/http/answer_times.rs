@@ -13,6 +13,7 @@ const MAX_EVENTS: u8 = 16;
 
 pub(crate) struct AnswerTimes {
     sent: Instant,
+    /// True for messages too, as their thinking can be held back. No event is parsed then.
     hides_first_token: bool,
     /// The events still to read for the first token: none once it is seen or given up.
     left: u8,
@@ -30,7 +31,7 @@ impl AnswerTimes {
         );
         timed.then(|| Self {
             sent: Instant::now(),
-            hides_first_token,
+            hides_first_token: hides_first_token || route == "/v1/messages",
             left: MAX_EVENTS,
             events: None,
             first_token: None,
@@ -46,14 +47,17 @@ impl AnswerTimes {
     }
 
     /// `None` ends the search, and its buffer goes.
-    fn search(&mut self, chunk: &[u8]) -> Option<()> {
+    fn search(&mut self, mut chunk: &[u8]) -> Option<()> {
         let mut events = self.events.take().unwrap_or_default();
-        events.push(chunk).ok()?;
-        while let Some(event) = events.next_frame() {
-            let event = event.ok()?;
-            self.failed = states_failure(event.data.as_bytes());
-            if !event.data.is_empty() {
-                self.read_event(&event.decode_data().ok()?)?;
+        while !chunk.is_empty() {
+            events.push_part(&mut chunk).ok()?;
+            while let Some(event) = events.next_frame().transpose().ok()? {
+                self.failed = event.event_type.as_deref() == Some("error")
+                    || states_failure(event.data.as_bytes());
+                let output = !self.hides_first_token && !event.data.is_empty();
+                let done = self.failed || output && self.shows_output(&event.decode_data().ok()?);
+                self.left -= 1;
+                (!done && self.left > 0).then_some(())?;
             }
         }
         events.compact();
@@ -61,21 +65,17 @@ impl AnswerTimes {
         Some(())
     }
 
-    fn read_event(&mut self, event: &Value) -> Option<()> {
+    fn shows_output(&mut self, event: &Value) -> bool {
         let choices = event["choices"].as_array().map_or(&[][..], Vec::as_slice);
         let deltas = |name: &str| choices.iter().any(|choice| holds(&choice["delta"][name]));
-        let text = deltas("content")
-            || deltas("reasoning")
-            || deltas("reasoning_content")
+        let written = ["content", "reasoning", "reasoning_content"];
+        let text = written.into_iter().any(deltas)
             || choices.iter().any(|choice| holds(&choice["text"]))
             || holds(&event["text"])
             || holds(&event["output_ids"]);
-        self.first_token = (text && !self.hides_first_token).then(|| self.sent.elapsed());
-        self.left -= 1;
-        // A worker may write a tool call once it is whole, long behind its first token, and may
-        // hold a message's thinking back.
-        let done = text || self.failed || deltas("tool_calls") || holds(&event["delta"]);
-        (!done && self.left > 0).then_some(())
+        self.first_token = text.then(|| self.sent.elapsed());
+        // A worker may write a tool call once it is whole, long behind its first token.
+        text || deltas("tool_calls")
     }
 
     /// The first token's time, where the stream shows it, and the whole. `None` for a failure.
@@ -85,10 +85,11 @@ impl AnswerTimes {
 }
 
 /// Whether a collected answer, or an event of a stream, says that it failed. Each failure holds one
-/// of three words as a JSON string, so only what holds one is parsed for it.
+/// of three words as a JSON string, or a letter of it as an escape, so little else is parsed.
 pub(crate) fn states_failure(answer: &[u8]) -> bool {
-    let says = |word: &str| memmem::find(answer, word.as_bytes()).is_some();
-    if !(says("\"error\"") || says("\"abort\"") || says("\"failed\"")) {
+    let marks = ["\"error\"", "\"abort\"", "\"failed\"", "\\u006", "\\u007"];
+    let marked = |mark: &str| memmem::find(answer, mark.as_bytes()).is_some();
+    if !marks.into_iter().any(marked) {
         return false;
     }
     let batch = serde_json::from_slice::<Vec<Said>>(answer);
