@@ -125,7 +125,8 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   and web-fetch result documents. `DecisionsRequest` states the same for `input_image` parts.
   `InteractionsRequest` states the same for images, audio clips, documents, videos,
   thought-summary images, and media nested in function and MCP server tool results.
-  The gateway's HTTP routes key chat, Messages, Decisions and Interactions requests on it.
+  The gateway's HTTP routes key chat, Messages and Decisions requests on it. The Interactions
+  routing text is a contract for future cache-aware routing; no live Interactions route keys on it.
 - `into_chat_tools` and the by-value `From<CustomTool> for Tool` and `From<InputSchema> for Value`:
   a caller that owns a Messages request's tools converts them into chat tools without copying the
   schemas (the properties and the additional fields move in); the by-reference forms stay for a
