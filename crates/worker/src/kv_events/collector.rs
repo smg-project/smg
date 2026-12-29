@@ -2033,27 +2033,36 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let (key, settled) = {
             let mut handles = self.worker_handles.lock().await;
             retire_on_drop.worker = None;
-            if !Self::still_held(&self.start(), worker) {
+            let start = self.start();
+            if !Self::still_held(&start, worker) {
                 debug!(worker_url = %Endpoint::redacted_str(url), "no KV event stream to end for a worker the registry no longer holds");
                 return;
             }
             let filed = handles.key_of(url).map(str::to_owned);
             let Some(key) = filed else {
-                liveness::retire_engine_stall(worker, "load stream disabled");
+                Self::retire_loads(&start, worker);
                 return;
             };
             if handles.holds(&key, worker) {
                 return;
             }
             let left = handles.leave(&key, url).map(|m| (url, m));
-            let settled = Self::settle(&mut handles, &self.start(), &key, left);
-            liveness::retire_engine_stall(worker, "load stream disabled");
+            let settled = Self::settle(&mut handles, &start, &key, left);
+            Self::retire_loads(&start, worker);
             (key, settled)
         };
         if matches!(settled, Settled::Stop(_)) {
             info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
         }
         self.finish_removal(&key, settled).await;
+    }
+
+    /// Forgets what a stream pushed for `worker`, which has none: no record comes any more, so their
+    /// absence says nothing of it.
+    fn retire_loads(start: &Start<'_, H>, worker: &Arc<dyn Worker>) {
+        if liveness::retire_engine_stall_if(worker, None, true, "load stream disabled") {
+            notify_stream_retired(start.load_sink, worker, None);
+        }
     }
 
     /// Retire inherited engine-reported stalls for registered unjoined handles that never joined a
@@ -4711,6 +4720,44 @@ mod tests {
             );
             collector.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_add_without_a_stream_retires_the_pushed_loads_of_the_stream_it_ends() {
+        use crate::health::liveness;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let sink = Arc::new(CountingRetireSink(parking_lot::Mutex::new(Vec::new())));
+        let collector = new_collector();
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&sink);
+
+        let url = "grpc://no-stream-pushed.invalid:9000";
+        let first = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&first)).expect("registered");
+        collector
+            .on_worker_added(&first, SubscriptionKind::Loads)
+            .await;
+        let runtime = first.runtime_state().expect("runtime");
+        runtime.note_load_record();
+
+        let second = unconnected_grpc_worker_at(url);
+        registry.register_or_replace(Arc::clone(&second));
+        assert!(
+            Arc::ptr_eq(&runtime, &second.runtime_state().expect("runtime")),
+            "the replacement takes over the state of the worker it replaces"
+        );
+        collector.on_worker_added_without_stream(&second).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (stall, stale) = (Duration::from_secs(60), Duration::from_millis(1));
+        liveness::sweep_with(&second, stall, Duration::ZERO, stale);
+        assert_eq!(
+            second.stall_reason(),
+            None,
+            "a worker with no stream is not judged by the records of the one it replaced"
+        );
+        assert_eq!(sink.0.lock().as_slice(), [url]);
+        collector.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
