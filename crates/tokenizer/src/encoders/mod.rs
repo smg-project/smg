@@ -35,23 +35,30 @@ pub mod mistral_v15;
 mod segment;
 pub(crate) use segment::{join_segments, PromptSegment};
 
-/// Sealed static Kimi K3 message-open tags paired with their piecewise seam tables.
-/// Each entry validates its seam offsets against its text at compile time.
+/// Number of coalesced Kimi K3 static tags carrying piecewise seam tables (`1..=10`).
+pub(crate) const SEAM_TAG_COUNT: usize = 10;
+/// Total sealed Kimi K3 static tags and control/close tokens cached per tokenizer (`1..=23`).
+pub(crate) const STATIC_TAG_COUNT: usize = 23;
+
+/// Sealed static Kimi K3 tags and control/close tokens paired with their 1-based tag IDs
+/// (`1..=SEAM_TAG_COUNT` pieced; `11..=STATIC_TAG_COUNT` unsplit). Constructors are
+/// private so no caller can forge a tag ID with non-canonical text.
 pub(crate) mod k3_tags {
-    /// Static XTML tag text paired with its `STATIC_SEAM_TABLES` index (`0` = unsplit).
+    use super::{kimi_k3_xtml as k3, SEAM_TAG_COUNT, STATIC_TAG_COUNT};
+
+    /// Sealed static tag text paired with its 1-based tag ID (`CTRL == allow_special`).
     #[derive(Clone, Copy)]
-    pub(crate) struct StaticTag {
-        text: &'static str,
-        seams: u8,
-    }
+    pub(crate) struct SealedTag<const CTRL: bool>(&'static str, u8);
+    pub(crate) type StaticTag = SealedTag<false>;
+    pub(crate) type StaticControlTag = SealedTag<true>;
 
     impl StaticTag {
-        /// Builds a pieced static tag after verifying at compile time that `seams`
+        /// Builds a pieced static tag after verifying at compile time that `tag_id`
         /// indexes `expected` in `STATIC_SEAM_TABLES` and that every offset is
         /// strictly increasing, inside `text`, and on a UTF-8 character boundary.
-        const fn pieced(text: &'static str, seams: u8, expected: &'static [u8]) -> Self {
-            assert!(seams >= 1 && (seams as usize) <= STATIC_SEAM_TABLES.len());
-            let (row, bytes) = (STATIC_SEAM_TABLES[(seams - 1) as usize], text.as_bytes());
+        const fn pieced(text: &'static str, tag_id: u8, expected: &'static [u8]) -> Self {
+            assert!(tag_id >= 1 && (tag_id as usize) <= SEAM_TAG_COUNT);
+            let (row, bytes) = (STATIC_SEAM_TABLES[(tag_id - 1) as usize], text.as_bytes());
             assert!(!expected.is_empty() && row.len() == expected.len());
             let (mut prev, mut i) = (0usize, 0usize);
             while i < expected.len() {
@@ -61,22 +68,28 @@ pub(crate) mod k3_tags {
                 prev = end;
                 i += 1;
             }
-            Self { text, seams }
+            Self(text, tag_id)
         }
+    }
 
-        /// Builds an unsplit static tag (`seams == 0`), refusing text with `' '` or `'='`.
-        const fn unsplit(text: &'static str) -> Self {
+    impl<const CTRL: bool> SealedTag<CTRL> {
+        const fn unsplit(text: &'static str, tag_id: u8) -> Self {
+            assert!(!text.is_empty());
+            assert!((tag_id as usize) > SEAM_TAG_COUNT && (tag_id as usize) <= STATIC_TAG_COUNT);
+            if CTRL {
+                return Self(text, tag_id);
+            }
             let (bytes, mut i) = (text.as_bytes(), 0);
             while i < bytes.len() {
                 assert!(bytes[i] != b' ' && bytes[i] != b'=');
                 i += 1;
             }
-            Self { text, seams: 0 }
+            Self(text, tag_id)
         }
 
         #[inline(always)]
         pub(super) const fn parts(self) -> (&'static str, u8) {
-            (self.text, self.seams)
+            (self.0, self.1)
         }
     }
 
@@ -84,6 +97,14 @@ pub(crate) mod k3_tags {
         ($( $name:ident = ($id:literal, $text:literal, $seams:expr) ),* $(,)?) => {
             pub(super) const STATIC_SEAM_TABLES: &[&[u8]] = &[ $( $seams ),* ];
             $( pub(crate) const $name: StaticTag = StaticTag::pieced($text, $id, $seams); )*
+            const PIECED_IDS: &[u8] = &[ $( $id ),* ];
+        };
+    }
+
+    macro_rules! k3_unsplit_tags {
+        ($( $name:ident: $ty:ident = ($id:literal, $text:expr) ),* $(,)?) => {
+            $( pub(crate) const $name: $ty = $ty::unsplit($text, $id); )*
+            const UNSPLIT_IDS: &[u8] = &[ $( $id ),* ];
         };
     }
 
@@ -100,7 +121,36 @@ pub(crate) mod k3_tags {
         SYS_RESPONSE_FORMAT = (10, "message role=\"system\" type=\"response-format\"", &[7, 12, 14, 20, 21, 26, 28, 43]),
     }
 
-    pub(crate) const QUOTE: StaticTag = StaticTag::unsplit("\"");
+    k3_unsplit_tags! {
+        THINK: StaticTag = (11, "think"),
+        RESPONSE: StaticTag = (12, "response"),
+        TOOLS: StaticTag = (13, "tools"),
+        MESSAGE: StaticTag = (14, "message"),
+        QUOTE: StaticTag = (15, "\""),
+        JSON: StaticTag = (16, "json"),
+        CALL: StaticTag = (17, "call"),
+        ARGUMENT: StaticTag = (18, "argument"),
+        OPEN: StaticControlTag = (19, k3::OPEN_TOKEN),
+        CLOSE: StaticControlTag = (20, k3::CLOSE_TOKEN),
+        SEP: StaticControlTag = (21, k3::SEP_TOKEN),
+        END_OF_MSG: StaticControlTag = (22, k3::END_OF_MSG_TOKEN),
+        MEDIA_ANCHOR: StaticControlTag = (23, k3::MEDIA_ANCHOR),
+    }
+
+    const _: () = {
+        assert!(STATIC_TAG_COUNT < u8::MAX as usize);
+        assert!(PIECED_IDS.len() == SEAM_TAG_COUNT);
+        assert!(UNSPLIT_IDS.len() == STATIC_TAG_COUNT - SEAM_TAG_COUNT);
+        let mut i = 0;
+        while i < SEAM_TAG_COUNT {
+            assert!(PIECED_IDS[i] as usize == i + 1);
+            i += 1;
+        }
+        while i < STATIC_TAG_COUNT {
+            assert!(UNSPLIT_IDS[i - SEAM_TAG_COUNT] as usize == i + 1);
+            i += 1;
+        }
+    };
 }
 
 /// Python's truthiness of a JSON value, the test the reference encoders and
