@@ -2,7 +2,7 @@
 //! binding mismatch can decline the request.
 
 use serde_json::{json, Value};
-use smg_worker::load::state::one_rank_load_reqs_only;
+use smg_worker::{load::state::one_rank_load_reqs_only, test_support::count_worker_reads};
 
 use super::*;
 use crate::{
@@ -613,9 +613,7 @@ fn a_request_whose_load_limits_read_the_encoders_has_each_new_list_of_theirs_ask
     assert!(encoders_asked(&host), "a request left to its pair");
 }
 
-/// A text request brings no list of the encoders. With no `scheduler` an empty one does not join.
-#[test]
-fn a_load_limit_of_the_encoders_warns_once_when_their_last_list_is_released() {
+fn unscheduled_beside_one_encoder() -> Host {
     let mut document = stock();
     let admission = json!({ "load_limits": {
         "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
@@ -624,6 +622,47 @@ fn a_load_limit_of_the_encoders_warns_once_when_their_last_list_is_released() {
     let admission = serde_json::from_value(admission).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let mut host = Host::under(spec, 2, 2, 1);
+    host.loads = Some(reports(0));
+    host
+}
+
+fn asks_with_an_item(host: &Host) -> Decision {
+    let encoders = vec![of(1); host.lists[2].workers().len()];
+    let keys = [Identity::plain("item")];
+    let mut placed = EncodePlaced::new();
+    let said = (&encoders[..], &[1, 1][..]);
+    host.decide(said, &keys, None, &mut placed).0
+}
+
+/// With no `scheduler` an empty list of the encoders does not join: a join reads each worker that
+/// the admission holds.
+#[test]
+fn a_first_request_with_an_empty_list_of_the_encoders_reads_no_worker_of_another_model() {
+    let mut host = unscheduled_beside_one_encoder();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let others = [0, 1, 2].map(|list| {
+        let other = |at| ready_worker(&format!("http://other-{list}-{at}:8000"), "model-b");
+        let counting = |at| count_worker_reads(other(at), Arc::clone(&reads));
+        PublishedList::new((0..2).map(counting).collect())
+    });
+    let own = std::mem::replace(&mut host.lists, others);
+    let keys = [Identity::plain("item")];
+    assert!(decided_for(&host, "model-b", &keys).pick().is_some());
+    let _others = std::mem::replace(&mut host.lists, own);
+    assert!(asks_with_an_item(&host).pick().is_some());
+    assert!(prefills_asked(&host), "the pair's lists have joined");
+    assert!(reads.swap(0, Ordering::Relaxed) > 0, "their joins count");
+
+    host.lists[2] = PublishedList::new(Arc::from([]));
+    assert!(asks_with_an_item(&host).pick().is_none(), "no encoder");
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "reads of the other model");
+}
+
+/// A text request brings no list of the encoders.
+#[test]
+fn a_load_limit_of_the_encoders_warns_once_when_their_last_list_is_released() {
     let text = |host: &Host| {
         let asks = host.asks_as_a_pair((&[], &[1, 1]));
         let own = host.engine.loaded();
@@ -631,13 +670,6 @@ fn a_load_limit_of_the_encoders_warns_once_when_their_last_list_is_released() {
             .decide_without_lease(&asks, Instant::now())
             .expect("a decision");
         assert!(pair.pick().is_some(), "{pair:?}");
-    };
-    let media = |host: &Host| {
-        let encoders = vec![of(1); host.lists[2].workers().len()];
-        let keys = [Identity::plain("item")];
-        let mut placed = EncodePlaced::new();
-        let said = (&encoders[..], &[1, 1][..]);
-        host.decide(said, &keys, None, &mut placed).0
     };
     let counted = |host: &Host| {
         let mut counted = Vec::new();
@@ -647,10 +679,8 @@ fn a_load_limit_of_the_encoders_warns_once_when_their_last_list_is_released() {
     };
     for text_first in [false, true] {
         let case = format!("a text request ahead of the upkeep: {text_first}");
-        let spec = AppliedSpec::validate(&document).expect("the document validates");
-        let mut host = Host::under(spec, 2, 2, 1);
-        host.loads = Some(reports(0));
-        assert!(media(&host).pick().is_some(), "{case}");
+        let mut host = unscheduled_beside_one_encoder();
+        assert!(asks_with_an_item(&host).pick().is_some(), "{case}");
         assert_eq!(counted(&host), [2, 1], "{case}");
 
         if text_first {
@@ -672,7 +702,10 @@ fn a_load_limit_of_the_encoders_warns_once_when_their_last_list_is_released() {
 
         let said = logged(|| {
             text(&host);
-            assert!(media(&host).pick().is_none(), "{case}: no encoder");
+            assert!(
+                asks_with_an_item(&host).pick().is_none(),
+                "{case}: no encoder"
+            );
             host.engine.sweep(Instant::now());
         });
         assert_eq!(said, "", "{case}: it is said once");
