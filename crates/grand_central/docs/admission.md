@@ -498,6 +498,7 @@ Under `first-fit` and `best-fit`, a ticket also passes over a worker that a sepa
 
 - **A worker that a pool takes later comes without those sends.**
   A pool takes a worker at the next request of its admission that this engine decides.
+  Where the host hands its lists, it takes one at the next check at the latest.
   That follows a host's start, a push that turns a load limit on or widens a pool, a relabel, or a registration.
 
 - **The load limit reads that worker low by each such send.**
@@ -706,7 +707,8 @@ The periodic check also runs once a second, and every 100 ms while a request wai
 So a held request gets its turn at most about 100 ms after a worker recovers, whatever the cause.
 A worker that is lost while a request waits is counted out within 100 ms too.
 The early check reads the workers of the lists that stand.
-Behind a pushed spec or a dropped list it knows no worker, and adds no turn until a request has asked the next list.
+An SMG gateway hands its lists, so each check takes the next one first.
+From another host a pushed spec or a dropped list leaves it no worker, and it adds no turn until a request has asked the next list.
 `InProcess::run` and `Gateways::run` make this early check.
 A host that calls `DecisionEngine::sweep` on its own timer gets none: its timer's period is its bound.
 
@@ -803,7 +805,17 @@ This section is a host's own process.
 
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
-  The pool then counts no worker.
+  An SMG gateway hands its lists to the engine, which takes the next one itself: once a second, and at a join or a leave while a request waits.
+  It takes the lists that a request lends, for each phase that a binding of the model places.
+  So idle prefills give no room to the requests of a `single` plan.
+  A pair of which one side has no worker with the binding's labels gives none on the other side.
+
+- **Where a gateway hands no list, one ticket's turn comes at each check once a second**, as in the next point.
+  It hands none where a request finds no worker, so a worker that joins ahead of that check keeps every ticket.
+  It hands none for a single request where HTTP prefills stand and no regular worker, and a token count at the HTTP pair router always is one.
+  It hands none for a model whose name became another model's alias.
+
+- **Between two lists of a host that hands none** (`ModelLists::pools_of`), a controller among them, the pool counts no worker.
   One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.
   Only the check once a second looks for that: neither the early check nor another model's new list adds such a turn.
   Such a turn books no capacity, so its request can go over the load limit.
@@ -817,11 +829,13 @@ This section is a host's own process.
   One that waits on a ticket is shed so at its turn: its pair's load limits give that turn, or its longest wait ends it.
 
 - **A load limit of the `single`, `prefill` or `decode` role says nothing between two worker lists.**
-  It writes no warning and shows no row of its gauges until a request brings the next list.
+  It writes no warning and shows no row of its gauges until the next list comes: from the host, or with a request.
 
 - **Across a pushed spec.**
   A ticket that keeps its place stands on the later spec's load limits.
-  Those count no worker until a request asks a list of the model.
+  Those count a request picked under the earlier spec from its send on, so a ticket can take its turn ahead of that send.
+  Where the host hands its lists, the next check takes them, and every ticket waits on.
+  Else the load limits count no worker until a request asks a list of the model.
   One ticket's turn at a time comes so: its request has the list asked, and the others wait.
   The check once a second gives it, even where no worker is ready.
   That request is not held again, so it is refused if no worker is ready when it asks.

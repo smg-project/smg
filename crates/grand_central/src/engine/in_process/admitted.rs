@@ -296,7 +296,7 @@ impl<'d> Loaded<'_, 'd> {
             }
         }
         if uncached {
-            return self.staff_pools_first((place, now), (pools, encoders), loads);
+            return self.staff_pools_first((place, now), (pools, encoders), (false, loads));
         }
         found
     }
@@ -307,7 +307,7 @@ impl<'d> Loaded<'_, 'd> {
         self,
         (place, now): ((&str, Phase), Instant),
         (pools, encoders): Pools<'m, '_>,
-        loads: Option<&Arc<LoadSnapshot>>,
+        (ahead, loads): (bool, Option<&Arc<LoadSnapshot>>),
     ) -> Option<(&'m Arc<LoadLimits>, bool)> {
         let spec = &self.document.spec;
         let engine = spec.engine();
@@ -355,6 +355,14 @@ impl<'d> Loaded<'_, 'd> {
             joins[pool] = Some((pool, (&m.workers, Some(m.live()), r.ids(), cut, labels)));
         }
         if joins.iter().any(Option::is_some) {
+            // A pair of which one side counts nobody finds no worker, and gives no room on the other.
+            let mut sides = joins.iter().take(LoadLimits::ENCODERS).flatten();
+            let empty = |(_, (list, .., cut, _)): &admission::PoolJoin<'_>| {
+                cut.map_or(list.is_empty(), <[_]>::is_empty)
+            };
+            if ahead && sides.any(empty) {
+                return None;
+            }
             let load_limits = admitted.load_limits(admission, place.0)?;
             let mut wake = StaffWake(self, now, admission::DeferredDrops::default());
             let check = |p: usize| batch[p].load_limits[p].get().is_none();
@@ -365,6 +373,11 @@ impl<'d> Loaded<'_, 'd> {
                 }
                 let _ = batch[p].load_limits[p].set((place.0.into(), word));
             };
+            let judged = admitted.joined_ahead(&load_limits, &joins, (ahead, loads));
+            (0..n).filter(|p| judged & (1 << p) != 0).for_each(commit);
+            if ahead {
+                return None;
+            }
             admitted.staffed_into_pools(
                 &load_limits,
                 &joins,
@@ -1094,10 +1107,40 @@ impl InProcess {
         }
     }
 
+    /// Joins the lists that the host hands for each phase that `document` places, for the caller's
+    /// pass to judge. Hold them until it has run: one that the host replaces meanwhile stands there.
+    pub(super) fn join_lists(&self, document: &InForce, now: Instant) -> impl Sized {
+        let mut held = Vec::new();
+        let engine = document.spec.engine();
+        let Some((lists, admitted)) = self.lists.get().zip(engine.admitted()) else {
+            return held;
+        };
+        let (own, newest) = (self.under(document), self.loads.newest());
+        let loads = newest.as_deref().map(|kept| &kept.1);
+        for model in admitted.models() {
+            let mut join = |phase, lent: &[LentList<'_>]| {
+                // A `single` plan answers for a pair's phases too, and places no pair.
+                if !engine.plan_places(&model, phase) {
+                    return;
+                }
+                let _joined = self.held(|| {
+                    let pools: Vec<_> = lent.iter().map(|lent| own.members_of(*lent)).collect();
+                    let stand = pools.iter().map(|of| (&of.workers, of.live()));
+                    held.extend(stand.map(|(list, live)| (Arc::clone(list), Arc::clone(live))));
+                    let place = ((&*model, phase), now);
+                    own.staff_pools_first(place, (&pools, None), (true, loads));
+                });
+            };
+            let _asked = self.held(|| lists.pools_of(&model, &mut join));
+        }
+        held
+    }
+
     pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
+            let _lists = self.join_lists(&document, now);
             let (deferred, faults) = admitted.swept(&self.clock, now);
             self.note_upkeep(faults);
             admitted.limits_swept(&self.clock, now);

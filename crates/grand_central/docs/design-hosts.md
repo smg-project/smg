@@ -9,7 +9,7 @@ The gateway and a controller keep it differently on main.
 
 - **At start.**
   The gateway takes steps 1 to 3 of section 8.1's start.
-  It hands no lists yet (step 4).
+  It hands its lists for the load limits (step 4), and no list to fill ahead of its requests yet.
   A controller takes step 3 alone: its holder lends each role's list with its cell (section 4.1).
   Its store builds one engine object at its start, with no hand-over but the index of cache events the controller lends it (section 4.6), and puts each document it applies in force on it (section 10.2).
 
@@ -59,7 +59,9 @@ A host's start has these steps.
 
 4. **It hands its worker lists by model, once**: `engine.set_lists(lists)`, beside the start, which does not take them yet.
    The host implements `ModelLists` over its registry.
-   The engine's task fills a list's cell after the registry's event of the membership change.
+   The engine's task fills a list's cell after the registry's event of the membership change (`ModelLists::lists_of`).
+   Its upkeep joins to a model's load limits the lists that a request of the model lends (`ModelLists::pools_of`).
+   The host says which lists those are at each phase, and the engine takes the phases that the document in force places.
    A later call is ignored.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
@@ -354,7 +356,7 @@ The engine fills the cell at the list's first ask: the task's where the host han
 The cell is built.
 A request's `WorkerLists` name each list as a `LentList`, and the decision that needs a list asks its cell.
 The start does not take the lists' trait yet.
-A host hands its lists by `InProcess::set_lists`, and the field of the start's data comes with the change in which the gateway hands its own lists.
+A host hands its lists by `InProcess::set_lists`.
 
 **2. For each request, one call.**
 
