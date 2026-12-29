@@ -1,0 +1,109 @@
+//! The usage that a provider states in a Responses answer, for the host's [`UsageSink`].
+
+use std::{
+    pin::Pin,
+    task::{ready, Context, Poll},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
+use openai_protocol::event_types::ResponseEvent;
+use serde_json::Value;
+
+use super::common::{parse_sse_block, ChunkProcessor};
+use crate::usage::{CallUsage, UsageSink};
+
+/// `None` unless both counts are stated, in the layout of Responses or in that of chat.
+fn usage_of(response: &Value) -> Option<CallUsage> {
+    let usage = response.get("usage")?;
+    let count = |value: &Value| Some(u32::try_from(value.as_u64()?).unwrap_or(u32::MAX));
+    let read = |input: &str, output| {
+        Some(CallUsage {
+            input: count(&usage[input])?,
+            output: count(&usage[output])?,
+            cached: count(&usage[format!("{input}_details")]["cached_tokens"]).unwrap_or(0),
+        })
+    };
+    read("input_tokens", "output_tokens").or_else(|| read("prompt_tokens", "completion_tokens"))
+}
+
+pub(crate) fn state_usage(sink: Option<&UsageSink>, response: &Value) {
+    if let Some(sink) = sink {
+        (sink.0)(usage_of(response).unwrap_or_default());
+    }
+}
+
+/// The usage in `block` where that is an event that ends a call. As on a worker's stream, the type
+/// in the data says so, and a `response.failed` is no such end.
+fn usage_at_end(block: &str) -> Option<CallUsage> {
+    let ends = [ResponseEvent::COMPLETED, ResponseEvent::INCOMPLETE];
+    ends.iter().find(|kind| block.contains(**kind))?;
+    let (name, data) = parse_sse_block(block);
+    let event: Value = serde_json::from_str(&data).ok()?;
+    let kind = event["type"].as_str().or(name)?;
+    usage_of(&event["response"]).filter(|_| ends.contains(&kind))
+}
+
+/// The answer of one streamed call. It states the call's usage once: as soon as it reads the end,
+/// whatever then becomes of the events, or all zero where the answer is over or left without one.
+pub(super) struct CountedStream<S> {
+    upstream: S,
+    sink: Option<UsageSink>,
+    blocks: ChunkProcessor,
+}
+
+impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static> CountedStream<S> {
+    pub(super) fn new(upstream: S, sink: Option<UsageSink>) -> Self {
+        Self {
+            upstream,
+            sink,
+            blocks: ChunkProcessor::new(),
+        }
+    }
+
+    /// Reads the rest for its usage alone, in a task of its own and for `bound` at most.
+    pub(super) fn read_on(mut self, bound: Duration) {
+        let rest = async move { while self.sink.is_some() && self.next().await.is_some() {} };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded; gateway shutdown need not wait for the usage of one call"
+        )]
+        tokio::spawn(tokio::time::timeout(bound, rest));
+    }
+}
+
+impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> Stream for CountedStream<S> {
+    type Item = reqwest::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let read = ready!(self.upstream.poll_next_unpin(cx));
+        if self.sink.is_some() {
+            let (chunk, over) = match &read {
+                Some(Ok(chunk)) => (&chunk[..], false),
+                Some(Err(_)) => (&b""[..], true),
+                // Closes a last event that has no blank line behind it.
+                None => (&b"\n\n"[..], true),
+            };
+            self.blocks.push_chunk(chunk);
+            let mut blocks = std::iter::from_fn(|| self.blocks.next_block().map(usage_at_end));
+            let call = blocks.find_map(|call| call);
+            if let Some(sink) = self.sink.take_if(|_| over || call.is_some()) {
+                (sink.0)(call.unwrap_or_default());
+            }
+        }
+        Poll::Ready(read)
+    }
+}
+
+impl<S> Drop for CountedStream<S> {
+    fn drop(&mut self) {
+        if let Some(sink) = self.sink.take() {
+            (sink.0)(CallUsage::default());
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/openai/responses/usage/tests.rs"]
+mod tests;

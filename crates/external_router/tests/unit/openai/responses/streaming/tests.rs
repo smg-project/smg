@@ -231,6 +231,7 @@ async fn the_routed_worker_header_names_the_worker_masked() {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
 
     let response = handle_simple_streaming_passthrough(
@@ -315,6 +316,7 @@ async fn streamed_answer_from(worker_url: &str) -> Response {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
 
     handle_simple_streaming_passthrough(&http_client(), &StubWorker::at(worker_url), None, req)
@@ -384,6 +386,7 @@ async fn the_streamed_answer_keeps_every_value_of_a_repeated_upstream_header() {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
 
     let response = handle_simple_streaming_passthrough(
@@ -801,6 +804,7 @@ async fn a_turn_of_two_calls_costs_one_upstream_round_trip() {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
     let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
     let response = handle_streaming_with_tool_interception(
@@ -1296,6 +1300,7 @@ async fn a_limited_turn_stored_in(
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
     let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
     let response = handle_streaming_with_tool_interception(
@@ -2288,6 +2293,7 @@ async fn a_tool_interception_stream_ends_with_the_terminal_and_the_sentinel() {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
     let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
     let response = handle_streaming_with_tool_interception(
@@ -2391,6 +2397,7 @@ async fn a_streaming_mcp_request_hands_its_payload_to_the_loop_without_a_copy() 
                 request_context: None,
                 tenant: None,
             },
+            usage: None,
         };
 
         let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client.clone());
@@ -2524,6 +2531,7 @@ async fn a_large_final_response_is_streamed_and_stored_with_the_same_items() {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
 
     let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
