@@ -1553,6 +1553,8 @@ pub struct RequestFacts<'a> {
     pub(crate) held_tokens: u32,
     /// Worker-owned measurements for the decode side of a PD placement.
     pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
+    /// Whether the decision's load snapshot may hold a [`LoadRow::lone_estimate_lead_ms`].
+    pub(crate) estimates: bool,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

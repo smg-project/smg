@@ -611,29 +611,35 @@ impl DispatchCreditPass<'_> {
             })
     }
 
-    /// [`Self::counts`] for a row that holds an estimate of its only rank's queue. The tokens that
-    /// the estimate and the sends both hold leave the cheaper of the two terms: `row`'s waiting
-    /// tokens, or the count.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn reconciled(&self, row: &mut Candidate, terms: &Coefficients) -> DispatchCounts {
+    /// [`Self::counts`] for a row that holds an estimate of its only rank's queue, and how many of
+    /// their tokens the estimate holds too.
+    pub(crate) fn counts_shared(&self, row: &Candidate) -> (DispatchCounts, u64) {
         let sampled_at = row.load_sampled_at_micros;
-        let (waiting, sent) = (terms.waiting_uncached_tokens, terms.sent_tokens);
-        // A report older than the clock reads 0, which is no date to count from.
-        let counts_both = sampled_at > 0 && waiting > 0.0 && sent > 0.0;
         let since = self.tally.get(&(row.id, row.dp_rank));
-        let (Some(load), Some(since)) = (&mut row.load, since.filter(|_| counts_both)) else {
-            return self.counts(row);
+        // A report older than the clock reads 0, which is no date to count from.
+        let (Some(load), Some(since)) = (&row.load, since.filter(|_| sampled_at > 0)) else {
+            return (self.counts(row), 0);
         };
         let observed_at = sampled_at + u64::from(load.lone_estimate_lead_ms) * 1_000;
-        let (mut counts, shared) = since.counts_reconciling_single(
+        since.counts_reconciling_single(
             self.through(sampled_at),
             self.through(observed_at),
             load.waiting_uncached_tokens.into(),
-        );
-        if waiting < sent {
-            load.waiting_uncached_tokens -= shared as u32;
-        } else {
-            counts.tokens -= shared;
+        )
+    }
+
+    /// [`Self::counts_shared`], whose shared tokens leave the cheaper of the two terms: `row`'s
+    /// waiting tokens, or the count.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn reconciled(&self, row: &mut Candidate, terms: &Coefficients) -> DispatchCounts {
+        let (waiting, sent) = (terms.waiting_uncached_tokens, terms.sent_tokens);
+        if waiting <= 0.0 || sent <= 0.0 {
+            return self.counts(row);
+        }
+        let (mut counts, shared) = self.counts_shared(row);
+        match &mut row.load {
+            Some(load) if waiting < sent => load.waiting_uncached_tokens -= shared as u32,
+            _ => counts.tokens -= shared,
         }
         counts
     }

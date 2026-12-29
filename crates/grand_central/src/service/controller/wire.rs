@@ -393,6 +393,7 @@ impl Checked {
             session_key_from_rid: facts.session_key_from_rid,
             held_tokens: 0,
             decode_kv: None,
+            estimates: false,
         }
     }
 

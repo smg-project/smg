@@ -1,5 +1,6 @@
 #[cfg(feature = "controller")]
 mod ended;
+mod estimate;
 
 use super::*;
 use crate::{

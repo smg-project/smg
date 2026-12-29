@@ -2899,6 +2899,39 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
 #[cfg(feature = "in-process")]
 #[tokio::test]
 async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
+    let has_room = serde_json::json!({
+        "filter": [
+            "healthy",
+            {
+                "has-room": {
+                    "used": {
+                        "load.waiting_uncached_tokens": 1.0,
+                        "sent.tokens": 1.0
+                    },
+                    "capacity_per_worker": 5_000.0
+                }
+            }
+        ],
+        "score": ["least-requests"],
+        "pick": "best"
+    });
+    estimated_worker_is_picked_without_allocating(has_room, 0);
+}
+
+/// The estimated worker owes 4,000 tokens, or 8,000 where its send counts twice; its peer 6,000.
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn placeholder_least_load_after_the_first_decision_allocates_nothing() {
+    for pick in ["best", "power-of-two"] {
+        let least_load = serde_json::json!({ "score": ["least-load"], "pick": pick });
+        estimated_worker_is_picked_without_allocating(least_load, 6_000);
+    }
+}
+
+/// One worker estimates 4,000 waiting tokens 5 ms behind a send of 4,000, and its peer reports two
+/// requests and `peer_waiting` tokens.
+#[cfg(feature = "in-process")]
+fn estimated_worker_is_picked_without_allocating(profile: serde_json::Value, peer_waiting: u32) {
     use std::sync::Arc;
 
     use smg_grand_central::engine::{
@@ -2923,8 +2956,8 @@ async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
         registry.register(Arc::clone(&w)).expect("register");
         w
     };
-    let a = make("grpc://alloc-hr-a.invalid:50051");
-    let b = make("grpc://alloc-hr-b.invalid:50051");
+    let a = make("grpc://alloc-estimate-a.invalid:50051");
+    let b = make("grpc://alloc-estimate-b.invalid:50051");
     b.increment_load();
     b.increment_load();
     let workers = [Arc::clone(&a), Arc::clone(&b)];
@@ -2950,6 +2983,8 @@ async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
     };
     let idle = EngineLoad {
         dp_rank_count: Some(1),
+        waiting_requests: if peer_waiting == 0 { 0 } else { 2 },
+        waiting_uncached_tokens: Some(peer_waiting),
         ..EngineLoad::default()
     };
     monitor.apply_pushed_load(&a, 0, &estimate, t_ph);
@@ -2960,24 +2995,7 @@ async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
     let doc: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
-        "profiles": {
-            "p": {
-                "filter": [
-                    "healthy",
-                    {
-                        "has-room": {
-                            "used": {
-                                "load.waiting_uncached_tokens": 1.0,
-                                "sent.tokens": 1.0
-                            },
-                            "capacity_per_worker": 5_000.0
-                        }
-                    }
-                ],
-                "score": ["least-requests"],
-                "pick": "best"
-            }
-        },
+        "profiles": { "p": profile },
         "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
     }))
     .expect("parse");
@@ -3013,7 +3031,7 @@ async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
             .map(|t| t.position),
         Some(0)
     );
-    assert_eq!(allocs, 0, "placeholder has-room O(1) path allocated");
+    assert_eq!(allocs, 0, "an estimate over covered sends allocated");
 
     lease.issued_micros = clock.micros(t_after);
     lease.tokens = 500;
@@ -3030,5 +3048,5 @@ async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
             .map(|t| t.position),
         Some(0)
     );
-    assert_eq!(allocs_scan, 0, "placeholder has-room O(n) path allocated");
+    assert_eq!(allocs_scan, 0, "an estimate behind a later send allocated");
 }

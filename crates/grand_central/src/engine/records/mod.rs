@@ -47,7 +47,7 @@ use super::{
     framework::{Engine, Scratch},
     view::{
         Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
-        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -364,6 +364,15 @@ impl<'a> Live<'a> {
     #[must_use]
     pub fn now_micros(&self) -> u64 {
         self.now_micros
+    }
+
+    /// States the decision's clock, and whether its snapshot may hold an estimate.
+    #[inline(always)]
+    pub(crate) fn date(&self, facts: &mut RequestFacts<'_>) {
+        facts.now_micros = self.now_micros;
+        facts.estimates = self
+            .loads
+            .is_some_and(|loads| loads.has_placeholder_waiting());
     }
 
     #[inline(never)]

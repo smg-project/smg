@@ -591,7 +591,6 @@ impl RankCredit {
         self.counts_behind(&held)
     }
 
-    #[cfg(feature = "in-process")]
     #[cold]
     #[inline(never)]
     pub(crate) fn counts_reconciling_single(

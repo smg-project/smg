@@ -417,6 +417,52 @@ impl LeastLoad {
         Some(self.owed_row(&less, in_flight, sent, mean, None))
     }
 
+    /// Lowers the cost of a `single` or `prefill` row that holds an estimate of its only rank's
+    /// queue: a token that the estimate and the row's sends both hold is owed once.
+    ///
+    /// A decode counts from its pair's decision, so an estimate need not hold it yet. A send of no
+    /// stated size is shared by its text and priced by the mean, so its row keeps its cost.
+    #[cold]
+    #[inline(never)]
+    fn owe_estimated_once(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        rows: &[u32],
+        out: &mut [f32],
+    ) {
+        let pass = self.sent.pass(facts);
+        for (cost, &i) in out.iter_mut().zip(rows) {
+            let c = &candidates[i as usize];
+            let estimate = c.load.as_ref().filter(|r| r.lone_estimate_lead_ms != 0);
+            let Some(r) = estimate.filter(|_| matches!(c.role, Role::Single | Role::Prefill))
+            else {
+                continue;
+            };
+            let held = pass.of(c);
+            if held.tokens == 0 || held.unsized_requests != 0 {
+                continue;
+            }
+            let (counts, shared) = pass.counts_shared(c);
+            let sent = SentCredit {
+                requests: counts.requests,
+                tokens: counts.tokens - shared,
+                unsized_requests: 0,
+            };
+            let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+            let owed = self.owed_row(r, facts.in_flight(c), sent, running_mean, None);
+            let once = if Self::uses_default_rate(c.role) {
+                self.wait_of(r, owed, self.default_throughput)
+            } else if r.live_rate > 0 {
+                self.wait_of(r, owed, r.live_rate as f32)
+            } else {
+                // As the walk leaves it: the peers' mean rate divides it behind this pass.
+                owed
+            };
+            *cost = cost.min(once);
+        }
+    }
+
     #[inline(never)]
     fn walk<const SUMS: bool, const KV: bool>(
         &self,
@@ -695,6 +741,9 @@ impl LeastLoad {
                 self.walk::<WHOLE, false>(facts, candidates, rows, out, &sends, &mut walked);
             }
         }
+        if facts.estimates {
+            self.owe_estimated_once(facts, candidates, rows, out);
+        }
         let mean_of = || {
             if WHOLE {
                 walked.mean(self.default_throughput)
@@ -825,7 +874,8 @@ impl Scorer for LeastLoad {
                         o1,
                     );
                 }
-                (Some(r0), Some(r1)) => {
+                // The walk takes no pair of decoders of which one alone is measured.
+                (Some(r0), Some(r1)) if !facts.estimates || pair.0.role == Role::Decode => {
                     return if self.sent.limited() {
                         let pass = self.sent.pass(facts);
                         let sends = pass.rows();
