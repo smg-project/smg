@@ -228,9 +228,18 @@ impl Held {
     /// The caller reports the refusal after it lets the `held` lock go.
     #[must_use]
     fn state(&mut self, row: &WorkerRow) -> Option<Refusal> {
-        self.unrank(row.id);
-        self.rank(row.id, &row.facts);
-        self.tables.as_ref()?.member(row)
+        let refusal = self.tables.as_ref().and_then(|tables| tables.member(row));
+        let (address, place) = (dial_address(&row.facts), (row.facts.dp_rank, row.id));
+        let ranked = self.ranks.get(address);
+        // A row stated again in place keeps its place, and with it its rank's events.
+        if !ranked.is_some_and(|rows| rows.contains(&place)) {
+            self.unrank(row.id);
+            self.rank(row.id, &row.facts);
+        }
+        if let (Some(tables), Some(rows)) = (&self.tables, self.ranks.get_mut(address)) {
+            tables.lanes_first(rows);
+        }
+        refusal
     }
 
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
@@ -1086,7 +1095,8 @@ impl<G: Generation> Objects<G> {
     }
 
     /// The row of rank `rank` of the engine whose rank 0 row is `row` (`row` itself for rank 0);
-    /// `None` if `row` is no held rank 0 row or no held row has that rank.
+    /// `None` if `row` is no held rank 0 row or no held row has that rank. Of several rows of the
+    /// rank it is the first that has a KV lane, or the first where none has.
     pub fn rank_row(&self, row: WorkerId, rank: u16) -> Option<WorkerId> {
         let held = self.held.read();
         let (_, laid) = held.objects.get(&row)?;
