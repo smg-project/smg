@@ -414,7 +414,7 @@ fn forty_messages() -> Vec<serde_json::Value> {
         .collect()
 }
 
-const PIN_SEGMENTED_ENCODE_CALLS: usize = 125;
+const PIN_SEGMENTED_ENCODE_CALLS: usize = 2;
 
 #[test]
 fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
@@ -445,13 +445,11 @@ fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
         calls,
         PIN_SEGMENTED_ENCODE_CALLS,
         "encoding the segments of a forty-turn render ({} ids) allocated {calls} times: after the \
-         warm-up render fills the per-tokenizer static-tag ID cache, constant Kimi K3 open, close, \
-         and control tags hit the cache with zero per-piece allocations, leaving direct-encoder \
-         allocations on dynamic content segments plus the upfront ids buffer and its regrowths on \
-         this one-id-per-byte vocabulary (special_tokens() stays unbuilt on the direct path); \
-         losing static-tag cache hits moves this count up by about 700 (back near 828), a list per \
-         segment moves it up by the segment count, an eager special_tokens() build adds 1, and a \
-         tighter or looser sizing rule moves it by the regrowths saved or added",
+         warm-up render fills the per-tokenizer static-tag ID cache, PieceSession writes dynamic \
+         segments directly into the single ids buffer sized at one id per three bytes (1 initial \
+         allocation plus 1 regrowth on this one-id-per-byte vocabulary, with special_tokens() \
+         unbuilt on the direct path); losing static-tag cache hits moves this up by about 700, a \
+         Vec per segment moves it back near 125, and an eager special_tokens() build adds 1",
         ids.token_ids().len()
     );
 }

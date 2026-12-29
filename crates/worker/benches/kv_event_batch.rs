@@ -8,7 +8,7 @@
     reason = "a benchmark stops on a batch it cannot build"
 )]
 
-use std::sync::Arc;
+use std::{hint::black_box, sync::Arc};
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use kv_index::{
@@ -26,7 +26,8 @@ use smg_worker::{
 const BLOCKS: u64 = 88;
 /// Chains the batches go round; each batch stores one and removes the one half a round behind.
 const RING: u64 = 32;
-/// Workers that hold every chain besides the one the batches are for.
+/// Other workers that hold every chain, so a turn joins and leaves their runs and creates or frees
+/// none. Without them, in `gateway_apply_sole_holder`, each turn creates one run and frees one.
 const HOLDERS: usize = 19;
 /// Indexes the applied batches go round. Each draws its own hash seeds, and a batch's cost moves
 /// with them.
@@ -146,7 +147,13 @@ fn batches(block_size: u64) -> Vec<KvEventBatch> {
 }
 
 fn apply(index: &Index, worker: u32, state: &mut WorkerIndexState<Held>, batch: &KvEventBatch) {
-    apply_batch_measured(batch, "http://worker:8000", worker, index, state);
+    black_box(apply_batch_measured(
+        batch,
+        "http://worker:8000",
+        worker,
+        index,
+        state,
+    ));
 }
 
 /// An index whose worker has read every batch once, and the batch it reads next.
@@ -158,13 +165,13 @@ struct Lane {
 }
 
 impl Lane {
-    fn new(batches: &[KvEventBatch]) -> Self {
+    fn new(batches: &[KvEventBatch], holders: usize) -> Self {
         let index = Index {
             chains: ChainIndex::with_max_workers(64),
             groups: GroupViews::default(),
         };
         let worker = |name: &str| index.chains.intern_worker(name).expect("a worker id");
-        for holder in 0..HOLDERS {
+        for holder in 0..holders {
             let (id, mut state) = (
                 worker(&format!("holder-{holder}")),
                 WorkerIndexState::default(),
@@ -210,23 +217,28 @@ fn benches(c: &mut Criterion) {
     }
     for (block_size, _) in SIZES {
         let batches = batches(block_size);
-        let mut lanes: Vec<Lane> = (0..LANES).map(|_| Lane::new(&batches)).collect();
-        let lane = &mut lanes[0];
-        let held = lane.index.chains.debug_blocks();
-        batches.iter().for_each(|_| lane.next(&batches));
-        assert_eq!(lane.state.blocks.len() as u64, BLOCKS * RING / 2);
-        assert_eq!(
-            lane.index.chains.debug_blocks(),
-            held,
-            "a round leaves the index as it was"
-        );
-        let mut at = 0;
-        group.bench_function(format!("gateway_apply/{block_size}_tokens"), |b| {
-            b.iter(|| {
-                lanes[at].next(&batches);
-                at = (at + 1) % LANES;
+        for (row, holders) in [("gateway_apply", HOLDERS), ("gateway_apply_sole_holder", 0)] {
+            let mut lanes: Vec<Lane> = (0..LANES).map(|_| Lane::new(&batches, holders)).collect();
+            let lane = &mut lanes[0];
+            let held = lane.index.chains.debug_blocks();
+            let freed = lane.index.chains.stats().runs_died;
+            batches.iter().for_each(|_| lane.next(&batches));
+            assert_eq!(lane.state.blocks.len() as u64, BLOCKS * RING / 2);
+            assert_eq!(
+                lane.index.chains.debug_blocks(),
+                held,
+                "a round leaves the index as it was"
+            );
+            let freed = lane.index.chains.stats().runs_died - freed;
+            assert_eq!(freed, if holders == 0 { batches.len() } else { 0 });
+            let mut at = 0;
+            group.bench_function(format!("{row}/{block_size}_tokens"), |b| {
+                b.iter(|| {
+                    lanes[at].next(&batches);
+                    at = (at + 1) % LANES;
+                });
             });
-        });
+        }
     }
     group.finish();
 }

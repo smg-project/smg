@@ -49,6 +49,7 @@ scopeguard = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 serial_test = "3.5"
+tracing-test = "0.2"
 
 [lints]
 workspace = true

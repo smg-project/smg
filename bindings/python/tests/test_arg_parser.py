@@ -856,7 +856,7 @@ class TestParseRouterArgs:
         defaults = parse_router_args([])
         assert defaults.cache_boundaries == []
         assert defaults.cache_index == "tree"
-        assert defaults.cache_ttl_secs == 180
+        assert defaults.cache_ttl_secs is None
 
     def test_parse_worker_overload_args(self):
         """Both overload flags round-trip, and both default as the Rust CLI does.

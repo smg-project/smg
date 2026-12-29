@@ -8,6 +8,8 @@
     reason = "a benchmark stops on a batch it cannot build"
 )]
 
+use std::hint::black_box;
+
 use bytes::BytesMut;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use engine_servicer::{
@@ -118,11 +120,13 @@ fn benches(c: &mut Criterion) {
         });
         assert_eq!(state.blocks(), held);
 
+        // As the stream's codec does: it measures a batch, for its buffer, and then writes it.
         let mut frame = BytesMut::with_capacity(wire_bytes);
         group.bench_function(row("stream_encode"), |b| {
             b.iter(|| {
                 frame.clear();
                 first.encode(&mut frame).expect("fits");
+                black_box(&frame[..]);
             });
         });
         group.bench_function(row("copy_for_another_stream"), |b| b.iter(|| first.clone()));
