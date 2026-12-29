@@ -744,7 +744,7 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
         (true, PROTOCOL_FLOOR, (1, 1)),
     ];
     for (whole, protocol, left) in forms {
-        let mut bed = bed(PATIENT).await;
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
         bed.leads(1);
         bed.store.set_term(1);
         let gateway = told(GATEWAY).gateway();
@@ -790,7 +790,7 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
 
 #[tokio::test]
 async fn a_lease_no_hello_lists_is_freed_by_its_end_behind_the_welcome() {
-    let mut bed = bed(PATIENT).await;
+    let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
     bed.leads(1);
     bed.store.set_term(1);
     let gateway = told(GATEWAY).gateway();
@@ -843,7 +843,7 @@ async fn a_hello_that_states_all_behind_pages_releases_the_pair_no_page_lists() 
     use crate::service::controller::hello_pages::tests::{pin_page, sided};
 
     for (whole, left) in [(false, (1, 1, 1)), (true, (0, 0, 0))] {
-        let mut bed = bed(PATIENT).await;
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
         bed.leads(1);
         bed.store.set_term(1);
         let gateway = told(GATEWAY).gateway();
