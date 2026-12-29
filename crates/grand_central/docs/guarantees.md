@@ -485,6 +485,9 @@ A pick carries a **lease** that books its worker.
 - A pair that waits at its gateway for its decode worker's running window is held the same way.
   A host of your own says so by `Placed::held_back`.
 
+- A held pair also ends where its gateway connects again and lists no side of it: the release was lost with the connection.
+  A word said behind the five seconds files the pair again, as a dispatch does.
+
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight.
   A dispatch said in that time files it again.
 

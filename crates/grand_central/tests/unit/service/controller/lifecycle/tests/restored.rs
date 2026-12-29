@@ -451,6 +451,44 @@ fn a_gateway_that_states_it_holds_nothing_is_released_each_dispatched_side() {
 }
 
 #[test]
+fn a_pair_held_for_its_encode_ends_at_a_resume_that_names_no_side_of_it() {
+    for (named, stands) in [(sent(9), false), (paired(1), true)] {
+        let bed = Bed::new();
+        let hand = open(&bed.store, GATEWAY);
+        for id in [1, 2] {
+            let places = (WorkerId(7), WorkerId(9));
+            issued_pair(
+                &bed.store,
+                (id, GENERATION),
+                places,
+                LeaseState::ISSUED,
+                bed.now,
+            );
+        }
+        let encode = proto::Dispatched {
+            side: proto::Side::Encode.into(),
+            ..a_dispatched(1)
+        };
+        dispatched(&bed.store, &hand, &encode, bed.now).expect("the frame reads");
+        let waits = sides(&bed.store, 2);
+        release_unlisted(&bed.store, &hand, &listed(vec![named]), true, || false);
+        assert_eq!(sides(&bed.store, 1).is_some(), stands);
+        assert_eq!(
+            sides(&bed.store, 2),
+            waits,
+            "a pair no word holds waits for its deadline"
+        );
+    }
+}
+
+fn paired(id: u64) -> proto::LeaseAssertion {
+    let mut said = single(id);
+    let lease = said.lease.as_mut().expect("a lease");
+    lease.side = proto::Side::Prefill.into();
+    said
+}
+
+#[test]
 fn a_replaced_sessions_word_releases_nothing_more() {
     for (releases, stand) in [(0_u32, 2_usize), (1, 1)] {
         let bed = Bed::new();

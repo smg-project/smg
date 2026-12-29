@@ -390,6 +390,32 @@ async fn a_pairs_sides_ends_unread_at_its_sessions_end_are_not_handed_back() {
     assert!(poll(pin!(next.reports.next())).is_pending());
 }
 
+#[tokio::test]
+async fn a_pair_held_back_is_listed_at_any_age() {
+    let mut peer = paged_session(&Link::idle());
+    let link = peer.link.clone();
+    took(&mut peer, 1, pair(7, &[70], &[80], true)).await;
+    took(&mut peer, 2, pair(8, &[70], &[80], true)).await;
+    link.queue_frame(sent_of(7, Side::Encode, 0));
+    let aged = Instant::now().checked_sub(REMEMBERED_FOR + Duration::from_secs(30));
+    let aged = aged.expect("a clock past two minutes");
+    {
+        let mut state = link.shared.state();
+        for lease in [7, 8] {
+            state.leases.get_mut(&lease).expect("the prefill").made = aged;
+            state.decodes.get_mut(&lease).expect("a decode").side.made = aged;
+        }
+    }
+    let listed = said(&link, PAGED).1;
+    let listed = listed.iter().filter_map(|said| said.lease.as_ref());
+    let sides: Vec<_> = listed.map(|lease| (lease.id, lease.side())).collect();
+    assert_eq!(
+        sides,
+        [(7, Side::Prefill), (7, Side::Decode)],
+        "lease 8 lapsed"
+    );
+}
+
 /// An expired ticket's queued release never suppresses `Hello.resume`, so lost pairs are freed.
 #[tokio::test]
 async fn an_expired_tickets_release_in_the_line_holds_the_word_back_from_no_hello() {

@@ -176,6 +176,8 @@ pub(super) struct Held {
     // anew as its prefill leaves ([`Held::dated_anew`]); a dispatched side keeps its date.
     pub(super) made: Instant,
     chosen: bool,
+    /// Its host said that the pair waits ahead of its send: the controller holds it at any age.
+    pub(super) held_back: bool,
     wait: Option<Arc<Mark>>,
 }
 
@@ -430,6 +432,7 @@ impl Held {
                 sent: None,
                 made,
                 chosen: false,
+                held_back: false,
                 wait: None,
             };
             held.target(0).map(|_| held)
@@ -462,11 +465,12 @@ impl Held {
         (target.0 != 0).then_some(target)
     }
 
-    /// A controller can file nothing of the lease: no dispatch was reported and its dispatch
-    /// deadline passed longer ago than [`REMEMBERED_FOR`].
+    /// A controller can file nothing of the lease: no dispatch and no hold was reported and its
+    /// dispatch deadline passed longer ago than [`REMEMBERED_FOR`].
     pub(super) fn lapsed(&self, now: Instant) -> bool {
         let span = Duration::from_millis(self.lease.dispatch_ttl_ms.into()) + REMEMBERED_FOR;
-        self.sent.is_none() && now.saturating_duration_since(self.made) > span
+        let waits = self.sent.is_none() && !self.held_back;
+        waits && now.saturating_duration_since(self.made) > span
     }
 
     pub(super) fn asserted(&self, now: Instant) -> LeaseAssertion {

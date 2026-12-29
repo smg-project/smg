@@ -897,7 +897,12 @@ impl Shared {
                     let decode = state.decodes.get_mut(&sent.lease_id);
                     decode.and_then(|decode| decode.dispatched(sent.target_index))
                 }
-                Side::Encode => None,
+                Side::Encode => {
+                    if let Some(held) = state.leases.get_mut(&sent.lease_id) {
+                        held.held_back = true;
+                    }
+                    None
+                }
                 _ => {
                     let held = state.leases.get_mut(&sent.lease_id);
                     held.and_then(|held| held.dispatched(sent.target_index))
