@@ -1632,6 +1632,8 @@ fn an_http_answer_has_its_times_and_joins_no_token_series() {
             endpoint: metrics_labels::ENDPOINT_CHAT,
             ttft: Some(Duration::from_millis(10)),
             generation_duration: Duration::from_millis(50),
+            input_tokens: Some(7),
+            cached_tokens: Some(3),
             output_tokens: 5,
             ..Default::default()
         });

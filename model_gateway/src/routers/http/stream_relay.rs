@@ -268,7 +268,7 @@ where
                     () = &mut client_gone => break,
                 }
             }
-            if good_head && ended_cleanly {
+            if good_head && upstream_sse && ended_cleanly {
                 source.record_times(usage.as_ref().and_then(StreamUsageObserver::output_tokens));
             }
             if let Some(observer) = usage {

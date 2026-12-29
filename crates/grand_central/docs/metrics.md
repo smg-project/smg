@@ -384,11 +384,16 @@ The HTTP route records no time that its stream does not show:
 
 - No first token where the answer opens with a tool call, or where its first 16 events hold no text.
 - No first token on `/v1/messages`, or where the request sets `include_reasoning` or `stream_reasoning` to `false`.
+- No first token where a completion asks for its prompt back (`echo`): the stream can open with the prompt.
 - No time per token without a first token, or where the gateway does not read the answer's usage.
   It reads the usage for the tenants' token metrics, and under a spec that limits tokens.
 - No time at all on `/v1/responses`, or where the request's body is passed on unread.
-- No time at all where the stream opens with the worker's error.
-  An error that the worker writes behind the first token of a good stream is not seen, and that answer's times are recorded.
+- No time at all where the answer to a request for a stream is no event stream.
+- No time at all for an answer that says it failed: an error, or a finish reason of `error`, `abort` or `failed`.
+  The gRPC routers do record an answer that ended in `abort`.
+
+The gateway looks for a failure in a stream's events up to the first output, and in 16 at most.
+A failure behind them is not seen, and that answer's times are recorded.
 
 Many workers send the usage of a stream only when the request asks for it.
 The gateway asks for it itself on chat and completions, under a spec that limits tokens.

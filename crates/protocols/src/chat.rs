@@ -4183,7 +4183,7 @@ impl GenerationRequest for ChatCompletionRequest {
         self.rid.as_deref()
     }
 
-    fn hides_reasoning(&self) -> bool {
+    fn hides_first_token(&self) -> bool {
         !self.stream_reasoning || self.other.get("include_reasoning") == Some(&Value::Bool(false))
     }
 

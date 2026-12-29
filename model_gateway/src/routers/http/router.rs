@@ -121,7 +121,7 @@ use crate::{
             wire::Wire,
         },
         http::{
-            answer_times::AnswerTimes,
+            answer_times::{states_failure, AnswerTimes},
             request_body::{
                 ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
                 RequestBodyError,
@@ -161,7 +161,7 @@ struct StreamRelayMode {
     /// Whether the route asked the stream's worker for its usage frame: the relay then keeps that
     /// frame from the client, which did not ask for it.
     keeps_frame: bool,
-    hides_reasoning: bool,
+    hides_first_token: bool,
 }
 
 struct TypedAttempt<'a, T> {
@@ -1358,9 +1358,9 @@ impl Router {
             usage: attempt.usage_target.cloned(),
             samples: Some(attempt.samples),
             keeps_frame: false,
-            hides_reasoning: attempt
+            hides_first_token: attempt
                 .lease
-                .with_view(|view| view.request.hides_reasoning()),
+                .with_view(|view| view.request.hides_first_token()),
         }
     }
 
@@ -2183,7 +2183,7 @@ impl Router {
 
         WorkerMetrics::record_worker_request(worker);
         count.count();
-        let times = AnswerTimes::sent_now(source.route(), mode.hides_reasoning);
+        let times = AnswerTimes::sent_now(source.route(), mode.hides_first_token);
         let res = match send_with_stale_conn_retry(request_builder).await {
             Ok(res) => res,
             Err(e) => {
@@ -2290,6 +2290,7 @@ impl Router {
             {
                 Ok(body) => {
                     if status.is_success() {
+                        source.times.take_if(|_| states_failure(&body));
                         source.record_times(None);
                         // One reading for the tenant's metrics and for the
                         // request's end. Under a spec that limits tokens
@@ -2431,7 +2432,7 @@ impl Router {
                 usage,
                 samples: None,
                 keeps_frame: false,
-                hides_reasoning: false,
+                hides_first_token: false,
             },
             source,
             load_guard,
@@ -8296,7 +8297,7 @@ mod tests {
                     usage: None,
                     samples: None,
                     keeps_frame: false,
-                    hides_reasoning: false,
+                    hides_first_token: false,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
                 WorkerLoadGuard::with_key(Arc::clone(&worker), None),

@@ -26,6 +26,8 @@ const ROLE: &str =
 const TEXT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
 const USAGE: &str =
     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9}}\n\n";
+const JSON: &str = "application/json";
+const STREAM: &str = "text/event-stream";
 const PAUSE: Duration = Duration::from_millis(30);
 
 fn rendered_by<F: Future<Output = ()>>(run: F) -> String {
@@ -100,7 +102,7 @@ fn stated(rendered: &str, series: &str, what: &str) -> Option<f64> {
 #[test]
 fn a_streamed_answers_times_run_from_the_send_to_its_first_text_and_its_end() {
     let rendered = rendered_by(async {
-        let (router, say) = router_and_its_workers_answer("text/event-stream").await;
+        let (router, say) = router_and_its_workers_answer(STREAM).await;
         limiting_tokens_on(&router.policy_registry);
         say.send(ROLE).await.expect("the worker");
         let mut body = chat(&router, json!({"stream": true})).await.into_body();
@@ -138,30 +140,35 @@ fn a_streamed_answers_times_run_from_the_send_to_its_first_text_and_its_end() {
     }
 }
 
+/// The metrics behind one chat whose worker writes `says` and no more.
+fn rendered_by_answer(content_type: &'static str, says: &'static str, asked: &Value) -> String {
+    rendered_by(async {
+        let (router, say) = router_and_its_workers_answer(content_type).await;
+        say.send(says).await.expect("the worker");
+        drop(say);
+        let answer = chat(&router, asked.clone()).await;
+        let body = answer.into_body().collect().await.expect("the body");
+        assert_eq!(body.to_bytes(), says);
+    })
+}
+
 #[test]
 fn an_answer_that_may_hide_its_first_token_has_its_whole_time_alone() {
-    const JSON: &str = r#"{"choices":[{"message":{"content":"a"}}]}"#;
-    let stream = "text/event-stream";
+    const WHOLE: &str = r#"{"choices":[{"message":{"content":"a"}}]}"#;
     for (content_type, says, asked) in [
-        ("application/json", JSON, json!({})),
+        (JSON, WHOLE, json!({})),
         (
-            stream,
+            STREAM,
             TEXT,
             json!({"stream": true, "include_reasoning": false}),
         ),
         (
-            stream,
+            STREAM,
             TEXT,
             json!({"stream": true, "stream_reasoning": false}),
         ),
     ] {
-        let rendered = rendered_by(async {
-            let (router, say) = router_and_its_workers_answer(content_type).await;
-            say.send(says).await.expect("the worker");
-            drop(say);
-            let answer = chat(&router, asked.clone()).await;
-            answer.into_body().collect().await.expect("the body");
-        });
+        let rendered = rendered_by_answer(content_type, says, &asked);
         let count = |series| stated(&rendered, series, "count");
         assert_eq!(
             count("smg_router_generation_duration_seconds"),
@@ -174,9 +181,70 @@ fn an_answer_that_may_hide_its_first_token_has_its_whole_time_alone() {
 }
 
 #[test]
+fn a_completion_that_asks_for_its_prompt_back_has_no_first_token() {
+    for max_tokens in [0, 8] {
+        let rendered = rendered_by(async {
+            let (router, say) = router_and_its_workers_answer(STREAM).await;
+            let prompt = "data: {\"choices\":[{\"text\":\"hello\"}]}\n\n";
+            say.send(prompt).await.expect("the worker");
+            drop(say);
+            let request = serde_json::from_value(json!({
+                "model": "m1", "prompt": "hello", "stream": true,
+                "echo": true, "max_tokens": max_tokens,
+            }));
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let request = request.expect("a completion request");
+            let answer = router.route_completion(None, &tenant, request, "m1").await;
+            answer.into_body().collect().await.expect("the body");
+        });
+        let whole = "smg_router_generation_duration_seconds_count{router_type=\"http\"";
+        assert!(rendered.contains(whole), "{max_tokens}: {rendered}");
+        assert!(
+            !rendered.contains("smg_router_ttft_seconds"),
+            "{max_tokens}: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn a_collected_answer_that_says_it_failed_goes_on_unchanged_and_has_no_times() {
+    let whole = |says| {
+        let rendered = rendered_by_answer(JSON, says, &json!({}));
+        stated(&rendered, "smg_router_generation_duration_seconds", "count")
+    };
+    for failure in [
+        r#"{"error":{"message":"out of memory"}}"#,
+        r#"{"type":"error","message":"out of memory"}"#,
+        r#"{"object": "error", "message": "out of memory"}"#,
+        r#"{"choices":[{"text":"a","finish_reason":"stop"},{"finish_reason":"failed"}]}"#,
+        r#"{"text":"boom","meta_info":{"finish_reason":"error"}}"#,
+        r#"{"text":"cut","meta_info":{"finish_reason":{"type":"abort"}}}"#,
+        r#"[{"meta_info":{"finish_reason":"length"}},{"meta_info":{"finish_reason":"abort"}}]"#,
+        r#"{"error":"#,
+    ] {
+        assert_eq!(whole(failure), None, "{failure}");
+    }
+    for good in [
+        r#"{"error":null,"choices":[{"text":"failed","finish_reason":"stop"}]}"#,
+        r#"{"choices":[{"text":"an \"error\"","finish_reason":"length"}]}"#,
+        r#"{"choices":[{"logprobs":{"content":[{"token":"error"}]},"finish_reason":"stop"}]}"#,
+    ] {
+        assert_eq!(whole(good), Some(1.0), "{good}");
+    }
+}
+
+#[test]
+fn an_answer_to_a_stream_request_that_is_no_event_stream_has_no_times() {
+    let says = r#"{"error":{"message":"out of memory"}}"#;
+    let rendered = rendered_by_answer(JSON, says, &json!({"stream": true}));
+    let whole = "smg_router_generation_duration_seconds";
+    assert_eq!(stated(&rendered, whole, "count"), None, "{rendered}");
+}
+
+#[test]
 fn a_body_passed_on_unread_has_no_times() {
     let rendered = rendered_by(async {
-        let (router, say) = router_and_its_workers_answer("text/event-stream").await;
+        let (router, say) = router_and_its_workers_answer(STREAM).await;
         say.send(TEXT).await.expect("the worker");
         drop(say);
         let request = streamed_request(&[b"{\"stream\":true}"]);

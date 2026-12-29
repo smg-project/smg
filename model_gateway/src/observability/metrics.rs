@@ -673,7 +673,7 @@ pub(crate) fn init_metrics() {
 
     describe_histogram!(
         "smg_router_ttft_seconds",
-        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers, where it is the first event with text; a collected answer records no first token); the clock starts at the answering attempt's RPC dispatch or HTTP send (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
+        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers, where it is the first event with text; a collected answer records no first token, nor does an HTTP answer on /v1/messages or /v1/responses, or to a request passed on unread); the clock starts at the answering attempt's RPC dispatch or HTTP send (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
     );
     describe_histogram!(
         DISPATCH_WAIT_SECONDS,
@@ -689,15 +689,15 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         "smg_router_tpot_seconds",
-        "Time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers where the gateway read the usage; a collected answer records no first token, so no time per token)"
+        "Time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers where the gateway read the usage; an answer without a first token in smg_router_ttft_seconds has no time per token)"
     );
     describe_histogram!(
         TIME_TO_FIRST_TOKEN_SECONDS,
-        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers; a collected answer records no first token): the observations of smg_router_ttft_seconds on buckets that resolve them (six per decade from 10 ms to 10 s; the request-duration bucket flag does not apply), on the same clock from the answering attempt's RPC dispatch or HTTP send"
+        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers): the observations of smg_router_ttft_seconds on buckets that resolve them (six per decade from 10 ms to 10 s; the request-duration bucket flag does not apply), on the same clock from the answering attempt's RPC dispatch or HTTP send"
     );
     describe_histogram!(
         REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS,
-        "Per-request mean time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers where the gateway read the usage; a collected answer records no first token, so no time per token): the observations of smg_router_tpot_seconds on buckets that resolve them (six per decade from 1 ms to 1 s; the request-duration bucket flag does not apply); a per-request mean, as the servicer's request_time_per_output_token family, not the per-interval gap"
+        "Per-request mean time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers where the gateway read the usage; an answer without a first token in smg_router_ttft_seconds has no time per token): the observations of smg_router_tpot_seconds on buckets that resolve them (six per decade from 1 ms to 1 s; the request-duration bucket flag does not apply); a per-request mean, as the servicer's request_time_per_output_token family, not the per-interval gap"
     );
     describe_counter!(
         "smg_router_tokens_total",
@@ -713,7 +713,7 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         "smg_router_generation_duration_seconds",
-        "Total generation time by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers): from the answering attempt's RPC dispatch or HTTP send (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes) to the answer's end, so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
+        "Total generation time by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers outside /v1/responses and requests passed on unread): from the answering attempt's RPC dispatch or HTTP send (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes) to the answer's end, so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
     );
     describe_counter!(
         "smg_router_local_stop_aborts_total",
@@ -1960,14 +1960,14 @@ impl Metrics {
                 per_output_token_histogram().record(seconds);
             }
             generation_histogram().record(generation_duration.as_secs_f64());
+            if !counted {
+                return;
+            }
             if let Some(input) = input_tokens {
                 input_counter().increment(input);
             }
             if let Some(cached) = cached_tokens {
                 cached_counter().increment(cached);
-            }
-            if !counted {
-                return;
             }
             output_counter().increment(output_tokens);
             return;
@@ -2011,6 +2011,9 @@ impl Metrics {
                     kept.generation
                         .get_or_init(generation_histogram)
                         .record(generation_duration.as_secs_f64());
+                    if !counted {
+                        return;
+                    }
                     if let Some(input) = input_tokens {
                         kept.input_tokens
                             .get_or_init(input_counter)
@@ -2020,9 +2023,6 @@ impl Metrics {
                         kept.cached_tokens
                             .get_or_init(cached_counter)
                             .increment(cached);
-                    }
-                    if !counted {
-                        return;
                     }
                     kept.output_tokens
                         .get_or_init(output_counter)

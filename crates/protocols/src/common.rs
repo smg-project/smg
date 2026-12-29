@@ -351,8 +351,9 @@ pub trait GenerationRequest: Send + Sync {
         None
     }
 
-    /// Whether the answer's stream may hold its reasoning back, so its first text comes late.
-    fn hides_reasoning(&self) -> bool {
+    /// Whether the first text of the answer's stream may not be its first token: the reasoning is
+    /// held back, or the prompt comes first.
+    fn hides_first_token(&self) -> bool {
         false
     }
 
