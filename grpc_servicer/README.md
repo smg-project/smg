@@ -424,10 +424,11 @@ vLLM before 0.32. A cache record or count of a shape it does not expect is
 skipped without a log, rather than failing the step. The first unknown tier
 name, or split that is no map or has a key that is no name, is logged once. The
 family needs the engine's statistics, so it is absent under
-`--disable-log-stats`. It counts at admission and leaves out a preempted
-request's re-admission, as vLLM does, so it need not match
-`smg_servicer_prompt_tokens_cached_total`, which counts at each request's first
-output. Each scrape adds what the engine reported since the one before.
+`--disable-log-stats`, unless `--otlp-traces-endpoint` keeps them on. It counts
+at admission and leaves out a preempted request's re-admission, as vLLM does,
+so it need not match `smg_servicer_prompt_tokens_cached_total`, which counts at
+each request's first output. Each scrape adds what the engine reported since
+the one before.
 
 ```bash
 vllm serve Qwen/Qwen3-0.6B --grpc --port 50051 --metrics-port 29100

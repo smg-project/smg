@@ -5223,6 +5223,37 @@ async fn an_engine_that_never_dials_in_fails_the_link_at_the_startup_bound() {
 }
 
 #[tokio::test]
+async fn stop_exports_the_last_span() {
+    use tokio::io::AsyncReadExt;
+
+    let collector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut model = model_info();
+    model.otlp_traces_endpoint = Some(collector.local_addr().unwrap().to_string());
+    let mut h = harness(model, None).await;
+    let mut stream = h
+        .client
+        .generate(generate_request("last", false, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let done = batch("last", vec![7], Some(EngineCoreFinishReason::Length), None);
+    h.engine_out.send_outputs(&done).await.unwrap();
+    assert!(stream.message().bounded().await.unwrap().is_some());
+
+    let received = async {
+        let (mut socket, _) = collector.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.windows(11).any(|w| w == b"llm_request") {
+            assert_ne!(socket.read_buf(&mut bytes).await.unwrap(), 0);
+        }
+    };
+    let stop = tokio::task::spawn_blocking(move || h.server.stop(Duration::from_secs(5)));
+    received.bounded().await;
+    stop.bounded().await.unwrap().expect("clean stop");
+}
+
+#[tokio::test]
 async fn trace_init_failure_does_not_block_engine_connection() {
     let mut model = model_info();
     model.otlp_traces_endpoint = Some("invalid://collector".into());
