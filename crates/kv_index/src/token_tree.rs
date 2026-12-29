@@ -916,6 +916,15 @@ impl Node {
         newly_attached
     }
 
+    /// For a match that ends inside this edge: no stamp, as the unused rest would share it.
+    fn tenant_of_part(&self, track_lfu: bool) -> Option<TenantKey> {
+        let tenant = self.get_any_tenant()?;
+        if track_lfu {
+            self.hit_count.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(tenant)
+    }
+
     /// A returned tenant is always one this call stamped, picked and stamped under the same
     /// `NodeTenants` read guard; `None` when unowned, and a match never re-attaches an evicted
     /// tenant.
@@ -1649,12 +1658,16 @@ impl TokenTree {
                     if match_len == 0 {
                         MatchStep::Done
                     } else {
-                        let tenant = child.touch_any_tenant(next_timestamp(), track_lfu);
+                        let partial = match_len < child_tokens.len();
+                        let tenant = if partial {
+                            child.tenant_of_part(track_lfu)
+                        } else {
+                            child.touch_any_tenant(next_timestamp(), track_lfu)
+                        };
 
                         if tenant.is_none() {
                             MatchStep::Done
                         } else {
-                            let partial = match_len < child_tokens.len();
                             drop(child_tokens);
                             if partial {
                                 MatchStep::PartialMatch {
@@ -1859,7 +1872,7 @@ impl TokenTree {
                     } else if match_len < child_tokens.len() {
                         drop(child_tokens);
                         if !match_frozen {
-                            if let Some(t) = child.touch_any_tenant(ts, track_lfu) {
+                            if let Some(t) = child.tenant_of_part(track_lfu) {
                                 matched_tokens += match_len;
                                 partial = Some((child, t));
                             }
@@ -2339,11 +2352,13 @@ impl TokenTree {
 
     /// Returns `HasChild` if a child still holds `tenant_id`, `BudgetMet` if `allow_remove`
     /// returned false after locking `tenant_token_count`, else the removed count and parent snapshot.
+    /// The count is zero where the tenant's stamp is not under `before`.
     fn remove_tenant_if_leaf<Q: Hash + Eq + ?Sized>(
         &self,
         node: &NodeRef,
         tenant_id: &Q,
         debit: Debit,
+        before: u64,
         allow_remove: impl FnOnce(usize) -> bool,
     ) -> LeafRemoval<(usize, AncestorLookup)>
     where
@@ -2354,7 +2369,7 @@ impl TokenTree {
         if Self::has_child_with_tenant(node, tenant_id) {
             return LeafRemoval::HasChild;
         }
-        match self.remove_tenant_tokens(node, tenant_id, debit, allow_remove) {
+        match self.remove_tenant_tokens(node, tenant_id, debit, before, allow_remove) {
             Some(removal) => LeafRemoval::Removed(removal),
             None => LeafRemoval::BudgetMet,
         }
@@ -2375,7 +2390,7 @@ impl TokenTree {
             return Err(blockers);
         }
         Ok(self
-            .remove_tenant_tokens(node, tenant_id, Debit::KeepRoot, |_| true)
+            .remove_tenant_tokens(node, tenant_id, Debit::KeepRoot, u64::MAX, |_| true)
             .unwrap_or((0, AncestorLookup::Root)))
     }
 
@@ -2467,12 +2482,17 @@ impl TokenTree {
         mut after_remove: impl FnMut(),
         mut before_leaf_check: impl FnMut(&NodeRef),
     ) -> LeafRemoval<(usize, AncestorPromotion)> {
-        let (node_tokens, parent_snapshot) =
-            match self.remove_tenant_if_leaf(node, tenant_id.as_ref(), debit, allow_remove) {
-                LeafRemoval::Removed(removal) => removal,
-                LeafRemoval::HasChild => return LeafRemoval::HasChild,
-                LeafRemoval::BudgetMet => return LeafRemoval::BudgetMet,
-            };
+        let (node_tokens, parent_snapshot) = match self.remove_tenant_if_leaf(
+            node,
+            tenant_id.as_ref(),
+            debit,
+            u64::MAX,
+            allow_remove,
+        ) {
+            LeafRemoval::Removed(removal) => removal,
+            LeafRemoval::HasChild => return LeafRemoval::HasChild,
+            LeafRemoval::BudgetMet => return LeafRemoval::BudgetMet,
+        };
         let mut check = |start| {
             self.eligible_tenant_ancestor(
                 start,
@@ -2693,6 +2713,7 @@ impl TokenTree {
         node: &NodeRef,
         tenant_id: &Q,
         debit: Debit,
+        before: u64,
         allow_remove: impl FnOnce(usize) -> bool,
     ) -> Option<(usize, AncestorLookup)>
     where
@@ -2710,7 +2731,9 @@ impl TokenTree {
             let removed = if Arc::ptr_eq(node, &self.root) {
                 self.clear_root_row(tenant_id)
             } else {
-                node.tenant_last_access_time.remove(tenant_id).is_some()
+                node.tenant_last_access_time
+                    .remove_if(tenant_id, |_, stamp| *stamp < before)
+                    .is_some()
             };
             if removed {
                 tokens.len()
@@ -3338,35 +3361,40 @@ impl TokenTree {
 
     /// As [`crate::Tree::evict_idle`], whatever the eviction policy.
     pub fn evict_idle(&self, cutoff: u64) {
-        let (mut leaves, mut pins) = (Vec::new(), Vec::new());
-        let mut witnesses = ChildWitnesses::with_hasher(FxBuildHasher);
-        self.collect_all_tenant_leaves(&self.root, &mut leaves, &mut witnesses, &mut pins);
-        for (leaf, tenant, stamp) in leaves {
-            let mut next = (stamp < cutoff).then_some(leaf);
-            while let Some(node) = next.take() {
-                let stamps = &node.tenant_last_access_time;
-                let is_idle = || stamps.get(&tenant).is_some_and(|stamp| stamp < cutoff);
-                let removal =
-                    self.remove_tenant_if_leaf(&node, &tenant, Debit::ClearRootAtZero, |_| {
-                        is_idle()
-                    });
-                if matches!(removal, LeafRemoval::Removed(_)) {
-                    next = self.detach_empty_ancestors(&node);
-                }
+        let mut nodes = vec![Arc::clone(&self.root)];
+        let mut next = 0;
+        while let Some(node) = nodes.get(next).cloned() {
+            nodes.extend(node.children.iter().map(|child| Arc::clone(child.value())));
+            next += 1;
+        }
+        // Children first, so one visit settles a node.
+        for node in nodes.iter().skip(1).rev() {
+            let stamps = &node.tenant_last_access_time;
+            let idle: Vec<_> = stamps
+                .iter()
+                .filter(|entry| *entry.value() < cutoff)
+                .map(|entry| TenantKey::clone(entry.key()))
+                .collect();
+            for tenant in idle {
+                self.remove_tenant_if_leaf(node, &tenant, Debit::ClearRootAtZero, cutoff, |_| true);
             }
+            self.detach_empty_ancestors(node);
         }
         self.hashed.retain(|_, node| node.strong_count() > 0);
+        drop(nodes);
         self.drop_evicted_tails();
     }
 
-    /// A split leaves the prefix a view of the whole edge, which would keep the tokens after it in
-    /// memory once their branch is gone.
+    /// A prefix split off an edge may view all of it and so keep an evicted rest in memory.
     fn drop_evicted_tails(&self) {
         let mut stack = vec![Arc::clone(&self.root)];
         while let Some(node) = stack.pop() {
             stack.extend(node.children.iter().map(|child| Arc::clone(child.value())));
-            let has_tail = |span: &TokenSpan| span.start as usize + span.len() < span.buf.len();
-            if has_tail(&node.tokens.read()) {
+            let has_dead_tail = |span: &TokenSpan| {
+                span.start as usize + span.len() < span.buf.len()
+                    && Arc::strong_count(&span.buf) == 1
+            };
+            if has_dead_tail(&node.tokens.read()) {
                 let mut tokens = node.tokens.write();
                 *tokens = TokenSpan::from_slice(&tokens);
             }
@@ -3422,14 +3450,17 @@ impl TokenTree {
                     continue;
                 };
                 promoted.remove(&(Arc::as_ptr(&node) as usize, TenantKey::clone(&tenant)));
-                let (node_tokens, _) =
-                    match self.remove_tenant_if_leaf(&node, &tenant, Debit::ClearRootAtZero, |_| {
-                        self.total_token_size() > max_size
-                    }) {
-                        LeafRemoval::Removed(removal) => removal,
-                        LeafRemoval::HasChild => continue,
-                        LeafRemoval::BudgetMet => break,
-                    };
+                let (node_tokens, _) = match self.remove_tenant_if_leaf(
+                    &node,
+                    &tenant,
+                    Debit::ClearRootAtZero,
+                    u64::MAX,
+                    |_| self.total_token_size() > max_size,
+                ) {
+                    LeafRemoval::Removed(removal) => removal,
+                    LeafRemoval::HasChild => continue,
+                    LeafRemoval::BudgetMet => break,
+                };
                 let Some(parent) = (if node_tokens == 0 {
                     match self.nearest_tenant_ancestor(&node, &tenant) {
                         AncestorLookup::Found(parent) => Some(parent),

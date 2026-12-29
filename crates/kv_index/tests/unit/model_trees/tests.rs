@@ -191,3 +191,14 @@ fn an_entry_goes_at_the_first_pass_that_finds_it_unused_for_the_ttl() {
     pass(190);
     assert_eq!(sizes(), (0, 0), "the TTL falls between two passes");
 }
+
+#[test]
+fn a_ttl_of_the_longest_value_ages_nothing_and_notes_no_pass() {
+    let trees = ModelTrees::new(2);
+    trees.string_tree_or_new("a").insert_text("prompt", "w1");
+    let (start, ttl) = (Instant::now(), Duration::from_secs(u64::from(u32::MAX)));
+    for secs in 0..3 {
+        trees.evict_idle(ttl, start + Duration::from_secs(secs));
+    }
+    assert!(trees.passes.lock().is_empty());
+}

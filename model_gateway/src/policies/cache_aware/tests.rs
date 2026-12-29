@@ -4129,6 +4129,7 @@ fn hash_config(boundaries: &[usize]) -> CacheAwareConfig {
     CacheAwareConfig {
         eviction_interval_secs: 0,
         cache_index: CacheIndexKind::Hash,
+        cache_ttl_secs: CacheIndexKind::Hash.default_ttl_secs(),
         cache_boundaries: boundaries.to_vec(),
         ..Default::default()
     }

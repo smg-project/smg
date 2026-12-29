@@ -10578,7 +10578,7 @@ fn eviction_keeps_zero_count_when_tenant_was_on_root() {
 
     tree.insert_tokens(&make_tokens(1, 1), "t1");
     assert_eq!(
-        tree.remove_tenant_tokens(&tree.root, t1.as_ref(), Debit::KeepRoot, |_| true)
+        tree.remove_tenant_tokens(&tree.root, t1.as_ref(), Debit::KeepRoot, u64::MAX, |_| true)
             .map(|(len, _)| len),
         Some(0)
     );
@@ -10589,11 +10589,11 @@ fn eviction_keeps_zero_count_when_tenant_was_on_root() {
     let leaf = Arc::clone(tree.root.children.iter().next().unwrap().value());
     tree.tenant_token_count.remove(t1.as_ref());
     assert!(tree
-        .remove_tenant_tokens(&leaf, t1.as_ref(), Debit::KeepRoot, |c| c > 0)
+        .remove_tenant_tokens(&leaf, t1.as_ref(), Debit::KeepRoot, u64::MAX, |c| c > 0)
         .is_none());
     assert!(leaf.tenant_last_access_time.contains_key("t1"));
     assert_eq!(
-        tree.remove_tenant_tokens(&leaf, t1.as_ref(), Debit::KeepRoot, |_| true)
+        tree.remove_tenant_tokens(&leaf, t1.as_ref(), Debit::KeepRoot, u64::MAX, |_| true)
             .map(|(len, _)| len),
         Some(PAGE_SIZE)
     );
@@ -10676,4 +10676,57 @@ fn a_shared_prefix_holds_no_tokens_of_an_evicted_branch() {
         .map(|node| node.tokens.read().buf.to_vec())
         .collect();
     assert_eq!(held, [shared]);
+}
+
+#[test]
+fn an_idle_eviction_drops_the_rest_of_an_edge_a_later_prompt_left() {
+    let tree = TokenTree::new();
+    let shared = make_tokens(1, 2);
+    let branch = |start| [shared.clone(), make_tokens(start, 1)].concat();
+    tree.insert_tokens(&branch(1000), "w1");
+    let cutoff = TokenTree::next_stamp();
+    tree.match_and_insert(&branch(2000), "w1");
+    tree.match_prefix_with_counts(&branch(3000));
+
+    tree.evict_idle(cutoff);
+
+    assert_eq!(tree.total_token_size(), 3 * PAGE_SIZE);
+    let matched = |tokens: &[u32]| tree.match_prefix_with_counts(tokens).matched_token_count;
+    assert_eq!(matched(&branch(1000)), 2 * PAGE_SIZE);
+    assert_eq!(matched(&branch(2000)), 3 * PAGE_SIZE);
+}
+
+#[test]
+fn an_idle_eviction_checks_each_child_once_for_a_tenant() {
+    const SIBLINGS: u32 = 64;
+    let tree = TokenTree::new();
+    let shared = make_tokens(1, 1);
+    let branch = |i: u32| [shared.clone(), make_tokens(1000 * (i + 1), 1)].concat();
+    for i in 0..SIBLINGS {
+        tree.insert_tokens(&branch(i), "idle");
+    }
+    let cutoff = TokenTree::next_stamp();
+    for i in 0..SIBLINGS {
+        tree.insert_tokens(&branch(i), "fresh");
+    }
+    CHILD_TENANT_CHECKS.with(|n| n.set(0));
+
+    tree.evict_idle(cutoff);
+
+    assert_eq!(CHILD_TENANT_CHECKS.with(Cell::get), SIBLINGS as usize);
+    let counts = tree.get_tenant_token_counts();
+    assert_eq!(counts.get("idle").copied().unwrap_or(0), 0);
+    assert_eq!(counts["fresh"], (1 + SIBLINGS as usize) * PAGE_SIZE);
+}
+
+#[test]
+fn an_idle_eviction_copies_no_tokens_of_an_edge_whose_halves_both_stay() {
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 4), "w1");
+    tree.insert_tokens(&make_tokens(1, 4)[..2 * PAGE_SIZE], "w1");
+    TOKEN_SPAN_COPIED_TOKENS.with(|n| n.set(0));
+
+    tree.evict_idle(0);
+
+    assert_eq!(TOKEN_SPAN_COPIED_TOKENS.with(Cell::get), 0);
 }

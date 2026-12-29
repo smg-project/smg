@@ -216,7 +216,7 @@ A pattern is an exact id, `prefix*`, `*suffix` or `*`.
 | Field | What it holds | Default |
 |---|---|---|
 | `kind` | `tree` or `hash`. | `tree` |
-| `ttl_s` | How many seconds a placement lives in a placement map a host lends under `hash`, and an unused prefix in the trees it lends under `tree`. No placement of the crate's own record expires. | 180 |
+| `ttl_s` | Seconds without use after which a lent placement map (`hash`) drops a placement, or a lent tree (`tree`) a prefix. The crate's own record, of hashes, never expires. | 86400 under `tree`, 180 under `hash` |
 | `max_size` | The size bound of a `tree`. The crate's engine bounds its record by it under either kind. | 67108864 |
 | `sweep_s` | How many seconds pass between sweeps. | 120 |
 | `peer_reads` | How a request names a peer: the worker that its own worker [reads a cached prefix from](route-by-cache.md#read-a-prefix-from-another-worker). The workers of an `InferencePool` read from each other alone. | On, from 2048 tokens |

@@ -723,13 +723,14 @@ pub enum IndexKind {
 #[non_exhaustive]
 pub struct IndexSpec {
     pub kind: IndexKind,
-    /// How long a placement of the classic hash index, or an unused prefix in
-    /// the trees a host lends, stays routable, in seconds. A tree drops it at a
-    /// sweep; a changed value starts new trees. The in-process engine names no
-    /// holder that a lent map saw longer ago. No placement of its own record
-    /// expires.
+    /// The seconds a placement in a lent hash map, or an unused prefix in a
+    /// lent tree, stays routable: 180 under `hash` and 86400 under `tree` if
+    /// left out. A tree drops it at a sweep, never at `4294967295`, and a
+    /// changed value starts new trees. The engine's own record holds hashes,
+    /// not prompts, and no placement of it expires.
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
-    pub ttl_s: u32,
+    pub ttl_s: Option<u32>,
     /// The size bound of a tree index, summed over the workers: on a text
     /// host the characters of the nodes each worker stands on plus 1024 for
     /// each such node, otherwise the tokens each worker holds, so a prefix
@@ -761,11 +762,21 @@ impl Default for IndexSpec {
     fn default() -> Self {
         Self {
             kind: IndexKind::Tree,
-            ttl_s: 180,
+            ttl_s: None,
             max_size: 67_108_864,
             sweep_s: 120,
             peer_reads: None,
         }
+    }
+}
+
+impl IndexSpec {
+    /// [`Self::ttl_s`], or its kind's default.
+    pub fn ttl_seconds(&self) -> u32 {
+        self.ttl_s.unwrap_or(match self.kind {
+            IndexKind::Tree => 24 * 60 * 60,
+            IndexKind::Hash => 180,
+        })
     }
 }
 

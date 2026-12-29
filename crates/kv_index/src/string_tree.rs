@@ -946,6 +946,7 @@ impl Tree {
         let mut matched_chars = 0;
         let mut consumed_chars = 0usize;
         let mut prev = Arc::clone(&self.root);
+        let mut ends_inside = false;
 
         while let Some(first_char) = remaining.chars().next() {
             let child_node = prev.children.get(&first_char).map(|e| e.value().clone());
@@ -973,6 +974,7 @@ impl Tree {
                 } else {
                     matched_chars += shared_count;
                     prev = matched_node;
+                    ends_inside = true;
                     break;
                 }
             } else {
@@ -991,6 +993,7 @@ impl Tree {
             took_slow_path,
             matched_chars,
             input_char_count,
+            ends_inside,
         )
     }
 
@@ -1125,6 +1128,7 @@ impl Tree {
             match_slow,
             matched_chars,
             input_char_count,
+            partial.is_some(),
         );
 
         let Some(tenant) = select(&result) else {
@@ -1223,15 +1227,16 @@ impl Tree {
         took_slow_path: bool,
         matched_chars: usize,
         input_char_count: usize,
+        ends_inside: bool,
     ) -> PrefixMatchResult {
         if took_slow_path {
             *match_node.last_tenant.write() = Some(TenantKey::clone(&tenant));
         }
 
-        // Touch only 1 in 8 to keep tenant-map contention low, and skip the synthetic "empty"
-        // tenant so it never enters the tree.
+        // Touch only 1 in 8 to keep tenant-map contention low. Skip the synthetic "empty" tenant, and
+        // a match that ends inside an edge, whose unused rest would share the stamp.
         let epoch = get_epoch();
-        if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
+        if epoch & 0x7 == 0 && !ends_inside && tenant.as_ref() != "empty" {
             // By a copy: the cold path takes an address, which would spill `tenant` on every match.
             match_node.touch_drawn(&tenant.clone(), epoch);
         }
@@ -1339,47 +1344,35 @@ impl Tree {
     /// a longer one of its tenant does.
     pub fn evict_idle(&self, cutoff: u64) {
         let _mutation = self.enter_mutation();
-        let is_idle = |node: &NodeRef, tenant: &TenantId| {
-            node.tenant_last_access_time
-                .get(tenant.as_ref())
-                .is_some_and(|stamp| stamp < cutoff)
-        };
-        let mut leaves = Vec::new();
-        let mut stack = vec![Arc::clone(&self.root)];
-        while let Some(node) = stack.pop() {
-            stack.extend(node.children.iter().map(|child| Arc::clone(child.value())));
-            if !Arc::ptr_eq(&node, &self.root) {
-                let idle = Tree::leaf_of(&node)
-                    .into_iter()
-                    .filter(|t| is_idle(&node, t));
-                leaves.extend(idle.map(|tenant| (Arc::clone(&node), tenant)));
-            }
+        let mut nodes = vec![Arc::clone(&self.root)];
+        let mut next = 0;
+        while let Some(node) = nodes.get(next).cloned() {
+            nodes.extend(node.children.iter().map(|child| Arc::clone(child.value())));
+            next += 1;
         }
-        for (leaf, tenant) in leaves {
-            let mut next = Some(leaf);
-            while let Some(node) = next.take() {
+        // Children first, so one visit settles a node, one that no tenant stands on included.
+        for node in nodes.iter().skip(1).rev() {
+            let stamps = &node.tenant_last_access_time;
+            let idle: Vec<_> = stamps
+                .iter()
+                .filter(|entry| *entry.value() < cutoff)
+                .map(|entry| TenantKey::clone(entry.key()))
+                .collect();
+            for tenant in idle {
                 let evict = EvictGuard::lock(&node.leaf_state);
                 let has_longer = node.children.iter().any(|child| {
                     let tenants = &child.value().tenant_last_access_time;
-                    tenants.contains_key(tenant.as_ref())
+                    tenants.contains_key(&tenant)
                 });
                 let text = node.text.read();
-                let stamps = &node.tenant_last_access_time;
-                let idle = |_: &_, stamp: &u64| !has_longer && *stamp < cutoff;
-                if stamps.remove_if(tenant.as_ref(), idle).is_none() {
-                    break;
-                }
-                let chars = text.char_count() + self.weight_of(&node);
-                drop((text, evict));
-                self.sub_tenant_chars(&tenant, chars);
-                let parent = node.parent.read().as_ref().and_then(Weak::upgrade);
-                if let Some(parent) = parent {
-                    if node.is_empty() {
-                        self.detach_if_empty(&parent, &node);
-                    }
-                    next = (!Arc::ptr_eq(&parent, &self.root)).then_some(parent);
+                let is_idle = |_: &_, stamp: &u64| !has_longer && *stamp < cutoff;
+                if stamps.remove_if(&tenant, is_idle).is_some() {
+                    let chars = text.char_count() + NODE_WEIGHT;
+                    drop((text, evict));
+                    self.sub_tenant_chars(&tenant, chars);
                 }
             }
+            self.detach_empty_ancestors(node);
         }
         self.hashed.retain(|_, node| node.strong_count() > 0);
     }

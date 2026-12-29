@@ -132,9 +132,12 @@ impl ModelTrees {
         }
     }
 
-    /// Evicts what no request used for `ttl`, from every tree. Ages count from the first pass after
-    /// a use, so an entry goes less than `ttl` and two intervals after its last one.
+    /// Evicts what no request used for `ttl`, less than two intervals late, from every tree.
+    /// Nothing ages under a `ttl` of `u32::MAX` seconds or more.
     pub fn evict_idle(&self, ttl: Duration, now: Instant) {
+        if ttl >= Duration::from_secs(u64::from(u32::MAX)) {
+            return;
+        }
         let mut cutoff = None;
         {
             let mut passes = self.passes.lock();

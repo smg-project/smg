@@ -583,12 +583,12 @@ struct RoutingArgs {
     #[arg(long, default_value = "tree", value_parser = ["tree", "hash"], help_heading = "Routing Policy")]
     cache_index: String,
 
-    /// Seconds a cache-affinity placement, or a prompt prefix in the
-    /// routing trees, stays routable and in memory after its last use;
-    /// should approximate serving-engine cache retention. Applied every
-    /// --eviction-interval; a prefix a mesh peer sends again counts as used
-    #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
-    cache_ttl_secs: u64,
+    /// Seconds an unused cache-affinity placement, or prompt prefix in the
+    /// routing trees, stays in memory. Default: 180 for --cache-index hash,
+    /// near serving-engine cache retention, and 86400 for the trees. Applied
+    /// every --eviction-interval; a prefix a mesh peer resends counts as used
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
+    cache_ttl_secs: Option<u64>,
 
     /// How long an unused sticky routing key stays pinned: keys idle beyond
     /// this many seconds are evicted from the manual-policy / sticky-session
@@ -5045,7 +5045,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*cache_index, CacheIndexKind::Hash);
-                assert_eq!(*cache_ttl_secs, 60);
+                assert_eq!(*cache_ttl_secs, Some(60));
                 assert_eq!(*cache_boundaries, vec![2048, 8192]);
             }
             other => panic!("expected cache_aware policy, got {other:?}"),
@@ -5068,7 +5068,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*cache_index, CacheIndexKind::Tree);
-                assert_eq!(*cache_ttl_secs, 180);
+                assert_eq!(*cache_ttl_secs, None);
                 assert!(cache_boundaries.is_empty());
             }
             other => panic!("expected cache_aware policy, got {other:?}"),

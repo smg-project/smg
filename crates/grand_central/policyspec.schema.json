@@ -329,11 +329,13 @@
           "default": "tree"
         },
         "ttl_s": {
-          "description": "How long a placement of the classic hash index, or an unused prefix in\nthe trees a host lends, stays routable, in seconds. A tree drops it at a\nsweep; a changed value starts new trees. The in-process engine names no\nholder that a lent map saw longer ago. No placement of its own record\nexpires.",
-          "type": "integer",
+          "description": "The seconds a placement in a lent hash map, or an unused prefix in a\nlent tree, stays routable: 180 under `hash` and 86400 under `tree` if\nleft out. A tree drops it at a sweep, never at `4294967295`, and a\nchanged value starts new trees. The engine's own record holds hashes,\nnot prompts, and no placement of it expires.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint32",
-          "minimum": 1,
-          "default": 180
+          "minimum": 1
         },
         "max_size": {
           "description": "The size bound of a tree index, summed over the workers: on a text\nhost the characters of the nodes each worker stands on plus 1024 for\neach such node, otherwise the tokens each worker holds, so a prefix\nthat several workers hold counts once for each of them.\nThe crate's engine reads it for a pool whose profile reads sent\nprefixes: the model's record is bound to `max_size` over the block\nsize placements, never under one. A placement is a block a worker\nwas sent, and under a hash index a boundary a worker was sent. A\nlowered bound is met by sweeps, at the record's next writes and at\nthe engine's upkeep.",

@@ -78,7 +78,7 @@ view:
 index:
   "*":                             # a model pattern: an exact id, prefix*, *suffix or *
     kind: tree                     # tree | hash
-    ttl_s: 180                     # the seconds that an unused prefix or placement lives
+    ttl_s: 86400                   # the seconds that an unused prefix or placement lives
     max_size: 67108864             # a tree's size bound, summed over its workers
     sweep_s: 120                   # seconds between sweeps
     peer_reads:                    # how a request names a peer: the worker its own worker reads a cached prefix from

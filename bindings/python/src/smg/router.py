@@ -307,9 +307,9 @@ class Router:
             cache_boundaries; token-bearing requests only — untokenized requests
             stay load-balanced). Default: 'tree'
         cache_ttl_secs: Seconds a cache-affinity placement, or a prompt prefix in the
-            routing trees, stays routable and in memory after its last use; should
-            approximate serving-engine cache retention. Applied every
-            eviction_interval_secs. Default: 180
+            routing trees, stays routable and in memory after its last use. Applied
+            every eviction_interval_secs. Default: 180 for the 'hash' index, which
+            should approximate serving-engine cache retention, and 86400 for 'tree'
         prefix_token_count: Number of prefix tokens hashed by the prefix_hash
             policy, or four times as many characters of the prompt when the
             request is untokenized. Size it past any shared system prompt so

@@ -75,7 +75,7 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `kind` | string | `tree` or `hash` | `tree` | Radix trees over the prefixes seen, or the record of sent prefixes keyed at `view.boundaries`. |
-| `ttl_s` | integer | 1 or above | `180` | Under `hash`, how many seconds a placement lives in a map that a host lends; under `tree`, how many an unused prefix stays in the trees it lends; the crate's own record never expires one. |
+| `ttl_s` | integer | 1 or above | `86400` under `tree`, `180` under `hash` | Seconds without use after which a lent map (`hash`) drops a placement or a lent tree (`tree`) a prefix; `4294967295` never drops a prefix. The crate's own record never expires. |
 | `max_size` | integer | 1 or above | `67108864` | A tree's size bound, summed over its workers: tokens, or for text the characters plus 1024 a node. For the record of sent prefixes, divide it by the block size. |
 | `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps; `4294967295` starts no sweep. |
 | `peer_reads` | map | See below; refused under a host that names no peer | The defaults below | How a request names the worker that its own worker reads a cached prefix from. |

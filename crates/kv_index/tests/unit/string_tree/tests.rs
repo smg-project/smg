@@ -6045,7 +6045,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         let ts_before = r_b.tenant_last_access_time.get("T").unwrap();
         let mut updated = false;
         for _ in 0..1_024 {
-            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2);
+            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
             if r_b.tenant_last_access_time.get("T").unwrap() > ts_before {
                 updated = true;
                 break;
@@ -6058,7 +6058,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         assert!(!r_b.tenant_last_access_time.contains_key("T"));
 
         for _ in 0..256 {
-            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2);
+            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
         }
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(
@@ -8129,4 +8129,34 @@ fn an_idle_eviction_takes_a_tenants_unused_branch_and_leaves_the_shared_prefix()
     let matched = |text| tree.match_prefix_with_counts(text).matched_char_count;
     assert_eq!(matched("system prompt, other"), 20);
     assert_eq!(matched("system prompt, first"), 15);
+}
+
+#[test]
+fn an_idle_eviction_drops_the_rest_of_an_edge_a_later_prompt_left() {
+    let tree = Tree::new();
+    tree.insert_text("system prompt, first", "w1");
+    let cutoff = Tree::next_stamp();
+    for _ in 0..16 {
+        tree.match_prefix_with_counts("system prompt, other");
+    }
+    tree.match_and_insert("system prompt, other", "w1");
+
+    tree.evict_idle(cutoff);
+
+    assert_eq!(tree.total_char_size(), 20 + 2 * NODE_WEIGHT);
+    let matched = |text| tree.match_prefix_with_counts(text).matched_char_count;
+    assert_eq!(matched("system prompt, first"), 15);
+}
+
+#[test]
+fn an_idle_eviction_detaches_a_node_that_no_tenant_stands_on() {
+    let tree = Tree::new();
+    tree.insert_text("a private prompt", "w1");
+    let leaf = Arc::clone(tree.root.children.iter().next().unwrap().value());
+    // As a split leaves it that links its prefix while an eviction detaches this node.
+    leaf.tenant_last_access_time.clear();
+
+    tree.evict_idle(0);
+
+    assert!(tree.root.children.is_empty());
 }

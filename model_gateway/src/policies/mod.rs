@@ -241,8 +241,7 @@ pub struct CacheAwareConfig {
     /// scores divided by this temperature.
     pub selection_temperature: f32,
     pub cache_index: CacheIndexKind,
-    /// Seconds an unused placement, or a prompt prefix in the trees, stays routable; should
-    /// approximate serving-engine cache retention.
+    /// Seconds an unused placement, or a prompt prefix in the trees, stays routable.
     pub cache_ttl_secs: u64,
     pub cache_boundaries: Vec<usize>,
     pub selection_policy: Option<String>,
@@ -266,7 +265,7 @@ impl Default for CacheAwareConfig {
             overlap_decay: 0.0,
             selection_temperature: 0.0,
             cache_index: CacheIndexKind::Tree,
-            cache_ttl_secs: 180,
+            cache_ttl_secs: CacheIndexKind::Tree.default_ttl_secs(),
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,

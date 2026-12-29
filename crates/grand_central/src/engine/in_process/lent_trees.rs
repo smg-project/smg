@@ -329,7 +329,8 @@ impl<H: TreeHost> LentTrees<H> {
             let entries = in_force.document.index.values().chain([&defaults]);
             let numbers = entries
                 .map(|entry| {
-                    let (max_size, ttl_s, sweep_s) = (entry.max_size, entry.ttl_s, entry.sweep_s);
+                    let (max_size, ttl_s, sweep_s) =
+                        (entry.max_size, entry.ttl_seconds(), entry.sweep_s);
                     ((max_size, ttl_s, sweep_s), (ttl_s, sweep_s))
                 })
                 .unzip();
@@ -375,8 +376,9 @@ impl<H: TreeHost> LentTrees<H> {
                     models.insert(model.to_owned());
                 });
             }
-            let stays =
-                |entry: &IndexSpec| (entry.max_size, entry.ttl_s, entry.sweep_s) == *numbers;
+            let stays = |entry: &IndexSpec| {
+                (entry.max_size, entry.ttl_seconds(), entry.sweep_s) == *numbers
+            };
             for model in models.iter().filter(|model| !self.takes(model, stays)) {
                 for map in each_map(trees, sides) {
                     if let Some(tree) = map.token_tree(model) {
@@ -413,7 +415,7 @@ impl<H: TreeHost> LentTrees<H> {
             maps.sweep(Duration::MAX, Instant::now(), |model, _| {
                 models.push(model.to_owned());
             });
-            let stays = |entry: &IndexSpec| (entry.ttl_s, entry.sweep_s) == numbers;
+            let stays = |entry: &IndexSpec| (entry.ttl_seconds(), entry.sweep_s) == numbers;
             for model in models.iter().filter(|model| !self.takes(model, stays)) {
                 if let Some(map) = maps.get(model) {
                     map.clear();
@@ -492,7 +494,8 @@ impl<H: TreeHost> LentTrees<H> {
 
     fn placement_map_of(&self, model: &str) -> Arc<PlacementMap> {
         let mut stores = self.placements.lock();
-        let IndexSpec { ttl_s, sweep_s, .. } = self.entry_of(model);
+        let entry = self.entry_of(model);
+        let (ttl_s, sweep_s) = (entry.ttl_seconds(), entry.sweep_s);
         let found = stores
             .iter()
             .position(|store| store.ttl_s == ttl_s && store.sweep_s == sweep_s);
@@ -514,7 +517,7 @@ impl<H: TreeHost> LentTrees<H> {
                 .iter()
                 .filter(|(_, entry)| {
                     entry.kind == IndexKind::Hash
-                        && entry.ttl_s == ttl_s
+                        && entry.ttl_seconds() == ttl_s
                         && entry.sweep_s == sweep_s
                 })
                 .map(|(key, _)| key.clone())
@@ -578,7 +581,7 @@ impl<H: TreeHost> LentTrees<H> {
     fn store_of(&self, model: &str) -> MappedMutexGuard<'_, SizedTrees> {
         let mut stores = self.stores.lock();
         let (page, entry) = self.sized_by(model);
-        let numbers = (page, entry.max_size, entry.ttl_s, entry.sweep_s);
+        let numbers = (page, entry.max_size, entry.ttl_seconds(), entry.sweep_s);
         let found = stores
             .iter()
             .position(|store| (store.page, store.max_size, store.ttl_s, store.sweep_s) == numbers);
@@ -587,7 +590,7 @@ impl<H: TreeHost> LentTrees<H> {
                 &self.host,
                 page,
                 entry.max_size,
-                entry.ttl_s,
+                entry.ttl_seconds(),
                 entry.sweep_s,
             ));
             stores.len() - 1
