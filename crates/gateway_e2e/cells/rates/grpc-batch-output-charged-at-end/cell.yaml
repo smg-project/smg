@@ -1,0 +1,83 @@
+shows: A gRPC completions batch is charged the output of its prompts together, one that ended at a stop sequence included, and a batch that fails before any output is charged none.
+
+not_under:
+  - file: not-under-count-only.yaml
+    why: A limit that only counts passes `over` with 200.
+
+gateway:
+  # A failed batch is answered, not sent again.
+  args: [--disable-retries]
+
+workers:
+  # An answer counts up through the 16 words w100 to w115, from a word its
+  # prompt sets: `hello` starts at w104, and `w107` at w114.
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-seed, prompt]
+
+script:
+  # One prompt of the two fails before its first token.
+  - fault: { worker: a, status: 503, count: 1 }
+  - send:
+      as: failed
+      path: /v1/completions
+      body: { model: mock-model, max_tokens: 15, prompt: [hello, w107] }
+  - fault: { worker: a, status: 503, count: 1 }
+  - send:
+      as: failed-stream
+      path: /v1/completions
+      body: { model: mock-model, max_tokens: 15, prompt: [hello, w107], stream: true }
+  # The text of `hello` stops at its 10th token; `w107` would reach that
+  # word at its 16th. The worker reads no stop sequence. An answer that is
+  # not streamed is read to the worker's end, so `whole` is charged 15 and
+  # 15. The gateway cuts a stream at the stop: `streamed` is charged 10 and 15.
+  - mark: start
+  - send:
+      as: whole
+      path: /v1/completions
+      body: { model: mock-model, max_tokens: 15, stop: w113, prompt: [hello, w107] }
+  - mark: between
+  - send:
+      as: streamed
+      path: /v1/completions
+      body: { model: mock-model, max_tokens: 15, stop: w113, prompt: [hello, w107], stream: true }
+  - send:
+      as: over
+      path: /v1/completions
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
+
+expect:
+  - answers: { of: failed, status: 503 }
+  - answers: { of: failed-stream, status: 503 }
+  - answers: { of: whole, status: 200 }
+  - answers:
+      of: streamed
+      status: 200
+      stream: { done: true, error: false }
+  # The two batches leave a debt of 15, 22.5 seconds of refill. Charged one
+  # prompt each, they would leave 10 or 15 of the budget.
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 23, max: 23, less_seconds_since: start }
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: output, kind: output }
+      since: start
+      until: between
+      rose: 30
+      is: 30
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: output, kind: output }
+      is: 55
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: output, result: passed }
+      is: 4
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: output, result: refused, amount: output_tokens }
+      is: 1

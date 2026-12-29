@@ -1445,8 +1445,11 @@ impl BasicWorker {
         if self.superseded.load(Ordering::Acquire) {
             return rt.update_published_state_raw(stale, None).1;
         }
+        // The breaker of the runtime's owner counts, also in a view that a replacement has overtaken.
+        let (owner, own) = (rt.liveness_guard.load(), self.circuit_breaker.load());
+        let breaker = owner.as_deref().map_or(&**own, |g| &*g.breaker);
         // An `available` code answers a read alone, so it too must be of one moment.
-        let closed = || self.circuit_breaker.load().peek_state() != CircuitState::Open;
+        let closed = || breaker.peek_state() != CircuitState::Open;
         let (facts, Some(closed)) = rt.facts_with(closed) else {
             // The writer that moved them publishes next, or the next read does.
             return rt.update_published_state_raw(stale, None).1;
@@ -1590,10 +1593,11 @@ impl BasicWorker {
             other.superseded.store(true, Ordering::Release);
             self.runtime.load().invalidate_routing_summaries();
         }
-        self.publish_state();
 
         self.adopt_backend_client_from(other);
+        // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
+        self.publish_state();
         if !same_engine {
             let _liveness = shared_runtime.liveness_lock();
             shared_runtime.forget_load_records();

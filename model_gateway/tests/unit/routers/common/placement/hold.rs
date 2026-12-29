@@ -84,6 +84,18 @@ pub(crate) fn holding_engine(
     engine_under(registry, &holding_spec(wait_ms, pair))
 }
 
+/// A registry whose engine places by the document the gateway writes for `settings`.
+pub(crate) fn placing_by(settings: &RouterConfig, registry: &WorkerRegistry) -> PolicyRegistry {
+    let policies = PolicyRegistry::for_engine(
+        settings.policy.clone(),
+        settings.routing_key_override.clone(),
+    );
+    let document = settings.unreported().policy_document();
+    let document = document.expect("the settings' document");
+    tests::lending_engine_on(&policies, &document, registry);
+    policies
+}
+
 pub(crate) fn engine_under(
     registry: &Arc<WorkerRegistry>,
     document: &PolicySpec,

@@ -802,7 +802,14 @@ fn filed<'m>(
         late.filter(|made| made.is_uncharged())
             .map(|_| (Rooms::number(own.document), 0, false, Charged::NONE))
     };
-    let charge = late.and_then(|made| made.turned.get()).or_else(uncharged);
+    // With no rate limit on, no charge step has read the ticket.
+    let unread = |made: &Made<'_, '_>| {
+        let (id, admission) = (made.ticket()?.id, load_limits.name());
+        let tickets = &own.tickets;
+        tickets.turned_charged(id, admission, facts.model, booked_on)
+    };
+    let kept = late.and_then(|made| made.turned.get().or_else(|| unread(made)));
+    let charge = kept.or_else(uncharged);
     let (admitted, extra) = own
         .tickets
         .admit_with_aged(&asked, room, own.document, now, charge);
