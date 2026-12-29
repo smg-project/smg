@@ -36,6 +36,10 @@ pub struct StampClock {
 }
 
 impl StampClock {
+    pub fn started_before(&self, idle_secs: u32, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= Duration::from_secs(u64::from(idle_secs))
+    }
+
     pub fn idle_secs(&self, kind: StampKind, stamp: u64, now: Instant) -> u32 {
         let later = self
             .passes
@@ -79,6 +83,9 @@ fn tree_for_model<V>(
 }
 
 impl ModelTrees {
+    /// Nothing ages under a TTL this long or longer.
+    pub const NO_TTL: Duration = Duration::from_secs(u32::MAX as u64);
+
     /// No tree yet.
     pub fn new(page_size: usize) -> Self {
         Self {
@@ -180,9 +187,8 @@ impl ModelTrees {
     }
 
     /// Evicts what no request used for `ttl`, less than two intervals late, from every tree.
-    /// Nothing ages under a `ttl` of `u32::MAX` seconds or more.
     pub fn evict_idle(&self, ttl: Duration, now: Instant) {
-        if ttl >= Duration::from_secs(u64::from(u32::MAX)) {
+        if ttl >= Self::NO_TTL {
             return;
         }
         let [chars, tokens] = {

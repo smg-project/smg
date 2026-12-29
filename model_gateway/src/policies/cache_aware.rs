@@ -917,14 +917,13 @@ impl TreeHandle for CacheAwarePolicy {
         let model_id = normalize_model_key(&page.model_id);
         let (clock, now) = (self.trees.stamp_clock(), Instant::now());
         let kind = page.tree_kind.stamp_kind();
-        // Without a TTL no pass dates a use, so a copy's stamp would be below every local one.
-        let ages = self.config.cache_ttl() < Duration::from_secs(u64::from(u32::MAX));
+        // Without a TTL no pass dates a use. This gateway then reports its uptime as the age, so a
+        // copy idle for no longer may count as used now and still never gets younger.
+        let undated = self.config.cache_ttl() >= ModelTrees::NO_TTL;
         let stamp = |entry: usize, tenant: usize| {
-            if !ages {
-                return None;
-            }
-            let idle = page.idle_secs.get(entry)?.get(tenant)?;
-            Some(clock.stamp(kind, *idle, now))
+            let idle = *page.idle_secs.get(entry)?.get(tenant)?;
+            let as_now = undated && clock.started_before(idle, now);
+            (!as_now).then(|| clock.stamp(kind, idle, now))
         };
         let mut applied: usize = 0;
         match page.tree_kind {

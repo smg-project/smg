@@ -2361,7 +2361,7 @@ fn a_repaired_prompt_counts_as_last_used_when_the_peer_last_used_it() {
 }
 
 #[test]
-fn without_a_ttl_a_repaired_prompt_outlives_an_older_local_one() {
+fn without_a_ttl_a_repaired_prompt_is_evicted_by_its_last_use_and_relayed_no_younger() {
     let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
         eviction_interval_secs: 0,
         cache_ttl_secs: Some(u64::from(u32::MAX)),
@@ -2370,24 +2370,47 @@ fn without_a_ttl_a_repaired_prompt_outlives_an_older_local_one() {
     let tree = policy.trees.string_tree_or_new("m");
     tree.insert_text("local", "http://w1");
     let one_prompt = tree.total_char_size();
-    policy.apply_repair_page(&TreeRepairPage {
-        session_id: uuid::Uuid::now_v7(),
-        model_id: "m".to_string(),
-        tree_kind: TreeKind::String,
-        page_index: 0,
-        entries: vec![RepairEntry::String {
-            path: "peers".to_string(),
-            tenants: vec![(Arc::from("http://w1"), 1)],
-        }],
-        next_cursor: None,
-        is_last: true,
-        idle_secs: vec![vec![1]],
-    });
+    let repair = |tree_kind, entry, idle| {
+        policy.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::now_v7(),
+            model_id: "m".to_string(),
+            tree_kind,
+            page_index: 0,
+            entries: vec![entry],
+            next_cursor: None,
+            is_last: true,
+            idle_secs: vec![vec![idle]],
+        })
+    };
+    let tenants = || vec![(Arc::from("http://w1"), 1)];
+    let text = |path: &str| RepairEntry::String {
+        path: path.to_string(),
+        tenants: tenants(),
+    };
 
+    repair(TreeKind::String, text("fresh"), 0);
     policy.trees.evict_string_trees(one_prompt, |_, _| {});
     let left: Vec<String> = tree.iter_entries().map(|(path, _)| path).collect();
-    assert!(left.contains(&"peers".to_string()), "{left:?}");
+    assert!(left.contains(&"fresh".to_string()), "{left:?}");
     assert!(!left.contains(&"local".to_string()), "{left:?}");
+
+    let tokens = RepairEntry::Token {
+        tokens: (0..16).collect(),
+        tenants: tenants(),
+    };
+    repair(TreeKind::String, text("older"), 540);
+    repair(TreeKind::Token, tokens, 540);
+    for kind in [TreeKind::String, TreeKind::Token] {
+        let relayed = policy.open_repair_stream("m", kind).unwrap();
+        let ages: Vec<u32> = relayed
+            .filter(|(entry, _)| match entry {
+                RepairEntry::String { path, .. } => path == "older",
+                RepairEntry::Token { tokens, .. } => !tokens.is_empty(),
+            })
+            .flat_map(|(_, idle)| idle)
+            .collect();
+        assert!(matches!(ages[..], [540..=570]), "{kind:?}: {ages:?}");
+    }
 }
 
 #[test]
