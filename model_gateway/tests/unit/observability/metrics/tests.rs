@@ -136,14 +136,15 @@ fn the_engines_shadow_counts_are_published_from_zero_and_added_by_their_growth()
         let agreed = |count| [Some(count), Some(0), Some(0), Some(0)];
         assert!(!handle
             .render()
-            .contains("smg_policy_shadow_decisions_total"));
+            .contains("smg_policy_compare_decisions_total"));
 
         let first = Shadowing::new();
         assert_eq!(scraped(&first), agreed(0));
         let rendered = handle.render();
-        let help = "# HELP smg_policy_shadow_decisions_total Shadow decisions of Grand Central";
+        let help =
+            "# HELP smg_policy_compare_decisions_total Compare profiles' decisions beside the";
         assert!(rendered.contains(help));
-        let series = |line: &&str| line.starts_with("smg_policy_shadow_decisions_total{");
+        let series = |line: &&str| line.starts_with("smg_policy_compare_decisions_total{");
         assert_eq!(rendered.lines().filter(series).count(), 4, "{rendered}");
         first.place(3);
         assert_eq!(scraped(&first), agreed(3));
@@ -173,7 +174,7 @@ fn a_pair_bindings_shadow_counts_are_published_by_side() {
             document.profiles.insert(next.clone(), twin);
             (side.to_owned(), next)
         });
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into()));
+        document.bindings[0].compare = Some(ShadowSpec::Sides(sides.into()));
         let config = RouterConfig::default();
         let spec = config.hosted_policy(&document, &StageRegistry::builtin());
         let registry = one_pair();
@@ -1619,6 +1620,37 @@ fn time_per_http_record() {
     handles::force_on_this_thread(Some(true));
     time("handles kept per worker");
     handles::reset();
+}
+
+#[test]
+fn an_http_answer_has_its_times_and_joins_no_token_series() {
+    let record = || {
+        Metrics::record_streaming_metrics(StreamingMetricsParams {
+            router_type: metrics_labels::ROUTER_HTTP,
+            backend_type: metrics_labels::BACKEND_REGULAR,
+            model_id: "m1",
+            endpoint: metrics_labels::ENDPOINT_CHAT,
+            ttft: Some(Duration::from_millis(10)),
+            generation_duration: Duration::from_millis(50),
+            input_tokens: Some(7),
+            cached_tokens: Some(3),
+            output_tokens: 5,
+            ..Default::default()
+        });
+    };
+    let built = render_with_recorder(record);
+    let kept = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        record();
+        handles::reset();
+    });
+    for rendered in [built, kept] {
+        for series in ["ttft", "tpot", "generation_duration"] {
+            let line = format!("smg_router_{series}_seconds_count{{router_type=\"http\"");
+            assert!(rendered.contains(&line), "missing {line} in:\n{rendered}");
+        }
+        assert!(!rendered.contains("smg_router_tokens_total"), "{rendered}");
+    }
 }
 
 #[test]

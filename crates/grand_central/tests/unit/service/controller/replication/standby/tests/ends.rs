@@ -4,15 +4,18 @@ use super::{
     stream::{resync, standing_by, standing_by_over, Bed, FIVE},
     *,
 };
-use crate::service::{
-    controller::{
-        replication::election::tests::Said,
-        service::{names_successor, not_leader},
+use crate::{
+    service::{
+        controller::{
+            replication::election::tests::Said,
+            service::{names_successor, not_leader},
+        },
+        elector::{
+            ConditionalWriteOutcome, ElectionSettings, LeaseBackend, LeaseRecord, MemoryLease,
+            TickOutcome,
+        },
     },
-    elector::{
-        ConditionalWriteOutcome, ElectionSettings, LeaseBackend, LeaseRecord, MemoryLease,
-        TickOutcome,
-    },
+    tests::logs::subscribe,
 };
 
 fn named_by_older(ended: &Status, successor: &str) -> Status {
@@ -546,10 +549,7 @@ async fn a_streak_of_streams_that_applied_nothing_is_said_once_and_again_after_o
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
     let line = ": this standby does not follow its leader: it lost its stream controller_id=";
     let said = || {
         let kept = lines.0.lock();

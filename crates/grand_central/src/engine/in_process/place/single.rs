@@ -14,7 +14,7 @@ use crate::{
     engine::{
         decision::{Decision, LiftedVeto, ShedReason, Target, ADMITS},
         decision_engine::{AlonePick, DecisionRefused, RequestMaker},
-        framework::{AloneAsks, HeldAhead, DRAW_FROM},
+        framework::{AloneAsks, HeldAhead, ADMISSIONS, DRAW_FROM},
         in_process::{
             call::{Call, ASKED_AGAIN},
             lists::LentList,
@@ -508,7 +508,9 @@ fn drawn_unruled<'a>(
     list: LentList<'_>,
 ) -> Result<Placement<'a>, Unplaced> {
     debug_assert!(request.admits.is_none(), "a ruled request is drawn apart");
-    let Some(plain) = plain_of(request, &[], None) else {
+    // No load limit judges a passed request, and the draw's road judges each.
+    let passed = request.passed && limited(engine);
+    let Some(plain) = plain_of(request, &[], None).filter(|_| !passed) else {
         return not_plain(engine, request, Some(list), &mut Call::default());
     };
     let counted = Cell::new(None);
@@ -576,6 +578,11 @@ fn drawn_unruled<'a>(
     Ok(placement)
 }
 
+#[inline(always)]
+fn limited(engine: Loaded<'_, '_>) -> bool {
+    engine.document.spec.engine().seat_flags() & ADMISSIONS != 0
+}
+
 #[inline(never)]
 fn drawn_under_rule<'a>(
     engine: Loaded<'static, '_>,
@@ -584,8 +591,13 @@ fn drawn_under_rule<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     let ruled = match request.admits {
         // From [`DRAW_FROM`] rows on, a draw is made again behind a refused row. A request that
-        // states a budget is not drawn: its rule's time counts from the rule's first call.
-        Some(rule) if list.workers.len() >= DRAW_FROM && request.budget_micros == 0 => {
+        // states a budget is not drawn: its rule's time counts from the rule's first call. Nor is
+        // one under load limits, which this draw does not read.
+        Some(rule)
+            if list.workers.len() >= DRAW_FROM
+                && request.budget_micros == 0
+                && !limited(engine) =>
+        {
             plain_of(request, &[], None).map(|plain| (rule, plain))
         }
         _ => None,

@@ -431,7 +431,21 @@ struct Removal<'a> {
     run: u32,
     generation: u32,
     base: u32,
-    blocks: &'a [BlockRef],
+    blocks: &'a [u64],
+}
+
+/// A place as one word: words sort by run, then by offset, and cheaper than pairs do.
+#[inline]
+fn packed(at: BlockRef) -> u64 {
+    (u64::from(at.run) << 32) + u64::from(at.offset)
+}
+
+#[inline]
+fn unpacked(word: u64) -> BlockRef {
+    BlockRef {
+        run: (word >> 32) as u32,
+        offset: word as u32,
+    }
 }
 
 impl ChainIndex {
@@ -1094,8 +1108,8 @@ impl ChainIndex {
     }
 
     /// Readers treat the coverage bit as the truth when both forms are visible, so a worker gains
-    /// its bit before its partial entry goes and gains an entry before its bit goes. `false` where
-    /// no partial entry fits: the bit goes anyway, so the worker then holds nothing of the run.
+    /// its bit before its partial entry goes and gains an entry before its bit goes. `false`, with
+    /// nothing changed, where no partial entry fits.
     /// Callers read `state` and `current` under the run's lock after any split or partials change.
     fn set_holding_known(
         &self,
@@ -1134,7 +1148,9 @@ impl ChainIndex {
                     // worker that holds a prefix: keep the two writes inside one version step.
                     state.run.begin_update();
                     let placed = self.add_partial(state.run, state.partials, worker, cutoff as u32);
-                    clear(state.coverage, worker);
+                    if placed {
+                        clear(state.coverage, worker);
+                    }
                     state.run.end_update();
                     placed
                 }
@@ -1471,7 +1487,7 @@ impl ChainIndex {
         pending: &[Placed],
         map: &mut ChainBlockMap,
     ) -> bool {
-        let mut moved: Vec<BlockRef> = Vec::new();
+        let mut moved: Vec<u64> = Vec::new();
         for placed in pending {
             let first = BlockRef {
                 run: placed.run,
@@ -1487,7 +1503,7 @@ impl ChainIndex {
                 first,
                 |old, new| {
                     if !self.forwards_to(old, new) {
-                        moved.push(old);
+                        moved.push(packed(old));
                     }
                 },
             );
@@ -1508,7 +1524,7 @@ impl ChainIndex {
     #[inline(never)]
     fn skip_moves_into_batch(
         &self,
-        moved: &mut Vec<BlockRef>,
+        moved: &mut Vec<u64>,
         blocks: &[StoredBlock],
         pending: &[Placed],
         map: &ChainBlockMap,
@@ -1528,7 +1544,7 @@ impl ChainIndex {
                 }
             }
         }
-        moved.retain(|&old| !self.forwards_until(old, |at| kept.contains(&at)));
+        moved.retain(|&old| !self.forwards_until(unpacked(old), |at| kept.contains(&at)));
     }
 
     fn store_walk_locked(
@@ -2074,8 +2090,8 @@ impl ChainIndex {
 
     /// Forget the named blocks of `worker`; unknown hashes are ignored.
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len().min(map.len()));
-        map.remove_all(hashes, |at| refs.push(at));
+        let mut refs: Vec<u64> = Vec::with_capacity(hashes.len().min(map.len()));
+        map.remove_all(hashes, |at| refs.push(packed(at)));
         if self.apply_removals(worker, refs) {
             self.apply_cleared(worker, map);
         }
@@ -2083,19 +2099,21 @@ impl ChainIndex {
 
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
     /// block of the worker.
-    fn apply_removals(&self, worker: u32, mut refs: Vec<BlockRef>) -> bool {
+    fn apply_removals(&self, worker: u32, mut refs: Vec<u64>) -> bool {
         if refs.is_empty() {
             return false;
         }
-        refs.sort_unstable_by_key(|at| (u64::from(at.run) << 32) + u64::from(at.offset));
+        refs.sort_unstable();
         let mut todo: InlineTwo<Removal<'_>> = InlineTwo::Empty;
         let mut rest = refs.as_slice();
         while let Some((first, tail)) = rest.split_first() {
-            let run = first.run;
-            let same = if tail.last().is_none_or(|at| at.run == run) {
+            let run = unpacked(*first).run;
+            let same = if tail.last().is_none_or(|&at| unpacked(at).run == run) {
                 tail.len()
             } else {
-                tail.iter().take_while(|at| at.run == run).count()
+                tail.iter()
+                    .take_while(|&&at| unpacked(at).run == run)
+                    .count()
             };
             let blocks = &rest[..=same];
             rest = &tail[same..];
@@ -2110,20 +2128,28 @@ impl ChainIndex {
             }
         }
         let mut freed = FreedRuns::Empty;
+        // What finds no room at a cap waits for the others, which may free it, for a second try.
+        let mut later = Some(InlineTwo::Empty);
         let mut forgot = false;
         while let Some(removal) = todo.pop() {
-            forgot |= self.remove_from_run(worker, removal, &mut todo, &mut freed);
+            forgot |= self.remove_from_run(worker, removal, &mut todo, &mut freed, later.as_mut());
             self.recycle(&mut freed);
+            if todo.as_slice().is_empty() {
+                todo = later.take().unwrap_or(todo);
+            }
         }
         forgot
     }
 
+    /// Where a cap has no room, what is left of the removal goes into `later`. With no `later` the
+    /// worker loses all it holds of the run, and the answer is `true`.
     fn remove_from_run<'a>(
         &self,
         worker: u32,
         removal: Removal<'a>,
         todo: &mut InlineTwo<Removal<'a>>,
         freed: &mut FreedRuns,
+        later: Option<&mut InlineTwo<Removal<'a>>>,
     ) -> bool {
         let Removal {
             run: run_id,
@@ -2140,16 +2166,17 @@ impl ChainIndex {
         let end = base + state.len as u32;
         let forwards = writer.forwards.load(Ordering::Relaxed);
         let mut moved_on: InlineTwo<Removal<'a>> = InlineTwo::Empty;
-        while let Some((last, before)) = blocks.split_last() {
-            if last.offset < end {
+        while let Some((&last, before)) = blocks.split_last() {
+            let last = unpacked(last).offset;
+            if last < end {
                 break;
             }
-            let Some((next, generation)) = self.arena.forwards_find(forwards, last.offset - base)
-            else {
+            let Some((next, generation)) = self.arena.forwards_find(forwards, last - base) else {
                 break;
             };
-            let base = last.offset - next.offset;
-            let (here, moved) = blocks.split_at(before.partition_point(|at| at.offset < base));
+            let base = last - next.offset;
+            let first_moved = before.partition_point(|&at| unpacked(at).offset < base);
+            let (here, moved) = blocks.split_at(first_moved);
             if next.run != GONE {
                 moved_on.push(Removal {
                     run: next.run,
@@ -2164,41 +2191,55 @@ impl ChainIndex {
         while let Some(removal) = moved_on.pop() {
             todo.push(removal);
         }
-        let current = self.holding_of(state, worker);
-        let ranges = removal_ranges(blocks, base, current.held(state.len));
-        if ranges.is_empty() {
+        if blocks.is_empty() {
             return false;
         }
-        let (forgot, has_holders) =
-            self.remove_ranges(worker, run_id, state, current, &mut meta, ranges);
+        let current = self.holding_of(state, worker);
+        let removal = Removal { blocks, ..removal };
+        let first_try = later.is_some();
+        let Some((forgot, has_holders)) =
+            self.remove_ranges(worker, removal, state, current, &mut meta, first_try)
+        else {
+            if let Some(later) = later {
+                later.push(removal);
+            }
+            return false;
+        };
         if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(worker, run_id, meta, freed);
         }
         forgot
     }
 
-    /// `ranges` are contiguous and ascending: the highest goes first, so earlier ranges keep their
-    /// offsets after the splits a later range causes.
+    /// Contiguous ranges, highest first, so earlier ranges keep their offsets after the splits a
+    /// later range causes. `None`: a cap refused one on the first try.
     fn remove_ranges(
         &self,
         worker: u32,
-        run_id: u32,
+        removal: Removal<'_>,
         state: RunState<'_>,
         current: Holding,
         meta: &mut RunMeta,
-        ranges: Vec<(usize, usize)>,
-    ) -> (bool, bool) {
+        first_try: bool,
+    ) -> Option<(bool, bool)> {
+        let run_id = removal.run;
+        let mut blocks = removal.blocks;
         let mut held = current.held(state.len);
         let mut forgot = false;
         let mut has_holders = true;
         let mut live_partials = state.partials;
         let mut known = Some((state, current));
-        for (low, high) in ranges.into_iter().rev() {
-            let mut end = high + 1;
+        while let Some((low, high)) = take_last_range(&mut blocks, removal.base) {
+            if low >= held {
+                continue;
+            }
+            let mut end = held.min(high + 1);
             if end < held {
                 if self.split_locked(run_id, meta, end).is_ok() {
                     self.count_split(SplitCause::Hole);
                     known = None;
+                } else if first_try {
+                    return None;
                 } else {
                     end = held;
                     forgot = true;
@@ -2214,7 +2255,11 @@ impl ChainIndex {
             let before = self.held_len_of(cur_state.len, cur_state.coverage, cur_state.partials);
             let kept = if self.set_holding_known(cur_state, cur_holding, worker, low) {
                 low
+            } else if first_try {
+                return None;
             } else {
+                // Only a full holding asks for an entry: the bit is all there is to drop.
+                clear(state.coverage, worker);
                 forgot = true;
                 0
             };
@@ -2229,7 +2274,7 @@ impl ChainIndex {
             }
         }
         self.cap_prefix_holders(run_id, state.run, meta, live_partials);
-        (forgot, has_holders)
+        Some((forgot, has_holders))
     }
 
     /// Forget every block of `worker` (the engine cleared its cache); the map is emptied.
@@ -2249,14 +2294,14 @@ impl ChainIndex {
         // shadow the live run that reused the id, and a direct visit must not outlive its run.
         let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
         let mut work: Vec<(u32, u32)> = Vec::new();
-        for at in map.places() {
+        map.places().for_each(|at| {
             if at.run != GONE {
                 let generation = self.slab.run(at.run).generation();
                 if seen.insert((at.run, generation)) {
                     work.push((at.run, generation));
                 }
             }
-        }
+        });
         drop(map);
         let mut freed = FreedRuns::Empty;
         while let Some((run_id, generation)) = work.pop() {
@@ -2466,19 +2511,25 @@ impl ChainIndex {
     }
 }
 
-/// The contiguous ranges among the first `held` blocks of a run.
-fn removal_ranges(blocks: &[BlockRef], base: u32, held: usize) -> Vec<(usize, usize)> {
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for at in blocks {
-        let offset = (at.offset - base) as usize;
-        if offset >= held {
+/// The place in a run of a block of a [`Removal`] with this `base`.
+#[inline]
+fn place(at: u64, base: u32) -> usize {
+    (unpacked(at).offset - base) as usize
+}
+
+/// Takes the highest contiguous range of places, repeats and all, off the end of `blocks`.
+#[inline]
+fn take_last_range(blocks: &mut &[u64], base: u32) -> Option<(usize, usize)> {
+    let (&last, mut rest) = blocks.split_last()?;
+    let high = place(last, base);
+    let mut low = high;
+    while let Some((&at, before)) = rest.split_last() {
+        let next = place(at, base);
+        if next + 1 < low {
             break;
         }
-        // `offset <= *high + 1` absorbs repeats too.
-        match ranges.last_mut() {
-            Some((_, high)) if offset <= *high + 1 => *high = offset,
-            _ => ranges.push((offset, offset)),
-        }
+        (low, rest) = (next, before);
     }
-    ranges
+    *blocks = rest;
+    Some((low, high))
 }

@@ -314,10 +314,11 @@ pub fn validation_error_response(error: &ValidationError) -> Response {
         .and_then(Value::as_str)
         .map(str::to_owned);
     let code = public_code(error);
-    let message = error
-        .message
-        .as_ref()
-        .map_or_else(|| error.to_string(), ToString::to_string);
+    let path = param.as_deref().unwrap_or("");
+    let message = error.message.as_ref().map_or_else(
+        || sentence_of(path, error).unwrap_or_else(|| fallback_sentence(Some(path), error)),
+        ToString::to_string,
+    );
     rejection(StatusCode::BAD_REQUEST, &code, param, message)
 }
 
@@ -493,22 +494,21 @@ fn message_of(errors: &ValidationErrors) -> String {
                     if !out.is_empty() {
                         out.push('\n');
                     }
-                    let sentences: Vec<Option<String>> = field_errors
-                        .iter()
-                        .map(|error| sentence_of(&path, error))
-                        .collect();
-                    if !path.is_empty() && sentences.iter().any(Option::is_none) {
+                    let has_msg =
+                        !path.is_empty() && field_errors.iter().any(|e| e.message.is_some());
+                    if has_msg {
                         out.push_str(&path);
                         out.push_str(": ");
                     }
-                    for (index, (error, sentence)) in field_errors.iter().zip(sentences).enumerate()
-                    {
+                    for (index, error) in field_errors.iter().enumerate() {
                         if index > 0 {
                             out.push_str(", ");
                         }
-                        match sentence {
-                            Some(sentence) => out.push_str(&sentence),
-                            None => out.push_str(&error.to_string()),
+                        match &error.message {
+                            Some(msg) => out.push_str(msg),
+                            None => out.push_str(&sentence_of(&path, error).unwrap_or_else(|| {
+                                fallback_sentence((!has_msg).then_some(&path), error)
+                            })),
                         }
                     }
                 }
@@ -524,6 +524,21 @@ fn message_of(errors: &ValidationErrors) -> String {
     let mut out = String::new();
     walk(&mut out, errors, "");
     out
+}
+
+#[cfg(feature = "axum")]
+fn fallback_sentence(path: Option<&str>, error: &ValidationError) -> String {
+    let phrase = match error.code.as_ref().trim_end_matches('.') {
+        "range" => Cow::Borrowed("value is out of range"),
+        "length" => Cow::Borrowed("invalid length"),
+        raw if raw.contains(char::is_whitespace) => Cow::Borrowed(raw),
+        raw => Cow::Owned(raw.replace('_', " ")),
+    };
+    match path {
+        None => phrase.into_owned(),
+        Some("") => format!("Invalid request: {phrase}."),
+        Some(p) => format!("Invalid '{p}': {phrase}."),
+    }
 }
 
 #[cfg(feature = "axum")]

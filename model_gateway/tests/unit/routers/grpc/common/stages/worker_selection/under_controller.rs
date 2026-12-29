@@ -44,7 +44,7 @@ use crate::{
                 hold::{holding_spec, holding_spec_by},
                 HOLD_TIMEOUT_CODE, NO_PLAN_BOUND_CODE,
             },
-            prefill_admission::PrefillLoadGuard,
+            prefill_load::PrefillLoadGuard,
             snapshot::test_support::grpc_worker,
         },
         grpc::{
@@ -1399,6 +1399,7 @@ fn routing_of(rid: &str) -> RoutingSnapshot {
         language_model_reads_grids: true,
         cache_partition: CachePartitionDemand::default(),
         runtime_pin: None,
+        compiled_reading: false,
     }
 }
 
@@ -3109,7 +3110,7 @@ fn shadowed() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"live":{"filter":["healthy"],"pick":"round-robin"},
                     "next":{"filter":["healthy"],"pick":"round-robin"}},
-        "bindings":[{"match":{"model":"*"},"profile":"live","shadow":"next"}]}"#;
+        "bindings":[{"match":{"model":"*"},"profile":"live","compare":"next"}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 
@@ -3212,7 +3213,7 @@ fn canaried(by: Draw) -> PolicySpec {
         "bindings": [{
             "match": { "model": "*" },
             "profile": "live",
-            "shadow": "twin",
+            "compare": "twin",
             "canary": canary,
         }],
     });

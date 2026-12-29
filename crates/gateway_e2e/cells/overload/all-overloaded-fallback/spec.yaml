@@ -18,4 +18,4 @@ bindings:
   - match: { model: "*" }
     profile: default
     admission: worker_load
-    shadow: refuse
+    compare: refuse

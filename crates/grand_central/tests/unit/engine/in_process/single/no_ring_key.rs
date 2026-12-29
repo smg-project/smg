@@ -307,7 +307,7 @@ fn no_other_place_of_a_ring_asks_the_maker() {
     let twin = PolicySpec::preset("random").expect("a built-in preset");
     let twin = twin.profiles.into_values().next().expect("its profile");
     shadowed.profiles.insert("twin".into(), twin);
-    shadowed.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    shadowed.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let mut unfiltered = ring();
     let mut changed = profile(&mut unfiltered);
     changed.filter = vec!["healthy".into(), "not-tried".into()];

@@ -118,8 +118,9 @@ gateway samples them into `smg_history_memory_records{kind}`); the other
 backends answer `None`.
 
 The gateway's Messages route keeps its message threads in a store of this
-kind under every backend: at most `max_responses` turns, each kept for
-`retention_secs`.
+kind under every backend but `none`: at most `max_responses` turns, each kept
+for `retention_secs`. Under `none` a thread's `create` is answered and not
+kept, and a `continue` gets 404 `thread_not_found`.
 
 ### `PostgresConfig`
 
@@ -138,7 +139,7 @@ Call `validate()` to check the URL before use.
 |-------|------|---------|-------------|
 | `url` | `String` | -- | Connection URL (`redis://` or `rediss://`). |
 | `pool_max` | `usize` | 16 | Maximum pool connections. |
-| `retention_days` | `Option<u64>` | `Some(30)` | TTL in days for stored data. `None` disables expiration. |
+| `retention_days` | `Option<u64>` | `Some(30)` | TTL in days for stored data. `None` disables expiration. Redis is asked to drop a `store: false` response ten minutes after `update_response_object_if_open` closes it. |
 | `op_timeout_secs` | `u64` | 5 | Bound in seconds on one call to the store (pool wait, connect and the command; must be > 0). Replaces the client library's own 500 ms response / 1 s connection defaults. A call past it fails as a `Timeout` error, which the gateway answers `503 storage_unavailable`. |
 | `schema` | `Option<SchemaConfig>` | `None` | Optional schema customization. See [Schema Configuration](#schema-configuration). |
 

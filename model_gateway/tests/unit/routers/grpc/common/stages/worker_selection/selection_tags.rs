@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     config::PolicyConfig,
-    policies::selection_tag::{self, PickClass},
+    observability::selection_tag::{self, PickClass},
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
 

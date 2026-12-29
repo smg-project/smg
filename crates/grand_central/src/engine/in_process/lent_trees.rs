@@ -27,9 +27,10 @@ use crate::{
 /// A pass runs on its store's timer thread and the key is asked under the owner's lock of its
 /// stores, so the host calls nothing of the owner from an answer.
 pub trait TreeHost: Send + Sync + 'static {
-    /// One pass over `trees`: each token tree held to `max_size` tokens and each string tree to
-    /// that size in its own unit, as the classic policy's own pass.
-    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize);
+    /// One pass over `trees`: what no request used for `ttl` goes, then each token tree is held to
+    /// `max_size` tokens and each string tree to that size in its own unit, as the classic policy's
+    /// own pass.
+    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize, ttl: Duration);
 
     /// One sweep over every placement map of `maps`, one store's: a holder touched more than `ttl`
     /// before `now` is dropped, and a key left with none goes with it.
@@ -163,6 +164,7 @@ enum Kept {
 struct SizedTrees {
     page: usize,
     max_size: u64,
+    ttl_s: u32,
     sweep_s: u32,
     trees: Arc<ModelTrees>,
     sides: Arc<SideTrees>,
@@ -176,22 +178,30 @@ impl SizedTrees {
     }
 
     /// The longest cadence (the routing settings' interval of zero) starts no pass: the trees are
-    /// held to no size.
-    fn new<H: TreeHost>(host: &Arc<H>, page: usize, max_size: u64, sweep_s: u32) -> Self {
+    /// held to no size and no lifetime.
+    fn new<H: TreeHost>(
+        host: &Arc<H>,
+        page: usize,
+        max_size: u64,
+        ttl_s: u32,
+        sweep_s: u32,
+    ) -> Self {
         let trees = Arc::new(ModelTrees::new(page));
         let sides = Arc::new(SideTrees::default());
         let size_pass = (sweep_s != u32::MAX).then(|| {
             let (host, trees, sides) = (Arc::clone(host), Arc::clone(&trees), Arc::clone(&sides));
             let max_size = usize::try_from(max_size).unwrap_or(usize::MAX);
+            let ttl = Duration::from_secs(u64::from(ttl_s));
             PeriodicTask::spawn(u64::from(sweep_s), "Eviction", move || {
                 for map in each_map(&trees, &sides) {
-                    host.hold_to_size(map, max_size);
+                    host.hold_to_size(map, max_size, ttl);
                 }
             })
         });
         Self {
             page,
             max_size,
+            ttl_s,
             sweep_s,
             trees,
             sides,
@@ -319,8 +329,9 @@ impl<H: TreeHost> LentTrees<H> {
             let entries = in_force.document.index.values().chain([&defaults]);
             let numbers = entries
                 .map(|entry| {
-                    let (max_size, ttl_s, sweep_s) = (entry.max_size, entry.ttl_s, entry.sweep_s);
-                    ((max_size, sweep_s), (ttl_s, sweep_s))
+                    let (max_size, ttl_s, sweep_s) =
+                        (entry.max_size, entry.ttl_seconds(), entry.sweep_s);
+                    ((max_size, ttl_s, sweep_s), (ttl_s, sweep_s))
                 })
                 .unzip();
             (in_force.page, numbers)
@@ -331,11 +342,12 @@ impl<H: TreeHost> LentTrees<H> {
             let mut stores = self.stores.lock();
             let (kept, left): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut *stores).into_iter().partition(|store| {
-                    store.page == page && sized.contains(&(store.max_size, store.sweep_s))
+                    store.page == page
+                        && sized.contains(&(store.max_size, store.ttl_s, store.sweep_s))
                 });
             let lent: Vec<_> = kept
                 .iter()
-                .map(|store| ((store.max_size, store.sweep_s), store.maps()))
+                .map(|store| ((store.max_size, store.ttl_s, store.sweep_s), store.maps()))
                 .collect();
             *stores = kept;
             (lent, left)
@@ -364,7 +376,9 @@ impl<H: TreeHost> LentTrees<H> {
                     models.insert(model.to_owned());
                 });
             }
-            let stays = |entry: &IndexSpec| (entry.max_size, entry.sweep_s) == *numbers;
+            let stays = |entry: &IndexSpec| {
+                (entry.max_size, entry.ttl_seconds(), entry.sweep_s) == *numbers
+            };
             for model in models.iter().filter(|model| !self.takes(model, stays)) {
                 for map in each_map(trees, sides) {
                     if let Some(tree) = map.token_tree(model) {
@@ -401,7 +415,7 @@ impl<H: TreeHost> LentTrees<H> {
             maps.sweep(Duration::MAX, Instant::now(), |model, _| {
                 models.push(model.to_owned());
             });
-            let stays = |entry: &IndexSpec| (entry.ttl_s, entry.sweep_s) == numbers;
+            let stays = |entry: &IndexSpec| (entry.ttl_seconds(), entry.sweep_s) == numbers;
             for model in models.iter().filter(|model| !self.takes(model, stays)) {
                 if let Some(map) = maps.get(model) {
                     map.clear();
@@ -480,7 +494,8 @@ impl<H: TreeHost> LentTrees<H> {
 
     fn placement_map_of(&self, model: &str) -> Arc<PlacementMap> {
         let mut stores = self.placements.lock();
-        let IndexSpec { ttl_s, sweep_s, .. } = self.entry_of(model);
+        let entry = self.entry_of(model);
+        let (ttl_s, sweep_s) = (entry.ttl_seconds(), entry.sweep_s);
         let found = stores
             .iter()
             .position(|store| store.ttl_s == ttl_s && store.sweep_s == sweep_s);
@@ -502,7 +517,7 @@ impl<H: TreeHost> LentTrees<H> {
                 .iter()
                 .filter(|(_, entry)| {
                     entry.kind == IndexKind::Hash
-                        && entry.ttl_s == ttl_s
+                        && entry.ttl_seconds() == ttl_s
                         && entry.sweep_s == sweep_s
                 })
                 .map(|(key, _)| key.clone())
@@ -566,12 +581,18 @@ impl<H: TreeHost> LentTrees<H> {
     fn store_of(&self, model: &str) -> MappedMutexGuard<'_, SizedTrees> {
         let mut stores = self.stores.lock();
         let (page, entry) = self.sized_by(model);
-        let (max_size, sweep_s) = (entry.max_size, entry.sweep_s);
-        let found = stores.iter().position(|store| {
-            store.page == page && store.max_size == max_size && store.sweep_s == sweep_s
-        });
+        let numbers = (page, entry.max_size, entry.ttl_seconds(), entry.sweep_s);
+        let found = stores
+            .iter()
+            .position(|store| (store.page, store.max_size, store.ttl_s, store.sweep_s) == numbers);
         let at = found.unwrap_or_else(|| {
-            stores.push(SizedTrees::new(&self.host, page, max_size, sweep_s));
+            stores.push(SizedTrees::new(
+                &self.host,
+                page,
+                entry.max_size,
+                entry.ttl_seconds(),
+                entry.sweep_s,
+            ));
             stores.len() - 1
         });
         MutexGuard::map(stores, |stores| &mut stores[at])

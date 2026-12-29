@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use super::*;
@@ -123,16 +125,15 @@ fn multi_run_removal_does_not_evict_unrelated_block_from_self_recycled_run() {
     assert!(rm.debug_blocks().iter().any(|&(_, _, c, _)| c == cz));
     assert!(rm.debug_blocks().iter().any(|&(_, _, c, _)| c == cy));
 
-    // Multi-run removal ignores `GONE` entries alongside live runs.
     let live_y = rm_map.get(SequenceHash(77)).expect("Y ref");
     assert!(!rm.apply_removals(
         wr,
         vec![
-            BlockRef {
+            packed(BlockRef {
                 run: GONE,
                 offset: 0,
-            },
-            live_y,
+            }),
+            packed(live_y),
         ],
     ));
     assert_eq!(rm.worker_block_count(wr), 3);
@@ -213,7 +214,6 @@ fn hop_returns_here_for_live_prefix_offsets_without_scanning_forwards() {
         Hop::Next(_, _)
     ));
 
-    // Nor does a batch that names only blocks the run still has.
     index.arena.record_reads.store(0, Ordering::Relaxed);
     let front = [chain[0].seq_hash, chain[1].seq_hash];
     index.apply_removed(w, &front, &mut map);
@@ -230,7 +230,13 @@ fn hop_returns_here_for_live_prefix_offsets_without_scanning_forwards() {
 
 #[test]
 fn removals_along_linked_runs_search_each_run_once() {
-    let n = 256usize;
+    for (full_arena, held) in [(false, 256), (true, 0)] {
+        let left = held_after_removals_along_linked_runs(256, full_arena);
+        assert_eq!(left, held, "full_arena={full_arena}");
+    }
+}
+
+fn held_after_removals_along_linked_runs(n: usize, full_arena: bool) -> usize {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("w");
     let v = index.intern_worker("v").expect("v");
@@ -254,11 +260,14 @@ fn removals_along_linked_runs_search_each_run_once() {
     }
     assert_eq!(index.stats().runs_live, n);
     index.arena.record_reads.store(0, Ordering::Relaxed);
+    if full_arena {
+        drain_arena(&index);
+    }
     let every_other: Vec<SequenceHash> = chain.iter().step_by(2).map(|b| b.seq_hash).collect();
     index.apply_removed(w, &every_other, &mut mw);
-    assert_eq!(index.worker_block_count(w), n);
     // One record stands in each run but the last.
     assert_eq!(index.arena.record_reads.load(Ordering::Relaxed), n - 1);
+    index.worker_block_count(w)
 }
 
 #[test]
@@ -283,14 +292,195 @@ fn removals_behind_many_splits_of_one_run_search_its_records() {
     assert!(reads <= n * (n.ilog2() as usize + 1), "reads={reads}");
 }
 
+fn hashes<const N: usize>(blocks: [StoredBlock; N]) -> [SequenceHash; N] {
+    blocks.map(|block| block.seq_hash)
+}
+
+fn drain_arena(index: &ChainIndex) {
+    leave_words(index, 0);
+    for list in index
+        .arena
+        .free_tables
+        .iter()
+        .chain(&index.arena.free_partials)
+    {
+        while list.pop().is_some() {}
+    }
+}
+
+#[test]
+fn the_ranges_of_a_removal_come_off_its_end_whole() {
+    let blocks = [1, 2, 2, 3, 5].map(|place| {
+        packed(BlockRef {
+            run: 7,
+            offset: 10 + place,
+        })
+    });
+    let mut left = blocks.as_slice();
+    let ranges = [0; 3].map(|_| take_last_range(&mut left, 10));
+    assert_eq!(ranges, [Some((5, 5)), Some((1, 3)), None]);
+}
+
+/// `w` holds three blocks of a run of five and still has a second name for one of the others.
+#[test]
+fn a_name_past_what_is_held_neither_gives_nor_takes_a_block() {
+    for (first, past, left) in [(1, 4, [true, false, true]), (2, 3, [true, true, false])] {
+        let index = ChainIndex::with_max_workers(8);
+        let w = index.intern_worker("w").expect("w");
+        let v = index.intern_worker("v").expect("v");
+        let (mut map, mut theirs) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let chain = [0, 1, 2, 3, 4].map(|i| blk(1 + i as u64, content(726, i)));
+        index.apply_stored(v, &chain, None, &mut theirs).expect("v");
+        index.apply_stored(w, &chain, None, &mut map).expect("w");
+        let second = blk(15, chain[past].content_hash);
+        index
+            .apply_stored(w, &[second], Some(chain[past - 1].seq_hash), &mut map)
+            .expect("second name");
+        index.apply_removed(w, &hashes([chain[3], chain[4]]), &mut map);
+        index.apply_removed(w, &hashes([chain[first], second]), &mut map);
+        let held = [0, 1, 2, 3, 4].map(|i| holds(&index, w, chain[i].content_hash));
+        assert_eq!(held[..3], left);
+        assert_eq!(held[3..], [false, false]);
+        assert_eq!(index.worker_block_count(w), 2);
+    }
+}
+
+#[test]
+fn a_trim_without_room_waits_for_the_table_its_batch_frees_in_either_order_of_the_ids() {
+    for swapped in [false, true] {
+        let index = ChainIndex::with_max_workers(8);
+        let w = index.intern_worker("w").expect("w");
+        let v = index.intern_worker("v").expect("v");
+        let (mut map, mut theirs) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let spare = [50, 51].map(|h| blk(h, content(h, 0)));
+        for block in spare {
+            index
+                .apply_stored(v, &[block], None, &mut theirs)
+                .expect("v");
+        }
+        let chain = [0, 1, 2, 3, 4, 5].map(|i| blk(1 + i as u64, content(721, i)));
+        index.apply_stored(w, &chain, None, &mut map).expect("w");
+        if swapped {
+            // The splits take freed ids in the order they were freed.
+            index.apply_removed(v, &[spare[1].seq_hash], &mut theirs);
+            index.apply_removed(v, &[spare[0].seq_hash], &mut theirs);
+        }
+        index.apply_removed(w, &hashes([chain[1], chain[3]]), &mut map);
+        let run = |i: usize| {
+            let at = map.get(chain[i].seq_hash).expect("named");
+            index.resolve(at).expect("held").0.run
+        };
+        assert_eq!(run(2) < run(4), swapped);
+
+        // Only the table of what `w` holds of the second run is there for what stays of the third.
+        drain_arena(&index);
+        index.apply_removed(w, &hashes([chain[2], chain[5]]), &mut map);
+        assert_eq!(index.worker_block_count(w), 2, "swapped={swapped}");
+        assert!(holds(&index, w, chain[0].content_hash));
+        assert!(holds(&index, w, chain[4].content_hash));
+        assert_eq!(map.len(), 2);
+    }
+}
+
+#[test]
+fn a_split_without_a_run_id_waits_for_the_id_its_batch_frees_in_either_order_of_the_ids() {
+    for leaf_first in [false, true] {
+        let index = ChainIndex::with_max_workers(8);
+        let w = index.intern_worker("w").expect("w");
+        let mut map = ChainBlockMap::default();
+        let leaf = [blk(20, content(722, 9))];
+        let chain = [0, 1, 2].map(|i| blk(1 + i as u64, content(722, i)));
+        let mut stores = [&chain[..], &leaf[..]];
+        if leaf_first {
+            stores.reverse();
+        }
+        for blocks in stores {
+            index.apply_stored(w, blocks, None, &mut map).expect("w");
+        }
+        index
+            .slab
+            .next
+            .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+        index.apply_removed(w, &hashes([chain[1], leaf[0]]), &mut map);
+        assert_eq!(index.worker_block_count(w), 2, "leaf_first={leaf_first}");
+        assert!(holds(&index, w, chain[0].content_hash));
+        assert!(holds(&index, w, chain[2].content_hash));
+        assert_eq!(map.len(), 2);
+    }
+}
+
+/// `w` holds `[A, B] -> [C, D]`, `C` named in its own run and `D` through the first, and `[K, L]`.
+/// The batch names every block, so no name leads a clear to one that a refused cut leaves behind.
+fn held_after_cuts_the_last_try_refuses(frees_partials: bool) -> usize {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let v = index.intern_worker("v").expect("v");
+    let (mut map, mut theirs) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain = [0, 1, 2, 3].map(|i| blk(1 + i as u64, content(723, i)));
+    let last = [4, 5].map(|i| blk(1 + i as u64, content(724, i)));
+    // `v` cuts a run at `at`: it holds a block on both sides and lets the one before go.
+    let cut = |blocks: &[StoredBlock], at: usize, theirs: &mut ChainBlockMap| {
+        let named = |block: &StoredBlock| blk(100 + block.seq_hash.0, block.content_hash);
+        let blocks: Vec<StoredBlock> = blocks[..=at].iter().map(named).collect();
+        index.apply_stored(v, &blocks, None, theirs).expect("v");
+        index.apply_removed(v, &[blocks[at - 1].seq_hash], theirs);
+        index.apply_cleared(v, theirs);
+    };
+
+    // `[K]` has the lowest id and goes last: what it frees is for the second try alone.
+    index.apply_stored(w, &last, None, &mut map).expect("K, L");
+    if frees_partials {
+        // `[C, D]` is cut off into a freed id, a lower one than `[A, B]` has: `D` is refused first.
+        index
+            .apply_stored(v, &[blk(50, content(725, 0))], None, &mut theirs)
+            .expect("spare");
+        index.apply_stored(w, &chain, None, &mut map).expect("w");
+        index.apply_cleared(v, &mut theirs);
+        cut(&chain, 2, &mut theirs);
+        index.apply_removed(w, &[last[1].seq_hash], &mut map);
+    } else {
+        // Into a new one: `C` is refused first. `[K]` has the record of the cut before `L`.
+        index.apply_stored(w, &chain, None, &mut map).expect("w");
+        cut(&chain, 2, &mut theirs);
+        cut(&last, 1, &mut theirs);
+    }
+    index
+        .apply_stored(w, &chain[2..3], Some(chain[1].seq_hash), &mut map)
+        .expect("C in its own run");
+    let [a, c, d, k] = [chain[0], chain[2], chain[3], last[0]]
+        .map(|block| map.get(block.seq_hash).expect("named").run);
+    assert!(d == a && c != a && k < a.min(c));
+    assert_eq!(c < a, frees_partials);
+
+    drain_arena(&index);
+    let all: Vec<SequenceHash> = map.iter().map(|(name, _)| name).collect();
+    index.apply_removed(w, &all, &mut map);
+    assert!(map.is_empty());
+    let held = index.debug_blocks().iter().filter(|b| b.0 == w).count();
+    assert_eq!(index.worker_block_count(w), held);
+    held
+}
+
+#[test]
+fn a_trim_refused_twice_leaves_nothing_that_no_name_leads_to() {
+    assert_eq!(held_after_cuts_the_last_try_refuses(false), 0);
+}
+
+#[test]
+fn a_split_refused_twice_leaves_nothing_that_no_name_leads_to() {
+    assert_eq!(held_after_cuts_the_last_try_refuses(true), 0);
+}
+
 /// Chains three workers store and remove at random, then one batch of the first worker at a slab
 /// and an arena with little left. A batch either leaves what the reference has or clears its worker.
-/// With `PROGRAMS=<count>` it prints the seed of each cleared worker, to compare two builds.
+/// With `KV_INDEX_CAP_PROGRAMS=<count>` it prints the seeds of cleared workers, to compare builds.
 #[test]
 #[expect(clippy::print_stderr)]
 fn a_batch_near_the_caps_matches_the_reference_or_clears_its_worker() {
-    let programs = std::env::var("PROGRAMS").ok().and_then(|n| n.parse().ok());
-    for seed in 0..programs.unwrap_or(200u64) {
+    let programs = std::env::var("KV_INDEX_CAP_PROGRAMS")
+        .ok()
+        .and_then(|count| count.parse::<NonZeroU64>().ok());
+    for seed in 0..programs.map_or(200, NonZeroU64::get) {
         let mut rng = StdRng::seed_from_u64(seed);
         let index = ChainIndex::with_max_workers(8);
         let mut reference = ReferenceIndexer::new();
@@ -359,6 +549,7 @@ fn a_batch_near_the_caps_matches_the_reference_or_clears_its_worker() {
             }
         }
         let blocks = reference.blocks();
+        assert_eq!(index.debug_blocks(), blocks, "seed={seed}");
         for w in ids {
             let held = blocks.iter().filter(|block| block.0 == w).count();
             assert_eq!(index.worker_block_count(w), held, "seed={seed}");

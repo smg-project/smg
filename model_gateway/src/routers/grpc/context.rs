@@ -52,14 +52,14 @@ use super::{
 };
 use crate::{
     middleware::{RequestStarted, TenantRequestMeta},
-    observability::{cache_trace, metrics::Metrics},
-    policies::{selection_tag::PickClass, CacheNamespace},
+    observability::{cache_trace, metrics::Metrics, selection_tag::PickClass},
     routers::{
         common::{
             attempt_ledger::AttemptLedger,
+            cache_namespace::{CacheNamespace, PrefillImagePrefix},
             pd_admission::PdAdmissionGuard,
             placement::{CountAtSend, Placed, RequestEnd, SharedEnd, Stated},
-            prefill_admission::{PrefillAhead, PrefillLoadGuard},
+            prefill_load::{PrefillAhead, PrefillLoadGuard},
             snapshot::WorkerRegistry,
             sse::SseSender,
         },
@@ -285,7 +285,7 @@ pub(crate) struct RoutingSnapshot {
     /// Captured when the prompt has no token ids, or when a configured policy
     /// reads request text next to them.
     pub routing_text: Option<String>,
-    pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
+    pub prefill_image_prefix: Option<PrefillImagePrefix>,
     pub rid: Option<String>,
     pub cache_namespace: Option<CacheNamespace>,
     pub needs_vision: bool,
@@ -296,6 +296,7 @@ pub(crate) struct RoutingSnapshot {
     pub language_model_reads_grids: bool,
     pub cache_partition: CachePartitionDemand,
     pub runtime_pin: Option<WireConstraint>,
+    pub compiled_reading: bool,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};

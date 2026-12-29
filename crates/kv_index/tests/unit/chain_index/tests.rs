@@ -4051,10 +4051,10 @@ fn apply_removals_edge_cases_absent_gone_and_forwarded_forgot() {
     assert_eq!(index.worker_block_count(a), 12);
     assert!(!index.apply_removals(
         a,
-        vec![BlockRef {
+        vec![packed(BlockRef {
             run: GONE,
             offset: 0
-        }]
+        })]
     ));
     assert_eq!(index.worker_block_count(a), 12);
 
@@ -4083,9 +4083,11 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
     let live_gen = index.slab.run(run_id).generation();
 
-    let named = [1, 3].map(|offset| BlockRef {
-        run: run_id,
-        offset,
+    let named = [1, 3].map(|offset| {
+        packed(BlockRef {
+            run: run_id,
+            offset,
+        })
     });
     let not_removed = |worker: u32, generation: u32| {
         let removal = Removal {
@@ -4095,7 +4097,7 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
             blocks: &named,
         };
         let (mut todo, mut freed) = (InlineTwo::Empty, FreedRuns::Empty);
-        assert!(!index.remove_from_run(worker, removal, &mut todo, &mut freed));
+        assert!(!index.remove_from_run(worker, removal, &mut todo, &mut freed, None));
         assert!(todo.as_slice().is_empty() && freed.as_slice().is_empty());
     };
     not_removed(holder, live_gen.wrapping_add(1));

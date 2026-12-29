@@ -560,15 +560,9 @@ impl Events {
 
             // Bound a pending frame even when a body chunk contains several
             // frames or a large tail after the terminal event.
-            let room = MAX_EVENT_BYTES - self.0.buffered_len();
-            if room == 0 {
+            if self.0.push_part(chunk).is_err() {
                 return Some(Err(()));
             }
-            let (next, rest) = chunk.split_at(room.min(chunk.len()));
-            if self.0.push(next).is_err() {
-                return Some(Err(()));
-            }
-            *chunk = rest;
         }
     }
 }

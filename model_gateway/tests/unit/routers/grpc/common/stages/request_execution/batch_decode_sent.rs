@@ -38,7 +38,7 @@ use crate::{
                 tests::{engine_on, hearing_pairs_on, Heard},
                 PipelinePin, PlacedPair, PlacementInputs, Stated, WireConstraint,
             },
-            prefill_admission::hold_unbounded,
+            prefill_load::hold_unbounded,
             snapshot::{WorkerRegistry, WorkerRegistryExt},
         },
         grpc::{
@@ -219,6 +219,7 @@ fn routing_snapshot(reads_grids: bool) -> RoutingSnapshot {
         language_model_reads_grids: reads_grids,
         cache_partition: CachePartitionDemand::default(),
         runtime_pin: None,
+        compiled_reading: false,
     }
 }
 

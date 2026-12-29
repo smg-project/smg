@@ -8,7 +8,7 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 pub use smg_data_connector::{
     HistoryBackend, MemoryConfig, OracleConfig, PostgresConfig, RedisConfig, SchemaConfig,
 };
-use smg_grand_central::document::PolicySpec;
+use smg_grand_central::document::{IndexKind, PolicySpec};
 use smg_service_discovery::Roles;
 pub use smg_service_discovery::{
     deserialize_discovery, ConsulDiscoveryConfig, DiscoveryConfig, FileDiscoveryConfig,
@@ -171,6 +171,9 @@ pub struct RouterConfig {
     /// connections until the client closes them.
     #[serde(default = "default_idle_connection_timeout_secs")]
     pub idle_connection_timeout_secs: u64,
+    /// HTTP/2 receive credit shared by all streams on a data connection. Omit for Hyper's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_connection_window_bytes: Option<u32>,
     /// Most client connections the data listener holds open at once, counted
     /// from accept to close (idle keep-alive connections, connections inside
     /// a TLS handshake and upgraded connections included). A connection
@@ -637,7 +640,7 @@ pub struct RouterConfig {
     /// the most stored responses and conversation items it keeps and how long
     /// it keeps a record; unset = the defaults (10,000 responses, 100,000
     /// items, one day). The Messages route's thread store, in memory under
-    /// every backend, keeps at most `max_responses` turns for the same
+    /// every backend but `none`, keeps at most `max_responses` turns for the same
     /// retention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryConfig>,
@@ -1530,6 +1533,17 @@ pub enum CacheIndexKind {
     Hash,
 }
 
+impl CacheIndexKind {
+    /// The `cache_ttl_secs` of a policy that states none.
+    pub fn default_ttl_secs(self) -> u64 {
+        let kind = match self {
+            Self::Tree => IndexKind::Tree,
+            Self::Hash => IndexKind::Hash,
+        };
+        u64::from(kind.default_ttl_seconds())
+    }
+}
+
 /// What `power_of_two` compares its candidates by.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1651,10 +1665,10 @@ pub enum PolicyConfig {
         /// placement map over `cache_boundaries` heads).
         #[serde(default)]
         cache_index: CacheIndexKind,
-        /// Seconds a cache-affinity placement stays routable; should
-        /// approximate serving-engine cache retention.
-        #[serde(default = "default_cache_ttl_secs")]
-        cache_ttl_secs: u64,
+        /// Seconds an unused placement, or a prompt prefix in the trees, stays
+        /// routable; `None` takes [`CacheIndexKind::default_ttl_secs`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_ttl_secs: Option<u64>,
         /// Boundary token positions for the hash index (copied from the
         /// shared `cache_boundaries` config).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1797,10 +1811,6 @@ fn default_selection_temperature() -> f32 {
     0.0
 }
 
-fn default_cache_ttl_secs() -> u64 {
-    180
-}
-
 fn default_prefix_token_count() -> usize {
     256
 }
@@ -1924,7 +1934,7 @@ impl PolicyConfig {
             overlap_decay: default_overlap_decay(),
             selection_temperature: default_selection_temperature(),
             cache_index: CacheIndexKind::default(),
-            cache_ttl_secs: default_cache_ttl_secs(),
+            cache_ttl_secs: None,
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,
@@ -2129,6 +2139,7 @@ impl Default for RouterConfig {
             stream_body_stall_timeout_secs: default_stream_body_stall_timeout_secs(),
             header_read_timeout_secs: default_header_read_timeout_secs(),
             idle_connection_timeout_secs: default_idle_connection_timeout_secs(),
+            http2_connection_window_bytes: None,
             max_connections: 0,
             enable_responses_websocket: false,
             admin_max_connections: 0,
@@ -2961,6 +2972,30 @@ mod tests {
         assert_eq!(with.idle_connection_timeout_secs, 0);
     }
 
+    /// Older configurations inherit the default. Both protocol limits are inclusive.
+    #[test]
+    fn http2_connection_window_defaults_and_bounds() {
+        let json = serde_json::to_value(RouterConfig::default()).unwrap();
+        assert!(json.get("http2_connection_window_bytes").is_none());
+        let config: RouterConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.http2_connection_window_bytes, None);
+        for bytes in [65_535, 2_147_483_647] {
+            RouterConfig::builder()
+                .regular_mode(vec![])
+                .http2_connection_window_bytes(Some(bytes))
+                .build()
+                .unwrap();
+        }
+        for bytes in [65_534, 2_147_483_648] {
+            let err = RouterConfig::builder()
+                .regular_mode(vec![])
+                .http2_connection_window_bytes(Some(bytes))
+                .build()
+                .unwrap_err();
+            assert!(err.to_string().contains("http2_connection_window_bytes"));
+        }
+    }
+
     #[test]
     fn test_max_connections_serde_default_and_roundtrip() {
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
@@ -3538,7 +3573,9 @@ mod tests {
                 ..
             } => {
                 assert_eq!(cache_index, CacheIndexKind::Tree);
-                assert_eq!(cache_ttl_secs, 180);
+                assert_eq!(cache_ttl_secs, None);
+                assert_eq!(CacheIndexKind::Tree.default_ttl_secs(), 86_400);
+                assert_eq!(CacheIndexKind::Hash.default_ttl_secs(), 180);
                 assert!(cache_boundaries.is_empty());
             }
             _ => panic!("Expected CacheAware"),
@@ -3571,7 +3608,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(cache_index, CacheIndexKind::Hash);
-                assert_eq!(cache_ttl_secs, 90);
+                assert_eq!(cache_ttl_secs, Some(90));
                 assert_eq!(cache_boundaries, vec![2048, 8192]);
             }
             _ => panic!("Expected CacheAware"),

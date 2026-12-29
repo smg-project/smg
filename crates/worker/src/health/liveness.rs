@@ -117,10 +117,10 @@
 //!   takes, as the pile rule gives a worker its backlog.
 //!
 //! - **stale records** (an unreachable veto by another rule): a worker whose
-//!   KV-event stream has pushed load records is heard from every few
-//!   seconds while it is reachable (a record rides every event batch and a
-//!   heartbeat fills every silence), so no contact at all for the stale
-//!   threshold is a dead or one-way link that the transport has not
+//!   KV-event stream pushes load records is heard from every few seconds while
+//!   reachable (sparse stamps ride event batches; omitted `load` is no new
+//!   sample, not zero load, and heartbeats fill silence), so no contact for the
+//!   stale threshold is a dead or one-way link that the transport has not
 //!   reported yet: a one-way cut leaves the connection open until the
 //!   keepalive verdict, tens of seconds later, and a failed poll deadline
 //!   is deliberately not a transport failure. The veto is `unreachable`,

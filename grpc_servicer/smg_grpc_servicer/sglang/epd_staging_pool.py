@@ -40,8 +40,49 @@ _STAGING_POOL_POLL_INTERVAL_SECONDS = 0.005
 _STAGING_POOL_MAX_QUERY_RETRIES = 3
 _STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS = 0.05
 MOONCAKE_POOL_MB_ENV = "SMG_SGLANG_ENCODER_MOONCAKE_POOL_MB"
+
+
+class _PinnedSlabRegistry:
+    """Identity-keyed registry of pinned staging slabs with list-like test helpers.
+
+    Single-operation dict insertion and removal avoid holding a global lock across
+    Python scans, preventing reentrant index shifts and lock-held teardown stalls.
+    """
+
+    def __init__(self):
+        """Initialize an empty identity-keyed slab mapping."""
+        self._by_id = {}
+
+    def put(self, key, slab):
+        """Retain ``slab`` once under its precomputed identity ``key``."""
+        self._by_id[key] = slab
+
+    def discard_key(self, key):
+        """Remove the slab for precomputed ``key`` in a single allocation-free dict pop."""
+        self._by_id.pop(key, None)
+
+    def clear(self):
+        """Drop all retained slab references."""
+        self._by_id.clear()
+
+    def __len__(self):
+        """Return the number of currently retained slabs."""
+        return len(self._by_id)
+
+    def __iter__(self):
+        """Yield a snapshot of currently retained slabs in insertion order."""
+        return iter(tuple(self._by_id.values()))
+
+    def __delitem__(self, key):
+        """Support slice cleanup such as ``del _PINNED_FAILED_SLABS[n:]``."""
+        if not isinstance(key, slice):
+            raise TypeError("_PinnedSlabRegistry only supports slice deletion")
+        for slab_id in list(self._by_id.keys())[key]:
+            self._by_id.pop(slab_id, None)
+
+
 _PINNED_FAILED_SLABS_LOCK = threading.RLock()
-_PINNED_FAILED_SLABS = []
+_PINNED_FAILED_SLABS = _PinnedSlabRegistry()
 _PINNED_UNCONFIRMED_COPY_REFS_LOCK = threading.RLock()
 _PINNED_UNCONFIRMED_COPY_REFS = []
 
@@ -317,11 +358,7 @@ class MooncakeStagingPool:
         self.engine = engine
         self._buffer = torch.empty(size_bytes, dtype=torch.uint8, device=self.device)
         self.base = int(self._buffer.data_ptr())
-        try:
-            engine.register(self.base, size_bytes)
-        except BaseException:
-            self._buffer = None
-            raise
+        self._slab_pin_key = id(self._buffer)
         self._segments_free = [(0, size_bytes)]
         self._inflight = {}
         self._prestaged = {}
@@ -341,12 +378,29 @@ class MooncakeStagingPool:
         self.hits = 0
         self.direct_hits = 0
         self.fallbacks = 0
-        logger.info(
-            "Mooncake encoder staging pool allocated: device=%s, size=%.1f MiB, base=0x%x",
-            self.device,
-            size_bytes / (1024 * 1024),
-            self.base,
-        )
+        reg_slabs = _epd_global("_PINNED_FAILED_SLABS")
+        self._registered_slabs = reg_slabs
+        reg_slabs.put(self._slab_pin_key, self._buffer)
+        try:
+            engine.register(self.base, size_bytes)
+        except BaseException:
+            buf = self._buffer
+            self._buffer = None
+            self._unpin_registered_slab(buf)
+            del buf
+            raise
+        try:
+            logger.info(
+                "Mooncake encoder staging pool allocated: device=%s, size=%.1f MiB, base=0x%x",
+                self.device,
+                size_bytes / (1024 * 1024),
+                self.base,
+            )
+        except BaseException:
+            self._closing = True
+            self._deregister_started = True
+            self._teardown_registered_buffer(self.base)
+            raise
 
     @property
     def in_flight_bytes(self):
@@ -711,9 +765,7 @@ class MooncakeStagingPool:
             if not self._lock.acquire(blocking=False):
                 return
             teardown_base = None
-            query_errors = []
-            parked = []
-            pinned = []
+            query_errors = parked = pinned = ()
             pinned_slab = None
             try:
                 query_errors, parked, pinned, pinned_slab = self._drain_deferred_locked()
@@ -721,24 +773,39 @@ class MooncakeStagingPool:
             finally:
                 self._lock.release()
             self._log_drain_events(query_errors, parked, pinned, pinned_slab)
+            pinned_slab = None
             if teardown_base is not None:
                 self._teardown_registered_buffer(teardown_base)
 
     def _slab_to_quarantine_locked(self):
-        """Return ``self._buffer`` when it still needs process-lifetime quarantine."""
+        """Return ``self._buffer`` when it still needs global quarantine."""
         if not self._slab_pinned_globally and self._buffer is not None:
             return self._buffer
         return None
 
     def _quarantine_slab(self, slab):
-        """Insert ``slab`` into process-lifetime quarantine once, strictly outside ``self._lock``."""
+        """Insert ``slab`` into global quarantine once, strictly outside ``self._lock``."""
         if slab is None:
             return
-        with _PINNED_FAILED_SLABS_LOCK:
-            slabs = _epd_global("_PINNED_FAILED_SLABS")
-            if not any(existing is slab for existing in slabs):
-                slabs.append(slab)
-        self._slab_pinned_globally = True
+        _epd_global("_PINNED_FAILED_SLABS").put(self._slab_pin_key, slab)
+        should_unpin = False
+        with self._lock:
+            if self._deregistered:
+                should_unpin = True
+            else:
+                self._slab_pinned_globally = True
+        if should_unpin:
+            self._unpin_registered_slab(slab)
+
+    def _unpin_registered_slab(self, slab):
+        """Remove ``slab`` from global pin storage by identity once safely deregistered."""
+        if slab is None:
+            return
+        reg_slabs = self._registered_slabs
+        cur_slabs = _epd_global("_PINNED_FAILED_SLABS")
+        reg_slabs.discard_key(self._slab_pin_key)
+        if cur_slabs is not reg_slabs:
+            cur_slabs.discard_key(self._slab_pin_key)
 
     def _teardown_registered_buffer(self, base):
         """Deregister the pre-registered slab outside the pool lock and drop the tensor on success."""
@@ -771,9 +838,12 @@ class MooncakeStagingPool:
                     self._deregistered = True
                     released_buffer = self._buffer
                     self._buffer = None
+                    self._slab_pinned_globally = False
                 else:
                     self._deregister_failed = True
                     pinned_buffer = self._slab_to_quarantine_locked()
+            if released_buffer is not None:
+                self._unpin_registered_slab(released_buffer)
             self._quarantine_slab(pinned_buffer)
             del released_buffer
             self._drain_deferred_nonblocking()
@@ -845,9 +915,9 @@ class MooncakeStagingPool:
             with self._lock:
                 self._closing = True
                 query_errors, parked, pinned, pinned_slab = self._drain_deferred_locked()
-                teardown_base = self._check_teardown_locked()
                 active_reclaimable = set(self._inflight) - self._pinned_failed_slots
                 pinned_remaining = len(self._pinned_failed_slots & set(self._inflight))
+                teardown_base = self._check_teardown_locked()
                 teardown_in_flight = (
                     teardown_base is None
                     and self._deregister_started
@@ -867,6 +937,7 @@ class MooncakeStagingPool:
                 if pinned_slab is None and teardown_base is None and pinned_remaining:
                     pinned_slab = self._slab_to_quarantine_locked()
             self._log_drain_events(query_errors, parked, pinned, pinned_slab)
+            pinned_slab = None
             if teardown_base is not None:
                 self._teardown_registered_buffer(teardown_base)
                 with self._lock:
