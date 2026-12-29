@@ -142,7 +142,7 @@ fn a_pick_asks_no_decode_again_for_each_prefill() {
     assert!(walked.is_empty(), "{walked:#?}");
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Kind {
     runtime: RuntimeType,
     wire: ConnectionMode,
@@ -159,11 +159,6 @@ const WIDE: Kind = Kind {
 const NARROW: Kind = Kind {
     window: Some(64),
     ..WIDE
-};
-
-const WHOLE: PrefillMedia = PrefillMedia {
-    taken: true,
-    returns_identity: true,
 };
 
 fn of_kind(at: usize, role: WorkerType, kind: Kind) -> Arc<dyn Worker> {
@@ -214,9 +209,9 @@ fn a_prompt_that_no_pair_holds_is_refused_after_one_walk_for_each_kind_of_prefil
         let (read, asked) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
         let reads = |_: &dyn Worker| {
             read.set(read.get() + 1);
-            WHOLE
+            Some(true)
         };
-        let takes = |_: PrefillMedia, _: &dyn Worker| {
+        let takes = |_: bool, _: &dyn Worker| {
             asked.set(asked.get() + 1);
             true
         };
@@ -224,8 +219,10 @@ fn a_prompt_that_no_pair_holds_is_refused_after_one_walk_for_each_kind_of_prefil
         let answer = pair_unheld_by(&pairs, None, context, MODEL, &reads, &takes);
         let case = format!("wide prefill at {}, budget {budget}", wide - 1);
         assert_eq!(answer.is_err(), refused, "{case}");
-        assert!(asked.get() <= SIDE, "{case}: {} asks", asked.get());
-        assert_eq!(read.get(), wide, "{case}: no prefill is read past it");
+        // A refusal walks each side once more, for the limits it names.
+        let (sides, most) = if refused { (2, SIDE + wide) } else { (1, wide) };
+        assert!(asked.get() <= sides * SIDE, "{case}: {} asks", asked.get());
+        assert!(read.get() <= most, "{case}: {} prefills read", read.get());
     }
 }
 
@@ -253,13 +250,12 @@ fn a_prefill_that_differs_in_one_thing_is_judged_for_itself() {
     };
     let held = |pairs: &PdPairIndex, context, second_takes: Option<bool>| {
         let second = |w: &dyn Worker| w.url().ends_with(":1");
-        let read = |p: &dyn Worker| PrefillMedia {
-            taken: second_takes.is_none_or(|takes| second(p) == takes),
-            ..WHOLE
+        let read = |p: &dyn Worker| {
+            let taken = second_takes.is_none_or(|takes| second(p) == takes);
+            taken.then_some(true)
         };
         assert_eq!(pairs.prefill.len(), 2, "both prefills pair");
-        let takes = |prefill: PrefillMedia, _: &dyn Worker| prefill.taken;
-        pair_unheld_by(pairs, None, context, MODEL, &read, &takes).is_ok()
+        pair_unheld_by(pairs, None, context, MODEL, &read, &|_, _| true).is_ok()
     };
     let window = pairs_of(&[NARROW, WIDE], &[WIDE], lenient);
     assert!(held(&window, sent(1000), None), "its window");
@@ -292,11 +288,8 @@ fn a_prefill_does_not_stand_for_one_that_differs_in_returning_the_identity() {
     // The second prefill returns it. A decode that sees asks for no identity.
     let held = |prefills: [Kind; 2], sees: bool| {
         let pairs = pairs_of(&prefills, &[WIDE], PdPairingMode::Lenient);
-        let read = |p: &dyn Worker| PrefillMedia {
-            returns_identity: p.url().ends_with(":1"),
-            ..WHOLE
-        };
-        let takes = |prefill: PrefillMedia, _: &dyn Worker| sees || prefill.returns_identity;
+        let read = |p: &dyn Worker| Some(p.url().ends_with(":1"));
+        let takes = |identity: bool, _: &dyn Worker| sees || identity;
         let context = ContextRequirements::of_counts(1000, 10);
         pair_unheld_by(&pairs, None, context, MODEL, &read, &takes).is_ok()
     };
@@ -304,6 +297,25 @@ fn a_prefill_does_not_stand_for_one_that_differs_in_returning_the_identity() {
     assert!(!held([WIDE, NARROW], false));
     assert!(held([WIDE, NARROW], true));
     assert!(held([NARROW, WIDE], true));
+}
+
+#[test]
+fn decodes_are_asked_once_for_the_prefills_that_do_not_return_the_identity() {
+    // Every prefill holds the prompt, the last one alone returns the identity, and no decode sees.
+    let pairs = pairs_of(&[WIDE; SIDE], &[WIDE; SIDE], PdPairingMode::Lenient);
+    let last = format!(":{}", SIDE - 1);
+    let (read, asked) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+    let reads = |prefill: &dyn Worker| {
+        read.set(read.get() + 1);
+        Some(prefill.url().ends_with(&last))
+    };
+    let takes = |identity: bool, _: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        identity
+    };
+    let context = ContextRequirements::of_counts(1000, 10);
+    assert!(pair_unheld_by(&pairs, None, context, MODEL, &reads, &takes).is_ok());
+    assert_eq!((read.get(), asked.get()), (SIDE, SIDE + 1));
 }
 
 #[tokio::test]
@@ -317,7 +329,7 @@ async fn the_refusal_names_the_widest_window_that_a_pair_has() {
     ] {
         let pairs = pairs_of(&prefills, &[decode], PdPairingMode::Lenient);
         let context = ContextRequirements::of_counts(1000, 10);
-        let refused = pair_unheld_by(&pairs, None, context, MODEL, &|_| WHOLE, &|_, _| true);
+        let refused = pair_unheld_by(&pairs, None, context, MODEL, &|_| Some(true), &|_, _| true);
         let body = refused.expect_err("no pair holds it").into_body();
         let body = axum::body::to_bytes(body, 1 << 16).await.expect("a body");
         let body = String::from_utf8_lossy(&body).into_owned();
@@ -461,13 +473,80 @@ fn mooncake(at: usize, role: WorkerType, sees: &str, window: u32) -> BasicWorker
 /// What the checks ahead of a placement say of the pairs, for a prompt of 1000 tokens.
 fn checked(prefills: Vec<Arc<dyn Worker>>, decodes: Vec<Arc<dyn Worker>>, image: bool) -> bool {
     let (wire, mode) = (PdWire::Grpc, PdPairingMode::Lenient);
-    let pairs = PdPairIndex::build(prefills.into(), decodes.into(), wire, mode);
+    checked_over(
+        &PdPairIndex::build(prefills.into(), decodes.into(), wire, mode),
+        image,
+    )
+}
+
+fn checked_over(pairs: &PdPairIndex, image: bool) -> bool {
     let demand = PairDemands::new(image, image)
         .with_refs_stripped_decode(image)
         .with_context(ContextRequirements::of_counts(1000, 10));
     let inputs = PlacementInputs::default();
-    WorkerSelectionStage::with_pd_pair_inputs(MODEL, inputs, None, demand, &pairs, |_| Ok(()))
+    WorkerSelectionStage::with_pd_pair_inputs(MODEL, inputs, None, demand, pairs, |_| Ok(()))
         .is_ok()
+}
+
+#[test]
+fn a_pair_near_the_front_is_found_before_the_rest_of_a_group_is_read() {
+    // A narrow NIXL prefill, a wide Mooncake one, and only narrow NIXL ones behind them.
+    let reads: Vec<_> = (0..SIDE).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+    let prefills = reads.iter().enumerate().map(|(at, reads)| {
+        let window = if at == 1 { 4096 } else { 64 };
+        let prefill = mooncake(at, WorkerType::Prefill, "true", window);
+        let connector = if at == 1 { MOONCAKE } else { NIXL };
+        counted(prefill.kv_connector(connector).build(), Arc::clone(reads))
+    });
+    let decodes = [NIXL, MOONCAKE]
+        .into_iter()
+        .enumerate()
+        .map(|(at, connector)| {
+            let decode = mooncake(at, WorkerType::Decode, "true", 4096);
+            Arc::new(decode.kv_connector(connector).build()) as Arc<dyn Worker>
+        });
+    let (wire, mode) = (PdWire::Grpc, PdPairingMode::Lenient);
+    let pairs = PdPairIndex::build(prefills.collect(), decodes.collect(), wire, mode);
+    let read = || -> Vec<usize> {
+        let each = reads.iter().enumerate();
+        each.filter_map(|(at, reads)| (reads.swap(0, Ordering::Relaxed) > 0).then_some(at))
+            .collect()
+    };
+    read();
+    for image in [false, true] {
+        assert!(
+            checked_over(&pairs, image),
+            "the second prefill holds the prompt"
+        );
+        assert_eq!(read(), [0, 1], "image {image}: the prefills read");
+    }
+    let holds = |worker: &dyn Worker| worker.context_length(MODEL) == Some(4096);
+    assert!(pair_admitted_by(&pairs, None, &holds));
+    assert_eq!(read(), [0, 1]);
+}
+
+#[test]
+fn groups_past_those_a_walk_keeps_are_still_asked() {
+    let own = |at: usize, role: WorkerType| -> Arc<dyn Worker> {
+        let made = mooncake(at, role, "true", if at == 128 { 4096 } else { 64 });
+        Arc::new(made.label("pairing_protocol", at.to_string()).build())
+    };
+    let side =
+        |role: WorkerType| -> Arc<[Arc<dyn Worker>]> { (0..130).map(|at| own(at, role)).collect() };
+    let (prefills, decodes) = (side(WorkerType::Prefill), side(WorkerType::Decode));
+    let pairs = PdPairIndex::build(prefills, decodes, PdWire::Grpc, PdPairingMode::Lenient);
+    assert_eq!(pairs.group_of.last(), Some(&129));
+    assert!(
+        checked_over(&pairs, false),
+        "the pair of group 128 holds the prompt"
+    );
+    for fits in [0, 127, 128, 129] {
+        let fits = format!("grpc://{}:{fits}", WorkerType::Decode);
+        let accepts = |w: &dyn Worker| *w.worker_type() == WorkerType::Prefill || w.url() == fits;
+        assert!(pair_admitted_by(&pairs, None, &accepts), "{fits}");
+    }
+    let prefill_only = |w: &dyn Worker| *w.worker_type() == WorkerType::Prefill;
+    assert!(!pair_admitted_by(&pairs, None, &prefill_only));
 }
 
 #[test]
@@ -595,4 +674,146 @@ fn prefills_of_unlike_descriptors_share_one_walk_over_the_same_decodes() {
             "engine {engine}: {asked} asks of {SIDE} decodes"
         );
     }
+}
+
+type ReadsIdentity<'a> = &'a dyn Fn(&dyn Worker) -> Option<bool>;
+type TakesMedia<'a> = &'a dyn Fn(bool, &dyn Worker) -> bool;
+
+/// `pair_unheld_by` with every decode asked for every prefill.
+fn unheld_by_each_pair(
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    context: ContextRequirements,
+    returns_identity: ReadsIdentity<'_>,
+    takes_media: TakesMedia<'_>,
+) -> Result<(), Response> {
+    let (mut largest, mut widest_decode) = (None, None);
+    for (prefill, decodes) in pairs.prefill.iter().zip(&pairs.partners) {
+        for decode in decodes.iter() {
+            let (prefill, decode) = (prefill.as_ref(), decode.as_ref());
+            let runtimes = [prefill, decode].map(|worker| worker.metadata().spec.runtime_type);
+            let paired = runtimes[0] == runtimes[1]
+                && [prefill, decode]
+                    .iter()
+                    .all(|w| WireConstraint::admits(wire, *w))
+                && returns_identity(prefill).is_some_and(|identity| takes_media(identity, decode));
+            if !paired {
+                continue;
+            }
+            if context.admits(prefill, MODEL) && context.admits(decode, MODEL) {
+                return Ok(());
+            }
+            let windows = [prefill, decode].map(|worker| worker.context_length(MODEL));
+            let limit = windows.into_iter().flatten().min();
+            largest = largest.max(limit);
+            if limit.is_none_or(|limit| context.input_fits(limit)) {
+                widest_decode = widest_decode.max(windows[1]);
+            }
+        }
+    }
+    context.enforce_for_pair(largest, widest_decode, MODEL)
+}
+
+#[tokio::test]
+async fn random_pools_are_answered_as_by_asking_every_pair() {
+    async fn said(answer: Result<(), Response>) -> String {
+        let Err(refused) = answer else {
+            return "held".to_owned();
+        };
+        let body = axum::body::to_bytes(refused.into_body(), 1 << 16).await;
+        String::from_utf8_lossy(&body.expect("a body")).into_owned()
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut roll = |sides: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 33).expect("31 bits") % sides
+    };
+    let (mut held, mut refused) = (0, 0);
+    for pool in 0..1000 {
+        let mode = [PdPairingMode::Lenient, PdPairingMode::Off][roll(2)];
+        let mut kinds = || -> Vec<Kind> {
+            (0..=roll(5))
+                .map(|_| {
+                    let (runtime, wire) = [
+                        (RuntimeType::Vllm, ConnectionMode::Grpc),
+                        (RuntimeType::Vllm, ConnectionMode::Grpc),
+                        (RuntimeType::Unspecified, ConnectionMode::Grpc),
+                        (RuntimeType::TokenSpeed, ConnectionMode::Grpc),
+                        (RuntimeType::TokenSpeed, ConnectionMode::Zmq),
+                    ][roll(5)];
+                    let connector = [Some(NIXL), Some(MOONCAKE), None][roll(3)];
+                    let window = [None, Some(64), Some(128), Some(2048), Some(4096)][roll(5)];
+                    Kind {
+                        runtime,
+                        wire,
+                        connector,
+                        window,
+                    }
+                })
+                .collect()
+        };
+        let side = |role: WorkerType, kinds: Vec<Kind>| -> Arc<[Arc<dyn Worker>]> {
+            let each = kinds.into_iter().enumerate();
+            each.map(|(at, kind)| of_kind(at, role, kind)).collect()
+        };
+        let (prefills, decodes) = (kinds(), kinds());
+        let shown = format!("pool {pool}: {prefills:?} to {decodes:?}, {mode:?}");
+        let (prefills, decodes) = (
+            side(WorkerType::Prefill, prefills),
+            side(WorkerType::Decode, decodes),
+        );
+        let pairs = PdPairIndex::build(prefills, decodes, PdWire::Grpc, mode);
+        for _ in 0..3 {
+            let facts: Vec<usize> = (0..12).map(|_| roll(4)).collect();
+            let fact = |worker: &dyn Worker| {
+                let at = worker
+                    .url()
+                    .rsplit(':')
+                    .next()
+                    .and_then(|at| at.parse().ok());
+                let decode = usize::from(*worker.worker_type() == WorkerType::Decode);
+                facts[at.unwrap_or(0) + 6 * decode]
+            };
+            let identity = |p: &dyn Worker| [None, Some(false), Some(true), Some(true)][fact(p)];
+            let takes = |identity: bool, d: &dyn Worker| [false, identity, true, true][fact(d)];
+            let wire = [None, None, Some(grpc_wire(RuntimeType::Vllm))][roll(3)];
+            let input = [100, 1000, 3000, 9000][roll(4)];
+            let context = ContextRequirements::of_counts(input, [10, 1500, 5000][roll(3)]);
+            let answer = pair_unheld_by(&pairs, wire, context, MODEL, &identity, &takes);
+            let expected = unheld_by_each_pair(&pairs, wire, context, &identity, &takes);
+            let (answer, expected) = (said(answer).await, said(expected).await);
+            assert_eq!(
+                answer, expected,
+                "{shown}, {facts:?}, {wire:?}, {context:?}"
+            );
+            *(if answer == "held" {
+                &mut held
+            } else {
+                &mut refused
+            }) += 1;
+
+            let accepts = |worker: &dyn Worker| fact(worker) > 1;
+            let any = pairs
+                .prefill
+                .iter()
+                .zip(&pairs.partners)
+                .any(|(p, decodes)| {
+                    let admits = |w: &dyn Worker| WireConstraint::admits(wire, w) && accepts(w);
+                    let runtime = p.metadata().spec.runtime_type;
+                    let mut decodes = decodes.iter();
+                    admits(p.as_ref())
+                        && decodes.any(|d| {
+                            admits(d.as_ref()) && d.metadata().spec.runtime_type == runtime
+                        })
+                });
+            let answer = pair_admitted_by(&pairs, wire, &accepts);
+            assert_eq!(answer, any, "{shown}, {facts:?}, {wire:?}");
+        }
+    }
+    assert!(
+        held > 500 && refused > 500,
+        "{held} held, {refused} refused"
+    );
 }

@@ -1,5 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_grand_central::engine::{LentList, PairSide, PartnerClasses, PublishedList};
 use smg_worker::{
     identity::basic::Worker,
@@ -75,11 +76,13 @@ pub(crate) struct PdPairIndex {
     pub prefill_pool: Arc<[Arc<dyn Worker>]>,
     pub decode_pool: Arc<[Arc<dyn Worker>]>,
     pub prefill: Arc<[Arc<dyn Worker>]>,
-    /// Compatible decodes in pool order, parallel to `prefill`. Equal lists are one list.
+    /// Compatible decodes in pool order, parallel to `prefill`. Equal descriptors share a list.
     pub partners: Vec<Arc<[Arc<dyn Worker>]>>,
-    /// Each list of `partners` with the prefills of one runtime and connection that share it. It
+    /// The group of each of `prefill`: those with equal lists of one runtime and connection. It
     /// holds only what is fixed for a worker's life.
-    pub groups: Vec<(Vec<Arc<dyn Worker>>, Workers)>,
+    pub group_of: Vec<u32>,
+    /// The places in `prefill`, group by group.
+    pub by_group: Vec<usize>,
     /// Set when both pools have workers and no pair is compatible.
     pub refusal: Option<PairingRefusal>,
     generation: Arc<RoutingSnapshot>,
@@ -90,6 +93,26 @@ pub(crate) struct PdPairIndex {
 struct Published {
     lists: [PublishedList; 2],
     classes: PartnerClasses,
+}
+
+fn hash_of(list: &Workers) -> u64 {
+    let decodes: Vec<_> = list.iter().map(|d| Arc::as_ptr(d).cast::<()>()).collect();
+    std::hash::BuildHasher::hash_one(&FxBuildHasher, decodes)
+}
+
+/// The first list equal to `list` among those of its hash.
+fn first_equal(alike: &mut Vec<Workers>, list: &Workers) -> *const Arc<dyn Worker> {
+    let equal = |known: &&Workers| {
+        #[cfg(test)]
+        tests::COMPARED.set(tests::COMPARED.get() + 1);
+        let mut both = known.iter().zip(list.iter());
+        known.len() == list.len() && both.all(|(a, b)| Arc::ptr_eq(a, b))
+    };
+    if let Some(known) = alike.iter().find(equal) {
+        return known.as_ptr();
+    }
+    alike.push(Arc::clone(list));
+    list.as_ptr()
 }
 
 impl PdPairIndex {
@@ -124,7 +147,8 @@ impl PdPairIndex {
         let mut by_descriptor: Vec<(&PdPairing, Workers)> = Vec::new();
         let mut prefill: Vec<Arc<dyn Worker>> = Vec::new();
         let mut partners: Vec<Workers> = Vec::new();
-        let mut groups: Vec<(Vec<Arc<dyn Worker>>, Workers)> = Vec::new();
+        let (mut lists, mut groups) = (FxHashMap::default(), FxHashMap::default());
+        let (mut hashed, mut group_of) = (FxHashMap::default(), Vec::new());
         for worker in prefill_pool.iter() {
             let descriptor = worker.pd_pairing();
             let list = match by_descriptor.iter().find(|(d, _)| *d == descriptor) {
@@ -133,31 +157,29 @@ impl PdPairIndex {
                     let pairs = |d: &Arc<dyn Worker>| {
                         wire.mismatch(descriptor, d.pd_pairing(), mode).is_none()
                     };
-                    let list: Workers = decode_pool.iter().filter(|d| pairs(d)).cloned().collect();
-                    let equal = |known: &&Workers| {
-                        let mut both = known.iter().zip(list.iter());
-                        known.len() == list.len() && both.all(|(a, b)| Arc::ptr_eq(a, b))
-                    };
-                    let lists = by_descriptor.iter().map(|(_, known)| known);
-                    let known = std::iter::once(&decode_pool).chain(lists).find(equal);
-                    let list = Arc::clone(known.unwrap_or(&list));
+                    let list: Workers =
+                        if mode == PdPairingMode::Off && decode_pool.iter().all(pairs) {
+                            Arc::clone(&decode_pool)
+                        } else {
+                            decode_pool.iter().filter(|d| pairs(d)).cloned().collect()
+                        };
                     by_descriptor.push((descriptor, Arc::clone(&list)));
                     list
                 }
             };
             if !list.is_empty() {
-                let wire = |w: &Arc<dyn Worker>| RoutingSnapshot::wire_of(w.as_ref());
-                let known = groups.iter_mut().find(|(alike, shared)| {
-                    Arc::ptr_eq(shared, &list) && wire(&alike[0]) == wire(worker)
+                let first = *lists.entry(list.as_ptr()).or_insert_with(|| {
+                    first_equal(hashed.entry(hash_of(&list)).or_default(), &list)
                 });
-                match known {
-                    Some((alike, _)) => alike.push(Arc::clone(worker)),
-                    None => groups.push((vec![Arc::clone(worker)], Arc::clone(&list))),
-                }
+                let next = groups.len() as u32;
+                let wire = RoutingSnapshot::wire_of(worker.as_ref());
+                group_of.push(*groups.entry((first, wire)).or_insert(next));
                 prefill.push(Arc::clone(worker));
                 partners.push(list);
             }
         }
+        let mut by_group: Vec<usize> = (0..prefill.len()).collect();
+        by_group.sort_by_key(|at| group_of[*at]);
         let refusal = (prefill.is_empty() && !prefill_pool.is_empty() && !decode_pool.is_empty())
             .then(|| PairingRefusal {
                 prefill: pairing_keys(&prefill_pool),
@@ -174,7 +196,8 @@ impl PdPairIndex {
                 prefill.into()
             },
             partners,
-            groups,
+            group_of,
+            by_group,
             refusal,
             generation,
             published: OnceLock::new(),
@@ -239,7 +262,8 @@ impl PdPairIndex {
             decode_pool: Arc::from([]),
             prefill: Arc::from([]),
             partners: Vec::new(),
-            groups: Vec::new(),
+            group_of: Vec::new(),
+            by_group: Vec::new(),
             refusal: None,
             generation: Arc::new(RoutingSnapshot::of(Arc::from([]))),
             published: OnceLock::new(),
@@ -287,6 +311,11 @@ mod tests {
     use crate::routers::{
         common::place_request::wire_number, grpc::backend_client::BasicWorkerBuilder,
     };
+
+    thread_local! {
+        /// How often two lists of decodes were compared.
+        pub(super) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn worker(url: &str, worker_type: WorkerType, connector: Option<&str>) -> Arc<dyn Worker> {
         let mut builder = BasicWorkerBuilder::new(url)
@@ -380,6 +409,43 @@ mod tests {
     }
 
     #[test]
+    fn a_list_is_compared_only_with_those_that_can_be_equal() {
+        const SIDE: usize = 48;
+        let side = |role: WorkerType, labels: Vec<Option<(&str, usize)>>| -> Workers {
+            let each = labels.into_iter().enumerate();
+            each.map(|(at, label)| {
+                let made = BasicWorkerBuilder::new(format!("grpc://{role}:{at}"))
+                    .model(ModelCard::new("m"))
+                    .worker_type(role)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .health_config(no_health_check());
+                let made = match label {
+                    Some((name, value)) => made.label(name, value.to_string()),
+                    None => made,
+                };
+                Arc::new(made.build()) as Arc<dyn Worker>
+            })
+            .collect()
+        };
+        let build = |own: &str, decodes: Vec<Option<(&str, usize)>>| {
+            let prefills = (0..SIDE).map(|at| Some((own, at))).collect();
+            let prefills = side(WorkerType::Prefill, prefills);
+            let decodes = side(WorkerType::Decode, decodes);
+            COMPARED.set(0);
+            let index = PdPairIndex::build(prefills, decodes, PdWire::Grpc, PdPairingMode::Lenient);
+            let groups: std::collections::BTreeSet<_> = index.group_of.iter().copied().collect();
+            (groups.len(), index.partners[0].len(), COMPARED.get())
+        };
+        // Each prefill's decodes are those that state no protocol, and then one of its own.
+        let own = (0..SIDE).map(|at| Some(("pairing_protocol", at)));
+        let decodes = std::iter::repeat_n(None, SIDE).chain(own).collect();
+        assert_eq!(build("pairing_protocol", decodes), (SIDE, SIDE + 1, 0));
+        // Unlike versions with the same decodes: each list is compared with the first alone.
+        assert_eq!(build("version", vec![None; SIDE]), (1, SIDE, SIDE - 1));
+    }
+
+    #[test]
     fn a_group_is_the_prefills_of_one_wire_that_share_equal_lists() {
         use RuntimeType::{TokenSpeed, Unspecified, Vllm};
         type Stated = (RuntimeType, ConnectionMode, &'static str, &'static str);
@@ -408,9 +474,18 @@ mod tests {
                 let ports = workers.iter().filter_map(|w| w.url().rsplit(':').next());
                 ports.collect()
             };
-            let groups = index.groups.iter();
+            let group = |at: &usize| index.group_of[*at];
+            let groups = index.by_group.chunk_by(|a, b| group(a) == group(b));
             groups
-                .map(|(prefills, list)| format!("{} to {}", ports(prefills), ports(list)))
+                .map(|group| {
+                    let prefills: Vec<_> =
+                        group.iter().map(|at| index.prefill[*at].clone()).collect();
+                    format!(
+                        "{} to {}",
+                        ports(&prefills),
+                        ports(&index.partners[group[0]])
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let (lenient, off) = (PdPairingMode::Lenient, PdPairingMode::Off);

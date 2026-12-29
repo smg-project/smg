@@ -4352,13 +4352,13 @@ fn pair_pass(
     let partner_open = |d: &Arc<dyn Worker>, runtime: Option<RuntimeType>| {
         eligible(d, lift_decode) && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
     };
-    // Prefills share lists of decodes: each list is asked once for each runtime.
+    // The prefills of a group share their decodes: they are asked once for each runtime.
     let mut asked = FxHashMap::default();
     let mut can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
         let partners = &pairs.partners[i];
         let walk = || partners.iter().any(|d| partner_open(d, runtime));
-        let list = (partners.as_ptr(), runtime);
-        *asked.entry(list).or_insert_with(walk)
+        let group = (pairs.group_of[i], runtime);
+        *asked.entry(group).or_insert_with(walk)
     };
     if !pairs.prefill.iter().any(&prefill_eligible) {
         let admitted = admitted_pool(&pairs.prefill, wire, inputs);
