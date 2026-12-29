@@ -764,10 +764,9 @@ impl GrpcRouter {
         .map_err(|e| match e {
             message_utils::CountError::Render(e) => {
                 if e.is_template_failure() {
-                    tracing::error!(model = %model_id, error = %e, "the chat template failed to render");
-                } else {
-                    debug!(model = %model_id, error = %e, "the request does not render");
+                    tracing::error!(model = %model_id, "the chat template failed to render");
                 }
+                debug!(model = %model_id, error = %e, "Prompt error text");
                 e.answer()
             }
             message_utils::CountError::Encode(e) => {

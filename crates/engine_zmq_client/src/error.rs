@@ -108,6 +108,24 @@ impl Error {
         }
     }
 
+    /// The error for a log line above DEBUG: a decode error's message may quote the output.
+    pub(crate) fn logged(&self) -> String {
+        match self {
+            Self::Decode {
+                target_type,
+                message,
+            } => format!(
+                "{target_type} not decoded, message of {} bytes",
+                message.len()
+            ),
+            Self::ExtValueDecode { message } => {
+                format!("ext value not decoded, message of {} bytes", message.len())
+            }
+            Self::Shared(error) => error.logged(),
+            _ => self.to_string(),
+        }
+    }
+
     /// Construct an [`Error::Decode`] for `T`.
     pub fn decode<T>(err: impl std::fmt::Display) -> Self {
         Self::Decode {
