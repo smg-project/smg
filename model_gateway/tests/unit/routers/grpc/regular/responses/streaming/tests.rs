@@ -2361,14 +2361,19 @@ async fn spawn_mcp_server(call_result: Value) -> (String, tokio::task::AbortHand
                 "serverInfo": { "name": "test-mcp", "version": "0" },
             }),
             "tools/list" => json!({
-                "tools": [{
-                    "name": "echo",
+                "tools": ["echo", "refuse"].map(|name| json!({
+                    "name": name,
                     "description": "test tool",
                     "inputSchema": { "type": "object" },
-                }],
+                })),
             }),
             "prompts/list" => json!({ "prompts": [] }),
             "resources/list" => json!({ "resources": [] }),
+            "tools/call" if request["params"]["name"] == "refuse" => {
+                let error = json!({ "code": -32000, "message": "refused over my private reason" });
+                let body = json!({ "jsonrpc": "2.0", "id": request["id"], "error": error });
+                return (StatusCode::OK, Json(body)).into_response();
+            }
             "tools/call" => call_result,
             _ => json!({}),
         };
@@ -3216,7 +3221,7 @@ async fn a_failed_mcp_call_is_logged_without_the_tools_text() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_1".to_string(), "m".to_string(), 0);
     let (tx, mut rx) = mpsc::channel(64);
 
-    for name in ["echo", "absent"] {
+    for name in ["echo", "absent", "refuse"] {
         stream_mcp_call(
             &site,
             &mut ToolLoopState::default(),
@@ -3243,6 +3248,7 @@ async fn a_failed_mcp_call_is_logged_without_the_tools_text() {
     for (tool, kind) in [
         ("echo", "error_kind=\"tool_error\""),
         ("absent", "error_kind=\"tool_not_found\""),
+        ("refuse", "error_kind=\"call_failed\""),
     ] {
         let parts = [" WARN ", "resp_1", tool, "error_bytes=", kind];
         logs.assert(|lines| {
@@ -3254,4 +3260,5 @@ async fn a_failed_mcp_call_is_logged_without_the_tools_text() {
         });
     }
     logs.assert_only_debug_quotes("my private argument");
+    logs.assert_only_debug_quotes("my private reason");
 }
