@@ -292,27 +292,41 @@ fn a_chunk_over_the_limit_passes_in_parts_and_a_frame_over_it_does_not() {
 }
 
 #[test]
-fn blank_lines_ahead_of_a_frame_take_none_of_its_room() {
-    let mut dec = SseDecoder::with_max_size(21);
-    let last = b"data: {\"text\":\"ab\"}\n\n";
-    assert_eq!(last.len(), 21);
-    // The first cut falls into the second CRLF of the frame ahead.
-    for (ahead, frames) in [
-        (&b"data: {}\n\ndata: {}\r\n\r\n"[..], 2),
-        (b"\n\n", 0),
-        (b"\n", 0),
-    ] {
-        let stream = [ahead, last].concat();
-        let mut chunk = &stream[..];
-        let mut data = Vec::new();
-        while !chunk.is_empty() {
-            dec.push_part(&mut chunk).unwrap();
-            while let Some(frame) = dec.next_frame() {
-                data.push(frame.unwrap().data.into_owned());
+fn blank_lines_between_frames_take_no_room_wherever_the_chunks_part() {
+    let last = "data: {\"text\":\"ab\"}\n\n";
+    let gaps = [
+        "\n\n",
+        "\r\n\r\n",
+        "\r\r",
+        "\n\n\n",
+        "\r\n\r\n\r\n",
+        "\n\n\r\n\n",
+    ];
+    let heads = ["", "\n", "\r", "\r\n", "\n\n"];
+    for (head, one, other) in heads
+        .into_iter()
+        .flat_map(|head| gaps.map(|one| (head, one)))
+        .flat_map(|(head, one)| gaps.map(|other| (head, one, other)))
+    {
+        let stream = format!("{head}data: a{one}data: b{other}{last}");
+        for cut in 0..=stream.len() {
+            let mut dec = SseDecoder::with_max_size(last.len());
+            let mut data = Vec::new();
+            for mut chunk in [&stream.as_bytes()[..cut], &stream.as_bytes()[cut..]] {
+                while !chunk.is_empty() {
+                    let pushed = dec.push_part(&mut chunk);
+                    assert!(pushed.is_ok(), "{stream:?} cut at {cut}");
+                    while let Some(frame) = dec.next_frame() {
+                        data.push(frame.unwrap().data.into_owned());
+                    }
+                }
             }
+            assert_eq!(
+                data,
+                ["a", "b", "{\"text\":\"ab\"}"],
+                "{stream:?} cut at {cut}"
+            );
         }
-        assert_eq!(data.len(), frames + 1, "{ahead:?}");
-        assert_eq!(data[frames], "{\"text\":\"ab\"}", "{ahead:?}");
     }
 }
 
