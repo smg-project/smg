@@ -138,6 +138,7 @@ async fn tools_within<S: rmcp::service::Service<RoleClient>>(
     log_label: &str,
     category: ToolCategory,
 ) -> Result<Vec<ToolEntry>, String> {
+    let log_label = printable_label(log_label);
     let listing = Box::pin(tools_of(client, server_key, log_label, category));
     match tokio::time::timeout(bound, listing).await {
         Ok(listed) => listed,
@@ -480,20 +481,33 @@ fn client_failure(error: &reqwest::Error) -> String {
         // The redirect policy's own reason.
         return causes.next().map_or_else(String::new, ToString::to_string);
     }
-    let io = causes.find_map(|cause| cause.downcast_ref::<std::io::Error>());
+    if error.is_timeout() {
+        return "timed out".to_string();
+    }
+    match causes.find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
+        Some(io) => io_failure(io),
+        None => "the request failed".to_string(),
+    }
+}
+
+fn io_failure(io: &std::io::Error) -> String {
     // The HTTPS connector wraps the TLS client's I/O error in another.
-    let io = std::iter::successors(io, |io| io.get_ref()?.downcast_ref()).last();
-    let tls = io.and_then(|io| io.get_ref()?.downcast_ref::<rustls::Error>());
-    match (tls, io.map(|io| io.kind().to_string())) {
-        _ if error.is_timeout() => "timed out".to_string(),
+    let io = std::iter::successors(Some(io), |io| io.get_ref()?.downcast_ref())
+        .last()
+        .unwrap_or(io);
+    let tls = io
+        .get_ref()
+        .and_then(|err| err.downcast_ref::<rustls::Error>());
+    match (tls, io.kind().to_string()) {
         (Some(rustls::Error::InvalidCertificate(_)), _) => {
             "its certificate was refused".to_string()
         }
         (Some(_), _) => "the TLS handshake failed".to_string(),
-        // The kind of the resolver's error has no stable name, only this word.
-        (_, Some(kind)) if kind == "uncategorized error" => "the host was not found".to_string(),
-        (_, Some(kind)) => format!("no answer: {kind}"),
-        _ => "the request failed".to_string(),
+        // The resolver's error has no stable kind name and no OS code; a socket error carries one.
+        (_, kind) if kind == "uncategorized error" && io.raw_os_error().is_none() => {
+            "the host was not found".to_string()
+        }
+        (_, kind) => format!("no answer: {kind}"),
     }
 }
 
@@ -1999,7 +2013,7 @@ impl McpOrchestrator {
             self.reconnect_attempt_bound,
             client.as_ref(),
             &server_key,
-            printable_label(&config.name),
+            &config.name,
             ToolCategory::Dynamic,
         )
         .await
@@ -2263,7 +2277,7 @@ impl<'a> McpRequestContext<'a> {
             self.orchestrator.reconnect_attempt_bound,
             &client,
             &config.name,
-            printable_label(&config.name),
+            &config.name,
             ToolCategory::Dynamic,
         )
         .await
