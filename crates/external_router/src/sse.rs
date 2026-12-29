@@ -222,9 +222,10 @@ impl SseDecoder {
     /// Append what fits of `chunk` and leave the rest in it; drain `next_frame` between two calls.
     pub fn push_part(&mut self, chunk: &mut &[u8]) -> Result<(), SseDecodeError> {
         let room = self.max_size - self.buffered_len();
-        // The rest of a CRLF that a cut parted: ahead of a frame it says nothing, and fills room.
-        if let Some(rest) = chunk.strip_prefix(b"\n").filter(|_| room == self.max_size) {
-            *chunk = rest;
+        // Blank lines ahead of a frame, the rest of a cut CRLF among them, say nothing and fill room.
+        if room == self.max_size {
+            let blank = |byte: &&u8| matches!(byte, b'\r' | b'\n');
+            *chunk = &chunk[chunk.iter().take_while(blank).count()..];
         }
         let (part, rest) = chunk.split_at(chunk.len().min(room.max(1)));
         self.push(part)?;
