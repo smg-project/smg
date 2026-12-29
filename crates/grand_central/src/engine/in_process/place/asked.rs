@@ -801,7 +801,9 @@ impl<G: Generation> Asked<'_, G> {
         (placed, gave_up)
     }
 
-    /// Like [`Self::place_saying`], returning without running any local fallback when given up.
+    /// Like [`Self::place_saying`], without local fallback when given up or unanswered.
+    /// Check [`Self::by_host`] or [`Self::unavailable`] first: an unanswered ask leaves
+    /// `GivenUp` as `None` and returns a placeholder `Unplaced::Shed`.
     pub fn place_saying_without_fallback<'a>(
         self,
         request: &PlaceRequest<'a>,
@@ -830,7 +832,9 @@ impl<G: Generation> Asked<'_, G> {
             Ok(answered) => answered,
             Err((cause, first)) => {
                 if !FALLBACK {
-                    *gave_up = Some(GivenUp::NoTargetHeld);
+                    if let Some(stated) = request.ticket {
+                        let _ = engine.asked_decided(stated);
+                    }
                     return Err(unplaced_given_up());
                 }
                 let engines = |stated: Ticket| tickets::engines(stated.id);
@@ -951,7 +955,6 @@ impl<G: Generation> Asked<'_, G> {
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
             if !FALLBACK {
-                *gave_up = Some(GivenUp::NoTargetHeld);
                 return Err(unplaced_given_up());
             }
             let unheld = (picks, ByHost::NoTargetHeld);

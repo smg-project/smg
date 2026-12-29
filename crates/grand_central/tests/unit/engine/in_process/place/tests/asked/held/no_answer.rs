@@ -424,3 +424,88 @@ async fn a_request_placed_behind_the_store_of_a_spec_takes_no_ticket_under_a_con
     placed.expect("no ticket by a load limit that reads a report");
     assert_eq!(answers(host), 0, "no answer is counted");
 }
+
+#[tokio::test(start_paused = true)]
+async fn place_saying_without_fallback_releases_filed_ticket_and_leaves_given_up_none() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let mut document = admitting();
+    let written = json!({
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "retry_after_s": { "min": HINT, "max": HINT },
+            "queues": [{ "priority": TOP, "size": 1, "timeout_ms": 1000 }],
+        },
+    });
+    let admission: Admission = serde_json::from_value(written).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    let host = Host::of(holds(document), 1, &peer);
+
+    let first = host.engine.place(&host.request()).expect("first slot");
+    let request = host.request();
+    let ticket = held(&host, &mut peer, &request, queued(TICKET)).await;
+    assert!(host.engine.asked_waiter(ticket.id).is_some());
+
+    drop(first);
+    turned(&host, &peer, &[TICKET]).await;
+    assert_eq!(host.engine.turn(ticket).await, Turn::Now);
+
+    let retry = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let ask = host
+        .engine
+        .place_asked(&host.link, &host.objects, &retry, Duration::ZERO);
+    let asked = ask.await;
+    assert!(asked.by_host().is_some());
+    let (res, gave_up) = asked.place_saying_without_fallback(&retry);
+    assert!(matches!(res, Err(Unplaced::Shed { .. })), "got {res:?}");
+    assert_eq!(gave_up, None);
+    assert!(host.engine.asked_waiter(ticket.id).is_none());
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    assert!(silent(&mut peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hold_without_fallback_files_kept_ask_without_local_placement() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let mut document = admitting();
+    let batch = document.admissions.get_mut("batch").expect("the admission");
+    batch.scheduler.as_mut().expect("scheduler").queues[0].timeout_ms = Some(3_000);
+    let host = Host::of(holds(document), 2, &peer);
+    let request = host.request();
+
+    let mut ask = pin!(host.ask(&request));
+    assert!(poll(ask.as_mut()).is_pending());
+    let sent = peer.requests.next().await.expect("initial ask");
+    assert_eq!(sent.ticket, None);
+    let asked = timeout(PATIENCE, ask).await.expect("wait ends");
+    assert!(asked.has_kept());
+    let Some(Unplaced::Held(own)) = asked.hold_without_fallback(&request) else {
+        panic!("expected Held ticket from hold_without_fallback");
+    };
+    assert_ne!(own.id & LeaseId::OWN, 0);
+    assert!(host.engine.asked_waiter(own.id).is_some());
+    assert!(silent(&mut peer));
+
+    let term = host.link.term_floor() + 1;
+    peer.answer(1, term, pick_of(&[host.rows[1]]));
+    read_to(&host, term).await;
+    assert_eq!(host.engine.turn(own).await, Turn::Now);
+    let again = PlaceRequest {
+        ticket: Some(own),
+        ..host.request()
+    };
+    let asked = timeout(PATIENCE, host.ask(&again))
+        .await
+        .expect("kept answer resolves");
+    assert!(!asked.has_kept());
+    let (placed, gave_up) = asked.place_saying_without_fallback(&again);
+    assert_eq!(gave_up, None);
+    let placement = placed.expect("controller pick placed");
+    assert_eq!(placement.profile, "controller");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+    assert!(silent(&mut peer));
+}
