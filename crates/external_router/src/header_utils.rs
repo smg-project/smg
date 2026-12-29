@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, HeaderValue},
 };
 use http::header::HeaderName;
-use openai_protocol::messages::MessagesBetas;
+use openai_protocol::{messages::MessagesBetas, worker::ProviderType};
 
 use crate::error::HEADER_X_SMG_ERROR_CODE;
 
@@ -191,6 +191,18 @@ impl ApiProvider {
             ApiProvider::Gemini
         } else {
             ApiProvider::Generic
+        }
+    }
+
+    /// The declared provider, else the one `url` names. A custom one takes the OpenAI shape.
+    pub fn resolve(declared: Option<&ProviderType>, url: &str) -> Self {
+        match declared {
+            Some(ProviderType::Anthropic) => ApiProvider::Anthropic,
+            Some(ProviderType::XAI) => ApiProvider::Xai,
+            Some(ProviderType::OpenAI) => ApiProvider::OpenAi,
+            Some(ProviderType::Gemini) => ApiProvider::Gemini,
+            Some(ProviderType::Custom(_)) => ApiProvider::Generic,
+            None => Self::from_url(url),
         }
     }
 

@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use axum::body::to_bytes;
+use axum::{body::to_bytes, http::header::AUTHORIZATION};
+use openai_protocol::worker::ProviderType;
 
 use super::*;
 use crate::{
@@ -7,7 +8,8 @@ use crate::{
     retry::REQUEST_TIMEOUT_CODE,
     tenant::TenantKey,
     test_support::{
-        answering, counting_alloc, http_client, text_of, upstream, RefusedAddress, StubWorker,
+        answering, counting_alloc, http_client, keeping_credentials, text_of, upstream,
+        RefusedAddress, StubWorker,
     },
     worker::{ExternalWorker, WorkerStats},
 };
@@ -269,6 +271,31 @@ async fn a_failed_chat_send_answers_without_the_workers_address() {
     let body = text_of(response).await;
     assert!(body.contains("Failed to contact upstream"), "{body}");
     assert!(!body.contains(&refused.addr().to_string()), "{body}");
+}
+
+#[tokio::test]
+async fn a_chat_request_carries_the_credential_as_the_declared_provider_reads_it() {
+    let (addr, seen) = keeping_credentials("{}").await;
+    // The address alone reads as another provider's.
+    let worker = StubWorker::declaring(&format!("http://{addr}/anthropic"), ProviderType::OpenAI);
+    let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(worker));
+    let provider_registry = ProviderRegistry::new();
+    let deps = ChatRouterContext {
+        workers: &workers,
+        provider_registry: &provider_registry,
+        retry_config: &RetryConfig::default(),
+    };
+    let tenant = TenantRequestMeta::new(TenantKey::new("t"));
+    let headers =
+        HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static("Bearer caller-key"))]);
+
+    let response = route_chat(&deps, Some(&headers), &tenant, chat_request(1), "m").await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        *seen.lock().expect("the credentials"),
+        ["authorization: Bearer caller-key"]
+    );
 }
 
 const HOSTED_BUDGET_REFUSAL: &str = r#"{"error":{"code":"1210","message":"The max_tokens parameter is illegal.：限制数值范围[1,131072]"}}"#;

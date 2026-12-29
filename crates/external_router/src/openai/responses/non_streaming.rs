@@ -127,7 +127,7 @@ pub async fn handle_non_streaming_response(mut ctx: RequestContext) -> Response 
     } else {
         let client = worker.http_client();
         let mut request_builder = client.post(&url).json(&payload);
-        let provider = ApiProvider::from_url(&url);
+        let provider = ApiProvider::resolve(worker.default_provider(), &url);
         let auth_header = provider.extract_auth_header(ctx.headers(), worker.api_key());
         request_builder = provider.apply_headers(request_builder, auth_header.as_ref());
 

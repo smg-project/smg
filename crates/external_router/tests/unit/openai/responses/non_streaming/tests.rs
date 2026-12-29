@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use axum::http::StatusCode;
-use openai_protocol::responses::ResponsesRequest;
+use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode};
+use openai_protocol::{responses::ResponsesRequest, worker::ProviderType};
 use serde_json::json;
 use smg_data_connector::{
     MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage, ResponseId,
 };
-use smg_mcp::{McpConfig, McpOrchestrator};
+use smg_mcp::{BuiltinToolType, McpConfig, McpOrchestrator};
 
 use super::{super::streaming::handle_streaming_response, handle_non_streaming_response};
 use crate::{
@@ -14,11 +14,13 @@ use crate::{
         context::{
             ComponentRefs, PayloadState, RequestContext, ResponsesComponents, WorkerSelection,
         },
+        mcp::test_support::internal_orchestrator,
         provider::OpenAIProvider,
     },
     tenant::{RouteRequestMeta, TenantKey},
     test_support::{
-        answering, text_of, RefusedAddress, StubWorker, CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
+        answering, keeping_credentials, text_of, RefusedAddress, StubWorker,
+        CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
     },
 };
 
@@ -135,6 +137,60 @@ async fn an_answer_under_an_id_of_another_tenant_leaves_its_record() {
         .expect("a read")
         .expect("the first record");
     assert_eq!(stored.tenant.as_deref(), Some("auth:a"));
+}
+
+#[tokio::test]
+async fn each_responses_path_sends_the_credential_as_the_declared_provider_reads_it() {
+    let headers =
+        HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static("Bearer caller-key"))]);
+    let hosted_search = Some((BuiltinToolType::WebSearchPreview, "search"));
+    let components = Arc::new(ResponsesComponents {
+        mcp_orchestrator: Arc::new(internal_orchestrator(hosted_search).await),
+        mcp_format_registry: Default::default(),
+        response_storage: Arc::new(MemoryResponseStorage::new()),
+        conversation_storage: Arc::new(MemoryConversationStorage::new()),
+        conversation_item_storage: Arc::new(MemoryConversationItemStorage::new()),
+    });
+
+    let mut wrong = Vec::new();
+    for tools in [json!([]), json!([{"type": "web_search_preview"}])] {
+        for stream in [false, true] {
+            let (addr, seen) = keeping_credentials("{}").await;
+            // The address alone reads as another provider's.
+            let worker_url = format!("http://{addr}/anthropic");
+            let request: ResponsesRequest = serde_json::from_value(
+                json!({"model": "m", "input": "hi", "stream": stream, "store": false, "tools": tools}),
+            )
+            .expect("a request");
+            let mut ctx = RequestContext::for_responses(
+                Arc::new(request),
+                Some(headers.clone()),
+                Some("m".to_string()),
+                ComponentRefs::Responses(Arc::clone(&components)),
+            );
+            ctx.state.worker = Some(WorkerSelection {
+                worker: StubWorker::declaring(&worker_url, ProviderType::OpenAI),
+                provider: Arc::new(OpenAIProvider),
+            });
+            ctx.state.payload = Some(PayloadState {
+                json: json!({}),
+                url: format!("{worker_url}/v1/responses"),
+            });
+
+            let response = if stream {
+                handle_streaming_response(ctx).await
+            } else {
+                handle_non_streaming_response(ctx).await
+            };
+            text_of(response).await;
+
+            let sent = seen.lock().expect("the credentials").clone();
+            if sent != ["authorization: Bearer caller-key"] {
+                wrong.push(format!("stream {stream}, tools {tools}: {sent:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The worker nobody listens at is never reached; a forward there would fail with 502.

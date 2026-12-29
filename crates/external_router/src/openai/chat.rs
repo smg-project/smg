@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     error,
-    header_utils::{apply_provider_headers, extract_auth_header},
+    header_utils::{extract_auth_header, ApiProvider},
     known,
     metrics::{
         bool_to_static_str, error_reason_for_refused_selection, error_reason_from_status,
@@ -47,11 +47,12 @@ async fn send_attempt(
     payload: &serde_json::Value,
     headers: Option<&HeaderMap>,
     worker_api_key: Option<&String>,
+    provider: ApiProvider,
     streaming: bool,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let mut req = client.post(url).json(payload);
     let auth_header = extract_auth_header(headers, worker_api_key);
-    req = apply_provider_headers(req, url, auth_header.as_ref());
+    req = provider.apply_headers(req, auth_header.as_ref());
     if streaming {
         req = req.header("Accept", "text/event-stream");
     }
@@ -239,6 +240,7 @@ pub(super) async fn route_chat(
                     &payload,
                     (*headers).as_ref(),
                     (*worker_api_key).as_ref(),
+                    ApiProvider::resolve(worker.default_provider(), &url),
                     is_streaming,
                 )
                 .await;

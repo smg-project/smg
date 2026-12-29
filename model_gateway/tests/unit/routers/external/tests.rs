@@ -140,6 +140,7 @@ fn gateway_and_placed_external_workers_forward_effective_provider_overrides() {
             adapter.provider_for_model("spec-model"),
             Some(&ProviderType::OpenAI)
         );
+        assert_eq!(adapter.default_provider(), Some(&ProviderType::OpenAI));
     }
 
     worker.set_models(vec![]);

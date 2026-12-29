@@ -1,7 +1,7 @@
 use std::{
     fmt,
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -10,6 +10,7 @@ use axum::{
     body::to_bytes,
     http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
     response::Response,
+    Router,
 };
 use openai_protocol::worker::ProviderType;
 use rustls::crypto::ring::default_provider;
@@ -139,11 +140,45 @@ pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) 
     addr
 }
 
+/// An upstream that answers `answer` to every request and keeps the credential headers of each.
+#[cfg_attr(
+    not(feature = "openai"),
+    expect(dead_code, reason = "read by the OpenAI paths' tests alone")
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+pub(crate) async fn keeping_credentials(
+    answer: &'static str,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let keep = Arc::clone(&seen);
+    let app = Router::new().fallback(move |headers: HeaderMap| {
+        for name in ["authorization", "x-api-key", "x-goog-api-key"] {
+            if let Some(value) = headers.get(name) {
+                let value = value.to_str().expect("an ascii credential");
+                keep.lock()
+                    .expect("the credentials")
+                    .push(format!("{name}: {value}"));
+            }
+        }
+        async move { answer }
+    });
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("the stub serves") });
+    (addr, seen)
+}
+
 pub(crate) struct StubWorker {
     url: String,
     redacted: String,
     healthy: bool,
     client: Arc<reqwest::Client>,
+    declared: Option<ProviderType>,
 }
 
 impl StubWorker {
@@ -157,6 +192,21 @@ impl StubWorker {
             redacted: worker::redacted_url(url).into_owned(),
             healthy: true,
             client: Arc::new(client),
+            declared: None,
+        })
+    }
+
+    #[cfg_attr(
+        not(feature = "openai"),
+        expect(dead_code, reason = "read by the OpenAI paths' tests alone")
+    )]
+    pub(crate) fn declaring(url: &str, provider: ProviderType) -> Arc<dyn ExternalWorker> {
+        Arc::new(Self {
+            url: url.to_string(),
+            redacted: worker::redacted_url(url).into_owned(),
+            healthy: true,
+            client: Arc::new(http_client()),
+            declared: Some(provider),
         })
     }
 
@@ -170,6 +220,7 @@ impl StubWorker {
             redacted: worker::redacted_url(url).into_owned(),
             healthy: false,
             client: Arc::new(http_client()),
+            declared: None,
         })
     }
 }
@@ -202,6 +253,10 @@ impl ExternalWorker for StubWorker {
 
     fn is_healthy(&self) -> bool {
         self.healthy
+    }
+
+    fn default_provider(&self) -> Option<&ProviderType> {
+        self.declared.as_ref()
     }
 
     fn provider_for_model(&self, _model_id: &str) -> Option<&ProviderType> {

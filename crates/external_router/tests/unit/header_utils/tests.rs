@@ -354,6 +354,45 @@ fn test_provider_extract_auth_header_prefers_anthropic_key() {
     assert_eq!(auth.unwrap(), "anthropic-key");
 }
 
+#[test]
+fn a_declared_provider_decides_ahead_of_the_url_which_decides_only_without_one() {
+    for (declared, url, expected) in [
+        (
+            Some(ProviderType::OpenAI),
+            "https://proxy/anthropic",
+            ApiProvider::OpenAi,
+        ),
+        (
+            Some(ProviderType::XAI),
+            "https://proxy/anthropic",
+            ApiProvider::Xai,
+        ),
+        (
+            Some(ProviderType::Anthropic),
+            "https://proxy",
+            ApiProvider::Anthropic,
+        ),
+        (
+            Some(ProviderType::Gemini),
+            "https://proxy",
+            ApiProvider::Gemini,
+        ),
+        (
+            Some(ProviderType::Custom("own".to_owned())),
+            "https://proxy/anthropic",
+            ApiProvider::Generic,
+        ),
+        (None, "https://api.anthropic.com", ApiProvider::Anthropic),
+        (None, "https://proxy", ApiProvider::Generic),
+    ] {
+        assert_eq!(
+            ApiProvider::resolve(declared.as_ref(), url),
+            expected,
+            "{declared:?} at {url}"
+        );
+    }
+}
+
 fn tokens_hint_headers(value: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("x-smg-routing-tokens", value.parse().unwrap());

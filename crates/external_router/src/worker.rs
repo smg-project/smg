@@ -18,6 +18,10 @@ pub trait ExternalWorker: Send + Sync + Debug {
     fn api_key(&self) -> Option<&String>;
     fn model_id(&self) -> &str;
     fn is_healthy(&self) -> bool;
+    /// The provider declared for the worker as a whole, if any.
+    fn default_provider(&self) -> Option<&ProviderType> {
+        None
+    }
     /// Spec-only provider for `model_id`; see [`Self::effective_provider_for_model`].
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType>;
     /// Effective provider for `model_id`, honoring runtime model-card overrides.
