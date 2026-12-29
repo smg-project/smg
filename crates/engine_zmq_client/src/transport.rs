@@ -19,6 +19,8 @@ use zeromq::{
     PullSocket, RouterRecvHalf, RouterSendHalf, RouterSocket, SocketEvent, ZmqError, ZmqMessage,
 };
 
+#[cfg(unix)]
+use crate::ipc_path::{self, IpcPath};
 use crate::{
     codec::{decode_msgpack, encode_msgpack},
     error::{Error, Result},
@@ -30,6 +32,10 @@ use crate::{
     },
     startup::{StartupBudget, StartupClock},
 };
+
+/// Off Unix a socket keeps the path zeromq binds for it, so there is none to hold.
+#[cfg(not(unix))]
+type IpcPath = std::convert::Infallible;
 
 /// Single-frame sentinel Python `EngineCoreProc` emits on the output socket when the engine dies.
 pub const ENGINE_CORE_DEAD_SENTINEL: &[u8] = b"ENGINE_CORE_DEAD";
@@ -125,6 +131,9 @@ pub struct ConnectedTransport {
     /// Drives read-side disconnect detection after the registration handshake.
     pub input_recv: RouterRecvHalf,
     pub output_socket: PullSocket,
+    /// The `ipc://` paths of the two sockets, each to drop with its socket.
+    pub(crate) input_path: Option<IpcPath>,
+    pub(crate) output_path: Option<IpcPath>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,8 +252,10 @@ pub async fn connect_handshake(
 
     // 1. Bind shared input/output sockets first so every engine receives the
     //    same data-plane addresses during handshake.
-    let (input_address, mut input_socket, output_address, output_socket) =
-        bind_local_sockets(local_input_address, local_output_address).await?;
+    let input = bind_socket::<RouterSocket>(local_input_address).await?;
+    let output = bind_socket::<PullSocket>(local_output_address).await?;
+    let (input_address, mut input_socket, input_path) = input;
+    let (output_address, output_socket, output_path) = output;
     let input_events = input_socket.monitor();
     info!(%input_address, %output_address, "bound local transport sockets");
 
@@ -262,11 +273,8 @@ pub async fn connect_handshake(
     };
     let payload = Bytes::from(encode_msgpack(&init_message)?);
 
-    let mut handshake_socket = RouterSocket::new();
-    let handshake_bound = handshake_socket.bind(handshake_address).await?;
-    #[cfg(any(test, feature = "test-util"))]
-    notify_bound(&handshake_bound.to_string());
-    drop(handshake_bound);
+    let (_, mut handshake_socket, _handshake_path) =
+        bind_socket::<RouterSocket>(handshake_address).await?;
 
     let mut engines: BTreeMap<EngineId, EngineStartupState> = BTreeMap::new();
     let mut ready_owed = 0_usize;
@@ -378,24 +386,26 @@ pub async fn connect_handshake(
         input_events,
         input_recv,
         output_socket,
+        input_path,
+        output_path,
     })
 }
 
-async fn bind_local_sockets(
-    local_input_address: &str,
-    local_output_address: &str,
-) -> Result<(String, RouterSocket, String, PullSocket)> {
-    let mut input_socket = RouterSocket::new();
-    let input_address = input_socket.bind(local_input_address).await?.to_string();
+/// The address engines dial, the socket bound there and, for `ipc://`, the path to drop with it.
+pub(crate) async fn bind_socket<S: Socket>(address: &str) -> Result<(String, S, Option<IpcPath>)> {
+    let mut socket = S::new();
+    let (bound, path) = match address.strip_prefix("ipc://") {
+        #[cfg(unix)]
+        Some(path) => {
+            let (listener, path) = ipc_path::listen(path.as_ref()).map_err(ZmqError::from)?;
+            socket.bind_listener(listener).await?;
+            (address.to_string(), Some(path))
+        }
+        _ => (socket.bind(address).await?.to_string(), None),
+    };
     #[cfg(any(test, feature = "test-util"))]
-    notify_bound(&input_address);
-
-    let mut output_socket = PullSocket::new();
-    let output_address = output_socket.bind(local_output_address).await?.to_string();
-    #[cfg(any(test, feature = "test-util"))]
-    notify_bound(&output_address);
-
-    Ok((input_address, input_socket, output_address, output_socket))
+    notify_bound(&bound);
+    Ok((bound, socket, path))
 }
 
 fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessage)> {
@@ -653,12 +663,10 @@ mod tests {
     #[tokio::test]
     async fn bind_local_sockets_supports_ipc() {
         let ns = IpcNamespace::new().unwrap();
-        let (input_address, _in, output_address, _out) =
-            bind_local_sockets(&ns.input_endpoint(), &ns.output_endpoint())
-                .await
-                .unwrap();
-        assert!(input_address.starts_with("ipc://"));
-        assert!(output_address.starts_with("ipc://"));
+        let input = bind_socket::<RouterSocket>(&ns.input_endpoint()).await;
+        let output = bind_socket::<PullSocket>(&ns.output_endpoint()).await;
+        assert_eq!(input.unwrap().0, ns.input_endpoint());
+        assert_eq!(output.unwrap().0, ns.output_endpoint());
     }
 
     #[tokio::test]

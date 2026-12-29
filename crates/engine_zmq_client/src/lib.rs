@@ -25,6 +25,8 @@
 pub mod codec;
 pub mod connector;
 mod error;
+#[cfg(unix)]
+mod ipc_path;
 mod load_signal;
 pub mod protocol;
 pub mod startup;

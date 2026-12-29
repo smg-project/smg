@@ -1859,6 +1859,8 @@ impl<P: EngineProtocol> Client<P> {
             mut input_events,
             mut input_recv,
             output_socket,
+            input_path,
+            output_path,
             ..
         } = transport;
 
@@ -1950,6 +1952,7 @@ impl<P: EngineProtocol> Client<P> {
             reason = "background tasks are aborted on client drop"
         )]
         let input_task = tokio::spawn(async move {
+            let _path = input_path;
             tokio::select! {
                 () = run_input_writer::<P>(input_send, input_rx, writer_inner.clone()) => {}
                 () = async {
@@ -2008,7 +2011,10 @@ impl<P: EngineProtocol> Client<P> {
             clippy::disallowed_methods,
             reason = "background tasks are aborted on client drop"
         )]
-        let output_task = tokio::spawn(run_output_loop_stamped::<P>(output_socket, out_tx, layout));
+        let output_task = tokio::spawn(async move {
+            let _path = output_path;
+            run_output_loop_stamped::<P>(output_socket, out_tx, layout).await;
+        });
         #[expect(
             clippy::disallowed_methods,
             reason = "background tasks are aborted on client drop"
