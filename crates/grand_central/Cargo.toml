@@ -89,7 +89,7 @@ smg-service-discovery = { workspace = true, optional = true }
 # builds the crate as it is today, with no server stack.
 axum = { workspace = true, optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
-metrics = { version = "0.24.6", optional = true }
+metrics = { version = "0.25.1", optional = true }
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, optional = true }
 # The protocol's generated messages, service and client (`proto`): the code
 # the build script writes from the contract files names both.
