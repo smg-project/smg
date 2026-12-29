@@ -1495,6 +1495,7 @@ jobs:
               ("model_gateway/src/endpoints/conversations/**",   "agentic vendor"),
               ("model_gateway/src/endpoints/**",                 CORE),
               ("model_gateway/src/middleware/**",                CORE),
+              ("model_gateway/src/observability/selection_tag.rs", CORE_EVERY_ENGINE),
               ("model_gateway/src/observability/**",             CORE),
               ("model_gateway/src/rate_limit/**",                CORE),
               ("model_gateway/src/engine_host/**",               CORE_EVERY_ENGINE),
