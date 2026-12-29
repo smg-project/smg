@@ -5399,13 +5399,15 @@ async fn video_singleflight_coalesces_concurrent_storm_via_hardlinked_shm_with_z
 
     let payload = b"ephemeral-video-tensor-bytes-v1";
     for tp_size in [1, 2] {
+        let wire = payload.len();
+        let tp = tp_size as usize;
         let mut cfg = test_config();
         (cfg.max_active, cfg.execution_capacity, cfg.max_cpu) = (16, 8, 4);
         cfg.capabilities.tp_size = tp_size;
         cfg.item_cache_bytes = Some(0);
-        cfg.max_cpu_work_bytes = Some(128);
+        cfg.max_cpu_work_bytes = Some((1 + 8 * tp) * wire);
         let (shm_dir, calls, mut h, started_rx, release_tx) =
-            start_gated_video(cfg, payload, false, 64).await;
+            start_gated_video(cfg, payload, false, (1 + tp) * wire).await;
 
         let vid = "data:video/mp4;base64,AAAA";
         let leader = h.spawn_video("vid-0", &[vid], &[]);
@@ -5467,8 +5469,8 @@ async fn video_singleflight_coalesces_concurrent_storm_via_hardlinked_shm_with_z
         }
         assert_eq!(
             h.runtime.cpu_budget.used.load(Ordering::Acquire),
-            64,
-            "shared video artifact must charge physical CPU budget once across all 8 requests"
+            (1 + 8 * tp) * wire,
+            "shared video burst must charge one backing SHM plus per-dispatch private copies"
         );
         assert!(h.runtime.video_inflight.lock().unwrap().entries.is_empty());
         assert!(h
@@ -5485,7 +5487,10 @@ async fn video_singleflight_coalesces_concurrent_storm_via_hardlinked_shm_with_z
             payload,
             "unlinking leader link must leave follower hardlinks intact"
         );
-        for (cmd, _) in &cmds {
+        h.reply_released(&cmds[0].0, None).await;
+        h.wait_for(|| h.runtime.cpu_budget.used.load(Ordering::Acquire) == (1 + 7 * tp) * wire)
+            .await;
+        for (cmd, _) in &cmds[1..] {
             h.reply_released(cmd, None).await;
         }
         leader.await.unwrap().expect("video leader must succeed");
@@ -5583,6 +5588,51 @@ async fn video_singleflight_distinguishes_options_order_and_skips_remote_urls() 
         ),
         (3, (0, 0), 0)
     );
+
+    // Cooperative chunked hashing must match sync hashing across >256 KiB payloads and stop on cancel.
+    let big_item = EncoderMediaItem {
+        url: format!("data:video/mp4;base64,{}", "A".repeat(300 * 1024)),
+        detail: Some("high".into()),
+    };
+    let expected =
+        compute_video_flight_key(EncoderModality::Video, std::slice::from_ref(&big_item));
+    let owner_ok = EncodeOwner {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: watch::channel(false).0,
+        result: watch::channel(None).0,
+        running: AtomicBool::new(false),
+        queued_control_bytes: AtomicUsize::new(0),
+    };
+    assert_eq!(
+        h.runtime
+            .compute_video_flight_key_cooperative(
+                EncoderModality::Video,
+                std::slice::from_ref(&big_item),
+                &owner_ok,
+            )
+            .await
+            .unwrap(),
+        expected
+    );
+    let owner_cancel = EncodeOwner {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: watch::channel(true).0,
+        result: watch::channel(None).0,
+        running: AtomicBool::new(false),
+        queued_control_bytes: AtomicUsize::new(0),
+    };
+    assert_eq!(
+        h.runtime
+            .compute_video_flight_key_cooperative(
+                EncoderModality::Video,
+                std::slice::from_ref(&big_item),
+                &owner_cancel,
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Cancelled
+    );
 }
 
 #[tokio::test]
@@ -5639,69 +5689,60 @@ async fn video_singleflight_falls_back_on_leader_error_cancel_and_draining() {
         (3, 0, 0)
     );
 
-    // Leader cancel must re-elect ONE replacement leader so remaining followers coalesce instead
-    // of causing an N-1 decode stampede.
-    cfg.max_cpu_work_bytes = Some(256);
-    let shm_cancel = tempfile::tempdir().unwrap();
-    let calls_cancel = Arc::new(AtomicUsize::new(0));
-    let (started0_tx, started0_rx) = oneshot::channel::<()>();
-    let (started1_tx, started1_rx) = oneshot::channel::<()>();
-    let gates = Arc::new(Mutex::new((Some(started0_tx), Some(started1_tx))));
-    let (release0_tx, release0_rx) = watch::channel(false);
-    let (release1_tx, release1_rx) = watch::channel(false);
-    let proc_cancel: EncoderProcessor = {
-        let (calls, shm_dir) = (calls_cancel.clone(), shm_cancel.path().to_path_buf());
-        Arc::new(move |_, items, memory| {
-            let call = calls.fetch_add(1, Ordering::SeqCst);
-            let (gates, mut r0, mut r1, shm_dir) = (
-                gates.clone(),
-                release0_rx.clone(),
-                release1_rx.clone(),
-                shm_dir.clone(),
-            );
-            Box::pin(async move {
-                memory.reserve(64)?;
-                if call == 0 {
-                    if let Some(tx) = gates.lock().unwrap().0.take() {
-                        let _ = tx.send(());
-                    }
-                    let _ = r0.wait_for(|&go| go).await;
-                } else if call == 1 {
-                    if let Some(tx) = gates.lock().unwrap().1.take() {
-                        let _ = tx.send(());
-                    }
-                    let _ = r1.wait_for(|&go| go).await;
-                }
-                let name = format!("smg-epd-cancel-{call}.bin");
-                let path = shm_dir.join(&name);
-                std::fs::write(&path, b"cancel-ok").unwrap();
-                Ok(EncoderArtifact {
-                    payload: EncoderPayload::Compact {
-                        batches: vec![NativeBatchMeta {
-                            pixel_dtype: "bfloat16".into(),
-                            pixel_shape: vec![4, 1],
-                            pixel_offset: 0,
-                            pixel_nbytes: 9,
-                            grid_thw: vec![[2, 2, 2]; items.len()],
-                            placeholder_lengths: vec![8; items.len()],
-                            second_per_grid_ts: None,
-                            second_per_grid_shape: Vec::new(),
-                            video_timestamps: None,
-                            item_hashes: vec!["h".into(); items.len()],
-                        }],
-                        shm_name: Some(name),
-                        shm_nbytes: 9,
-                        shm_guard: Some(ShmGuard::new(path)),
-                        inline_pixels: None,
-                    },
-                    embedding_tokens: 8,
-                })
-            })
-        })
-    };
-    let mut h_cancel = EncoderHarness::start_ready(cfg.clone(), proc_cancel).await;
+    // Pre-processor leader cancel (queued on execution permit) must re-elect ONE replacement leader
+    // so peers coalesce instead of running duplicate decodes.
+    let mut cfg_pre = test_config();
+    (
+        cfg_pre.max_active,
+        cfg_pre.execution_capacity,
+        cfg_pre.max_cpu,
+    ) = (16, 1, 1);
+    let (shm_pre, calls_pre, mut h_pre, started_pre, release_pre) =
+        start_gated_video(cfg_pre, b"pre-ok", false, 0).await;
+    let blocker = h_pre.spawn_video("vl-block", &["data:video/mp4;base64,BLK"], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_pre)
+        .await
+        .unwrap()
+        .unwrap();
+    let l_pre = h_pre.spawn_video("vl-pre-cancel", &[vid], &[]);
+    h_pre
+        .wait_for(|| h_pre.runtime.video_inflight.lock().unwrap().entries.len() == 2)
+        .await;
+    let f_pre_0 = h_pre.spawn_video("vf-pre-0", &[vid], &[]);
+    let f_pre_1 = h_pre.spawn_video("vf-pre-1", &[vid], &[]);
+    h_pre.wait_for(|| h_pre.runtime.loads() == (1, 3)).await;
+    l_pre.abort();
+    h_pre.wait_for(|| h_pre.runtime.loads() == (1, 2)).await;
+    release_pre.send_replace(true);
+    let mut pre_execs = Vec::with_capacity(3);
+    while pre_execs.len() < 3 {
+        let cmd = h_pre.recv().await;
+        if cmd["operation"] == "execute" {
+            h_pre.reply_released(&cmd, None).await;
+            pre_execs.push(cmd);
+        }
+    }
+    blocker.await.unwrap().unwrap();
+    f_pre_0.await.unwrap().unwrap();
+    f_pre_1.await.unwrap().unwrap();
+    assert_eq!(
+        (
+            calls_pre.load(Ordering::SeqCst),
+            std::fs::read_dir(shm_pre.path()).unwrap().count(),
+        ),
+        (2, 0),
+        "pre-processor cancel must re-elect one replacement leader (1 blocker + 1 coalesced decode)"
+    );
+
+    // Mid-decode leader cancel must still publish the completed artifact directly to waiting
+    // followers without triggering a second decode.
+    let mid_payload = b"mid-cancel-ok";
+    let mid_wire = mid_payload.len();
+    cfg.max_cpu_work_bytes = Some((1 + 4) * mid_wire);
+    let (shm_cancel, calls_cancel, mut h_cancel, started_cancel, release_cancel) =
+        start_gated_video(cfg.clone(), mid_payload, false, 2 * mid_wire).await;
     let l_cancel = h_cancel.spawn_video("vl-cancel", &[vid], &[]);
-    tokio::time::timeout(Duration::from_secs(2), started0_rx)
+    tokio::time::timeout(Duration::from_secs(2), started_cancel)
         .await
         .unwrap()
         .unwrap();
@@ -5712,37 +5753,30 @@ async fn video_singleflight_falls_back_on_leader_error_cancel_and_draining() {
         .wait_for(|| h_cancel.runtime.loads() == (1, 3))
         .await;
     l_cancel.abort();
-    tokio::time::timeout(Duration::from_secs(2), started1_rx)
-        .await
-        .unwrap()
-        .unwrap();
-    h_cancel
-        .wait_for(|| h_cancel.runtime.loads() == (2, 2))
-        .await;
-    tokio::task::yield_now().await;
+    release_cancel.send_replace(true);
+
+    let mut cancel_cmds = Vec::with_capacity(3);
+    let mut saw_forget = false;
+    while cancel_cmds.len() < 3 || !saw_forget {
+        let cmd = h_cancel.recv().await;
+        if cmd["operation"] == "forget" && cmd["rid"] == "vl-cancel" {
+            saw_forget = true;
+        } else if cmd["operation"] == "execute" {
+            let name = cmd["artifact_v2"]["shm_name"].as_str().unwrap();
+            assert!(
+                name.contains("-sf-"),
+                "followers served by mid-decode cancelled leader must receive hardlinked SHM (got {name})"
+            );
+            cancel_cmds.push(cmd);
+        }
+    }
     assert_eq!(
         (
             calls_cancel.load(Ordering::SeqCst),
             h_cancel.runtime.cpu_budget.used.load(Ordering::Acquire),
         ),
-        (2, 128),
-        "exactly one replacement leader must decode while peers coalesce behind it"
-    );
-    release1_tx.send_replace(true);
-    let mut cancel_cmds = Vec::with_capacity(3);
-    for _ in 0..3 {
-        let cmd = h_cancel.recv().await;
-        assert_eq!(cmd["operation"], "execute");
-        let name = cmd["artifact_v2"]["shm_name"].as_str().unwrap();
-        assert!(
-            name.contains("-sf-"),
-            "re-elected leader and coalesced peers must share hardlinked SHM (got {name})"
-        );
-        cancel_cmds.push(cmd);
-    }
-    assert_eq!(
-        h_cancel.runtime.cpu_budget.used.load(Ordering::Acquire),
-        128
+        (1, 4 * mid_wire),
+        "mid-decode cancelled leader must serve all 3 followers in 1 decode (1 backing + 3 private)"
     );
     for cmd in &cancel_cmds {
         h_cancel.reply_released(cmd, None).await;
@@ -5750,14 +5784,6 @@ async fn video_singleflight_falls_back_on_leader_error_cancel_and_draining() {
     for task in followers_cancel {
         task.await.unwrap().unwrap();
     }
-    assert_eq!(h_cancel.runtime.cpu_budget.used.load(Ordering::Acquire), 64);
-
-    release0_tx.send_replace(true);
-    let forget = h_cancel.recv().await;
-    assert_eq!(
-        (&forget["operation"], &forget["rid"]),
-        (&json!("forget"), &json!("vl-cancel"))
-    );
     h_cancel
         .wait_for(|| h_cancel.runtime.loads() == (0, 0))
         .await;
@@ -5767,7 +5793,7 @@ async fn video_singleflight_falls_back_on_leader_error_cancel_and_draining() {
             h_cancel.runtime.cpu_budget.used.load(Ordering::Acquire),
             std::fs::read_dir(shm_cancel.path()).unwrap().count(),
         ),
-        (2, 0, 0)
+        (1, 0, 0)
     );
 
     let (shm_drain, calls_drain, h_drain, started_drain, release_drain) =
@@ -5851,13 +5877,240 @@ async fn video_singleflight_falls_back_on_leader_error_cancel_and_draining() {
 
 #[test]
 fn hard_link_shm_rejects_missing_parent_or_source() {
-    let missing_parent = ShmGuard::new(PathBuf::from("smg-epd-bare.bin"));
+    let missing_parent = ShmGuard::new(PathBuf::new());
     assert!(hard_link_shm(&missing_parent).is_err());
 
     let dir = tempfile::tempdir().unwrap();
     let missing_src = ShmGuard::new(dir.path().join("smg-epd-missing.bin"));
     assert!(hard_link_shm(&missing_src).is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn video_singleflight_budgets_private_native_copies_for_shm_and_inline_transports() {
+    const WIRE: usize = 64;
+    let vid = "data:video/mp4;base64,BUDGET";
+
+    // SHM transport (TP=1): 1 shared backing (64) + 1 private native copy per dispatch (64).
+    // Tight budget 192 fits leader + 1 follower (64 + 64 + 64); 2nd concurrent follower must shed.
+    let mut cfg_shm = test_config();
+    (
+        cfg_shm.max_active,
+        cfg_shm.execution_capacity,
+        cfg_shm.max_cpu,
+    ) = (8, 3, 3);
+    cfg_shm.max_cpu_work_bytes = Some(3 * WIRE);
+    let (shm_dir, calls_shm, mut h_shm, started_shm, release_shm) =
+        start_gated_video(cfg_shm, &[1u8; WIRE], false, 2 * WIRE).await;
+    let t0 = h_shm.spawn_video("b-shm-0", &[vid], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_shm)
+        .await
+        .unwrap()
+        .unwrap();
+    let t1 = h_shm.spawn_video("b-shm-1", &[vid], &[]);
+    let t2 = h_shm.spawn_video("b-shm-2", &[vid], &[]);
+    h_shm.wait_for(|| h_shm.runtime.loads() == (1, 2)).await;
+    release_shm.send_replace(true);
+    let mut shm_execs = Vec::with_capacity(2);
+    let mut shm_forgets = 0usize;
+    while shm_execs.len() < 2 || shm_forgets < 1 {
+        let cmd = h_shm.recv().await;
+        if cmd["operation"] == "execute" {
+            shm_execs.push(cmd);
+        } else if cmd["operation"] == "forget" {
+            shm_forgets += 1;
+        }
+    }
+    assert_eq!(
+        h_shm.runtime.cpu_budget.used.load(Ordering::Acquire),
+        3 * WIRE
+    );
+    for cmd in &shm_execs {
+        h_shm.reply_released(cmd, None).await;
+    }
+    let shm_results = [t0.await.unwrap(), t1.await.unwrap(), t2.await.unwrap()];
+    assert_eq!(shm_results.iter().filter(|r| r.is_ok()).count(), 2);
+    assert_eq!(
+        shm_results
+            .iter()
+            .filter(|r| r
+                .as_ref()
+                .is_err_and(|e| e.code() == tonic::Code::ResourceExhausted))
+            .count(),
+        1
+    );
+    assert_eq!(
+        (
+            calls_shm.load(Ordering::SeqCst),
+            h_shm.runtime.cpu_budget.used.load(Ordering::Acquire),
+            std::fs::read_dir(shm_dir.path()).unwrap().count(),
+        ),
+        (1, 0, 0)
+    );
+
+    // Unconfirmed release on one coalesced consumer must quarantine its private reservation plus
+    // the shared backing reservation, while the confirmed peer still releases its own private share.
+    let (shm_q, _calls_q, mut h_q, started_q, release_q) = {
+        let mut cfg_q = test_config();
+        (cfg_q.max_active, cfg_q.execution_capacity, cfg_q.max_cpu) = (8, 2, 2);
+        cfg_q.max_cpu_work_bytes = Some(4 * WIRE);
+        start_gated_video(cfg_q, &[3u8; WIRE], false, 2 * WIRE).await
+    };
+    let q0 = h_q.spawn_video("q-0", &[vid], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_q)
+        .await
+        .unwrap()
+        .unwrap();
+    let q1 = h_q.spawn_video("q-1", &[vid], &[]);
+    h_q.wait_for(|| h_q.runtime.loads() == (1, 1)).await;
+    release_q.send_replace(true);
+    let q_cmd0 = h_q.recv().await;
+    let q_cmd1 = h_q.recv().await;
+    assert_eq!(
+        h_q.runtime.cpu_budget.used.load(Ordering::Acquire),
+        3 * WIRE
+    );
+    h_q.reply_released(&q_cmd0, None).await;
+    h_q.wait_for(|| h_q.runtime.cpu_budget.used.load(Ordering::Acquire) == 2 * WIRE)
+        .await;
+    h_q.send_reply(json!({
+        "sequence": q_cmd1["sequence"],
+        "result": {"released": false, "error": "unconfirmed"},
+    }))
+    .await;
+    let q_res = [q0.await.unwrap(), q1.await.unwrap()];
+    assert_eq!(q_res.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(q_res.iter().filter(|r| r.is_err()).count(), 1);
+    assert_eq!(
+        (
+            h_q.runtime.cpu_budget.used.load(Ordering::Acquire),
+            std::fs::read_dir(shm_q.path()).unwrap().count(),
+        ),
+        (2 * WIRE, 0)
+    );
+
+    // Inline IPC transport (TP=1): 1 shared Bytes backing (64) + 3 private copies per dispatch
+    // (192). Tight budget 448 fits leader + 1 follower (64 + 192 + 192); 2nd follower must shed.
+    let calls_inline = Arc::new(AtomicUsize::new(0));
+    let (started_in_tx, started_in_rx) = oneshot::channel::<()>();
+    let started_in = Arc::new(Mutex::new(Some(started_in_tx)));
+    let (release_in_tx, release_in_rx) = watch::channel(false);
+    let inline_proc: EncoderProcessor = {
+        let calls = calls_inline.clone();
+        Arc::new(move |_, items, memory| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let (started, mut release) = (started_in.clone(), release_in_rx.clone());
+            Box::pin(async move {
+                memory.reserve(4 * WIRE)?;
+                if call == 0 {
+                    if let Some(tx) = started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release.wait_for(|&go| go).await;
+                }
+                Ok(EncoderArtifact {
+                    payload: EncoderPayload::Compact {
+                        batches: vec![NativeBatchMeta {
+                            pixel_dtype: "bfloat16".into(),
+                            pixel_shape: vec![4, 1],
+                            pixel_offset: 0,
+                            pixel_nbytes: WIRE,
+                            grid_thw: vec![[2, 2, 2]; items.len()],
+                            placeholder_lengths: vec![8; items.len()],
+                            second_per_grid_ts: None,
+                            second_per_grid_shape: Vec::new(),
+                            video_timestamps: None,
+                            item_hashes: vec!["h".into(); items.len()],
+                        }],
+                        shm_name: None,
+                        shm_nbytes: 0,
+                        shm_guard: None,
+                        inline_pixels: Some(Bytes::from_static(&[7u8; WIRE])),
+                    },
+                    embedding_tokens: 8,
+                })
+            })
+        })
+    };
+    let mut cfg_in = test_config();
+    (cfg_in.max_active, cfg_in.execution_capacity, cfg_in.max_cpu) = (8, 3, 3);
+    cfg_in.max_cpu_work_bytes = Some(WIRE + 2 * (3 * WIRE));
+    let mut h_in = EncoderHarness::start_ready(cfg_in, inline_proc).await;
+    let i0 = h_in.spawn_video("b-in-0", &[vid], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_in_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let i1 = h_in.spawn_video("b-in-1", &[vid], &[]);
+    let i2 = h_in.spawn_video("b-in-2", &[vid], &[]);
+    h_in.wait_for(|| h_in.runtime.loads() == (1, 2)).await;
+    release_in_tx.send_replace(true);
+    let mut in_execs = Vec::with_capacity(2);
+    let mut in_forgets = 0usize;
+    while in_execs.len() < 2 || in_forgets < 1 {
+        let cmd = h_in.recv().await;
+        if cmd["operation"] == "execute" {
+            in_execs.push(cmd);
+        } else if cmd["operation"] == "forget" {
+            in_forgets += 1;
+        }
+    }
+    assert_eq!(
+        h_in.runtime.cpu_budget.used.load(Ordering::Acquire),
+        WIRE + 2 * (3 * WIRE)
+    );
+    for cmd in &in_execs {
+        h_in.reply_released(cmd, None).await;
+    }
+    let in_results = [i0.await.unwrap(), i1.await.unwrap(), i2.await.unwrap()];
+    assert_eq!(in_results.iter().filter(|r| r.is_ok()).count(), 2);
+    assert_eq!(
+        in_results
+            .iter()
+            .filter(|r| r
+                .as_ref()
+                .is_err_and(|e| e.code() == tonic::Code::ResourceExhausted))
+            .count(),
+        1
+    );
+    assert_eq!(
+        (
+            calls_inline.load(Ordering::SeqCst),
+            h_in.runtime.cpu_budget.used.load(Ordering::Acquire),
+        ),
+        (1, 0)
+    );
+
+    // Followers that receive Shared release their queued_control_bytes immediately before taking
+    // an execution slot so queued inline videos do not occupy control memory while awaiting dispatch.
+    let mut cfg_ctl = test_config();
+    (
+        cfg_ctl.max_active,
+        cfg_ctl.execution_capacity,
+        cfg_ctl.max_cpu,
+    ) = (8, 1, 1);
+    let (_shm_ctl, _calls_ctl, mut h_ctl, started_ctl, release_ctl) =
+        start_gated_video(cfg_ctl, &[2u8; WIRE], false, 2 * WIRE).await;
+    let c0 = h_ctl.spawn_video("ctl-0", &[vid], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_ctl)
+        .await
+        .unwrap()
+        .unwrap();
+    let c1 = h_ctl.spawn_video("ctl-1", &[vid], &[]);
+    h_ctl.wait_for(|| h_ctl.runtime.loads() == (1, 1)).await;
+    assert!(h_ctl.runtime.owners.lock().unwrap().queued_control_bytes > 0);
+    release_ctl.send_replace(true);
+    let cmd_c0 = h_ctl.recv().await;
+    // Leader is still in IPC holding the sole execution permit; follower c1 has already released
+    // its queued control bytes upon receiving Shared.
+    h_ctl
+        .wait_for(|| h_ctl.runtime.owners.lock().unwrap().queued_control_bytes == 0)
+        .await;
+    h_ctl.reply_released(&cmd_c0, None).await;
+    let cmd_c1 = h_ctl.recv().await;
+    h_ctl.reply_released(&cmd_c1, None).await;
+    c0.await.unwrap().unwrap();
+    c1.await.unwrap().unwrap();
 }
 
 #[tokio::test]
