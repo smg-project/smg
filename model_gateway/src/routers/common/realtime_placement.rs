@@ -47,6 +47,7 @@ use tokio::{
     },
     time::Instant as TokioInstant,
 };
+use tracing::warn;
 
 use crate::{
     middleware::TenantRequestMeta,
@@ -56,8 +57,9 @@ use crate::{
             overload,
             place_request::extend_tried_urls,
             placement::{
-                self, ByHost, MissVerdict, PlacementFailure, PlacementInputs, RefusalSite,
-                SingleMiss,
+                self, ByHost, ClientError, DecisionUnavailable, GivenUp, MissVerdict,
+                PlacementFailure, PlacementInputs, RefusalSite, SingleMiss, MAX_DECIDE_FRAME_BYTES,
+                MAX_TRIED_ENGINES,
             },
             retry::mark_non_retryable,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
@@ -75,11 +77,29 @@ pub const DEFAULT_REALTIME_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default cap on concurrent setup waiters queued inside one gateway instance.
 pub const DEFAULT_MAX_WAITING_SETUPS: usize = 256;
 
+/// Upper bound on each individual remote Grand Central ask within a native setup budget.
+const NATIVE_CONTROLLER_ASK_WAIT: Duration = Duration::from_millis(500);
+
+/// Default pause between retries after a transient controller `Busy`, `Late`, or `NoCredit` reply.
+const TRANSIENT_CONTROLLER_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Minimum protocol version supporting `Demands` on `DecideRequest`.
+const MIN_DEMANDS_PROTOCOL: u32 = 2;
+
+/// Minimum protocol version supporting `HelloPage` lease restoration on reconnect.
+const LEASE_RESTORE_PROTOCOL: u32 = 3;
+
 /// Fallback horizon when `Instant::now() + setup_timeout` overflows.
 const FAR_FUTURE_TIMEOUT: Duration = Duration::from_secs(86_400 * 365 * 30);
 
-/// Maximum consecutive retries when each rejected pick adds newly excluded listeners or URLs.
+/// Maximum consecutive retries when a controller pick has no locally eligible target or expired.
+const MAX_GIVEN_UP_RETRIES: usize = 1;
+
+/// Maximum consecutive retries when each rejected remote pick adds newly excluded listeners or URLs.
 const MAX_EXCLUDED_TARGET_RETRIES: usize = 4;
+
+/// Fixed non-header overhead reserved when checking exclusion lists against `MAX_DECIDE_FRAME_BYTES`.
+const REMOTE_FRAME_ENVELOPE_RESERVE: usize = 512;
 
 const REALTIME_CAPACITY_EXHAUSTED_CODE: &str = "realtime_capacity_exhausted";
 const REALTIME_CONTROLLER_UNAVAILABLE_CODE: &str = "realtime_controller_unavailable";
@@ -1776,10 +1796,12 @@ struct LocalExclusions {
     ungated_listeners: Vec<String>,
     checked_state: Option<(usize, u64, u64, bool)>,
     checked_listener_count: usize,
+    preferred_reps: HashMap<String, WorkerId>,
     engine_gen: Option<Weak<RoutingSnapshot>>,
     engine_native_only: bool,
     engine_listener_count: usize,
     cached_engine_ids: Vec<WorkerId>,
+    cached_engine_index: HashMap<String, usize>,
     rank_gen: Option<Weak<RoutingSnapshot>>,
     rank_listener_count: usize,
     cached_rank_ids: Vec<WorkerId>,
@@ -1830,7 +1852,6 @@ impl LocalExclusions {
         }
     }
 
-    #[cfg(test)]
     fn insert_url(&mut self, url: String) -> bool {
         if self.url_set.insert(url.clone()) {
             self.urls.push(url);
@@ -1838,6 +1859,18 @@ impl LocalExclusions {
         } else {
             false
         }
+    }
+
+    fn update_engine_representative(&mut self, base: &str, id: WorkerId) -> bool {
+        let Some(&idx) = self.cached_engine_index.get(base) else {
+            return false;
+        };
+        if self.cached_engine_ids[idx] == id {
+            return false;
+        }
+        self.cached_engine_ids[idx] = id;
+        self.preferred_reps.insert(base.to_owned(), id);
+        true
     }
 
     fn ensure_engine_ids(
@@ -1857,6 +1890,7 @@ impl LocalExclusions {
             self.engine_native_only = native_only;
             self.engine_listener_count = 0;
             self.cached_engine_ids.clear();
+            self.cached_engine_index.clear();
         }
         if self.engine_listener_count < self.listeners.len() {
             for base in &self.listeners[self.engine_listener_count..] {
@@ -1864,13 +1898,17 @@ impl LocalExclusions {
                     view.listener_representative(base)
                         .map(|w| worker_id(w.as_ref()))
                 } else {
-                    routing
-                        .ranks_at(pool, base)
-                        .first()
-                        .map(|w| worker_id(w.as_ref()))
+                    let ranks = routing.ranks_at(pool, base);
+                    self.preferred_reps
+                        .get(base)
+                        .copied()
+                        .filter(|wanted| ranks.iter().any(|w| worker_id(w.as_ref()) == *wanted))
+                        .or_else(|| ranks.first().map(|w| worker_id(w.as_ref())))
                 };
                 if let Some(id) = rep {
+                    let idx = self.cached_engine_ids.len();
                     self.cached_engine_ids.push(id);
+                    self.cached_engine_index.insert(base.clone(), idx);
                 }
             }
             self.engine_listener_count = self.listeners.len();
@@ -1941,9 +1979,11 @@ impl LocalExclusions {
         self.ungated_listeners.clear();
         self.checked_state = None;
         self.checked_listener_count = 0;
+        self.preferred_reps.clear();
         self.engine_gen = None;
         self.engine_listener_count = 0;
         self.cached_engine_ids.clear();
+        self.cached_engine_index.clear();
         self.rank_gen = None;
         self.rank_listener_count = 0;
         self.cached_rank_ids.clear();
@@ -1991,6 +2031,9 @@ pub struct GatewayRealtimePlacer {
     tracker: Arc<RealtimeAdmissionTracker>,
     _generation_observer: Arc<dyn GenerationObserver<ModelWorkerSnapshot>>,
     rr_cursor: AtomicUsize,
+    warned_protocol_v2: AtomicBool,
+    #[cfg(test)]
+    omit_native_demand: AtomicBool,
 }
 
 impl GatewayRealtimePlacer {
@@ -2005,7 +2048,15 @@ impl GatewayRealtimePlacer {
             tracker,
             _generation_observer,
             rr_cursor: AtomicUsize::new(0),
+            warned_protocol_v2: AtomicBool::new(false),
+            #[cfg(test)]
+            omit_native_demand: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_omit_native_demand(&self, omit: bool) {
+        self.omit_native_demand.store(omit, Ordering::Relaxed);
     }
 
     /// Override the maximum number of concurrent setup waiters queued inside this gateway.
@@ -2037,6 +2088,41 @@ impl GatewayRealtimePlacer {
     #[must_use]
     pub fn totals(&self) -> RealtimeWorkerSlotCounts {
         self.tracker.totals()
+    }
+
+    /// Shared HTTP relay selector preserving lazy caller lookup and legacy classic hold semantics.
+    pub(crate) async fn select_http_worker<'m>(
+        &self,
+        model_id: &str,
+        headers: Option<&HeaderMap>,
+        caller: impl Fn() -> Option<&'m TenantRequestMeta> + Send + Sync,
+    ) -> Result<Arc<dyn ExternalWorker>, Response> {
+        let mut hold = placement::RequestHold::default();
+        loop {
+            let placed = self
+                .place_http_once(model_id, headers, &caller, &hold, None)
+                .await
+                .ok()
+                .flatten();
+            let Some(turn) = placement::turn(hold, &self.policy_registry) else {
+                if let Some(placed) = placed {
+                    return placed.map(|p| GatewayWorker::placed(&p, headers));
+                }
+                break;
+            };
+            drop(placed);
+            hold = turn.await?;
+        }
+        WorkerSelector::new(&self.worker_registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id,
+                worker_type: Some(WorkerType::Regular),
+                connection_mode: Some(ConnectionMode::Http),
+                require_realtime_capable: true,
+                ..Default::default()
+            })
+            .await
+            .map(GatewayWorker::handle)
     }
 
     async fn place_http_once<'m>(
@@ -2201,6 +2287,7 @@ impl GatewayRealtimePlacer {
         let mut registry_events: Option<broadcast::Receiver<WorkerEvent>> = None;
         let mut local = LocalExclusions::default();
         let mut hold = placement::RequestHold::default();
+        let mut given_up_attempts: usize = 0;
         let mut excluded_retry_attempts: usize = 0;
         let mut full_listener_exclusions: usize = 0;
         let mut initial_listeners: Option<usize> = None;
@@ -2253,6 +2340,12 @@ impl GatewayRealtimePlacer {
                             excluded_retry_attempts += 1;
                             local.clear();
                             Some(NativeStep::Continue)
+                        } else if self.policy_registry.has_controller() {
+                            return Err(RealtimePlacementError::ControllerUnavailable {
+                                model: request.model.to_owned(),
+                                reason: "controller_returned_ineligible_targets",
+                                retry_after_secs: 1,
+                            });
                         } else {
                             Some(NativeStep::WaitForSlot)
                         }
@@ -2266,11 +2359,18 @@ impl GatewayRealtimePlacer {
             let step = if let Some(step) = precheck {
                 step
             } else if self.policy_registry.has_controller() {
-                return Err(RealtimePlacementError::ControllerUnavailable {
-                    model: request.model.to_owned(),
-                    reason: "controller_realtime_not_wired",
-                    retry_after_secs: 1,
-                });
+                self.place_native_remote(
+                    request,
+                    &snapshot,
+                    model_id,
+                    filter,
+                    &mut local,
+                    deadline,
+                    &mut hold,
+                    &mut wait_permit,
+                    &mut asked_again,
+                )
+                .await?
             } else if let Some(engine) = self.policy_registry.engine() {
                 self.place_native_embedded(
                     engine,
@@ -2306,10 +2406,29 @@ impl GatewayRealtimePlacer {
                         full_listener_exclusions += 1;
                     } else if excluded_retry_attempts < MAX_EXCLUDED_TARGET_RETRIES {
                         excluded_retry_attempts += 1;
+                    } else if self.policy_registry.has_controller() {
+                        return Err(RealtimePlacementError::ControllerUnavailable {
+                            model: request.model.to_owned(),
+                            reason: "controller_returned_ineligible_targets",
+                            retry_after_secs: 1,
+                        });
                     } else {
                         should_wait = true;
                     }
                     recheck_cold = true;
+                }
+                NativeStep::RetryAfter(delay) => {
+                    self.wait_for_retry(request.model, deadline, &mut wait_permit, delay)
+                        .await?;
+                }
+                NativeStep::PastDeadline => {
+                    if given_up_attempts < MAX_GIVEN_UP_RETRIES && deadline.is_some() {
+                        given_up_attempts += 1;
+                    } else {
+                        return Err(RealtimePlacementError::LeaseExpired {
+                            model: request.model.to_owned(),
+                        });
+                    }
                 }
                 NativeStep::ClassicEmpty(stats) => match self.outcome_from_stats(
                     request.model,
@@ -2330,7 +2449,62 @@ impl GatewayRealtimePlacer {
                     }
                     PoolAction::WaitForSlot => should_wait = true,
                 },
-                NativeStep::CheckMiss(miss) => {
+                NativeStep::NoTargetHeld {
+                    full_targets,
+                    ineligible_urls,
+                } => {
+                    let mut added_full_count = 0usize;
+                    let mut added_ineligible = false;
+                    for (base, rep_id) in full_targets {
+                        if local.insert_listener(base.clone())
+                            || local.update_engine_representative(&base, rep_id)
+                        {
+                            added_full_count += 1;
+                        }
+                    }
+                    for url in ineligible_urls {
+                        added_ineligible |= local.insert_url(url);
+                    }
+                    let (fresh_model, fresh) = self.resolve_native_snapshot(request.model);
+                    match self.classify_native_pool_outcome(
+                        request.model,
+                        &fresh,
+                        fresh_model.as_ref(),
+                        filter,
+                        request.exclude_workers,
+                        &mut local,
+                        false,
+                    )? {
+                        action @ (PoolAction::Proceed | PoolAction::ClearAndContinue) => {
+                            let clearing = matches!(action, PoolAction::ClearAndContinue);
+                            if added_full_count > 0
+                                && !clearing
+                                && full_listener_exclusions < max_full_exclusions
+                            {
+                                full_listener_exclusions =
+                                    full_listener_exclusions.saturating_add(added_full_count);
+                            } else if (added_ineligible || clearing)
+                                && excluded_retry_attempts < MAX_EXCLUDED_TARGET_RETRIES
+                            {
+                                excluded_retry_attempts += 1;
+                            } else if given_up_attempts < MAX_GIVEN_UP_RETRIES && deadline.is_some()
+                            {
+                                given_up_attempts += 1;
+                            } else {
+                                return Err(RealtimePlacementError::ControllerUnavailable {
+                                    model: request.model.to_owned(),
+                                    reason: "controller_returned_ineligible_targets",
+                                    retry_after_secs: 1,
+                                });
+                            }
+                            if clearing {
+                                local.clear();
+                            }
+                        }
+                        PoolAction::WaitForSlot => should_wait = true,
+                    }
+                }
+                NativeStep::CheckMiss(miss, is_endpoint_exhaustion) => {
                     let verdict = self.classify_native_miss(model_id, miss);
                     if matches!(verdict, MissVerdict::AllOverloaded(_)) {
                         if local.listeners.is_empty() {
@@ -2358,9 +2532,21 @@ impl GatewayRealtimePlacer {
                             }
                         }
                     } else {
+                        // Restrict folded "controller" and `ShedUnder` rechecks to genuine
+                        // endpoint exhaustion so `PolicyDeclined` returns terminal 503.
+                        let is_shed_under =
+                            matches!(verdict, MissVerdict::Other(PlacementFailure::ShedUnder(_)));
+                        let remote_try_exhausted = is_endpoint_exhaustion
+                            && !local.listeners.is_empty()
+                            && matches!(
+                                verdict,
+                                MissVerdict::Other(PlacementFailure::ShedUnder("controller"))
+                            );
                         let (err, check_pool) =
                             map_native_verdict(request.model, model_id, verdict);
-                        if check_pool {
+                        if (check_pool && (!is_shed_under || is_endpoint_exhaustion))
+                            || remote_try_exhausted
+                        {
                             match self.classify_native_pool_outcome(
                                 request.model,
                                 &snapshot,
@@ -2417,6 +2603,7 @@ impl GatewayRealtimePlacer {
                     .await?;
                 drop(wait_snapshot);
                 excluded_retry_attempts = 0;
+                given_up_attempts = 0;
                 match outcome {
                     WaitOutcome::Subscribed => {
                         local.checked_state = None;
@@ -3334,6 +3521,32 @@ impl GatewayRealtimePlacer {
         Ok(())
     }
 
+    async fn wait_for_retry(
+        &self,
+        model: &str,
+        deadline: Option<TokioInstant>,
+        wait_permit: &mut Option<OwnedSemaphorePermit>,
+        delay: Duration,
+    ) -> Result<(), RealtimePlacementError> {
+        let Some(deadline) = deadline else {
+            return Err(RealtimePlacementError::ControllerUnavailable {
+                model: model.to_owned(),
+                reason: "controller_transient_unavailable",
+                retry_after_secs: 1,
+            });
+        };
+        let remaining = deadline.saturating_duration_since(TokioInstant::now());
+        if remaining.is_zero() {
+            return Err(RealtimePlacementError::SetupTimeout {
+                model: model.to_owned(),
+                retry_after_secs: 1,
+            });
+        }
+        self.ensure_wait_permit(model, wait_permit)?;
+        tokio::time::sleep(delay.min(remaining)).await;
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "parks a setup on per-model slot signal and registry broadcast until deadline"
@@ -3669,7 +3882,322 @@ impl GatewayRealtimePlacer {
         }
         match selected {
             Ok(placed) => self.finalize_native_placed(placed, model_id, filter, None),
-            Err(miss) => Ok(NativeStep::CheckMiss(miss)),
+            Err(miss) => Ok(NativeStep::CheckMiss(miss, true)),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates remote Grand Central ask, fail-closed checks, and bounded hold state"
+    )]
+    async fn place_native_remote(
+        &self,
+        request: &RealtimePlacementRequest<'_>,
+        snapshot: &ModelWorkerSnapshot,
+        model_id: &str,
+        filter: RealtimeRouteFilter,
+        local: &mut LocalExclusions,
+        deadline: Option<TokioInstant>,
+        hold: &mut placement::RequestHold,
+        wait_permit: &mut Option<OwnedSemaphorePermit>,
+        asked_again: &mut bool,
+    ) -> Result<NativeStep, RealtimePlacementError> {
+        let Some(under) = self.policy_registry.controller() else {
+            return Err(RealtimePlacementError::ControllerUnavailable {
+                model: request.model.to_owned(),
+                reason: "controller_keeper_stopped",
+                retry_after_secs: 1,
+            });
+        };
+        let Some(engine) = self.policy_registry.engine() else {
+            return Err(RealtimePlacementError::ControllerUnavailable {
+                model: request.model.to_owned(),
+                reason: "controller_engine_missing",
+                retry_after_secs: 1,
+            });
+        };
+        let has_ticket = hold.stated().is_some();
+        if !under.link.stands() && !has_ticket {
+            return Err(RealtimePlacementError::ControllerUnavailable {
+                model: request.model.to_owned(),
+                reason: "controller_session_closed",
+                retry_after_secs: 1,
+            });
+        }
+        let welcome = under.link.welcome();
+        let protocol = welcome.protocol;
+        if under.link.stands() && protocol < MIN_DEMANDS_PROTOCOL {
+            return Err(RealtimePlacementError::ControllerUnavailable {
+                model: request.model.to_owned(),
+                reason: "controller_protocol_too_old",
+                retry_after_secs: 1,
+            });
+        }
+        if under.link.stands()
+            && protocol < LEASE_RESTORE_PROTOCOL
+            && !self.warned_protocol_v2.swap(true, Ordering::Relaxed)
+        {
+            warn!(
+                protocol,
+                "Grand Central controller speaks protocol {protocol}; native realtime lease \
+                 restoration across reconnect requires protocol {LEASE_RESTORE_PROTOCOL}"
+            );
+        }
+
+        let configured_wait = self.policy_registry.controller_answer_wait();
+        let remaining = match deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(TokioInstant::now());
+                if left.is_zero() {
+                    return Err(RealtimePlacementError::SetupTimeout {
+                        model: request.model.to_owned(),
+                        retry_after_secs: 1,
+                    });
+                }
+                Some(left)
+            }
+            None => None,
+        };
+        let ask_wait = compute_native_ask_wait(configured_wait, remaining);
+
+        #[cfg(test)]
+        let omit_demand = self.omit_native_demand.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let omit_demand = false;
+        let pool = RoutingPool::GrpcPipelineRegular;
+        let compact_engines =
+            !omit_demand && (!under.link.stands() || welcome.supports_tried_engines);
+        let routing_arc = snapshot.routing_arc();
+        local.ensure_exact_ids(routing_arc, pool, request.exclude_workers);
+        if compact_engines {
+            local.ensure_engine_ids(routing_arc, pool, None);
+        } else {
+            local.ensure_rank_ids(routing_arc, pool);
+        }
+        let local = &*local;
+        let mut legacy_tried: Vec<WorkerId> = Vec::new();
+        let (tried_ids, tried_engines): (&[WorkerId], &[WorkerId]) = if compact_engines {
+            (&local.cached_exact_ids, &local.cached_engine_ids)
+        } else if local.cached_exact_ids.is_empty() {
+            (&local.cached_rank_ids, &[])
+        } else if local.cached_rank_ids.is_empty() {
+            (&local.cached_exact_ids, &[])
+        } else {
+            let mut seen: HashSet<WorkerId> = HashSet::new();
+            for &id in local
+                .cached_rank_ids
+                .iter()
+                .chain(local.cached_exact_ids.iter())
+            {
+                push_unique_id(&mut legacy_tried, &mut seen, id);
+            }
+            (&legacy_tried, &[])
+        };
+        let exclusion_bytes = tried_ids
+            .len()
+            .saturating_add(tried_engines.len())
+            .saturating_mul(8);
+        let min_frame = exclusion_bytes
+            .saturating_add(REMOTE_FRAME_ENVELOPE_RESERVE)
+            .saturating_add(model_id.len());
+        if tried_engines.len() > MAX_TRIED_ENGINES || min_frame > MAX_DECIDE_FRAME_BYTES {
+            return Err(RealtimePlacementError::ControllerUnavailable {
+                model: request.model.to_owned(),
+                reason: "controller_exclusion_frame_limit",
+                retry_after_secs: 1,
+            });
+        }
+
+        let skipped: SyncMutex<SkippedTargets> = SyncMutex::new((Vec::new(), Vec::new()));
+        let caller_set: Option<HashSet<&str>> = (request.exclude_workers.len() > 8)
+            .then(|| request.exclude_workers.iter().map(String::as_str).collect());
+        // Runs only over the controller's bounded (`MAX_TARGETS`) returned targets inside `holds`.
+        let candidate_filter = |worker: &dyn Worker| {
+            if is_excluded(worker, request.exclude_workers, caller_set.as_ref(), local) {
+                let base = worker.base_url();
+                if local.listener_set.contains(base) {
+                    let mut guard = skipped.lock();
+                    if !guard.0.iter().any(|(b, _)| b == base) {
+                        guard.0.push((base.to_owned(), worker_id(worker)));
+                    }
+                }
+                return false;
+            }
+            let Some((caps, _)) = resolve_native_realtime_eligibility(worker, model_id, filter)
+            else {
+                let mut guard = skipped.lock();
+                let url = worker.url();
+                if !guard.1.iter().any(|u| u == url) {
+                    guard.1.push(url.to_owned());
+                }
+                return false;
+            };
+            if !self.tracker.has_room(worker, caps.max_sessions) {
+                let mut guard = skipped.lock();
+                let base = worker.base_url();
+                if !guard.0.iter().any(|(b, _)| b == base) {
+                    guard.0.push((base.to_owned(), worker_id(worker)));
+                }
+                return false;
+            }
+            true
+        };
+        let inputs = PlacementInputs {
+            headers: request.headers,
+            rid: request.request_id,
+            candidate_filter: Some(&candidate_filter),
+            tried_ids,
+            tried_engines,
+            hold: Some(hold),
+            asked_again: *asked_again || !request.exclude_workers.is_empty(),
+            ..PlacementInputs::default()
+        };
+        let callers = self.policy_registry.callers();
+        let stated = || callers.states(placement::Stated::nothing(), request.caller);
+        let own = placement::OwnPlacer(Some(engine));
+        let placement::Decider::Controller(asking) = own.decider(&self.policy_registry) else {
+            return Err(RealtimePlacementError::ControllerUnavailable {
+                model: request.model.to_owned(),
+                reason: "controller_keeper_stopped",
+                retry_after_secs: 1,
+            });
+        };
+        let asking = asking.with_wait(ask_wait);
+        let ask = if omit_demand {
+            asking.ask_of(model_id, snapshot, pool, None, &inputs, stated())
+        } else {
+            asking.ask_native_realtime_of(model_id, snapshot, pool, &inputs, stated())
+        };
+        let asked = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, ask).await.map_err(|_| {
+                RealtimePlacementError::SetupTimeout {
+                    model: request.model.to_owned(),
+                    retry_after_secs: 1,
+                }
+            })?,
+            None => ask.await,
+        };
+
+        if let Some(by_host) = asked.by_host() {
+            let reason = by_host_reason(
+                by_host,
+                asked.unavailable(),
+                under.link.welcome().supports_tried_engines,
+            );
+            let retry_delay = match asked.unavailable() {
+                Some(DecisionUnavailable::Busy(busy)) if busy.retry_after_micros > 0 => {
+                    Duration::from_micros(u64::from(busy.retry_after_micros))
+                }
+                _ => TRANSIENT_CONTROLLER_RETRY_DELAY,
+            };
+            if (has_ticket
+                && matches!(
+                    by_host,
+                    ByHost::NoSession | ByHost::Busy | ByHost::Late | ByHost::NoCredit
+                ))
+                || (asked.has_kept() && deadline.is_some())
+            {
+                match asking.placer().hold_asked(
+                    &self.worker_registry,
+                    model_id,
+                    pool,
+                    &inputs,
+                    stated,
+                    asked,
+                ) {
+                    Some(Ok(true)) if hold.waits() => {
+                        let current = std::mem::take(hold);
+                        *hold = self
+                            .wait_for_turn(request.model, deadline, wait_permit, current)
+                            .await?;
+                        return Ok(NativeStep::Continue);
+                    }
+                    Some(Err((miss, is_endpoint_exhaustion))) => {
+                        return Ok(NativeStep::CheckMiss(miss, is_endpoint_exhaustion));
+                    }
+                    _ => {}
+                }
+                return Err(RealtimePlacementError::ControllerUnavailable {
+                    model: request.model.to_owned(),
+                    reason,
+                    retry_after_secs: 1,
+                });
+            }
+            drop(asked);
+            return match by_host {
+                ByHost::Busy | ByHost::Late | ByHost::NoCredit | ByHost::InFlight
+                    if deadline.is_some() =>
+                {
+                    Ok(NativeStep::RetryAfter(retry_delay))
+                }
+                _ => Err(RealtimePlacementError::ControllerUnavailable {
+                    model: request.model.to_owned(),
+                    reason,
+                    retry_after_secs: 1,
+                }),
+            };
+        }
+
+        let answered_session = asked.session();
+        let outcome = asking
+            .placer()
+            .select_single_uncounted_saying(
+                &self.worker_registry,
+                &self.policy_registry,
+                model_id,
+                pool,
+                inputs,
+                stated,
+                asked,
+            )
+            .ok_or_else(|| RealtimePlacementError::ControllerUnavailable {
+                model: request.model.to_owned(),
+                reason: "controller_engine_missing",
+                retry_after_secs: 1,
+            })?;
+
+        let selected = match outcome {
+            Ok(selected) => selected,
+            Err(why) => {
+                *hold = placement::RequestHold::default();
+                *asked_again = true;
+                return match why {
+                    GivenUp::PastDeadline => Ok(NativeStep::PastDeadline),
+                    GivenUp::NoTargetHeld => {
+                        let (full_targets, ineligible_urls) = skipped.into_inner();
+                        Ok(NativeStep::NoTargetHeld {
+                            full_targets,
+                            ineligible_urls,
+                        })
+                    }
+                    _ => Err(RealtimePlacementError::ControllerUnavailable {
+                        model: request.model.to_owned(),
+                        reason: "controller_pick_given_up",
+                        retry_after_secs: 1,
+                    }),
+                };
+            }
+        };
+
+        if hold.waits() {
+            drop(selected);
+            let current = std::mem::take(hold);
+            *hold = self
+                .wait_for_turn(request.model, deadline, wait_permit, current)
+                .await?;
+            return Ok(NativeStep::Continue);
+        }
+
+        match selected {
+            Ok(placed) => self.finalize_native_placed(
+                placed,
+                model_id,
+                filter,
+                Some((under, answered_session)),
+            ),
+            Err((miss, is_endpoint_exhaustion)) => {
+                Ok(NativeStep::CheckMiss(miss, is_endpoint_exhaustion))
+            }
         }
     }
 
@@ -3858,11 +4386,19 @@ impl RealtimePlacer for GatewayRealtimePlacer {
     }
 }
 
+type SkippedTargets = (Vec<(String, WorkerId)>, Vec<String>);
+
 enum NativeStep {
     Placed(Box<RealtimePlacement>),
     RetryExcludingListener(String),
+    RetryAfter(Duration),
+    PastDeadline,
     ClassicEmpty(NativePoolStats),
-    CheckMiss(SingleMiss),
+    NoTargetHeld {
+        full_targets: Vec<(String, WorkerId)>,
+        ineligible_urls: Vec<String>,
+    },
+    CheckMiss(SingleMiss, bool),
     WaitForSlot,
     Continue,
 }
@@ -3899,6 +4435,19 @@ fn setup_deadline(setup_timeout: Duration) -> Option<TokioInstant> {
         now.checked_add(setup_timeout)
             .unwrap_or_else(|| now + FAR_FUTURE_TIMEOUT)
     })
+}
+
+fn compute_native_ask_wait(configured: Duration, remaining: Option<Duration>) -> Duration {
+    match remaining {
+        Some(remaining) if remaining.is_zero() => Duration::ZERO,
+        Some(remaining) => remaining
+            .min(configured)
+            .min(NATIVE_CONTROLLER_ASK_WAIT)
+            .max(Duration::from_nanos(1)),
+        None => configured
+            .min(NATIVE_CONTROLLER_ASK_WAIT)
+            .max(Duration::from_millis(1)),
+    }
 }
 
 impl NativePoolStats {
@@ -4078,6 +4627,43 @@ fn is_excluded(
         }
 }
 
+fn by_host_reason(
+    by_host: ByHost,
+    unavailable: Option<&DecisionUnavailable>,
+    supports_tried_engines: bool,
+) -> &'static str {
+    if matches!(
+        unavailable,
+        Some(DecisionUnavailable::Unsent(ClientError::TooLarge(_)))
+    ) {
+        return "controller_exclusion_frame_limit";
+    }
+    if matches!(
+        unavailable,
+        Some(DecisionUnavailable::Unsent(ClientError::OutOfRange(
+            "tried_engines"
+        )))
+    ) {
+        return if supports_tried_engines {
+            "controller_exclusion_frame_limit"
+        } else {
+            "controller_exclusion_unsupported"
+        };
+    }
+    match by_host {
+        ByHost::NoSession => "controller_session_closed",
+        ByHost::Late => "controller_answer_late",
+        ByHost::Busy => "controller_busy",
+        ByHost::NoCredit => "controller_no_credit",
+        ByHost::InFlight => "controller_request_in_flight",
+        ByHost::Unsent => "controller_protocol_unsupported",
+        ByHost::NotAsked => "controller_ask_skipped",
+        ByHost::PastDeadline => "controller_lease_expired",
+        ByHost::NoTargetHeld => "controller_returned_ineligible_targets",
+        _ => "controller_unavailable",
+    }
+}
+
 fn map_turn_refusal(model: &str, response: Response) -> RealtimePlacementError {
     let retry_after_secs = response_retry_after_secs(&response).unwrap_or(1);
     match error::extract_error_code_from_response(&response) {
@@ -4114,3 +4700,7 @@ fn is_relevant_registry_event(
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/realtime_placement/tests.rs"]
 mod tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "../../../tests/unit/routers/common/realtime_placement/remote.rs"]
+mod remote;
