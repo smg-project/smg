@@ -550,12 +550,20 @@ mod tests {
             held.is_some() && !for_strict_tools && !any_retry,
             "that policy's own grammar"
         );
-        let lfm = |tools| {
-            let asked = json!({"model": "LiquidAI/LFM2.5-1.2B-Instruct", "tools": tools});
+        let by_model = |model: &str, tools| {
+            let asked = json!({"model": model, "tools": tools});
             constrained(Some("xgrammar-0.2.7"), asked)
         };
-        assert!(lfm(json!([tool("a", true)])).is_some());
-        assert_eq!(lfm(tools.clone()), None, "`b` would be held");
+        let coder = "Qwen/Qwen3-Coder-30B-A3B-Instruct";
+        assert!(by_model(coder, json!([tool("a", true)])).is_some());
+        assert_eq!(by_model(coder, tools.clone()), None, "`b` would be held");
+        for model in ["LiquidAI/LFM2.5-1.2B-Instruct", "google/gemma-4-E4B-it"] {
+            assert_eq!(
+                by_model(model, json!([tool("a", true)])),
+                None,
+                "{model}'s tag refuses values the schema allows"
+            );
+        }
         let llama = json!({"model": "meta-llama/Llama-3.1-8B-Instruct", "tools": tools});
         assert_eq!(
             constrained(Some("xgrammar-0.2.7"), llama),
@@ -585,7 +593,7 @@ mod tests {
         assert_eq!(
             constrained(Some("xgrammar-0.2.7"), json!({"tools": [loose]})),
             None,
-            "a keyword xgrammar does not hold leaves the tool free"
+            "a schema SMG knows xgrammar does not hold leaves the tool free"
         );
         let both = json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": [tool("a", true), loose]});
         let (_, tag) = constrained(Some("xgrammar-0.2.7"), both).expect("the other tool's");

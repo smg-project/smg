@@ -846,8 +846,8 @@ pub(crate) fn auto_constraint(
 /// The tag of the calls `format` lets a model make under `auto`, one at most when `one_call`, in
 /// the `vocabulary` the worker's grammar compiler takes. `None` when the table has no tag for them,
 /// the worker's grammar backend no spelling of it ([`Unspelled`]), or, with `only_strict`, the tag
-/// would hold more than the strict tools' calls: the answer ([`Format::leaves_the_answer_free`]) or
-/// another tool's arguments ([`Format::frees_arguments`]).
+/// would hold more than the strict tools' schemas: the answer ([`Format::leaves_the_answer_free`]),
+/// a valid value ([`Format::takes_every_value`]) or a free tool ([`Format::frees_arguments`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the tools, where the prompt and the engine leave the model, the \
@@ -864,8 +864,12 @@ pub(super) fn auto_tag(
     vocabulary: TagVocabulary,
     one_call: bool,
 ) -> Option<ToolConstraint> {
-    let strict = |tool: &Tool| tool.function.strict == Some(true);
-    if only_strict && !format.frees_arguments() && !tools.iter().all(strict) {
+    let fits = if tools.iter().all(|tool| tool.function.strict == Some(true)) {
+        format.takes_every_value()
+    } else {
+        format.frees_arguments()
+    };
+    if only_strict && !fits {
         return None;
     }
     let options = Options {
@@ -1193,9 +1197,9 @@ impl AutoTag {
         )
     }
 
-    /// Whether `tool` is strict and its schema has no keyword SMG knows xgrammar does not hold; one
-    /// that has goes free. A schema xgrammar cannot compile for another reason fails in the engine,
-    /// as in a forced call.
+    /// Whether `tool` is strict and [`xgrammar_refusal_in_text`] finds nothing in its schema; a tool
+    /// where it does goes free. A schema xgrammar cannot compile for another reason fails in the
+    /// engine, as in a forced call.
     fn holds(&self, tool: &Tool) -> bool {
         if tool.function.strict != Some(true) {
             return false;

@@ -744,14 +744,24 @@ impl Format {
         }
     }
 
+    /// Whether the tag takes every value a tool's schema allows, save a string with `<parameter` in a
+    /// `<function=` call. A Python call's value of no single type ends at its first `)`, and Gemma's
+    /// untyped values hold no array or object.
+    pub fn takes_every_value(&self) -> bool {
+        !matches!(
+            self.call_syntax(),
+            Some(CallSyntax::Pythonic(_) | CallSyntax::Gemma(_))
+        )
+    }
+
     /// Whether the tag of a tool without `properties` takes any arguments the model can write: a
-    /// Python call ends at its first `)`, a `<function=` call's value holds no `<parameter`, Gemma's
-    /// values are no array or object, and a shaped call may take one parameter alone.
+    /// `<function=` call's value holds no `<parameter`, and a shaped call may take one parameter
+    /// alone.
     pub fn frees_arguments(&self) -> bool {
         match self.call_syntax() {
-            Some(CallSyntax::Tagged(..) | CallSyntax::Pythonic(_) | CallSyntax::Gemma(_)) => false,
+            Some(CallSyntax::Tagged(..)) => false,
             Some(CallSyntax::Shaped(shape)) => !matches!(shape.arguments, Arguments::Params { .. }),
-            _ => true,
+            _ => self.takes_every_value(),
         }
     }
 
@@ -2510,19 +2520,24 @@ mod tests {
             );
         }
         assert_eq!(
-            names(&|format| !format.frees_arguments()),
+            names(&|format| !format.takes_every_value()),
             [
-                "qwen3_tagged",
-                "qwen3_tagged_direct",
-                "seed_oss",
                 "olmo3",
                 "lfm2.5",
                 "lfm2.5_quoted",
                 "lfm2.5_single_quoted",
                 "gemma4",
                 "function_gemma",
-                "muse_spark",
                 "llama4",
+            ]
+        );
+        assert_eq!(
+            names(&|format| format.takes_every_value() && !format.frees_arguments()),
+            [
+                "qwen3_tagged",
+                "qwen3_tagged_direct",
+                "seed_oss",
+                "muse_spark",
                 "zaya",
                 "step5",
                 "beam",
