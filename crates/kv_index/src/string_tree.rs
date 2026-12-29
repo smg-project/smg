@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     hash::{BuildHasherDefault, Hasher},
     sync::{
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -147,6 +147,7 @@ type TestHook = Box<dyn FnOnce()>;
 #[cfg(test)]
 thread_local! {
     static SPLIT_WALK_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHILD_TENANT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PATH_LOOKUP_RETRY_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static MERGE_AFTER_CLONE_HOOK: std::cell::RefCell<Option<TestHook>> =
@@ -1353,14 +1354,25 @@ impl Tree {
         // Children first, so one visit settles a node, one that no tenant stands on included.
         for node in nodes.iter().skip(1).rev() {
             let stamps = &node.tenant_last_access_time;
-            let idle: Vec<_> = stamps
+            let mut idle: HashSet<_, FxBuildHasher> = stamps
                 .iter()
                 .filter(|entry| *entry.value() < cutoff)
                 .map(|entry| TenantKey::clone(entry.key()))
                 .collect();
+            // An insert stamps only its last node, so most tenants of a shared prefix are idle here.
+            for child in &node.children {
+                if idle.is_empty() {
+                    break;
+                }
+                for entry in &child.value().tenant_last_access_time {
+                    idle.remove(entry.key());
+                }
+            }
             for tenant in idle {
                 let evict = EvictGuard::lock(&node.leaf_state);
                 let has_longer = node.children.iter().any(|child| {
+                    #[cfg(test)]
+                    CHILD_TENANT_CHECKS.with(|n| n.set(n.get() + 1));
                     let tenants = &child.value().tenant_last_access_time;
                     tenants.contains_key(&tenant)
                 });

@@ -59,7 +59,7 @@ impl PolicyFactory {
                     overlap_decay: *overlap_decay,
                     selection_temperature: *selection_temperature,
                     cache_index: *cache_index,
-                    cache_ttl_secs: cache_ttl_secs.unwrap_or(cache_index.default_ttl_secs()),
+                    cache_ttl_secs: *cache_ttl_secs,
                     cache_boundaries: cache_boundaries.clone(),
                     selection_policy: selection_policy.clone(),
                     selection_accounting_ttl_ms: *selection_accounting_ttl_ms,

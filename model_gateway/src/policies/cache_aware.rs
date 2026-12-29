@@ -466,7 +466,7 @@ impl CacheAwarePolicy {
         let eviction_task = if config.cache_index == CacheIndexKind::Hash {
             (config.eviction_interval_secs > 0).then(|| {
                 let placement_clone = Arc::clone(&placement_index);
-                let ttl = Duration::from_secs(config.cache_ttl_secs);
+                let ttl = config.cache_ttl();
                 PeriodicTask::spawn(config.eviction_interval_secs, "PlacementSweep", move || {
                     Self::sweep_placement_index(&placement_clone, ttl, Instant::now());
                 })
@@ -474,7 +474,7 @@ impl CacheAwarePolicy {
         } else if config.eviction_interval_secs > 0 {
             let trees_clone = Arc::clone(&trees);
             let max_tree_size = config.max_tree_size;
-            let ttl = Duration::from_secs(config.cache_ttl_secs);
+            let ttl = config.cache_ttl();
 
             Some(PeriodicTask::spawn(
                 config.eviction_interval_secs,
@@ -3110,7 +3110,7 @@ impl CacheAwarePolicy {
         key: (usize, u64),
         now: Instant,
     ) -> Vec<usize> {
-        let ttl = Duration::from_secs(self.config.cache_ttl_secs);
+        let ttl = self.config.cache_ttl();
         self.placement_index
             .live_holders(model_id, key, now, ttl, |holders| {
                 holders
@@ -3132,7 +3132,7 @@ impl CacheAwarePolicy {
         worker_url: &str,
         now: Instant,
     ) {
-        let ttl = Duration::from_secs(self.config.cache_ttl_secs);
+        let ttl = self.config.cache_ttl();
         self.placement_index.record(
             model_id, namespace, tokens, boundaries, worker_url, now, ttl,
         );

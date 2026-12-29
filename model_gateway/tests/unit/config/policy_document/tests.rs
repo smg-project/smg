@@ -131,8 +131,7 @@ fn built_by_name(name: &str) -> PolicyConfig {
                 overlap_decay,
                 selection_temperature,
                 cache_index,
-                cache_ttl_secs: (cache_ttl_secs != cache_index.default_ttl_secs())
-                    .then_some(cache_ttl_secs),
+                cache_ttl_secs,
                 cache_boundaries,
                 selection_policy,
                 selection_accounting_ttl_ms,

@@ -773,10 +773,31 @@ impl Default for IndexSpec {
 impl IndexSpec {
     /// [`Self::ttl_s`], or its kind's default.
     pub fn ttl_seconds(&self) -> u32 {
-        self.ttl_s.unwrap_or(match self.kind {
-            IndexKind::Tree => 24 * 60 * 60,
-            IndexKind::Hash => 180,
-        })
+        self.ttl_s
+            .unwrap_or_else(|| self.kind.default_ttl_seconds())
+    }
+}
+
+impl IndexKind {
+    /// The [`IndexSpec::ttl_s`] of an entry that states none.
+    pub fn default_ttl_seconds(self) -> u32 {
+        match self {
+            Self::Tree => 24 * 60 * 60,
+            Self::Hash => 180,
+        }
+    }
+}
+
+impl PolicySpec {
+    /// A supplied document may state the lifetime that the settings leave to the default.
+    pub(in crate::document) fn match_index_ttl_defaults(&mut self, given: &Self) {
+        for (model, entry) in &mut self.index {
+            if let Some(stated) = given.index.get(model) {
+                if entry.ttl_seconds() == stated.ttl_seconds() {
+                    entry.ttl_s = stated.ttl_s;
+                }
+            }
+        }
     }
 }
 

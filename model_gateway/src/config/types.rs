@@ -8,7 +8,7 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 pub use smg_data_connector::{
     HistoryBackend, MemoryConfig, OracleConfig, PostgresConfig, RedisConfig, SchemaConfig,
 };
-use smg_grand_central::document::PolicySpec;
+use smg_grand_central::document::{IndexKind, PolicySpec};
 use smg_service_discovery::Roles;
 pub use smg_service_discovery::{
     deserialize_discovery, ConsulDiscoveryConfig, DiscoveryConfig, FileDiscoveryConfig,
@@ -1533,10 +1533,11 @@ pub enum CacheIndexKind {
 impl CacheIndexKind {
     /// The `cache_ttl_secs` of a policy that states none.
     pub fn default_ttl_secs(self) -> u64 {
-        match self {
-            Self::Tree => 24 * 60 * 60,
-            Self::Hash => 180,
-        }
+        let kind = match self {
+            Self::Tree => IndexKind::Tree,
+            Self::Hash => IndexKind::Hash,
+        };
+        u64::from(kind.default_ttl_seconds())
     }
 }
 

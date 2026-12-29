@@ -81,13 +81,13 @@ fn test_match_and_insert_with_populates_matched_tenants() {
 #[test]
 fn test_matched_tenants_across_cardinalities() {
     let tree = Tree::new();
-    let mut expected: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut expected: HashSet<String> = HashSet::new();
     for count in 1..=(MATCHED_TENANTS_CAP + 4) {
         let name = format!("card-str-{count}");
         tree.insert_text("shared prefix node", &name);
         expected.insert(name);
         let res = tree.match_prefix_with_counts("shared prefix node");
-        let got: std::collections::HashSet<String> = res
+        let got: HashSet<String> = res
             .matched_tenants
             .iter()
             .map(ToString::to_string)
@@ -8159,4 +8159,26 @@ fn an_idle_eviction_detaches_a_node_that_no_tenant_stands_on() {
     tree.evict_idle(0);
 
     assert!(tree.root.children.is_empty());
+}
+
+#[test]
+fn an_idle_eviction_rules_out_the_tenants_of_a_shared_prefix_in_one_pass() {
+    const TENANTS: usize = 64;
+    let tree = Tree::new();
+    let insert_all = || {
+        for i in 0..TENANTS {
+            let own = char::from_u32(0x4e00 + i as u32).unwrap();
+            tree.insert_text(&format!("system prompt{own}"), &format!("w{i}"));
+        }
+    };
+    insert_all();
+    let cutoff = Tree::next_stamp();
+    insert_all();
+    let size = tree.total_char_size();
+    CHILD_TENANT_CHECKS.with(|n| n.set(0));
+
+    tree.evict_idle(cutoff);
+
+    assert_eq!(tree.total_char_size(), size);
+    assert_eq!(CHILD_TENANT_CHECKS.with(Cell::get), 0);
 }

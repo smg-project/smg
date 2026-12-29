@@ -627,6 +627,7 @@ impl RoutingSettings {
         said.generation = given.generation;
         said.match_saved_ring_defaults(&given);
         said.match_overload_defaults(&given);
+        said.match_index_ttl_defaults(&given);
         if said == given {
             return Ok(given);
         }

@@ -129,7 +129,7 @@ fn test_cache_aware_with_balanced_load() {
 fn a_prompt_no_request_repeats_leaves_the_trees_after_the_ttl() {
     let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
         eviction_interval_secs: 1,
-        cache_ttl_secs: 1,
+        cache_ttl_secs: Some(1),
         ..Default::default()
     });
     let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
@@ -4129,7 +4129,6 @@ fn hash_config(boundaries: &[usize]) -> CacheAwareConfig {
     CacheAwareConfig {
         eviction_interval_secs: 0,
         cache_index: CacheIndexKind::Hash,
-        cache_ttl_secs: CacheIndexKind::Hash.default_ttl_secs(),
         cache_boundaries: boundaries.to_vec(),
         ..Default::default()
     }
@@ -4402,7 +4401,7 @@ fn hash_mode_ttl_expires_holders_on_read() {
 #[test]
 fn hash_mode_expired_holder_falls_back_to_expected_wait() {
     let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
-        cache_ttl_secs: 1,
+        cache_ttl_secs: Some(1),
         ..hash_config(&[16])
     });
     let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);

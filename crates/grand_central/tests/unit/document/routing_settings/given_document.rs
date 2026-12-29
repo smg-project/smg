@@ -101,6 +101,32 @@ fn a_side_policy_that_says_something_else_is_refused_with_both_values() {
 }
 
 #[test]
+fn a_document_may_state_the_default_lifetime_that_the_flags_leave_out() {
+    for (kind, default) in [(IndexKind::Tree, 86_400), (IndexKind::Hash, 180)] {
+        let mut policy = cache_aware(0.5, 32, 1.1, 120, 1_000_000);
+        if let PolicySettings::CacheAware {
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut policy
+        {
+            *cache_index = kind;
+            *cache_boundaries = vec![512];
+        }
+        let mut settings = config(policy);
+        let said = settings.policy_document().expect("the flags' document");
+        let mut agrees = |ttl_s| {
+            let mut stated = said.clone();
+            stated.index.get_mut("*").expect("an index entry").ttl_s = Some(ttl_s);
+            settings.policy_spec = Some(stated.clone());
+            settings.policy_document_in_force(&defaults()) == Ok(stated)
+        };
+        assert!(agrees(default), "{kind:?}");
+        assert!(!agrees(default + 1), "{kind:?}");
+    }
+}
+
+#[test]
 fn a_part_one_side_lacks_reads_nothing() {
     let document = edited(preset("round_robin"), |form| {
         form["bindings"][0]["compare"] = json!("round_robin");

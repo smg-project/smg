@@ -10730,3 +10730,26 @@ fn an_idle_eviction_copies_no_tokens_of_an_edge_whose_halves_both_stay() {
 
     assert_eq!(TOKEN_SPAN_COPIED_TOKENS.with(Cell::get), 0);
 }
+
+#[test]
+fn an_idle_eviction_rules_out_the_tenants_of_a_shared_prefix_in_one_pass() {
+    const TENANTS: u32 = 64;
+    let tree = TokenTree::new();
+    for i in 0..TENANTS {
+        let branch = [make_tokens(1, 1), make_tokens(1000 * (i + 1), 1)].concat();
+        tree.insert_tokens(&branch, &format!("w{i}"));
+    }
+    let cutoff = TokenTree::next_stamp();
+    // As matches leave it that stamp another tenant on the prefix.
+    let shared = Arc::clone(tree.root.children.iter().next().unwrap().value());
+    for branch in &shared.children {
+        branch.value().touch_any_tenant(next_timestamp(), false);
+    }
+    let size = tree.total_token_size();
+    CHILD_TENANT_CHECKS.with(|n| n.set(0));
+
+    tree.evict_idle(cutoff);
+
+    assert_eq!(tree.total_token_size(), size);
+    assert_eq!(CHILD_TENANT_CHECKS.with(Cell::get), 0);
+}
