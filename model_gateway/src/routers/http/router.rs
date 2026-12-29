@@ -3413,7 +3413,8 @@ impl Router {
         };
         let paid = paid_admission.into_inner();
         let of_model = !waited && matches!(selected, Err(Some(SelectionRefusal::OfModel(_))));
-        if of_model || self.model_ambiguous(&self.worker_registry.global_generation()) {
+        let (fleet, held_back) = self.worker_registry.fleet_and_held_back_body_edit();
+        if of_model || held_back || self.model_ambiguous(&fleet) {
             let reason = if of_model {
                 REASON_NO_AVAILABLE_WORKER
             } else {
@@ -4216,7 +4217,10 @@ pub(super) mod usage_frame;
 mod tests {
     use std::{
         net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+            mpsc as thread_mpsc,
+        },
     };
 
     use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
@@ -6532,11 +6536,15 @@ mod tests {
         assert_eq!(kept(), Some(plain));
     }
 
+    /// The reads of a worker's models to let by, then the ends of the pause.
+    type ModelsPause = (usize, thread_mpsc::Sender<()>, thread_mpsc::Receiver<()>);
+
     #[derive(Debug)]
-    struct Wrapper {
+    pub(super) struct Wrapper {
         inner: BasicWorker,
         mutates: AtomicBool,
         asked: AtomicUsize,
+        models_pause: parking_lot::Mutex<Option<ModelsPause>>,
     }
 
     impl Wrapper {
@@ -6545,6 +6553,15 @@ mod tests {
                 inner: plain_worker(url),
                 mutates: AtomicBool::new(false),
                 asked: AtomicUsize::new(0),
+                models_pause: parking_lot::Mutex::new(None),
+            }
+        }
+
+        pub(super) fn pausing(inner: BasicWorker, pause: ModelsPause) -> Self {
+            Self {
+                inner,
+                models_pause: parking_lot::Mutex::new(Some(pause)),
+                ..Self::around("http://unused:1")
             }
         }
     }
@@ -6601,6 +6618,19 @@ mod tests {
         }
         fn metadata(&self) -> &WorkerMetadata {
             self.inner.metadata()
+        }
+        fn any_model(&self, pick: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+            let mut pause = self.models_pause.lock();
+            let due = pause.take_if(|(left, ..)| *left == 0);
+            if let Some((left, ..)) = pause.as_mut() {
+                *left -= 1;
+            }
+            drop(pause);
+            if let Some((_, reached, resume)) = due {
+                reached.send(()).expect("the test waits for the pause");
+                let _ = resume.recv_timeout(Duration::from_secs(10));
+            }
+            self.inner.any_model(pick)
         }
         fn circuit_breaker_state(&self) -> CircuitState {
             self.inner.circuit_breaker_state()
