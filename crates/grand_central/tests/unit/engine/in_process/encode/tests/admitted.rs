@@ -695,9 +695,59 @@ fn the_next_request_behind_the_last_encoder_warns_once_and_shows_no_worker() {
     }
 }
 
-/// A whole pass of the admission reads each worker it holds, those of another model too.
+/// A request of the pair alone asks no list of the encoders, so theirs is new to its load limits.
 #[test]
-fn an_empty_list_of_the_encoders_joins_once_and_has_no_worker_read() {
+fn an_empty_list_that_goes_ahead_of_the_upkeep_leaves_the_encoders_no_row() {
+    let mut host = beside_one_encoder(false);
+    host.lists[2] = PublishedList::new(Arc::from([]));
+    let asks = host.asks_as_a_pair((&[], &[1, 1]));
+    let own = host.engine.loaded();
+    let (pair, _) = own
+        .decide_without_lease(&asks, Instant::now())
+        .expect("a decision");
+    assert!(pair.pick().is_some(), "{pair:?}");
+    assert!(asks_with_an_item(&host).pick().is_none(), "no encoder");
+    assert_eq!(counted_of_model_a(&host), [2, 0], "the list stands");
+
+    host.lists[2] = PublishedList::new(Arc::from([]));
+    let said = logged(|| {
+        assert_eq!(counted_of_model_a(&host), [2], "no list is asked");
+        host.engine.sweep(Instant::now());
+    });
+    assert_eq!(said, "");
+    assert_eq!(counted_of_model_a(&host), [2]);
+}
+
+#[test]
+fn the_encoder_that_left_counts_no_more_once_an_empty_list_joins() {
+    let mut host = beside_one_encoder(false);
+    assert!(asks_with_an_item(&host).pick().is_some());
+    host.lists[2] = PublishedList::new(Arc::from([]));
+    let said = logged(|| assert!(asks_with_an_item(&host).pick().is_none(), "no encoder"));
+    assert_eq!(counted_of_model_a(&host), [2, 0], "ahead of the upkeep");
+    assert_eq!(said.matches(NO_ENCODER).count(), 1, "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+}
+
+#[test]
+fn a_report_of_the_encoder_that_left_adds_no_second_warning() {
+    let mut host = beside_one_encoder(false);
+    let encoder = Arc::clone(host.worker(2, 0));
+    assert!(asks_with_an_item(&host).pick().is_some());
+    host.lists[2] = PublishedList::new(Arc::from([]));
+    let said = logged(|| {
+        assert!(asks_with_an_item(&host).pick().is_none(), "no encoder");
+        encoder.set_status(WorkerStatus::NotReady);
+        publish_reports(&host.engine, &queues(1).into_iter().collect());
+        host.engine.sweep(Instant::now());
+    });
+    assert_eq!(said.matches(NO_ENCODER).count(), 1, "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+}
+
+/// A new list runs one pass, which reads each worker of the admission, those of another model too.
+#[test]
+fn an_empty_list_of_the_encoders_joins_once_at_the_cost_of_any_new_list() {
     let mut host = beside_one_encoder(false);
     let reads = Arc::new(AtomicUsize::new(0));
     let others = [0, 1, 2].map(|list| {
@@ -710,41 +760,28 @@ fn an_empty_list_of_the_encoders_joins_once_and_has_no_worker_read() {
     assert!(decided_for(&host, "model-b", &keys).pick().is_some());
     let _others = std::mem::replace(&mut host.lists, own);
     assert!(asks_with_an_item(&host).pick().is_some());
-    assert_eq!(counted_of_model_a(&host), [2, 1]);
 
+    let encoder = Arc::clone(host.lists[2].workers());
     let joins = Arc::new(AtomicUsize::new(0));
-    let ask = |host: &Host| {
-        let joins = Arc::clone(&joins);
-        on_between_pools(move |pool| {
-            assert_eq!(pool, LoadLimits::ENCODERS);
-            joins.fetch_add(1, Ordering::Relaxed);
-        });
-        assert!(asks_with_an_item(host).pick().is_none(), "no encoder");
-        on_between_pools(|_| {});
+    let mut costs = |workers| {
+        host.lists[2] = PublishedList::new(workers);
+        [(); 3].map(|()| {
+            let joined = Arc::clone(&joins);
+            on_between_pools(move |pool| {
+                assert_eq!(pool, LoadLimits::ENCODERS);
+                joined.fetch_add(1, Ordering::Relaxed);
+            });
+            let _ = asks_with_an_item(&host);
+            on_between_pools(|_| {});
+            [&joins, &reads].map(|count| count.swap(0, Ordering::Relaxed))
+        })
     };
-    reads.store(0, Ordering::Relaxed);
-    let said = logged(|| {
-        for lists in 1..=2 {
-            host.lists[2] = PublishedList::new(Arc::from([]));
-            for _ in 0..3 {
-                ask(&host);
-                let seen = [&reads, &joins].map(|count| count.load(Ordering::Relaxed));
-                assert_eq!(seen, [0, lists], "worker reads, and joins of {lists} lists");
-            }
-        }
-    });
-    assert_eq!(said, "", "the encoder that left counts until the upkeep");
-    assert_eq!(counted_of_model_a(&host), [2, 1]);
-
-    let said = logged(|| host.engine.sweep(Instant::now()));
-    assert_eq!(said.matches(NO_ENCODER).count(), 1, "{said}");
-    assert_eq!(said.lines().count(), 1, "{said}");
-    assert_eq!(counted_of_model_a(&host), [2, 0]);
-    let said = logged(|| {
-        ask(&host);
-        host.engine.sweep(Instant::now());
-    });
-    assert_eq!(said, "", "it is said once");
+    costs(Arc::clone(&encoder));
+    let with_an_encoder = costs(encoder);
+    assert!(with_an_encoder[0][1] > 0, "{with_an_encoder:?}");
+    assert_eq!(with_an_encoder[0][0], 1, "{with_an_encoder:?}");
+    assert_eq!(with_an_encoder[1..], [[0, 0]; 2], "a later request");
+    assert_eq!(costs(Arc::from([])), with_an_encoder, "joins and reads");
 }
 
 fn prefills_asked(host: &Host) -> bool {

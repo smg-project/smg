@@ -3587,15 +3587,11 @@ impl Admitted {
             return (false, 0);
         };
         let mut joined = 0_u8;
-        // With no ticket to wake, an empty list of the encoders changes what its own room says and
-        // no more: the members of the list before it leave at the next upkeep.
-        let mut room_alone = !load_limits.scheduled();
         for &(pool, list) in pools.iter().flatten() {
             if !should_join(pool) {
                 continue;
             }
-            room_alone &= pool == LoadLimits::ENCODERS && list.0.is_empty();
-            kept.latch_all |= !room_alone;
+            kept.latch_all = true;
             let step = || {
                 self.join_pool(
                     &mut kept,
@@ -3618,11 +3614,7 @@ impl Admitted {
                 }
             }
         }
-        let woke = if joined != 0 && room_alone {
-            self.latched(&mut kept.known[known_idx..=known_idx], defer.sink());
-            commit(LoadLimits::ENCODERS);
-            false
-        } else if joined != 0 {
+        let woke = if joined != 0 {
             let update = Update::Join(loads, &mut restate_panic);
             let woke = self.restated(
                 &mut kept,
