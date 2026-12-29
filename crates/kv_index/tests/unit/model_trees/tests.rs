@@ -200,5 +200,98 @@ fn a_ttl_of_the_longest_value_ages_nothing_and_notes_no_pass() {
     for secs in 0..3 {
         trees.evict_idle(ttl, start + Duration::from_secs(secs));
     }
-    assert!(trees.passes.lock().is_empty());
+    assert!(trees.stamp_clock().passes.is_empty());
+}
+
+#[test]
+fn an_entry_from_a_peer_goes_when_its_idle_time_there_and_here_reaches_the_ttl() {
+    let ttl = Duration::from_secs(600);
+    let tokens = [1, 2, 3, 4];
+    // What the peer used last 400 s ago, as a gateway that started 100 s ago takes it.
+    let trees = ModelTrees::new(2);
+    let (string, token) = (trees.string_tree_or_new("a"), trees.token_tree_or_new("a"));
+    let sizes = || (string.total_char_size(), token.total_token_size());
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    for secs in [30, 60, 90] {
+        trees.evict_idle(ttl, at(secs));
+    }
+    let clock = trees.stamp_clock();
+    let stamp = |kind| Some(clock.stamp(kind, 400, at(100)));
+    string.insert_text_with_hash_unless_named("prompt", "w1", 1, stamp(StampKind::String));
+    token.insert_tokens_with_hash_unless_named(&tokens, "w1", 1, stamp(StampKind::Token));
+
+    trees.evict_idle(ttl, at(290));
+    assert_eq!(sizes(), (6 + NODE_WEIGHT, 4));
+    trees.evict_idle(ttl, at(301));
+    assert_eq!(sizes(), (0, 0));
+
+    // A repair makes no entry older than its last use here.
+    string.insert_text("prompt", "w1");
+    token.insert_tokens(&tokens, "w1");
+    string.insert_text_with_hash_unless_named("prompt", "w1", 1, stamp(StampKind::String));
+    token.insert_tokens_with_hash_unless_named(&tokens, "w1", 1, stamp(StampKind::Token));
+    trees.evict_idle(ttl, at(800));
+    assert_eq!(sizes(), (6 + NODE_WEIGHT, 4));
+
+    // Nor does it renew an entry that the peer used no later.
+    let clock = trees.stamp_clock();
+    let stamp = |kind| Some(clock.stamp(kind, 700, at(800)));
+    string.insert_text_with_hash_unless_named("prompt", "w1", 1, stamp(StampKind::String));
+    token.insert_tokens_with_hash_unless_named(&tokens, "w1", 1, stamp(StampKind::Token));
+    trees.evict_idle(ttl, at(1_400));
+    assert_eq!(sizes(), (0, 0));
+}
+
+#[test]
+fn a_quiet_time_before_a_repair_does_not_age_its_entries() {
+    let trees = ModelTrees::new(2);
+    let (string, token) = (trees.string_tree_or_new("a"), trees.token_tree_or_new("a"));
+    let sizes = || (string.total_char_size(), token.total_token_size());
+    let start = Instant::now();
+    let pass = |secs| trees.evict_idle(Duration::from_secs(600), start + Duration::from_secs(secs));
+    for n in 1..=20 {
+        pass(n * 100);
+    }
+    let clock = trees.stamp_clock();
+    let stamp = |kind| Some(clock.stamp(kind, 150, start + Duration::from_secs(2_050)));
+    string.insert_text_with_hash_unless_named("prompt", "w1", 1, stamp(StampKind::String));
+    token.insert_tokens_with_hash_unless_named(&[1, 2], "w1", 1, stamp(StampKind::Token));
+
+    pass(2_400);
+    assert_eq!(sizes(), (6 + NODE_WEIGHT, 2));
+    let (clock, now) = (trees.stamp_clock(), start + Duration::from_secs(2_400));
+    for kind in [StampKind::String, StampKind::Token] {
+        let oldest = clock.stamp(kind, 600, now);
+        assert_eq!(clock.idle_secs(kind, oldest, now), 601, "{kind:?}");
+    }
+    pass(2_500);
+    assert_eq!(sizes(), (0, 0));
+}
+
+#[test]
+fn an_idle_time_handed_from_gateway_to_gateway_never_shrinks_and_grows_by_an_interval_at_most() {
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    let ttl = Duration::from_secs(86_400);
+    let gateways = [0, 50, 200].map(|offset| {
+        let trees = ModelTrees::new(2);
+        for pass in (offset + 120..=900).step_by(120) {
+            trees.evict_idle(ttl, at(pass));
+        }
+        let mut clock = trees.stamp_clock();
+        clock.started = at(offset);
+        clock
+    });
+    for kind in [StampKind::String, StampKind::Token] {
+        for first in [0, 1, 119, 120, 500, 5_000, 90_000, u32::MAX] {
+            let mut idle = first;
+            for clock in gateways.iter().cycle().take(9) {
+                let next = clock.idle_secs(kind, clock.stamp(kind, idle, at(900)), at(900));
+                assert!(next >= idle, "{kind:?}: {idle} s became {next} s");
+                assert!(next - idle <= 122, "{kind:?}: {idle} s became {next} s");
+                idle = next;
+            }
+        }
+    }
 }

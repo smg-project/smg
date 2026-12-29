@@ -374,7 +374,10 @@ async fn a_zmq_encode_frame_the_adapter_refuses_counts_nothing() {
     };
     let count = single.workers.take_count();
     let sent = send_tokenspeed_encode_frame(&encoder, &rendezvous, Default::default(), count);
-    let refused = sent.await.expect_err("the adapter refuses the frame");
+    let refused = sent
+        .await
+        .expect_err("the adapter refuses the frame")
+        .to_string();
     assert!(refused.contains("encode request to"), "{refused}");
     assert_eq!(counted(&single.stage), 0);
     single.keeper.stop().await;
