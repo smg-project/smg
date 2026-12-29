@@ -9,7 +9,7 @@ use smg_worker::kv_events::{apply::convert_kv_block, batch_facts};
 
 use super::*;
 use crate::{
-    policies::kv_index::event_monitor::recovery::{Cursor, GAP_CLEAR_THRESHOLD, RESTART_WINDOW},
+    kv_events::event_monitor::recovery::{Cursor, GAP_CLEAR_THRESHOLD, RESTART_WINDOW},
     routers::{
         common::snapshot::test_support::kv_cache_cleared, grpc::backend_client::BasicWorkerBuilder,
     },
