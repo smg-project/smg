@@ -1090,7 +1090,7 @@ impl Rounds {
                 }
                 if liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
-                        liveness::on_contact_failed(member, "kv subscribe");
+                        liveness::on_stream_failed(member, "kv subscribe");
                     }
                 }
                 warn!(
@@ -1174,7 +1174,7 @@ impl Rounds {
                 }
                 if liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
-                        liveness::on_contact_failed(member, "kv stream");
+                        liveness::on_stream_failed(member, "kv stream");
                     }
                 }
                 warn!(
@@ -1255,11 +1255,12 @@ impl Rounds {
         let roster = sub.roster.load();
         let mut resolved: Option<Option<Arc<dyn PushedLoadSink>>> = None;
         roster.for_rank_connected(dp_rank, |worker| {
-            liveness::on_stream_contact(worker);
+            liveness::on_sibling_contact(worker);
             let sink = resolved.get_or_insert_with(|| sub.load_sink.and_then(Weak::upgrade));
             if let Some(sink) = sink {
                 Arc::clone(sink).push_load_sent_by(worker, dp_rank, load, received_at, sent_by);
             }
+            liveness::on_stream_contact(worker);
         });
     }
 
@@ -4102,13 +4103,27 @@ mod tests {
 
         let mut unknown_rank_event = stored_batch(&[(99, 16)]);
         unknown_rank_event.dp_rank = Some(9);
-        drain_one(unknown_rank_event).await;
+        drain_one(unknown_rank_event.clone()).await;
         assert!(
             workers[0].stall_reason().is_none(),
             "unmatched rank falls back to carrier"
         );
         assert_eq!(workers[2].stall_reason(), Some(StallReason::Unreachable));
         assert_eq!(workers[3].stall_reason(), Some(StallReason::Unreachable));
+
+        let replacement = BasicWorkerBuilder::new("grpc://dp-events:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .dp_config(0, 4)
+            .build();
+        assert!(replacement.inherit_shared_state_from(&*workers[0]));
+        replacement.set_stall(Some(StallReason::Unreachable));
+        drain_one(unknown_rank_event).await;
+        assert_eq!(
+            replacement.stall_reason(),
+            Some(StallReason::Unreachable),
+            "a replaced carrier says nothing of its replacement"
+        );
     }
 
     #[tokio::test(start_paused = true)]

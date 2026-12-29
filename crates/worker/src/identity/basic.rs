@@ -1576,6 +1576,9 @@ impl BasicWorker {
             shared_runtime.note_engine_stall(false);
             shared_runtime.replace_activity(self.engine_activity.load_full());
         }
+        if !std::ptr::eq(self, other) {
+            other.liveness_retired.store(true, Ordering::Release);
+        }
     }
 
     /// Adopt the replaced worker's backend-client cell so a same-URL

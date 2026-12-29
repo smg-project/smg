@@ -665,7 +665,7 @@ fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
     worker
         .as_any()
         .downcast_ref::<BasicWorker>()
-        .is_some_and(|worker| worker.superseded.load(Ordering::Acquire))
+        .is_some_and(|worker| worker.liveness_retired.load(Ordering::Acquire))
 }
 
 /// A reachable transport is not health: a draining engine answering 503 on `/health` still relays
@@ -717,18 +717,23 @@ fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerR
     {
         return;
     }
-    set(worker, state, None, "contact");
+    let veto = state.filter(|state| state.engine_stalled());
+    set(worker, state, veto.map(|_| StallReason::Wedged), "contact");
     drop(liveness);
     signal_if_demoted(worker);
 }
 
-/// Contact on `worker`'s stream. Once another worker has taken its place its load records are not
-/// judged ([`on_load_report`]), so its contact ends no veto: the engine may be frozen.
+/// Contact on `worker`'s stream, behind the verdict of its load record. The stream of a worker that
+/// another has replaced says nothing of the engine but that it lives.
 pub(crate) fn on_stream_contact(worker: &Arc<dyn Worker>) {
-    if is_superseded(worker) {
-        on_sibling_contact(worker);
-    } else {
+    if !is_superseded(worker) {
         on_contact(worker);
+    }
+}
+
+pub(crate) fn on_stream_failed(worker: &Arc<dyn Worker>, what: &'static str) {
+    if !is_superseded(worker) {
+        on_contact_failed(worker, what);
     }
 }
 
@@ -813,7 +818,8 @@ pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<
         {
             return;
         }
-        set(worker, state, None, "probe");
+        let veto = state.filter(|state| state.engine_stalled());
+        set(worker, state, veto.map(|_| StallReason::Wedged), "probe");
     }
 }
 
@@ -1135,7 +1141,7 @@ fn on_load_report_on(
     let previous = state.map_or(0, |state| state.swap_waiting_reqs(waiting));
     // The cold-shape grace arms no veto and lifts none: a worker vetoed before the longer prompt
     // reached it is judged as before until it produces.
-    let standing = stall_reason_of(worker, state).is_some();
+    let standing = stall_reason_of(worker, state) == Some(StallReason::Wedged);
     let grace = if standing {
         Duration::ZERO
     } else {
@@ -1159,9 +1165,7 @@ fn on_load_report_on(
     if pushed {
         if let Some(state) = state {
             state.note_pushed_load_report();
-            if stall_reason_of(worker, Some(state)) != Some(StallReason::Unreachable) {
-                state.note_engine_stall(engine_stalled);
-            }
+            state.note_engine_stall(engine_stalled);
         }
     }
     match stall_reason_of(worker, state) {
@@ -1295,6 +1299,9 @@ fn finish_stall(
             );
             if let Some(previous) = previous.filter(|previous| *previous != reason) {
                 Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);
+                if previous == StallReason::Unreachable {
+                    worker.reset_circuit_breaker();
+                }
             }
             // The channel the engine's silence came on is gone with the
             // transport; the next record speaks for the engine again.

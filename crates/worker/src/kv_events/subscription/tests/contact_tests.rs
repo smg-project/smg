@@ -101,18 +101,53 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
     assert_eq!(live_loads.circuit_breaker_state(), CircuitState::Closed);
 }
 
-#[tokio::test]
-async fn the_stream_of_a_replaced_worker_says_nothing_of_its_replacements_veto() {
+const FROZEN_MS: u32 = 120_000;
+const UNREACHABLE: Option<StallReason> = Some(StallReason::Unreachable);
+const WEDGED: Option<StallReason> = Some(StallReason::Wedged);
+
+type Step = parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+/// Hands records to a monitor, with a step that a case puts ahead of one or behind it.
+struct Midway {
+    monitor: Arc<WorkerMonitor>,
+    ahead: Step,
+    behind: Step,
+}
+
+impl Midway {
+    fn step(at: &Step) {
+        if let Some(step) = at.lock().take() {
+            step();
+        }
+    }
+}
+
+impl PushedLoadSink for Midway {
+    fn push_load(self: Arc<Self>, w: &Arc<dyn Worker>, rank: i32, load: &EngineLoad, at: Instant) {
+        Self::step(&self.ahead);
+        self.monitor.apply_pushed_load(w, rank, load, at);
+        Self::step(&self.behind);
+    }
+
+    fn stream_connected(&self, _: &Arc<dyn Worker>) {}
+}
+
+/// A registered worker, and a replacement of it with another breaker setting or the same.
+fn replaced(threshold: u32) -> (Arc<Midway>, Arc<WorkerRegistry>, [Arc<dyn Worker>; 2]) {
     let registry = Arc::new(WorkerRegistry::new());
-    let monitor = Arc::new(WorkerMonitor::new(
+    let monitor = WorkerMonitor::new(
         Arc::clone(&registry),
         Arc::new(LoadReaders::Blind),
         1,
         false,
         false,
-    ));
-    let load_sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&monitor) as Weak<dyn PushedLoadSink>;
-    let with_breaker = |failure_threshold| -> Arc<dyn Worker> {
+    );
+    let sink = Arc::new(Midway {
+        monitor: Arc::new(monitor),
+        ahead: Step::default(),
+        behind: Step::default(),
+    });
+    let pair = [5, threshold].map(|failure_threshold| -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new(URL)
                 .connection_mode(ConnectionMode::Grpc)
@@ -123,80 +158,143 @@ async fn the_stream_of_a_replaced_worker_says_nothing_of_its_replacements_veto()
                 })
                 .build(),
         )
+    });
+    registry.register(Arc::clone(&pair[0])).expect("register");
+    (sink, registry, pair)
+}
+
+fn record_of(sink: &Arc<Midway>, worker: &Arc<dyn Worker>, silence_ms: u32) {
+    let load_sink: Weak<dyn PushedLoadSink> = Arc::downgrade(sink) as Weak<dyn PushedLoadSink>;
+    let sub = WorkerSubscription::<Said> {
+        worker,
+        worker_url: worker.url(),
+        roster: EngineRoster::single_cell(worker),
+        role: Role::Loads,
+        model_id: "m",
+        load_sink: Some(&load_sink),
+        wake: None,
+        avail: &parking_lot::Mutex::new(()),
+        incarnation: AtomicU64::new(0),
     };
-    let record_of = |worker: &Arc<dyn Worker>, silence_ms| {
-        let sub = WorkerSubscription::<Said> {
-            worker,
-            worker_url: worker.url(),
-            roster: EngineRoster::single_cell(worker),
-            role: Role::Loads,
-            model_id: "m",
-            load_sink: Some(&load_sink),
-            wake: None,
-            avail: &parking_lot::Mutex::new(()),
-            incarnation: AtomicU64::new(0),
-        };
-        let load = EngineLoad {
-            running_requests: 1,
-            load_only: true,
-            engine_silence_ms: Some(silence_ms),
-            engine_reports_steps: Some(true),
-            ..Default::default()
-        };
-        let batch = KvEventBatch {
-            dp_rank: Some(0),
-            load: Some(load.clone()),
-            ..Default::default()
-        };
-        let now = Instant::now();
-        Rounds::forward_record(&sub, &batch, &load, now, now);
+    let load = EngineLoad {
+        running_requests: 1,
+        load_only: true,
+        engine_silence_ms: Some(silence_ms),
+        engine_reports_steps: Some(true),
+        ..Default::default()
     };
-
-    let events_of = async |worker: &Arc<dyn Worker>| {
-        let (sink, avail) = (Arc::new(Said::default()), parking_lot::Mutex::new(()));
-        let sub = said_subscription(worker, &sink, &avail);
-        let batches = futures::stream::iter([Ok(stored_batch(&[(1, 16)]))]);
-        let (_keep, mut shutdown_rx) = oneshot::channel();
-        let now = Instant::now();
-        let _ = Rounds::drain_stream(&sub, batches, now, &mut None, &mut shutdown_rx).await;
-        assert!(sink.calls().iter().any(|c| c.starts_with("admit ")));
+    let batch = KvEventBatch {
+        dp_rank: Some(0),
+        load: Some(load.clone()),
+        ..Default::default()
     };
-    let frozen = 120_000;
-    let (unreachable, wedged) = (Some(StallReason::Unreachable), Some(StallReason::Wedged));
+    let now = Instant::now();
+    Rounds::forward_record(&sub, &batch, &load, now, now);
+}
 
-    let old = with_breaker(5);
-    registry.register(Arc::clone(&old)).expect("register");
-    record_of(&old, frozen);
-    assert_eq!(old.stall_reason(), wedged);
+async fn events_of(worker: &Arc<dyn Worker>) {
+    let (sink, avail) = (Arc::new(Said::default()), parking_lot::Mutex::new(()));
+    let sub = said_subscription(worker, &sink, &avail);
+    let batches = futures::stream::iter([Ok(stored_batch(&[(1, 16)]))]);
+    let (_keep, mut shutdown_rx) = oneshot::channel();
+    let now = Instant::now();
+    let _ = Rounds::drain_stream(&sub, batches, now, &mut None, &mut shutdown_rx).await;
+    assert!(sink.calls().iter().any(|c| c.starts_with("admit ")));
+}
 
-    // What `WorkerRegistry::replace` does ahead of the swap of the two workers.
-    let new = with_breaker(3);
-    assert!(new.inherit_shared_state_from(&*old));
-    record_of(&old, 0);
-    assert_eq!(new.stall_reason(), wedged, "a report ahead of the swap");
-    new.set_stall(unreachable);
-    record_of(&old, frozen);
-    assert_eq!(new.stall_reason(), unreachable, "a contact not judged");
+#[tokio::test(start_paused = true)]
+async fn the_stream_of_a_replaced_worker_says_nothing_of_its_replacements_veto() {
+    for threshold in [3, 5] {
+        let (sink, registry, [old, new]) = replaced(threshold);
+        record_of(&sink, &old, FROZEN_MS);
+        assert_eq!(old.stall_reason(), WEDGED);
 
-    registry.register_or_replace(Arc::clone(&new));
-    std::thread::sleep(Duration::from_millis(20));
-    record_of(&old, frozen);
-    assert_eq!(new.stall_reason(), unreachable, "a record past the swap");
-    let runtime = new.runtime_state().expect("runtime");
-    assert!(
-        runtime.latest_contact_age() + Duration::from_millis(10) < runtime.contact_age(),
-        "it is a sign of life all the same"
-    );
-    events_of(&old).await;
-    assert_eq!(new.stall_reason(), unreachable, "events past the swap");
+        // What `WorkerRegistry::replace` does ahead of the swap of the two workers.
+        assert!(new.inherit_shared_state_from(&*old));
+        record_of(&sink, &old, 0);
+        assert_eq!(new.stall_reason(), WEDGED, "a report ahead of the swap");
+        new.set_stall(UNREACHABLE);
+        record_of(&sink, &old, FROZEN_MS);
+        assert_eq!(new.stall_reason(), UNREACHABLE, "a contact not judged");
 
-    record_of(&new, frozen);
-    assert_eq!(new.stall_reason(), wedged, "its own record is judged");
-    record_of(&new, 0);
-    assert!(new.is_available(), "its own record lets it in");
-    new.set_stall(unreachable);
-    events_of(&new).await;
-    assert!(new.is_available(), "its own events let it in");
+        registry.register_or_replace(Arc::clone(&new));
+        tokio::time::advance(Duration::from_millis(20)).await;
+        record_of(&sink, &old, FROZEN_MS);
+        assert_eq!(new.stall_reason(), UNREACHABLE, "a record past the swap");
+        let runtime = new.runtime_state().expect("runtime");
+        assert!(
+            runtime.latest_contact_age() < runtime.contact_age(),
+            "it is a sign of life all the same"
+        );
+        events_of(&old).await;
+        assert_eq!(new.stall_reason(), UNREACHABLE, "events past the swap");
+
+        for _ in 0..threshold {
+            new.record_circuit_breaker_outcome(false);
+        }
+        assert_eq!(new.circuit_breaker_state(), CircuitState::Open);
+        record_of(&sink, &new, FROZEN_MS);
+        assert_eq!(new.stall_reason(), WEDGED, "its own record is judged");
+        assert_eq!(new.circuit_breaker_state(), CircuitState::Closed);
+        record_of(&sink, &new, 0);
+        assert!(new.is_available(), "its own record lets it in");
+        new.set_stall(UNREACHABLE);
+        events_of(&new).await;
+        assert!(new.is_available(), "its own events let it in");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_in_the_middle_of_a_frozen_engines_record_is_not_let_in() {
+    for threshold in [3, 5] {
+        for judged in [false, true] {
+            let (sink, _registry, [old, new]) = replaced(threshold);
+            old.set_stall(UNREACHABLE);
+            let (next, previous) = (Arc::clone(&new), Arc::clone(&old));
+            let step = if judged { &sink.behind } else { &sink.ahead };
+            *step.lock() = Some(Box::new(move || {
+                assert!(next.inherit_shared_state_from(&*previous));
+            }));
+            record_of(&sink, &old, FROZEN_MS);
+            assert_eq!(new.stall_reason(), UNREACHABLE, "{threshold}, {judged}");
+
+            liveness::on_contact(&new);
+            let left = if judged { WEDGED } else { None };
+            assert_eq!(new.stall_reason(), left, "{threshold}, {judged}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_replaced_workers_stream_takes_no_verdict_from_its_replacement() {
+    for threshold in [3, CircuitBreakerConfig::default().failure_threshold] {
+        for script in [
+            Script::Refuse(Status::cancelled("the stream of the replaced worker")),
+            Script::Stream(vec![
+                Ok(stored_batch(&[(1, 16)])),
+                Err(Status::cancelled("the stream of the replaced worker")),
+            ]),
+        ] {
+            let (sink, registry, [_, new]) = replaced(threshold);
+            let old = open_unreachable_worker(script);
+            old.set_stall(None);
+            registry.register_or_replace(Arc::clone(&old));
+            record_of(&sink, &old, FROZEN_MS);
+            registry.register_or_replace(Arc::clone(&new));
+            let runtime = new.runtime_state().expect("runtime");
+            assert!(new.stall_reason() == WEDGED && runtime.engine_stalled());
+
+            tokio::time::advance(Duration::from_secs(3)).await;
+            let (said, avail) = (Arc::new(Said::default()), parking_lot::Mutex::new(()));
+            let sub = said_subscription(&old, &said, &avail);
+            let (_keep, mut shutdown_rx) = oneshot::channel();
+            let mut backoff = Backoff::new();
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+            assert!(matches!(round, Round::Backoff));
+            assert_eq!(new.stall_reason(), WEDGED, "{threshold}");
+            assert!(runtime.engine_stalled(), "{threshold}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
