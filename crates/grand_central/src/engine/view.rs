@@ -1666,6 +1666,19 @@ impl<'a> RequestFacts<'a> {
         from_tokens.max(from_hashes)
     }
 
+    /// The match in blocks that counts as the whole prompt, since its end is unknown: every hashed
+    /// block of a prompt with a whole block behind them. `u32::MAX` for any other prompt.
+    pub(crate) fn cut_at(&self, view_block: u32) -> u32 {
+        let hashed = u32::try_from(self.block_hashes.len()).unwrap_or(u32::MAX);
+        let block = self.block_size_or(view_block).max(1);
+        let goes_on = blocks_within(self.prompt_size(), self.hash_kind, block) > hashed;
+        if hashed > 0 && goes_on {
+            hashed
+        } else {
+            u32::MAX
+        }
+    }
+
     /// The size of one of the request's blocks: the request's own where its
     /// host counted with one (an index's learned size), else `view_block`,
     /// the view's.

@@ -230,6 +230,45 @@ fn a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
     assert_eq!(whole(text), (64, 200));
 }
 
+#[test]
+fn a_match_of_every_hash_counts_as_the_whole_of_a_prompt_that_goes_on_behind_them() {
+    let asked = |hashed, prompt_tokens| RequestFacts {
+        prompt_tokens,
+        ..facts(hashed)
+    };
+    let clears = |hashed, tokens, held, threshold| {
+        let whole = Gates::of(None, None, Some(16)).whole(&asked(hashed, tokens));
+        whole.clears(held, threshold)
+    };
+    assert!(clears(64, 5_000, 64, 0.99));
+    assert!(!clears(64, 5_000, 64, 1.0), "nor does a short prompt's");
+    assert!(!clears(64, 5_000, 63, 0.3), "it ends ahead of the last");
+    assert!(clears(64, 3_000, 63, 0.3), "1,008 tokens of 3,000");
+    assert!(!clears(64, 1_039, 64, 0.99), "no whole block is unhashed");
+    assert!(clears(64, 1_040, 64, 0.99));
+    assert!(!clears(0, 5_000, 64, 0.3), "a request with no hash");
+
+    let params = PrefixAffinityParams {
+        source: Some(AffinitySource::Predictor),
+        ..PrefixAffinityParams::default()
+    };
+    let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)));
+    let column = [AffinityFacts {
+        predicted_blocks: 64,
+        ..AffinityFacts::default()
+    }];
+    let long = RequestFacts {
+        affinity: &column,
+        ..asked(64, 5_000)
+    };
+    let said = stage.said(&long, &rows(&[candidate(0, 0, 0)]), 0);
+    assert_eq!(
+        (said.blocks, said.of, said.source),
+        (64, 312, OverlapSource::Predictor),
+        "the pick still states the part known to be held"
+    );
+}
+
 fn built_in() -> Engine {
     PolicySpec::preset("cache_aware")
         .expect("a preset")

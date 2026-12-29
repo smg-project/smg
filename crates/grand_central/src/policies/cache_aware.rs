@@ -211,6 +211,7 @@ impl Gates {
         Whole {
             block,
             size: size.max(block).max(hashed.saturating_mul(block)),
+            cut: facts.cut_at(self.block_size),
         }
     }
 
@@ -236,13 +237,15 @@ fn tokens_within(units: f32, kind: HashKind) -> f32 {
 struct Whole {
     block: u32,
     size: u32,
+    cut: u32,
 }
 
 impl Whole {
     /// The share is one division of whole numbers, blocks' size over the request's, as the classic
     /// policy divides; blocks over a count of blocks would round the request's size first.
     fn clears(self, blocks: u32, threshold: f32) -> bool {
-        blocks.saturating_mul(self.block) as f32 / self.size as f32 > threshold
+        blocks >= self.cut && 1.0 > threshold
+            || blocks.saturating_mul(self.block) as f32 / self.size as f32 > threshold
     }
 }
 

@@ -232,7 +232,8 @@ mod rt {
         let size = units_within(facts.prompt_size(), facts.hash_kind)
             .max(block)
             .max(hashed.saturating_mul(block));
-        blocks.saturating_mul(block) as f32 / size as f32 > th
+        blocks >= facts.cut_at(default_block) && 1.0 > th
+            || blocks.saturating_mul(block) as f32 / size as f32 > th
     }
 
     /// Handles a miss without touching `thresholds` when the affinity bitmask settles it;
