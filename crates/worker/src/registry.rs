@@ -760,6 +760,12 @@ pub(crate) struct ProbeSnapshot {
 }
 
 #[derive(Debug)]
+struct GenerationObservers<G> {
+    has_observers: AtomicBool,
+    observers: parking_lot::Mutex<Vec<Weak<dyn GenerationObserver<G>>>>,
+}
+
+#[derive(Debug)]
 pub struct WorkerRegistry<G> {
     workers: Arc<DashMap<WorkerId, Arc<dyn Worker>>>,
 
@@ -832,9 +838,7 @@ pub struct WorkerRegistry<G> {
 
     connect_signal_home: Notify,
 
-    has_generation_observers: AtomicBool,
-
-    generation_observers: parking_lot::Mutex<Vec<Weak<dyn GenerationObserver<G>>>>,
+    generation_observers: Box<GenerationObservers<G>>,
 
     engine_connector: Option<Arc<dyn EngineConnector>>,
 }
@@ -909,8 +913,10 @@ impl<G: Generation> WorkerRegistry<G> {
             connect_signal_tx,
             connect_signal_rx: parking_lot::Mutex::new(Some(connect_signal_rx)),
             connect_signal_home: Notify::new(),
-            has_generation_observers: AtomicBool::new(false),
-            generation_observers: parking_lot::Mutex::new(Vec::new()),
+            generation_observers: Box::new(GenerationObservers {
+                has_observers: AtomicBool::new(false),
+                observers: parking_lot::Mutex::new(Vec::new()),
+            }),
             engine_connector: None,
         }
     }
@@ -922,10 +928,12 @@ impl<G: Generation> WorkerRegistry<G> {
         // and initial replay so fleet swaps cannot interleave ahead of replay.
         let _update = self.global_routing_update.lock();
         {
-            let mut observers = self.generation_observers.lock();
+            let mut observers = self.generation_observers.observers.lock();
             observers.retain(|weak| weak.strong_count() > 0);
             observers.push(Arc::downgrade(observer));
-            self.has_generation_observers.store(true, Ordering::Release);
+            self.generation_observers
+                .has_observers
+                .store(true, Ordering::Release);
         }
         for entry in self.model_index.iter() {
             if !entry.value().members().is_empty() {
@@ -937,10 +945,14 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn notify_generation(&self, scope: GenerationScope<'_>, generation: Option<&Arc<G>>) {
-        if !self.has_generation_observers.load(Ordering::Acquire) {
+        if !self
+            .generation_observers
+            .has_observers
+            .load(Ordering::Acquire)
+        {
             return;
         }
-        let mut observers = self.generation_observers.lock();
+        let mut observers = self.generation_observers.observers.lock();
         observers.retain(|weak| {
             let Some(observer) = weak.upgrade() else {
                 return false;
@@ -949,7 +961,8 @@ impl<G: Generation> WorkerRegistry<G> {
             true
         });
         if observers.is_empty() {
-            self.has_generation_observers
+            self.generation_observers
+                .has_observers
                 .store(false, Ordering::Release);
         }
     }
@@ -1161,11 +1174,23 @@ impl<G: Generation> WorkerRegistry<G> {
     /// The model's generation, an alias looked up as its canonical model; `None` for a model no
     /// worker serves.
     pub fn model_generation(&self, model_id: &str) -> Option<Arc<G>> {
+        self.resolve_model_generation(model_id)
+            .map(|(_, generation)| generation)
+    }
+
+    /// Resolve `model_id` (canonical or active alias, including pinned handoff generations) to its
+    /// authoritative canonical model key and generation; `None` for a model no worker serves.
+    pub fn resolve_model_generation<'a>(
+        &self,
+        model_id: &'a str,
+    ) -> Option<(std::borrow::Cow<'a, str>, Arc<G>)> {
+        use std::borrow::Cow;
+
         // Bind the clone via a `let` so the shard `Ref` drops at the end of the statement: what a
         // host builds from the value must not run under the shard read guard.
         let snapshot = self.canonical_model_generation(model_id);
-        if snapshot.is_some() {
-            return snapshot;
+        if let Some(snapshot) = snapshot {
+            return Some((Cow::Borrowed(model_id), snapshot));
         }
         let mut prev: Option<Arc<str>> = None;
         for _ in 0..2 {
@@ -1174,17 +1199,21 @@ impl<G: Generation> WorkerRegistry<G> {
                     return prev
                         .is_some()
                         .then(|| self.canonical_model_generation(model_id))
-                        .flatten();
+                        .flatten()
+                        .map(|snapshot| (Cow::Borrowed(model_id), snapshot));
                 };
                 #[cfg(test)]
                 self.pause_at_hook(|h| &mut h.after_alias_resolve);
                 if let Some(pinned) = &resolved.pinned {
-                    return Some(Arc::clone(pinned));
+                    return Some((
+                        Cow::Owned(resolved.canonical_id.to_string()),
+                        Arc::clone(pinned),
+                    ));
                 }
                 if let Some(snapshot) =
                     self.canonical_model_generation(resolved.canonical_id.as_ref())
                 {
-                    return Some(snapshot);
+                    return Some((Cow::Owned(resolved.canonical_id.to_string()), snapshot));
                 }
                 Arc::clone(&resolved.canonical_id)
             };

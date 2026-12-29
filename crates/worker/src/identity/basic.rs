@@ -1446,11 +1446,59 @@ impl BasicWorker {
         state
     }
 
+    /// Probe an expired open circuit breaker on behalf of a [`PoolRoutingSummary`], revalidating
+    /// ownership under `publish_lock` so an in-flight probe on a superseded worker never marks a
+    /// replacement's shared runtime stale.
+    pub(crate) fn probe_due_breaker(&self) -> bool {
+        if self.superseded.load(Ordering::Acquire) {
+            return false;
+        }
+        let rt = self.runtime.load();
+        let breaker = self.circuit_breaker.load();
+        if breaker.peek_state() != CircuitState::Open {
+            drop(breaker);
+            if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+                self.publish_breaker_probe(&rt, None);
+            }
+            return true;
+        }
+        let g = breaker
+            .open_window_left()
+            .is_none()
+            .then(|| self.begin_routing_mutation());
+        let (state, transitioned) = breaker.state_with_transition();
+        drop(breaker);
+        if transitioned
+            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
+        {
+            self.publish_breaker_probe(&rt, g);
+        }
+        state != CircuitState::Open
+    }
+
     // Kept out of line so `routing_state` and `is_available` do not spill registers on the
     // `AVAILABLE_CODE` fast path.
     #[inline(never)]
     fn breaker_allows(&self, rt: &Arc<WorkerRuntime>) -> bool {
         self.breaker_state(rt) != CircuitState::Open
+    }
+
+    pub(crate) fn publish_breaker_probe(
+        &self,
+        rt: &Arc<WorkerRuntime>,
+        in_flight: Option<crate::runtime::RoutingMutationGuard>,
+    ) {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
+        let notify = {
+            let _publish = rt.publish_lock();
+            if self.superseded.load(Ordering::Acquire) {
+                false
+            } else {
+                self.publish_state_locked(rt, false)
+            }
+        };
+        rt.notify_or_defer_readiness(usize::from(notify));
+        drop(in_flight);
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
@@ -1461,12 +1509,13 @@ impl BasicWorker {
         forget_previous: bool,
         in_flight: Option<crate::runtime::RoutingMutationGuard>,
     ) {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let notify = {
             let _publish = rt.publish_lock();
             self.publish_state_locked(rt, forget_previous)
         };
-        drop(in_flight);
         rt.notify_or_defer_readiness(usize::from(notify));
+        drop(in_flight);
     }
 
     fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {

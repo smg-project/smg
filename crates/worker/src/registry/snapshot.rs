@@ -539,7 +539,6 @@ struct NativeRealtimeIndex {
     listeners: FxHashMap<Box<str>, NativeListenerMeta>,
     models_by_base_url: FxHashMap<Box<str>, Vec<Arc<str>>>,
     model_id: Option<Box<str>>,
-    aliases: FxHashSet<Box<str>>,
     // Indexed projection of wildcard-capable workers on fleet snapshots (`UNKNOWN_MODEL_ID`).
     wildcard: Option<Box<Self>>,
 }
@@ -657,7 +656,6 @@ impl Default for NativeRealtimeIndex {
             listeners: FxHashMap::default(),
             models_by_base_url: FxHashMap::default(),
             model_id: None,
-            aliases: FxHashSet::default(),
             wildcard: None,
         }
     }
@@ -670,7 +668,7 @@ const fn realtime_operation_bit(op: RealtimeOperation) -> u32 {
 }
 
 impl NativeRealtimeIndex {
-    fn record(&mut self, worker: &Arc<dyn Worker>, model_id: Option<&str>, record_models: bool) {
+    fn record(&mut self, worker: &Arc<dyn Worker>, record_models: bool) {
         let Some(caps) = worker.native_realtime_capabilities() else {
             return;
         };
@@ -723,21 +721,6 @@ impl NativeRealtimeIndex {
                 && !models.iter().any(|m| m.as_ref() == UNKNOWN_MODEL_ID)
             {
                 models.push(Arc::from(UNKNOWN_MODEL_ID));
-            }
-        }
-        if let Some(key) = model_id.filter(|&k| k != UNKNOWN_MODEL_ID) {
-            let mut matching_aliases = Vec::new();
-            worker.any_model(&mut |card| {
-                if card.id == key {
-                    matching_aliases.extend(card.aliases.iter().cloned());
-                    return true;
-                }
-                false
-            });
-            for alias in matching_aliases {
-                if worker.supports_native_realtime_model(&alias) {
-                    self.aliases.insert(alias.into_boxed_str());
-                }
             }
         }
     }
@@ -866,13 +849,11 @@ impl RoutingSnapshot {
                         .push(Arc::clone(worker));
                     wildcard_realtime
                         .get_or_insert_with(Default::default)
-                        .record(worker, Some(UNKNOWN_MODEL_ID), false);
+                        .record(worker, false);
                 }
-                native_realtime.get_or_insert_with(Default::default).record(
-                    worker,
-                    model_id,
-                    model_id.is_none(),
-                );
+                native_realtime
+                    .get_or_insert_with(Default::default)
+                    .record(worker, model_id.is_none());
             }
             for pool in pool
                 .into_iter()
@@ -1307,7 +1288,8 @@ impl RoutingSnapshot {
             .flat_map(|index| index.listeners.keys().map(Box::as_ref))
     }
 
-    /// Indexed native Realtime projection for `model_id` (wildcard-only for `unknown` on fleet).
+    /// Indexed native Realtime projection for canonical `model_id` (from
+    /// [`crate::registry::WorkerRegistry::resolve_model_generation`]) or wildcard `unknown` on fleet.
     #[must_use]
     pub fn native_realtime_view(&self, model_id: &str) -> Option<NativeRealtimeView<'_>> {
         let index = self.native_realtime.as_deref()?;
@@ -1315,8 +1297,7 @@ impl RoutingSnapshot {
             None => (model_id == UNKNOWN_MODEL_ID)
                 .then(|| index.wildcard.as_deref().map(NativeRealtimeView))
                 .flatten(),
-            Some(key) => (key == model_id || index.aliases.contains(model_id))
-                .then_some(NativeRealtimeView(index)),
+            Some(key) => (key == model_id).then_some(NativeRealtimeView(index)),
         }
     }
 
@@ -3785,10 +3766,10 @@ mod tests {
             );
             assert_eq!(snap.native_realtime_workers().len(), 1, "{name}");
         }
-        // Canonical-keyed generation also resolves alias spellings (including pinned handoffs).
+        // Per-model snapshots match only their canonical key; alias ownership lives in WorkerRegistry.
         let canonical_snap = RoutingSnapshot::of_model("model-a", Arc::clone(&members));
         assert!(canonical_snap.native_realtime_view("model-a").is_some());
-        assert!(canonical_snap.native_realtime_view("alias-a").is_some());
+        assert!(canonical_snap.native_realtime_view("alias-a").is_none());
         assert!(canonical_snap.native_realtime_view("model-b").is_none());
 
         let snap_b = RoutingSnapshot::of_model("model-b", Arc::clone(&members));

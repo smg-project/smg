@@ -1372,11 +1372,14 @@ fn model_worker_snapshot_isolates_native_realtime_index_per_model() {
     assert_eq!(view_a.worker_count(), 1);
     assert_eq!(view_a.worker_facts().len(), 1);
     assert!(view_a.member_index().is_some());
-    assert!(snap_a.routing().native_realtime_view("alias-a").is_some());
-    assert!(registry
-        .get_routing_snapshot("alias-a")
+    assert!(snap_a.routing().native_realtime_view("alias-a").is_none());
+    let (canonical, alias_snap) = registry
+        .resolve_model_generation("alias-a")
+        .expect("alias resolves through registry");
+    assert_eq!(canonical.as_ref(), "model-a");
+    assert!(alias_snap
         .routing()
-        .native_realtime_view("alias-a")
+        .native_realtime_view(&canonical)
         .is_some());
     assert!(snap_a.routing().native_realtime_view("model-b").is_none());
 
