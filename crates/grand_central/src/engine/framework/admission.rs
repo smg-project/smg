@@ -2754,17 +2754,27 @@ pub(crate) struct DeferredDrops {
     pub(crate) reopened: bool,
     pub(super) payloads: DeferredPayloads,
     pub(super) rooms: Vec<RetiredRoom>,
+    /// The first panic of these drops, raised behind the last of them.
+    panic: Option<Box<dyn Any + Send>>,
 }
 
 /// The lists a pass reads: the host may drop them meanwhile, and the caller lets them go behind
-/// `kept`, also where the pass unwinds.
-struct PassLists(Vec<Option<Workers>>);
+/// `kept`. A panic of theirs waits in `DeferredDrops::panic`.
+struct PassLists<'a>(Vec<Option<Workers>>, &'a mut Option<Box<dyn Any + Send>>);
 
-impl Drop for PassLists {
+impl Drop for PassLists<'_> {
     fn drop(&mut self) {
-        if thread::panicking() {
-            self.0.drain(..).for_each(|list| contained(|| drop(list)));
-        }
+        self.0
+            .drain(..)
+            .for_each(|list| keep_first(self.1, || drop(list)));
+    }
+}
+
+fn keep_first(first: &mut Option<Box<dyn Any + Send>>, f: impl FnOnce()) {
+    if thread::panicking() || first.is_some() {
+        contained(f);
+    } else {
+        *first = catch_unwind(AssertUnwindSafe(f)).err();
     }
 }
 
@@ -2772,7 +2782,7 @@ type WholeDrops<'a> = (
     &'a mut Vec<Arc<dyn Worker>>,
     &'a mut bool,
     &'a mut Vec<RetiredRoom>,
-    &'a mut PassLists,
+    &'a mut Vec<Option<Workers>>,
 );
 
 impl DeferredDrops {
@@ -2801,31 +2811,22 @@ impl DeferredDrops {
         if !self.payloads.payloads.is_empty() {
             release_all(self.payloads.payloads.drain(..));
         }
-        let mut first = None;
-        for w in self.workers.drain(..) {
-            if thread::panicking() || first.is_some() {
-                contained(|| drop(w));
-            } else {
-                first = catch_unwind(AssertUnwindSafe(|| drop(w))).err();
-            }
-        }
+        let first = &mut self.panic;
+        self.workers
+            .drain(..)
+            .for_each(|w| keep_first(first, || drop(w)));
         for RetiredRoom { room, retired_log } in self.rooms.drain(..) {
             if let Some((model, mut said)) = retired_log {
-                let say = || room.say_retired(&mut said, &room.name, &model);
-                if thread::panicking() || first.is_some() {
-                    contained(say);
-                } else {
-                    first = catch_unwind(AssertUnwindSafe(say)).err();
-                }
+                keep_first(first, || room.say_retired(&mut said, &room.name, &model));
             }
-            if thread::panicking() || first.is_some() {
-                contained(|| drop(room));
-            } else {
-                first = catch_unwind(AssertUnwindSafe(|| drop(room))).err();
-            }
+            keep_first(first, || drop(room));
         }
-        if let Some(panic) = first {
-            resume_unwind(panic);
+        if let Some(panic) = first.take() {
+            if thread::panicking() {
+                release(panic);
+            } else {
+                resume_unwind(panic);
+            }
         }
     }
 }
@@ -2833,7 +2834,10 @@ impl DeferredDrops {
 impl Drop for DeferredDrops {
     #[inline]
     fn drop(&mut self) {
-        if !self.workers.is_empty() || !self.payloads.payloads.is_empty() || !self.rooms.is_empty()
+        if !self.workers.is_empty()
+            || !self.payloads.payloads.is_empty()
+            || !self.rooms.is_empty()
+            || self.panic.is_some()
         {
             self.drain_drop();
         }
@@ -3615,12 +3619,13 @@ impl Admitted {
             reopened,
             payloads,
             rooms,
+            panic,
         } = deferred;
         let mut defer = LoadDefer::enter(payloads);
         let before = defer.sink().faults;
         let mut join_panic = None;
         let mut restate_panic = None;
-        let mut lists = PassLists(Vec::new());
+        let mut lists = PassLists(Vec::new(), panic);
         let mut kept = self.kept.lock();
         let Some(&known_idx) = kept.known_by_number.get(&load_limits.number()) else {
             return (false, 0);
@@ -3658,7 +3663,7 @@ impl Admitted {
             let woke = self.restated(
                 &mut kept,
                 update,
-                Some((workers, reopened, rooms, &mut lists)),
+                Some((workers, reopened, rooms, &mut lists.0)),
                 defer.sink(),
                 clock,
                 now,
@@ -3855,14 +3860,15 @@ impl Admitted {
                 reopened,
                 payloads,
                 rooms,
+                panic,
             } = &mut deferred;
             let mut defer = LoadDefer::enter(payloads);
-            let mut lists = PassLists(Vec::new());
+            let mut lists = PassLists(Vec::new(), panic);
             let mut kept = self.kept.lock();
             let _ = self.restated(
                 &mut kept,
                 Update::Sweep(early),
-                Some((workers, reopened, rooms, &mut lists)),
+                Some((workers, reopened, rooms, &mut lists.0)),
                 defer.sink(),
                 clock,
                 now,
@@ -4056,9 +4062,9 @@ impl Admitted {
             }
             let at_of = |l: &Arc<LoadLimits>| known_by_number.get(&l.number()).copied();
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
-            deferred_lists.0 = lists.clone().map(listed_upgrade).collect();
+            **deferred_lists = lists.clone().map(listed_upgrade).collect();
             let alive = lists
-                .zip(deferred_lists.0.iter())
+                .zip(deferred_lists.iter())
                 .filter_map(|(entry, list)| Some((list.as_ref()?, &entry.3)));
             let objects = alive.clone().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);
