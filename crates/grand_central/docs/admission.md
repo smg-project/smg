@@ -1763,6 +1763,10 @@ Under `--grand-central on`, a spec that holds meets them so:
   So an `epd` binding's admission judges it by its band, and a limit charges its tenant.
   The gateway keeps a held one on a ticket as it keeps a pair, with an item or with none.
 
+- A request for a model that an external provider serves is not held, and no load limit judges it.
+  The gateway sends it to the provider's router, which picks the worker without the engine.
+  The admission's [rate limits](rate-limit.md#a-model-that-an-external-provider-serves) do apply to it.
+
 **The default HTTP answer.**
 A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own.
 The admission holds that request's band, so the refusal is a limit.

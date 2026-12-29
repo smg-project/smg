@@ -42,9 +42,10 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
+    kv_events::event_monitor::KvEventMonitor,
     middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
-    policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
+    policies::{EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
     rl_adapter,
     routers::{
@@ -2102,7 +2103,7 @@ mod tests {
         use openai_protocol::worker::RuntimeType;
 
         use crate::{
-            policies::kv_index::index_backend::{KvIndex, WorkerBlocks},
+            kv_events::index_backend::{KvIndex, WorkerBlocks},
             routers::common::{
                 placement::{select_single, PlacementInputs, Stated},
                 snapshot::{test_support::grpc_worker, RoutingPool},

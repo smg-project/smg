@@ -16,6 +16,7 @@ use super::{
         matched_of, plain_of, shown, ByKeptName, PlaceRequest, Retried, ShownRead, Ticket,
         WorkerRule,
     },
+    tickets::TurnCharge,
     InProcess, LendsLists, Loaded, WorkerLists,
 };
 #[cfg(feature = "follower")]
@@ -74,6 +75,9 @@ pub(super) struct Made<'r, 'a> {
     /// The decode a pair's request names where the decision counts it behind its picked prefill
     /// ([`Call::named_decode`]); stated as [`Constraints::target_worker`]. `None` otherwise.
     pub(super) named_decode: Option<u32>,
+    /// Kept from the look-up of the ask's ticket: a sweep can take the ticket before the ask reaches
+    /// the file, and a ticket filed in its place takes this.
+    pub(super) turned: Cell<Option<TurnCharge>>,
     #[cfg(feature = "follower")]
     pub(super) asking: Option<&'r Link>,
 }
@@ -222,6 +226,7 @@ impl<'r, 'a> Made<'r, 'a> {
             turnless: [false; 2],
             key_from: Cell::new(KeyRead::NONE),
             named_decode: None,
+            turned: Cell::new(None),
             #[cfg(feature = "follower")]
             asking: None,
         }
