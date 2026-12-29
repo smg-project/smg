@@ -591,6 +591,7 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
 - **The rule of a turn.**
   Each pool that counts sends reserves one place for the ticket until placement.
   Only limits that count sends decide how many workers have room for a turn.
+  Under `first-fit` and `best-fit`, a worker that a separate limit with a `request.` metric refuses is left out of that count.
 
 - A turn puts nothing on a worker and names no worker.
 

@@ -552,7 +552,28 @@ impl LoadLimits {
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), true))
+                .all(|pool| {
+                    self.usable_beyond_turns(pool, part.level())
+                        && self.taken_on(pool, (part.level(), part.whole()), true)
+                })
+    }
+
+    /// `free` counts a worker that only a request limit refuses, and no turn out can go there: with
+    /// such a limit, more workers than turns out must be usable.
+    fn usable_beyond_turns(&self, pool: usize, level: usize) -> bool {
+        let Some(room) = self.pools.get(pool).filter(|_| self.request_rules != 0) else {
+            return true;
+        };
+        // Read before any member, here and at the size: a pick adds its part, then ends its turn.
+        let out = room.turns_out.load(SeqCst);
+        let Some(sizing) = room.sizing.as_deref().filter(|_| out != 0) else {
+            return true;
+        };
+        let members = sizing.members();
+        let mut usable = members
+            .iter()
+            .filter(|member| has_room(self.usable_word(member.over.load(SeqCst)), level));
+        usable.nth(out as usize).is_some()
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
