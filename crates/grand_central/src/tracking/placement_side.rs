@@ -89,11 +89,28 @@ fn say(placement: &mut Placement<'static>, side: Side, end: End) {
     }
 }
 
+#[cfg(feature = "follower")]
+fn say_prefill_deferred(placement: &mut Placement<'static>, end: End) -> Option<DeferredClose> {
+    if let Some(outcome) = end.outcome {
+        return placement.reported_prefill_deferred(outcome, end.at);
+    }
+    placement.tell(Side::Prefill, None);
+    let held = placement.held.guard_mut()?;
+    held.released_prefill_deferred(ReleaseReason::Abandoned, end.at)
+}
+
 impl Pair {
     fn end_held_prefill(&mut self) {
         if let Some(end) = self.held_end.take() {
             say(&mut self.placement, Side::Prefill, end);
         }
+    }
+
+    #[cfg(feature = "follower")]
+    fn end_held_prefill_deferred(&mut self) -> Option<DeferredClose> {
+        self.held_end
+            .take()
+            .and_then(|end| say_prefill_deferred(&mut self.placement, end))
     }
 
     fn ended(&mut self, side: Side, end: End) {
@@ -208,16 +225,18 @@ impl Of {
         &mut self,
         side: Side,
         expected: u64,
-    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
+    ) -> Result<Option<DeferredClose>, (SessionGone, Option<DeferredClose>)> {
         match self {
-            Self::Whole(placement) => placement.try_sent_on_session(side, expected),
+            Self::Whole(placement) => placement.try_sent_on_session(side, expected).map(|()| None),
             Self::Shared(pair) => {
                 let mut pair = pair.lock();
                 pair.placement.try_sent_on_session(side, expected)?;
-                if side == Side::Decode {
-                    pair.end_held_prefill();
-                }
-                Ok(())
+                let teardown = if side == Side::Decode {
+                    pair.end_held_prefill_deferred()
+                } else {
+                    None
+                };
+                Ok(teardown)
             }
         }
     }
@@ -434,7 +453,7 @@ impl PlacementSide {
     pub(super) fn try_sent_on_session(
         &mut self,
         expected: u64,
-    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
+    ) -> Result<Option<DeferredClose>, (SessionGone, Option<DeferredClose>)> {
         match &mut self.kept {
             Kept::Own(of) => of.try_sent_on_session(self.side, expected),
             Kept::Told(told) => told.lock().of.try_sent_on_session(self.side, expected),
