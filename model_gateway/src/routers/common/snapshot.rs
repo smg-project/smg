@@ -5,7 +5,10 @@ use std::{
 
 use openai_protocol::{worker::TagVocabulary, UNKNOWN_MODEL_ID};
 use smg_grand_central::{
-    engine::{EncodeClasses, EncodeMember, EncoderFacts, LentList, PublishedList, RuleCell},
+    engine::{
+        wire_number, EncodeClasses, EncodeMember, EncoderFacts, FixedFacts, LentList,
+        PublishedList, RuleCell,
+    },
     store::{EncodeHandoff, EncodeOffer},
 };
 pub(crate) use smg_worker::registry::RoutingPool;
@@ -69,6 +72,9 @@ const KEPT_SPELLINGS: usize = 4;
 pub struct ModelWorkerSnapshot {
     routing: Arc<RoutingSnapshot>,
     lent: [OnceLock<PublishedList>; RoutingPool::COUNT],
+    /// Built at snapshot construction from `RoutingSnapshot`'s precomputed per-worker facts
+    /// without reading workers or taking locks (fitting under the registry guard).
+    native_realtime_lent: Option<Box<PublishedList>>,
     pd_pairs: [[OnceLock<Arc<PdPairIndex>>; PdPairingMode::COUNT]; PdWire::COUNT],
     window_floors: [OnceLock<(Box<str>, WindowFloor)>; RoutingPool::COUNT],
     labels: [OnceLock<(Box<str>, ModelLabels)>; KEPT_SPELLINGS],
@@ -87,9 +93,38 @@ impl ModelWorkerSnapshot {
     }
 
     fn from_routing(routing: Arc<RoutingSnapshot>) -> Self {
+        let native_realtime_lent = routing
+            .model_native_realtime_view()
+            .or_else(|| routing.native_realtime_view(UNKNOWN_MODEL_ID))
+            .and_then(|view| {
+                let summary = view.summary_arc().cloned()?;
+                let workers = Arc::clone(view.workers_arc());
+                let worker_facts = view.worker_facts();
+                if worker_facts.len() != workers.len() {
+                    return None;
+                }
+                let facts = worker_facts
+                    .iter()
+                    .map(|entry| {
+                        let mut fact = FixedFacts::default();
+                        fact.demands.runtime =
+                            wire_number(entry.runtime_type, entry.connection_mode);
+                        fact.vision = entry.vision;
+                        fact.demands.references = entry.references;
+                        fact.demands.host_pipeline = entry.host_pipeline;
+                        fact.demands.support.native_realtime = true;
+                        fact
+                    })
+                    .collect::<Box<[FixedFacts]>>();
+                Some(Box::new(
+                    PublishedList::stating_with_summary(workers, facts, Some(summary))
+                        .with_member_index(view.member_index_arc().cloned()),
+                ))
+            });
         Self {
             routing,
             lent: std::array::from_fn(|_| OnceLock::new()),
+            native_realtime_lent,
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             window_floors: std::array::from_fn(|_| OnceLock::new()),
             labels: std::array::from_fn(|_| OnceLock::new()),
@@ -252,6 +287,10 @@ impl ModelWorkerSnapshot {
         &self.routing
     }
 
+    pub(crate) fn routing_arc(&self) -> &Arc<RoutingSnapshot> {
+        &self.routing
+    }
+
     pub(crate) fn pool(&self, pool: RoutingPool) -> &WorkerSnapshot {
         self.routing.pool(pool)
     }
@@ -267,6 +306,16 @@ impl ModelWorkerSnapshot {
                     .with_member_index(index)
             })
             .lent()
+    }
+
+    /// Separate `PublishedList` over the pre-filtered native Realtime subset so ordinary pool
+    /// demand kinds stay unchanged and mixed-pool placements remain eligible for bounded draws.
+    pub(crate) fn lent_native_realtime(&self, model_id: &str) -> Option<LentList<'_>> {
+        let list = self.native_realtime_lent.as_deref()?;
+        self.routing
+            .native_realtime_view(model_id)
+            .is_some()
+            .then(|| list.lent())
     }
 }
 
