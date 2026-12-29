@@ -1,5 +1,5 @@
-//! Logs the loss and return of the last counted worker once per load limit; an empty encoder pool
-//! closes nothing and has a separate warning.
+//! Logs the loss and return of the last counted worker once per load limit, and no loss between two
+//! worker lists; an empty encoder pool closes nothing and has a separate warning.
 
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -30,12 +30,20 @@ pub(super) enum Edge {
 }
 
 impl LoadLimits {
-    pub(super) fn edges(&self, said: &mut [Said], mut each: impl FnMut(&LoadLimitRule, Edge)) {
+    pub(super) fn edges(
+        &self,
+        said: &mut [Said],
+        between_lists: impl Fn(usize) -> bool,
+        mut each: impl FnMut(&LoadLimitRule, Edge),
+    ) {
         for ((rule, counted), said) in self.limits().zip(said) {
             if self.counts_nothing(rule) {
                 continue;
             }
             let stale = counted.load(Relaxed) == 0;
+            if stale && between_lists(rule.pool) {
+                continue;
+            }
             said.counted_once |= !stale;
             let idle = stale && rule.pool == Self::ENCODERS && self.encoders_absent();
             let unlisted = self.members[rule.pool].load(Relaxed) & !UNLISTED < 2;
@@ -57,12 +65,13 @@ impl LoadLimits {
     pub(super) fn say(
         &self,
         said: &mut [Said],
+        between_lists: impl Fn(usize) -> bool,
         admission: &str,
         model: &str,
         payloads: &mut DeferredPayloads,
     ) {
         let room = self.number();
-        self.edges(said, |rule, edge| {
+        self.edges(said, between_lists, |rule, edge| {
             let (role, load_limit) = (rule.role, rule.index);
             let emit = || match edge {
             Edge::Stale => warn!(

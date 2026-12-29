@@ -178,6 +178,7 @@ fn rows_named_out_of_order_past_the_pool_or_beside_a_column_stop_a_debug_build()
                     drawn_idle_peer: false,
                     tree: None,
                     cap: Cap::Unsaid,
+                    cut: false,
                 }),
                 ..RequestFacts::default()
             };

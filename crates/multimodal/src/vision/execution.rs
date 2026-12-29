@@ -260,6 +260,43 @@ pub(super) fn task_count_above(
     )
 }
 
+pub(crate) fn for_each_row_band(
+    out: &mut [u8],
+    scratch: &mut [u8],
+    rows: usize,
+    row_bytes: usize,
+    tasks: usize,
+    work: impl Fn(usize, &mut [u8], &mut [u8]) + Sync,
+) {
+    assert_eq!(
+        out.len(),
+        rows.saturating_mul(row_bytes),
+        "for_each_row_band output length must equal rows * row_bytes"
+    );
+    let tasks = tasks.max(1);
+    assert_eq!(scratch.len() % tasks, 0, "scratch not a multiple of tasks");
+    if tasks <= 1 {
+        work(0, out, scratch);
+        return;
+    }
+    let band_rows = rows.div_ceil(tasks);
+    let scratch_stride = scratch.len() / tasks;
+    scope(|spawner| {
+        let work = &work;
+        let (mut out_rest, mut scratch_rest, mut first_row) = (out, scratch, 0usize);
+        while first_row < rows {
+            let n = band_rows.min(rows - first_row);
+            let (band, tail) = out_rest.split_at_mut(n * row_bytes);
+            out_rest = tail;
+            let (buf, buf_tail) = scratch_rest.split_at_mut(scratch_stride);
+            scratch_rest = buf_tail;
+            let start = first_row;
+            first_row += n;
+            spawner.spawn(move |_| work(start, band, buf));
+        }
+    });
+}
+
 /// Whole tasks asked of the pool and not yet ended: the queue ahead of the next one, which
 /// [`BUSY_TASKS`] does not see (it counts at spawn, and a spawn itself waits for a pool thread).
 static WHOLE_TASKS: AtomicUsize = AtomicUsize::new(0);
@@ -319,6 +356,16 @@ pub(crate) fn scopes_entered() -> usize {
 pub(crate) static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
+pub(crate) fn free_workers() -> usize {
+    match parallelism() {
+        Parallelism::Inline => 0,
+        Parallelism::Pool(threads) => threads
+            .get()
+            .saturating_sub(BUSY_TASKS.load(Ordering::Relaxed)),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -333,6 +380,7 @@ mod tests {
         use crate::vision::{
             processors::{
                 glm53_flash::{WIRE_PATCHES_GRAIN as GG, WIRE_PATCHES_SPLIT_MIN_BYTES as GB},
+                muse_spark::{WIRE_PATCHES_GRAIN as MG, WIRE_PATCHES_SPLIT_MIN_BYTES as MB},
                 qwen_vl_base::{PATCH_BLOCKS_GRAIN as QG, PATCH_BLOCKS_SPLIT_MIN_BYTES as QB},
             },
             transforms::{
@@ -346,7 +394,7 @@ mod tests {
         const MIB12: usize = 12 << 20;
         const P: usize = PARALLEL_MIN_BYTES;
 
-        assert_eq!((QG, GG, DG), (32, 32, 32));
+        assert_eq!((QG, GG, DG, MG), (32, 32, 32, 32));
         let cases = [
             ("global_below", P, MIB2 - 1, usize::MAX, 1, 8, 1),
             ("global_at", P, MIB2, usize::MAX, 1, 8, 8),
@@ -365,6 +413,8 @@ mod tests {
             ("qwen_at", QB, MIB5, 576, QG, 8, 8),
             ("glm_below", GB, MIB4 - 1, 3136, GG, 8, 1),
             ("glm_at", GB, MIB4, 3136, GG, 8, 8),
+            ("muse_below", MB, MIB4 - 1, 1780, MG, 8, 1),
+            ("muse_at", MB, MIB4, 1784, MG, 8, 8),
             ("deint_below", DB, MIB12 - 1, (1 << 20) - 1, DG, 8, 1),
             ("deint_at", DB, MIB12, 1 << 20, DG, 8, 8),
             ("deint_1344", DB, 1344 * 1344 * 12, 1344 * 1344, DG, 8, 8),
@@ -525,5 +575,19 @@ mod tests {
             }
         });
         assert_eq!(count.load(Ordering::SeqCst), 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "for_each_row_band output length must equal rows * row_bytes")]
+    fn for_each_row_band_panics_on_mismatched_output_length() {
+        let mut out = [0u8; 5];
+        for_each_row_band(&mut out, &mut [], 2, 2, 2, |_, _, _| {});
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch not a multiple of tasks")]
+    fn for_each_row_band_panics_on_non_multiple_scratch_length() {
+        let (mut out, mut scratch) = ([0u8; 4], [0u8; 3]);
+        for_each_row_band(&mut out, &mut scratch, 2, 2, 2, |_, _, _| {});
     }
 }

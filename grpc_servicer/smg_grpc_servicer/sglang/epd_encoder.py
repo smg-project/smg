@@ -68,6 +68,14 @@ from .epd_staging_pool import (  # noqa: F401
     _rollback_staging_slot,
     _StagingSlotLease,
 )
+from .epd_video_inflight import (
+    _get_ephemeral_video_store,
+    _is_allocation_oom,
+    _prefix_mm_cache_enabled,
+    _register_ephemeral_video_interest,
+    _retain_ephemeral_video_slices,
+    _slice_video_preproc_for_forward,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -444,6 +452,18 @@ def _derive_item_key_from_rust_hash(
         hasher.update(b"\x00\x00\x00\x00")
     _update_hasher_video_timestamps(hasher, video_timestamps, present=video_timestamps_present)
     return hasher.digest()
+
+
+def _derive_compact_batch_keys(ns, mod, hashes, grids, spg=None, vts=None):
+    """Derive 32-byte item keys for every item in one compact Rust batch."""
+    n, has_ts = len(grids), vts is not None
+    keys = []
+    for i, (h, r) in enumerate(zip(hashes, grids)):
+        s = None if spg is None else (spg[i : i + 1] if len(spg) == n else spg)
+        keys.append(
+            _derive_item_key_from_rust_hash(ns, mod, h, r, s, vts[i] if has_ts else None, has_ts)
+        )
+    return keys
 
 
 _DEEPSEEK_V41_VISION_ATTRS = (
@@ -1011,30 +1031,16 @@ class RustPreprocessorBridge:
                         v41_token_counts.extend(batch_counts)
                     item_hashes = batch.get("item_hashes") or []
                     if req_keys_valid and len(item_hashes) == len(grid_rows):
-                        for row_idx, (rust_hash, row) in enumerate(zip(item_hashes, grid_rows)):
-                            item_spg = None
-                            if spg_tensor is not None:
-                                item_spg = (
-                                    spg_tensor[row_idx : row_idx + 1]
-                                    if len(spg_tensor) == len(grid_rows)
-                                    else spg_tensor
-                                )
-                            item_ts = (
-                                batch_video_timestamps[row_idx]
-                                if batch_video_timestamps is not None
-                                else None
+                        req_keys.extend(
+                            _derive_compact_batch_keys(
+                                self.stable_identity_ns,
+                                modality.name,
+                                item_hashes,
+                                grid_rows,
+                                spg_tensor,
+                                batch_video_timestamps,
                             )
-                            req_keys.append(
-                                _derive_item_key_from_rust_hash(
-                                    self.stable_identity_ns,
-                                    modality.name,
-                                    rust_hash,
-                                    row,
-                                    item_spg,
-                                    item_ts,
-                                    batch_video_timestamps is not None,
-                                )
-                            )
+                        )
                     elif req_keys_valid and need_legacy_keys:
                         batch_keys = _hash_batch_items(
                             self.stable_identity_ns,
@@ -1888,6 +1894,131 @@ async def _prepare_rank0_cache_plan(
         raise
 
 
+async def _dedup_compute_video_embedding(original, encoder, ctx, *, keep_on_gpu=False):
+    """Reuse ephemeral GPU video embeddings across overlapping TP=1 bursts and intra-request dupes."""
+    import torch
+
+    preproc, store = ctx.preprocess_result, _get_ephemeral_video_store(encoder)
+    rids = getattr(preproc, "_smg_batch_rids", None) or ((ctx.req_id,) if ctx.req_id else ())
+    try:
+        counts = [int(c) for c in preproc.token_counts]
+        n, keys = len(counts), getattr(preproc, "_smg_item_keys", None)
+        if (
+            _resolve_encoder_tp_size(encoder) != 1
+            or len(getattr(ctx, "items_per_req", None) or ()) != 1
+            or not (0 < n == ctx.num_items)
+            or (not keep_on_gpu and n <= 1)
+            or not (keys and len(keys) == n)
+            or _slice_video_preproc_for_forward(preproc, None, n) is None
+            or (not keep_on_gpu and _prefix_mm_cache_enabled(encoder))
+        ):
+            if store is not None and rids:
+                store.release(*rids)
+                rids = ()
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+
+        dev = _resolve_encoder_device(encoder) if keep_on_gpu else torch.device("cpu")
+        use_store = store is not None and keep_on_gpu and dev.type != "cpu"
+        hit_items = [
+            store.get(keys[i], expected_rows=counts[i], device=dev) if use_store else None
+            for i in range(n)
+        ]
+        hit_keys = {keys[i] for i, h in enumerate(hit_items) if h is not None}
+        miss_groups = _dedup_miss_indices(
+            keys, counts, [i for i, h in enumerate(hit_items) if h is None]
+        )
+        fwd = list(miss_groups)
+        if not fwd:
+            try:
+                with torch.no_grad():
+                    return hit_items[0].clone() if n == 1 else torch.cat(hit_items, dim=0)
+            except BaseException as exc:
+                if not _is_allocation_oom(exc):
+                    raise
+                logger.warning("Ephemeral GPU video hit copy failed (%s); recomputing", str(exc))
+                store.evict(*hit_keys)
+                hit_items, hit_keys = [None] * n, set()
+                miss_groups = _dedup_miss_indices(keys, counts, range(n))
+                fwd = list(miss_groups)
+        if not hit_keys and len(fwd) >= n and not use_store:
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+        bp = _slice_video_preproc_for_forward(preproc, fwd, n)
+        mm_items = (
+            encoder._build_model_mm_items(ctx.mm_feature, bp, fwd, ctx.modality) if bp else None
+        )
+        if not isinstance(mm_items, (list, tuple)) or not mm_items:
+            hit_items = mm_items = bp = None
+            if store is not None and rids:
+                store.release(*rids)
+                rids = ()
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+
+        fwd_tokens, t0 = [counts[i] for i in fwd], time.perf_counter()
+        try:
+            with torch.inference_mode():
+                emb = _normalize_feature_output(
+                    ctx.get_feature_fn(mm_items), expected_token_counts=fwd_tokens
+                )
+                emb = emb if keep_on_gpu else emb.cpu()
+        finally:
+            mm_items = bp = None
+        shape = getattr(emb, "shape", None)
+        if not shape or int(shape[0]) != sum(fwd_tokens):
+            got = int(shape[0]) if shape else "shapeless"
+            msg = "Video dedup forward returned %s rows for %d tokens of %d/%d videos; recomputing"
+            logger.warning(msg, got, sum(fwd_tokens), len(fwd), n)
+            hit_items = emb = None
+            if store is not None and rids:
+                store.release(*rids)
+                rids = ()
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+
+        srv = sys.modules.get("sglang.srt.disaggregation.encoder.server")
+        collector = getattr(srv, "encoder_metrics_collector", None) if srv else None
+        if collector is not None and not ctx.is_health_check:
+            collector.observe_model_forward(time.perf_counter() - t0, modality="video")
+
+        emb = emb if emb.is_contiguous() else emb.contiguous()
+        slices = (emb,) if len(fwd) == 1 else torch.split(emb, fwd_tokens, dim=0)
+        for slc, rep_idx in zip(slices, fwd):
+            for item_idx in miss_groups[rep_idx]:
+                hit_items[item_idx] = slc
+
+        # Allocate the current request's required output before admitting speculative peer clones.
+        retry_original = False
+        if not hit_keys and len(fwd) == n:
+            result = emb
+        else:
+            try:
+                with torch.no_grad():
+                    result = torch.cat(hit_items, dim=0)
+            except BaseException as exc:
+                if not _is_allocation_oom(exc):
+                    raise
+                logger.warning("Ephemeral GPU video concat failed (%s); recomputing", str(exc))
+                if store is not None and hit_keys:
+                    store.evict(*hit_keys)
+                if store is not None and rids:
+                    store.release(*rids)
+                    rids = ()
+                retry_original = True
+        if retry_original:
+            # Exit the except block first so exc.__traceback__ drops hit_items/emb frames before retry.
+            hit_items = slices = slc = emb = None
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+        # Drop consumed hits and release this request's interest before reserving peer clones.
+        hit_items = None
+        if store is not None and rids:
+            store.release(*rids)
+            rids = ()
+        if use_store and emb.device.type != "cpu":
+            await _retain_ephemeral_video_slices(store, keys, slices, fwd, (), emb.device)
+        return result
+    finally:
+        if store is not None and rids:
+            store.release(*rids)
+
+
 async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu=False):
     """Cache per-item image embeddings across turns and fused multi-request batches."""
     import torch
@@ -1898,7 +2029,12 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
     has_cache_hit = bool(getattr(preproc, "_smg_has_cache_hit", False)) or pinned_embs is not None
     tp_size = _resolve_encoder_tp_size(encoder)
 
-    if ctx.is_health_check or getattr(ctx.modality, "name", "") != "IMAGE" or ctx.num_items <= 0:
+    if ctx.is_health_check or ctx.num_items <= 0:
+        return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+    modality_name = getattr(ctx.modality, "name", "")
+    if modality_name == "VIDEO":
+        return await _dedup_compute_video_embedding(original, encoder, ctx, keep_on_gpu=keep_on_gpu)
+    if modality_name != "IMAGE":
         return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
 
     token_counts = [int(c) for c in preproc.token_counts]
@@ -2223,6 +2359,8 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
     )
     if tp_size > 1 and encoder.rank != 0:
         _release_follower_inputs(encoder)
+    if rank == 0 and tp_size == 1:
+        _get_ephemeral_video_store(encoder, create=True)
     _install_mooncake_staging_pool(encoder)
     if hasattr(encoder, "cache_namespace"):
         encoder.cache_namespace = (
@@ -3181,13 +3319,21 @@ class NativeEncoder:
                         {"send_sockets": send_sockets} if send_sockets is not None else {}
                     )
                     with entry.retain():
+                        video_store = video_rid = None
                         try:
+                            if modality_str.lower() == "video":
+                                mod_name = getattr(modality, "name", modality_str.upper())
+                                video_store, video_rid = _register_ephemeral_video_interest(
+                                    encoder, mod_name, artifact_v2, item_count, rid
+                                )
                             if use_side_pinned and pinned is not None:
                                 pinned_map[rid] = pinned
                             await execute_encode_pipeline(
                                 encoder, self.submitter, native, **pipeline_kwargs
                             )
                         finally:
+                            if video_store is not None and video_rid is not None:
+                                video_store.release(video_rid)
                             # A native scheduler may retain its last PendingRequest while idle.
                             native.pop("mm_items", None)
                             if use_side_pinned and isinstance(pinned_map, dict):
@@ -3329,6 +3475,10 @@ class NativeEncoder:
     def close(self):
         """Mark the encoder shutting down and wake all pending receiver waiters."""
         self.closed = True
+        if (
+            store := _get_ephemeral_video_store(getattr(self.backend, "encoder", None))
+        ) is not None:
+            store.clear()
         for rid in list(self.waiters):
             self._wake_waiters(rid, "closed")
         self.waiters.clear()
@@ -3596,6 +3746,8 @@ async def serve_native(config, backend, reserve_cpu=None):
             item_cache = getattr(backend.encoder, "_smg_item_cache", None)
             staging_pool = getattr(backend.encoder, "_smg_mooncake_staging_pool", None)
             try:
+                if (store := _get_ephemeral_video_store(backend.encoder)) is not None:
+                    store.clear()
                 if callable(getattr(item_cache, "close", None)):
                     try:
                         closed_ok = item_cache.close(wait=True, timeout=min(0.25, remaining()))

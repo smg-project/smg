@@ -52,8 +52,10 @@ fn candidate_record() -> &'static [&'static str] {
     mirrored::candidate()
 }
 
+/// `cut` is the engine's own word and crosses in neither contract.
 fn affinity_record() -> &'static [&'static str] {
-    mirrored::affinity_facts()
+    let listed = mirrored::affinity_facts();
+    listed.strip_suffix(&["cut"]).unwrap_or(listed)
 }
 
 fn request_record() -> &'static [&'static str] {
