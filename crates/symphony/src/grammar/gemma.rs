@@ -1,6 +1,6 @@
 //! Gemma's calls, written from the table's markers as Gemma 4's `format_argument` macro writes
-//! them; every bound falls back to a string or a bare literal (an object's members to any pairs
-//! of a key and one), since the tag format has no rule that names itself.
+//! them; open objects, open lists and untyped values admit nested containers to [`OPEN_DEPTH`]
+//! levels before falling back to a string or a bare literal, since structural tags cannot recurse.
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
@@ -20,6 +20,8 @@ const DEPTH: usize = 8;
 const TYPES: [&str; 7] = [
     "string", "integer", "number", "boolean", "null", "object", "array",
 ];
+/// Nested container levels admitted inside an open object, open list or untyped parameter.
+const OPEN_DEPTH: usize = 2;
 /// How many values a tag spells before the rest give way to a string or a bare literal: the walk
 /// down a schema is depth first and eager, so this bounds its work whatever the schema's shape.
 const VALUES: usize = 256;
@@ -80,7 +82,7 @@ impl Ends<'_> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return self.any_members();
+            return self.any_members(OPEN_DEPTH);
         };
         let required: Vec<&str> = keyword(schema, target, "required")
             .and_then(Value::as_array)
@@ -106,20 +108,20 @@ impl Ends<'_> {
         if joined_nodes(&weights) <= NODES {
             joined(&pairs, ",")
         } else {
-            self.any_members()
+            self.any_members(OPEN_DEPTH)
         }
     }
 
     fn value(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
         let (Some(depth), Some(values)) = (walk.depth.checked_sub(1), walk.values.checked_sub(1))
         else {
-            return self.any_value();
+            return self.any_value(0);
         };
         walk.values = values;
         let pointer = schema.get("$ref").and_then(Value::as_str);
         if let Some(pointer) = pointer {
             if walk.expanding.iter().any(|seen| seen == pointer) {
-                return self.any_value();
+                return self.any_value(0);
             }
             walk.expanding.push(pointer.to_string());
         }
@@ -165,7 +167,7 @@ impl Ends<'_> {
                     Some(self.typed(&single, definitions, walk))
                 })
                 .collect();
-            return one_of(branches, || self.any_value());
+            return one_of(branches, || self.any_value(OPEN_DEPTH));
         }
         for union in ["anyOf", "oneOf"] {
             if let Some(members) = keyword(schema, target, union).and_then(Value::as_array) {
@@ -173,7 +175,7 @@ impl Ends<'_> {
                     .iter()
                     .map(|member| self.value(member, definitions, walk))
                     .collect();
-                return one_of(branches, || self.any_value());
+                return one_of(branches, || self.any_value(OPEN_DEPTH));
             }
         }
         if let Some(options) = keyword(schema, target, "enum").and_then(Value::as_array) {
@@ -203,7 +205,7 @@ impl Ends<'_> {
             Some(("array", _)) => self.list(schema, definitions, walk),
             Some(("null", _)) => Grammar::ConstString(self.spelling.null.to_string()),
             Some((_, value)) => value,
-            None => self.any_value(),
+            None => self.any_value(OPEN_DEPTH),
         }
     }
 
@@ -211,7 +213,7 @@ impl Ends<'_> {
         let target = definitions.target_of(schema);
         let item = match keyword(schema, target, "items") {
             Some(items) if items.is_object() => self.value(items, definitions, walk),
-            _ => self.any_value(),
+            _ => self.any_value(OPEN_DEPTH),
         };
         Grammar::Sequence(vec![
             Grammar::ConstString("[".to_string()),
@@ -235,15 +237,28 @@ impl Ends<'_> {
         format!("{LITERALS}|{}", self.spelling.null)
     }
 
-    fn any_value(&self) -> Grammar {
-        Grammar::Or(vec![self.string(), Grammar::Regex(self.literal())])
+    fn any_value(&self, depth: usize) -> Grammar {
+        let mut choices = vec![self.string(), Grammar::Regex(self.literal())];
+        if let Some(below) = depth.checked_sub(1) {
+            choices.push(Grammar::Sequence(vec![
+                Grammar::ConstString("{".to_string()),
+                self.any_members(below),
+                Grammar::ConstString("}".to_string()),
+            ]));
+            choices.push(Grammar::Sequence(vec![
+                Grammar::ConstString("[".to_string()),
+                Grammar::Optional(Box::new(repeated(self.any_value(below), ","))),
+                Grammar::ConstString("]".to_string()),
+            ]));
+        }
+        Grammar::Or(choices)
     }
 
-    fn any_members(&self) -> Grammar {
+    fn any_members(&self, depth: usize) -> Grammar {
         let pair = Grammar::Sequence(vec![
             Grammar::Regex(KEY.to_string()),
             Grammar::ConstString(":".to_string()),
-            self.any_value(),
+            self.any_value(depth),
         ]);
         Grammar::Optional(Box::new(repeated(pair, ",")))
     }
@@ -293,12 +308,31 @@ mod tests {
         ]})
     }
 
-    fn literal() -> String {
-        format!("{LITERALS}|null")
+    fn untyped_with(string: &Value, null: &str, depth: usize) -> Value {
+        let mut choices = vec![
+            string.clone(),
+            value!({"type": "regex", "pattern": format!("{LITERALS}|{null}")}),
+        ];
+        if let Some(below) = depth.checked_sub(1) {
+            let item = untyped_with(string, null, below);
+            let pair = value!({"type": "sequence", "elements": [
+                {"type": "regex", "pattern": KEY},
+                {"type": "const_string", "value": ":"},
+                item,
+            ]});
+            let list = |one: Value| value!({"type": "optional", "content": {"type": "sequence", "elements": [one, {"type": "star", "content": then(one)}]}});
+            choices.push(value!({"type": "sequence", "elements": [{"type": "const_string", "value": "{"}, list(pair), {"type": "const_string", "value": "}"}]}));
+            choices.push(value!({"type": "sequence", "elements": [{"type": "const_string", "value": "["}, list(item), {"type": "const_string", "value": "]"}]}));
+        }
+        value!({"type": "or", "elements": choices})
     }
 
     fn untyped() -> Value {
-        value!({"type": "or", "elements": [text(), {"type": "regex", "pattern": literal()}]})
+        untyped_with(&text(), "null", 2)
+    }
+
+    fn scalar() -> Value {
+        untyped_with(&text(), "null", 0)
     }
 
     fn pair(key: &str, value: Value) -> Value {
@@ -417,10 +451,7 @@ mod tests {
             {"type": "const_string", "value": "true"},
             {"type": "const_string", "value": "false"},
         ]});
-        let extra = value!({"type": "or", "elements": [
-            string,
-            {"type": "regex", "pattern": format!("{LITERALS}|None")},
-        ]});
+        let extra = untyped_with(&string, "None", 2);
         assert_eq!(
             payload,
             value!({"format": {
@@ -578,7 +609,7 @@ mod tests {
         let members = members["elements"].as_array().expect("four pairs");
         let node = value!({"type": "sequence", "elements": [
             {"type": "const_string", "value": "{"},
-            {"type": "sequence", "elements": [pair("child", untyped())]},
+            {"type": "sequence", "elements": [pair("child", scalar())]},
             {"type": "const_string", "value": "}"},
         ]});
         let list_of = |item: Value| {
@@ -612,7 +643,7 @@ mod tests {
                 ]})
             ))
         );
-        assert_eq!(members[3], then(pair("tree", list_of(untyped()))));
+        assert_eq!(members[3], then(pair("tree", list_of(scalar()))));
     }
 
     #[test]
@@ -731,6 +762,12 @@ mod tests {
                 text(),
             ]})
         );
+        for open in [value!({"type": []}), value!({"anyOf": []})] {
+            assert_eq!(
+                ends.value(&open, definitions, &mut Walk::new()).to_json(),
+                untyped()
+            );
+        }
     }
 
     #[test]
@@ -782,7 +819,7 @@ mod tests {
         let grammar = ends.members(&schema, Definitions::of(&schema), &mut Walk::new());
         let written = serde_json::to_string(&grammar.to_json()).expect("JSON");
         assert_eq!(written.matches("\"n:\"").count(), DEPTH + 1, "{written}");
-        let untyped = serde_json::to_string(&pair("n", untyped())).expect("JSON");
+        let untyped = serde_json::to_string(&pair("n", scalar())).expect("JSON");
         assert!(written.contains(&untyped), "{written}");
         let string = serde_json::to_string(&pair("n", text())).expect("JSON");
         assert!(!written.contains(&string), "{written}");
