@@ -762,6 +762,56 @@ async fn two_names_loading_one_directory_at_once_hold_one_tokenizer() {
     }
 }
 
+/// Two names that fetch one worker bundle hold one tokenizer and each its multimodal config. Other
+/// bytes, another chat template or the remote-code policy make another tokenizer.
+#[tokio::test]
+async fn two_names_over_one_worker_bundle_hold_one_tokenizer() {
+    let dir = test_support::tokenizer_dir();
+    let template = dir.path().join("named.jinja");
+    std::fs::write(&template, "named").unwrap();
+    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
+    let served = |model_type: &str| {
+        let config = format!(r#"{{"model_type": "{model_type}"}}"#);
+        bundle_of([
+            ("tokenizer.json", tokenizer.clone()),
+            ("config.json", config),
+        ])
+    };
+    let (bundle, other) = (served("one"), served("other"));
+    let app_context = app_context(WorkerRegistry::new());
+    let trusting = app_context_for_tests(
+        RouterConfig {
+            trust_remote_code: true,
+            ..RouterConfig::default()
+        },
+        Arc::new(WorkerRegistry::new()),
+    );
+    let install = async |context: &AppContext, id: &str, bundle: &StreamBundle, template| {
+        let fetched =
+            StreamBundle::from_bytes(&bundle.read_bytes().unwrap(), bundle.sha256.clone());
+        install_bundle(context, id, id, fetched.unwrap(), template)
+            .await
+            .unwrap()
+    };
+
+    let first = install(&app_context, "first", &bundle, None).await;
+    let second = install(&app_context, "second", &bundle, None).await;
+    assert!(Arc::ptr_eq(&first, &second));
+    for id in ["first", "second"] {
+        let config = app_context.multimodal_config_registry.get(id);
+        assert!(config.is_some(), "{id} has the bundle's config");
+    }
+
+    let template = template.to_str();
+    for apart in [
+        install(&app_context, "bytes", &other, None).await,
+        install(&app_context, "template", &bundle, template).await,
+        install(&trusting, "policy", &bundle, None).await,
+    ] {
+        assert!(!Arc::ptr_eq(&first, &apart));
+    }
+}
+
 /// A tokenizer file rewritten between two loads is read anew: the later
 /// name gets the new vocabulary, the earlier one keeps what it loaded.
 #[tokio::test]

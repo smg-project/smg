@@ -106,6 +106,18 @@ impl FilesRead {
         }
         Some(Self(*hasher.finalize().as_bytes()))
     }
+
+    /// A worker's bundle, by its verified digest and the chat template file loaded over it.
+    /// The key context keeps it apart from every hash of [`Self::of`].
+    pub(super) fn of_bundle(sha256: &str, chat_template: Option<&str>) -> Option<Self> {
+        let mut hasher = blake3::Hasher::new_derive_key("smg worker tokenizer bundle");
+        hasher.update(sha256.as_bytes());
+        if let Some(template) = chat_template {
+            hasher.update(blake3::hash(&fs::read(template).ok()?).as_bytes());
+            hasher.update(template.as_bytes());
+        }
+        Some(Self(*hasher.finalize().as_bytes()))
+    }
 }
 
 /// Hold the mutex through the load so concurrent callers can reuse the same tokenizer.
