@@ -60,6 +60,7 @@ use crate::{
     routers::{
         common::{
             json_response, lora, placement,
+            realtime_placement::GatewayRealtimePlacer,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -86,6 +87,11 @@ pub struct GrpcRouter {
     responses_context: Option<ResponsesContext>,
     retry_config: RetryConfig,
     max_buffered_request_bytes: u64,
+    #[expect(
+        dead_code,
+        reason = "used by the native realtime WebSocket handler in #14052"
+    )]
+    realtime_placer: Arc<GatewayRealtimePlacer>,
 }
 
 impl GrpcRouter {
@@ -208,7 +214,18 @@ impl GrpcRouter {
             responses_context,
             retry_config: ctx.router_config.effective_retry_config(),
             max_buffered_request_bytes: ctx.router_config.max_buffered_request_bytes,
+            realtime_placer: ctx.realtime_placer.clone(),
         })
+    }
+
+    /// Shared Realtime placement and admission tracker used by native gRPC session handlers.
+    #[must_use]
+    #[expect(
+        dead_code,
+        reason = "used by the native realtime WebSocket handler in #14052"
+    )]
+    pub fn realtime_placer(&self) -> &Arc<GatewayRealtimePlacer> {
+        &self.realtime_placer
     }
 
     /// Retry overrides are keyed by canonical model ID, so `model_id` must already be canonical; an

@@ -1188,6 +1188,31 @@ async fn per_model_notify_does_not_wake_unrelated_model_and_prunes() {
     assert_eq!(tracker.entries.len(), 0);
 }
 
+#[test]
+fn compute_native_ask_wait_caps_to_configured_and_upper_bound() {
+    let ms = Duration::from_millis;
+    assert_eq!(compute_native_ask_wait(ms(5), Some(ms(10_000))), ms(5));
+    assert_eq!(
+        compute_native_ask_wait(ms(2_000), Some(ms(10_000))),
+        NATIVE_CONTROLLER_ASK_WAIT
+    );
+    assert_eq!(compute_native_ask_wait(ms(50), Some(ms(12))), ms(12));
+    assert_eq!(
+        compute_native_ask_wait(Duration::ZERO, Some(ms(10))),
+        Duration::from_nanos(1)
+    );
+    assert_eq!(
+        compute_native_ask_wait(ms(5), Some(Duration::ZERO)),
+        Duration::ZERO
+    );
+    assert_eq!(compute_native_ask_wait(ms(10), None), ms(10));
+    assert_eq!(
+        compute_native_ask_wait(ms(2_000), None),
+        NATIVE_CONTROLLER_ASK_WAIT
+    );
+    assert_eq!(compute_native_ask_wait(Duration::ZERO, None), ms(1));
+}
+
 #[tokio::test]
 async fn explicit_model_cards_still_enforce_caps_model_id_and_aliases() {
     let (workers, _, placer) = make_placer();
@@ -2477,6 +2502,10 @@ fn probe_cursor_stalled_lift_and_incremental_engine_exclusions() {
     excl.ensure_engine_ids(&routing, RoutingPool::GrpcPipelineRegular, None);
     assert_eq!(excl.cached_engine_ids.len(), 5);
     assert_eq!(excl.engine_listener_count, 5);
+    let ranks0 = routing.ranks_at(RoutingPool::GrpcPipelineRegular, "grpc://dp-0:50051");
+    let alt_id = worker_id(ranks0[1].as_ref());
+    assert!(excl.update_engine_representative("grpc://dp-0:50051", alt_id));
+    assert!(!excl.update_engine_representative("grpc://dp-0:50051", alt_id));
 
     // When `native_view` is supplied, use its published per-listener representative (e.g. rank 3
     // when ranks 0..3 are not advertised) in O(1) without probing siblings.
