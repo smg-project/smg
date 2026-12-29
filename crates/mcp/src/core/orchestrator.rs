@@ -629,7 +629,7 @@ impl ToolExecutionResult {
                 error_message: Some(
                     "Tool requires approval (not supported in this context)".to_string(),
                 ),
-                error_kind: Some("approval"),
+                error_kind: Some(McpError::APPROVAL),
                 duration: pending.duration,
             },
         }
@@ -1209,7 +1209,7 @@ impl McpOrchestrator {
                     output: serde_json::json!({ "error": &err }),
                     is_error: true,
                     error_message: Some(err),
-                    error_kind: Some("tool_not_found"),
+                    error_kind: Some(McpError::TOOL_NOT_FOUND),
                     duration: start.elapsed(),
                 })
             }
