@@ -89,28 +89,11 @@ fn say(placement: &mut Placement<'static>, side: Side, end: End) {
     }
 }
 
-#[cfg(feature = "follower")]
-fn say_prefill_deferred(placement: &mut Placement<'static>, end: End) -> Option<DeferredClose> {
-    if let Some(outcome) = end.outcome {
-        return placement.reported_prefill_deferred(outcome, end.at);
-    }
-    placement.tell(Side::Prefill, None);
-    let held = placement.held.guard_mut()?;
-    held.released_prefill_deferred(ReleaseReason::Abandoned, end.at)
-}
-
 impl Pair {
     fn end_held_prefill(&mut self) {
         if let Some(end) = self.held_end.take() {
             say(&mut self.placement, Side::Prefill, end);
         }
-    }
-
-    #[cfg(feature = "follower")]
-    fn end_held_prefill_deferred(&mut self) -> Option<DeferredClose> {
-        self.held_end
-            .take()
-            .and_then(|end| say_prefill_deferred(&mut self.placement, end))
     }
 
     fn ended(&mut self, side: Side, end: End) {
@@ -221,23 +204,22 @@ impl Of {
     }
 
     #[cfg(feature = "follower")]
+    fn is_remote_link(&self) -> bool {
+        match self {
+            Self::Whole(placement) => placement.is_remote_link(),
+            Self::Shared(pair) => pair.lock().placement.is_remote_link(),
+        }
+    }
+
+    #[cfg(feature = "follower")]
     fn try_sent_on_session(
         &mut self,
         side: Side,
         expected: u64,
-    ) -> Result<Option<DeferredClose>, (SessionGone, Option<DeferredClose>)> {
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
         match self {
-            Self::Whole(placement) => placement.try_sent_on_session(side, expected).map(|()| None),
-            Self::Shared(pair) => {
-                let mut pair = pair.lock();
-                pair.placement.try_sent_on_session(side, expected)?;
-                let teardown = if side == Side::Decode {
-                    pair.end_held_prefill_deferred()
-                } else {
-                    None
-                };
-                Ok(teardown)
-            }
+            Self::Whole(placement) => placement.try_sent_on_session(side, expected),
+            Self::Shared(pair) => pair.lock().placement.try_sent_on_session(side, expected),
         }
     }
 
@@ -450,13 +432,39 @@ impl PlacementSide {
     }
 
     #[cfg(feature = "follower")]
+    pub(super) fn is_remote_link(&self) -> bool {
+        match &self.kept {
+            Kept::Own(of) => of.is_remote_link(),
+            Kept::Told(told) => told.lock().of.is_remote_link(),
+        }
+    }
+
+    #[cfg(feature = "follower")]
     pub(super) fn try_sent_on_session(
         &mut self,
         expected: u64,
-    ) -> Result<Option<DeferredClose>, (SessionGone, Option<DeferredClose>)> {
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
         match &mut self.kept {
             Kept::Own(of) => of.try_sent_on_session(self.side, expected),
             Kept::Told(told) => told.lock().of.try_sent_on_session(self.side, expected),
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn flush_held_prefill(&mut self) {
+        if self.side != Side::Decode {
+            return;
+        }
+        let pair = match &self.kept {
+            Kept::Own(Of::Shared(pair)) => Some(Arc::clone(pair)),
+            Kept::Told(told) => match &told.lock().of {
+                Of::Shared(pair) => Some(Arc::clone(pair)),
+                Of::Whole(_) => None,
+            },
+            Kept::Own(Of::Whole(_)) => None,
+        };
+        if let Some(pair) = pair {
+            pair.lock().end_held_prefill();
         }
     }
 

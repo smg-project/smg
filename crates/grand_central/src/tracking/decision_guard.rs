@@ -586,26 +586,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Some((taken, target))
     }
 
-    #[cfg(all(feature = "in-process", feature = "follower"))]
-    fn say_deferred(
-        &self,
-        lease: LeaseId,
-        side: Side,
-        said: Said,
-        now: Instant,
-    ) -> Option<DeferredClose> {
-        match &self.arm {
-            Arm::Engine { door, gateway } => {
-                if let Some(held) = self.held() {
-                    debug_assert_eq!(held.lease.id, lease, "a handle says of its own lease");
-                    door.say(*gateway, &held, said, now);
-                }
-                None
-            }
-            Arm::Link(linked) => linked
-                .link
-                .queue_frame_deferred(wire::frame(lease, side, said)),
-        }
+    #[cfg(feature = "follower")]
+    pub(super) fn is_remote_link(&self) -> bool {
+        matches!(self.arm, Arm::Link(_))
     }
 
     #[inline(always)]
@@ -853,88 +836,6 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// Gives up the decode side alone.
     pub fn released_decode(&mut self, reason: ReleaseReason, now: Instant) {
         self.decode = self.release(self.decode, reason, now);
-    }
-
-    #[cfg(all(feature = "in-process", feature = "follower"))]
-    pub(super) fn completed_prefill_deferred(
-        &mut self,
-        outcome: &Outcome,
-        now: Instant,
-    ) -> Option<DeferredClose> {
-        let mut teardown = None;
-        if let Owed::Dispatch {
-            lease,
-            side,
-            decided,
-        } = self.owed
-        {
-            let dispatch = Dispatch {
-                target_index: self.index,
-                side,
-                since_decision_micros: micros(now.saturating_duration_since(decided)),
-            };
-            teardown = self.say_deferred(lease, side, Said::Dispatched(dispatch, now), now);
-            self.owed = Owed::Completion {
-                lease,
-                side,
-                sent: now,
-                worker: self.target.id,
-            };
-            if let Some(leased) = &mut self.decided.lease {
-                leased.lease.target_index = self.index;
-            }
-        }
-        let Owed::Completion { lease, side, .. } = self.owed else {
-            return teardown;
-        };
-        self.owed = Owed::Nothing;
-        let outcome = Outcome {
-            side: if side == Side::Prefill {
-                side
-            } else {
-                outcome.side
-            },
-            ..*outcome
-        };
-        let end_teardown = self.say_deferred(lease, side, Said::Completed(outcome), now);
-        if side == Side::Prefill && matches!(self.decode, Owed::Later { .. }) {
-            self.decode = Owed::Nothing;
-        }
-        teardown.or(end_teardown)
-    }
-
-    #[cfg(all(feature = "in-process", feature = "follower"))]
-    pub(super) fn released_prefill_deferred(
-        &mut self,
-        reason: ReleaseReason,
-        now: Instant,
-    ) -> Option<DeferredClose> {
-        let owed = std::mem::replace(&mut self.owed, Owed::Nothing);
-        let teardown = match owed {
-            Owed::Nothing | Owed::Later { .. } => None,
-            Owed::Dispatch { lease, side, .. } => {
-                let released = (side != Side::Single).then_some(side);
-                self.say_deferred(lease, side, Said::Released(released, reason), now)
-            }
-            Owed::Completion {
-                lease,
-                side,
-                sent,
-                worker,
-            } => {
-                let cancelled = Outcome {
-                    side,
-                    served: worker,
-                    duration_micros: micros(now.saturating_duration_since(sent)),
-                    ..Outcome::reported(0, TransportClass::Cancelled)
-                };
-                self.say_deferred(lease, side, Said::Completed(cancelled), now)
-            }
-        };
-        if matches!(self.decode, Owed::Later { .. }) {
-            self.decode = Owed::Nothing;
-        }
-        teardown
     }
 
     #[cfg(feature = "in-process")]

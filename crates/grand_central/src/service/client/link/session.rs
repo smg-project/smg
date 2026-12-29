@@ -926,18 +926,8 @@ impl Shared {
     }
 
     pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
-        if let Some(teardown) = self.report_deferred(frame, single) {
-            teardown.finish();
-        }
-    }
-
-    pub(super) fn report_deferred(
-        &self,
-        frame: gateway_frame::Frame,
-        single: bool,
-    ) -> Option<super::DeferredClose> {
         let mut retired = Marks::default();
-        Self::report_locked(self.state.lock(), frame, single, &mut retired)
+        Self::report_locked(self.state.lock(), frame, single, &mut retired);
     }
 
     fn report_locked(
@@ -945,7 +935,7 @@ impl Shared {
         mut frame: gateway_frame::Frame,
         single: bool,
         retired: &mut Marks,
-    ) -> Option<super::DeferredClose> {
+    ) {
         if let gateway_frame::Frame::Completed(ended) = &mut frame {
             let cancelled = ended.class() == completed::Class::Cancelled;
             let wait = state.wait_of(ended.lease_id);
@@ -963,22 +953,20 @@ impl Shared {
                 .is_some_and(Held::single);
         let Some(open) = state.open.as_ref() else {
             state.wait(frame, single, retired);
-            return None;
+            return;
         };
         match open.reports.try_send((frame, single.then(Instant::now))) {
-            Ok(()) => {
-                state.left(lease, retired);
-                None
-            }
+            Ok(()) => state.left(lease, retired),
             Err(mpsc::error::TrySendError::Full((frame, _))) => {
                 let full = state.close(Error::FrameQueueFull);
                 state.wait(frame, single, retired);
                 drop(state);
-                full.map(super::DeferredClose::new)
+                if let Some(open) = full {
+                    open.drop_contained();
+                }
             }
             Err(mpsc::error::TrySendError::Closed((frame, _))) => {
                 state.wait(frame, single, retired);
-                None
             }
         }
     }
@@ -1371,11 +1359,7 @@ impl Shared {
                 // its release waits in `line`, as it was never dispatched. A decode call's release
                 // is skipped once session close, `again`, a dispatch, or decode end retired it.
                 if state.rollback(mem::take(&mut provisional), ended(&frame), &mut retired) {
-                    if let Some(teardown) =
-                        Self::report_locked(state, frame, side == Side::Single, &mut retired)
-                    {
-                        teardown.finish();
-                    }
+                    Self::report_locked(state, frame, side == Side::Single, &mut retired);
                 }
             } else {
                 self.report(frame, side == Side::Single);
@@ -1443,9 +1427,7 @@ impl Shared {
         state.turned.remove(&id);
         state.remember_gone(id);
         if let Some(frame) = frame {
-            if let Some(teardown) = Self::report_locked(state, frame, false, &mut retired) {
-                teardown.finish();
-            }
+            Self::report_locked(state, frame, false, &mut retired);
         } else {
             drop(state);
         }
