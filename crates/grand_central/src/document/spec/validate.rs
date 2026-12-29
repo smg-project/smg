@@ -292,7 +292,7 @@ fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(
             });
         }
         let counts = [
-            ("ttl_s", u64::from(spec.ttl_s)),
+            ("ttl_s", u64::from(spec.ttl_seconds())),
             ("max_size", spec.max_size),
             ("sweep_s", u64::from(spec.sweep_s)),
         ];

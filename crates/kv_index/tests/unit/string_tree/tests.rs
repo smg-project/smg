@@ -81,13 +81,13 @@ fn test_match_and_insert_with_populates_matched_tenants() {
 #[test]
 fn test_matched_tenants_across_cardinalities() {
     let tree = Tree::new();
-    let mut expected: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut expected: HashSet<String> = HashSet::new();
     for count in 1..=(MATCHED_TENANTS_CAP + 4) {
         let name = format!("card-str-{count}");
         tree.insert_text("shared prefix node", &name);
         expected.insert(name);
         let res = tree.match_prefix_with_counts("shared prefix node");
-        let got: std::collections::HashSet<String> = res
+        let got: HashSet<String> = res
             .matched_tenants
             .iter()
             .map(ToString::to_string)
@@ -2863,7 +2863,7 @@ fn a_repaired_path_leaves_a_requests_hash_in_place_and_names_an_unnamed_node() {
     let request = crate::hash_node_path("hello world?");
     let repair = crate::hash_node_path("hello world");
     tree.insert_text_with_hash("hello world", "t1", request);
-    tree.insert_text_with_hash_unless_named("hello world", "t2", repair);
+    tree.insert_text_with_hash_unless_named("hello world", "t2", repair, None);
     assert_eq!(tree.hashed_paths(), 1);
     assert_eq!(tree.tenant_char_size(&tenant("t2")), 11 + NODE_WEIGHT);
     assert!(tree.insert_tenant_by_hash(request, "t3"));
@@ -2874,6 +2874,7 @@ fn a_repaired_path_leaves_a_requests_hash_in_place_and_names_an_unnamed_node() {
         "other text",
         "t2",
         crate::hash_node_path("other text"),
+        None,
     );
     assert_eq!(tree.hashed_paths(), 2);
     assert!(tree.insert_tenant_by_hash(crate::hash_node_path("other text"), "t3"));
@@ -3031,7 +3032,7 @@ fn the_empty_text_names_nothing() {
     let tree = Tree::new();
     let empty = crate::hash_node_path("");
     tree.insert_text_with_hash("", "t1", empty);
-    tree.insert_text_with_hash_unless_named("", "t1", empty);
+    tree.insert_text_with_hash_unless_named("", "t1", empty, None);
     tree.match_and_insert_with_hash("", Some(empty), |_| Some("t1"));
     assert_eq!(tree.hashed_paths(), 0);
     assert!(!tree.insert_tenant_by_hash(empty, "t2"));
@@ -6045,7 +6046,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         let ts_before = r_b.tenant_last_access_time.get("T").unwrap();
         let mut updated = false;
         for _ in 0..1_024 {
-            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2);
+            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
             if r_b.tenant_last_access_time.get("T").unwrap() > ts_before {
                 updated = true;
                 break;
@@ -6058,7 +6059,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         assert!(!r_b.tenant_last_access_time.contains_key("T"));
 
         for _ in 0..256 {
-            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2);
+            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
         }
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(
@@ -6691,7 +6692,7 @@ fn leaf_touch_purge_still_registers_hash_for_surviving_owner() {
 
         match mode {
             Mode::RepairUnlessNamed => {
-                tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash);
+                tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash, None);
             }
             Mode::InsertWithHash => {
                 tree.insert_text_with_hash("hello", "tenant-a", hash);
@@ -6737,7 +6738,7 @@ fn leaf_touch_purge_still_registers_hash_for_surviving_owner() {
         if use_match_and_insert {
             solo_tree.match_and_insert_with_hash("hello", Some(hash), |_| Some("tenant-a"));
         } else {
-            solo_tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash);
+            solo_tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash, None);
         }
         assert_eq!(
             solo_tree.hashed_paths(),
@@ -8111,3 +8112,77 @@ fn a_restore_keeps_the_count_of_a_node_beside_a_replaced_child() {
 
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
+
+#[test]
+fn an_idle_eviction_takes_a_tenants_unused_branch_and_leaves_the_shared_prefix() {
+    let tree = Tree::new();
+    tree.insert_text("system prompt, first", "w1");
+    tree.insert_text("system prompt, first", "w2");
+    tree.insert_text("system prompt, other", "w1");
+    let cutoff = Tree::next_stamp();
+    tree.insert_text("system prompt, other", "w1");
+
+    tree.evict_idle(cutoff);
+
+    let sizes = tree.get_used_size_per_tenant();
+    assert_eq!(sizes.get("w1"), Some(&(20 + 2 * NODE_WEIGHT)));
+    assert_eq!(sizes.get("w2").copied().unwrap_or(0), 0);
+    let matched = |text| tree.match_prefix_with_counts(text).matched_char_count;
+    assert_eq!(matched("system prompt, other"), 20);
+    assert_eq!(matched("system prompt, first"), 15);
+}
+
+#[test]
+fn an_idle_eviction_drops_the_rest_of_an_edge_a_later_prompt_left() {
+    let tree = Tree::new();
+    tree.insert_text("system prompt, first", "w1");
+    let cutoff = Tree::next_stamp();
+    for _ in 0..16 {
+        tree.match_prefix_with_counts("system prompt, other");
+    }
+    for _ in 0..16 {
+        tree.match_and_insert_with("system prompt", |_| None);
+    }
+    tree.match_and_insert("system prompt, other", "w1");
+
+    tree.evict_idle(cutoff);
+
+    assert_eq!(tree.total_char_size(), 20 + 2 * NODE_WEIGHT);
+    let matched = |text| tree.match_prefix_with_counts(text).matched_char_count;
+    assert_eq!(matched("system prompt, first"), 15);
+}
+
+#[test]
+fn an_idle_eviction_detaches_a_node_that_no_tenant_stands_on() {
+    let tree = Tree::new();
+    tree.insert_text("a private prompt", "w1");
+    let leaf = Arc::clone(tree.root.children.iter().next().unwrap().value());
+    // As a split leaves it that links its prefix while an eviction detaches this node.
+    leaf.tenant_last_access_time.clear();
+
+    tree.evict_idle(0);
+
+    assert!(tree.root.children.is_empty());
+}
+
+#[test]
+fn an_idle_eviction_rules_out_the_tenants_of_a_shared_prefix_in_one_pass() {
+    const TENANTS: usize = 64;
+    let tree = Tree::new();
+    let insert_all = || {
+        for i in 0..TENANTS {
+            let own = char::from_u32(0x4e00 + i as u32).unwrap();
+            tree.insert_text(&format!("system prompt{own}"), &format!("w{i}"));
+        }
+    };
+    insert_all();
+    let cutoff = Tree::next_stamp();
+    insert_all();
+    let size = tree.total_char_size();
+    CHILD_TENANT_CHECKS.with(|n| n.set(0));
+
+    tree.evict_idle(cutoff);
+
+    assert_eq!(tree.total_char_size(), size);
+    assert_eq!(CHILD_TENANT_CHECKS.with(Cell::get), 0);
+}

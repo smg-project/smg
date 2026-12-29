@@ -737,7 +737,8 @@ auth:
 # History / Storage Backend
 # =============================================================================
 history:
-  # -- Backend type: none, memory, postgres, redis, oracle
+  # -- Backend type: none, memory, postgres, redis, oracle. With none, the
+  #    Messages route keeps no message threads either
   backend: memory
 
   postgres:

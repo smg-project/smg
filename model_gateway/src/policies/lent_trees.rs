@@ -18,8 +18,8 @@ pub(crate) type EngineCaches = engine::EngineCaches<KvEventMonitor, Host>;
 pub(crate) struct Host;
 
 impl TreeHost for Host {
-    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize) {
-        evict_trees(trees, max_size);
+    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize, ttl: Duration) {
+        evict_trees(trees, max_size, ttl);
     }
 
     fn sweep(&self, maps: &ModelPlacements, ttl: Duration, now: Instant) {

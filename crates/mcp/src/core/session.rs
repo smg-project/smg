@@ -344,6 +344,7 @@ impl<'a> McpToolSession<'a> {
                 output: serde_json::json!({ "error": &err }),
                 is_error: true,
                 error_message: Some(err),
+                error_kind: Some(McpError::TOOL_NOT_FOUND),
                 duration: std::time::Duration::default(),
             })
         }

@@ -116,7 +116,7 @@ A standalone service follows the same rule for a worker that it discovered itsel
 
 | Setting | Default | What it does |
 |---|---|---|
-| `threshold` | 0.3 | A match from the record of sent prefixes must cover more than this share of the request; a match from cache events counts at any length. |
+| `threshold` | 0.3 | A match from the record of sent prefixes must cover more than this share of the request, or all its hashed blocks; one from cache events counts at any length. |
 | `decay` | 0: off | The tokens waiting in a holder's queue lower its match, so a busy holder is preferred less. |
 | `temperature` | 0: off | The stage picks at random which match comes first, favoring the longest. |
 | `source` | `merged` | As in the table above. |
@@ -290,7 +290,7 @@ profiles:
 | `kind` | `tree` or `hash`. | `tree` |
 | `max_size` | The size bound of a tree, summed over its workers: tokens, or for text the characters plus 1024 a node. | 67108864 |
 | `sweep_s` | The seconds between two sweeps, which trim the index. | 120 |
-| `ttl_s` | Under `hash`, the seconds a holder lives after its last send in an SMG gateway's own map of where prompts were sent; Grand Central's own record expires no entry. | 180 |
+| `ttl_s` | Seconds without use after which an SMG gateway drops a holder (`hash`) or a prefix (`tree`). Grand Central's own record, of hashes, expires no entry. | 86400 under `tree`, 180 under `hash` |
 
 A pattern is an exact id, `prefix*`, `*suffix` or `*`, and the most specific one wins.
 A spec with a `prefix*` and a `*suffix` pattern of the same length is refused.
