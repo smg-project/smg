@@ -242,7 +242,8 @@ impl Held {
         refusal
     }
 
-    /// Frees the lane of a row that is stated later: until then a batch goes to a row beside it.
+    /// Frees the lane of a row that is stated or ends later: until then a batch goes to a row beside
+    /// it that holds a lane, if one does.
     fn free_lane(&mut self, id: WorkerId) {
         let Some(tables) = &self.tables else { return };
         tables.free_lane(id);
