@@ -331,6 +331,27 @@ fn blank_lines_between_frames_take_no_room_wherever_the_chunks_part() {
 }
 
 #[test]
+fn a_whole_push_drops_the_blank_lines_ahead_of_a_frame() {
+    let mut dec = SseDecoder::with_max_size(10);
+    let mut data = Vec::new();
+    for chunk in [
+        "data:{}\n\n\n",
+        "\ndata: {}",
+        "\n\n",
+        "\r",
+        "\n",
+        "data: {}\n\n",
+    ] {
+        assert!(dec.push(chunk.as_bytes()).is_ok(), "{chunk:?}");
+        while let Some(frame) = dec.next_frame() {
+            data.push(frame.unwrap().data.into_owned());
+        }
+        dec.compact();
+    }
+    assert_eq!(data, ["{}", "{}", "{}"]);
+}
+
+#[test]
 fn test_decode_compact() {
     let mut dec = SseDecoder::new();
     dec.push(b"data: first\n\ndata: second\n\npartial").unwrap();

@@ -208,7 +208,10 @@ impl SseDecoder {
     }
 
     /// Append bytes; `Err(BufferOverflow)` when the unconsumed bytes would pass the size limit.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<(), SseDecodeError> {
+    pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), SseDecodeError> {
+        if self.buffered_len() == 0 {
+            chunk = &chunk[blank_lines(chunk)..];
+        }
         if self.buf.len() + chunk.len() > self.max_size {
             self.compact();
             if self.buf.len() + chunk.len() > self.max_size {
@@ -222,9 +225,6 @@ impl SseDecoder {
     /// Append what fits of `chunk` and leave the rest in it; drain `next_frame` between two calls.
     pub fn push_part(&mut self, chunk: &mut &[u8]) -> Result<(), SseDecodeError> {
         let room = self.max_size - self.buffered_len();
-        if room == self.max_size {
-            *chunk = &chunk[blank_lines(chunk)..];
-        }
         let (part, rest) = chunk.split_at(chunk.len().min(room.max(1)));
         self.push(part)?;
         *chunk = rest;
