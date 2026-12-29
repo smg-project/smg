@@ -8640,42 +8640,46 @@ mod tests {
                 )
                 .await;
                 wait_engine_idle(&engine).await;
-                // Ordered utility probe proves the terminal reached the writer's StepQueue and
-                // that failed_total/cut_total stayed 0 while queued.
-                assert!(client
-                    .call_utility(&eid, "probe_queued", vec![], Duration::from_secs(5))
-                    .await
-                    .is_err());
+                // The reply leaves the writer after everything the input loop sent before it: a
+                // refusal (and short-circuit prefill cut) is queued in StepQueue by now, while an
+                // engine-backed forwarder's cut may still be on its way.
+                assert_utility_failed(
+                    client
+                        .call_utility(&eid, "probe_queued", vec![], Duration::from_secs(5))
+                        .await,
+                    "no such method",
+                );
                 let st = engine.fault_status();
                 assert_eq!(
                     (st.failed_total, st.cut_total),
                     (0, 0),
-                    "{tag}/{case}: queued terminal must not count before push"
+                    "{tag}/{case}: terminal must not count before push"
                 );
                 client.abort(&eid, case).await.expect("abort");
-                // Ordered utility probe after Abort proves the rank read Abort and the writer
-                // drained Control::Abort from StepQueue before shutdown.
-                assert!(client
-                    .call_utility(&eid, "probe_aborted", vec![], Duration::from_secs(5))
-                    .await
-                    .is_err());
+                // The reply leaves the writer after Abort has been read and Control::Abort drained
+                // from StepQueue before shutdown.
+                assert_utility_failed(
+                    client
+                        .call_utility(&eid, "probe_aborted", vec![], Duration::from_secs(5))
+                        .await,
+                    "no such method",
+                );
                 assert!(
                     !matches!(within(stream.next(), "aborted stream").await, Some(Ok(_))),
-                    "{tag}/{case}: aborted queued terminal must produce no output"
+                    "{tag}/{case}: aborted terminal must produce no output"
                 );
                 assert_eq!(
                     rank_output_counts(&format!("zmq:{index}"))
                         .expect("counts")
-                        .read()
-                        .1,
-                    0,
-                    "{tag}/{case}: zero output batches pushed on the wire"
+                        .read(),
+                    (0, 0),
+                    "{tag}/{case}: zero output batches or entries pushed on the wire"
                 );
                 let st = engine.fault_status();
                 assert_eq!(
                     (st.failed_total, st.cut_total),
                     (0, 0),
-                    "{tag}/{case}: aborted queued terminal must not count"
+                    "{tag}/{case}: aborted terminal must not count"
                 );
             }
             let _ = stop.send(true);
