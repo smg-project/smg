@@ -396,6 +396,11 @@ impl Roles {
             if self.scans[bit.trailing_zeros() as usize % Bits::BITS as usize] != SCAN {
                 return self.run_end_in_by::<true>(text, pos, bit, stop);
             }
+            debug_assert_eq!(
+                self.ascii_members(stop) & self.ascii_members(bit),
+                0,
+                "stop class holds an ASCII member of the word scan"
+            );
             let bytes = text.as_bytes();
             if SCAN != WordScan::LETTERS {
                 match bytes.get(pos) {
@@ -415,7 +420,7 @@ impl Roles {
         self.run_end_as_in::<SCAN>(text, pos, bit, stop)
     }
 
-    // Separate from `run_end_ascii_rest`: sharing it adds ~0.8% encode on uncased single-stage.
+    // Separate from `run_end_ascii_rest`: sharing perturbs the single-stage uncased layout.
     #[cold]
     #[inline(never)]
     fn run_end_ascii_in_rest<const SCAN: u8>(bytes: &[u8], mut pos: usize) -> usize {
@@ -939,5 +944,15 @@ mod tests {
             reached.iter().all(|&times| times >= 100),
             "a run at once, one inside a word, one over two words, a tail after a word: {reached:?}"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "stop class holds an ASCII member of the word scan")]
+    fn run_end_as_in_by_ascii_rejects_stop_overlapping_word_scan() {
+        let pattern = Pattern::parse(r"\p{L}|[a-f]").expect("parses");
+        let classes: Vec<&Class> = pattern.classes().iter().collect();
+        let roles = Roles::build(&classes);
+        roles.run_end_as_in_by::<{ WordScan::LETTERS }, true>("abcdef", 0, 1, 2);
     }
 }
