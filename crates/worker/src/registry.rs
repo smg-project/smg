@@ -741,6 +741,8 @@ pub(crate) struct ProbeSnapshot {
     pub(crate) origin: Option<WorkerOrigin>,
 }
 
+type ExternalUrls = FxHashMap<Option<ProviderType>, Vec<Arc<str>>>;
+
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
     workers: Arc<DashMap<WorkerId, Arc<dyn Worker>>>,
@@ -791,6 +793,9 @@ pub struct WorkerRegistry<G> {
 
     /// Per-scope external readiness epochs with an in-flight writer count in the low 20 bits.
     external_readiness_generation: Box<[AtomicU64; READINESS_SLOTS]>,
+
+    healthy_external_urls: ArcSwap<ExternalUrls>,
+    external_urls_update: parking_lot::Mutex<()>,
 
     model_retry_configs: Arc<DashMap<String, ModelRetry, FxBuildHasher>>,
 
@@ -868,6 +873,8 @@ impl<G: Generation> WorkerRegistry<G> {
             overload_transitions: Arc::default(),
             overload_edges: Arc::new(AtomicU64::new(0)),
             external_readiness_generation: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            healthy_external_urls: ArcSwap::default(),
+            external_urls_update: parking_lot::Mutex::default(),
             model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
@@ -1232,6 +1239,35 @@ impl<G: Generation> WorkerRegistry<G> {
             .try_fold(0u64, |sum, p| Some(sum.wrapping_add(load(p)?)))
     }
 
+    /// URLs of the healthy external workers whose
+    /// [provider](crate::worker::WorkerSpec::reached_provider) `takes` accepts; reads no worker.
+    pub fn healthy_external_urls(
+        &self,
+        takes: impl Fn(Option<&ProviderType>) -> bool,
+    ) -> Vec<Arc<str>> {
+        let urls = self.healthy_external_urls.load();
+        let taken = urls.iter().filter(|(p, _)| takes(p.as_ref()));
+        taken.flat_map(|(_, urls)| urls).cloned().collect()
+    }
+
+    /// Each writer of the fleet or of an external worker's readiness calls this behind its write, so
+    /// the last call has seen every write. Takes no lock under `external_urls_update`.
+    fn keep_healthy_external_urls(&self) {
+        // Dropped behind the lock: it can be the last reference to a fleet.
+        let fleet;
+        let _one_at_a_time = self.external_urls_update.lock();
+        fleet = self.global_generation();
+        let mut by_provider = ExternalUrls::default();
+        for worker in fleet.members().iter() {
+            let spec = &worker.metadata().spec;
+            if spec.runtime_type == RuntimeType::External && worker.is_healthy() {
+                let urls = by_provider.entry(spec.reached_provider()).or_default();
+                urls.push(worker.url().into());
+            }
+        }
+        self.healthy_external_urls.store(Arc::new(by_provider));
+    }
+
     /// Every status write to a registered worker goes through here, or the external readiness
     /// token misses a `Ready` edge.
     fn set_worker_status(
@@ -1240,7 +1276,7 @@ impl<G: Generation> WorkerRegistry<G> {
         predecessor: Option<&dyn Worker>,
         new_status: WorkerStatus,
     ) {
-        let _guard = ((worker.status() == WorkerStatus::Ready)
+        let guard = ((worker.status() == WorkerStatus::Ready)
             != (new_status == WorkerStatus::Ready))
             .then(|| {
                 let (mut touched, mut len) = ([0u16; 32], 0usize);
@@ -1272,6 +1308,9 @@ impl<G: Generation> WorkerRegistry<G> {
                 ReadinessTransitionGuard(&self.external_readiness_generation, touched, len)
             });
         worker.set_status(new_status);
+        if guard.is_some_and(|guard| guard.2 > 0) {
+            self.keep_healthy_external_urls();
+        }
     }
 
     /// Whether `worker` is still the live registered instance at its URL (`Arc::ptr_eq`).
@@ -3865,6 +3904,7 @@ impl<G: Generation> WorkerRegistry<G> {
         {
             update.builds += 1;
         }
+        self.keep_healthy_external_urls();
         previous
     }
 

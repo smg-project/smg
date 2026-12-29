@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use axum::http::{Request, StatusCode, Uri};
-use openai_protocol::worker::WorkerSpec;
+use openai_protocol::worker::{WorkerSpec, WorkerStatus};
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
     test_support::no_health_check,
@@ -1012,6 +1012,41 @@ async fn a_request_for_models_reads_no_worker_whatever_their_count() {
     );
 }
 
+#[tokio::test]
+async fn a_list_for_a_callers_own_key_reads_no_worker_behind_any_change() {
+    let caller = Caller::new();
+    let mut own_key = HeaderMap::new();
+    own_key.insert(header::AUTHORIZATION, "Bearer own-key".parse().unwrap());
+
+    let mut reads_by_size = Vec::new();
+    for replicas in [8, 512] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let registry = counted_fleet(replicas, &reads, 0);
+        let ask = async || {
+            let before = reads.load(Ordering::Relaxed);
+            let (client, auth) = (&caller.client, &caller.auth);
+            let listed = list_models_with(&registry, client, auth, &own_key, None, rid()).await;
+            assert_eq!(listed.status(), StatusCode::OK);
+            reads.load(Ordering::Relaxed) - before
+        };
+        // Not ready, so no request leaves for the provider.
+        let external = registry.get_id_by_url("https://api.openai.com").unwrap();
+        registry.transition_status(&external, WorkerStatus::NotReady);
+        let behind_a_status = ask().await;
+        register_worker(
+            &registry,
+            "http://late.invalid:8000",
+            vec![ModelCard::new("m")],
+        );
+        reads_by_size.push((replicas, behind_a_status, ask().await));
+    }
+    assert_eq!(
+        reads_by_size,
+        [(8, 0, 0), (512, 0, 0)],
+        "(self-hosted workers, worker reads behind a status change, behind a registration)"
+    );
+}
+
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -1338,7 +1373,7 @@ async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
 
     let models = fetch_models_from(
         http_client(),
-        format!("http://127.0.0.1:{port}?token=s3cret"),
+        format!("http://127.0.0.1:{port}?token=s3cret").into(),
         None,
         None,
     )

@@ -1947,6 +1947,68 @@ fn external_readiness_generation_tracks_external_readiness_edges_only() {
 }
 
 #[test]
+fn healthy_external_urls_follow_the_fleet_and_readiness_and_read_no_worker() {
+    use std::sync::atomic::AtomicU8;
+
+    use crate::{
+        test_support::{
+            no_health_check, panicking_reads, BasicWorkerBuilder, PANIC_METADATA, PANIC_STATUS,
+        },
+        worker::WorkerSpec,
+    };
+
+    let barred = Arc::new(AtomicU8::new(0));
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let join = |url: &str, runtime, provider| {
+        let mut spec = WorkerSpec::new(url);
+        spec.runtime_type = runtime;
+        spec.provider = provider;
+        let worker = BasicWorkerBuilder::from_spec(spec)
+            .health_config(no_health_check())
+            .build();
+        let worker = panicking_reads(Arc::new(worker), Arc::clone(&barred));
+        registry.register(worker).expect("registered")
+    };
+    let urls = |provider: Option<ProviderType>| {
+        barred.store(PANIC_STATUS | PANIC_METADATA, Ordering::SeqCst);
+        let mut urls = registry.healthy_external_urls(|p| p == provider.as_ref());
+        barred.store(0, Ordering::SeqCst);
+        urls.sort_unstable();
+        urls.iter().map(|url| url.to_string()).collect::<Vec<_>>()
+    };
+    const NAMED: &str = "http://claude-proxy:8000";
+    const BY_URL: &str = "https://api.anthropic.com";
+    let anthropic = Some(ProviderType::Anthropic);
+
+    join("http://engine:8000", RuntimeType::Sglang, None);
+    join("http://proxy:8000", RuntimeType::External, None);
+    let named = join(NAMED, RuntimeType::External, anthropic.clone());
+    assert_eq!(urls(anthropic.clone()), [NAMED]);
+    let by_url = join(BY_URL, RuntimeType::External, None);
+    assert_eq!(urls(anthropic.clone()), [NAMED, BY_URL]);
+    assert_eq!(urls(None), ["http://proxy:8000"]);
+
+    registry.transition_status(&named, WorkerStatus::NotReady);
+    assert_eq!(urls(anthropic.clone()), [BY_URL]);
+    registry.transition_status(&named, WorkerStatus::Ready);
+    assert_eq!(urls(anthropic.clone()), [NAMED, BY_URL]);
+    registry.remove(&by_url).expect("removed");
+    assert_eq!(urls(anthropic.clone()), [NAMED]);
+    let builds = registry.fleet_builds();
+    registry.batch_membership(2, || {
+        join(BY_URL, RuntimeType::External, None);
+        join("https://eu.anthropic.com", RuntimeType::External, None);
+        assert_eq!(
+            urls(anthropic.clone()),
+            [NAMED],
+            "the batch is not published"
+        );
+    });
+    assert_eq!(registry.fleet_builds(), builds + 1);
+    assert_eq!(urls(anthropic), [NAMED, BY_URL, "https://eu.anthropic.com"]);
+}
+
+#[test]
 fn cross_runtime_replacement_demoting_external_worker_bumps_token_before_publish() {
     use std::time::Duration;
 
@@ -2173,6 +2235,8 @@ fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flig
     let id2 = registry.register(w2).expect("register w2");
     let g0 = registry.external_readiness_generation(scope);
     assert_eq!(g0, Some(0));
+    let healthy = || registry.healthy_external_urls(|_| true).len();
+    assert_eq!(healthy(), 2);
 
     let t1 = {
         let registry = Arc::clone(&registry);
@@ -2190,13 +2254,16 @@ fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flig
         .recv_timeout(Duration::from_secs(5))
         .expect("writer 2 entered set_status");
     assert_eq!(registry.external_readiness_generation(scope), None);
+    assert_eq!(healthy(), 2);
 
     release1.send(()).expect("release writer 1");
     t1.join().expect("writer 1 finished");
     assert_eq!(registry.external_readiness_generation(scope), None);
+    assert_eq!(healthy(), 1);
 
     release2.send(()).expect("release writer 2");
     t2.join().expect("writer 2 finished");
+    assert_eq!(healthy(), 0);
     let g_after = registry.external_readiness_generation(scope);
     assert!(g_after > g0);
 }
