@@ -110,6 +110,13 @@ impl Engine {
         let defaulted = scratch.single.lifted;
         let &(_, vetoed) = self.shadow_rules.get(at as usize)?;
         let steers = vetoed == AllVetoed::Steer;
+        // A rule that sheds admits no prefill behind an overloaded encoder.
+        let own_places = pools.widened.filter(|_| !steers);
+        let own_cx = Constraints {
+            places: own_places.or(cx.places),
+            ..*cx
+        };
+        let cx = &own_cx;
         Some(match side {
             PairSide::Prefill => {
                 let _scope =
@@ -222,6 +229,10 @@ impl Engine {
                 run
             }
             PairSide::Decode => {
+                // Nor has it a decode to name beside a pair it would not have come to.
+                if own_places.is_some() {
+                    return None;
+                }
                 let prefill = live.targets.first()?;
                 let class = prefills.get(prefill.position as usize)?.pair_class;
                 let _scope =

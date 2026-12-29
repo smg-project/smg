@@ -957,7 +957,9 @@ pub(super) fn paired<const SHADOW: bool>(
     if both_open {
         let classes = scratch.pool_partners::<SHADOW>(table, &decode);
         // A shadow whose own rule sheds would not have widened.
-        if !(steers && pools.widened) && standing.any(|row| classed(classes, row.pair_class)) {
+        if !(steers && pools.widened.is_some())
+            && standing.any(|row| classed(classes, row.pair_class))
+        {
             return None;
         }
     }

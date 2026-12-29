@@ -524,10 +524,12 @@ fn an_encode_class_equal_to_the_count_of_the_encoders_stands_in_the_bits() {
     assert_eq!(bed.stage(), "decode-vision");
 }
 
-fn index_of(decodes: &[Candidate], table: PairTable<'_>) -> DecodeClasses {
-    let mut classes = DecodeClasses::default();
-    classes.fill(decodes, decodes.len(), &table);
-    classes
+/// The classes of the decodes by a fill of them alone, and by each half of a fill of both.
+fn index_of(decodes: &[Candidate], table: PairTable<'_>) -> [DecodeClasses; 3] {
+    let [mut alone, mut classes, mut usable] = <[DecodeClasses; 3]>::default();
+    alone.fill(decodes, decodes.len(), &table);
+    classes.fill_both(&mut usable, decodes, &table, |_| true);
+    [alone, classes, usable]
 }
 
 #[test]
@@ -536,16 +538,17 @@ fn a_far_decode_class_is_found_whatever_the_order_of_its_rows() {
     let mut decodes = vec![far(0, 0), far(1, 1), far(2, 5), far(3, 9)];
     decodes[2].vision = false;
     decodes.push(row(4, Role::Decode, 0, 0));
-    let classes = index_of(&decodes, PairTable::default());
-    for below in [0, 1, 5, 9] {
-        let class = u32::MAX - below;
-        assert!(classes.holds(class), "{below} below the largest");
-        let vision = classes.holds_vision(class);
-        assert_eq!(vision, below != 5, "{below} below the largest");
-    }
-    for class in [u32::MAX - 2, 0] {
-        assert!(!classes.holds(class), "class {class}");
-        assert!(!classes.holds_vision(class), "class {class}");
+    for classes in index_of(&decodes, PairTable::default()) {
+        for below in [0, 1, 5, 9] {
+            let class = u32::MAX - below;
+            assert!(classes.holds(class), "{below} below the largest");
+            let vision = classes.holds_vision(class);
+            assert_eq!(vision, below != 5, "{below} below the largest");
+        }
+        for class in [u32::MAX - 2, 0] {
+            assert!(!classes.holds(class), "class {class}");
+            assert!(!classes.holds_vision(class), "class {class}");
+        }
     }
 }
 
@@ -554,19 +557,21 @@ fn a_tables_decode_classes_stand_in_the_tables_own_width() {
     let listed: Vec<u32> = (1..=70).collect();
     let ends = [70];
     let decodes = [row(0, Role::Decode, 70, 0)];
-    let classes = index_of(&decodes, PairTable::new(&ends, &listed));
-    assert!(classes.holds(70));
-    assert!(classes.holds_vision(70));
-    assert_eq!(classes.widths(), [2, 2]);
+    for classes in index_of(&decodes, PairTable::new(&ends, &listed)) {
+        assert!(classes.holds(70));
+        assert!(classes.holds_vision(70));
+        assert_eq!(classes.widths(), [2, 2]);
+    }
     let (ends, listed) = ([1], [1]);
     let decodes = [
         row(0, Role::Decode, 1, 0),
         row(1, Role::Decode, u32::MAX, 0),
     ];
-    let classes = index_of(&decodes, PairTable::new(&ends, &listed));
-    assert!(classes.holds(1));
-    assert!(!classes.holds(u32::MAX));
-    assert!(!classes.holds_vision(u32::MAX));
+    for classes in index_of(&decodes, PairTable::new(&ends, &listed)) {
+        assert!(classes.holds(1));
+        assert!(!classes.holds(u32::MAX));
+        assert!(!classes.holds_vision(u32::MAX));
+    }
 }
 
 #[test]

@@ -559,7 +559,7 @@ impl EncodeLists<'_> {
                     table: pair.classes.table(),
                     first: pair.classes.first(),
                     part,
-                    widened: false,
+                    widened: None,
                     prefill_places: prefill_records.places_by_id(),
                     decode_places: decode_records.places_by_id(),
                     classes: Some(pair.classes),
