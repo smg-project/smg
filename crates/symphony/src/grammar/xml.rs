@@ -461,8 +461,7 @@ mod tests {
         assert_eq!(
             payload,
             value!({"format": {"type": "sequence", "elements": [thought_first(), block_of(value!({
-                "type": "triggered_tags",
-                "triggers": ["<tool_call>"],
+                "type": "tags_with_separator",
                 "tags": [{
                     "type": "tag",
                     "begin": "<tool_call>\n",
@@ -474,6 +473,7 @@ mod tests {
                     },
                     "end": format!("{SEP}</tool_call>"),
                 }],
+                "separator": "",
                 "at_least_one": true,
             }))]}})
         );
@@ -610,10 +610,10 @@ mod tests {
             value!({"type": "sequence", "elements": [thought_first(), block]})
         );
         assert_eq!(block, block_of(block["elements"][1].clone()));
-        let triggered = &block["elements"][1];
-        assert_eq!(triggered["type"], "triggered_tags");
-        assert_eq!(triggered["triggers"], value!(["<tool_call>"]));
-        assert_eq!(triggered["at_least_one"], true);
+        let separated = &block["elements"][1];
+        assert_eq!(separated["type"], "tags_with_separator");
+        assert_eq!(separated["separator"], "");
+        assert_eq!(separated["at_least_one"], true);
         let open = formats::minimax_m3()
             .grammar(&tools, true, true)
             .expect("a grammar")
@@ -635,14 +635,14 @@ mod tests {
             .payload();
         assert_eq!(either["format"]["elements"][0], thought_first());
         let either_block = &either["format"]["elements"][1]["elements"][1];
+        assert_eq!(either_block["type"], "triggered_tags");
+        assert_eq!(either_block["triggers"], value!(["<tool_call>"]));
         assert_eq!(either_block["at_least_one"], false);
         assert_eq!(
             either_block["tags"][0]["content"]["at_least_one"], true,
             "a block holds at least one invoke"
         );
-        let mut same = block;
-        same["elements"][1]["at_least_one"] = Value::Bool(false);
-        assert_eq!(either["format"]["elements"][1], same);
+        assert_eq!(either_block["tags"], block["elements"][1]["tags"]);
     }
 
     fn fan_out(k: usize, d: usize) -> Value {

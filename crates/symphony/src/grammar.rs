@@ -510,11 +510,7 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
             triggers.push(trigger.to_string());
         }
     }
-    // The text between two calls is written inside the block: none stands between two blocks.
-    let count = Count {
-        between: count.between.map(|_| ""),
-        ..count
-    };
+    let count = count.of_blocks();
     let back_to_back = count.at_least_one && !count.one && count.between.is_some();
     let (closing, plain): (Vec<&WayIn<'_>>, Vec<&WayIn<'_>>) = if back_to_back {
         ways_in.iter().partition(|way| way.close.is_some())
@@ -571,6 +567,15 @@ struct Count<'a> {
 }
 
 impl Count<'_> {
+    /// The count of the blocks that hold the calls: the text between two calls is written inside a
+    /// block, so none stands between two blocks.
+    fn of_blocks(self) -> Self {
+        Self {
+            between: self.between.map(|_| ""),
+            ..self
+        }
+    }
+
     fn end(&self, end: impl Into<String>) -> String {
         let mut end = end.into();
         if self.one {
@@ -2089,7 +2094,8 @@ mod tests {
             .grammar(&tools, true, true)
             .expect("a grammar")
             .payload();
-        assert_eq!(as_xtml["format"]["triggers"], value!(["<tool_call>"]));
+        assert_eq!(as_xtml["format"]["type"], "tags_with_separator");
+        assert_eq!(as_xtml["format"]["separator"], "");
         assert_eq!(begins(&as_xtml), ["<tool_call>"]);
         assert_eq!(as_xtml["format"]["tags"][0]["end"], "</tool_call>");
     }
@@ -2781,14 +2787,14 @@ mod tests {
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["<TOOLCALL>"],
+                "type": "tags_with_separator",
                 "tags": [{
                     "type": "tag",
                     "begin": "<TOOLCALL>",
                     "content": list,
                     "end": "</TOOLCALL>",
                 }],
+                "separator": "",
                 "at_least_one": true,
             }})
         );
@@ -2829,14 +2835,14 @@ mod tests {
         assert_eq!(
             grammar.payload(),
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["[TOOL_CALLS]"],
+                "type": "tags_with_separator",
                 "tags": [{
                     "type": "tag",
                     "begin": "[TOOL_CALLS]",
                     "content": list,
                     "end": "]",
                 }],
+                "separator": "",
                 "at_least_one": true,
             }})
         );
