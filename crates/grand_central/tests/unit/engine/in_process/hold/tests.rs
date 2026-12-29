@@ -64,6 +64,7 @@ mod owed_wakes;
 mod pushed;
 mod put_out;
 mod put_out_frees;
+mod recheck;
 mod refusal_block;
 mod signals;
 mod sized;

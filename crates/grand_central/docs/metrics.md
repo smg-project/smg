@@ -882,7 +882,7 @@ The program whose engine judged the request writes it: a controller for what it 
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
 
-A restate says each turn once: at a load report, at a change of a pool's lists and at the upkeep's pass.
+A restate says each turn once: at a load report, at a change of a pool's lists and at the periodic check.
 Each line carries `room`, a number that changes whenever a model's load limit is retired and created again.
 Where a warned load limit retires with no list naming its model, an INFO line (`is retired`) closes the warning.
 
