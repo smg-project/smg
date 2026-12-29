@@ -9,7 +9,7 @@ use smg_worker::kv_events::{
 };
 
 use super::*;
-use crate::policies::kv_index::event_monitor::index_sink::{IndexSink, OpenRow, RowId};
+use crate::kv_events::event_monitor::index_sink::{IndexSink, OpenRow, RowId};
 
 const CHAIN_LEN: usize = 8;
 const CYCLES: u64 = 6;

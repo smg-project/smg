@@ -59,7 +59,7 @@ use crate::{
             attempt_ledger::AttemptLedger,
             pd_admission::PdAdmissionGuard,
             placement::{CountAtSend, Placed, RequestEnd, SharedEnd, Stated},
-            prefill_admission::{PrefillAhead, PrefillLoadGuard},
+            prefill_load::{PrefillAhead, PrefillLoadGuard},
             snapshot::WorkerRegistry,
             sse::SseSender,
         },
