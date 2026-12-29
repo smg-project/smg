@@ -487,5 +487,54 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
             "refused frame and reuse_buf paths must return both wire buffers (2 MiB + 4 MiB)"
         );
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after OOM");
+
+        // 700 KiB resize budget on 315x300->336x308: pooled (512 KiB frame + 302,400 B retry)
+        // returns ReserveRefused and recycles wire + frame; unpooled (612,864 B) succeeds.
+        let wire_cap = buffer_pool::allocation_capacity(1_241_856);
+        let u8_cap = buffer_pool::allocation_capacity(1_241_856 / 2);
+        assert_eq!((wire_cap, u8_cap), (2 << 20, 1 << 20));
+        let warm_wire = proc
+            .preprocess_wire(&[&one_crop], EncoderDtype::BFloat16)
+            .expect("bf16")
+            .expect("warm wire");
+        let warm_u8 = proc.preprocess(&[&one_crop]).expect("warm u8");
+        drop(warm_u8);
+        let warm_wire_bytes = warm_wire
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("bf16");
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(warm_wire_bytes);
+        buffer_pool::recycle(Vec::with_capacity(u8_cap));
+        let (pooled_res, held_after, unpooled_ok) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let [base_held, _] = HELD_BYTES.get();
+                let _budget = common::counting_alloc::budget_large(base_held + (700 << 10));
+                let pooled_res = proc
+                    .preprocess_wire(&[&one_crop], EncoderDtype::BFloat16)
+                    .expect("bf16");
+                drop(_budget);
+                let held_after = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                buffer_pool::recycle(Vec::with_capacity(u8_cap));
+                let [base_held2, _] = HELD_BYTES.get();
+                let _budget2 = common::counting_alloc::budget_large(base_held2 + (700 << 10));
+                let unpooled_ok = proc.preprocess(&[&one_crop]).is_ok();
+                (pooled_res, held_after, unpooled_ok)
+            })
+            .join()
+            .expect("budget thread")
+        });
+        let pooled_err = pooled_res.expect_err("700 KiB budget must refuse pooled band retry");
+        assert!(
+            matches!(pooled_err, TransformError::ReserveRefused(_)),
+            "pooled band retry refusal must be ReserveRefused, got {pooled_err:?}"
+        );
+        assert_eq!(
+            held_after,
+            wire_cap + frame_cap + u8_cap,
+            "pooled refusal must return wire + frame with no leak"
+        );
+        assert!(unpooled_ok, "unpooled 315x300 must succeed within 700 KiB");
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after budget");
     }
 }

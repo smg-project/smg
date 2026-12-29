@@ -4,7 +4,10 @@ use std::{
     cell::RefCell,
     f64::consts::PI,
     ops::Range,
-    sync::{atomic::AtomicUsize, Arc, Mutex, MutexGuard, TryLockError},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, TryLockError,
+    },
 };
 
 use fast_image_resize::{
@@ -650,28 +653,35 @@ pub(crate) fn plain_buffer(len: usize) -> Vec<u8> {
 }
 
 #[derive(Clone, Copy)]
-enum Buffers {
+enum Buffers<'a> {
     Fresh,
     Pooled,
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(dead_code, reason = "constructed only by x86-64 pooled Lanczos")
+    )]
+    PooledFallible(&'a AtomicBool),
 }
 
-impl Buffers {
+impl Buffers<'_> {
     fn output(self, len: usize) -> Vec<u8> {
         match self {
             Self::Fresh => plain_buffer(len),
-            Self::Pooled => buffer_pool::take_kept(len),
+            Self::Pooled | Self::PooledFallible(_) => buffer_pool::take_kept(len),
         }
     }
 
     fn band(self, bound: impl FnOnce() -> usize) -> Vec<u8> {
         match self {
             Self::Fresh => Vec::new(),
-            Self::Pooled => buffer_pool::try_take_kept_at_least(bound()).unwrap_or_default(),
+            Self::Pooled | Self::PooledFallible(_) => {
+                buffer_pool::try_take_kept_at_least(bound()).unwrap_or_default()
+            }
         }
     }
 
     fn release(self, band: Vec<u8>) {
-        if matches!(self, Self::Pooled) {
+        if !matches!(self, Self::Fresh) {
             buffer_pool::recycle(band);
         }
     }
@@ -6885,7 +6895,7 @@ fn pil_resample_vertical<const C: usize>(
     out_h: usize,
     width: usize,
     kernel: &FixedKernel,
-    buffers: Buffers,
+    buffers: Buffers<'_>,
 ) -> Vec<u8> {
     let mut out = buffers.output(out_h * width * C);
     pil_resample_vertical_into::<C>(src, out_h, width, kernel, &mut out);
@@ -6937,7 +6947,7 @@ struct BandedPasses<'a, const C: usize> {
     width_pass: &'a WidthPass,
     height_pass: HeightPass,
     band_bytes: usize,
-    buffers: Buffers,
+    buffers: Buffers<'a>,
 }
 
 impl<const C: usize> BandedPasses<'_, C> {
@@ -6985,6 +6995,12 @@ impl<const C: usize> BandedPasses<'_, C> {
             }
             let needed = (stop - start) * row_len;
             if mid.len() < needed {
+                if let Buffers::PooledFallible(refused) = self.buffers {
+                    if mid.try_reserve_exact(needed - mid.len()).is_err() {
+                        refused.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
                 mid.resize(needed, 0);
             }
             if kept < stop {
@@ -7060,7 +7076,7 @@ fn pil_resample_both_into<const C: usize>(
     src: &[u8],
     ((in_w, in_h), (out_w, out_h)): ((usize, usize), (usize, usize)),
     (width, width_pass, height): (&FixedKernel, &WidthPass, &FixedKernel),
-    (band_bytes, buffers, mid): (usize, Buffers, Option<&mut Vec<u8>>),
+    (band_bytes, buffers, mid): (usize, Buffers<'_>, Option<&mut Vec<u8>>),
     out: &mut [u8],
 ) {
     let row_len = out_w * C;
@@ -7114,7 +7130,7 @@ fn resize_pil_image(
     out_w: u32,
     out_h: u32,
     filter: PilResizeFilter,
-    buffers: Buffers,
+    buffers: Buffers<'_>,
 ) -> DynamicImage {
     let (in_w, in_h, rgb) = rgb_bytes(image);
     let output = resize_pil_bytes_in::<3>(
@@ -7139,7 +7155,7 @@ fn resize_bicubic_pil_rgb_in(
     height: u32,
     out_w: u32,
     out_h: u32,
-    buffers: Buffers,
+    buffers: Buffers<'_>,
 ) -> Result<Vec<u8>> {
     let expected = (width as usize)
         .saturating_mul(height as usize)
@@ -7419,7 +7435,7 @@ fn resize_pil_bytes_in<const C: usize>(
     (in_w, in_h): (u32, u32),
     (out_w, out_h): (u32, u32),
     kernel: (PilResizeFilter, KernelQuantization),
-    buffers: Buffers,
+    buffers: Buffers<'_>,
 ) -> Vec<u8> {
     let len = out_w as usize * out_h as usize * C;
     if len == 0 {
@@ -7446,7 +7462,7 @@ fn resize_pil_bytes_into<const C: usize>(
     (in_w, in_h): (u32, u32),
     (out_w, out_h): (u32, u32),
     (filter, quantization): (PilResizeFilter, KernelQuantization),
-    buffers: Buffers,
+    buffers: Buffers<'_>,
     out: &mut [u8],
 ) {
     const {
@@ -7525,7 +7541,7 @@ impl ResampleKernels {
         data: &[u8],
         (in_w, in_h): (usize, usize),
         (out_w, out_h): (usize, usize),
-        buffers: Buffers,
+        buffers: Buffers<'_>,
         out: &mut [u8],
     ) {
         self.resample_into_with_mid::<C>(data, (in_w, in_h), (out_w, out_h), buffers, None, out);
@@ -7536,7 +7552,7 @@ impl ResampleKernels {
         data: &[u8],
         (in_w, in_h): (usize, usize),
         (out_w, out_h): (usize, usize),
-        buffers: Buffers,
+        buffers: Buffers<'_>,
         mid: Option<&mut Vec<u8>>,
         out: &mut [u8],
     ) {
@@ -7639,7 +7655,7 @@ impl KeptKernels {
         key: &KernelKey,
         data: &[u8],
         (source, target): ((usize, usize), (usize, usize)),
-        buffers: Buffers,
+        buffers: Buffers<'_>,
         out: &mut [u8],
     ) {
         self.with_kernels::<C, _>(key, |kernels| {
@@ -7806,7 +7822,7 @@ fn resize_torch_uint8_rgb(
     out_w: u32,
     out_h: u32,
     filter: PilResizeFilter,
-    buffers: Buffers,
+    buffers: Buffers<'_>,
 ) -> Vec<u8> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -8118,7 +8134,22 @@ pub(crate) fn resize_lanczos_torch_aa_rgb_into_pooled(
     out_h: u32,
     out: &mut [u8],
 ) -> Result<()> {
-    resize_lanczos_torch_aa_rgb_into_with(data, width, height, out_w, out_h, Buffers::Pooled, out)
+    let refused = AtomicBool::new(false);
+    resize_lanczos_torch_aa_rgb_into_with(
+        data,
+        width,
+        height,
+        out_w,
+        out_h,
+        Buffers::PooledFallible(&refused),
+        out,
+    )?;
+    if refused.load(Ordering::Relaxed) {
+        return Err(TransformError::ReserveRefused(
+            "torch lanczos RGB band buffer reservation refused".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -8128,7 +8159,7 @@ fn resize_lanczos_torch_aa_rgb_into_with(
     height: u32,
     out_w: u32,
     out_h: u32,
-    buffers: Buffers,
+    buffers: Buffers<'_>,
     out: &mut [u8],
 ) -> Result<()> {
     let expected_out = check_lanczos_torch_aa_rgb_args(data, width, height, out_w, out_h)?;
@@ -8252,7 +8283,7 @@ fn resize_bicubic_torch_aa_in(
     image: &DynamicImage,
     out_w: u32,
     out_h: u32,
-    buffers: Buffers,
+    buffers: Buffers<'_>,
 ) -> DynamicImage {
     let (in_w, in_h, data) = rgb_bytes(image);
     let output = resize_torch_uint8_rgb(
@@ -14387,7 +14418,7 @@ mod tests {
         in_w: usize,
         out_w: usize,
         kernel: &FixedKernel,
-        buffers: Buffers,
+        buffers: Buffers<'_>,
     ) -> Vec<u8> {
         let mut out = buffers.output(rows * out_w * C);
         let pass = &WidthPass::new::<C>(kernel);
@@ -14401,7 +14432,7 @@ mod tests {
         (out_w, out_h): (usize, usize),
         (width, height): (&FixedKernel, &FixedKernel),
         band_bytes: usize,
-        buffers: Buffers,
+        buffers: Buffers<'_>,
     ) -> Vec<u8> {
         let mut out = buffers.output(out_h * out_w * C);
         let width = (width, &WidthPass::new::<C>(width), height);

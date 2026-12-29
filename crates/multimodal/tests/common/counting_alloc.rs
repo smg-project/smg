@@ -40,6 +40,8 @@ thread_local! {
 
     static REFUSE_SKIP: Cell<usize> = const { Cell::new(0) };
 
+    static LARGE_BUDGET: Cell<usize> = const { Cell::new(0) };
+
     static RECORDING: Cell<bool> = const { Cell::new(false) };
 
     static RECORDED: Cell<([usize; 32], usize)> = const { Cell::new(([0; 32], 0)) };
@@ -86,6 +88,20 @@ impl Drop for Refusal {
     }
 }
 
+pub struct LargeBudget(PhantomData<*const ()>);
+
+/// Refuses any `>= LARGE` allocation on this thread that would push `HELD_BYTES` above `limit`.
+pub fn budget_large(limit: usize) -> LargeBudget {
+    LARGE_BUDGET.set(limit);
+    LargeBudget(PhantomData)
+}
+
+impl Drop for LargeBudget {
+    fn drop(&mut self) {
+        LARGE_BUDGET.set(0);
+    }
+}
+
 pub struct Recording(PhantomData<*const ()>);
 
 pub fn record() -> Recording {
@@ -114,6 +130,17 @@ fn refused(size: usize) -> bool {
             }
             recorded.set((sizes, seen + 1));
         });
+    }
+    if size >= LARGE {
+        let over_budget = LARGE_BUDGET
+            .try_with(|limit| {
+                let cap = limit.get();
+                cap > 0 && HELD_BYTES.get()[0].saturating_add(size) > cap
+            })
+            .unwrap_or(false);
+        if over_budget {
+            return true;
+        }
     }
     REFUSED
         .try_with(|refused| {
