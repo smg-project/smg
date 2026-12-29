@@ -1164,7 +1164,7 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
     });
 
     let detect = StepId::new(DETECT_CONNECTION_MODE_STEP);
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     while h1_calls.load(Relaxed) < 2 {
         let states = jobs.registration.state_store().list_all().await;
         let states = states.expect("workflow states");
