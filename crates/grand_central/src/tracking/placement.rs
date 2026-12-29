@@ -15,7 +15,7 @@ use super::{
     rank_credit::{RankSend, SendSize},
 };
 #[cfg(feature = "follower")]
-use crate::service::client::SessionGone;
+use crate::service::client::{DeferredClose, SessionGone};
 use crate::{
     engine::{
         decision::Share,
@@ -1062,7 +1062,7 @@ impl Placement<'_> {
         &mut self,
         side: Side,
         expected: u64,
-    ) -> Result<(), SessionGone> {
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
         let Some(held) = self.held.guard_mut() else {
             self.encoders.send_said(side);
             return Ok(());

@@ -765,6 +765,7 @@ impl<G: Generation> Asked<'_, G> {
     }
 
     /// File an unanswered ask into a hold ticket without executing any local fallback decision.
+    /// When the ask cannot be held, any stated ticket is released before returning `None`.
     pub fn hold_without_fallback(self, request: &PlaceRequest<'_>) -> Option<Unplaced> {
         let Self {
             engine,
@@ -776,14 +777,21 @@ impl<G: Generation> Asked<'_, G> {
         let Err((cause, first)) = answer else {
             return None;
         };
-        let again = asks_again(cause.as_ref(), asks)?;
-        if let Some(stated) = request.ticket {
-            engine.asked_kept(stated.id, again).map(Unplaced::Held)
-        } else if engine.holds_own() {
-            engine.asked_own(link, request, again, first)
-        } else {
-            None
+        let held = asks_again(cause.as_ref(), asks).and_then(|again| {
+            if let Some(stated) = request.ticket {
+                engine.asked_kept(stated.id, again).map(Unplaced::Held)
+            } else if engine.holds_own() {
+                engine.asked_own(link, request, again, first)
+            } else {
+                None
+            }
+        });
+        if held.is_none() {
+            if let Some(stated) = request.ticket {
+                engine.end_no_fallback_ticket(stated);
+            }
         }
+        held
     }
 
     /// Places `request` by the controller's answer, restated against the current lists.
@@ -802,8 +810,8 @@ impl<G: Generation> Asked<'_, G> {
     }
 
     /// Like [`Self::place_saying`], without local fallback when given up or unanswered.
-    /// Check [`Self::by_host`] or [`Self::unavailable`] first: an unanswered ask leaves
-    /// `GivenUp` as `None` and returns a placeholder `Unplaced::Shed`.
+    /// Check [`Self::by_host`] first: an unanswered or skipped ask ends any stated ticket,
+    /// leaves `GivenUp` as `None`, and returns a placeholder `Unplaced::Shed`.
     pub fn place_saying_without_fallback<'a>(
         self,
         request: &PlaceRequest<'a>,
@@ -833,7 +841,7 @@ impl<G: Generation> Asked<'_, G> {
             Err((cause, first)) => {
                 if !FALLBACK {
                     if let Some(stated) = request.ticket {
-                        let _ = engine.asked_decided(stated);
+                        engine.end_no_fallback_ticket(stated);
                     }
                     return Err(unplaced_given_up());
                 }
@@ -880,7 +888,13 @@ impl<G: Generation> Asked<'_, G> {
         let mut counted = None;
         if let Some(stated) = request.ticket {
             if !matches!(held.decision(), Decision::Queue(_)) {
-                counted = engine.asked_decided(stated);
+                if FALLBACK {
+                    counted = engine.asked_decided(stated);
+                } else {
+                    engine.end_no_fallback_ticket(stated);
+                }
+            } else if !FALLBACK && tickets::engines(stated.id) {
+                engine.given_up(stated.id);
             }
         }
         // Use one clock read for both the deadline check and any release it dates.

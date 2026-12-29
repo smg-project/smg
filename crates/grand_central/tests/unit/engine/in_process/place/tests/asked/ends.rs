@@ -506,3 +506,72 @@ async fn a_shared_pair_rejects_stale_session_dispatch_without_consuming_either_s
         ]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn full_report_queue_teardown_wakes_reentrant_placed_reader_without_deadlock() {
+    use std::{
+        future::Future as _,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        task::{Context, Wake, Waker},
+    };
+
+    use crate::{
+        service::client::FRAME_QUEUE,
+        tracking::{Placed, SessionGone},
+    };
+
+    struct InspectOnWake {
+        placed: Arc<Placed>,
+        woke: AtomicBool,
+        saw_deadline: AtomicBool,
+    }
+
+    impl Wake for InspectOnWake {
+        fn wake(self: Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            self.saw_deadline
+                .store(self.placed.dispatch_deadline().is_some(), Ordering::SeqCst);
+        }
+    }
+
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let session = peer.link.session().expect("open session");
+    let host = Host::new(1, &peer);
+    let request = host.request();
+    let (_, asked) = host
+        .asked(&mut peer, &request, pick_of(&[host.rows[0]]))
+        .await;
+    let placement = asked.place(&request).expect("controller pick");
+    let placed = Arc::new(Placed::try_from(placement).expect("single placed"));
+    let ahead = placed.ahead(None);
+
+    let inspector = Arc::new(InspectOnWake {
+        placed: Arc::clone(&placed),
+        woke: AtomicBool::new(false),
+        saw_deadline: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&inspector));
+    let mut cx = Context::from_waker(&waker);
+    let mut closed = Box::pin(peer.link.closed());
+    assert!(closed.as_mut().poll(&mut cx).is_pending());
+
+    let filler = Frame::Released(proto::Released::default());
+    for _ in 0..FRAME_QUEUE {
+        peer.link.queue_frame(filler.clone());
+    }
+
+    let Err((_ahead, gone)) = placed.try_sent_on_session(ahead, session) else {
+        panic!("full report queue must reject pinned send");
+    };
+    assert_eq!(gone, SessionGone::Closed);
+    assert!(inspector.woke.load(Ordering::SeqCst), "closed waker ran");
+    assert!(
+        inspector.saw_deadline.load(Ordering::SeqCst),
+        "reentrant dispatch_deadline must succeed and still see Unsent"
+    );
+    assert!(placed.keeps_side(), "failed send must not expose Sent");
+}

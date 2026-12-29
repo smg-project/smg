@@ -1389,11 +1389,15 @@ impl ByEngine {
                             InProcess::primary_guard_added(door, worker, rank, lease)
                         }
                     });
-                    if let Err(gone) = side.try_sent_on_session(expected) {
+                    if let Err((gone, teardown)) = side.try_sent_on_session(expected) {
                         debug_assert!(
                             target.is_none(),
                             "only remote link guards reject on session"
                         );
+                        drop(slot);
+                        if let Some(teardown) = teardown {
+                            teardown.finish();
+                        }
                         return Err((guard, gone));
                     }
                     (slot.take_for_send(), primary)
