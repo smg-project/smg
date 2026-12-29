@@ -6,11 +6,13 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     future::Future,
+    num::NonZero,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
     },
     task::Poll,
+    thread::available_parallelism,
     time::{Duration, SystemTime},
 };
 
@@ -34,12 +36,13 @@ use serde_json::{
 use smg_external_router::sse::{blank_lines, find_frame_boundary_from, parse_block};
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
+    sync::Semaphore,
     task::block_in_place,
     time::{timeout_at, Instant},
 };
 use tonic::{
-    codec::{Codec, CompressionEncoding, EncodeBody, SingleMessageCompressionOverride, Streaming},
-    metadata::MetadataMap,
+    codec::{Codec, EncodeBody, SingleMessageCompressionOverride, Streaming},
+    metadata::{AsciiMetadataValue, MetadataMap},
     Code, Status,
 };
 use tonic_prost::ProstCodec;
@@ -93,14 +96,18 @@ struct Vertex {
     app: Router,
     workers: Arc<WorkerRegistry>,
     max_payload_size: usize,
+    /// The turns of long requests, as many as the host has threads: each can take a second copy.
+    long: Arc<Semaphore>,
 }
 
 /// Puts the method in front of `app`, the HTTP app with its layers.
 pub(super) fn mount(app: Router, workers: Arc<WorkerRegistry>, max_payload_size: usize) -> Router {
+    let threads = available_parallelism().map_or(8, NonZero::get);
     let vertex = Vertex {
         app: app.clone(),
         workers,
         max_payload_size,
+        long: Arc::new(Semaphore::new(threads)),
     };
     app.route(SERVICE, post(serve).with_state(vertex))
 }
@@ -129,15 +136,16 @@ impl Vertex {
     async fn chat_completions(self, request: Request) -> Result<Response, Status> {
         let (mut parts, body) = request.into_parts();
         let deadline = deadline_of(&parts.headers)?;
-        let encoding = match parts
-            .headers
-            .get("grpc-encoding")
-            .map(HeaderValue::as_bytes)
-        {
-            None | Some(b"identity") => None,
-            Some(b"gzip") => Some(CompressionEncoding::Gzip),
-            Some(_) => return Err(Status::unimplemented("grpc-encoding is gzip or identity")),
-        };
+        let encoding = parts.headers.get("grpc-encoding");
+        if encoding.is_some_and(|encoding| encoding != "identity") {
+            // `tonic` inflates a message in one go, and a small one can fill the whole payload limit.
+            let mut refused = Status::unimplemented("a compressed message is not served");
+            let served = AsciiMetadataValue::from_static("identity");
+            refused
+                .metadata_mut()
+                .insert("grpc-accept-encoding", served);
+            return Err(refused);
+        }
 
         parts.uri = Uri::from_static("/v1/chat/completions");
         // The app matches the chat route by itself, and its metrics name the route it matched.
@@ -154,7 +162,7 @@ impl Vertex {
         let json = HeaderValue::from_static("application/json");
         parts.headers.insert(header::CONTENT_TYPE, json);
         let unread = Arc::new(OnceLock::new());
-        let body = self.clone().json_of(body, encoding, Arc::clone(&unread));
+        let body = self.clone().json_of(body, Arc::clone(&unread));
         let request = Request::from_parts(parts, body);
 
         let answered = within(deadline, self.app.oneshot(request)).await?;
@@ -216,19 +224,14 @@ impl Vertex {
 
     /// The JSON in the call's one message. The route reads it as it reads any body: behind
     /// authentication and admission, and within the time a body may take.
-    fn json_of(
-        self,
-        body: Body,
-        encoding: Option<CompressionEncoding>,
-        unread: Arc<OnceLock<Status>>,
-    ) -> Body {
+    fn json_of(self, body: Body, unread: Arc<OnceLock<Status>>) -> Body {
         let moved = Arc::new(AtomicBool::new(false));
         let moves = Arc::clone(&moved);
         let body = body.into_data_stream();
         let body = Body::from_stream(body.inspect(move |_| moves.store(true, Ordering::Relaxed)));
         let limit = self.max_payload_size.saturating_add(ENVELOPE_BYTES);
         let decoder = Messages::default().decoder();
-        let mut call = Streaming::new_request(decoder, body, encoding, Some(limit));
+        let mut call = Streaming::new_request(decoder, body, None, Some(limit));
         let read = async move {
             let message = call.message().await?.unwrap_or_default();
             if call.message().await?.is_some() {
@@ -243,6 +246,7 @@ impl Vertex {
             if json.len() < LONG_JSON {
                 return Ok(self.with_only_model(json));
             }
+            let _turn = self.long.acquire().await;
             Ok(set_apart(|| self.with_only_model(json)))
         };
         let mut read = Some(Box::pin(read));
@@ -582,8 +586,8 @@ fn deadline_of(headers: &HeaderMap) -> Result<Option<Instant>, Status> {
     Ok(Instant::now().checked_add(timeout))
 }
 
-/// Runs `work` here and leaves the thread's other tasks to another one, where the runtime has more
-/// than one. A job of the blocking pool could wait for its turn, and outlive the call.
+/// Runs `work` here; a multi-thread runtime moves the thread's other tasks to another one. A job of
+/// the blocking pool would outlive a call that is dropped.
 fn set_apart<T>(work: impl FnOnce() -> T) -> T {
     match Handle::current().runtime_flavor() {
         RuntimeFlavor::MultiThread => block_in_place(work),

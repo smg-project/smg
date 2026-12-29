@@ -1,12 +1,19 @@
-use std::{convert::Infallible, future::pending, pin::Pin, sync::Mutex, task::Context};
+use std::{
+    convert::Infallible,
+    future::pending,
+    pin::{pin, Pin},
+    sync::{mpsc, Mutex},
+    task::Context,
+};
 
 use axum::Json;
 use chrono::{DateTime, Utc};
+use futures::poll;
 use http::{uri::PathAndQuery, HeaderName};
 use openai_protocol::model_card::ModelCard;
 use prost::Message;
 use tokio::runtime::Builder;
-use tonic::{client::Grpc, Request as Call};
+use tonic::{client::Grpc, codec::CompressionEncoding, Request as Call};
 
 use super::*;
 use crate::{
@@ -100,8 +107,8 @@ impl http_body::Body for ReadAhead {
 }
 
 /// The call's one message as it goes over the wire.
-fn framed() -> Vec<u8> {
-    let message = chat("{}").into_inner().encode_to_vec();
+fn framed(json: impl Into<Bytes>) -> Vec<u8> {
+    let message = chat(json).into_inner().encode_to_vec();
     let length = u32::try_from(message.len()).expect("a length");
     [&[0][..], &length.to_be_bytes(), &message].concat()
 }
@@ -153,7 +160,7 @@ async fn a_call_is_the_chat_request_it_carries() {
             ([("x-request-id", "chatcmpl-1")], Json(said))
         },
     );
-    let mut client = client(route, &[]).send_compressed(CompressionEncoding::Gzip);
+    let mut client = client(route, &[]);
     let mut call = chat(r#"{"model":"m", "seed":1}"#);
     let key = "Bearer key".parse().expect("a value");
     call.metadata_mut().insert("authorization", key);
@@ -175,6 +182,17 @@ async fn a_call_is_the_chat_request_it_carries() {
             "route": "/v1/chat/completions",
         })
     );
+}
+
+#[tokio::test]
+async fn a_compressed_call_is_refused_with_the_encoding_that_is_served() {
+    let route = post(|| async { "{}" });
+    let mut client = client(route, &[]).send_compressed(CompressionEncoding::Gzip);
+    let (_, messages, status) = answer(&mut client, chat("{}")).await;
+    assert!(messages.is_empty());
+    assert_eq!(status.code(), Code::Unimplemented, "{status}");
+    let served = status.metadata().get("grpc-accept-encoding");
+    assert_eq!(served.expect("an encoding"), "identity");
 }
 
 #[tokio::test]
@@ -523,7 +541,7 @@ async fn an_error_of_any_length_fits_the_headers_of_a_status() {
         (StatusCode::BAD_REQUEST, Json(json!({ "error": error })))
     });
     let app = Router::new().route("/v1/chat/completions", route);
-    let headers = called(app, Body::from(framed())).await;
+    let headers = called(app, Body::from(framed("{}"))).await;
     let length = |(name, value): (&HeaderName, &HeaderValue)| name.as_str().len() + value.len();
     let length: usize = headers.iter().map(length).sum();
     let message = headers["grpc-message"].to_str().expect("a message");
@@ -584,7 +602,10 @@ async fn an_upload_that_goes_on_is_not_a_stalled_one() {
         ..RouterConfig::default()
     };
     for (pause, status) in [(4, None), (6, Some("4"))] {
-        let parts: Vec<Bytes> = framed().chunks(16).map(Bytes::copy_from_slice).collect();
+        let parts: Vec<Bytes> = framed("{}")
+            .chunks(16)
+            .map(Bytes::copy_from_slice)
+            .collect();
         let body = stream::iter(parts).then(move |part| async move {
             tokio::time::sleep(Duration::from_secs(pause)).await;
             Ok::<_, Infallible>(part)
@@ -603,7 +624,7 @@ async fn a_call_has_one_message() {
     for (messages, status) in [(1, None), (2, Some("3"))] {
         let route = post(|body: Bytes| async { body });
         let app = Router::new().route("/v1/chat/completions", route);
-        let said = refused(app, Body::from(framed().repeat(messages))).await;
+        let said = refused(app, Body::from(framed("{}").repeat(messages))).await;
         assert_eq!(said.as_deref(), status, "{messages} messages");
     }
 }
@@ -683,6 +704,41 @@ fn a_long_request_is_read_on_a_runtime_of_one_thread_and_of_many() {
         let called = runtime.block_on(runtime.spawn(call));
         called.expect("the call");
     }
+}
+
+#[test]
+fn other_tasks_run_while_a_long_request_is_read() {
+    let mut runtime = Builder::new_multi_thread();
+    let runtime = runtime.worker_threads(1).build().expect("a runtime");
+    let heard = runtime.block_on(runtime.spawn(async {
+        set_apart(|| {
+            let (tell, hear) = mpsc::channel();
+            Handle::current().spawn(async move { tell.send(()) });
+            hear.recv_timeout(Duration::from_secs(60))
+        })
+    }));
+    assert_eq!(heard.expect("the task"), Ok(()));
+}
+
+#[tokio::test]
+async fn a_long_request_waits_for_a_turn_and_a_short_one_does_not() {
+    let vertex = Vertex {
+        app: Router::new(),
+        workers: Arc::new(WorkerRegistry::new()),
+        max_payload_size: LONG_JSON,
+        long: Arc::new(Semaphore::new(0)),
+    };
+    let read = |length| {
+        let body = Body::from(framed(" ".repeat(length)));
+        let json = vertex.clone().json_of(body, Arc::default());
+        to_bytes(json, usize::MAX)
+    };
+    let short = read(LONG_JSON - 1).await.expect("the JSON");
+    assert_eq!(short.len(), LONG_JSON - 1);
+    let mut long = pin!(read(LONG_JSON));
+    assert!(poll!(long.as_mut()).is_pending());
+    vertex.long.add_permits(1);
+    assert_eq!(long.await.expect("the JSON").len(), LONG_JSON);
 }
 
 #[tokio::test]
