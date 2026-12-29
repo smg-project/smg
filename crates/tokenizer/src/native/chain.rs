@@ -133,6 +133,14 @@ impl Part {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OtherRoute {
+    AsciiWords,
+    GeneralWords,
+    BlocksBytewise,
+    GeneralBytewise,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Scanner {
     roles: Roles,
@@ -234,7 +242,7 @@ impl Scanner {
         if words && self.by_blocks(text, true) {
             self.pieces_block_words(text, f);
         } else {
-            self.pieces_other(text, words, f);
+            self.pieces_other(text, words, text.is_ascii(), f);
         }
     }
 
@@ -245,15 +253,42 @@ impl Scanner {
         self.pieces_by_blocks::<true, F>(text, &mut f);
     }
 
-    /// When `words` is true, the caller has already ruled out [`Self::by_blocks`]`(text, true)`.
-    pub(super) fn pieces_other<F: FnMut(usize, usize)>(&self, text: &str, words: bool, mut f: F) {
+    /// Route once the word-block path is ruled out; checks the text for bytewise blocks.
+    #[inline(always)]
+    fn other_route(&self, text: &str, words: bool, ascii: bool) -> OtherRoute {
         if words {
-            debug_assert!(!self.by_blocks(text, true));
-            self.pieces_as::<true, F>(text, &mut f);
+            if ascii {
+                OtherRoute::AsciiWords
+            } else {
+                OtherRoute::GeneralWords
+            }
         } else if self.by_blocks(text, false) {
-            self.pieces_by_blocks::<false, F>(text, &mut f);
+            OtherRoute::BlocksBytewise
         } else {
-            self.pieces_as::<false, F>(text, &mut f);
+            OtherRoute::GeneralBytewise
+        }
+    }
+
+    /// When `words` is true, the caller has already ruled out [`Self::by_blocks`]`(text, true)`.
+    /// When `ascii` is true, `text` must be pure ASCII (`text.is_ascii()`).
+    pub(super) fn pieces_other<F: FnMut(usize, usize)>(
+        &self,
+        text: &str,
+        words: bool,
+        ascii: bool,
+        mut f: F,
+    ) {
+        match self.other_route(text, words, ascii) {
+            OtherRoute::AsciiWords => {
+                debug_assert!(!self.by_blocks(text, true));
+                self.pieces_as::<true, true, F>(text, &mut f);
+            }
+            OtherRoute::GeneralWords => {
+                debug_assert!(!self.by_blocks(text, true));
+                self.pieces_as::<true, false, F>(text, &mut f);
+            }
+            OtherRoute::BlocksBytewise => self.pieces_by_blocks::<false, F>(text, &mut f),
+            OtherRoute::GeneralBytewise => self.pieces_as::<false, false, F>(text, &mut f),
         }
     }
 
@@ -282,7 +317,7 @@ impl Scanner {
             } else {
                 (2 * walk).min(block::MAX_WALK)
             };
-            pos = self.pieces_from::<WORDS, true, F>(text, open, open + walk, f);
+            pos = self.pieces_from::<WORDS, true, false, F>(text, open, open + walk, f);
         }
     }
 
@@ -291,24 +326,40 @@ impl Scanner {
         f(start, end);
     }
 
-    fn pieces_as<const WORDS: bool, F: FnMut(usize, usize)>(&self, text: &str, f: &mut F) {
+    #[inline(never)]
+    fn pieces_as<const WORDS: bool, const ASCII: bool, F: FnMut(usize, usize)>(
+        &self,
+        text: &str,
+        f: &mut F,
+    ) {
         #[cfg(test)]
-        super::Walks::count_chain_as(WORDS);
-        self.pieces_from::<WORDS, false, F>(text, 0, usize::MAX, f);
+        super::Walks::count_chain_as(WORDS, ASCII);
+        self.pieces_from::<WORDS, false, ASCII, F>(text, 0, usize::MAX, f);
     }
 
     /// With `BOUNDED`, stops at the first piece start at or behind `until` and returns it (the
     /// text's length when there is none).
     #[inline(always)]
-    fn pieces_from<const WORDS: bool, const BOUNDED: bool, F: FnMut(usize, usize)>(
+    fn pieces_from<
+        const WORDS: bool,
+        const BOUNDED: bool,
+        const ASCII: bool,
+        F: FnMut(usize, usize),
+    >(
         &self,
         text: &str,
         from: usize,
         until: usize,
         f: &mut F,
     ) -> usize {
+        if ASCII {
+            debug_assert!(
+                text.is_ascii(),
+                "the chain ASCII scan reads no byte beyond ASCII"
+            );
+        }
         let mut pos = from;
-        while let Some((c, len)) = self.roles.at(text, pos) {
+        while let Some((c, len)) = self.roles.at_by::<ASCII>(text, pos) {
             if BOUNDED && pos >= until {
                 break;
             }
@@ -318,7 +369,7 @@ impl Scanner {
                 let mut count = 1;
                 let mut any = c;
                 while count < self.digits {
-                    match self.roles.at(text, end) {
+                    match self.roles.at_by::<ASCII>(text, end) {
                         Some((d, n)) if d & Role::Digit.bit() != 0 => {
                             any |= d;
                             end += n;
@@ -330,14 +381,14 @@ impl Scanner {
                 if any & GROUP_CUTS == 0 {
                     Self::aside(f, pos, end);
                 } else {
-                    self.group_pieces::<WORDS, F>(text, pos, end, f);
+                    self.group_pieces::<WORDS, ASCII, F>(text, pos, end, f);
                 }
                 end
             } else if c & Role::Run.bit() != 0 {
                 // A run that the next digit ends, since the first stage cut there.
                 let mut end = after;
                 let mut every = c;
-                while let Some((d, n)) = self.roles.at(text, end) {
+                while let Some((d, n)) = self.roles.at_by::<ASCII>(text, end) {
                     if d & Role::Run.bit() == 0 || d & Role::Digit.bit() != 0 {
                         break;
                     }
@@ -348,10 +399,10 @@ impl Scanner {
                     Self::aside(f, pos, end);
                     end
                 } else {
-                    self.template_pieces::<WORDS, false, F>(text, pos, end, 0, usize::MAX, f)
+                    self.template_pieces::<WORDS, false, ASCII, F>(text, pos, end, 0, usize::MAX, f)
                 }
             } else {
-                self.template_pieces::<WORDS, BOUNDED, F>(
+                self.template_pieces::<WORDS, BOUNDED, ASCII, F>(
                     text,
                     pos,
                     text.len(),
@@ -365,7 +416,7 @@ impl Scanner {
     }
 
     #[inline(never)]
-    fn group_pieces<const WORDS: bool, F: FnMut(usize, usize)>(
+    fn group_pieces<const WORDS: bool, const ASCII: bool, F: FnMut(usize, usize)>(
         &self,
         text: &str,
         start: usize,
@@ -374,25 +425,30 @@ impl Scanner {
     ) {
         let mut pos = start;
         while pos < end {
-            let Some((c, len)) = self.roles.at(text, pos) else {
+            let Some((c, len)) = self.roles.at_by::<ASCII>(text, pos) else {
                 break;
             };
             let run = c & Role::Run.bit() != 0;
             let mut piece_end = pos + len;
             while piece_end < end {
-                match self.roles.at(text, piece_end) {
+                match self.roles.at_by::<ASCII>(text, piece_end) {
                     Some((d, n)) if (d & Role::Run.bit() != 0) == run => piece_end += n,
                     _ => break,
                 }
             }
-            self.template_pieces::<WORDS, false, F>(text, pos, piece_end, 0, usize::MAX, f);
+            self.template_pieces::<WORDS, false, ASCII, F>(text, pos, piece_end, 0, usize::MAX, f);
             pos = piece_end;
         }
     }
 
     /// With `stop` bits, the template cuts up to the first character holding one of them, read as
     /// the end of the text; returns where the piece ended.
-    fn template_pieces<const WORDS: bool, const BOUNDED: bool, F: FnMut(usize, usize)>(
+    fn template_pieces<
+        const WORDS: bool,
+        const BOUNDED: bool,
+        const ASCII: bool,
+        F: FnMut(usize, usize),
+    >(
         &self,
         text: &str,
         start: usize,
@@ -404,8 +460,8 @@ impl Scanner {
         let piece = &text[start..end];
         let mut gap = 0;
         let mut pos = 0;
-        while let Some((c, len)) = self.at_in(piece, pos, stop) {
-            match self.template_match::<WORDS>(piece, pos, c, len, stop) {
+        while let Some((c, len)) = self.at_in::<ASCII>(piece, pos, stop) {
+            match self.template_match::<WORDS, ASCII>(piece, pos, c, len, stop) {
                 Some(matched) => {
                     if gap < pos {
                         Self::aside(f, start + gap, start + pos);
@@ -427,36 +483,49 @@ impl Scanner {
     }
 
     #[inline(always)]
-    fn at_in(&self, text: &str, pos: usize, stop: Bits) -> Option<(Bits, usize)> {
+    fn at_in<const ASCII: bool>(
+        &self,
+        text: &str,
+        pos: usize,
+        stop: Bits,
+    ) -> Option<(Bits, usize)> {
         self.roles
-            .at(text, pos)
+            .at_by::<ASCII>(text, pos)
             .filter(|(bits, _)| bits & stop == 0)
     }
 
     #[inline(always)]
-    fn run_end_in(&self, text: &str, pos: usize, bit: Bits, stop: Bits) -> usize {
-        self.roles.run_end_in(text, pos, bit, stop)
-    }
-
-    #[inline(always)]
-    fn run<const SCAN: u8, const WORDS: bool>(
+    fn run_end_in<const ASCII: bool>(
         &self,
         text: &str,
         pos: usize,
         bit: Bits,
         stop: Bits,
     ) -> usize {
+        self.roles.run_end_in_by::<ASCII>(text, pos, bit, stop)
+    }
+
+    #[inline(always)]
+    fn run<const SCAN: u8, const WORDS: bool, const ASCII: bool>(
+        &self,
+        text: &str,
+        pos: usize,
+        bit: Bits,
+        stop: Bits,
+    ) -> usize {
+        debug_assert!(stop & !STAGE_STOP == 0, "stop holds only stage stop bits");
         if WORDS && self.word_scans {
-            self.roles.run_end_as_in::<SCAN>(text, pos, bit, stop)
+            self.roles
+                .run_end_as_in_by::<SCAN, ASCII>(text, pos, bit, stop)
         } else {
-            self.run_end_in(text, pos, bit, stop)
+            self.run_end_in::<ASCII>(text, pos, bit, stop)
         }
     }
 
     /// Takes the first of the six alternatives that matches, as the engine picks it; a character
     /// holding one of `stop` is the end of the text.
     #[inline(always)]
-    fn template_match<const WORDS: bool>(
+    fn template_match<const WORDS: bool, const ASCII: bool>(
         &self,
         text: &str,
         pos: usize,
@@ -466,9 +535,9 @@ impl Scanner {
     ) -> Option<usize> {
         let after = pos + len;
         if c & Role::PunctLead.bit() != 0 {
-            if let Some((d, n)) = self.at_in(text, after, stop) {
+            if let Some((d, n)) = self.at_in::<ASCII>(text, after, stop) {
                 if d & Role::PunctLetter.bit() != 0 {
-                    return Some(self.run::<{ WordScan::LETTERS }, WORDS>(
+                    return Some(self.run::<{ WordScan::LETTERS }, WORDS, ASCII>(
                         text,
                         after + n,
                         Role::PunctLetter.bit(),
@@ -478,9 +547,9 @@ impl Scanner {
             }
         }
         if c & Role::Lead.bit() != 0 {
-            if let Some((d, n)) = self.at_in(text, after, stop) {
+            if let Some((d, n)) = self.at_in::<ASCII>(text, after, stop) {
                 if d & Role::Word.bit() != 0 {
-                    return Some(self.run::<{ WordScan::LETTERS }, WORDS>(
+                    return Some(self.run::<{ WordScan::LETTERS }, WORDS, ASCII>(
                         text,
                         after + n,
                         Role::Word.bit(),
@@ -490,7 +559,7 @@ impl Scanner {
             }
         }
         if c & Role::Word.bit() != 0 {
-            return Some(self.run::<{ WordScan::LETTERS }, WORDS>(
+            return Some(self.run::<{ WordScan::LETTERS }, WORDS, ASCII>(
                 text,
                 after,
                 Role::Word.bit(),
@@ -498,23 +567,23 @@ impl Scanner {
             ));
         }
         if c & Role::PunctSpace.bit() != 0 {
-            if let Some((d, n)) = self.at_in(text, after, stop) {
+            if let Some((d, n)) = self.at_in::<ASCII>(text, after, stop) {
                 if d & Role::Punct.bit() != 0 {
-                    let end = self.run_end_in(text, after + n, Role::Punct.bit(), stop);
-                    return Some(self.run_end_in(text, end, Role::PunctBreak.bit(), stop));
+                    let end = self.run_end_in::<ASCII>(text, after + n, Role::Punct.bit(), stop);
+                    return Some(self.run_end_in::<ASCII>(text, end, Role::PunctBreak.bit(), stop));
                 }
             }
         }
         if c & Role::Punct.bit() != 0 {
-            let end = self.run_end_in(text, after, Role::Punct.bit(), stop);
-            return Some(self.run_end_in(text, end, Role::PunctBreak.bit(), stop));
+            let end = self.run_end_in::<ASCII>(text, after, Role::Punct.bit(), stop);
+            return Some(self.run_end_in::<ASCII>(text, end, Role::PunctBreak.bit(), stop));
         }
         // The greedy whitespace run gives back to the last position where a line break stands,
         // inside the run or right after it.
         let mut end = pos;
         let mut last_break = None;
         loop {
-            match self.at_in(text, end, stop) {
+            match self.at_in::<ASCII>(text, end, stop) {
                 Some((d, n)) if d & Role::BreakSpace.bit() != 0 => {
                     if d & Role::Break.bit() != 0 {
                         last_break = Some(end);
@@ -529,18 +598,26 @@ impl Scanner {
             }
         }
         if let Some(start) = last_break {
-            return Some(self.run_end_in(text, start, Role::Break.bit(), stop));
+            return Some(self.run_end_in::<ASCII>(text, start, Role::Break.bit(), stop));
         }
         // The greedy run gives back its last character while a non-space follows it, down to one.
         if c & Role::TrailSpace.bit() != 0 {
-            let mut end =
-                self.run::<{ WordScan::SPACES }, WORDS>(text, after, Role::TrailSpace.bit(), stop);
+            let mut end = self.run::<{ WordScan::SPACES }, WORDS, ASCII>(
+                text,
+                after,
+                Role::TrailSpace.bit(),
+                stop,
+            );
             loop {
-                match self.at_in(text, end, stop) {
+                match self.at_in::<ASCII>(text, end, stop) {
                     Some((d, _)) if d & Role::NotTrail.bit() != 0 => {}
                     _ => return Some(end),
                 }
-                let shorter = previous_boundary(text, end);
+                let shorter = if ASCII {
+                    end - 1
+                } else {
+                    previous_boundary(text, end)
+                };
                 if shorter == pos {
                     break;
                 }
@@ -548,7 +625,7 @@ impl Scanner {
             }
         }
         if c & Role::Space.bit() != 0 {
-            return Some(self.run::<{ WordScan::SPACES }, WORDS>(
+            return Some(self.run::<{ WordScan::SPACES }, WORDS, ASCII>(
                 text,
                 after,
                 Role::Space.bit(),
@@ -611,6 +688,14 @@ mod tests {
             pieces, bytewise,
             "the word scans and the byte loop cut {text:?} alike"
         );
+        if text.is_ascii() {
+            let mut ascii_words = Vec::new();
+            scanner.pieces_as::<true, true, _>(text, &mut |s, e| ascii_words.push((s, e)));
+            assert_eq!(pieces, ascii_words, "ASCII word scan cuts {text:?} alike");
+            let mut ascii_bytes = Vec::new();
+            scanner.pieces_as::<false, true, _>(text, &mut |s, e| ascii_bytes.push((s, e)));
+            assert_eq!(pieces, ascii_bytes, "ASCII byte scan cuts {text:?} alike");
+        }
         pieces
     }
 
@@ -874,7 +959,9 @@ mod tests {
                     text.push_str(pool[(pick % pool.len() as u64) as usize]);
                 }
                 let mut alone = Vec::new();
-                scanner.pieces_as::<false, _>(&text, &mut |start, end| alone.push((start, end)));
+                scanner.pieces_as::<false, false, _>(&text, &mut |start, end| {
+                    alone.push((start, end));
+                });
                 let mut by_blocks = Vec::new();
                 scanner.pieces_by_blocks::<false, _>(&text, &mut |start, end| {
                     by_blocks.push((start, end));
@@ -925,7 +1012,7 @@ mod tests {
                             let text = format!("{lead}\n{run}{ends_in}{tail}");
                             let cut = engine(&patterns, &text);
                             let mut alone = Vec::new();
-                            scanner.pieces_as::<false, _>(&text, &mut |start, end| {
+                            scanner.pieces_as::<false, false, _>(&text, &mut |start, end| {
                                 alone.push((start, end));
                             });
                             assert_eq!(alone, cut, "the scanner alone; text {text:?}");
@@ -1165,5 +1252,174 @@ mod tests {
         assert_eq!(scanned(&scanner, &ideographs), vec![(0, 300_000)]);
         let mixed = "\n".repeat(100_000) + &" ".repeat(100_000) + "x1中";
         assert_eq!(scanned(&scanner, &mixed), engine(&patterns, &mixed));
+    }
+
+    #[test]
+    fn ascii_scan_matches_general_on_all_singles_pairs_triples_and_bounds() {
+        let check = |s: &Scanner, label: &str, text: &str| {
+            let (mut g, mut w, mut b) = (Vec::new(), Vec::new(), Vec::new());
+            s.pieces_as::<true, false, _>(text, &mut |x, y| g.push((x, y)));
+            s.pieces_as::<true, true, _>(text, &mut |x, y| w.push((x, y)));
+            s.pieces_as::<false, true, _>(text, &mut |x, y| b.push((x, y)));
+            assert_eq!(w, g, "{label} word {text:?}");
+            assert_eq!(b, g, "{label} byte {text:?}");
+            g
+        };
+        let stop_word_tpl = TEMPLATE.replace(r"[\p{L}\p{M}]+", r"[\p{L}\p{M}_]+");
+        let chains = [
+            ("shipped", [DIGITS, RUNS, TEMPLATE]),
+            ("one_digit", [ONE_DIGIT, RUNS, TEMPLATE]),
+            ("overlap_hex", [HEX, LETTERS, TEMPLATE]),
+            ("stop_in_word", [r"[0-9_]{1,3}", RUNS, &stop_word_tpl]),
+        ];
+        let reps: &[u8] = b"aAZfG09!'/._ \n\r\t\x0b\x0c\x00\x1f\x7f";
+        let bound_src =
+            "foo_bar!1234  \t \r\n   don't a/b 99999 x_y  1  \n  tail!ABC 007 ".repeat(12);
+        let long_runs: Vec<String> = [
+            "a".repeat(25),
+            " ".repeat(25),
+            format!("x{}y", " ".repeat(25)),
+            format!("{}!", "A".repeat(25)),
+            "\x08".repeat(12),
+            "\x0b\x0c\r".repeat(6),
+            "\x0e".repeat(12),
+            "\x1f".repeat(12),
+            "@".repeat(12),
+            "[".repeat(12),
+            "`".repeat(12),
+            "{".repeat(12),
+        ]
+        .into_iter()
+        .collect();
+        for (label, patterns) in chains {
+            let scanner = Scanner::recognize(&chain(&patterns)).expect("recognizes");
+            check(&scanner, label, "");
+            let mut buf = [0u8; 3];
+            let mut run = [0u8; 44];
+            for a in 0u8..128 {
+                buf[0] = a;
+                check(&scanner, label, std::str::from_utf8(&buf[..1]).unwrap());
+                for b in 0u8..128 {
+                    buf[1] = b;
+                    check(&scanner, label, std::str::from_utf8(&buf[..2]).unwrap());
+                }
+                for len in 1..=40 {
+                    run[..len].fill(a);
+                    check(&scanner, label, std::str::from_utf8(&run[..len]).unwrap());
+                    if label == "shipped" {
+                        run[len] = b'0';
+                        run[len + 1] = b'!';
+                        check(
+                            &scanner,
+                            label,
+                            std::str::from_utf8(&run[..len + 2]).unwrap(),
+                        );
+                        run[0] = b'a';
+                        run[1] = b'1';
+                        run[2..len + 2].fill(a);
+                        check(
+                            &scanner,
+                            label,
+                            std::str::from_utf8(&run[..len + 2]).unwrap(),
+                        );
+                        run[len + 2] = b'0';
+                        run[len + 3] = b'!';
+                        check(
+                            &scanner,
+                            label,
+                            std::str::from_utf8(&run[..len + 4]).unwrap(),
+                        );
+                    }
+                }
+            }
+            for &a in reps {
+                buf[0] = a;
+                for &b in reps {
+                    buf[1] = b;
+                    for &c in reps {
+                        buf[2] = c;
+                        check(&scanner, label, std::str::from_utf8(&buf).unwrap());
+                    }
+                }
+                let ch = a as char;
+                for ctx in [
+                    format!("{ch}ab12 "),
+                    format!("ab {ch} 12"),
+                    format!("ab12 {ch}"),
+                ] {
+                    check(&scanner, label, &ctx);
+                }
+            }
+            for sample in long_runs.iter().map(String::as_str) {
+                check(&scanner, label, sample);
+            }
+            for sample in [
+                "1 12 123 1234 12345 1234567 a1234b",
+                "!abc  !abc !!\r\n !a1 _abc_123_def 's 're ''",
+                "   a",
+                "   \n",
+                "   \r\n",
+                "    ",
+                " \t  a",
+                "  1",
+                "   123",
+                "\t\t\t\t\t\t\t\t\tx",
+                "abcdefghij1234567890_klmnop",
+            ] {
+                assert_eq!(
+                    check(&scanner, label, sample),
+                    engine(&patterns, sample),
+                    "{label}"
+                );
+            }
+            for len in (0..=16)
+                .chain(63..=65)
+                .chain(block::MIN_BYTES - 2..=block::MIN_BYTES + 2)
+            {
+                check(&scanner, label, &bound_src[..len]);
+            }
+        }
+    }
+
+    #[test]
+    fn route_and_512_byte_handoff_keep_non_ascii_and_blocks_separate() {
+        let shipped = Scanner::recognize(&chain(&[DIGITS, RUNS, TEMPLATE])).expect("shipped");
+        let overlap = Scanner::recognize(&chain(&[HEX, LETTERS, TEMPLATE])).expect("overlap");
+        let ascii = "word 123 !abc ".repeat(64);
+        for (len, want_blocks) in [
+            (0, false),
+            (block::MIN_BYTES - 1, false),
+            (block::MIN_BYTES, true),
+            (block::MIN_BYTES + 1, true),
+        ] {
+            let s = &ascii[..len];
+            assert_eq!(shipped.by_blocks(s, true), want_blocks, "shipped {len}");
+            assert_eq!(shipped.other_route(s, true, true), OtherRoute::AsciiWords);
+            assert_eq!(
+                shipped.other_route(s, true, false),
+                OtherRoute::GeneralWords
+            );
+            assert!(!overlap.by_blocks(s, true), "overlap {len}");
+            assert_eq!(overlap.other_route(s, true, true), OtherRoute::AsciiWords);
+        }
+        for sample in ["\u{80}abc", "ab\u{e9}cd", "abc中"] {
+            assert!(!sample.is_ascii());
+            assert_eq!(
+                shipped.other_route(sample, true, false),
+                OtherRoute::GeneralWords
+            );
+            assert_eq!(
+                shipped.other_route(sample, false, false),
+                OtherRoute::GeneralBytewise
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "beyond ASCII")]
+    fn ascii_scan_rejects_non_ascii_byte_in_debug() {
+        let shipped = Scanner::recognize(&chain(&[DIGITS, RUNS, TEMPLATE])).expect("shipped");
+        shipped.pieces_as::<true, true, _>("ab\u{e9}cd", &mut |_, _| {});
     }
 }
