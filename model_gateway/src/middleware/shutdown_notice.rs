@@ -1,5 +1,7 @@
 //! Poll the handler first so a ready response wins; if it still waits and graceful shutdown has
-//! given up draining, return a 503 with [`SERVER_SHUTTING_DOWN_CODE`].
+//! given up draining, return a 503 with [`SERVER_SHUTTING_DOWN_CODE`]. From the start of the
+//! drain, an HTTP/1 answer carries `Connection: close`: the caller's next request opens a
+//! connection elsewhere, where a kept one would end unannounced once the listeners stop.
 
 use std::{
     convert::Infallible,
@@ -9,7 +11,11 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use axum::{extract::Request, response::Response};
+use axum::{
+    extract::Request,
+    http::{header::CONNECTION, HeaderValue, StatusCode, Version},
+    response::Response,
+};
 use pin_project_lite::pin_project;
 use tokio::sync::futures::OwnedNotified;
 use tower::{Layer, Service};
@@ -60,6 +66,7 @@ where
 
     fn call(&mut self, request: Request) -> Self::Future {
         NoticeFuture {
+            http1: request.version() < Version::HTTP_2,
             inner: self.inner.call(request),
             tracker: Arc::clone(&self.tracker),
             given_up: None,
@@ -71,6 +78,8 @@ where
 pin_project! {
     /// Dropping this future drops the handler and ends its worker call.
     pub struct NoticeFuture<F> {
+        // HTTP/2 has no `Connection` header: its connections get a GOAWAY when the listeners stop.
+        http1: bool,
         #[pin]
         inner: F,
         tracker: Arc<InFlightRequestTracker>,
@@ -88,8 +97,17 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
-        if let Poll::Ready(answer) = this.inner.poll(cx) {
-            return Poll::Ready(answer);
+        if let Poll::Ready(Ok(mut answer)) = this.inner.poll(cx) {
+            // A 101 needs the header it has. A streamed answer's `keep-alive` gives way.
+            if *this.http1
+                && answer.status() != StatusCode::SWITCHING_PROTOCOLS
+                && this.tracker.is_draining()
+            {
+                answer
+                    .headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            }
+            return Poll::Ready(Ok(answer));
         }
         // The handler may never wake. Register on its first pending poll and again if the waker
         // changes. Check the flag after registration to catch a drain that already gave up.
