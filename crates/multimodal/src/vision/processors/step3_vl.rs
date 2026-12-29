@@ -969,16 +969,20 @@ mod tests {
         assert_eq!(SEEDED_CUT_POOL.trim_if_quiet(), 0);
         assert_eq!(SEEDED_CUT_POOL.held(), cut_cap);
 
-        let mut want_batch = crops_bits(
-            processor
-                .preprocess(&[&DynamicImage::ImageRgb8(ref_cut_v)])
-                .expect("ref v"),
-        );
-        want_batch.extend_from_slice(&crops_bits(
-            processor
-                .preprocess(&[&DynamicImage::ImageRgb8(ref_cut_h)])
-                .expect("ref h"),
-        ));
+        let want_batch = with_pool(&BATCH_POOL, || {
+            let mut bits = crops_bits(
+                processor
+                    .preprocess(&[&DynamicImage::ImageRgb8(ref_cut_v)])
+                    .expect("ref v"),
+            );
+            bits.extend_from_slice(&crops_bits(
+                processor
+                    .preprocess(&[&DynamicImage::ImageRgb8(ref_cut_h)])
+                    .expect("ref h"),
+            ));
+            bits
+        });
+        assert_eq!(BATCH_POOL.held(), 0);
 
         let batch_seeded = vec![0xA5_u8; cut_cap];
         let batch_ptr = batch_seeded.as_ptr();
@@ -988,8 +992,10 @@ mod tests {
             on_caller(|| processor.preprocess(&[&img_v, &img_h]))
         })
         .expect("batch preprocess ok");
-        assert_eq!(BATCH_POOL.trim_if_quiet(), 0, "batch must use seeded cut");
-        assert_eq!(BATCH_POOL.held(), cut_cap, "batch must recycle cut once");
+        assert_eq!(
+            (BATCH_POOL.trim_if_quiet(), BATCH_POOL.held()),
+            (0, cut_cap)
+        );
         let batch_reused = BATCH_POOL.take(cut_h_bytes);
         assert_eq!(batch_reused.as_ptr(), batch_ptr);
         BATCH_POOL.recycle(batch_reused);
@@ -1000,12 +1006,36 @@ mod tests {
             RgbImage::from_raw(3025, 252, lcg_bytes(3025 * 252 * 3, 23)).expect("view_img"),
         );
         let view_dim = no_crops.plan(3025, 252).view;
+        assert_eq!(no_crops.plan(view_dim.0, view_dim.1).view, view_dim);
         let view_bytes = view_dim.0 as usize * view_dim.1 as usize * 3;
+        let ref_view = transforms::resize_bilinear_pil_rgb(
+            view_img.as_rgb8().expect("view").as_raw(),
+            3025,
+            252,
+            view_dim.0,
+            view_dim.1,
+        )
+        .expect("ref view");
+        let view_bits = |out: PreprocessedEncoderInputs| -> Vec<u32> {
+            out.encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        let want_view = with_pool(&VIEW_POOL, || {
+            view_bits(
+                no_crops
+                    .preprocess(&[&DynamicImage::ImageRgb8(ref_view)])
+                    .expect("ref view preprocess"),
+            )
+        });
+        assert_eq!(VIEW_POOL.held(), 0);
         let view_seeded = vec![0xA5_u8; allocation_capacity(view_bytes)];
         let view_ptr = view_seeded.as_ptr();
         VIEW_POOL.recycle(view_seeded);
         assert_eq!(VIEW_POOL.trim_if_quiet(), 0);
-        let _ = with_pool(&VIEW_POOL, || {
+        let view_out = with_pool(&VIEW_POOL, || {
             on_caller(|| no_crops.preprocess(&[&view_img]))
         })
         .expect("view resize ok");
@@ -1013,6 +1043,7 @@ mod tests {
         let view_reused = VIEW_POOL.take(view_bytes);
         assert_eq!(view_reused.as_ptr(), view_ptr);
         VIEW_POOL.recycle(view_reused);
+        assert_eq!(view_bits(view_out), want_view, "view poison leak");
 
         let par_src = lcg_bytes(1009 * 1009 * 3, 53);
         let mut par_out = vec![0xA5_u8; 1008 * 1008 * 3];
@@ -1041,11 +1072,14 @@ mod tests {
             720,
         )
         .expect("short ref cut");
-        let s_want = crops_bits(
-            processor
-                .preprocess(&[&DynamicImage::ImageRgb8(s_cut)])
-                .expect("short ref"),
-        );
+        let s_want = with_pool(&SHORT_CUT_POOL, || {
+            crops_bits(
+                processor
+                    .preprocess(&[&DynamicImage::ImageRgb8(s_cut)])
+                    .expect("short ref"),
+            )
+        });
+        assert_eq!(SHORT_CUT_POOL.held(), 0);
         let s_seed = vec![0xA5_u8; buffer_pool::SMALLEST];
         let s_ptr = s_seed.as_ptr();
         SHORT_CUT_POOL.recycle(s_seed);
