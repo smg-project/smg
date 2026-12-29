@@ -102,7 +102,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
 }
 
 #[tokio::test]
-async fn a_frozen_engines_record_in_the_middle_of_a_replacement_keeps_its_worker_out() {
+async fn the_stream_of_a_replaced_worker_says_nothing_of_its_replacements_veto() {
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::new(
         Arc::clone(&registry),
@@ -152,34 +152,51 @@ async fn a_frozen_engines_record_in_the_middle_of_a_replacement_keeps_its_worker
         Rounds::forward_record(&sub, &batch, &load, now, now);
     };
 
+    let events_of = async |worker: &Arc<dyn Worker>| {
+        let (sink, avail) = (Arc::new(Said::default()), parking_lot::Mutex::new(()));
+        let sub = said_subscription(worker, &sink, &avail);
+        let batches = futures::stream::iter([Ok(stored_batch(&[(1, 16)]))]);
+        let (_keep, mut shutdown_rx) = oneshot::channel();
+        let now = Instant::now();
+        let _ = Rounds::drain_stream(&sub, batches, now, &mut None, &mut shutdown_rx).await;
+        assert!(sink.calls().iter().any(|c| c.starts_with("admit ")));
+    };
+    let frozen = 120_000;
+    let (unreachable, wedged) = (Some(StallReason::Unreachable), Some(StallReason::Wedged));
+
     let old = with_breaker(5);
     registry.register(Arc::clone(&old)).expect("register");
-    old.set_stall(Some(StallReason::Unreachable));
+    record_of(&old, frozen);
+    assert_eq!(old.stall_reason(), wedged);
 
     // What `WorkerRegistry::replace` does ahead of the swap of the two workers.
     let new = with_breaker(3);
     assert!(new.inherit_shared_state_from(&*old));
-    assert!(registry.is_current_handle(&old));
-    record_of(&old, 120_000);
-    assert_eq!(
-        new.stall_reason(),
-        Some(StallReason::Wedged),
-        "the record that ends Unreachable must be judged too"
-    );
-    registry.register_or_replace(Arc::clone(&new));
-    assert!(!new.is_available(), "a frozen engine takes no request");
-
     record_of(&old, 0);
-    assert_eq!(
-        new.stall_reason(),
-        Some(StallReason::Wedged),
-        "past the swap the old worker's stream says nothing of its replacement"
-    );
-    record_of(&new, 0);
+    assert_eq!(new.stall_reason(), wedged, "a report ahead of the swap");
+    new.set_stall(unreachable);
+    record_of(&old, frozen);
+    assert_eq!(new.stall_reason(), unreachable, "a contact not judged");
+
+    registry.register_or_replace(Arc::clone(&new));
+    std::thread::sleep(Duration::from_millis(20));
+    record_of(&old, frozen);
+    assert_eq!(new.stall_reason(), unreachable, "a record past the swap");
+    let runtime = new.runtime_state().expect("runtime");
     assert!(
-        new.is_available(),
-        "the replacement's own record lets it in"
+        runtime.latest_contact_age() + Duration::from_millis(10) < runtime.contact_age(),
+        "it is a sign of life all the same"
     );
+    events_of(&old).await;
+    assert_eq!(new.stall_reason(), unreachable, "events past the swap");
+
+    record_of(&new, frozen);
+    assert_eq!(new.stall_reason(), wedged, "its own record is judged");
+    record_of(&new, 0);
+    assert!(new.is_available(), "its own record lets it in");
+    new.set_stall(unreachable);
+    events_of(&new).await;
+    assert!(new.is_available(), "its own events let it in");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

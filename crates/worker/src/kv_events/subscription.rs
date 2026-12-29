@@ -1255,7 +1255,7 @@ impl Rounds {
         let roster = sub.roster.load();
         let mut resolved: Option<Option<Arc<dyn PushedLoadSink>>> = None;
         roster.for_rank_connected(dp_rank, |worker| {
-            liveness::on_contact(worker);
+            liveness::on_stream_contact(worker);
             let sink = resolved.get_or_insert_with(|| sub.load_sink.and_then(Weak::upgrade));
             if let Some(sink) = sink {
                 Arc::clone(sink).push_load_sent_by(worker, dp_rank, load, received_at, sent_by);
@@ -1291,8 +1291,8 @@ impl Rounds {
                         sub.incarnation.store(inc, Ordering::Relaxed);
                     }
                     let roster = sub.roster.load();
-                    if !roster.for_rank(i32::from(rank), liveness::on_contact) {
-                        roster.visit_if_live(sub.worker, liveness::on_contact);
+                    if !roster.for_rank(i32::from(rank), liveness::on_stream_contact) {
+                        roster.visit_if_live(sub.worker, liveness::on_stream_contact);
                     }
                 };
                 tokio::select! {
