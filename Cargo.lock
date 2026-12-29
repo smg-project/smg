@@ -7908,6 +7908,7 @@ dependencies = [
  "bitflags 2.13.2",
  "blake3",
  "chrono",
+ "criterion",
  "dashmap",
  "futures",
  "http",
