@@ -129,6 +129,20 @@ fn a_status_names_the_reason_behind_its_class() {
             tonic::Status::internal("the servicer failed"),
             REASON_ENGINE_INTERNAL,
         ),
+        (
+            tonic::Status::internal(
+                "the scheduler aborted the request: Out of memory even after retracting all other requests",
+            ),
+            REASON_ENGINE_OUT_OF_MEMORY,
+        ),
+        (
+            tonic::Status::unknown("CUDA out of memory. Tried to allocate 2.00 GiB"),
+            REASON_ENGINE_OUT_OF_MEMORY,
+        ),
+        (
+            tonic::Status::invalid_argument("CUDA out of memory"),
+            REASON_INVALID_REQUEST,
+        ),
         (tonic::Status::unknown("no idea"), REASON_ENGINE_INTERNAL),
         (tonic::Status::data_loss("lost"), REASON_ENGINE_INTERNAL),
         (
@@ -547,7 +561,7 @@ fn a_connections_own_failure_keeps_its_words_in_the_log() {
     let too_large = "Error, decoded message length too large: found 9 bytes, the limit is: 4 bytes";
     assert!(LogStatus(&tonic::Status::out_of_range(too_large))
         .to_string()
-        .ends_with(": the answer is over the receive limit"));
+        .ends_with(": a message is over the receiver's size limit"));
 }
 
 #[test]

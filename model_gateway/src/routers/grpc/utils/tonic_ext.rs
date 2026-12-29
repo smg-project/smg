@@ -84,6 +84,12 @@ fn names_a_receive_limit(message: &str) -> bool {
     message.starts_with("SERVER: Received message larger than max")
 }
 
+/// SGLang 1.0's abort of the last request its KV cache cannot hold, and torch's own words.
+fn names_an_out_of_memory(message: &str) -> bool {
+    message.contains("Out of memory even after retracting")
+        || message.contains("CUDA out of memory")
+}
+
 fn is_message_size_refusal(status: &tonic::Status) -> bool {
     match status.code() {
         Code::ResourceExhausted => {
@@ -191,6 +197,9 @@ impl TonicStatusExt for tonic::Status {
                 REASON_INVALID_REQUEST
             }
             Code::Internal if is_the_engines_own_report(self) => REASON_ENGINE_ERROR,
+            Code::Internal | Code::Unknown if names_an_out_of_memory(self.message()) => {
+                REASON_ENGINE_OUT_OF_MEMORY
+            }
             Code::Internal | Code::Unknown | Code::DataLoss => REASON_ENGINE_INTERNAL,
             _ => REASON_OTHER,
         }
@@ -283,7 +292,7 @@ impl fmt::Display for LogStatus<'_> {
         if is_request_timeout(status) {
             write!(f, ": the request timeout passed")
         } else if is_receive_bound_refusal(status) {
-            write!(f, ": the answer is over the receive limit")
+            write!(f, ": a message is over the receiver's size limit")
         } else if is_local {
             write!(f, ": {}", status.message())
         } else {

@@ -147,6 +147,9 @@ pub mod metrics_labels {
     /// The worker answered INTERNAL (not the engine's own report), UNKNOWN or DATA_LOSS, or a 500
     /// of its own.
     pub const REASON_ENGINE_INTERNAL: &str = "engine_internal";
+    /// The worker's INTERNAL or UNKNOWN answer says that it ran out of memory. An engine that dies
+    /// of it says nothing, which reads as `transport_disconnect`.
+    pub const REASON_ENGINE_OUT_OF_MEMORY: &str = "engine_out_of_memory";
     /// The worker answered UNAVAILABLE or a 503 of its own.
     pub const REASON_ENGINE_UNAVAILABLE: &str = "engine_unavailable";
     /// The worker pushed the request back for capacity (RESOURCE_EXHAUSTED, a 429 of its own).
