@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 use super::basic::ExplicitCardFields;
 use super::{
     basic::{
-        BasicWorker, CardIndex, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
-        WorkerType, ZmqRankDiscovery,
+        shared_card_provider, BasicWorker, CardIndex, ConnectionMode, RuntimeType, WorkerMetadata,
+        WorkerRuntime, WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
@@ -35,8 +35,8 @@ use crate::{
     registry::event::WorkerSignal,
     settings::DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     worker::{
-        ConstrainedDecoding, HealthCheckConfig, OverloadUpdate, WorkerModels, WorkerSpec,
-        WorkerStatus,
+        ConstrainedDecoding, HealthCheckConfig, OverloadUpdate, ProviderType, WorkerModels,
+        WorkerSpec, WorkerStatus,
     },
 };
 
@@ -75,6 +75,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
     discovered_models: bool,
+    declared_provider: Option<ProviderType>,
     /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
     /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
     #[cfg(feature = "workflow")]
@@ -112,6 +113,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
             discovered_models: false,
+            declared_provider: None,
             #[cfg(feature = "workflow")]
             explicit_card_fields: ExplicitCardFields::empty(),
         }
@@ -152,6 +154,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .zmq_startup_timeout(metadata.zmq_startup_timeout)
             .status(worker.status());
         builder.discovered_models = metadata.has_discovered_models();
+        builder
+            .declared_provider
+            .clone_from(&metadata.spec_card_index.3);
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
@@ -432,6 +437,13 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// The models the operator declared, for [`Worker::registered_provider`] where discovered ones
+    /// took their place.
+    pub fn declared_models(mut self, declared: &WorkerModels) -> Self {
+        self.declared_provider = shared_card_provider(declared.all()).cloned();
+        self
+    }
+
     /// Make the worker data-parallel rank `rank` of `size`, its URL becoming that rank's URL.
     pub fn dp_config(mut self, rank: usize, size: usize) -> Self {
         let base_url = self.spec.url.clone();
@@ -494,6 +506,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         };
         metadata.spec_card_index =
             SpecCardIndex::for_spec(&metadata.spec).with_discovered(self.discovered_models);
+        if self.discovered_models {
+            metadata.spec_card_index.3 = self.declared_provider;
+        }
 
         let engine_connector = if self.key_check.result().is_ok() {
             candidate_connector
@@ -1291,6 +1306,31 @@ mod tests {
             .connection_mode(ConnectionMode::Zmq)
             .build();
         assert_eq!(tcp.base_url(), "tcp://127.0.0.1:5555/");
+    }
+
+    #[test]
+    fn carrying_keeps_the_declared_cards_provider_until_the_cards_change() {
+        let card = |id: &str, provider| ModelCard::new(id).with_provider(provider);
+        let declared = WorkerModels::from(vec![card("claude-x", ProviderType::Anthropic)]);
+        let found = vec![ModelCard::new("claude-x"), ModelCard::new("local")];
+        let proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://proxy:8000")
+                .runtime_type(RuntimeType::External)
+                .models(found.clone())
+                .discovered_models(true)
+                .declared_models(&declared)
+                .build(),
+        );
+        let carried = |models: Vec<ModelCard>| {
+            let again = BasicWorkerBuilder::carrying(&proxy).models(models).build();
+            again.registered_provider().cloned()
+        };
+        assert_eq!(carried(found), Some(ProviderType::Anthropic));
+        assert_eq!(
+            carried(vec![card("grok-3", ProviderType::XAI)]),
+            Some(ProviderType::XAI)
+        );
+        assert_eq!(carried(vec![ModelCard::new("local")]), None);
     }
 
     #[test]

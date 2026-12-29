@@ -11,6 +11,7 @@ fn parts<'a>(
         engine_connector: BackendConnector::shared(),
         model_cards: cards,
         discovered_models: false,
+        declared_models: &openai_protocol::worker::WorkerModels::Wildcard,
         provider: None,
         api_key: Some("key"),
         labels,

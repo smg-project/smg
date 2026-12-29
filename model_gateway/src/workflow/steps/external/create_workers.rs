@@ -38,6 +38,7 @@ struct ExternalWorkerParts<'a> {
     /// model and forwards the user's auth.
     model_cards: &'a [ModelCard],
     discovered_models: bool,
+    declared_models: &'a openai_protocol::worker::WorkerModels,
     provider: Option<openai_protocol::worker::ProviderType>,
     api_key: Option<&'a str>,
     labels: &'a HashMap<String, String>,
@@ -59,6 +60,7 @@ fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
         .engine_connector(parts.engine_connector)
         .models(parts.model_cards.to_vec())
         .discovered_models(parts.discovered_models)
+        .declared_models(parts.declared_models)
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Http)
         .runtime_type(RuntimeType::External)
@@ -172,6 +174,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             engine_connector: app_context.engine_connector(),
             model_cards,
             discovered_models,
+            declared_models: &config.models,
             provider,
             api_key: config.api_key.as_deref(),
             labels: &labels,

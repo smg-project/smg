@@ -1248,12 +1248,13 @@ impl<G: Generation> WorkerRegistry<G> {
                     if w.metadata().spec.runtime_type != RuntimeType::External {
                         continue;
                     }
-                    let (wt, cm, prov, registered) = (
+                    let (wt, cm, prov) = (
                         wt_slot(*w.worker_type()),
                         cm_slot(*w.connection_mode()),
                         prov_slot(w.default_provider()),
-                        prov_slot(w.registered_provider()),
                     );
+                    let registered = w.registered_provider();
+                    let registered = registered.map_or(UNREGISTERED_PROV, |p| prov_slot(Some(p)));
                     for wi in [wt, ANY_WT] {
                         for ci in [cm, ANY_CM] {
                             for ri in 0..=usize::from(w.is_realtime_capable()) {
@@ -4421,8 +4422,9 @@ const NAMED_PROVIDERS: [ProviderType; 4] = [
     ProviderType::Gemini,
 ];
 const CUSTOM_PROV: usize = NAMED_PROVIDERS.len() + 1;
-const ANY_PROV: usize = CUSTOM_PROV + 1;
-const ALL_PROVIDERS_MASK: u8 = (1 << ANY_PROV) - 1;
+const UNREGISTERED_PROV: usize = CUSTOM_PROV + 1;
+const ANY_PROV: usize = UNREGISTERED_PROV + 1;
+const ALL_PROVIDERS_MASK: u8 = (1 << UNREGISTERED_PROV) - 1;
 const READINESS_SLOTS: usize = (ANY_WT + 1) * (ANY_CM + 1) * RT_SLOTS * (ANY_PROV + 1);
 
 const fn readiness_slot(wt: usize, cm: usize, rt: usize, prov: usize) -> usize {
@@ -4453,6 +4455,11 @@ impl ExternalReadinessScope {
             readiness_slot(wt, cm, usize::from(require_realtime_capable), 0),
             providers,
         )
+    }
+
+    /// The same scope with "no provider" read as [`Worker::registered_provider`] has it.
+    pub fn by_registered_provider(self) -> Self {
+        Self(self.0, (self.1 & !1) | ((self.1 & 1) << UNREGISTERED_PROV))
     }
 }
 

@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use crate::{
     health::overload::OverloadThresholds,
     identity::{
-        basic::{card_by_name, index_card_names},
+        basic::{card_by_name, index_card_names, shared_card_provider},
         endpoint::Scheme,
         error::{WorkerError, WorkerResult},
     },
@@ -25,6 +25,8 @@ pub(crate) struct SpecCardIndex(
     std::sync::Weak<WorkerSpec>,
     Arc<rustc_hash::FxHashMap<String, usize>>,
     bool,
+    /// The provider that all cards the operator declared share.
+    pub(crate) Option<ProviderType>,
 );
 
 impl SpecCardIndex {
@@ -33,6 +35,7 @@ impl SpecCardIndex {
             Arc::downgrade(spec),
             Arc::new(index_card_names(spec.models.all())),
             false,
+            shared_card_provider(spec.models.all()).cloned(),
         )
     }
 

@@ -784,9 +784,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// The provider this worker was registered for: its own, else the one all its declared cards
     /// share. Discovered cards name none, and a later refresh of its models changes nothing here.
     fn registered_provider(&self) -> Option<&ProviderType> {
-        let declared = !self.metadata().has_discovered_models();
-        self.default_provider()
-            .or_else(|| self.single_spec_provider().filter(|_| declared))
+        let declared = self.metadata().spec_card_index.3.as_ref();
+        self.default_provider().or(declared)
     }
 
     /// Check if this worker supports a specific model.
@@ -1127,7 +1126,7 @@ pub(crate) fn index_card_names(cards: &[ModelCard]) -> FxHashMap<String, usize> 
     out
 }
 
-fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
+pub(crate) fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
     let first = cards.first()?.provider.as_ref()?;
     cards
         .iter()
