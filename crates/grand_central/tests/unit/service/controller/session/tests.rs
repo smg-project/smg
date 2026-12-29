@@ -368,6 +368,7 @@ async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() 
                 leases_restored: 0,
                 pins_restored: 0,
                 vetoes_restored: 0,
+                supports_tried_engines: false,
             })),
             gateways: Some(0),
         }

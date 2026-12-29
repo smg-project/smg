@@ -1792,3 +1792,59 @@ async fn a_links_block_sizes_are_made_with_its_lock_free() {
     assert_eq!(taken.get(), Some(true), "push built outside lock");
     assert_eq!(link.hashing_block_size("model"), Some(64));
 }
+
+#[tokio::test]
+async fn dispatched_on_session_rejects_closed_and_changed_without_buffering() {
+    use crate::service::{client::SessionGone, proto::Dispatched};
+
+    let frame = |lease_id| {
+        gateway_frame::Frame::Dispatched(Dispatched {
+            lease_id,
+            target_index: 1,
+            side: Side::Single.into(),
+            since_decision_micros: 0,
+        })
+    };
+
+    let idle = Link::idle();
+    assert_eq!(
+        idle.queue_dispatched_on_session(1, frame(1)),
+        Err(SessionGone::Closed)
+    );
+
+    let mut peer1 = Peer::new(1);
+    let link = peer1.link.clone();
+    let first = link.session().expect("first session");
+    let _hello = peer1.reports.next().await;
+    assert_eq!(link.queue_dispatched_on_session(first, frame(10)), Ok(()));
+    let sent = peer1.reports.next().await.expect("dispatched frame");
+    assert!(matches!(
+        sent.frame,
+        Some(gateway_frame::Frame::Dispatched(ref d)) if d.lease_id == 10
+    ));
+
+    // Replacing the session makes `first` stale; the frame must be rejected, not queued.
+    let _peer2 = Peer::session(
+        link.clone(),
+        Endpoint::from_static(NOWHERE),
+        welcome(1, Duration::ZERO),
+    );
+    let second = link.session().expect("second session");
+    assert_ne!(first, second);
+    assert_eq!(
+        link.queue_dispatched_on_session(first, frame(11)),
+        Err(SessionGone::Changed)
+    );
+
+    // Dropping the open session rejects `second` without leaving a buffered dispatch in `line`.
+    let gone = link.shared.state().close(Error::LinkEnded);
+    drop(gone);
+    assert_eq!(
+        link.queue_dispatched_on_session(second, frame(12)),
+        Err(SessionGone::Closed)
+    );
+    assert!(
+        link.shared.state().line.is_empty(),
+        "rejected dispatch must not be buffered for replay on a later session"
+    );
+}

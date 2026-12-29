@@ -114,7 +114,7 @@ impl Wait {
         wait: Duration,
     ) -> (DecodeAnswer, Option<bool>) {
         let answer = DecodeAnswer::of(link, request, lease, made, wait, &mut self.queued).await;
-        let heard = matches!(&answer, DecodeAnswer::Kept(_) | DecodeAnswer::Picked(_));
+        let heard = matches!(&answer, DecodeAnswer::Kept(_) | DecodeAnswer::Picked(..));
         (answer, self.finish(heard))
     }
 }

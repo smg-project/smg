@@ -329,6 +329,9 @@ impl<S> Answers<S> {
         let received = deciders.now();
         // Even `Busy` echoes the id, so check `wire::MAX_REQUEST_ID` before replying.
         let mut request = Checked::new(frame).map_err(refused)?;
+        if !request.tried_engines().is_empty() {
+            return Err(refused(Refusal::OutOfRange("tried_engines")));
+        }
         if self.credit == 0 {
             let busy = deciders.busy(request.into_id(), Reason::NoCredit);
             self.own = Some((busy, false));

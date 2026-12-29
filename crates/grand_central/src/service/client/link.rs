@@ -60,6 +60,16 @@ const LINE: usize = FRAME_QUEUE / 2;
 
 type Queued = (gateway_frame::Frame, Option<Instant>);
 
+/// Why a session-pinned `Dispatched` report was refused without enqueueing or buffering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionGone {
+    /// No controller session is currently open, or its report queue rejected the frame.
+    Closed,
+    /// A newer controller session has replaced the session that issued the lease.
+    Changed,
+}
+
 const UNANSWERED: usize = 4_096;
 
 const ID_KEPT: usize = 48;
@@ -385,6 +395,14 @@ impl Link {
         self.shared.report(frame, false);
     }
 
+    pub(crate) fn queue_dispatched_on_session(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), SessionGone> {
+        self.shared.report_dispatched_on_session(expected, frame)
+    }
+
     pub(crate) fn tell(&self, frame: gateway_frame::Frame) {
         self.shared.tell(frame);
     }
@@ -501,7 +519,21 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
             frame_ranges::stated_demands(stated)?;
         }
         frame_ranges::named_profile(&request.named_profile)?;
-        frame_ranges::canary_ring_positions(&request.canary_ring_positions)
+        frame_ranges::canary_ring_positions(&request.canary_ring_positions)?;
+        let effective_phase = if decode_of != 0 {
+            Phase::Decode
+        } else if request.encode.is_some() {
+            Phase::Prefill
+        } else {
+            phase
+        };
+        let native_realtime = request.demands.as_ref().is_some_and(|d| d.native_realtime);
+        frame_ranges::tried_engines(
+            &request.tried_engines,
+            effective_phase,
+            native_realtime,
+            request.decode_later && decode_of == 0,
+        )
     });
     match checked {
         Ok(()) => Ok(()),
