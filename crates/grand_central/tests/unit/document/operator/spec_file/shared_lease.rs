@@ -608,6 +608,88 @@ fn a_mount_one_step_behind_brings_nothing_older_back_at_a_take() {
     );
 }
 
+/// A standby that reads its file through a link, as through a mount, and that link.
+#[cfg(unix)]
+fn mounted(document: &[u8]) -> (Bed, SpecFile, Elector, PathBuf) {
+    use std::os::unix::fs::symlink;
+
+    let mut elector = election();
+    let bed = bed_under(document, elector.fence());
+    let mount = bed.dir.path().join("mount");
+    symlink(bed.dir.path(), &mount).expect("the mount");
+    let path = mount.join("policy.yaml");
+    let file = SpecFile::start(path, Arc::clone(&bed.generations)).expect("a file that runs");
+    let door = Arc::clone(&bed.generations);
+    elector.at_take(move || door.at_take());
+    (bed, file, elector, mount)
+}
+
+/// The mount as a link to itself: each lookup fails, and the file stays as it is.
+#[cfg(unix)]
+fn while_lookups_fail(mount: &Path, case: impl FnOnce()) {
+    use std::os::unix::fs::symlink;
+
+    let directory = fs::read_link(mount).expect("the mount's directory");
+    fs::remove_file(mount).expect("the mount goes");
+    symlink(mount, mount).expect("a link to itself");
+    case();
+    fs::remove_file(mount).expect("the link goes");
+    symlink(directory, mount).expect("the mount is back");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_whose_lookup_failed_for_a_while_is_the_file_it_was() {
+    for leads in [false, true] {
+        let (bed, mut file, mut elector, mount) = mounted(LEAST_LOAD.as_bytes());
+        follow(&bed, &[LEAST_LOAD]);
+        follow(&bed, &[LEAST_LOAD, RANDOM]);
+        if leads {
+            elector.tick(Instant::now()).expect("a take");
+        }
+        assert_eq!(file.poll(), Look::Same, "leads: {leads}");
+
+        while_lookups_fail(&mount, || {
+            for _ in 0..3 {
+                file.poll();
+            }
+        });
+        assert!(bed.generations.file_faulted(), "no look finds the file");
+        assert_eq!(bed.rejected(), u64::from(leads), "a leader tells it once");
+        if !leads {
+            elector.tick(Instant::now()).expect("a take");
+        }
+        let looks = [file.poll(), file.poll()];
+        let runs = (bed.generation(), bed.answered().2);
+        assert_eq!(runs, (2, RANDOM.into()), "leads: {leads}");
+        assert_eq!(looks, [Look::Same, Look::Same], "leads: {leads}");
+        assert!(!bed.generations.file_faulted(), "found as it passed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_while_its_lookup_failed_runs_under_the_lead() {
+    let (bed, mut file, mut elector, mount) = mounted(LEAST_LOAD.as_bytes());
+    follow(&bed, &[LEAST_LOAD]);
+    follow(&bed, &[LEAST_LOAD, RANDOM]);
+    while_lookups_fail(&mount, || {
+        for _ in 0..3 {
+            file.poll();
+        }
+        assert_eq!(bed.rejected(), 0, "a standby refuses nothing");
+        elector.tick(Instant::now()).expect("a take");
+        for _ in 0..3 {
+            file.poll();
+        }
+        assert_eq!(bed.rejected(), 1, "told once under the lead");
+        replace(&bed.path, bound_to(1).as_bytes());
+    });
+    assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(3)));
+    assert_eq!(bed.answered().2, bound_to(1).as_bytes());
+    assert!(!bed.generations.file_faulted());
+}
+
 #[test]
 fn a_rollback_that_reaches_the_standby_first_runs_at_the_take() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());

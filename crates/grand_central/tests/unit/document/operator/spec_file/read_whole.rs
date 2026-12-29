@@ -99,7 +99,7 @@ fn before_the_rotation(dir: &Path, path: &Path) -> Seen {
             resolved: dir.join("..version_1/policy.yaml"),
             ..identity
         }),
-        unreadable @ Seen::Unreadable(_) => unreadable,
+        unfound => unfound,
     }
 }
 
