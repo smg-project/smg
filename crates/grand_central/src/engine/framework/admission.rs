@@ -2756,13 +2756,23 @@ pub(crate) struct DeferredDrops {
     pub(super) rooms: Vec<RetiredRoom>,
 }
 
-/// The last part takes the lists a pass reads: the host may drop them meanwhile, and the caller
-/// lets them go behind `kept`.
+/// The lists a pass reads: the host may drop them meanwhile, and the caller lets them go behind
+/// `kept`, also where the pass unwinds.
+struct PassLists(Vec<Option<Workers>>);
+
+impl Drop for PassLists {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.drain(..).for_each(|list| contained(|| drop(list)));
+        }
+    }
+}
+
 type WholeDrops<'a> = (
     &'a mut Vec<Arc<dyn Worker>>,
     &'a mut bool,
     &'a mut Vec<RetiredRoom>,
-    &'a mut Vec<Option<Workers>>,
+    &'a mut PassLists,
 );
 
 impl DeferredDrops {
@@ -3610,7 +3620,7 @@ impl Admitted {
         let before = defer.sink().faults;
         let mut join_panic = None;
         let mut restate_panic = None;
-        let mut lists = Vec::new();
+        let mut lists = PassLists(Vec::new());
         let mut kept = self.kept.lock();
         let Some(&known_idx) = kept.known_by_number.get(&load_limits.number()) else {
             return (false, 0);
@@ -3847,7 +3857,7 @@ impl Admitted {
                 rooms,
             } = &mut deferred;
             let mut defer = LoadDefer::enter(payloads);
-            let mut lists = Vec::new();
+            let mut lists = PassLists(Vec::new());
             let mut kept = self.kept.lock();
             let _ = self.restated(
                 &mut kept,
@@ -4046,9 +4056,9 @@ impl Admitted {
             }
             let at_of = |l: &Arc<LoadLimits>| known_by_number.get(&l.number()).copied();
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
-            **deferred_lists = lists.clone().map(listed_upgrade).collect();
+            deferred_lists.0 = lists.clone().map(listed_upgrade).collect();
             let alive = lists
-                .zip(deferred_lists.iter())
+                .zip(deferred_lists.0.iter())
                 .filter_map(|(entry, list)| Some((list.as_ref()?, &entry.3)));
             let objects = alive.clone().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);

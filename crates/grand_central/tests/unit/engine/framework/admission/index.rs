@@ -1097,28 +1097,60 @@ fn deferred_worker_drops_run_after_kept_unlocks() {
     assert!(saw_worker.load(SeqCst));
 }
 
+/// A pass during which the host lets a list go: `uncounted`, outside the list's cut, ends with it.
+fn passes_over_a_dropped_list(
+    f: &Fixture,
+    uncounted: Arc<dyn Worker>,
+    by_sweep: bool,
+    behind_the_drop: impl FnOnce() + 'static,
+) {
+    let counted = ready_worker("http://cut-in:8000", MODEL);
+    let ids = [worker_id(&*counted), worker_id(&*uncounted)];
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([counted, uncounted]);
+    let cut = (&list, &ids[..], Some(&[0][..]));
+    f.admitted.staffed(&f.plain, 0, cut, None, &f.clock, f.now);
+
+    // The next pass finds this registration's list gone and takes the counted worker from `list`.
+    let another = ready_worker("http://cut-in:8000", MODEL);
+    drop(f.staffed(&f.plain, ids[0], &another));
+    on_rebind(move |_| {
+        drop(list);
+        behind_the_drop();
+    });
+    if by_sweep {
+        f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    } else {
+        f.empty_join();
+    }
+}
+
 #[test]
 fn a_worker_outside_the_cut_of_a_list_dropped_during_a_pass_ends_after_kept_unlocks() {
     for by_sweep in [false, true] {
         let f: &'static Fixture = Box::leak(Box::new(Fixture::new()));
-        let counted = ready_worker("http://cut-in:8000", MODEL);
         let uncounted = ready_worker("http://cut-out:8000", MODEL);
-        let ids = [worker_id(&*counted), worker_id(&*uncounted)];
         let ended = ends_unlocked(&uncounted, &f.admitted);
-        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&counted), uncounted]);
-        let cut = (&list, &ids[..], Some(&[0][..]));
-        f.admitted.staffed(&f.plain, 0, cut, None, &f.clock, f.now);
-
-        // The next pass finds this registration's list gone and takes `counted` from `list`.
-        let another = ready_worker("http://cut-in:8000", MODEL);
-        drop(f.staffed(&f.plain, ids[0], &another));
-        on_rebind(move |_| drop(list));
-        if by_sweep {
-            f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
-        } else {
-            f.empty_join();
-        }
+        passes_over_a_dropped_list(f, uncounted, by_sweep, || {});
         assert!(ended.load(SeqCst), "by_sweep={by_sweep}");
+        assert!(!f.admitted.kept.is_locked());
+    }
+}
+
+#[test]
+fn a_drop_panic_in_a_list_of_a_pass_that_panics_does_not_abort() {
+    for by_sweep in [false, true] {
+        let f = Fixture::new();
+        let uncounted = ready_worker("http://cut-out:8000", MODEL);
+        let (armed, fired) = arm_drop_panic(&uncounted);
+        let passed = catch_unwind(AssertUnwindSafe(|| {
+            passes_over_a_dropped_list(&f, uncounted, by_sweep, move || {
+                armed.store(true, SeqCst);
+                look::at_the_look(|| panic!("restate read"));
+            });
+        }));
+        assert!(fired.load(SeqCst), "by_sweep={by_sweep}");
+        let panic = passed.expect_err("the pass's panic reaches the caller");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"restate read"));
         assert!(!f.admitted.kept.is_locked());
     }
 }
