@@ -6,10 +6,9 @@ use tracing::{debug, error, warn};
 
 use super::{
     cache_aware::{evict_trees, CacheAwarePolicy},
-    kv_index::event_monitor::KvEventMonitor,
     normalize_model_key,
 };
-use crate::observability::metrics::Metrics;
+use crate::{kv_events::event_monitor::KvEventMonitor, observability::metrics::Metrics};
 
 pub(crate) type LentTrees = engine::LentTrees<Host>;
 

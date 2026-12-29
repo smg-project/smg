@@ -40,19 +40,23 @@ use super::{
     },
     least_load::DEFAULT_MEAN_PREFILL_TOKENS,
     normalize_model_key,
-    selection_tag::{self, PickClass},
     utils::PeriodicTask,
     CacheAwareConfig, CacheNamespace, LeastLoadPolicy, LoadBalancingPolicy, NamedList,
     SelectWorkerInfo, WorkerRole,
 };
 use crate::{
     config::CacheIndexKind,
-    mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
-    observability::{cache_trace, metrics::Metrics},
-    policies::kv_index::{
+    kv_events::{
         event_monitor::KvEventMonitor,
         index_backend::{KvIndex, CHAIN_INDEX_MAX_WORKERS},
     },
+    mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
+    observability::{
+        cache_trace,
+        metrics::Metrics,
+        selection_tag::{self, PickClass},
+    },
+    routers::common::cache_namespace::{keyed_prefill_tokens, PrefillImagePrefix},
 };
 
 const WARMUP_MISS_BLOCKS: f64 = 4.0;
@@ -384,12 +388,6 @@ pub struct CacheAwarePolicy {
     mesh_attached: AtomicBool,
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
     placement_index: Arc<ModelPlacements>,
-}
-
-impl From<CacheNamespace> for [u32; 2] {
-    fn from(namespace: CacheNamespace) -> Self {
-        namespace.token_marker()
-    }
 }
 
 fn hash_token_head(namespace: Option<CacheNamespace>, head: &[u32]) -> u64 {
@@ -1330,33 +1328,6 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
-}
-
-pub(crate) type PrefillImagePrefix = Arc<[(usize, [u32; 4])]>;
-
-pub(crate) fn keyed_prefill_tokens(
-    namespace: Option<CacheNamespace>,
-    tokens: &[u32],
-    prefix: &PrefillImagePrefix,
-    page_size: usize,
-) -> Option<(Vec<u32>, usize)> {
-    if prefix.is_empty() {
-        return None;
-    }
-    for (offset, marker) in prefix.iter() {
-        tokens.get(*offset..offset.checked_add(marker.len())?)?;
-    }
-    let (mut keyed, marker_len) = match namespace {
-        Some(namespace) => (
-            namespace.prefixed_tokens(tokens, page_size),
-            CacheNamespace::token_marker_len(page_size),
-        ),
-        None => (tokens.to_vec(), 0),
-    };
-    for (offset, marker) in prefix.iter() {
-        keyed[marker_len + *offset..marker_len + *offset + marker.len()].copy_from_slice(marker);
-    }
-    Some((keyed, marker_len))
 }
 
 tokio::task_local! {

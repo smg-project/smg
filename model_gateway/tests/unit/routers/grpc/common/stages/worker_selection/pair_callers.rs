@@ -15,14 +15,12 @@ use super::{
 };
 use crate::{
     config::RouterConfig,
-    middleware::TenantRequestMeta,
-    policies::{
-        kv_index::{
-            event_monitor::{bench_support::IndexFeed, KvEventMonitor},
-            index_backend::KvIndex,
-        },
-        EngineCaches,
+    kv_events::{
+        event_monitor::{bench_support::IndexFeed, KvEventMonitor},
+        index_backend::KvIndex,
     },
+    middleware::TenantRequestMeta,
+    policies::EngineCaches,
     routers::{
         common::{
             place_request::callers::{asking, Said, OWN_TENANT},

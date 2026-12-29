@@ -3,7 +3,7 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use smg_service_discovery::{DiscoveryConfig, FileDiscoveryConfig};
@@ -33,14 +33,19 @@ use crate::{
             principal::Principal,
             replication::{election::LeasePlace, tests::journaled_from},
             workers::{
-                membership::{MembershipCalls, ReplicaMembershipWriter},
+                membership::{
+                    tests::lease_end::{EndsAhead, LeaseEnd},
+                    MembershipCalls, ReplicaMembershipWriter,
+                },
                 worker_objects::{FoundDial, WorkerObjects},
             },
             Config,
         },
         elector::{ElectionSettings, Elector},
     },
-    store::{HealthPolicy, HttpVersion, MemoryStore, Registrant, WorkerFacts, WorkerStatus},
+    store::{
+        HealthPolicy, HttpVersion, Journal, MemoryStore, Registrant, WorkerFacts, WorkerStatus,
+    },
 };
 
 const TERM: u64 = 3;
@@ -565,6 +570,61 @@ async fn a_registration_behind_a_lost_lead_writes_nothing() {
     );
     assert!(store.by_key(&url).is_none());
     assert_eq!(store.epoch(), written);
+}
+
+#[tokio::test]
+async fn a_removal_the_lease_refused_fails_its_job_though_the_lease_is_renewed_at_once() {
+    tokio::join!(
+        removal_refused_at(0, WorkerStatus::Ready),
+        removal_refused_at(1, WorkerStatus::Draining),
+    );
+}
+
+async fn removal_refused_at(ahead: usize, stands: WorkerStatus) {
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
+    let journal = EndsAhead::of(Arc::clone(&log), "controller-a");
+    let fence = journal.elector.lock().fence();
+    log.fenced_by(Arc::clone(&fence));
+    let told: Arc<dyn Journal> = Arc::<EndsAhead>::clone(&journal);
+    let store = Arc::new(MemoryStore::journaled(told).with_decision_slots(1));
+    MemoryStore::set_term(store.as_ref(), 1);
+    let overload = Config::DEFAULT_WORKER_OVERLOAD;
+    let objects = WorkerObjects::stating(Arc::clone(&store), overload, FoundDial::default());
+    let objects = objects.holder();
+    let calls = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
+    let leading = move || {
+        let term = fence.leader_term(Instant::now());
+        term.ok_or_else(|| Status::failed_precondition("this replica does not lead"))
+    };
+    let by = Principal::replica("controller-a");
+    let door = Arc::new(ReplicaMembershipWriter::new(Arc::new(calls), by, leading));
+    let (timing, dial) = (StartTiming::default(), ClientTls::default());
+    let jobs = Jobs::new(&objects, door, overload, timing, &dial, Arc::default());
+    let jobs = jobs.expect("the two definitions");
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("the registration");
+    let gone = || WorkerJob::Remove {
+        url: url.clone(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Discovery,
+    };
+
+    journal.arm(ahead, LeaseEnd::RenewedLate);
+    let refused = queue.submit_and_wait(gone(), WAIT).await;
+    assert!(journal.met(), "write {ahead} of the removal: {refused:?}");
+    let row = objects.told_row_under(&store, &url).expect("the row");
+    assert_eq!(row.status, stands);
+    assert!(
+        matches!(&refused, Err(JobOutcomeError::Failed(why)) if why.contains("does not lead")),
+        "write {ahead} of the removal: {refused:?}"
+    );
+    let again = queue.submit_and_wait(gone(), WAIT).await;
+    again.expect("the next pass removes it");
+    assert!(objects.told_row_under(&store, &url).is_none());
 }
 
 #[tokio::test]
@@ -1104,7 +1164,7 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
     });
 
     let detect = StepId::new(DETECT_CONNECTION_MODE_STEP);
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     while h1_calls.load(Relaxed) < 2 {
         let states = jobs.registration.state_store().list_all().await;
         let states = states.expect("workflow states");

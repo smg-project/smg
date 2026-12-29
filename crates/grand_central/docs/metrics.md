@@ -92,7 +92,7 @@ Up to 32 scrapes can wait.
 Further scrapes receive HTTP 503 until a place opens.
 
 The admin `/metrics` endpoint exports the following series.
-A spec source adds the three spec series.
+A spec source adds the four spec series.
 
 | Metric | What it measures |
 |---|---|
@@ -117,6 +117,7 @@ A spec source adds the three spec series.
 | `smg_policy_spec_generation` | Standing spec generation, as a gauge's float: exact up to 2^53. |
 | `smg_policy_spec_apply_total` | Applies by `result` (`applied` or `rejected`). |
 | `smg_grand_central_spec_file_differs` | 1 while this replica's standby is synced, no restore without a generation stands, and its spec file differs from the generation it runs: another digest or `generation` line. 0 otherwise. |
+| `smg_grand_central_spec_file_fault` | 1 from a failed or refused reading of this replica's spec file until one passes. A refusal for its `generation` line alone reads 0. |
 | `smg_grand_central_decide_busy_total` | Busy answers by wire `reason`. |
 | `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, `document_awaited`, or `no_member`). `no_member`: a side issued on a worker whose slot neither the decision's world nor the store's lookup names. |
 | `smg_grand_central_decide_hashes_cut_total` | Requests that reached a decision with a hash list longer than the generation reads. |
@@ -363,6 +364,42 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_tokio_worker_busy_ratio`, `smg_tokio_event_loop_stalls_total`, `smg_tokio_event_loop_delay_seconds`, `smg_tokio_alive_tasks`, `smg_tokio_global_queue_depth`, `smg_log_dropped_lines` | Same | Kept. Runtime and logging. |
 | `smg_allocator_resident_bytes`, `smg_allocator_allocated_bytes` | Same | Kept. Available when the gateway runs with jemalloc statistics. |
 | `smg_pd_prefill_duration_seconds`, `smg_pd_kv_transfer_duration_seconds`, `smg_pd_decode_ttft_seconds`, `smg_pd_ttft_seconds`, `smg_pd_rendezvous_failures_total`, `smg_pd_bootstrap_failures_total`, `smg_pd_kv_transfer_failures_total`, `smg_pd_kv_connector_mode_total` | Same | Kept. Prefill and decode dispatch. |
+
+### The times of an answer
+
+The gateway records these times for an answer that ended well, by `router_type`, `backend_type`, `model` and `endpoint`.
+Their clock starts when the answering attempt is sent to the worker.
+Where an HTTP connection breaks ahead of the answer, the gateway sends the attempt again and the clock runs on.
+
+| Series | What it holds |
+|---|---|
+| `smg_router_ttft_seconds`, `smg_router_time_to_first_token_seconds` | The time to the first token of a streamed answer. |
+| `smg_router_tpot_seconds`, `smg_router_request_time_per_output_token_seconds` | The time from the first token to the end, divided by the output tokens less one. |
+| `smg_router_generation_duration_seconds` | The time to the answer's end, streamed or not. |
+
+The gRPC routers take the worker's first chunk for the first token.
+The HTTP route to a single worker takes the first event with text or reasoning.
+A worker that looks for a marker in its output can hold that text back by a few tokens.
+
+The HTTP route records no time that its stream does not show:
+
+- No first token where the answer opens with a tool call, or where its first 16 events hold no text.
+- No first token on `/v1/messages`, or where the request sets `include_reasoning` or `stream_reasoning` to `false`.
+- No first token where a completion asks for its prompt back (`echo`): the stream can open with the prompt.
+- No time per token without a first token, or where the gateway does not read the answer's usage.
+  It reads the usage for the tenants' token metrics, and under a spec that limits tokens.
+- No time at all on `/v1/responses`, or where the request's body is passed on unread.
+- No time at all where the answer to a request for a stream is no event stream.
+- No time at all for an answer that says it failed: an error, or a finish reason of `error`, `abort` or `failed`.
+  The gRPC routers do record an answer that ended in `abort`.
+
+The gateway looks for a failure in a stream's events up to the first output, or the first that it cannot read, and in 16 at most.
+On `/v1/messages`, with `echo` and with the reasoning turned off as above, neither ends that search: it reads the 16.
+A failure behind the end of the search is not seen, and that answer's times are recorded.
+
+Many workers send the usage of a stream only when the request asks for it.
+The gateway asks for it itself on chat and completions, under a spec that limits tokens.
+In every other case the client has to ask.
 
 ### The selection's policy label
 
@@ -874,7 +911,7 @@ The program whose engine judged the request writes it: a controller for what it 
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
 
-A restate says each turn once: at a load report, at a change of a pool's lists and at the upkeep's pass.
+A restate says each turn once: at a load report, at a change of a pool's lists and at the periodic check.
 Each line carries `room`, a number that changes whenever a model's load limit is retired and created again.
 Where a warned load limit retires with no list naming its model, an INFO line (`is retired`) closes the warning.
 

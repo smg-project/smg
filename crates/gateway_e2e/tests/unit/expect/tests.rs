@@ -126,6 +126,18 @@ fn a_code_and_a_header_are_held_against_every_answer() {
         "  - answers: { of: burst, status: { 429: 2 }, only: 429, param: model }"
     )
     .is_empty());
+    let message = beside_status("message: slow down");
+    assert_eq!(message.len(), 1);
+    assert!(
+        message[0].starts_with(
+            "`burst`: 18 of 20 answers do not carry the message `slow down`; the first is answer 1"
+        ),
+        "{message:?}"
+    );
+    assert!(findings(
+        "  - answers: { of: burst, status: { 429: 2 }, only: 429, message: slow down }"
+    )
+    .is_empty());
     for (rule, said) in [
         ("{ present: true }", "it is present"),
         ("\"7\"", "it is `7`"),

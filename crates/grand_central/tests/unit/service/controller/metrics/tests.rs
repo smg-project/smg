@@ -12,7 +12,8 @@ use super::{
     LEASE_TAKEOVERS_TOTAL, MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
     POLICY_SHADOW_DECISIONS_HELP, POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS,
     REPLICATION_OFF, REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL,
-    SPEC_FILE_DIFFERS, SPEC_GENERATION, START_TIME_SECONDS, STATE, WORKER_HEALTH_CHECKS_TOTAL,
+    SPEC_FILE_DIFFERS, SPEC_FILE_FAULT, SPEC_GENERATION, START_TIME_SECONDS, STATE,
+    WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec, ShadowSpec},
@@ -734,6 +735,45 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
         read(0),
         "a scrape that sampled a leader"
     );
+}
+
+#[test]
+fn a_scrape_tells_whether_this_replicas_spec_file_is_broken() {
+    use crate::{
+        service::controller::policy::generations::{tests::LEAST_LOAD, Format},
+        stages::StageRegistry,
+    };
+
+    let door = Arc::new(Generations::new(
+        Arc::new(MemoryStore::new()),
+        Arc::new(StageRegistry::builtin()),
+    ));
+    let metrics = Metrics::new();
+    metrics.spec(Arc::clone(&door));
+    let read = || {
+        let sample = || Sample {
+            state: State::Follower,
+            leads: false,
+            lag: None,
+            synced: false,
+            restores: 0,
+            takeovers: [0; 2],
+        };
+        let (loads, decides) = (LoadTotals::default(), DecideStats::default());
+        let rendered = metrics.render(sample, &loads, &decides, StoreStats::default);
+        line(&rendered, SPEC_FILE_FAULT, "")
+    };
+    let reads = |fault: u8| Some(format!("{SPEC_FILE_FAULT} {fault}"));
+    assert_eq!(read(), reads(0), "no spec file");
+    door.start_with(LEAST_LOAD.into(), Format::Yaml)
+        .expect("a valid document");
+    assert_eq!(read(), reads(0));
+    for broken in [None, Some(&b"{ no policy"[..])] {
+        door.shown(broken, Format::Yaml);
+        assert_eq!(read(), reads(1), "{broken:?}");
+        door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+        assert_eq!(read(), reads(0), "put right");
+    }
 }
 
 #[test]

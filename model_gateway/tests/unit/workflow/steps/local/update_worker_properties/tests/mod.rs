@@ -2345,7 +2345,7 @@ async fn a_rebuild_carries_the_card_record_and_a_replacement_drops_it() {
 async fn partial_update_failure_retires_already_replaced_rank_stalls() {
     use smg_worker::{identity::basic::StallReason, kv_events::SubscriptionKind};
 
-    use crate::policies::kv_index::event_monitor::KvEventMonitor;
+    use crate::kv_events::event_monitor::KvEventMonitor;
 
     let make = |rank: usize| -> Arc<dyn Worker> {
         Arc::new(

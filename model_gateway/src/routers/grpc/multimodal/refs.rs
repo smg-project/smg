@@ -14,15 +14,15 @@ use llm_multimodal::{
 };
 use openai_protocol::worker::MmProcessingMode;
 use smg_grpc_client::{common_proto as common, vllm_proto as vllm, MediaItemHints};
-#[cfg(test)]
-pub(crate) use smg_worker::labels::MM_PROCESSOR_LABEL;
 pub(crate) use smg_worker::labels::{
     worker_applies_detail, worker_applies_hints, worker_takes_item_detail,
     GATEWAY_PIPELINE_PROCESSOR, MM_ITEM_DETAIL_LABEL, MM_ITEM_HINTS_LABEL,
 };
+#[cfg(test)]
+pub(crate) use smg_worker::labels::{MM_MEDIA_REF_SCHEMES_LABEL, MM_PROCESSOR_LABEL};
 use smg_worker::{
     identity::basic::{RuntimeType, Worker, WorkerType},
-    labels::{self, SUPPORTS_VISION_LABEL},
+    labels::{self, MediaRefSchemes, SUPPORTS_VISION_LABEL},
 };
 
 use super::{
@@ -51,8 +51,6 @@ use crate::{
     },
 };
 
-/// Worker label carrying accepted URL schemes (`GetServerInfo.mm_media_ref_schemes`).
-pub(crate) const MM_MEDIA_REF_SCHEMES_LABEL: &str = "mm_media_ref_schemes";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MmProcessing {
     Router,
@@ -452,22 +450,6 @@ pub(crate) fn models_without_media_processing(
         .collect()
 }
 
-fn worker_media_ref_schemes(worker: &dyn Worker) -> HashSet<String> {
-    worker
-        .metadata()
-        .spec
-        .labels
-        .get(MM_MEDIA_REF_SCHEMES_LABEL)
-        .map(|value| {
-            value
-                .split(',')
-                .map(|scheme| scheme.trim().to_ascii_lowercase())
-                .filter(|scheme| !scheme.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn ensure_worker_expandable(
     plan: &MediaPlan,
     placeholders: &PlaceholderTokens,
@@ -773,34 +755,30 @@ pub(crate) fn ensure_selection_supports_media_refs(
             return Err(MmRefsError::PipelineTakesNoAudio);
         }
     }
-    let mut accepted: Option<HashSet<String>> = None;
-    for worker in &workers {
-        let schemes = worker_media_ref_schemes(*worker);
-        if schemes.is_empty() {
-            continue;
-        }
-        accepted = Some(match accepted {
-            Some(current) => current.intersection(&schemes).cloned().collect(),
-            None => schemes,
-        });
-    }
-    let Some(accepted) = accepted else {
+    let stated = workers.iter().map(|w| &w.metadata().media_ref_schemes);
+    if stated.clone().all(MediaRefSchemes::refuses_none) {
         return Ok(());
-    };
-    for part in plan.parts() {
-        let Some(scheme) = part_scheme(part) else {
-            continue;
-        };
-        if !accepted.contains(&scheme) {
-            let mut accepted: Vec<_> = accepted.into_iter().collect();
-            accepted.sort();
-            return Err(MmRefsError::SchemeNotAccepted {
-                scheme,
-                accepted: accepted.join(","),
-            });
-        }
     }
-    Ok(())
+    let taken = |scheme: &str| stated.clone().all(|stated| stated.takes(scheme));
+    // A scheme is asked for once, and only a taken one is kept: a request can send more schemes than
+    // the workers state, and an encoder stands in the list once for each of its images.
+    let mut passed: Vec<String> = Vec::new();
+    let mut schemes = plan.parts().iter().filter_map(part_scheme);
+    let refused = loop {
+        match schemes.next() {
+            None => return Ok(()),
+            Some(scheme) if passed.contains(&scheme) => {}
+            Some(scheme) if taken(&scheme) => passed.push(scheme),
+            Some(scheme) => break scheme,
+        }
+    };
+    let mut accepted: BTreeSet<_> = stated.clone().flat_map(MediaRefSchemes::stated).collect();
+    accepted.retain(|scheme| taken(scheme));
+    let accepted = Vec::from_iter(accepted).join(",");
+    Err(MmRefsError::SchemeNotAccepted {
+        scheme: refused,
+        accepted,
+    })
 }
 
 fn part_scheme(part: &MediaContentPart) -> Option<String> {

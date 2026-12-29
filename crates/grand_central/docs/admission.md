@@ -699,7 +699,13 @@ The engine writes a worker's word in one step, then updates its pool's counts.
 
 Each decision checks the next expiry against its clock.
 After that instant the engine checks the affected workers before judging the request.
-The periodic check also runs once a second.
+The periodic check also runs once a second, and every 100 ms while a request waits.
+So a held request gets its turn at most about 100 ms after a worker recovers, whatever the cause.
+A worker that is lost while a request waits is counted out within 100 ms too.
+The early check reads the workers of the lists that stand.
+Behind a pushed spec or a dropped list it knows no worker, and adds no turn until a request has asked the next list.
+`InProcess::run` and `Gateways::run` make this early check.
+A host that calls `DecisionEngine::sweep` on its own timer gets none: its timer's period is its bound.
 
 A request's end adds the request's part to its worker's ended sends in the tally, behind one lookup of the worker's row.
 If any worker stands overloaded, the end rejudges its own worker at once, reading the tally less the ended sends.
@@ -760,7 +766,7 @@ This section is a host's own process.
   Between two reports, an end on an overloaded worker rejudges it and wakes waiting tickets in the same call.
 
 - **An end on an overloaded worker wakes waiting tickets at once.**
-  Under a controller, the wake runs when the gateway's completion reaches the controller; the upkeep's pass remains the fallback.
+  Under a controller, the wake runs when the gateway's completion reaches the controller; the next periodic check remains the fallback.
 
 - **A dispatch that shrinks a booking or moves it to another worker** can wake a waiting ticket in the same call.
   So can a prefill's end when it releases a booking for an unsent decode.
@@ -795,7 +801,9 @@ This section is a host's own process.
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
   The pool then counts no worker.
-  One ticket's turn comes with no worker counted, each time the engine finds no list there.
+  One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.
+  Only the check once a second looks for that: neither the early check nor another model's new list adds such a turn.
+  Such a turn books no capacity, so its request can go over the load limit.
   Its request has the next list asked, and the others wait.
 
 - **The encoders' pool is the exception**, where a load limit reads it.
@@ -809,6 +817,8 @@ This section is a host's own process.
   A ticket that keeps its place stands on the later spec's load limits.
   Those count no worker until a request asks a list of the model.
   One ticket's turn at a time comes so: its request has the list asked, and the others wait.
+  The check once a second gives it, even where no worker is ready.
+  That request is not held again, so it is refused if no worker is ready when it asks.
 
 - **Shutdown.**
   A host closes the step as the first act of its shutdown.
@@ -966,7 +976,7 @@ Decision 57 gave the block these three parts.
   Its turn counts as `aged` where an ask takes it up, in the place of `turn`.
 
 - **No timer ages a ticket.**
-  One that turns starved between two events is tried at the upkeep's next pass.
+  One that turns starved between two events is tried at the next periodic check, at most about 100 ms later.
   Only a queue's first ticket is asked its age.
 
 - **A tenant's priority and cap.**
@@ -1039,10 +1049,10 @@ Decision 57 gave the block these three parts.
   A listed request not yet sent is passed over too, though its booking would end.
 
 - A pair that was put out has both its workers restated at each end of a side.
-  A room that the other side still holds is offered again at the pair's next word, and is owed to the upkeep's pass behind that.
+  A room that the other side still holds is offered again at the pair's next word, and is owed to the next periodic check behind that.
 
 - A room that no ticket takes in that call is owed to the order: its first ticket's part did not fit.
-  Each pass of the upkeep, once a second, offers it again, and a room that no ticket waits for is forgiven.
+  Each periodic check offers it again, every 100 ms while a ticket waits, and a room that no ticket waits for is forgiven.
 
 - **One ticket puts out one request, and one wait can put out more.**
   A ticket looks once, at its filing or when a handed room puts it first.
@@ -1752,6 +1762,10 @@ Under `--grand-central on`, a spec that holds meets them so:
 - An encode request states its caller as every request does.
   So an `epd` binding's admission judges it by its band, and a limit charges its tenant.
   The gateway keeps a held one on a ticket as it keeps a pair, with an item or with none.
+
+- A request for a model that an external provider serves is not held, and no load limit judges it.
+  The gateway sends it to the provider's router, which picks the worker without the engine.
+  The admission's [rate limits](rate-limit.md#a-model-that-an-external-provider-serves) do apply to it.
 
 **The default HTTP answer.**
 A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own.
