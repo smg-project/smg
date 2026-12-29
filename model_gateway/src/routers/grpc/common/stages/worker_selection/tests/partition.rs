@@ -1,7 +1,9 @@
 use openai_protocol::{common::CachePartition, worker::WorkerStatus};
+use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_worker::labels::{CACHE_PARTITION_FIELDS_LABEL, SUPPORTS_VISION_LABEL};
 
 use super::*;
+use crate::routers::common::placement::tests::{engine_on, engine_registry, placing};
 
 fn grpc_worker(
     port: u16,
@@ -45,12 +47,16 @@ fn partitioned(registry: &Arc<WorkerRegistry>, fields: serde_json::Value) -> Req
 }
 
 fn stage(registry: &Arc<WorkerRegistry>, mode: WorkerSelectionMode) -> WorkerSelectionStage {
-    WorkerSelectionStage::new(
-        Arc::clone(registry),
-        Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
-        mode,
-        None,
-    )
+    let policies = if mode == WorkerSelectionMode::EncodePrefillDecode {
+        let policies = engine_registry();
+        let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+        let spec = AppliedSpec::validate(&document.expect("the three sides' presets"));
+        engine_on(&policies, spec.expect("a valid document"));
+        policies
+    } else {
+        placing("round_robin")
+    };
+    WorkerSelectionStage::new(Arc::clone(registry), Arc::new(policies), mode, None)
 }
 
 fn selected(workers: &WorkerSelection) -> Vec<String> {
@@ -414,7 +420,10 @@ fn an_epd_pair_needs_a_decode_with_vision_and_the_fields() {
     reason = "test listener task; it ends with the test's runtime"
 )]
 async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
-    use crate::routers::{common::placement::tests::hearing_pairs_on, grpc::client::GrpcClient};
+    use crate::routers::{
+        common::placement::tests::{engine_registry, hearing_pairs_on},
+        grpc::client::GrpcClient,
+    };
 
     let model_id = "test-model";
     // A loopback listener stands in for the second decode's engine: the
@@ -458,7 +467,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
             Some(BackendClient::Grpc(client)),
         ),
     ]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     hearing_pairs_on(&policies, true);
     let stage = WorkerSelectionStage::new(
         Arc::clone(&registry),

@@ -48,6 +48,7 @@ use crate::{
             overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
             placement::{
                 hold::{engine_under, holding_spec},
+                tests::engine_registry,
                 NO_AVAILABLE_WORKERS_CODE,
             },
         },
@@ -1719,7 +1720,7 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
                 .register(Arc::clone(&worker))
                 .expect("register worker");
             let relay_worker: Arc<dyn Worker> = Arc::new(worker_of("http://127.0.0.1:10", "m"));
-            let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            let policies = engine_registry();
             policies.set_engine(engine_under(&registry, &document));
 
             let upstream: Rc<RefCell<Option<ChunkTx>>> = Rc::new(RefCell::new(None));
@@ -1800,7 +1801,7 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
                 .register(Arc::clone(&worker))
                 .expect("register worker");
             let relay_worker: Arc<dyn Worker> = Arc::new(worker_of("http://127.0.0.1:10", "m"));
-            let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            let policies = engine_registry();
             policies.set_engine(engine_under(&registry, &document));
 
             let upstream: Rc<RefCell<Option<ChunkTx>>> = Rc::new(RefCell::new(None));

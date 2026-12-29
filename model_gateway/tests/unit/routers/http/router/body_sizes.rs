@@ -22,6 +22,7 @@ use crate::{
     routers::{
         common::{
             place_request::callers::{callers_engine_on, limiting_tokens_on},
+            placement::tests::engine_registry,
             test_support::fast_retry_config,
         },
         grpc::backend_client::BasicWorkerBuilder,
@@ -134,7 +135,7 @@ fn stated_first<T: TenantCharge>(callers: &Callers, request: &T) -> placement::S
 
 #[test]
 fn a_route_states_the_limiters_estimate_of_its_body_under_a_limit_of_tokens_alone() {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let callers = policies.callers();
     let (walked, walks) = WalkedRequest::of("one two three");
     let generate = |body| serde_json::from_value::<GenerateRequest>(body).expect("a body");
@@ -170,10 +171,10 @@ fn a_route_states_the_limiters_estimate_of_its_body_under_a_limit_of_tokens_alon
 async fn the_typed_route_sizes_a_body_under_a_limit_of_tokens_alone() {
     let caller = a_caller();
     let charged = Some(&caller);
-    let classic = router_over_one_worker().await;
-    limiting_tokens_on(&classic.policy_registry);
-    let walked = walks_of_one_request(&classic, charged, &caller).await;
-    assert_eq!(walked, (0, StatusCode::OK), "classic");
+    let bare = router_over_one_worker().await;
+    limiting_tokens_on(&bare.policy_registry);
+    let walked = walks_of_one_request(&bare, charged, &caller).await;
+    assert_eq!(walked, (0, StatusCode::OK), "no engine");
 
     let router = router_over_one_worker().await;
     let _said = callers_engine_on(&router.policy_registry);
@@ -186,7 +187,7 @@ async fn the_typed_route_sizes_a_body_under_a_limit_of_tokens_alone() {
 
 #[tokio::test]
 async fn a_request_the_limiter_charged_states_the_limiters_estimate() {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let callers = policies.callers();
     limiting_tokens_on(&policies);
     let (limiter, tenant) = (a_limiter(), a_caller());

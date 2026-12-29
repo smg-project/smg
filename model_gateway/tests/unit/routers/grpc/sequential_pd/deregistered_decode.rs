@@ -39,7 +39,7 @@ use tokio::{net::TcpListener, sync::Notify};
 use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
 
 use crate::{
-    config::types::{PolicyConfig, RetryConfig},
+    config::types::RetryConfig,
     middleware::TenantRequestMeta,
     observability::metrics::metrics_labels,
     policies::PolicyRegistry,
@@ -48,7 +48,7 @@ use crate::{
             pd_admission::{try_admit_decode, Tried},
             placement::{
                 hold::limited_spec,
-                tests::{engine_on, hearing_pairs_on},
+                tests::{engine_on, engine_registry, hearing_pairs_on, placing, stock_engine_on},
             },
             rate_limit_cell::RateLimitCell,
             snapshot::WorkerRegistry,
@@ -266,9 +266,7 @@ async fn build_components(worker_registry: Arc<WorkerRegistry>) -> Arc<SharedCom
 }
 
 fn strict_policies() -> Arc<PolicyRegistry> {
-    Arc::new(
-        PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(PdPairingMode::Strict),
-    )
+    Arc::new(engine_registry().with_pd_pairing_mode(PdPairingMode::Strict))
 }
 
 fn build_pipeline_in_mode(
@@ -289,7 +287,9 @@ fn build_pipeline_with(
 }
 
 fn build_pipeline(registry: Arc<WorkerRegistry>) -> RequestPipeline {
-    build_pipeline_with(registry, strict_policies())
+    let policies = strict_policies();
+    stock_engine_on(&policies, "round_robin");
+    build_pipeline_with(registry, policies)
 }
 
 fn retry_config(max_retries: u32) -> RetryConfig {
@@ -890,7 +890,7 @@ async fn queued_on(decode: &Arc<dyn Worker>) {
 }
 
 fn lenient_policies() -> Arc<PolicyRegistry> {
-    Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin))
+    Arc::new(placing("round_robin"))
 }
 
 #[tokio::test]

@@ -54,7 +54,7 @@ fn gateway(urls: &[&str], spec: &PolicySpec) -> (Arc<WorkerRegistry>, PolicyRegi
         .map(|url| (*url, WorkerType::Regular, None))
         .collect();
     let registry = Arc::new(pd_registry(&workers));
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let engine = engine_under(&registry, spec);
     policies.set_engine(engine);
     let feed = TestFeed::attached_to(|loads| engine.set_loads(loads.expect("the feed's channel")));
@@ -129,7 +129,7 @@ async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
             .each_ref()
             .map(|url| (url.as_str(), ConnectionMode::Http, runtime));
         let registry = Arc::new(registry_with(&workers));
-        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policies = Arc::new(engine_registry());
         let monitor = Arc::new(WorkerMonitor::new(
             Arc::clone(&registry),
             Arc::clone(&policies),
