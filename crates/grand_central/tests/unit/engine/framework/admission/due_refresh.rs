@@ -266,14 +266,14 @@ async fn a_refresh_visits_only_the_due_worker_and_latches_only_its_rooms() {
 /// Two refreshes with no report and no sweep between: each visits the workers due by then.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_refresh_visits_the_due_workers_alone_however_many_were_due_ahead_of_it() {
-    for due in [2, 3, 7] {
-        let workers = ready("many", 8);
+    for due in [2, 3, 8, 9] {
+        let workers = ready("many", 12);
         let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
         let start = fleet.start;
         let later = Duration::from_millis(1);
         fleet.report(&workers[..due], start);
-        fleet.report(&workers[due..7], start + Duration::from_secs(1));
-        fleet.report(&workers[7..], start + later);
+        fleet.report(&workers[due..11], start + Duration::from_secs(1));
+        fleet.report(&workers[11..], start + later);
         let (limits, _list) = fleet.list("many", &workers[..due], start);
         let (other, _other) = fleet.list("other", &workers[due..], start);
         fleet.publish(start);
@@ -303,12 +303,32 @@ async fn a_publication_that_ends_late_behind_a_refresh_leaves_the_next_one_nothi
     // It read the clock ahead of the refresh, and tells of a worker in no list.
     fleet.report([&workers[8]], at_the_bound);
     fleet.publish(at_the_bound);
+    fleet.assert_index_is_exact("behind the late publication");
+    fleet.assert_first_bound_is_published("behind the late publication");
     let latch = limits.latch.load(Relaxed);
     let next = visits(|| assert!(!fleet.refresh(past)));
     assert_eq!((first, next), (3, 0));
     assert_eq!(limits.latch.load(Relaxed), latch, "no refresh ran");
-    fleet.assert_index_is_exact("behind the late publication");
-    fleet.assert_first_bound_is_published("behind the late publication");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_publication_latches_no_other_room_where_more_workers_than_rooms_are_due() {
+    let workers = ready("clustered", 5);
+    let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
+    let start = fleet.start;
+    fleet.report(&workers[..3], start);
+    fleet.report([&workers[3]], start + Duration::from_secs(1));
+    let (due, _due) = fleet.list("due", &workers[..3], start);
+    let (other, _other) = fleet.list("other", &workers[3..4], start);
+    fleet.publish(start);
+    let latch = other.latch.load(Relaxed);
+
+    // It tells of a worker in no list.
+    let past = start + SHORT + TICK;
+    fleet.report([&workers[4]], past);
+    assert_eq!(visits(|| assert_eq!(fleet.publish(past), 0)), 3);
+    assert!(!due.open() && other.open());
+    assert_eq!(other.latch.load(Relaxed), latch, "no worker of it was due");
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -450,25 +470,33 @@ async fn the_index_of_bounds_holds_behind_every_pass() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_refresh_that_unwinds_leaves_its_worker_to_the_next_one() {
-    let workers = ready("unwound", 4);
-    let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
-    let start = fleet.start;
-    fleet.report([&workers[0]], start);
-    fleet.report(&workers[1..], start + Duration::from_secs(1));
-    let (due, _due) = fleet.list("due", &workers[..1], start);
-    let (other, _other) = fleet.list("other", &workers[1..], start);
-    fleet.publish(start);
+    for ahead in [0, 9] {
+        let workers = ready("unwound", ahead + 5);
+        let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
+        let start = fleet.start;
+        let (ends, stays) = workers.split_at(ahead + 2);
+        fleet.report(ends, start);
+        fleet.report(stays, start + Duration::from_secs(1));
+        let (due, _due) = fleet.list("due", ends, start);
+        let (other, _other) = fleet.list("other", stays, start);
+        fleet.publish(start);
 
-    let past = start + SHORT + TICK;
-    assert!(UNWINDS.meets(|| fleet.refresh(past)).is_none());
-    fleet.assert_index_is_exact("behind the unwound refresh");
-    assert!(due.open(), "the pass ended ahead of its latch");
-    let latch = other.latch.load(Relaxed);
+        let past = start + SHORT + TICK;
+        let unwinds = Trouble {
+            faulty: None,
+            unwinds: Some(ahead),
+        };
+        let met = visits(|| assert!(unwinds.meets(|| fleet.refresh(past)).is_none()));
+        assert_eq!(met, ahead + 1);
+        fleet.assert_index_is_exact("behind the unwound refresh");
+        assert!(due.open(), "the pass ended ahead of its latch");
+        let latch = other.latch.load(Relaxed);
 
-    let _ = fleet.refresh(past);
-    assert!(!due.open(), "the next request closes the room");
-    assert_ne!(other.latch.load(Relaxed), latch, "and latches every room");
-    fleet.assert_index_is_exact("behind the second refresh");
+        assert_eq!(visits(|| _ = fleet.refresh(past)), 2);
+        assert!(!due.open(), "the next request closes the room");
+        assert_ne!(other.latch.load(Relaxed), latch, "and latches every room");
+        fleet.assert_index_is_exact("behind the second refresh");
+    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

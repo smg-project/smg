@@ -2671,13 +2671,18 @@ fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u
     }
 }
 
-/// Replaces the entries ahead of `.1` by `.2` in one step, also on an unwind: one by one costs more.
+/// Replaces the entries ahead of `.1` by `.2`, also on an unwind. A split costs less only for many.
 struct Restated<'a>(&'a mut BTreeSet<(u64, Key)>, (u64, Key), Vec<(u64, Key)>);
 
 impl Drop for Restated<'_> {
     fn drop(&mut self) {
         let Self(expiries, restated_to, bounds) = self;
-        **expiries = expiries.split_off(restated_to);
+        if expiries.iter().nth(8).is_some_and(|e| *e < *restated_to) {
+            **expiries = expiries.split_off(restated_to);
+        }
+        while expiries.first().is_some_and(|e| *e < *restated_to) {
+            expiries.pop_first();
+        }
         if bounds.len() > expiries.len() / 4 {
             expiries.append(&mut std::mem::take(bounds).into_iter().collect());
         } else {
@@ -4159,9 +4164,9 @@ impl Admitted {
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
         let mut scoped_latch = false;
-        // With more workers due than rooms, to latch every room costs less than to mark each.
+        // With more workers due than rooms, a request latches every room for less than it marks each.
         let mut due = expiries.iter().take_while(|entry| entry.0 < now_micros);
-        let forced = forced || due.nth(known.len()).is_some();
+        let forced = forced || (refresh && due.nth(known.len()).is_some());
         let through = if let Some(changed_urls) = incremental {
             scoped_latch = true;
             let mut pending = if retry.is_empty() {
@@ -4239,7 +4244,7 @@ impl Admitted {
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
-                let pend = !refresh && retry.contains_key(&key);
+                let pend = retry.contains_key(&key);
                 let retained = pend
                     .then(|| retry.get(&key).and_then(Option::as_ref).cloned())
                     .flatten()
@@ -4270,9 +4275,7 @@ impl Admitted {
                 if !ok {
                     keep_stale(&mut stale_gens, known, held);
                 }
-                if whole || published.is_some() || !ok {
-                    update_expiry(expiries, key, old, until);
-                }
+                update_expiry(expiries, key, old, until);
                 through = through.min(until);
                 reopened |= woke;
             }
