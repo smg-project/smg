@@ -127,3 +127,80 @@ fn a_pushed_document_that_joins_two_queues_files_their_tickets_by_arrival() {
     );
     assert_eq!(stands(&tickets, high), None);
 }
+
+fn told_to_ask(tickets: &Tickets, spec: &Spec, now: Instant, id: u64) {
+    spec.pool().unlisted.set(true);
+    tickets.sweep(spec, now);
+    assert_eq!(stands(tickets, id), Some(Wait::Now), "it is to ask");
+}
+
+#[test]
+fn a_ticket_whose_request_asks_the_next_list_keeps_its_place_under_both_caps() {
+    let by_entry = queued(&[queue((-20, -1))]);
+    let mut by_entry_alone = queued(&[queue((-20, -1))]);
+    let pools = by_entry_alone.0.values_mut();
+    pools.for_each(|pool| pool.terms.queue_size = 64);
+    for spec in [Spec::of(0), by_entry, by_entry_alone] {
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let waits = |seed| held(tickets.admit(&asked(-20, seed), spec.pool(), &spec, now));
+        let ids = [1, 2, 3].map(waits);
+        spec.pool().unlisted.set(true);
+        tickets.sweep(&spec, now);
+        let fourth = tickets.admit(&asked(-20, 4), spec.pool(), &spec, now);
+        assert!(matches!(fourth, Admitted::Full { .. }), "{fourth:?}");
+        assert!(ids.iter().all(|&id| tickets.file.lock().still_waiting(id)));
+    }
+}
+
+#[test]
+fn a_push_files_a_ticket_whose_request_asks_the_next_list_under_its_new_queue() {
+    let split = [queue((-10, -1)), queue((-20, -11))];
+    let joined = [queue((-20, -1))];
+    let pushes = [
+        // The one behind the push states a higher band, of a queue of its own.
+        (&joined[..], &split[..], -1, [false, true]),
+        // It states the same band, and came later.
+        (&split[..], &joined[..], -20, [true, false]),
+    ];
+    for (before, after, band, first) in pushes {
+        let (before, after) = (queued(before), queued(after).later());
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let asks = held(tickets.admit(&asked(-20, 1), before.pool(), &before, now));
+        told_to_ask(&tickets, &before, now, asks);
+        tickets.pushing().applied(&after, now);
+        let other = held(tickets.admit(&asked(band, 2), after.pool(), &after, now));
+        let back = Asked {
+            ticket: Some(asks),
+            ..asked(-20, 1)
+        };
+        let again = tickets.admit(&back, after.pool(), &after, now);
+        assert_eq!(held(again), asks);
+        one_more(&tickets, &after, now);
+        let turned = [asks, other].map(|id| stands(&tickets, id) == Some(Wait::Now));
+        assert_eq!(turned, first, "the other states {band}");
+    }
+}
+
+#[test]
+fn a_request_that_asks_the_next_list_behind_a_push_waits_under_its_new_queues_percent() {
+    let half = BandTerms {
+        limit_percent: 50,
+        ..queue((-20, -11))
+    };
+    let before = queued(&[queue((-20, -1))]);
+    let after = queued(&[queue((-10, -1)), half]).later();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let asks = held(tickets.admit(&asked(-20, 1), before.pool(), &before, now));
+    told_to_ask(&tickets, &before, now, asks);
+    tickets.pushing().applied(&after, now);
+
+    after.pool().free.set(2);
+    after.pool().booked.set(1);
+    wake(&tickets, ADMISSION, MODEL, after.pool(), now);
+    let back = Asked {
+        ticket: Some(asks),
+        ..asked(-20, 1)
+    };
+    let answer = tickets.admit(&back, after.pool(), &after, now);
+    assert_eq!(held(answer), asks, "one of two is half");
+}

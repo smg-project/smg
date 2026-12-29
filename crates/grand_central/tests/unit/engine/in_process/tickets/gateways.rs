@@ -561,3 +561,36 @@ async fn a_batch_of_panicking_wakers_notifies_every_waiter_and_resumes_the_first
     assert!(sp1.ran.load(Ordering::SeqCst));
     assert!(tickets3.file.0.try_lock().is_some());
 }
+
+#[test]
+fn a_ticket_whose_request_is_to_ask_the_next_list_is_named_to_its_gateway_once() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let north = GatewayId(7);
+    let theirs = |seed| Asked {
+        gateway: north,
+        ..asked(-100, seed)
+    };
+    let ids = [1, 2].map(|seed| held(tickets.admit(&theirs(seed), spec.pool(), &spec, now)));
+    let turns = tickets.turned_of(north);
+    for named in [&ids[..1], &ids[1..], &[]] {
+        spec.pool().unlisted.set(true);
+        tickets.sweep(&spec, now);
+        assert_eq!(turns.take(), named, "a slow one is not named again");
+    }
+    let session = tickets.turned_of(north);
+    assert_eq!(session.take(), ids, "a session that starts is told of both");
+
+    let back = Asked {
+        ticket: Some(ids[0]),
+        ..theirs(1)
+    };
+    assert_eq!(held(tickets.admit(&back, spec.pool(), &spec, now)), ids[0]);
+    assert_eq!(tickets.turned_of(north).take(), [ids[1]], "the first asked");
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    tickets.give_up(ids[0], &spec, now);
+    assert!(
+        turns.take().is_empty(),
+        "a ticket that left is named no more"
+    );
+}

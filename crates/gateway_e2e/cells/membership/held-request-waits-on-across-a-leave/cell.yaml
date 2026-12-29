@@ -1,4 +1,4 @@
-shows: A request held behind two full workers stays held when one of them leaves, and is refused at its own timeout without reaching a worker.
+shows: A request held behind two full workers asks the next worker list when one of them leaves, stays held, and is placed once the worker that stays has room.
 
 gateway:
   # The gateway keeps a removed worker for a settle time, five seconds unwritten.
@@ -18,27 +18,20 @@ script:
   - state_load: { worker: b, load: { num_waiting_reqs: 4 } }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
-  - send: { as: waits, open: true, held: true, ends: [{ status: 429, code: policy_hold_timeout }] }
+  - send: { as: waits, open: true, held: true }
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
-  # No request comes behind the leave: the held one alone can ask the next worker list.
   - leave: b
+  # No other request comes: the held one alone can bring the next worker list, and it waits on.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
   - until:
       metric:
         name: smg_policy_admission_tickets_total
-        labels: { admission: gate, end: waited }
-        is: 1
-      within_ms: 10000
-  - until:
-      metric:
-        name: smg_http_responses_total
-        labels: { path: /v1/chat/completions, status_code: "429" }
-        is: 1
-  # The first request alone was placed.
-  - until:
-      metric:
-        name: smg_http_responses_total
-        labels: { path: /v1/chat/completions, status_code: "200" }
+        labels: { admission: gate, end: turn }
         is: 1
 
 expect:

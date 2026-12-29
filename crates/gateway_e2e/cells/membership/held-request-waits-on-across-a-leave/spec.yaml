@@ -1,4 +1,4 @@
-# Requests go to every healthy worker in turn. A low priority waits up to four seconds while every worker is at its load limit.
+# Requests go to every healthy worker in turn. A low priority waits while every worker is at its load limit.
 apiVersion: smg.policy/v1
 profiles:
   default:
@@ -14,7 +14,7 @@ admissions:
       retry_after_s: { min: 1, max: 5 }
       queues:
         - size: 8
-          timeout_ms: 4000
+          timeout_ms: 60000
 bindings:
   - match: { model: "*" }
     profile: default

@@ -965,23 +965,23 @@ async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_t
     let [first, second, third] = [(); 3].map(|()| waits(place(None)));
 
     // The later spec keeps the admission, and its load limit reads the tokens
-    // left to prefill. The last ticket's turn has the list asked: the two
-    // others take theirs by the later load limit, one for each worker that
-    // has room, and the last waits on.
+    // left to prefill. One ticket's turn has the list asked, with nothing
+    // booked: the two others take theirs by the later load limit, one for
+    // each worker that has room.
     let next = validated(&holding(stock("round_robin"), 2, load_limits(), 8));
     engine.apply(next).expect("a number above the standing");
     engine.sweep(Instant::now());
-    assert_eq!(engine.turn(third).await, Turn::Now);
-    assert_eq!(waits(place(Some(third))).id, third.id);
-    engine.give_up(third, ReleaseReason::ClientGone);
-    drop(fitted);
+    assert_eq!(engine.turn(first).await, Turn::Now);
+    let asked = place(Some(first)).expect("its turn came");
+    drop((fitted, asked));
+    engine.sweep(Instant::now());
     assert_eq!(
-        engine.turn(first).await,
+        engine.turn(second).await,
         Turn::Now,
         "by the later load limit"
     );
     assert_eq!(
-        engine.turn(second).await,
+        engine.turn(third).await,
         Turn::Now,
         "by the later load limit"
     );
@@ -992,7 +992,7 @@ async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_t
         "two turns are out, and no worker holds a part yet"
     );
 
-    let mut sent = place(Some(first)).expect("its turn came");
+    let mut sent = place(Some(second)).expect("its turn came");
     assert_eq!(
         (held(engine), stood(engine).1),
         ((vec![whole], 1), 1),
@@ -1000,10 +1000,44 @@ async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_t
     );
     sent.sent(Side::Single);
     assert_eq!(held(engine), (vec![whole], 0), "the send counts that part");
-    let given_up = place(Some(second)).expect("its turn came");
+    let given_up = place(Some(third)).expect("its turn came");
     assert_eq!(held(engine), (vec![2.0 * whole], 1));
     drop(given_up);
     assert_eq!(held(engine), (vec![whole], 0), "the send alone is left");
+}
+
+/// Such a load limit reads the ticket ahead of the request's size.
+#[tokio::test]
+async fn a_request_that_the_term_sizes_asks_the_next_list_and_waits_on() {
+    let engine = hosted(&holding(stock("round_robin"), 1, limit_of(PROMPT), 8));
+    let workers = pool(1);
+    let tokens = prompt(0);
+    let place = |members: &PublishedList, ticket: Option<Ticket>| {
+        let entry = Entry(&tokens);
+        let placed = engine.place(&stating(-100, ticket, members, &entry, &()));
+        placed.map(Placement::kept)
+    };
+    let list = PublishedList::new(Arc::clone(&workers));
+    let fitted = place(&list, None).expect("room");
+    let Err(Unplaced::Held(ticket)) = place(&list, None) else {
+        panic!("the worker is full");
+    };
+    drop(list);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now, "it is to ask");
+
+    let next = PublishedList::new(workers);
+    let Err(Unplaced::Held(again)) = place(&next, Some(ticket)) else {
+        panic!("the worker is full still");
+    };
+    assert_eq!(again.id, ticket.id);
+    let mut waits = Box::pin(engine.turn(again));
+    let early = tokio::time::timeout(Duration::from_millis(5), &mut waits).await;
+    assert!(early.is_err(), "its next wait waits: {early:?}");
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(waits.await, Turn::Now);
+    place(&next, Some(again)).expect("its room");
 }
 
 /// A spec whose load limit reads the tokens left to prefill is warned of once

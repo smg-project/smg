@@ -195,7 +195,7 @@ async fn an_early_check_and_an_upkeep_due_together_behind_a_reload_give_one_turn
     task.abort();
 }
 
-/// Such a turn books nothing: its request is judged once it brought the next list.
+/// Such a turn books nothing: its request asks the list, and waits on where it brings no room.
 #[tokio::test(start_paused = true)]
 async fn where_no_list_stands_only_the_upkeep_gives_the_turn_that_asks_one() {
     for reload in [true, false] {

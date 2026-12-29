@@ -354,21 +354,18 @@ fn between_two_lists_a_starved_ticket_keeps_its_place_in_the_order() {
     let (tickets, now) = (Tickets::default(), Instant::now());
     let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
     let high = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, low), Some(Wait::Now), "the order's last");
-    assert_eq!(stands(&tickets, high), None);
+    assert_eq!(stands(&tickets, high), Some(Wait::Now), "it is to ask");
+    assert_eq!(stands(&tickets, low), None, "the starved ticket waits");
     assert_eq!(spec.pool().booked.get(), 0, "nothing is booked");
 
-    let back = tickets.admit(&again(-100, low), spec.pool(), &spec, now + AGE);
-    assert!(
-        matches!(back, Admitted::Held { id, .. } if id == low),
-        "{back:?}"
-    );
-    spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, low), Some(Wait::Now), "by its age");
-    assert_eq!(stands(&tickets, high), None, "the starved one's turn");
+    assert_eq!(stands(&tickets, low), Some(Wait::Now), "the next list");
+    let back = tickets.admit(&again(-10, high), spec.pool(), &spec, now + AGE);
+    assert_eq!(held(back), high, "the starved one took the room");
+    assert_eq!(spec.pool().booked.get(), 1);
 }
 
 #[test]

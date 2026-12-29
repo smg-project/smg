@@ -1,4 +1,4 @@
-//! A pool that lost its worker list gives one waiting request a turn, so that it asks the next.
+//! A pool that lost its worker list has one waiting request ask the next, in its place.
 
 use std::{
     collections::HashMap,
@@ -117,7 +117,7 @@ async fn a_request_that_asks_the_next_list_waits_on_in_its_place_where_every_wor
         assert!(again.max_wait_micros < ticket.max_wait_micros, "one wait");
         waits.on(at, again);
         assert_eq!(waits.turned(), [], "no worker has room");
-        // A second change of the list: its turn is judged as well.
+        // A second change of the list: one is told to ask again.
         next = PublishedList::new(Arc::clone(&workers));
     }
 
@@ -187,11 +187,11 @@ async fn a_pair_that_asks_the_next_lists_books_both_pools_or_neither() {
             sides.published[pool] = PublishedList::new(workers);
         }
         engine.sweep(Instant::now());
-        let (_, ticket) = waits.one_turned();
+        let (at, ticket) = waits.one_turned();
         let again = held_by(place(&sides, Some(ticket)));
         assert_eq!(again.id, ticket.id, "pools {gone:?}");
         assert_eq!(stood(engine).1, 0, "no turn is out: pools {gone:?}");
-        waits.on(1, again);
+        waits.on(at, again);
 
         states(engine, &prefills, &[0, 0]);
         engine.sweep(Instant::now());
@@ -238,4 +238,52 @@ async fn a_request_that_asks_a_list_with_no_worker_is_shed() {
     let reason = ShedReason::NoEndpoints;
     assert!(matches!(answer, Err(Unplaced::Shed { reason: why, .. }) if why == reason));
     assert_eq!(waits.turned().len(), 1, "the other waits for nothing");
+}
+
+#[tokio::test]
+async fn a_later_request_that_brings_the_next_list_takes_no_room_from_one_out_to_ask_it() {
+    let workers = pool(3);
+    let engine = hosted(&limited(1, one_each()));
+    states(engine, &workers, &[1, 0, 0]);
+    let list = PublishedList::new(Arc::from([Arc::clone(&workers[0])]));
+    let mut waits = Waits::of(engine, 2, &|| single(engine, &list, None));
+    drop(list);
+    engine.sweep(Instant::now());
+    let asks = waits.one_turned();
+    let next = PublishedList::new(workers);
+    let late = held_by(single(engine, &next, None));
+    let turned = [asks, waits.one_turned()];
+    let placed = turned.map(|(_, ticket)| single(engine, &next, Some(ticket)).expect("its room"));
+    assert_eq!(held(engine).1, 2, "each booked its part");
+    engine.give_up(late, ReleaseReason::ClientGone);
+    drop(placed);
+}
+
+#[tokio::test]
+async fn a_request_that_does_not_come_back_holds_the_others_up_for_one_check() {
+    for gone in [true, false] {
+        let workers = pool(1);
+        let engine = hosted(&limited(1, one_each()));
+        states(engine, &workers, &[1]);
+        let list = PublishedList::new(Arc::clone(&workers));
+        let mut waits = Waits::of(engine, 2, &|| single(engine, &list, None));
+        drop(list);
+        engine.sweep(Instant::now());
+        let (first, slow) = waits.one_turned();
+        if gone {
+            engine.give_up(slow, ReleaseReason::ClientGone);
+        }
+        engine.sweep(Instant::now());
+        let (second, asks) = waits.one_turned();
+        assert_ne!(first, second);
+        let next = PublishedList::new(Arc::clone(&workers));
+        let again = held_by(single(engine, &next, Some(asks)));
+        waits.on(second, again);
+
+        states(engine, &workers, &[0]);
+        engine.sweep(Instant::now());
+        let turned = if gone { waits.one_turned().1 } else { slow };
+        assert_eq!(waits.turned(), [], "gone: {gone}: one has the room");
+        single(engine, &next, Some(turned)).expect("its room");
+    }
 }

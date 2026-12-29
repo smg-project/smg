@@ -1031,138 +1031,132 @@ fn a_turns_booking_is_its_own_documents() {
     assert!(tickets.waiter(waits).is_none());
 }
 
+/// No list of the pool stands: the check tells one request to ask the next.
+fn no_list_stands(tickets: &Tickets, spec: &Spec, now: Instant) {
+    spec.pool().unlisted.set(true);
+    tickets.sweep(spec, now);
+}
+
+/// How many tickets wait, whether their requests are out to ask or not.
+fn waiting(tickets: &Tickets) -> u32 {
+    tickets.waiting().iter().map(|(_, waiting)| waiting).sum()
+}
+
 #[test]
-fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
+fn between_two_lists_each_check_tells_one_more_request_to_ask_the_next() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
-    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
-    let second = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
-    let third = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    let [first, second, third] =
+        [1, 2, 3].map(|seed| held(tickets.admit(&asked(-100, seed), spec.pool(), &spec, now)));
+    let told = || [first, second, third].map(|id| stands(&tickets, id) == Some(Wait::Now));
     tickets.sweep(&spec, now);
-    assert_eq!(stands(&tickets, first), None, "the tickets still wait");
+    assert_eq!(told(), [false; 3], "the tickets still wait");
 
-    spec.pool().unlisted.set(true);
-    tickets.sweep(&spec, now);
-    assert_eq!(stands(&tickets, third), Some(Wait::Now));
-    let others = [first, second].map(|id| stands(&tickets, id));
-    assert_eq!(others, [None, None], "one turn a word");
+    no_list_stands(&tickets, &spec, now);
+    assert_eq!(told(), [true, false, false]);
+    tickets.reported(&spec, now);
+    assert_eq!(told(), [true, false, false], "the word was taken");
+    no_list_stands(&tickets, &spec, now);
+    assert_eq!(told(), [true, true, false], "the first is slow to ask");
+    tickets.give_up(first, &spec, now);
+    tickets.give_up(second, &spec, now);
+    no_list_stands(&tickets, &spec, now);
+    assert_eq!(told(), [false, false, true], "the clients of both left");
+    no_list_stands(&tickets, &spec, now);
     assert_eq!(spec.pool().booked.get(), 0);
-    assert!(spec.pool().waits.get(), "two wait still");
-    tickets.reported(&spec, now);
-    let others = [first, second].map(|id| stands(&tickets, id));
-    assert_eq!(others, [None, None], "the word was taken");
-
-    // Its request does not come back: the next word has another ask.
-    spec.pool().unlisted.set(true);
-    tickets.reported(&spec, now);
-    assert_eq!(stands(&tickets, second), Some(Wait::Now));
-    assert_eq!(stands(&tickets, first), None);
+    assert!(spec.pool().waits.get());
+    assert_eq!(waiting(&tickets), 1);
 }
-
-/// `first` and `last` wait where no list stands: `last` asks one, `changes` runs while it is out,
-/// and it is back after `out`.
-fn asks_the_next_list(out: Duration, changes: impl Fn(&Tickets, &Spec, Instant)) -> Answered {
-    let next = "daily";
-    let spec = Spec::of(0).with(next, MODEL, Pool::with_room(0));
-    let (tickets, now) = (Tickets::default(), Instant::now());
-    let [first, last] =
-        [1, 2].map(|seed| held(tickets.admit(&asked(-100, seed), spec.pool(), &spec, now)));
-    spec.pool().unlisted.set(true);
-    tickets.sweep(&spec, now);
-    assert_eq!(stands(&tickets, first), None, "one turn, the last ticket's");
-    assert_eq!(stands(&tickets, last), Some(Wait::Now));
-    assert_eq!(spec.pool().booked.get(), 0, "it asks the list");
-    changes(&tickets, &spec, now);
-    let back = Asked {
-        ticket: Some(last),
-        ..asked(-100, 2)
-    };
-    let answer = tickets.admit(&back, spec.pool(), &spec, now + out);
-    Answered {
-        answer,
-        turned: [first, last].map(|id| stands(&tickets, id) == Some(Wait::Now)),
-        booked: spec.pool().booked.get(),
-        last,
-    }
-}
-
-struct Answered {
-    answer: Admitted,
-    turned: [bool; 2],
-    booked: u32,
-    last: u64,
-}
-
-const MOMENT: Duration = Duration::from_millis(5);
 
 #[test]
-fn a_ticket_back_from_its_ask_of_the_next_list_waits_on_behind_those_ahead() {
-    type Changes = fn(&Tickets, &Spec, Instant);
-    let cases: [(&str, Changes, [bool; 2]); 4] = [
-        ("no room", |_, _, _| (), [false, false]),
-        (
-            "room for one",
-            |_, s, _| s.pool().free.set(1),
-            [true, false],
-        ),
-        (
-            "room for both",
-            |_, s, _| s.pool().free.set(2),
-            [true, true],
-        ),
-        (
-            "a full queue",
-            |tickets, spec, now| {
-                for seed in [3, 4] {
-                    held(tickets.admit(&asked(-100, seed), spec.pool(), spec, now));
-                }
-            },
-            [false, false],
-        ),
-    ];
-    for (case, changes, turned) in cases {
-        let back = asks_the_next_list(MOMENT, changes);
-        let left = TERMS.queue_timeout - MOMENT;
-        let waits_on = Admitted::Held {
-            id: back.last,
-            max_wait_micros: left.as_micros() as u32,
-            filed: false,
+fn a_request_that_asked_the_next_list_waits_on_in_its_place() {
+    let late = Duration::from_millis(5);
+    for room in 0..=2 {
+        let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+        let [first, second] =
+            [1, 2].map(|seed| held(tickets.admit(&asked(-100, seed), spec.pool(), &spec, now)));
+        no_list_stands(&tickets, &spec, now);
+        assert_eq!(stands(&tickets, first), Some(Wait::Now));
+        spec.pool().free.set(room);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        let back = Asked {
+            ticket: Some(first),
+            ..asked(-100, 1)
         };
-        assert_eq!(back.answer, waits_on, "{case}");
-        assert_eq!(back.turned, turned, "{case}");
-        let booked = turned.iter().filter(|turned| **turned).count();
-        assert_eq!(back.booked as usize, booked, "{case}");
+        let answer = tickets.admit(&back, spec.pool(), &spec, now + late);
+        let expected = if room == 0 {
+            Admitted::Held {
+                id: first,
+                max_wait_micros: (TERMS.queue_timeout - late).as_micros() as u32,
+                filed: false,
+            }
+        } else {
+            let booked = Some((PART, 1));
+            Admitted::Passed { booked }
+        };
+        assert_eq!(answer, expected, "room for {room}");
+        assert_eq!(stands(&tickets, first), None, "its next wait waits");
+        let turned = stands(&tickets, second) == Some(Wait::Now);
+        assert_eq!(turned, room == 2, "room for {room}");
+        assert_eq!(spec.pool().booked.get(), room, "one part a request");
     }
 }
 
 #[test]
-fn a_ticket_back_from_its_ask_of_the_next_list_books_where_nobody_waits() {
-    let back = asks_the_next_list(MOMENT, |tickets, spec, now| {
-        spec.pool().free.set(2);
-        wake(tickets, ADMISSION, MODEL, spec.pool(), now);
-        assert_eq!(spec.pool().booked.get(), 1, "the one ahead");
-    });
-    let booked = Some((PART, 1));
-    assert_eq!(back.answer, Admitted::Passed { booked });
-    assert_eq!(back.booked, 2);
+fn a_request_whose_longest_wait_ends_while_it_asks_the_next_list_ends_once_as_waited() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    no_list_stands(&tickets, &spec, now);
+    let back = Asked {
+        ticket: Some(id),
+        ..asked(-100, 1)
+    };
+    let late = now + TERMS.queue_timeout;
+    let answer = tickets.admit(&back, spec.pool(), &spec, late);
+    let none_left = Admitted::Held {
+        id,
+        max_wait_micros: 0,
+        filed: false,
+    };
+    assert_eq!(answer, none_left, "its next wait ends at once");
+    assert!(matches!(
+        tickets.waited(id, &spec, late),
+        Waited::Hint(2..=5)
+    ));
+    assert_eq!(tickets.waited(id, &spec, late), Waited::Gone);
+    let once = [(-100, TicketEnd::Waited, TERMS.queue_timeout)];
+    assert_eq!(ended(spec.pool()), once);
 }
 
 #[test]
-fn a_ticket_back_from_its_ask_of_the_next_list_passes_where_no_hold_is_left() {
-    type Changes = fn(&Tickets, &Spec, Instant);
-    let cases: [(&str, Duration, Changes); 3] = [
-        ("past its deadline", TERMS.queue_timeout, |_, _, _| ()),
-        ("behind the close", MOMENT, |tickets, spec, now| {
-            tickets.close(spec, now);
-        }),
-        ("a list with no worker", MOMENT, |_, spec, _| {
-            spec.pool().unstaffed.set(true);
-        }),
-    ];
-    for (case, out, changes) in cases {
-        let back = asks_the_next_list(out, changes);
-        assert_eq!(back.answer, Admitted::Passed { booked: None }, "{case}");
-        assert_eq!(back.booked, 0, "{case}");
-    }
+fn what_ends_a_hold_ends_that_of_a_request_out_to_ask_the_next_list() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let back = Asked {
+        ticket: Some(id),
+        ..asked(-100, 1)
+    };
+    no_list_stands(&tickets, &spec, now);
+    assert_eq!(tickets.close(&spec, now), Some(1));
+    let answer = tickets.admit(&back, spec.pool(), &spec, now);
+    assert!(matches!(answer, Admitted::Closed { .. }), "{answer:?}");
+
+    let (tickets, spec) = (Tickets::default(), Spec::of(0));
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let back = Asked {
+        ticket: Some(id),
+        ..asked(-100, 1)
+    };
+    no_list_stands(&tickets, &spec, now);
+    let holds_no_more = Pool {
+        floor: -50,
+        ..Pool::with_room(0)
+    };
+    let later = Spec::default()
+        .with(ADMISSION, MODEL, holds_no_more)
+        .later();
+    tickets.pushing().applied(&later, now);
+    let answer = tickets.admit(&back, later.pool(), &later, now);
+    assert_eq!(answer, Admitted::Passed { booked: None });
 }
 
 #[test]

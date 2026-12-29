@@ -212,7 +212,7 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
         engine.preemptible(|| engine.place(&request))
     };
     let fitted: Vec<_> = (0..2).map(|_| place(-100, 5, None)).collect();
-    let [ticket, opens] = [20, 5].map(|body_tokens| {
+    let [opens, ticket] = [5, 20].map(|body_tokens| {
         let (waits, _) = place(-100, body_tokens, None);
         let Err(Unplaced::Held(ticket)) = waits.map(|_| ()) else {
             panic!("the load limit is full: the request takes a ticket");
@@ -224,12 +224,13 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
     assert_ne!(Rooms::number(&*engine.in_force()), issued_under);
     drop(fitted);
 
-    // The new load limits count no workers until a request asks for a list. The last ticket's
-    // turn has it asked, and the one ahead books room there first.
+    // The new load limits count no workers until a request asks for a list. The first ticket's
+    // request is told to, and both book room on the list that it brings.
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(opens).await, Turn::Now);
     let (opened, _) = place(-100, 5, Some(opens));
-    drop(opened.expect("the second worker has room"));
+    drop(opened.expect("its turn came"));
+    engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let (turned, turned_wait) = place(-100, 20, Some(ticket));
     let turned = turned.expect("its turn came");

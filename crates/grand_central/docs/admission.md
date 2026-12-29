@@ -801,10 +801,11 @@ This section is a host's own process.
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
   The pool then counts no worker.
-  The last ticket in the queue then gets a turn that books nothing, and its request brings the next list.
-  Only the check once a second gives it: neither the early check nor another model's new list adds such a turn.
-  The new list's room goes to the tickets ahead first.
-  The request books what is left, or waits on in its place.
+  The first waiting request is then told to ask again, and so brings the next list.
+  Its ticket books nothing, and keeps its place and its slot meanwhile.
+  Only the check once a second tells one: neither the early check nor another model's new list does.
+  While no list stands, each check tells one more, so a slow request holds up nobody for longer.
+  The new list's room goes to the waiting tickets by their queue's own order.
 
 - **The encoders' pool is the exception**, where a load limit reads it.
   With no list, or a list with no worker, the load limit closes nothing, and no ticket takes its turn by it.
@@ -816,16 +817,15 @@ This section is a host's own process.
 - **Across a pushed spec.**
   A ticket that keeps its place stands on the later spec's load limits.
   Those count no worker until a request asks a list of the model.
-  The last ticket's turn has the list asked, as between two worker lists, even where no worker is ready.
-  Its request is judged under the later load limits, and waits on where they leave it no room.
+  One waiting request is told to ask it, as between two worker lists, even where no worker is ready.
+  It waits on in its place, or in the place that the later spec gives it.
 
 - **Shutdown.**
   A host closes the step as the first act of its shutdown.
   Every ticket ends at once, and the host refuses each request with the retry hint.
   Behind the close a request that would take a ticket is shed `PolicyDeclined` under the name `admission-closed`, with the retry hint.
 
-- **A request that had its turn** is not held again, but for two cases.
-  Its room was gone when it came back, or its turn was to ask the next worker list.
+- **A request that had its turn** is not held again, unless its room was gone when it came back.
   A decision with `attempt` above zero passes the step, and so does a pair's decode decided again.
   So does an ask that its host states as made again inside one attempt, with no ticket.
 

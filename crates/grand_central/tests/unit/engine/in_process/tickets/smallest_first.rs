@@ -531,22 +531,28 @@ fn an_unstaffed_pools_turns_take_every_ticket_out_of_the_order_by_size() {
 }
 
 #[test]
-fn an_unlisted_pools_one_turn_takes_its_ticket_out_of_the_order_by_size() {
-    let spec = smallest_first();
-    let (tickets, now) = (Tickets::default(), Instant::now());
-    let first = filed(&tickets, &spec, &large(-100, 1), now);
-    let small = filed(&tickets, &spec, &of_size(-100, 2, 2), now);
+fn the_room_of_the_next_list_goes_to_the_smallest_whichever_request_asks_it() {
+    for sizes in [[6, 2], [2, 6]] {
+        let spec = smallest_first();
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let arrivals = [1, 2].map(|seed| of_size(-100, seed, sizes[seed as usize - 1]));
+        let ids = [0, 1].map(|at| filed(&tickets, &spec, &arrivals[at], now));
+        spec.pool().unlisted.set(true);
+        tickets.sweep(&spec, now);
+        let asks = ids.map(|id| stands(&tickets, id) == Some(Wait::Now));
+        let asks = usize::from(!asks[0]);
 
-    spec.pool().unlisted.set(true);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-    assert_eq!(stands(&tickets, small), Some(Wait::Now), "by arrival");
-    assert_eq!(stands(&tickets, first), None, "one turn a pass");
-    assert!(!none_by_size(&tickets), "the large one waits by size");
-
-    spec.pool().unlisted.set(true);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-    assert_eq!(stands(&tickets, first), Some(Wait::Now));
-    assert!(none_by_size(&tickets), "both left the order by size");
+        spec.pool().free.set(1);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        let back = Asked {
+            ticket: Some(ids[asks]),
+            ..arrivals[asks]
+        };
+        tickets.admit(&back, spec.pool(), &spec, now);
+        let waits = ids.map(|id| tickets.file.lock().still_waiting(id));
+        assert_eq!(waits, sizes.map(|size| size == 6), "by size: {sizes:?}");
+        assert_eq!(spec.pool().booked.get(), 1);
+    }
 }
 
 #[test]

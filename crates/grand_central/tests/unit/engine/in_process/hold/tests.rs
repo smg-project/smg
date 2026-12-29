@@ -1422,7 +1422,7 @@ fn the_step_holds_its_callers_word_to_the_load_limits_own() {
 }
 
 /// When the new spec keeps the admission, tickets retain their order. Its limits count no
-/// workers until a request asks for the model's list. The last ticket's turn prompts that lookup.
+/// workers until a request asks for the model's list. One waiting request is told to ask it.
 #[tokio::test]
 async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
     let load_limits =
@@ -1444,19 +1444,21 @@ async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
     engine.apply(next).expect("a number above the standing");
     engine.sweep(Instant::now());
     assert_eq!(
-        engine.turn(second).await,
+        engine.turn(first).await,
         Turn::Now,
-        "one ticket's turn has the list asked"
+        "one ticket's request has the list asked"
     );
-    let again = waits(place(Some(second)));
-    assert_eq!(again.id, second.id, "the room goes to the one ahead");
-    assert_eq!(engine.turn(first).await, Turn::Now, "by the later limits");
     let placed = place(Some(first)).expect("its turn came");
     assert_eq!(counted(engine, AdmissionResult::Held), 2);
-    assert_eq!(held(engine).1, 1, "the turn booked its part");
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine).1, 1, "it booked its part on the new list");
     drop((fitted, placed));
     engine.sweep(Instant::now());
-    assert_eq!(engine.turn(second).await, Turn::Now);
+    assert_eq!(
+        engine.turn(second).await,
+        Turn::Now,
+        "by the later load limits"
+    );
 }
 
 /// Dropping a split decode while still chosen sends no decode event. Its booking ends with
@@ -1825,12 +1827,12 @@ async fn retired_empty_published_list_over_shared_slice_keeps_one_turn_limit() {
     let first_poll = pin!(engine.turn(t1)).poll(&mut cx);
     let second_poll = pin!(engine.turn(t2)).poll(&mut cx);
     assert_eq!(
-        second_poll,
+        first_poll,
         Poll::Ready(Turn::Now),
-        "last queued ticket gets the single unlisted turn"
+        "first queued ticket gets the single unlisted turn"
     );
     assert_eq!(
-        first_poll,
+        second_poll,
         Poll::Pending,
         "retired empty publication must not make the pool unstaffed and bypass the one-turn limit"
     );
@@ -1839,7 +1841,7 @@ async fn retired_empty_published_list_over_shared_slice_keeps_one_turn_limit() {
         weak_empty,
         "retired empty publication must prune even while its shared empty slice stays alive"
     );
-    engine.give_up(t1, ReleaseReason::ClientGone);
+    engine.give_up(t2, ReleaseReason::ClientGone);
     drop(kept_first);
 }
 
