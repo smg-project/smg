@@ -303,6 +303,7 @@ const _: () = {
 
 /// Set by a retired instance when a fact it still writes moves; a stale code answers no routing
 /// read from the fast path, and the next publish by a registered instance clears it.
+/// A publish that finds no quiet moment sets it too, so the next one writes its gauge in any case.
 pub(super) const STALE_BIT: u8 = 0x80;
 pub(super) const SERIES_MASK: u8 = !(STALE_BIT | BREAKER_OPEN_BIT);
 const _: () = assert!(

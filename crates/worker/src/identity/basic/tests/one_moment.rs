@@ -279,6 +279,94 @@ fn a_publish_that_finds_no_quiet_moment_is_stale_and_names_no_open_breaker() {
     assert_eq!(rt.published_routing(), PublishedRouting::Overloaded);
 }
 
+/// The reasons whose `smg_worker_state` series is at 1.
+fn shown(handle: &metrics_exporter_prometheus::PrometheusHandle) -> Vec<String> {
+    let rendered = handle.render();
+    let series = rendered.lines().filter_map(|line| {
+        let labels = line
+            .strip_prefix("smg_worker_state{")?
+            .strip_suffix("} 1")?;
+        Some(
+            labels
+                .split_once("reason=\"")?
+                .1
+                .split_once('"')?
+                .0
+                .to_owned(),
+        )
+    });
+    series.collect()
+}
+
+#[test]
+fn a_forced_publish_that_is_raced_leaves_one_series_and_its_write_is_made_up_for() {
+    // One move in each round of the forced publish.
+    let to_a_wedge: [(u8, Change); 3] = [
+        (FACTS_READ, |w| {
+            assert!(w.runtime.load().set_stall(Some(StallReason::Wedged)));
+        }),
+        (FACTS_READ, |_| {}),
+        (FACTS_READ, |w| {
+            assert!(w.runtime.load().set_overloaded(false));
+        }),
+    ];
+    let and_back: [(u8, Change); 3] = [
+        (FACTS_READ, |w| {
+            assert!(w.runtime.load().set_overloaded(false));
+        }),
+        (FACTS_READ, |_| {}),
+        (FACTS_READ, |w| {
+            assert!(w.runtime.load().set_overloaded(true));
+        }),
+    ];
+    for (steps, dropped, reason) in [
+        (to_a_wedge, false, "wedged"),
+        (to_a_wedge, true, "wedged"),
+        (and_back, false, "overloaded"),
+        (and_back, true, "overloaded"),
+    ] {
+        let case = format!("{reason}, series dropped: {dropped}");
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let mut handle = recorder.handle();
+        let worker = ready(NEVER);
+        metrics::with_local_recorder(&recorder, || OVERLOADED.0(&worker));
+        assert_eq!(shown(&handle), ["overloaded"], "{case}");
+
+        let anew = PrometheusBuilder::new().build_recorder();
+        let recorder = if dropped { anew } else { recorder };
+        handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let script = Script {
+                in_publish: true,
+                ..script(&worker, 1, &steps)
+            };
+            let (_, ran, _) = raced(script, |w| {
+                w.republish_state();
+                w.published_available()
+            });
+            assert_eq!(ran, 3, "{case}");
+            let code = worker.runtime.load().published_state();
+            assert_ne!(code & STALE_BIT, 0, "{case}");
+            worker.publish_state();
+        });
+        assert_eq!(shown(&handle), [reason], "{case}");
+    }
+}
+
+#[test]
+fn a_forced_publish_ahead_of_a_writers_own_leaves_one_series() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let worker = ready(NEVER);
+        OVERLOADED.0(&worker);
+        assert!(worker.runtime.load().set_overloaded(false));
+        worker.republish_state();
+        worker.publish_state();
+    });
+    assert_eq!(shown(&handle), ["none"]);
+}
+
 /// A failed contact that a newer contact takes back. No read may see it, before, amid or after.
 fn failure_taken_back(worker: &BasicWorker) {
     let rt = worker.runtime.load_full();

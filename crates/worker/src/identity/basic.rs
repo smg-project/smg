@@ -1429,24 +1429,21 @@ impl BasicWorker {
     fn publish_state_under(
         &self,
         rt: &Arc<WorkerRuntime>,
-        forget_previous: bool,
+        forced: bool,
         in_flight: Option<crate::runtime::RoutingMutationGuard>,
     ) {
         let notify = {
             let _publish = rt.publish_lock();
-            self.publish_state_locked(rt, forget_previous)
+            self.publish_state_locked(rt, forced)
         };
         drop(in_flight);
         rt.notify_or_defer_readiness(usize::from(notify));
     }
 
-    fn publish_state_locked(&self, rt: &Arc<WorkerRuntime>, forget_previous: bool) -> bool {
+    fn publish_state_locked(&self, rt: &Arc<WorkerRuntime>, forced: bool) -> bool {
         let stale = |p: u8| (p & STALE_BIT == 0).then_some(p | STALE_BIT);
         if self.superseded.load(Ordering::Acquire) {
             return rt.update_published_state_raw(stale, None).1;
-        }
-        if forget_previous {
-            let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
         // An `available` code answers a read alone, so it too must be of one moment.
         let closed = || self.circuit_breaker.load().peek_state() != CircuitState::Open;
@@ -1462,9 +1459,10 @@ impl BasicWorker {
         let (prev, notify) =
             rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
         let previous = prev & SERIES_MASK;
-        if previous == series {
+        if previous == series && !forced && prev & STALE_BIT == 0 {
             return notify;
         }
+        let previous = if previous == series { 0 } else { previous };
         let (state, reason) = ROUTING_STATE_SERIES[index];
         Metrics::set_worker_state(self.url(), state, reason, true);
         if let Some(left) = (previous as usize).checked_sub(1) {
