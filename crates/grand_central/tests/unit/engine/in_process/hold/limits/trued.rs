@@ -20,7 +20,7 @@ use crate::{
         in_process::tickets::Rooms,
     },
     stages::registry::StageRegistry,
-    tracking::lease::{Outcome, TransportClass},
+    tracking::lease::{Outcome, TransportClass, DISPATCH_TTL},
 };
 
 fn sixty(document: PolicySpec, load_limits: Value, queue_size: u16) -> PolicySpec {
@@ -268,6 +268,8 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
 
 #[tokio::test]
 async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
+    use crate::engine::in_process::tickets::tests::at_the_file;
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Host {
         EndsFirst,
@@ -283,13 +285,16 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
     ];
     let played = hosts
         .into_iter()
-        .flat_map(|host| [(host, (5, 5)), (host, (30, 10))]);
-    for (host, (tokens_in, tokens_out)) in played {
+        .flat_map(|host| [(host, (5, 5)), (host, (30, 10))])
+        .flat_map(|(host, end)| [(host, end, false), (host, end, true)])
+        .filter(|&(host, _, swept)| !swept || host != Host::Keeps);
+    for (host, (tokens_in, tokens_out), swept) in played {
         // The two other requests cost ten tokens. The 30-token charge tests refunds and overruns.
         let once = 10.0 + f64::from(tokens_in + tokens_out);
         let load_limits =
             json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
         let engine = hosted(&putting_out(sixty(stock("round_robin"), load_limits, 4)));
+        freeze(engine);
         let members = PublishedList::new(pool(2));
         let place = |priority: i32, body_tokens: u32, ticket: Option<Ticket>| {
             let request = PlaceRequest {
@@ -307,7 +312,7 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
         let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
             panic!("the load limit is full: the arrival takes a ticket");
         };
-        spent(engine, 40.0);
+        spent_at(engine, 0, 0, 40.0);
 
         let asked = (host == Host::AsksFirst).then(|| put_out(&out_wait));
         let stated = if host == Host::EndsUncounted {
@@ -319,10 +324,10 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
         assert!(!out_wait.first_byte(), "an arrival put it out first");
         let trued = matches!(host, Host::EndsFirst | Host::Keeps);
         let stands = if trued { once } else { 40.0 };
-        spent(engine, stands);
+        spent_at(engine, 0, 0, stands);
         if host == Host::Keeps {
             drop(out_wait);
-            spent(engine, once);
+            spent_at(engine, 0, 0, once);
             continue;
         }
         let back = asked.unwrap_or_else(|| put_out(&out_wait));
@@ -337,11 +342,39 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
 
         engine.sweep(Instant::now());
         assert_eq!(turn.await, Turn::Now);
+        let back = if swept {
+            let mut sends = Vec::new();
+            for worker in members.workers().iter() {
+                let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+                let unqueued = PlaceRequest {
+                    admits: Some(&admits),
+                    ..request(0, 0, None, WorkerLists::Single(members.lent()))
+                };
+                for _ in 0..2 {
+                    let mut send = engine.place(&unqueued).expect("no queue holds it").kept();
+                    send.sent(Side::Single);
+                    sends.push(send);
+                }
+            }
+            at_the_file(move || engine.sweep(Instant::now() + DISPATCH_TTL));
+            let (waits, _) = place(-100, 30, Some(back));
+            let Err(Unplaced::Held(next)) = waits.map(|_| ()) else {
+                panic!("the workers took other sends since its turn came: {host:?}");
+            };
+            assert_ne!(next.id, back.id, "the sweep took its ticket: {host:?}");
+            spent_at(engine, 0, 0, stands);
+            drop(sends);
+            engine.sweep(Instant::now());
+            assert_eq!(engine.turn(next).await, Turn::Now);
+            next
+        } else {
+            back
+        };
         let (again, _) = place(-100, 30, Some(back));
         let mut again = again.expect("its turn came");
         again.sent(Side::Single);
         again.ended(Side::Single, good(tokens_in, tokens_out));
-        spent(engine, once);
+        spent_at(engine, 0, 0, once);
         drop((stays, stays_wait, out));
     }
 }
@@ -1390,8 +1423,10 @@ async fn a_nested_placement_in_a_sized_pair_callback_preserves_the_outer_tickets
 
 #[tokio::test]
 async fn a_turn_that_waits_again_is_refunded_once_by_its_next_turn() {
+    use crate::engine::in_process::tickets::tests::at_the_file;
+
     let limits = json!([{ "by": "admission", "tokens_per_minute": 600, "mode": "enforce" }]);
-    for pushed in [false, true] {
+    for (pushed, swept) in [(false, false), (false, true), (true, false), (true, true)] {
         let engine = hosted(&with_limits(1, limits.clone()));
         freeze(engine);
         let members = PublishedList::new(pool(2));
@@ -1423,10 +1458,13 @@ async fn a_turn_that_waits_again_is_refunded_once_by_its_next_turn() {
                 sends.push(send);
             }
         }
+        if swept {
+            at_the_file(move || engine.sweep(Instant::now() + DISPATCH_TTL));
+        }
         let Err(Unplaced::Held(again)) = place(20, Some(ticket)).map(|_| ()) else {
             panic!("the workers took other sends since its turn came");
         };
-        assert_eq!(again.id, ticket.id, "it keeps its ticket");
+        assert_eq!(again.id != ticket.id, swept, "it keeps a ticket on file");
         spent_at(engine, 0, 0, 50.0);
 
         if pushed {
@@ -1435,8 +1473,8 @@ async fn a_turn_that_waits_again_is_refunded_once_by_its_next_turn() {
         }
         drop(sends);
         engine.sweep(Instant::now());
-        assert_eq!(engine.turn(ticket).await, Turn::Now);
-        let mut placed = place(20, Some(ticket)).expect("its second turn came");
+        assert_eq!(engine.turn(again).await, Turn::Now);
+        let mut placed = place(20, Some(again)).expect("its second turn came");
         placed.sent(Side::Single);
         placed.ended(Side::Single, good(5, 5));
         spent_at(engine, 0, 0, 40.0);
