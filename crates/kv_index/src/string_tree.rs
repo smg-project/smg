@@ -19,6 +19,7 @@ use super::{
     common::{
         acquire_leaf_state, credit_size_row, ensure_root_rows, intern_tenant, EvictGuard,
         MatchResult, NodeTenants, SizeMap, TenantBitset, TenantHashBuilder, TenantId, TenantKey,
+        FIRST_STAMP,
     },
     RadixTree,
 };
@@ -250,7 +251,7 @@ impl Clone for NodeText {
 /// - Perfectly monotonic (no clock skew issues)
 ///
 /// For LRU eviction, relative ordering is all that matters.
-static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(FIRST_STAMP);
 
 /// Get the next epoch value for LRU timestamp ordering.
 /// Uses fetch_add for lock-free, monotonically increasing values.
@@ -593,9 +594,16 @@ impl Tree {
     }
 
     /// Like [`Self::insert_text_with_hash`] for a path a peer repaired, but the end node takes
-    /// `path_hash` only when it carries no hash yet.
-    pub fn insert_text_with_hash_unless_named(&self, text: &str, tenant: &str, path_hash: u64) {
-        self.insert_text_hashed(text, tenant, Naming::UnlessNamed(path_hash));
+    /// `path_hash` only when it carries no hash yet, and an access at `stamp` (now for `None`)
+    /// counts as no later one.
+    pub fn insert_text_with_hash_unless_named(
+        &self,
+        text: &str,
+        tenant: &str,
+        path_hash: u64,
+        stamp: Option<u64>,
+    ) {
+        self.insert_text_stamped(text, tenant, Naming::UnlessNamed(path_hash), stamp);
     }
 
     /// `false` when no live node carries the hash (evicted or never held); the caller then asks a
@@ -698,7 +706,14 @@ impl Tree {
         }
     }
 
-    fn make_leaf(&self, parent: &NodeRef, text: &str, t: &TenantKey, naming: Naming) -> NodeRef {
+    fn make_leaf(
+        &self,
+        parent: &NodeRef,
+        text: &str,
+        t: &TenantKey,
+        naming: Naming,
+        stamp: Option<u64>,
+    ) -> NodeRef {
         let leaf = Arc::new(Node {
             children: new_children_map(),
             text: RwLock::new(NodeText::new(text.to_string())),
@@ -711,7 +726,7 @@ impl Tree {
         });
         self.add_tenant_chars(t, text.chars().count() + NODE_WEIGHT);
         leaf.tenant_last_access_time
-            .insert(TenantKey::clone(t), get_epoch());
+            .insert(TenantKey::clone(t), stamp.unwrap_or_else(get_epoch));
         self.record(&leaf, naming);
         leaf
     }
@@ -761,6 +776,10 @@ impl Tree {
     }
 
     fn insert_text_hashed(&self, text: &str, tenant: &str, naming: Naming) {
+        self.insert_text_stamped(text, tenant, naming, None);
+    }
+
+    fn insert_text_stamped(&self, text: &str, tenant: &str, naming: Naming, stamp: Option<u64>) {
         let _mutation = self.enter_mutation();
         let tenant_id = intern_tenant(tenant);
 
@@ -771,7 +790,7 @@ impl Tree {
             &tenant_id,
         );
 
-        self.insert_from(text, None, tenant_id, naming);
+        self.insert_from(text, None, tenant_id, naming, stamp);
     }
 
     /// The caller owns the root bookkeeping and, when resuming below the root, attaching
@@ -783,6 +802,7 @@ impl Tree {
         resume: Option<(NodeRef, char, NodeRef, usize)>,
         tenant_id: TenantKey,
         naming: Naming,
+        stamp: Option<u64>,
     ) {
         // The edge that reaches `prev` (none at the root, which never leaves
         // the tree), the node the next step is made under, and the text
@@ -823,7 +843,7 @@ impl Tree {
 
             let step = match prev.children.entry(first_char) {
                 Entry::Vacant(entry) => {
-                    entry.insert(self.make_leaf(&prev, remaining, &tenant_id, naming));
+                    entry.insert(self.make_leaf(&prev, remaining, &tenant_id, naming, stamp));
                     InsertStep::Done
                 }
 
@@ -873,7 +893,7 @@ impl Tree {
                         }
                         let suffix = &remaining[shared_bytes..];
                         if let Some(suffix_first) = suffix.chars().next() {
-                            let leaf = self.make_leaf(&new_node, suffix, &tenant_id, naming);
+                            let leaf = self.make_leaf(&new_node, suffix, &tenant_id, naming, stamp);
                             new_node.children.insert(suffix_first, leaf);
                         }
                         // Populate the split node's child link before exposing it via
@@ -936,7 +956,7 @@ impl Tree {
         // Loop exited normally (remaining empty) - prev is the leaf node
         // Update its timestamp for LRU ordering
         hook!(on_leaf_touch);
-        prev.touch_drawn(&tenant_id, get_epoch());
+        prev.touch_drawn(&tenant_id, stamp.unwrap_or_else(get_epoch));
         self.record_if_live(&prev, naming);
     }
 
@@ -1186,6 +1206,7 @@ impl Tree {
                 None,
                 tenant_id,
                 path_hash.map_or(Naming::None, Naming::Newest),
+                None,
             );
         } else if remaining.is_empty() {
             hook!(on_leaf_touch);
@@ -1211,6 +1232,7 @@ impl Tree {
                 resume,
                 tenant_id,
                 path_hash.map_or(Naming::None, Naming::Newest),
+                None,
             );
         }
 
@@ -1336,9 +1358,9 @@ impl Tree {
             .collect()
     }
 
-    /// The stamp the next access gets, as a cutoff for [`Self::evict_idle`].
+    /// Takes a stamp that no access gets, as a cutoff for [`Self::evict_idle`].
     pub fn next_stamp() -> u64 {
-        EPOCH_COUNTER.load(Ordering::Relaxed)
+        EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Evict each entry last accessed before `cutoff`, whatever the tree's size. A path stays while
