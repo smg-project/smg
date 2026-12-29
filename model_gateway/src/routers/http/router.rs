@@ -1502,7 +1502,10 @@ impl Router {
                 let method = method.clone();
 
                 let headers = filtered_headers.clone();
-                let client_auth = client_auth.clone();
+                // The caller's credential may be another provider's: a provider gets its own key.
+                let client_auth = client_auth
+                    .clone()
+                    .filter(|_| !RoutingPool::External.matches(worker.as_ref()));
                 let api_key = worker.api_key().cloned();
 
                 async move {
@@ -4881,6 +4884,71 @@ mod tests {
         for id in [".", ".."] {
             let response = router.cancel_response(None, &tenant, id).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_sends_the_callers_credential_to_no_provider_worker() {
+        use std::sync::Mutex;
+
+        use axum::http::{header::AUTHORIZATION, Uri};
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let recorder = Arc::clone(&recorder);
+            async move {
+                let sent = headers.get(AUTHORIZATION);
+                let sent = sent.map_or("nothing", |value| value.to_str().unwrap());
+                recorder.lock().unwrap().push(format!("{uri}: {sent}"));
+                StatusCode::NOT_FOUND
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let worker = |name: &str, runtime: RuntimeType| {
+            BasicWorkerBuilder::new(format!("http://{addr}/{name}"))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(runtime)
+                .health_config(no_health_check())
+        };
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024,
+            vec![
+                worker("engine", RuntimeType::Sglang)
+                    .api_key("engine-key")
+                    .build(),
+                worker("keyed", RuntimeType::External)
+                    .api_key("provider-key")
+                    .build(),
+                worker("keyless", RuntimeType::External).build(),
+            ],
+        );
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let caller =
+            HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static("Bearer caller-key"))]);
+
+        for (headers, engine_gets) in [(Some(&caller), "caller-key"), (None, "engine-key")] {
+            let response = router.cancel_response(headers, &tenant, "resp_1").await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let mut sent = std::mem::take(&mut *seen.lock().unwrap());
+            sent.sort();
+            assert_eq!(
+                sent,
+                [
+                    format!("/engine/v1/responses/resp_1/cancel: Bearer {engine_gets}"),
+                    "/keyed/v1/responses/resp_1/cancel: Bearer provider-key".to_owned(),
+                    "/keyless/v1/responses/resp_1/cancel: nothing".to_owned(),
+                ]
+            );
         }
     }
 
