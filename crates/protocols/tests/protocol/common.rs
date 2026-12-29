@@ -1681,6 +1681,7 @@ fn text_with_sampling_and_tools_that_the_client_runs_is_harmless() {
     assert_second_sends(
         SecondSend::Harmless,
         [
+            ("chat", json!({ "thinking": { "effort": "high" } })),
             (
                 "messages",
                 json!({ "thinking": { "type": "between_tools" } }),
@@ -1847,8 +1848,9 @@ fn an_object_whose_kind_is_missing_or_another_is_unjudged() {
             Some(json!(null)),
             None,
         ] {
-            // The one kind that its API lets a client leave out.
-            if kind == "custom" && other.as_ref().is_none_or(Value::is_null) {
+            // The kinds that their API lets a client leave out.
+            if (kind == "custom" || at == "/thinking") && other.as_ref().is_none_or(Value::is_null)
+            {
                 continue;
             }
             let mut written = body.clone();
@@ -1905,7 +1907,6 @@ fn a_value_that_is_not_looked_at_is_plain_in_its_own_place_alone() {
     }
 }
 
-/// The three of the review, and what lies beside each.
 #[test]
 fn a_shape_of_one_place_is_unjudged_in_another() {
     let turn = |part: Value| json!({ "messages": [{ "role": "user", "content": [part] }] });
@@ -1948,6 +1949,9 @@ fn a_shape_of_one_place_is_unjudged_in_another() {
                 json!({ "chat_template_kwargs": { "authorization": "t" } }),
             ),
             ("completion", json!({ "background": [] })),
+            ("completion", json!({ "background": "off" })),
+            ("completion", json!({ "tool_choice": "" })),
+            ("completion", turn(json!({ "type": "", "input": free }))),
             ("chat", json!({ "background": [false] })),
             ("chat", turn(json!({ "type": ["text"], "text": "q" }))),
             ("completion", json!({ "background": [false] })),
