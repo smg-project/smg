@@ -1424,18 +1424,14 @@ impl BasicWorker {
                 .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
                 .1;
         }
-        let owner = rt.liveness_guard.load_full();
-        if let Some(g) = owner.filter(|g| !Arc::ptr_eq(&g.breaker, &self.circuit_breaker.load())) {
-            // A replacement with another breaker has overtaken this view: its breaker counts.
-            let view = self.liveness_view();
-            view.circuit_breaker.store(Arc::clone(&g.breaker));
-            return view.publish_state_locked(rt, forget_previous);
-        }
+        // The breaker of the runtime's owner counts, also in a view that a replacement has overtaken.
+        let (owner, own) = (rt.liveness_guard.load(), self.circuit_breaker.load());
+        let breaker = owner.as_deref().map_or(&**own, |g| &*g.breaker);
         if forget_previous {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
         let (status, stall) = (rt.status(), rt.stall_reason());
-        let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
+        let circuit_open = breaker.peek_state() == CircuitState::Open;
         let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
