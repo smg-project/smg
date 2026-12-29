@@ -171,6 +171,18 @@ A request with no media items needs no encoder, and is placed as its pair alone.
 - An [admission](admission.md) holds an encode request as it holds a pair's, with an item or with none: a held request takes no encoder until its turn.
   [What works where](what-works-where.md) lists the programs.
 
+### Overloaded encoders
+
+When overload shedding is off (`shed_when_all_vetoed: false`), Grand Central lifts the overload veto on encoders only when every encoder of the model is overloaded.
+A model can have two encode classes, such as two runtimes, two connectors, or two revisions during a rolling upgrade.
+While any encoder in one class is open, Grand Central keeps the overload veto on every overloaded encoder.
+
+When all encoders of one class are over their load limit and no open encoder serves a usable pair, Grand Central answers an image request with 503 `no_available_workers`.
+The classic policies take an overloaded encoder there instead.
+If an open encoder serves a stalled prefill, Grand Central picks it, while the classic policies take a healthy pair behind an overloaded encoder.
+
+To avoid 503s when moving from the classic policies, add encoders to the overloaded class or raise the encoders' overload limit.
+
 ### What the controller reads from a registration
 
 The controller decides an encode request by what each worker's registration states.
