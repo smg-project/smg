@@ -31,11 +31,11 @@ pub(crate) use smg_grand_central::{
 };
 use smg_grand_central::{
     engine::{
-        Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
-        IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
-        PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
-        RefusalBlock, RequestHold as EngineHold, SelectionClass, ShedReason, Ticket, Turn,
-        Unplaced, WorkerLists,
+        fingerprint, Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists,
+        Filter, InProcess, IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource,
+        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, Prompt, References,
+        Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, SelectionClass,
+        ShedReason, Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
@@ -57,26 +57,25 @@ use tracing::{debug, warn};
 pub(crate) use super::place_request::stating;
 use crate::{
     config::policy_document::extend_refusal_headers,
+    engine_host::hash_ring::{HashRing, Unfilled},
     middleware::{
-        scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down, sse_keepalive,
-        ReportedRefusal,
+        shutdown_notice::shutting_down, sse_keepalive, ReportedRefusal, TenantRequestMeta,
+        HEADER_X_SMG_PREEMPTED,
     },
     observability::{
         cache_trace,
         log_throttle::KeyedLogThrottle,
         metrics::{intern_model_label, metrics_labels, Metrics},
+        selection_tag::{self, PickClass},
     },
     policies::{
-        as_consistent_hashing,
-        hash_ring::{HashRing, Unfilled},
-        policy_filters_unavailable_workers, policy_misses_only_on_availability,
-        policy_reads_hash_ring,
-        selection_tag::{self, PickClass},
-        CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry, PrefillImagePrefix,
-        SelectWorkerInfo, UnderController, WorkerRole,
+        as_consistent_hashing, policy_filters_unavailable_workers,
+        policy_misses_only_on_availability, policy_reads_hash_ring, LoadBalancingPolicy, NamedList,
+        PolicyRegistry, SelectWorkerInfo, UnderController,
     },
     routers::{
         common::{
+            cache_namespace::{CacheNamespace, PrefillImagePrefix},
             header_utils,
             kv_transfer::is_moriio_worker,
             overload,
@@ -94,6 +93,7 @@ use crate::{
             common::stages::pd_protocol::PdProtocol,
             utils::{error_reason_for_response, error_type_for_response},
         },
+        http::{router::take_paid_admission, tenant_rate_limit::TenantCharge},
     },
 };
 
@@ -365,6 +365,26 @@ impl From<Pair> for PlacedPair {
     #[inline(always)]
     fn from(pair: Pair) -> Self {
         Self::of(pair.prefill.into(), pair.decode.into(), pair.runtime)
+    }
+}
+
+/// Which PD role a selection is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkerRole {
+    #[default]
+    Single,
+    Prefill,
+    Decode,
+}
+
+impl WorkerRole {
+    /// Prefix that namespaces sticky routing IDs per role; empty for `Single`.
+    pub fn routing_id_prefix(self) -> &'static str {
+        match self {
+            WorkerRole::Single => "",
+            WorkerRole::Prefill => "prefill:",
+            WorkerRole::Decode => "decode:",
+        }
     }
 }
 
@@ -966,6 +986,50 @@ pub(crate) fn select_single(
 ) -> Result<Placed, SingleMiss> {
     let own = OwnPlacer(policies.engine());
     own.select_single(registry, policies, model_id, pool, wire, inputs, stated)
+}
+
+/// Charges a request that goes to a provider's router in the rate limits of its admission, in this
+/// gateway's own engine, and answers the refusal. No profile, hold or load limit is asked.
+pub(crate) fn provider_refusal(
+    engine: Option<&InProcess>,
+    headers: Option<&HeaderMap>,
+    caller: &TenantRequestMeta,
+    request: &impl TenantCharge,
+    model: &str,
+) -> Option<Response> {
+    use std::cell::{Cell, OnceCell};
+
+    let engine = engine.filter(|engine| engine.limits_rates())?;
+    let (hint, text) = (OnceCell::new(), OnceCell::new());
+    let paid = Cell::new(take_paid_admission(caller));
+    let (amount, block) = (Cell::new(None), Cell::new(None));
+    let mut asked = PlaceRequest::of(model, WorkerLists::None);
+    if let Some(headers) = headers {
+        asked.headers = headers;
+    }
+    // Stated under every spec: the charge alone reads the spec, once.
+    asked.tenant_hash = fingerprint(caller.tenant_key().as_str().as_bytes());
+    asked.paid_admission = Some(&paid);
+    asked.refusal_amount_kept = Some(&amount);
+    asked.refusal_block_kept = Some(&block);
+    let prompt = || {
+        let hinted = || header_utils::parse_routing_tokens_hint(headers);
+        let mut prompt = Prompt::NONE;
+        prompt.tokens = hint.get_or_init(hinted).as_deref();
+        if prompt.tokens.is_none() {
+            prompt.text = Some(text.get_or_init(|| request.routing_text()));
+        }
+        prompt
+    };
+    let size = || request.estimated_input_tokens(text.get().map(AsRef::as_ref));
+    let refused = engine.charge(&mut asked, prompt, size).err()?;
+    let details = RefusalDetails {
+        amount: asked.refusal_amount(),
+        block: asked.refusal_block(),
+    };
+    let answer = refused.refusal();
+    let answer = answer.and_then(|refusal| refusal_answer(refusal, Some(&details)));
+    Some(answer.unwrap_or_else(|| decision_failed(model)))
 }
 
 #[derive(Clone, Copy)]

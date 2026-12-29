@@ -2,12 +2,11 @@
 
 use std::{cell::Cell, sync::Arc};
 
-use smg_grand_central::policies::consistent_hashing::Head;
 use smg_worker::identity::basic::Worker;
 use tracing::debug;
 
-use super::{hash_ring::HashRing, LoadBalancingPolicy, SelectWorkerInfo};
-use crate::observability::metrics::Metrics;
+use super::{LoadBalancingPolicy, SelectWorkerInfo};
+use crate::{engine_host::hash_ring::ring_key, observability::metrics::Metrics};
 
 #[derive(Debug, Clone)]
 pub struct PrefixHashConfig {
@@ -136,31 +135,6 @@ impl PrefixHashPolicy {
             .map(|(idx, _)| idx)
     }
 
-    /// The ring hashes all 16 lowercase hex digits, including leading zeros.
-    #[expect(
-        clippy::expect_used,
-        reason = "sixteen hex digits are ASCII, so the buffer is always a str"
-    )]
-    #[inline(always)]
-    fn ring_key(prefix_hash: u64, buf: &mut [u8; 16]) -> &str {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        for (i, byte) in buf.iter_mut().enumerate() {
-            *byte = DIGITS[((prefix_hash >> (60 - 4 * i)) & 0xf) as usize];
-        }
-        std::str::from_utf8(buf).expect("hex digits are ASCII")
-    }
-
-    /// Grand Central's `LentRing::head_position` must agree with this policy's ring lookup.
-    pub(crate) fn head_position(head: Head<'_>) -> u64 {
-        let bytes: &[u8] = match head {
-            Head::Tokens(ids) => bytemuck::cast_slice(ids),
-            Head::Text(text) => text.as_bytes(),
-        };
-        let mut buf = [0u8; 16];
-        let key = Self::ring_key(xxhash_rust::xxh3::xxh3_64(bytes), &mut buf);
-        HashRing::hash_position(key)
-    }
-
     /// The extra request in the average represents the incoming request.
     #[inline]
     fn load_ok(&self, worker_load: usize, total_load: usize, num_workers: usize) -> bool {
@@ -209,7 +183,7 @@ impl PrefixHashPolicy {
             let mut key_buf = [0u8; 16];
             for &(level, key_bytes) in candidates {
                 let prefix_hash = xxhash_rust::xxh3::xxh3_64(key_bytes);
-                let key = Self::ring_key(prefix_hash, &mut key_buf);
+                let key = ring_key(prefix_hash, &mut key_buf);
 
                 let found = Cell::new(None);
                 if ring

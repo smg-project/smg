@@ -2387,6 +2387,17 @@
             }
           ]
         },
+        "shadow": {
+          "description": "A set of workers of its own that gets copies of the binding's requests,\nto try a second set-up on live traffic. The client gets the live answer\nalone. A host that sends no copies refuses the field.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CopySpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "canary": {
           "description": "A second profile deciding a share of the requests. Its decisions\nserve their requests, where a compare profile's are only counted.",
           "anyOf": [
@@ -2630,6 +2641,33 @@
             "type": "string"
           }
         }
+      ]
+    },
+    "CopySpec": {
+      "description": "The workers that get a copy of a binding's requests, and of how many.",
+      "type": "object",
+      "properties": {
+        "labels": {
+          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "percent": {
+          "description": "A share in a hundred, 1 to 100 (the default), drawn as a canary's is:\nthe requests of one routing key are all copied or none is.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 100
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "labels"
       ]
     },
     "CanarySpec": {
