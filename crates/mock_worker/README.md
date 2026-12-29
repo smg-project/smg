@@ -404,9 +404,12 @@ reserves its group seat synchronously when `zmq::serve`, `zmq::serve_until`, or
 writer handoff — including before its first poll — releases the seat; once
 connected, the rank's output writer holds the seat until it ends), and the
 `mock-worker` binary builds every rank's future in the cohort via
-`zmq::cohort_until` before spawning any, so a rank that exits early (for
-example on a bind failure or a pre-armed `engine-dead`) never strands a sibling
-that has not been polled yet. A library
+`zmq::cohort_until` before spawning any (sharing one private lockstep group
+that is never placed in the per-address registry used by `zmq::serve*`), so a
+rank that exits early (for example on a bind failure or a pre-armed
+`engine-dead`) never strands a sibling that has not been polled yet, and a
+cohort never interferes with individually constructed ranks at the same
+address. A library
 caller that constructs a rank's future only after another member of the same
 cohort has already left still gets a group of its own that waits for
 `--zmq-count` members, and its seat in the cohort's group stays empty, so
