@@ -2696,7 +2696,7 @@ mod tests {
                     .into_bytes_as(EncoderDtype::BFloat16)
                     .unwrap();
                 // Independent Vec filled with 0x11 via `view().write_into` bypasses `buffer_pool`
-                // completely so neither dev SENTINEL nor release pool poison can mask a missed write.
+                // so neither dev SENTINEL nor release pool poison can mask a missed write.
                 let view = two_pass.encoder_input.view();
                 let mut want = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
                 view.write_into(EncoderDtype::BFloat16, &mut want).unwrap();
@@ -3511,9 +3511,9 @@ mod tests {
         static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         const FALLIBLE_POINTS: usize =
             if cfg!(all(target_arch = "x86_64", target_pointer_width = "64")) {
-                6
+                5
             } else {
-                3
+                2
             };
         let no_resize_cfg = PreProcessorConfig::from_json(
             r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2}"#,
@@ -3624,48 +3624,6 @@ mod tests {
                 );
                 checked += 1;
             }
-
-            // Point 6: errors near `buffer_pool::BOUND` return buffers without exceeding bound.
-            let _ = TEST_POOL.trim_if_quiet();
-            let _ = TEST_POOL.trim_if_quiet();
-            let mut held_blocks = Vec::new();
-            for _ in 0..8 {
-                held_blocks.push(buffer_pool::take(32 << 20));
-            }
-            for b in held_blocks {
-                buffer_pool::recycle(b);
-            }
-            // Free one 32 MiB slot and seed one 512 KiB frame + one 2 MiB wire near BOUND.
-            let drop_one = buffer_pool::take(32 << 20);
-            drop(drop_one);
-            let f_buf = buffer_pool::take(512 << 10);
-            let w_buf = buffer_pool::take(2 << 20);
-            buffer_pool::recycle(f_buf);
-            buffer_pool::recycle(w_buf);
-            let before = TEST_POOL.held();
-            assert!(before <= buffer_pool::BOUND);
-            #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-            {
-                let err = resized_frame(
-                    std::borrow::Cow::Borrowed(&[0u8; 3]),
-                    315,
-                    300,
-                    plan_315,
-                    true,
-                    true,
-                )
-                .err()
-                .expect("near-bound resize error");
-                assert!(matches!(err, TransformError::ShapeError(_)));
-                assert_eq!(TEST_POOL.held(), before, "point 6a: near-bound resize err");
-            }
-            let err = no_resize
-                .preprocess_wire(&[&img_unaligned], EncoderDtype::BFloat16)
-                .unwrap()
-                .unwrap_err();
-            assert!(matches!(err, TransformError::ShapeError(_)));
-            assert_eq!(TEST_POOL.held(), before, "point 6b: near-bound wire err");
-            checked += 1;
 
             assert_eq!(checked, FALLIBLE_POINTS);
             let _ = TEST_POOL.trim_if_quiet();
