@@ -88,8 +88,9 @@ use crate::{
             },
             prefill_admission::{
                 acquire_prefill, PrefillAcquireError, PrefillAdmission, PrefillAdmissionRejection,
-                PrefillAhead, PrefillSelectionContext,
+                PrefillSelectionContext,
             },
+            prefill_load::PrefillAhead,
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
             responses_compat::lower_responses_request_for_local_backend,
             retry::{
@@ -3935,7 +3936,7 @@ mod tests {
                     engine_on, hearing_engine_on, hearing_pair_sides_on, hearing_pairs_on, Heard,
                     Refusing,
                 },
-                prefill_admission::PrefillLoadGuard,
+                prefill_load::PrefillLoadGuard,
                 sse::SSE_CHANNEL_BUFFER,
             },
             grpc::backend_client::BasicWorkerBuilder,
