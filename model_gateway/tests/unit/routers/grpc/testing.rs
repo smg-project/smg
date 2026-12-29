@@ -79,15 +79,12 @@ pub(crate) fn grpc_ctx_from(
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
 ) -> Arc<AppContext> {
-    grpc_ctx_placed_by(
-        placing_by(config, &WorkerRegistry::new()),
-        config,
-        mcp_orchestrator,
-    )
+    let policies = |workers: &WorkerRegistry| placing_by(config, workers);
+    grpc_ctx_placed_by(policies, config, mcp_orchestrator)
 }
 
 pub(crate) fn grpc_ctx_placed_by(
-    policies: PolicyRegistry,
+    policies: impl FnOnce(&WorkerRegistry) -> PolicyRegistry,
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
 ) -> Arc<AppContext> {
@@ -102,19 +99,21 @@ pub(crate) fn grpc_ctx_placed_by(
 }
 
 pub(crate) fn grpc_ctx_over_stores(
-    policies: PolicyRegistry,
+    policies: impl FnOnce(&WorkerRegistry) -> PolicyRegistry,
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
     response_storage: Arc<dyn ResponseStorage>,
     conversation_storage: Arc<dyn ConversationStorage>,
     conversation_item_storage: Arc<dyn ConversationItemStorage>,
 ) -> Arc<AppContext> {
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let policies = policies(&worker_registry);
     Arc::new(
         AppContext::builder()
             .router_config(config.clone())
             .client(http_client())
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-            .worker_registry(Arc::new(WorkerRegistry::new()))
+            .worker_registry(worker_registry)
             .policy_registry(Arc::new(policies))
             .response_storage(response_storage)
             .conversation_storage(conversation_storage)

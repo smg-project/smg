@@ -2545,7 +2545,7 @@ async fn valid_chat_and_responses_leave_the_empty_pool_decision_to_grand_central
     const MODEL: &str = "scoped-decision/direct";
     const FAST: &str = "scoped-decision/fast";
     let config = grpc_config(regular_routing_mode()).build_unchecked();
-    let ctx = grpc_ctx_placed_by(engine_registry(), &config, mcp_orchestrator().await);
+    let ctx = grpc_ctx_placed_by(|_| engine_registry(), &config, mcp_orchestrator().await);
     let seen = Seen::default();
     serve(&ctx, &seen, ModelCard::new(MODEL).with_alias(FAST)).await;
     let policy = PolicySpec::preset("round_robin").expect("policy");

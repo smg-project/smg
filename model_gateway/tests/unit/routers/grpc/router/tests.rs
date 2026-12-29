@@ -2222,7 +2222,7 @@ async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
 
     let mode = Mode::Regular;
     let config = grpc_config(routing_mode(mode)).build_unchecked();
-    let ctx = grpc_ctx_placed_by(engine_registry(), &config, mcp_orchestrator().await);
+    let ctx = grpc_ctx_placed_by(|_| engine_registry(), &config, mcp_orchestrator().await);
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -2667,7 +2667,7 @@ async fn a_streamed_regular_response_persists_under_the_request_s_storage_contex
     .await
     .expect("the hooked in-memory stores");
     let ctx = grpc_ctx_over_stores(
-        placing("random"),
+        |_| placing("random"),
         &grpc_config(regular_routing_mode()).build_unchecked(),
         mcp_orchestrator().await,
         stores.response_storage,
@@ -2754,7 +2754,7 @@ async fn classic_a_streamed_answer_files_its_first_token_under_its_cache_aware_p
         ))
         .build_unchecked();
     let policies = PolicyRegistry::new(config.policy.clone());
-    let ctx = grpc_ctx_placed_by(policies, &config, mcp_orchestrator().await);
+    let ctx = grpc_ctx_placed_by(|_| policies, &config, mcp_orchestrator().await);
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -2824,7 +2824,7 @@ async fn a_streamed_answer_under_grand_central_files_its_first_token_under_engin
             0.5, 32, 1.1, 0, 4096,
         ))
         .build_unchecked();
-    let ctx = grpc_ctx_placed_by(engine_registry(), &config, mcp_orchestrator().await);
+    let ctx = grpc_ctx_placed_by(|_| engine_registry(), &config, mcp_orchestrator().await);
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(
         MockTokenizer::new()
             .with_chat_template(CHAT_TEMPLATE)

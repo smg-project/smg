@@ -5403,46 +5403,27 @@ mod tests {
                 ))
                 .unwrap();
         }
-        let policy_registry = Arc::new(keyed(ManualAssignmentMode::Delegate));
         let stage = WorkerSelectionStage::new(
             worker_registry,
-            policy_registry.clone(),
+            Arc::new(keyed(ManualAssignmentMode::Delegate)),
             WorkerSelectionMode::Regular,
             None,
         );
 
-        let rid_key = policy_registry.derive_rid_key(Some("conv7_t1"));
-        assert_eq!(rid_key, Some("conv7"));
-
         let mut headers = HeaderMap::new();
         headers.insert("x-smg-routing-key", "conversation-42".parse().unwrap());
-        let first = stage
-            .select_single_worker(
-                model_id,
-                None,
-                None,
-                Some(&headers),
-                rid_key,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+        let pick = |headers: Option<&HeaderMap>, rid: &str| {
+            let placed = regular_pick_under(&stage, model_id, headers, Some(rid));
+            placed.worker().url().to_owned()
+        };
+        let first = pick(Some(&headers), "conv7_t1");
         for rid in ["request-2", "request-3", "request-4"] {
-            let again = stage
-                .select_single_worker(
-                    model_id,
-                    None,
-                    None,
-                    Some(&headers),
-                    policy_registry.derive_rid_key(Some(rid)),
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap();
-            assert_eq!(again.url(), first.url(), "follow-up must pin by header key");
+            let again = pick(Some(&headers), rid);
+            assert_eq!(again, first, "follow-up must pin by header key");
         }
+        let unkeyed = ["request-5", "request-6"].map(|rid| pick(None, rid));
+        assert_ne!(unkeyed[0], unkeyed[1], "with no header, each id is a key");
+        assert_eq!(pick(None, "request-5_t2"), unkeyed[0]);
     }
 
     #[test]
@@ -5543,6 +5524,15 @@ mod tests {
     }
 
     fn regular_pick(stage: &WorkerSelectionStage, model_id: &str, rid: Option<&str>) -> Placed {
+        regular_pick_under(stage, model_id, None, rid)
+    }
+
+    fn regular_pick_under(
+        stage: &WorkerSelectionStage,
+        model_id: &str,
+        headers: Option<&HeaderMap>,
+        rid: Option<&str>,
+    ) -> Placed {
         stage
             .select_regular(
                 model_id,
@@ -5552,7 +5542,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
+                headers,
                 None,
                 rid,
                 None,
@@ -17588,28 +17578,35 @@ mod tests {
                 &["grpc://127.0.0.1:9390", "grpc://127.0.0.1:9391"][..],
             ),
         ] {
-            let mut seen = Vec::new();
+            let mut first = Vec::new();
+            let mut dispatches = Vec::new();
             for _ in 0..4 {
                 let mut ctx = prepared_ctx(Arc::clone(&registry), None);
                 let plan = image(hinted.then_some(504));
                 ctx.state.media_refs_hints = multimodal::plan_has_hints(&plan);
                 ctx.state.multimodal_refs = Some(plan);
                 stage.execute(&mut ctx).await.expect("the request selects");
-                seen.push(picked(&ctx.state.workers));
+                first.push(picked(&ctx.state.workers));
                 ctx.state.multimodal_refs = None;
                 ctx.state.media_refs_forwarded = true;
-                let mut dispatch = Box::new(ctx).into_dispatch().unwrap();
+                let dispatch = Box::new(ctx).into_dispatch().unwrap();
                 assert_eq!(dispatch.wire.hints, hinted);
+                dispatches.push(dispatch);
+            }
+            // The retries follow as a batch: a first attempt and its retry share one rotation.
+            let mut retried = Vec::new();
+            for mut dispatch in dispatches {
                 stage
                     .reselect(&mut dispatch, &retained_plan(&[1, 2, 3]))
                     .await
                     .expect("the retry selects");
-                seen.push(picked(&dispatch.workers));
+                retried.push(picked(&dispatch.workers));
             }
-            // A first attempt and its retry take turns in one rotation.
-            seen.sort();
-            seen.dedup();
-            assert_eq!(seen, expected, "hinted: {hinted}");
+            for seen in [&mut first, &mut retried] {
+                seen.sort();
+                seen.dedup();
+                assert_eq!(seen.as_slice(), expected, "hinted: {hinted}");
+            }
         }
     }
 

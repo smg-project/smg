@@ -69,7 +69,7 @@ async fn classic_igw_routers_preserve_disaggregated_role_policies() {
             .name();
         let config = grpc_config(mode).build_unchecked();
         let policies = PolicyRegistry::new(config.policy.clone());
-        let ctx = grpc_ctx_placed_by(policies, &config, mcp_orchestrator().await);
+        let ctx = grpc_ctx_placed_by(|_| policies, &config, mcp_orchestrator().await);
         RouterFactory::create_igw_routers(&ctx.router_config.policy, &ctx).await;
 
         let policies = &ctx.policy_registry;
