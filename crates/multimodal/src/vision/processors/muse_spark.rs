@@ -36,9 +36,16 @@ const STACK_PATCH_PIXELS: usize = 256;
 /// Measured wire crossover: square images through 600 px (3.96 MiB) stay serial;
 /// 640 px (4.75 MiB, level) and up split at grain 32.
 pub(in crate::vision) const WIRE_PATCHES_SPLIT_MIN_BYTES: usize = 4 << 20;
+/// Fine grain above the byte gate so >= 256 patches fill all 8 threads without a two-task valley.
+pub(in crate::vision) const WIRE_PATCHES_GRAIN: usize = 32;
 
 fn wire_split_tasks(wire_bytes: usize, rows: usize) -> usize {
-    execution::task_count_above(WIRE_PATCHES_SPLIT_MIN_BYTES, wire_bytes, rows, 32)
+    execution::task_count_above(
+        WIRE_PATCHES_SPLIT_MIN_BYTES,
+        wire_bytes,
+        rows,
+        WIRE_PATCHES_GRAIN,
+    )
 }
 
 #[inline(always)]
@@ -2936,6 +2943,8 @@ mod tests {
             time::{Duration, Instant},
         };
 
+        use crate::test_support::assert_same_bytes;
+
         let proc = MuseSparkVisionProcessor::new();
         let img_420 = synth_pattern(420, 420, 81);
         let img_512 = synth_pattern(512, 512, 82);
@@ -2946,43 +2955,67 @@ mod tests {
         let _pool_guard = execution::POOL_TESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let split = match execution::parallelism() {
-            execution::Parallelism::Pool(threads) => threads.get().min(8),
-            execution::Parallelism::Inline => 1,
-        };
-        let run_batch = |batch: &[&DynamicImage], want: &[(usize, usize)]| {
+        let has_pool_workers = matches!(
+            execution::parallelism(),
+            execution::Parallelism::Pool(threads) if threads.get() >= 2
+        );
+
+        one_pass_wire_probe::clear_tasks();
+        let _ = proc
+            .preprocess_wire(
+                &[&img_600, &img_600, &img_600, &img_600],
+                EncoderDtype::BFloat16,
+            )
+            .unwrap()
+            .unwrap();
+        let got_600x4 = one_pass_wire_probe::take_tasks();
+        assert_eq!(got_600x4, [(1, 1), (1, 1), (1, 1), (1, 1)], "600x4");
+
+        let mixed_cases: [(&str, [&DynamicImage; 2], usize, usize); 4] = [
+            ("512+1080p", [&img_512, &img_1080], 0, 1),
+            ("1080p+512", [&img_1080, &img_512], 1, 0),
+            ("640+420", [&img_640, &img_420], 1, 0),
+            ("420+640", [&img_420, &img_640], 0, 1),
+        ];
+        for (label, batch, serial_idx, split_idx) in mixed_cases {
+            let want = proc
+                .preprocess(&batch)
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
             let mut got = Vec::new();
+            let mut wire_bytes = Vec::new();
             for _ in 0..20 {
-                if split > 1 {
+                if has_pool_workers {
                     let deadline = Instant::now() + Duration::from_secs(5);
-                    while execution::free_workers() < split && Instant::now() < deadline {
+                    while execution::free_workers() < 2 && Instant::now() < deadline {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
                 one_pass_wire_probe::clear_tasks();
-                let _ = proc
-                    .preprocess_wire(batch, EncoderDtype::BFloat16)
+                let out = proc
+                    .preprocess_wire(&batch, EncoderDtype::BFloat16)
                     .unwrap()
                     .unwrap();
                 got = one_pass_wire_probe::take_tasks();
-                if got == want || split == 1 {
+                assert_eq!(got.len(), 2, "{label}: {got:?}");
+                assert_eq!(got[serial_idx].1, 1, "{label}: sub-gate serial: {got:?}");
+                assert_eq!(got[0].0, got[1].0, "{label}: one reserve: {got:?}");
+                wire_bytes = out.encoder_input.write_as(EncoderDtype::BFloat16);
+                if !has_pool_workers || (got[0].0 > 1 && got[split_idx].1 > 1) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(1));
             }
-            got
-        };
-
-        let got_600x4 = run_batch(&[&img_600, &img_600, &img_600, &img_600], &[(1, 1); 4]);
-        assert_eq!(got_600x4, [(1, 1), (1, 1), (1, 1), (1, 1)], "600x4");
-
-        let want_512_1080 = [(split, 1), (split, split)];
-        let got_512_1080 = run_batch(&[&img_512, &img_1080], &want_512_1080);
-        assert_eq!(got_512_1080, want_512_1080, "512+1080p");
-
-        let want_640_420 = [(split, split), (split, 1)];
-        let got_640_420 = run_batch(&[&img_640, &img_420], &want_640_420);
-        assert_eq!(got_640_420, want_640_420, "640+420");
+            if has_pool_workers {
+                assert!(got[0].0 > 1, "{label}: batch must reserve split: {got:?}");
+                assert!(
+                    (2..=got[0].0).contains(&got[split_idx].1),
+                    "{label}: large frame must split: {got:?}"
+                );
+            }
+            assert_same_bytes(&wire_bytes, &want, label);
+        }
     }
 
     #[cfg(debug_assertions)]

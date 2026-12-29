@@ -380,7 +380,7 @@ mod tests {
         use crate::vision::{
             processors::{
                 glm53_flash::{WIRE_PATCHES_GRAIN as GG, WIRE_PATCHES_SPLIT_MIN_BYTES as GB},
-                muse_spark::WIRE_PATCHES_SPLIT_MIN_BYTES as MB,
+                muse_spark::{WIRE_PATCHES_GRAIN as MG, WIRE_PATCHES_SPLIT_MIN_BYTES as MB},
                 qwen_vl_base::{PATCH_BLOCKS_GRAIN as QG, PATCH_BLOCKS_SPLIT_MIN_BYTES as QB},
             },
             transforms::{
@@ -394,7 +394,7 @@ mod tests {
         const MIB12: usize = 12 << 20;
         const P: usize = PARALLEL_MIN_BYTES;
 
-        assert_eq!((QG, GG, DG), (32, 32, 32));
+        assert_eq!((QG, GG, DG, MG), (32, 32, 32, 32));
         let cases = [
             ("global_below", P, MIB2 - 1, usize::MAX, 1, 8, 1),
             ("global_at", P, MIB2, usize::MAX, 1, 8, 8),
@@ -413,8 +413,8 @@ mod tests {
             ("qwen_at", QB, MIB5, 576, QG, 8, 8),
             ("glm_below", GB, MIB4 - 1, 3136, GG, 8, 1),
             ("glm_at", GB, MIB4, 3136, GG, 8, 8),
-            ("muse_below", MB, MIB4 - 1, 1780, 32, 8, 1),
-            ("muse_at", MB, MIB4, 1784, 32, 8, 8),
+            ("muse_below", MB, MIB4 - 1, 1780, MG, 8, 1),
+            ("muse_at", MB, MIB4, 1784, MG, 8, 8),
             ("deint_below", DB, MIB12 - 1, (1 << 20) - 1, DG, 8, 1),
             ("deint_at", DB, MIB12, 1 << 20, DG, 8, 8),
             ("deint_1344", DB, 1344 * 1344 * 12, 1344 * 1344, DG, 8, 8),
