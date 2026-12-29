@@ -302,6 +302,7 @@ pub struct StageRegistry {
     names_peers: bool,
     issues_session_ids: bool,
     holds_labels: bool,
+    sends_copies: bool,
     holds_requests: bool,
     answers_refusal_blocks: bool,
     counts_worker_load: bool,
@@ -375,6 +376,7 @@ impl StageRegistry {
             names_peers: false,
             issues_session_ids: false,
             holds_labels: false,
+            sends_copies: false,
             holds_requests: false,
             answers_refusal_blocks: false,
             counts_worker_load: false,
@@ -545,6 +547,27 @@ impl StageRegistry {
 
     pub(crate) fn holds_labels(&self) -> bool {
         self.holds_labels
+    }
+
+    /// The registry of a host that sends the copies of a `shadow`: it asks `InProcess::copied_under`
+    /// at a request's first send, and runs a second engine under [`PolicySpec::for_copies`].
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn sending_copies(mut self) -> Self {
+        self.sends_copies = true;
+        self
+    }
+
+    /// The registry without [`Self::sending_copies`], whatever it was handed.
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn sending_no_copies(mut self) -> Self {
+        self.sends_copies = false;
+        self
+    }
+
+    pub(crate) fn sends_copies(&self) -> bool {
+        self.sends_copies
     }
 
     /// The catalog of a host that holds requests: it keeps a request an admission holds, with its
@@ -936,6 +959,7 @@ impl fmt::Debug for StageRegistry {
             .field("names_peers", &self.names_peers)
             .field("issues_session_ids", &self.issues_session_ids)
             .field("holds_labels", &self.holds_labels)
+            .field("sends_copies", &self.sends_copies)
             .field("holds_requests", &self.holds_requests)
             .field("answers_refusal_blocks", &self.answers_refusal_blocks)
             .field("counts_worker_load", &self.counts_worker_load)

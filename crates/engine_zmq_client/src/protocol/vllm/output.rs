@@ -250,8 +250,13 @@ impl WireEngineCoreOutput {
                 request_id = self.request_id.as_str(),
                 code = error.code.as_str(),
                 retryable = error.retryable,
-                "engine finished the request with an error: {}",
-                error.message
+                message_bytes = error.message.len(),
+                "engine finished the request with an error"
+            );
+            tracing::debug!(
+                request_id = self.request_id.as_str(),
+                error = %error.message,
+                "engine error text"
             );
         }
         Ok(EngineCoreOutput {

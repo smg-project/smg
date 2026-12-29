@@ -907,6 +907,15 @@ impl LoadLimits {
         members < 2 || members & UNLISTED != 0
     }
 
+    /// The pool was listed and no list of it lives: the next request brings the next list, so a
+    /// count of no worker says nothing of the workers that stay. A request can leave out the
+    /// encoders' list, so their pool is never between two.
+    fn between_lists(&self, pool: usize, lists: &[Listed]) -> bool {
+        pool != Self::ENCODERS
+            && self.members[pool].load(Relaxed) & !UNLISTED != 0
+            && !lists.iter().any(listed_live)
+    }
+
     /// Read the latch before the counts. A concurrent close invalidates that read
     /// before an arrival can see an obsolete open level.
     fn latched(&self) {
@@ -1145,7 +1154,7 @@ impl Drop for LoadLimits {
 }
 
 /// A member, its sender tables and its bookings can all keep writing the same state.
-/// Departure waits for none of them.
+/// Departure waits for none of them to let go.
 #[derive(Debug)]
 pub(super) struct Since {
     load_limits: Arc<LoadLimits>,
@@ -2644,6 +2653,7 @@ struct Kept {
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
     unobservable: Unobservable,
+    /// Each finite `Held::valid_through` and nothing else, behind every pass, ended or unwound.
     expiries: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
     /// Keys whose last read or restate failed, or that a sweep rebound, with any unread request
@@ -2670,18 +2680,24 @@ fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u
     }
 }
 
-fn next_live_expiry(workers: &FxHashMap<Key, Held>, expiries: &mut BTreeSet<(u64, Key)>) -> u64 {
-    while let Some(&(at, key)) = expiries.first() {
-        let current = workers.get(&key).map(|h| h.valid_through);
-        if current == Some(at) {
-            return at;
+/// Replaces the entries ahead of `.1` by `.2`, also on an unwind. A split costs less only for many.
+struct Restated<'a>(&'a mut BTreeSet<(u64, Key)>, (u64, Key), Vec<(u64, Key)>);
+
+impl Drop for Restated<'_> {
+    fn drop(&mut self) {
+        let Self(expiries, restated_to, bounds) = self;
+        if expiries.iter().nth(8).is_some_and(|e| *e < *restated_to) {
+            **expiries = expiries.split_off(restated_to);
         }
-        expiries.pop_first();
-        if let Some(until) = current.filter(|&u| u != u64::MAX) {
-            expiries.insert((until, key));
+        while expiries.first().is_some_and(|e| *e < *restated_to) {
+            expiries.pop_first();
+        }
+        if bounds.len() > expiries.len() / 4 {
+            expiries.append(&mut std::mem::take(bounds).into_iter().collect());
+        } else {
+            expiries.extend(bounds.drain(..));
         }
     }
-    u64::MAX
 }
 
 fn index_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
@@ -4114,12 +4130,9 @@ impl Admitted {
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
                 mark_dirty(dirty, key, held.ranks);
                 unindex_url(by_url, &held.filed, key);
+                expiries.remove(&(held.valid_through, key));
                 retry.remove(&key);
                 deferred_workers.push(held.worker);
-            }
-            if is_sweep {
-                expiries
-                    .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
             }
             // Publish before reading credit: a send writes credit before reading this table, and
             // sequential consistency lets a send missed by the first restate see the joining
@@ -4160,6 +4173,9 @@ impl Admitted {
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
         let mut scoped_latch = false;
+        // With more workers due than rooms, a request latches every room for less than it marks each.
+        let mut due = expiries.iter().take_while(|entry| entry.0 < now_micros);
+        let forced = forced || (refresh && due.nth(known.len()).is_some());
         let through = if let Some(changed_urls) = incremental {
             scoped_latch = true;
             let mut pending = if retry.is_empty() {
@@ -4211,8 +4227,8 @@ impl Admitted {
                 now_micros,
                 payloads,
             );
-            next_live_expiry(workers, expiries)
-        } else if !whole && !refresh && published.is_none() {
+            expiries.first().map_or(u64::MAX, |entry| entry.0)
+        } else if !whole && published.is_none() {
             scoped_latch = true;
             reopened |= self.restate_expired(
                 workers,
@@ -4222,7 +4238,7 @@ impl Admitted {
                 now_micros,
                 payloads,
             );
-            next_live_expiry(workers, expiries)
+            expiries.first().map_or(u64::MAX, |entry| entry.0)
         } else {
             let force_all = whole
                 && (!is_sweep
@@ -4237,7 +4253,7 @@ impl Admitted {
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
-                let pend = !refresh && retry.contains_key(&key);
+                let pend = retry.contains_key(&key);
                 let retained = pend
                     .then(|| retry.get(&key).and_then(Option::as_ref).cloned())
                     .flatten()
@@ -4268,12 +4284,7 @@ impl Admitted {
                 if !ok {
                     keep_stale(&mut stale_gens, known, held);
                 }
-                if whole || published.is_some() || !ok {
-                    update_expiry(expiries, key, old, until);
-                    if is_sweep && old == until && until != u64::MAX {
-                        expiries.insert((until, key));
-                    }
-                }
+                update_expiry(expiries, key, old, until);
                 through = through.min(until);
                 reopened |= woke;
             }
@@ -4437,12 +4448,14 @@ impl Admitted {
         payloads: &mut DeferredPayloads,
     ) -> bool {
         let mut reopened = false;
-        let mut reinsert_zero = Vec::new();
-        while let Some(&(at, key)) = expiries.first() {
-            if at != 0 && now_micros <= at {
-                break;
-            }
-            expiries.pop_first();
+        // The first place that is not due: a bound of 0 is over at any time.
+        let end = (now_micros.max(1), (WorkerId(0), 0));
+        if expiries.first().is_none_or(|first| *first >= end) {
+            return reopened;
+        }
+        let mut index = Restated(expiries, end, Vec::new());
+        for &(at, key) in index.0.range(..end) {
+            index.1 = (at, key);
             if let Some(held) = workers.get_mut(&key) {
                 let due = held.due(now_micros);
                 let res =
@@ -4457,17 +4470,13 @@ impl Admitted {
                     retry.entry(key).or_insert(None);
                     continue;
                 };
-                if until == 0 {
-                    reinsert_zero.push(key);
-                } else if until != u64::MAX {
-                    expiries.insert((until, key));
+                if until != u64::MAX {
+                    index.2.push((until, key));
                 }
                 reopened |= woke;
             }
         }
-        for key in reinsert_zero {
-            expiries.insert((0, key));
-        }
+        index.1 = end;
         reopened
     }
 
@@ -4479,7 +4488,8 @@ impl Admitted {
         for known in known {
             if let Some(admission) = self.admissions.get(known.admission) {
                 let (load_limits, said) = (&known.load_limits, &mut known.said);
-                load_limits.say(said, &admission.name, &known.model, payloads);
+                let between = |pool: usize| load_limits.between_lists(pool, &known.lists[pool]);
+                load_limits.say(said, between, &admission.name, &known.model, payloads);
             }
         }
     }
@@ -4915,7 +4925,8 @@ impl Admitted {
             };
             let load_limits = &known.load_limits;
             for (load_limit, (rule, counted)) in load_limits.limits().enumerate() {
-                if load_limits.counts_nothing(rule) {
+                let between = || load_limits.between_lists(rule.pool, &known.lists[rule.pool]);
+                if load_limits.counts_nothing(rule) || (counted.load(Relaxed) == 0 && between()) {
                     continue;
                 }
                 let (used, ceiling, without_window) = kept.held(load_limits, load_limit, rule);

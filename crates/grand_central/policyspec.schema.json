@@ -329,11 +329,13 @@
           "default": "tree"
         },
         "ttl_s": {
-          "description": "How long a placement of the classic hash index stays routable, in\nseconds. The in-process engine reads a placement map its host lends\nby it: a holder touched longer ago is not named. Its own record\ndoes not read it: no placement of the record expires.",
-          "type": "integer",
+          "description": "The seconds a placement in a lent hash map, or an unused prefix in a\nlent tree, stays routable: 180 under `hash` and 86400 under `tree` if\nleft out. A tree drops it at a sweep, never at `4294967295`, and a\nchanged value starts new trees. The engine's own record holds hashes,\nnot prompts, and no placement of it expires.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint32",
-          "minimum": 1,
-          "default": 180
+          "minimum": 1
         },
         "max_size": {
           "description": "The size bound of a tree index, summed over the workers: on a text\nhost the characters of the nodes each worker stands on plus 1024 for\neach such node, otherwise the tokens each worker holds, so a prefix\nthat several workers hold counts once for each of them.\nThe crate's engine reads it for a pool whose profile reads sent\nprefixes: the model's record is bound to `max_size` over the block\nsize placements, never under one. A placement is a block a worker\nwas sent, and under a hash index a boundary a worker was sent. A\nlowered bound is met by sweeps, at the record's next writes and at\nthe engine's upkeep.",
@@ -343,7 +345,7 @@
           "default": 67108864
         },
         "sweep_s": {
-          "description": "The index's sweep cadence, in seconds. At each sweep the gateway trims\neach tree of a model, by itself, toward `max_size`, and writes take a\ntree past it until the next. At `4294967295` it starts no sweep: a\ntree under such an entry is held to no size. The engine's record\nkeeps its bound at any cadence. Under a hash index each sweep takes\nthe placements past `ttl_s` out of the gateway's map, and with no\nsweep the map is held to no size.",
+          "description": "The index's sweep cadence, in seconds. At each sweep the gateway trims\neach tree of a model, by itself, toward `max_size`, and writes take a\ntree past it until the next. At `4294967295` it starts no sweep: a tree\nunder such an entry is held to no size and no lifetime. The engine's\nrecord keeps its bound at any cadence. Under a hash index each sweep\ntakes the placements past `ttl_s` out of the gateway's map, and with no\nsweep the map is held to no size.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1,
@@ -2387,6 +2389,17 @@
             }
           ]
         },
+        "shadow": {
+          "description": "A set of workers of its own that gets copies of the binding's requests,\nto try a second set-up on live traffic. The client gets the live answer\nalone. A host that sends no copies refuses the field.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CopySpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "canary": {
           "description": "A second profile deciding a share of the requests. Its decisions\nserve their requests, where a compare profile's are only counted.",
           "anyOf": [
@@ -2630,6 +2643,33 @@
             "type": "string"
           }
         }
+      ]
+    },
+    "CopySpec": {
+      "description": "The workers that get a copy of a binding's requests, and of how many.",
+      "type": "object",
+      "properties": {
+        "labels": {
+          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "percent": {
+          "description": "A share in a hundred, 1 to 100 (the default), drawn as a canary's is:\nthe requests of one routing key are all copied or none is.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 100
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "labels"
       ]
     },
     "CanarySpec": {

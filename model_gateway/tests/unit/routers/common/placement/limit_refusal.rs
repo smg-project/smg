@@ -9,7 +9,7 @@ use smg_worker::test_support::worker_with_model_aliases;
 
 use super::{
     hold::limited_spec,
-    tests::{engine_on, http_registry, one_pair, pairs_of, pd_registry, MODEL},
+    tests::{engine_on, engine_registry, http_registry, one_pair, pairs_of, pd_registry, MODEL},
     *,
 };
 use crate::{
@@ -111,7 +111,7 @@ fn the_same_reason_under_another_name_is_answered_as_before() {
 #[test]
 fn a_pair_a_limit_refused_is_answered_429_for_no_side() {
     let registry = one_pair();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     let inputs = PlacementInputs::default();
     let refused = limited(3);
@@ -159,7 +159,7 @@ fn limited_by(document: PolicySpec, limits: serde_json::Value) -> AppliedSpec {
 
 fn pair_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
     let registry = one_pair();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     engine_on(&policies, limited_by(document, limits));
     (registry, policies)
@@ -260,7 +260,7 @@ fn enforced(unit: &str, amount: u32) -> serde_json::Value {
 
 pub(super) fn single_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
     let registry = pd_registry(&[("http://w:1", WorkerType::Regular, None)]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     engine_on(&policies, limited_by(document, limits));
     (registry, policies)
@@ -466,7 +466,7 @@ fn turns_under(limits: Option<serde_json::Value>) -> (WorkerRegistry, PolicyRegi
         ("http://w:1", WorkerType::Regular, None),
         ("http://w:2", WorkerType::Regular, None),
     ]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     let spec = match limits {
         Some(limits) => limited_by(document, limits),
@@ -532,7 +532,7 @@ fn turns_beside(
         ("http://w:1", WorkerType::Regular, None),
         ("http://w:2", WorkerType::Regular, None),
     ]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
     let mut source = KeySourceSpec::default();
     source.rid = true;
@@ -825,7 +825,7 @@ async fn a_token_count_records_a_shed_only_when_the_route_returns_it() {
 #[test]
 fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_request() {
     let registry = one_pair();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     assert!(!refuses_overloaded(&shed(
         ShedReason::NoEndpoints,
@@ -975,7 +975,7 @@ async fn has_capacity_refusal_sets_custom_status_and_headers_on_single_and_pair(
     let applied = config
         .hosted_policy(&pair_spec, &stages)
         .expect("pair spec validates");
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     engine_on(&policies, applied);
 
     let single_reg = http_registry(&["http://127.0.0.1:9713"]);
@@ -1122,7 +1122,7 @@ fn pair_unplaced_all_overloaded_prefill_uses_summaries_without_scanning() {
         assert!(w.set_overloaded(true));
     }
     registry.set_overload_shed(true);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     let inputs = PlacementInputs::default();
     let unplaced = Unplaced::Shed {
@@ -1206,7 +1206,7 @@ fn pair_came_free_uses_summaries_without_scanning() {
         .register(Arc::clone(&d_ready))
         .expect("register decode");
 
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     assert!(
         Arc::ptr_eq(&pairs.prefill[0], &p_open),
@@ -1306,7 +1306,7 @@ fn pair_unplaced_uses_captured_shedding_across_pairs_over_vetoes_and_verdict() {
         .get_by_url("grpc://p:1")
         .expect("registered prefill");
     assert!(prefill.set_overloaded(true));
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     let unplaced = Unplaced::Shed {
         reason: ShedReason::NoEndpoints,

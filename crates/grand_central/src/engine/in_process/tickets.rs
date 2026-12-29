@@ -119,15 +119,8 @@ pub(crate) trait Room {
         &BandEntries::NONE
     }
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration);
-    /// Evicts only under an entry that gives `band` the right; returns whether one was evicted.
-    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool;
-    fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
-        if self.put_out(part, pools, band) {
-            PutOut::Evicted(0)
-        } else {
-            PutOut::None
-        }
-    }
+    /// Only an off-path caller may enable the open-pool scan.
+    fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut;
     /// Read without the file's lock: whether the request may be listed for eviction at its turn,
     /// and whether a listed request exists that it may evict.
     fn sought(&self, band: i32) -> (bool, bool);
@@ -217,12 +210,8 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).ended(band, end, waited);
     }
 
-    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
-        (**self).put_out(part, pools, band)
-    }
-
-    fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
-        (**self).put_out_checked(part, pools, band)
+    fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut {
+        (**self).put_out_checked(part, pools, band, scan_open)
     }
 
     fn sought(&self, band: i32) -> (bool, bool) {
@@ -328,8 +317,8 @@ impl Room for Handed<'_> {
         self.room.ended(band, end, waited);
     }
 
-    fn put_out(&self, _: Part, _: u8, _: i32) -> bool {
-        false
+    fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+        PutOut::None
     }
 
     fn sought(&self, _: i32) -> (bool, bool) {
@@ -806,6 +795,20 @@ impl Drop for Wakes {
 const OWED_ORDERS_CAP: usize = 64;
 type OwedOrders = FxHashSet<(Arc<str>, Arc<str>)>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WakeOrders {
+    Reported,
+    Woken,
+    Deferred,
+    All,
+}
+
+impl WakeOrders {
+    fn off_path(self) -> bool {
+        matches!(self, Self::Deferred | Self::All)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Told {
     gateways: FxHashMap<GatewayId, Arc<Turned>>,
@@ -818,13 +821,17 @@ struct Told {
 impl Told {
     fn defer_order(&mut self, order: &Order, tickets: &FxHashMap<u64, Ticket>) {
         if let Some(t) = order.first().and_then(|(_, id)| tickets.get(id)) {
-            let key = (Arc::clone(&t.admission), Arc::clone(&t.model));
-            if !self.owed_all && self.owed.insert(key) && self.owed.len() > OWED_ORDERS_CAP {
-                self.owed = OwedOrders::default();
-                self.owed_all = true;
-            }
-            self.wakes.push(WakeOne::Orders(Arc::clone(&self.orders)));
+            self.defer_ticket(t);
         }
+    }
+
+    fn defer_ticket(&mut self, t: &Ticket) {
+        let key = (Arc::clone(&t.admission), Arc::clone(&t.model));
+        if !self.owed_all && self.owed.insert(key) && self.owed.len() > OWED_ORDERS_CAP {
+            self.owed = OwedOrders::default();
+            self.owed_all = true;
+        }
+        self.wakes.push(WakeOne::Orders(Arc::clone(&self.orders)));
     }
 
     fn take_deferred(&mut self) -> Option<OwedOrders> {
@@ -957,10 +964,11 @@ enum Seek {
     /// Fresh eligible waiter not yet attempted, re-queued stale turn (`waiter.taken`), or any
     /// ticket under a non-preempting spec.
     Idle,
-    /// Holds or spent its one eviction attempt, or is ineligible to preempt (put-back, stated
-    /// ticket, or a band without `can_preempt`).
+    /// A restated ticket can reuse a previous leader's ID but must not inherit its seek.
+    Ineligible,
+    /// Holds or spent its one eviction attempt.
     Claimed,
-    /// Armed to attempt one eviction at the head (after an unbook hold or a handed victim room).
+    /// Armed for one eviction at the head after an unbook hold, a handoff or a deferred pool scan.
     Deferred,
 }
 
@@ -1636,19 +1644,6 @@ impl File {
         self.tickets
             .get(&id)
             .is_some_and(|ticket| ticket.stands == Stands::Waiting)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn defer_seek(&mut self, id: u64) -> bool {
-        let Some(ticket) = self.tickets.get_mut(&id) else {
-            return false;
-        };
-        if ticket.stands != Stands::Waiting || ticket.seek != Seek::Claimed {
-            return false;
-        }
-        ticket.seek = Seek::Deferred;
-        true
     }
 
     /// Sets [`Seek::Claimed`] only when it returns `Some`; on every `None` the ticket keeps
@@ -2371,21 +2366,22 @@ impl File {
         locked: &mut FileLock<'_>,
         rooms: &'a R,
         now: Instant,
-        refresh: bool,
-        owed_only: bool,
+        wake: WakeOrders,
     ) -> Vec<DeferredSeek<R::Room<'a>>> {
         let mut deferred = Vec::new();
         if rooms.number() != locked.under {
             return deferred;
         }
-        let only = if owed_only {
+        let refresh = wake != WakeOrders::Woken;
+        let only = if wake == WakeOrders::Deferred {
             let only = locked.turned.take_deferred();
             if only.as_ref().is_some_and(FxHashSet::is_empty) {
                 return deferred;
             }
             only
         } else {
-            if refresh {
+            // A report can run inline. Leave pending scans for the notified upkeep task.
+            if wake.off_path() {
                 let _ = locked.turned.take_deferred();
             }
             None
@@ -3101,7 +3097,7 @@ impl Tickets {
                     || asked.ticket.is_some()
                     || entries.right_of(asked.band).is_none())
             {
-                Seek::Claimed
+                Seek::Ineligible
             } else {
                 Seek::Idle
             };
@@ -3236,7 +3232,7 @@ impl Tickets {
             .lock()
             .seeks(id, (listed, looks), room.entries(), now);
         if let Some((lent, seeker)) = seeker {
-            self.seek_with(id, lent, room, seeker, now);
+            self.seek_with(id, lent, room, seeker, now, false);
         }
     }
 
@@ -3260,10 +3256,11 @@ impl Tickets {
         room: &dyn Room,
         mut seeker: (Part, u8, i32),
         now: Instant,
+        scan_open: bool,
     ) {
         loop {
             let (part, pools, band) = seeker;
-            match room.put_out_checked(part, pools, band) {
+            let notify_upkeep = match room.put_out_checked(part, pools, band, scan_open) {
                 PutOut::Evicted(_) => {
                     #[cfg(feature = "controller")]
                     if let Some((gateway, lease)) = put_out::take_named() {
@@ -3274,29 +3271,38 @@ impl Tickets {
                     return;
                 }
                 PutOut::None => return,
-                PutOut::Deferred => {
-                    #[cfg(test)]
-                    tests::run_at_the_seek_deferred();
-                    let mut file = self.file.lock();
-                    if !file.defer_seek(id) {
-                        return;
-                    }
-                    if room.unbooking_closed() {
-                        return;
-                    }
-                    let Some(next) = file.claim_deferred_seek(id, lent, room, now) else {
-                        return;
-                    };
-                    seeker = next;
-                }
+                PutOut::OffPath => true,
+                PutOut::Deferred => false,
+            };
+            #[cfg(test)]
+            tests::run_at_the_seek_deferred();
+            let mut locked = self.file.lock();
+            let file = &mut *locked;
+            if file.under != lent {
+                return;
             }
+            let Some(ticket) = file.tickets.get_mut(&id) else {
+                return;
+            };
+            if ticket.stands != Stands::Waiting || ticket.seek != Seek::Claimed {
+                return;
+            }
+            ticket.seek = Seek::Deferred;
+            if notify_upkeep {
+                file.turned.defer_ticket(ticket);
+                return;
+            }
+            let Some(next) = file.claim_deferred_seek(id, lent, room, now) else {
+                return;
+            };
+            seeker = next;
         }
     }
 
     fn seek_deferred_on(&self, id: u64, lent: u64, room: &dyn Room, now: Instant) {
         let seeker = self.file.lock().claim_deferred_seek(id, lent, room, now);
         if let Some(seeker) = seeker {
-            self.seek_with(id, lent, room, seeker, now);
+            self.seek_with(id, lent, room, seeker, now, false);
         }
     }
 
@@ -3306,11 +3312,11 @@ impl Tickets {
         }
     }
 
-    fn seek_all<R: Room>(&self, deferred: Vec<DeferredSeek<R>>, now: Instant) {
+    fn seek_all<R: Room>(&self, deferred: Vec<DeferredSeek<R>>, now: Instant, scan_open: bool) {
         for DeferredSeek(id, lent, room) in deferred {
             let seeker = self.file.lock().claim_deferred_seek(id, lent, &room, now);
             if let Some(seeker) = seeker {
-                self.seek_with(id, lent, &room, seeker, now);
+                self.seek_with(id, lent, &room, seeker, now, scan_open);
             }
         }
     }
@@ -3583,17 +3589,6 @@ impl Tickets {
         (ticket.gateway == gateway).then_some(room)
     }
 
-    pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
-        self.turned_under(id, model, pools).is_some()
-    }
-
-    /// The number of the spec that charged the request. After a spec change the end gives back only
-    /// by the ticket's record of that charge: a limit may have started to count tokens since.
-    pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
-        self.turned_charged(id, "", model, pools)
-            .map(|(under, ..)| under)
-    }
-
     pub(crate) fn turned_charged(
         &self,
         id: u64,
@@ -3796,7 +3791,7 @@ impl Tickets {
             file.charged_here.release_all(gateway, rooms, now);
             File::leave_as_given_up((self, &mut file), (gone, Some(gateway)), rooms, now)
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, true);
         true
     }
 
@@ -3822,7 +3817,7 @@ impl Tickets {
             file.charged_here.release_all(gateway, rooms, now);
             File::leave_as_given_up((self, &mut file), (gone, None), rooms, now)
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, true);
         true
     }
 
@@ -4005,25 +4000,25 @@ impl Tickets {
         }
         file.charged_here.applied(rooms, now);
         file.sized_again(rooms);
-        let _ = File::wake_all(locked, rooms, now, true, false);
+        let _ = File::wake_all(locked, rooms, now, WakeOrders::All);
         let file = &mut **locked;
         file.shrink_empty_held();
         file.spare_held.clear();
     }
 
     pub(crate) fn reported(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders(rooms, now, true, false);
+        self.wake_orders(rooms, now, WakeOrders::Reported);
     }
 
     pub(crate) fn woken(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders(rooms, now, false, false);
+        self.wake_orders(rooms, now, WakeOrders::Woken);
     }
 
     pub(crate) fn wake_deferred_orders(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders(rooms, now, true, true);
+        self.wake_orders(rooms, now, WakeOrders::Deferred);
     }
 
-    fn wake_orders(&self, rooms: &impl Rooms, now: Instant, refresh: bool, owed_only: bool) {
+    fn wake_orders(&self, rooms: &impl Rooms, now: Instant, wake: WakeOrders) {
         #[cfg(test)]
         tests::run_at_the_file();
         let deferred = {
@@ -4032,9 +4027,9 @@ impl Tickets {
                 let _ = file.turned.take_deferred();
                 return;
             }
-            File::wake_all(&mut file, rooms, now, refresh, owed_only)
+            File::wake_all(&mut file, rooms, now, wake)
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, wake.off_path());
     }
 
     /// Wakes only `room`'s order for `model` when `rooms` is still the spec in force.
@@ -4103,7 +4098,7 @@ impl Tickets {
                 ((end, ticket.waiter.deadline), ticket)
             });
             let mut deferred = drain_left((self, &mut file), gone, (rooms, now));
-            for seek in File::wake_all(&mut file, rooms, now, true, false) {
+            for seek in File::wake_all(&mut file, rooms, now, WakeOrders::All) {
                 if !deferred
                     .iter()
                     .any(|DeferredSeek(d_id, _, _)| *d_id == seek.0)
@@ -4118,7 +4113,7 @@ impl Tickets {
             }
             deferred
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, true);
     }
 
     pub(crate) fn waiting(&self) -> Vec<(Arc<str>, u32)> {

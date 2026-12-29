@@ -64,6 +64,7 @@ fn candidate_held() -> AffinityFacts {
         admitted_age_ms: 21,
         indexed_growth: 22,
         indexed_blocks: 26,
+        ..AffinityFacts::default()
     }
 }
 

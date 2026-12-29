@@ -35,14 +35,14 @@ fn health_flags_compose_into_the_two_routability_reads() {
 
 #[test]
 #[expect(clippy::print_stdout, reason = "the case reports the candidate layout")]
-fn a_candidate_row_is_two_lines_and_its_affinity_facts_20_bytes() {
+fn a_candidate_row_is_two_lines_and_its_affinity_facts_24_bytes() {
     // The pin is exact, 128 bytes at a 64-byte alignment; a change must be checked against the
     // decision bench (`benches/decision.rs`).
     let size = size_of::<Candidate>();
     let alignment = align_of::<Candidate>();
     println!("Candidate size {size} bytes, alignment {alignment} bytes");
     assert_eq!((size, alignment), (128, 64));
-    assert_eq!(size_of::<AffinityFacts>(), 20);
+    assert_eq!(size_of::<AffinityFacts>(), 24);
 }
 
 #[test]

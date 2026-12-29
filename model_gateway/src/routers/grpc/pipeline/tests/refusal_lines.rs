@@ -2,6 +2,7 @@ use tracing::Level;
 
 use super::*;
 use crate::{
+    config::RouterConfig,
     observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
     routers::grpc::multimodal::{hub_answering, HubEnv},
 };
@@ -12,7 +13,10 @@ fn marked(response: &Response) -> bool {
 
 #[tokio::test]
 async fn a_refusal_block_with_a_503_leaves_the_report_to_the_access_log() {
-    use placement::hold::{engine_under, holding_spec, limited_spec};
+    use placement::{
+        hold::{engine_under, holding_spec, limited_spec},
+        tests::engine_registry,
+    };
 
     let registry = Arc::new(WorkerRegistry::new());
     register_worker(&registry, 1, WorkerType::Regular);
@@ -21,7 +25,7 @@ async fn a_refusal_block_with_a_503_leaves_the_report_to_the_access_log() {
         "refusal": { "status": 503 }
     }]);
     let spec = limited_spec(holding_spec(1000, false), limits);
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     policies.set_engine(engine_under(&registry, &spec));
     let deps = PipelineDeps::new(
         registry.clone(),
@@ -63,10 +67,24 @@ async fn an_overload_shed_in_worker_selection_is_marked_and_writes_no_error_line
     registry.set_overload_shed(true);
     let worker = register_worker(&registry, 1, WorkerType::Regular);
     worker.set_overloaded(true);
-    let pipeline = completion_pipeline(&registry, Mode::Regular);
+    let shedding = RouterConfig {
+        worker_overload_shed: true,
+        ..RouterConfig::default()
+    };
+    let deps = PipelineDeps::new(
+        registry.clone(),
+        Arc::new(placement::hold::placing_by(&shedding, &registry)),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline =
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps).expect("pipeline");
     let components = components(registry).await;
     let lines = LinesAtWarnOrAbove::default();
     let _subscriber = test_subscriber(lines.clone());
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
 
     let response = pipeline
         .execute_completion(
@@ -86,6 +104,15 @@ async fn an_overload_shed_in_worker_selection_is_marked_and_writes_no_error_line
         "worker_overload_protection_shed"
     );
     assert!(marked(&response));
+    let page = recorder.handle().render();
+    let sheds: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_overload_shed_total{"))
+        .collect();
+    assert_eq!(
+        sheds,
+        [r#"smg_worker_overload_shed_total{stage="selection"} 1"#]
+    );
     let lines = lines.lines();
     assert!(
         !lines.iter().any(|(level, _)| *level == Level::ERROR),
@@ -370,7 +397,7 @@ async fn both_doors_over(
     let components = shared_components(tokenizer_registry, worker_registry.clone(), false);
     let deps = PipelineDeps::new(
         worker_registry,
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        Arc::new(placement::tests::placing("random")),
         None,
         None,
         Duration::from_secs(60),

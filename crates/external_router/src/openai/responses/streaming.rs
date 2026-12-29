@@ -8,11 +8,15 @@ use std::{
     pin::{pin, Pin},
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
     body::Body,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode},
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderMap, HeaderValue, StatusCode,
+    },
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
@@ -28,11 +32,12 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use smg_mcp::{McpOrchestrator, McpServerBinding, McpToolSession};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::warn;
+use tracing::{debug, warn, Instrument as _};
 
 use super::{
     accumulator::StreamingResponseAccumulator,
     common::{extract_output_index, get_event_type, parse_sse_block, ChunkProcessor},
+    usage::CountedStream,
     utils::{
         patch_response_with_request_metadata, response_tool_to_value, restore_original_tools,
         rewrite_streaming_block,
@@ -655,8 +660,10 @@ pub(super) async fn handle_simple_streaming_passthrough(
     }
 
     let mut preserved_headers = preserve_response_headers(response.headers());
+    // The relay rewrites events, so the provider's length is not the body's.
+    preserved_headers.remove(CONTENT_LENGTH);
     insert_routed_worker_id(&mut preserved_headers, worker.redacted_url());
-    let mut upstream_stream = response.bytes_stream();
+    let mut upstream_stream = CountedStream::new(response.bytes_stream(), req.usage);
 
     let (tx, rx) = sse_channel();
 
@@ -665,11 +672,7 @@ pub(super) async fn handle_simple_streaming_passthrough(
     let previous_response_id = req.previous_response_id;
     let storage = req.storage;
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "fire-and-forget stream processing; gateway shutdown need not wait for individual response streams"
-    )]
-    tokio::spawn(async move {
+    let relay = async move {
         let mut accumulator = StreamingResponseAccumulator::new();
         let mut upstream_failed = false;
         let mut receiver_connected = true;
@@ -745,12 +748,19 @@ pub(super) async fn handle_simple_streaming_passthrough(
                     warn!("Failed to persist conversation items (stream): {}", err);
                 }
             } else if let Some(error_payload) = encountered_error {
-                warn!("Upstream streaming error payload: {}", error_payload);
+                let (error_type, error_code) = error::error_type_and_code(&error_payload);
+                warn!(error_type, error_code, "Upstream streaming error");
+                debug!(%error_payload, "Upstream streaming error payload");
             } else {
                 warn!("Streaming completed without a final response payload");
             }
         }
-    });
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fire-and-forget stream processing; gateway shutdown need not wait for individual response streams"
+    )]
+    tokio::spawn(relay.in_current_span());
 
     let body_stream = ReceiverStream::new(rx);
     let mut response = Response::new(Body::from_stream(body_stream));
@@ -771,6 +781,9 @@ pub(super) async fn handle_simple_streaming_passthrough(
 
 /// Bytes of upstream read-ahead after which reads pause; the chunk that crosses it is kept.
 const READ_AHEAD_BOUND: usize = 8 * 1024 * 1024;
+
+/// How long a turn that the call limit ends is read on, behind the answer, for its usage.
+const READ_ON_BOUND: Duration = Duration::from_secs(30);
 
 /// While tools run, pause upstream reads once the queue reaches the byte threshold.
 /// When the relay resumes, yield queued chunks in order before polling upstream.
@@ -1090,17 +1103,14 @@ pub(super) fn handle_streaming_with_tool_interception(
     let existing_mcp_list_tools_labels = req.existing_mcp_list_tools_labels;
     let url = req.url;
     let storage = req.storage;
+    let usage = req.usage;
 
     let url_clone = url.clone();
     let headers_opt = headers.cloned();
     let orchestrator_clone = Arc::clone(orchestrator);
     let forwarded_headers = extract_forwardable_request_headers(headers);
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "fire-and-forget MCP tool loop; gateway shutdown need not wait for individual tool loops"
-    )]
-    tokio::spawn(async move {
+    let tool_loop = async move {
         let mut state = ToolLoopState::new(existing_mcp_list_tools_labels);
         let max_tool_calls = original_request.max_tool_calls.map(|n| n as usize);
 
@@ -1179,7 +1189,8 @@ pub(super) fn handle_streaming_with_tool_interception(
                 return;
             }
 
-            let mut upstream_stream = TurnStream::new(response.bytes_stream());
+            let answer = CountedStream::new(response.bytes_stream(), usage.clone());
+            let mut upstream_stream = TurnStream::new(answer);
             let mut handler = StreamingToolHandler::with_starting_index(next_output_index)
                 .with_client_functions(client_functions.clone())
                 .with_original_response_id(preserved_response_id.clone());
@@ -1295,6 +1306,11 @@ pub(super) fn handle_streaming_with_tool_interception(
                 }
 
                 if !skipped.is_empty() {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "bounded; gateway shutdown need not wait for the usage of one call"
+                    )]
+                    tokio::spawn(upstream_stream.upstream.read_on(READ_ON_BOUND));
                     // A limit stop also skips calls whose arguments are still streaming.
                     skipped.extend(handler.take_half_open_calls());
                     warn!(
@@ -1417,7 +1433,12 @@ pub(super) fn handle_streaming_with_tool_interception(
         }
 
         let _ = tx.send(Ok(Bytes::from_static(SSE_DONE.as_bytes()))).await;
-    });
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fire-and-forget MCP tool loop; gateway shutdown need not wait for individual tool loops"
+    )]
+    tokio::spawn(tool_loop.in_current_span());
 
     let body_stream = ReceiverStream::new(rx);
     let mut response = Response::new(Body::from_stream(body_stream));

@@ -351,8 +351,11 @@ impl GrpcRouter {
         debug!("Processing generate request for model: {}", model_id);
 
         // Native RL clients never send `model` on `/generate`; with exactly one served model,
-        // default to it. Untagged workers register under the wildcard, so they are filtered out.
-        let resolved_model_id: Cow<'_, str> = if model_id == UNKNOWN_MODEL_ID {
+        // default to it. Untagged workers register under the wildcard, so they are filtered out:
+        // more than two indexed names are several models, and none of them is copied.
+        let may_default =
+            model_id == UNKNOWN_MODEL_ID && self.worker_registry.indexed_model_count() <= 2;
+        let resolved_model_id: Cow<'_, str> = if may_default {
             let served_models: Vec<String> = self
                 .worker_registry
                 .get_models()
@@ -762,10 +765,9 @@ impl GrpcRouter {
         .map_err(|e| match e {
             message_utils::CountError::Render(e) => {
                 if e.is_template_failure() {
-                    tracing::error!(model = %model_id, error = %e, "the chat template failed to render");
-                } else {
-                    debug!(model = %model_id, error = %e, "the request does not render");
+                    tracing::error!(model = %model_id, "the chat template failed to render");
                 }
+                debug!(model = %model_id, error = %e, "Prompt error text");
                 e.answer()
             }
             message_utils::CountError::Encode(e) => {
@@ -1208,14 +1210,7 @@ fn canonicalize_responses_request<'a>(
             canonical_model.as_deref(),
             effort.as_str(),
         ) {
-            Ok(()) => (
-                Some(provider.responses_reasoning_effort(
-                    model_id,
-                    canonical_model.as_deref(),
-                    effort.as_str(),
-                )),
-                None,
-            ),
+            Ok(level) => (Some(level), None),
             Err(err) => (
                 None,
                 Some(openai_protocol::validated::validation_error_response(&err)),

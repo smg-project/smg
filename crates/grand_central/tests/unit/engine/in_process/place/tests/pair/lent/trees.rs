@@ -69,9 +69,14 @@ fn a_pairs_conversation_placed_by_the_one_call_goes_back_to_its_pair() {
 
 /// Page sizes are in tokens, prefill first.
 fn lent(pages: [usize; 2]) -> (&'static InProcess, [Arc<TokenTree>; 2]) {
+    lent_hashing(4_096, pages)
+}
+
+fn lent_hashing(most: u32, pages: [usize; 2]) -> (&'static InProcess, [Arc<TokenTree>; 2]) {
     let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
     let mut document = pair.expect("the pair presets");
     document.generation = 1;
+    document.view.max_block_hashes = most;
     let engine = hosted(engine_of(&document));
     let trees = pages.map(|page| Arc::new(TokenTree::with_config(page, Default::default())));
     engine
@@ -157,6 +162,28 @@ fn a_side_that_walks_no_tree_is_read_the_list_its_decision_hashes() {
     }
     let held = trees.each_ref().map(|tree| holders(tree, &tokens));
     assert_eq!(held, [vec![lists.prefill_id(first.0)], vec![]]);
+}
+
+/// Four hashes of twenty blocks. The decode's record is read by them; its stages see none.
+#[test]
+fn a_side_read_by_late_hashes_returns_by_a_match_of_them_all() {
+    let (engine, _) = lent_hashing(4, [16, 32]);
+    let lists = Lists::of(4, 4);
+    let tokens: Vec<u32> = (0..320).collect();
+    let sent = || {
+        let entry = Entry::of(&tokens);
+        let prompt = Prompt {
+            tokens: Some(&tokens),
+            entry: Some(&entry),
+            ..Prompt::NONE
+        };
+        let (pair, hashed, _) = asked(engine, &lists, prompt);
+        (pair, hashed)
+    };
+    let (first, hashed) = sent();
+    assert_eq!(hashed, (4, false), "no list has said yes: hashed");
+    let again: Vec<_> = (0..16).map(|_| sent()).collect();
+    assert_eq!(again, [(first, (0, true)); 16]);
 }
 
 #[test]

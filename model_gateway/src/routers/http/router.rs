@@ -54,7 +54,7 @@ use smg_worker::{
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::{Layer, Service};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     app_context::AppContext,
@@ -1253,7 +1253,7 @@ impl Router {
                     missed: None,
                     paid_admission,
                     paid_admission_kept: None,
-                    one_decode_room: false,
+                    one_decode_room: Default::default(),
                 };
                 place(inputs, view.request)
             })
@@ -1942,7 +1942,7 @@ impl Router {
                 missed: None,
                 paid_admission: None,
                 paid_admission_kept: None,
-                one_decode_room: false,
+                one_decode_room: Default::default(),
             })
         })
     }
@@ -2490,7 +2490,13 @@ impl Router {
                     .get(CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or("no content type");
-                warn!(%status, content_type, "Rerank worker response is in no rerank shape: {e}");
+                warn!(
+                    %status,
+                    content_type,
+                    body_bytes = body_bytes.len(),
+                    "Rerank worker response is in no rerank shape"
+                );
+                debug!(error = %e, "Rerank worker response error text");
                 return keep_worker(error::bad_gateway(
                     "call_upstream_decode_error",
                     format!(
@@ -6226,7 +6232,7 @@ mod tests {
         )
     }
 
-    fn streaming_router_with_registry(
+    pub(super) fn streaming_router_with_registry(
         policy_registry: Arc<PolicyRegistry>,
         max_payload_size: usize,
         workers: Vec<BasicWorker>,

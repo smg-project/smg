@@ -75,7 +75,7 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `kind` | string | `tree` or `hash` | `tree` | Radix trees over the prefixes seen, or the record of sent prefixes keyed at `view.boundaries`. |
-| `ttl_s` | integer | 1 or above | `180` | Under `hash`, how many seconds a placement lives in a map that a host lends; the crate's own record never expires one. |
+| `ttl_s` | integer | 1 or above | `86400` under `tree`, `180` under `hash` | Seconds without use after which a lent map (`hash`) drops a placement or a lent tree (`tree`) a prefix; `4294967295` never drops a prefix. The crate's own record never expires. |
 | `max_size` | integer | 1 or above | `67108864` | A tree's size bound, summed over its workers: tokens, or for text the characters plus 1024 a node. For the record of sent prefixes, divide it by the block size. |
 | `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps; `4294967295` starts no sweep. |
 | `peer_reads` | map | See below; refused under a host that names no peer | The defaults below | How a request names the worker that its own worker reads a cached prefix from. |
@@ -421,6 +421,7 @@ A request may always ask for less.
 | `overload` | map | See below | Unset | The binding's settings for the overload check. |
 | `sessions` | string | The name of a rule under `sessions` | Unset | The sticky rule the binding follows. |
 | `compare` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
+| `shadow` | map | See below | Unset | The workers that get a copy of the binding's requests, on a host that sends copies. |
 | `canary` | map | See below | Unset | A second profile that decides a share of the requests. |
 | `override` | string | `allowed` or `locked` | `locked` | Whether a request may name the profile that decides it. |
 | `admission` | string | A name in `admissions` | Unset | The admission the binding's requests are under. |
@@ -447,6 +448,15 @@ A request may always ask for less.
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |
 
 A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile that can decide the binding's requests does not list `not-overloaded`.
+
+### `bindings[].shadow`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `labels` | list of strings | One or more; unique, listed in `view.labels`, one value of a key | Required | The workers that get the copies carry every label. |
+| `percent` | integer | 1 to 100 | `100` | The percent of routing keys, and of requests with no key, that are copied. |
+
+[A shadow](policy-spec.md#a-shadow) says what it is refused beside.
 
 ### `bindings[].canary`
 

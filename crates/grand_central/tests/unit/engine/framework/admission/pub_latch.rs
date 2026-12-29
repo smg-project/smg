@@ -20,6 +20,7 @@ use smg_worker::{
 };
 
 use super::{
+    super::{update_expiry, Kept},
     index, interleaved, load_limit, look, room_holding, worker_id, Admitted, DecisionClock, Hold,
     IncrementalSink, Key, LoadLimitRule, OwnLimit, Part, QueuedSample, SignalSample, Target,
     COUNT_ONLY, FIRST, MAX_AGE, MODEL, QUEUED,
@@ -717,14 +718,15 @@ async fn publication_after_interrupted_sweep_and_join_latches_every_room() {
     );
     assert!(!admitted.kept.lock().latch_all);
 
-    // Interrupted else-branch pass (forced refresh via zero worker bound).
-    admitted
-        .kept
-        .lock()
-        .workers
-        .get_mut(&(id_c, 0))
-        .expect("c held")
-        .valid_through = 0;
+    // Interrupted refresh (forced via zero worker bound).
+    {
+        let Kept {
+            workers, expiries, ..
+        } = &mut *admitted.kept.lock();
+        let held = workers.get_mut(&(id_c, 0)).expect("c held");
+        update_expiry(expiries, (id_c, 0), held.valid_through, 0);
+        held.valid_through = 0;
+    }
     admitted.valid_through.store(0, Relaxed);
     let ref_unwound = catch_unwind(AssertUnwindSafe(|| {
         look::at_the_look(|| panic_any("simulated refresh unwind"));
@@ -741,7 +743,7 @@ async fn publication_after_interrupted_sweep_and_join_latches_every_room() {
     assert_ne!(
         lim_a.latch.load(Relaxed),
         latch_a_before_ref,
-        "publication after interrupted else-branch pass must latch every room"
+        "publication after interrupted refresh must latch every room"
     );
     assert!(!admitted.kept.lock().latch_all);
     drop((l_a2, l_b_new, l_c, l_b_fail));

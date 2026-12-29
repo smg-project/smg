@@ -1975,10 +1975,9 @@ async fn build_chat_components(
 ) -> (Arc<RequestPipeline>, Arc<SharedComponents>) {
     use std::time::Duration;
 
-    use crate::{
-        config::PolicyConfig,
-        policies::PolicyRegistry,
-        routers::grpc::{
+    use crate::routers::{
+        common::placement::tests::placing,
+        grpc::{
             mode::Mode,
             pipeline::{Endpoint, PipelineDeps},
             regular::symphony::template::Templates,
@@ -1993,7 +1992,7 @@ async fn build_chat_components(
 
     let deps = PipelineDeps::new(
         Arc::clone(&worker_registry),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        Arc::new(placing("random")),
         None,
         None,
         Duration::from_secs(60),
@@ -2344,32 +2343,32 @@ async fn dropped_caller_before_first_turn_refusal_closes_background_record_with_
     assert_eq!(stored["error"]["code"], "no_available_workers", "{stored}");
 }
 
-async fn spawn_echo_mcp_server() -> (String, tokio::task::AbortHandle) {
-    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+async fn spawn_mcp_server(call_result: Value) -> (String, tokio::task::AbortHandle) {
+    use axum::{
+        extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router,
+    };
 
-    async fn handle_mcp(Json(request): Json<Value>) -> Response {
+    async fn handle_mcp(State(call_result): State<Value>, Json(request): Json<Value>) -> Response {
         let method = request["method"].as_str().unwrap_or_default();
         if request.get("id").is_none() {
             return StatusCode::ACCEPTED.into_response();
         }
+        let tools = ["echo", "refuse"].map(|name| json!({ "name": name, "description": "test tool", "inputSchema": { "type": "object" } }));
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": request["params"]["protocolVersion"],
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "test-mcp", "version": "0" },
             }),
-            "tools/list" => json!({
-                "tools": [{
-                    "name": "echo",
-                    "description": "test tool",
-                    "inputSchema": { "type": "object" },
-                }],
-            }),
+            "tools/list" => json!({ "tools": tools }),
             "prompts/list" => json!({ "prompts": [] }),
             "resources/list" => json!({ "resources": [] }),
-            "tools/call" => json!({
-                "content": [{ "type": "text", "text": "echo-ok" }],
-            }),
+            "tools/call" if request["params"]["name"] == "refuse" => {
+                let error = json!({ "code": -32000, "message": "refused over my private reason" });
+                let body = json!({ "jsonrpc": "2.0", "id": request["id"], "error": error });
+                return (StatusCode::OK, Json(body)).into_response();
+            }
+            "tools/call" => call_result,
             _ => json!({}),
         };
         (
@@ -2387,7 +2386,9 @@ async fn spawn_echo_mcp_server() -> (String, tokio::task::AbortHandle) {
         .await
         .expect("bind stub mcp server");
     let port = listener.local_addr().expect("stub mcp address").port();
-    let app = Router::new().route("/mcp", post(handle_mcp));
+    let app = Router::new()
+        .route("/mcp", post(handle_mcp))
+        .with_state(call_result);
     #[expect(
         clippy::disallowed_methods,
         reason = "bounded test fixture; stub MCP server task is explicitly aborted"
@@ -2396,6 +2397,40 @@ async fn spawn_echo_mcp_server() -> (String, tokio::task::AbortHandle) {
         let _ = axum::serve(listener, app).await;
     });
     (format!("http://127.0.0.1:{port}/mcp"), task.abort_handle())
+}
+
+async fn mcp_orchestrator_at(url: String) -> smg_mcp::McpOrchestrator {
+    use smg_mcp::{McpConfig, McpOrchestrator, McpServerConfig, McpTransport};
+
+    McpOrchestrator::new(McpConfig {
+        servers: vec![McpServerConfig {
+            name: "test-mcp".to_string(),
+            transport: McpTransport::Streamable {
+                url,
+                token: None,
+                headers: HashMap::new(),
+            },
+            proxy: None,
+            required: true,
+            tools: None,
+            builtin_type: None,
+            builtin_tool_name: None,
+            internal: false,
+        }],
+        ..McpConfig::default()
+    })
+    .await
+    .expect("mcp orchestrator")
+}
+
+fn test_mcp_binding() -> McpServerBinding {
+    McpServerBinding {
+        label: "test".to_string(),
+        server_key: "test-mcp".to_string(),
+        allowed_tools: None,
+        list_error: None,
+        pool_key: None,
+    }
 }
 
 async fn run_two_turn_streaming_mcp_loop_stored(
@@ -2414,7 +2449,6 @@ async fn run_two_turn_streaming_mcp_loop_stored(
     Arc<BackgroundResponses>,
 ) {
     use llm_tokenizer::{MockTokenizer, TokenizerRegistry};
-    use smg_mcp::{McpConfig, McpOrchestrator, McpServerConfig, McpTransport};
 
     use crate::tenant::TenantKey;
 
@@ -2437,28 +2471,9 @@ async fn run_two_turn_streaming_mcp_loop_stored(
     )
     .await;
 
-    let (mcp_url, mcp_server) = spawn_echo_mcp_server().await;
-    let mcp_orchestrator = Arc::new(
-        McpOrchestrator::new(McpConfig {
-            servers: vec![McpServerConfig {
-                name: "test-mcp".to_string(),
-                transport: McpTransport::Streamable {
-                    url: mcp_url,
-                    token: None,
-                    headers: HashMap::new(),
-                },
-                proxy: None,
-                required: true,
-                tools: None,
-                builtin_type: None,
-                builtin_tool_name: None,
-                internal: false,
-            }],
-            ..McpConfig::default()
-        })
-        .await
-        .expect("mcp orchestrator"),
-    );
+    let (mcp_url, mcp_server) =
+        spawn_mcp_server(json!({"content": [{"type": "text", "text": "echo-ok"}]})).await;
+    let mcp_orchestrator = Arc::new(mcp_orchestrator_at(mcp_url).await);
 
     let recording = Arc::new(RecordingResponseStorage::new(None));
     let storage: Arc<dyn ResponseStorage> = recording.clone();
@@ -2510,20 +2525,12 @@ async fn run_two_turn_streaming_mcp_loop_stored(
         response_id: background_id.map(str::to_string),
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
     };
-    let bindings = vec![McpServerBinding {
-        label: "test".to_string(),
-        server_key: "test-mcp".to_string(),
-        allowed_tools: None,
-        list_error: None,
-        pool_key: None,
-    }];
-
     let response = execute_tool_loop_streaming(
         &ctx,
         loaded_history(request),
         &original,
         params,
-        bindings,
+        vec![test_mcp_binding()],
         background_stream,
     )
     .await;
@@ -2542,6 +2549,28 @@ async fn run_two_turn_streaming_mcp_loop_stored(
         recording,
         background_registry,
     )
+}
+
+#[tokio::test]
+async fn a_streamed_tool_loop_logs_under_its_requests_span() {
+    use std::sync::Mutex;
+
+    use tracing::{info_span, Span};
+
+    use crate::observability::logging::test_support::every_line;
+
+    let _logs = every_line();
+    let request = info_span!("http_request");
+    let seen = Arc::new(Mutex::new(None));
+    let decoding = Arc::clone(&seen);
+    run_two_turn_streaming_mcp_loop_stored("tool-loop-span-model", false, None, |_, _, _| {
+        Box::new(move || *decoding.lock().unwrap() = Span::current().id())
+    })
+    .instrument(request.clone())
+    .await;
+
+    assert!(request.id().is_some());
+    assert_eq!(*seen.lock().unwrap(), request.id());
 }
 
 #[test]
@@ -3184,4 +3213,68 @@ async fn dropped_foreground_caller_before_spawn_skips_first_turn_dispatch() {
         0,
         "dropped foreground caller must not dispatch turn one"
     );
+}
+
+#[tokio::test]
+async fn a_failed_mcp_call_is_logged_without_the_tools_text() {
+    use crate::observability::logging::test_support::every_line;
+
+    let logs = every_line();
+    let (mcp_url, mcp_server) = spawn_mcp_server(json!({
+        "content": [{"type": "text", "text": "no record of my private argument"}],
+        "isError": true,
+    }))
+    .await;
+    let orchestrator = mcp_orchestrator_at(mcp_url).await;
+    let session = McpToolSession::new(&orchestrator, vec![test_mcp_binding()], "test");
+    let request: ResponsesRequest =
+        serde_json::from_value(json!({"model": "m", "input": "hi"})).expect("a request");
+    let site = CallSite {
+        session: &session,
+        format_registry: &FormatRegistry::new(),
+        request: &request,
+    };
+    let mut emitter = ResponseStreamEventEmitter::new("resp_1".to_string(), "m".to_string(), 0);
+    let (tx, mut rx) = mpsc::channel(64);
+
+    for name in ["echo", "absent", "refuse"] {
+        stream_mcp_call(
+            &site,
+            &mut ToolLoopState::default(),
+            &mut emitter,
+            &tx,
+            ExtractedToolCall {
+                call_id: format!("call_{name}"),
+                name: name.to_string(),
+                arguments: "{}".to_string(),
+            },
+        )
+        .await
+        .expect("the call's events are sent");
+    }
+    drop(tx);
+    mcp_server.abort();
+
+    let events = drained_events(&mut rx).await;
+    let failed = events
+        .iter()
+        .find(|event| event["type"] == "response.mcp_call.failed")
+        .expect("the failed call's event");
+    assert!(failed.to_string().contains("my private argument"));
+    for (tool, kind) in [
+        ("echo", "error_kind=\"tool_error\""),
+        ("absent", "error_kind=\"tool_not_found\""),
+        ("refuse", "error_kind=\"call_failed\""),
+    ] {
+        let parts = [" WARN ", "resp_1", tool, "error_bytes=", kind];
+        logs.assert(|lines| {
+            lines
+                .iter()
+                .any(|line| parts.iter().all(|part| line.contains(part)))
+                .then_some(())
+                .ok_or_else(|| format!("no line holds {parts:?}: {lines:?}"))
+        });
+    }
+    logs.assert_only_debug_quotes("my private argument");
+    logs.assert_only_debug_quotes("my private reason");
 }

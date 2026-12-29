@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use openai_protocol::responses::ResponseInput;
 use smg_data_connector::ResponseStorage;
+use tracing::{info_span, instrument::Instrumented};
 
 use super::*;
 
@@ -231,6 +232,7 @@ async fn the_routed_worker_header_names_the_worker_masked() {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
 
     let response = handle_simple_streaming_passthrough(
@@ -285,6 +287,41 @@ async fn an_unread_refusal_is_answered_without_the_workers_address() {
     );
 }
 
+fn under_a_request<F: Future>(call: F) -> Instrumented<F> {
+    call.instrument(info_span!("http_request", request_id = "req-1"))
+}
+
+/// The task's own line, as `traced_test` keeps its span entered for spawned tasks too.
+fn one_line_of_the_request_says(lines: &[&str], message: &str) -> Result<(), String> {
+    let of_request = |line: &&&str| line.contains("req-1") && line.contains(message);
+    match lines.iter().filter(of_request).count() {
+        1 => Ok(()),
+        found => Err(format!("{found} lines of req-1 say {message:?}: {lines:?}")),
+    }
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_streamed_error_is_logged_under_its_request_without_the_providers_text() {
+    use crate::test_support::{answering, text_of};
+
+    let event = "event: response.error\ndata: {\"type\":\"response.error\",\"error\":{\"type\":\"server_error\",\"code\":\"overloaded\",\"message\":\"about my private prompt\"}}\n\n";
+    let addr = answering(200, event, false).await;
+
+    let answer = under_a_request(streamed_answer_from(&format!("http://{addr}"))).await;
+    let text = text_of(answer).await;
+
+    assert!(text.contains("my private prompt"), "{text}");
+    logs_assert(|lines| one_line_of_the_request_says(lines, "error_code=\"overloaded\""));
+    logs_assert(|lines| {
+        let quoting = |line: &&&str| line.contains("my private prompt") && !line.contains("DEBUG");
+        match lines.iter().find(quoting) {
+            Some(line) => Err(format!("above DEBUG: {line}")),
+            None => Ok(()),
+        }
+    });
+}
+
 async fn streamed_answer_from(worker_url: &str) -> Response {
     use std::sync::Arc;
 
@@ -315,6 +352,7 @@ async fn streamed_answer_from(worker_url: &str) -> Response {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
 
     handle_simple_streaming_passthrough(&http_client(), &StubWorker::at(worker_url), None, req)
@@ -384,6 +422,7 @@ async fn the_streamed_answer_keeps_every_value_of_a_repeated_upstream_header() {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
 
     let response = handle_simple_streaming_passthrough(
@@ -403,6 +442,47 @@ async fn the_streamed_answer_keeps_every_value_of_a_repeated_upstream_header() {
         .map(|value| value.to_str().expect("an ascii cookie"))
         .collect();
     assert_eq!(cookies, ["a=1", "b=2"]);
+}
+
+#[tokio::test]
+async fn a_client_reads_a_rewritten_answer_whole_where_the_provider_declared_its_length() {
+    use axum::{routing::any, Router};
+
+    use crate::test_support::{answering, http_client};
+
+    const EVENT: &str = "event: response.completed\n\
+        data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n";
+    let provider = answering(200, EVENT, false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a listener");
+    let gateway = listener.local_addr().expect("an address");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test gateway serving one relayed answer; aborted at the test's end"
+    )]
+    let serving = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move || async move {
+            streamed_answer_from(&format!("http://{provider}")).await
+        }));
+        axum::serve(listener, app).await.expect("the relay serves");
+    });
+
+    let answer = http_client()
+        .get(format!("http://{gateway}"))
+        .send()
+        .await
+        .expect("an answer");
+    let declared = answer.headers().get("content-length").cloned();
+    let body = answer.text().await.expect("a whole body");
+    serving.abort();
+
+    assert_eq!(
+        body,
+        "event: response.completed\n\
+         data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"store\":true}}\n\n"
+    );
+    assert_eq!(declared, None);
 }
 
 fn chunks(blocks: &[&str]) -> impl Stream<Item = reqwest::Result<Bytes>> + Unpin {
@@ -801,6 +881,7 @@ async fn a_turn_of_two_calls_costs_one_upstream_round_trip() {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
     let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
     let response = handle_streaming_with_tool_interception(
@@ -1296,6 +1377,7 @@ async fn a_limited_turn_stored_in(
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
     let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
     let response = handle_streaming_with_tool_interception(
@@ -1390,12 +1472,15 @@ async fn an_upstream_terminal_behind_a_call_that_ran_ends_the_turn_not_the_reque
 }
 
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn a_stream_that_ends_without_its_terminal_behind_a_call_that_ran_ends_the_turn() {
     use crate::test_support::http_client;
 
-    let (requests, text) = a_turn_cut_behind_its_first_call(Cut::End, http_client()).await;
+    let cut = a_turn_cut_behind_its_first_call(Cut::End, http_client());
+    let (requests, text) = under_a_request(cut).await;
     assert_served_from_the_first_call(&requests, &text);
     assert_the_half_open_call_is_closed(&text);
+    logs_assert(|lines| one_line_of_the_request_says(lines, "ended without its terminal event"));
 }
 
 #[tokio::test]
@@ -2288,6 +2373,7 @@ async fn a_tool_interception_stream_ends_with_the_terminal_and_the_sentinel() {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
     let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
     let response = handle_streaming_with_tool_interception(
@@ -2391,6 +2477,7 @@ async fn a_streaming_mcp_request_hands_its_payload_to_the_loop_without_a_copy() 
                 request_context: None,
                 tenant: None,
             },
+            usage: None,
         };
 
         let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client.clone());
@@ -2524,6 +2611,7 @@ async fn a_large_final_response_is_streamed_and_stored_with_the_same_items() {
             request_context: None,
             tenant: None,
         },
+        usage: None,
     };
 
     let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);

@@ -5,7 +5,7 @@ use smg_grpc_client::vllm_proto as vllm;
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
 use super::{
-    tests::{prepared_ctx, regular_stage, retained_plan},
+    tests::{prepared_ctx, retained_plan, stage_without_engine},
     *,
 };
 use crate::{
@@ -43,7 +43,10 @@ fn workers_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
             .build();
         registry.register(Arc::new(worker)).unwrap();
     }
-    (regular_stage(Arc::clone(&registry)), registry)
+    (
+        stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::Regular),
+        registry,
+    )
 }
 
 /// Only the leased spec requires events for each request it decides.

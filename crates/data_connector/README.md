@@ -118,8 +118,9 @@ gateway samples them into `smg_history_memory_records{kind}`); the other
 backends answer `None`.
 
 The gateway's Messages route keeps its message threads in a store of this
-kind under every backend: at most `max_responses` turns, each kept for
-`retention_secs`.
+kind under every backend but `none`: at most `max_responses` turns, each kept
+for `retention_secs`. Under `none` a thread's `create` is answered and not
+kept, and a `continue` gets 404 `thread_not_found`.
 
 ### `PostgresConfig`
 

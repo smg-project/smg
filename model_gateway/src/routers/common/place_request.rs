@@ -31,10 +31,10 @@ use super::{
 };
 use crate::{
     config::RouterConfig,
-    middleware::{auth::AuthConfig, request_id, scheduler::policy::ServingTenants},
+    middleware::{auth::AuthConfig, request_id},
     policies::PolicyRegistry,
     routers::grpc::multimodal,
-    tenant::RouteRequestMeta,
+    tenant::{RouteRequestMeta, ServingTenants},
 };
 
 #[derive(Default)]
@@ -90,10 +90,9 @@ impl Callers {
             .as_ref()
             .map(|keys| self.tenants.served_by(keys));
         let tenants = in_force.as_ref().unwrap_or(&self.tenants);
-        let (unlisted, keys) = tenants.candidates(None);
         let (band, cut) = spec
             .engine()
-            .queues_out_of_reach(unlisted, keys, |key| tenants.band_for(None, key));
+            .queues_out_of_reach(0, tenants.candidates(), |key| tenants.band_for(key));
         let cut: Vec<&str> = cut.collect();
         if cut.is_empty() {
             return;
@@ -387,7 +386,7 @@ mod tests {
             missed: None,
             paid_admission: None,
             paid_admission_kept: None,
-            one_decode_room: false,
+            one_decode_room: Default::default(),
         };
         let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(

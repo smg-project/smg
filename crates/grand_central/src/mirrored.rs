@@ -163,6 +163,7 @@ pub fn affinity_facts() -> &'static [&'static str] {
             admitted_age_ms,
             indexed_growth,
             indexed_blocks,
+            cut,
         }
     )
 }
