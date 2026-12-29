@@ -17,6 +17,7 @@ pub(super) fn calls(
     count: Count<'_>,
 ) -> Grammar {
     let ends = Ends {
+        key_open: tags.key_open,
         value_close: tags.value_close,
         call_exits: &markers.call_exits,
     };
@@ -76,13 +77,14 @@ pub(super) fn compact_calls(
 /// What ends a value: its closing tag, and the table's terminals out of the arguments state, which
 /// the engine takes wherever they stand inside a call.
 struct Ends<'a> {
+    key_open: &'a str,
     value_close: &'a str,
     call_exits: &'a [&'a str],
 }
 
 impl Ends<'_> {
     fn text(&self) -> Grammar {
-        let mut excludes = vec![self.value_close.to_string()];
+        let mut excludes = vec![self.value_close.to_string(), self.key_open.to_string()];
         excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
         Grammar::AnyText { excludes }
     }
@@ -158,7 +160,7 @@ mod tests {
             .payload();
         let text = value!({
             "type": "any_text",
-            "excludes": ["</arg_value>", "</tool_call>", "<tool_call>"],
+            "excludes": ["</arg_value>", "<arg_key>", "</tool_call>", "<tool_call>"],
         });
         let days =
             value!({"type": "json_schema", "json_schema": {"type": "integer", "minimum": 1}});
@@ -504,6 +506,7 @@ mod tests {
             city[3],
             value!({"type": "any_text", "excludes": [
                 "</arg_value:opensource>",
+                "<arg_key:opensource>",
                 "</tool_call:opensource>",
             ]})
         );

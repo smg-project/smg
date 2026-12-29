@@ -2343,7 +2343,9 @@ mod tests {
                             {"type": "const_string", "value": "true\">"},
                             {"type": "any_text", "excludes": [
                                 "</｜DSML｜ parameter>",
+                                "<｜DSML｜ parameter name=\"",
                                 "</｜DSML｜ invoke>",
+                                "<｜DSML｜ invoke name=\"",
                                 "</｜DSML｜ calls>",
                             ]},
                         ]},
@@ -2402,7 +2404,9 @@ mod tests {
                             {"type": "const_string", "value": "true\">"},
                             {"type": "any_text", "excludes": [
                                 "</｜DSML｜parameter>",
+                                "<｜DSML｜parameter name=\"",
                                 "</｜DSML｜invoke>",
+                                "<｜DSML｜invoke name=\"",
                                 "</｜DSML｜tool_calls>",
                             ]},
                         ]},

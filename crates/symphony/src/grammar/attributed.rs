@@ -29,6 +29,7 @@ pub(super) fn calls(
         return string_attribute_calls(markers, tags, tools, count, in_thought);
     }
     let ends = Ends {
+        parameter_open: tags.parameter_open,
         parameter_close: tags.parameter_close,
         call_exits: &markers.call_exits,
     };
@@ -112,7 +113,9 @@ fn string_attribute_calls(
     let text = || Grammar::AnyText {
         excludes: vec![
             tags.parameter_close.to_string(),
+            tags.parameter_open.to_string(),
             markers.call_close.to_string(),
+            markers.call_open.to_string(),
             block.close.to_string(),
         ],
     };
@@ -134,6 +137,7 @@ fn string_attribute_calls(
         )))
     };
     let ends = Ends {
+        parameter_open: tags.parameter_open,
         parameter_close: tags.parameter_close,
         call_exits: &markers.call_exits,
     };
@@ -245,13 +249,17 @@ fn one_of(mut ways: Vec<Grammar>) -> Option<Grammar> {
 /// What ends a value: its own closing tag, and the terminals the table has a row for out of the
 /// arguments state, which the engine takes wherever they stand inside a call.
 struct Ends<'a> {
+    parameter_open: &'a str,
     parameter_close: &'a str,
     call_exits: &'a [&'a str],
 }
 
 impl Ends<'_> {
     fn text(&self) -> Grammar {
-        let mut excludes = vec![self.parameter_close.to_string()];
+        let mut excludes = vec![
+            self.parameter_close.to_string(),
+            self.parameter_open.to_string(),
+        ];
         excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
         Grammar::AnyText { excludes }
     }
@@ -401,6 +409,7 @@ mod tests {
                 "type": "any_text",
                 "excludes": [
                     close,
+                    format!("<{dsml}parameter name=\""),
                     format!("</{dsml}invoke>"),
                     format!("<{dsml}invoke name=\""),
                     format!("</{dsml}{block}>"),
@@ -451,6 +460,7 @@ mod tests {
             "anyOf": [{"format": "date"}, {"format": "date-time"}]});
         let text = value!({"type": "any_text", "excludes": [
             "</｜DSML｜ parameter>",
+            "<｜DSML｜ parameter name=\"",
             "</｜DSML｜ invoke>",
             "<｜DSML｜ invoke name=\"",
             "</｜DSML｜ calls>",
@@ -525,7 +535,7 @@ mod tests {
             .payload();
         let text = value!({
             "type": "any_text",
-            "excludes": ["</parameter>", "</invoke>", "<invoke name=\"", "</minimax:tool_call>"],
+            "excludes": ["</parameter>", "<parameter name=\"", "</invoke>", "<invoke name=\"", "</minimax:tool_call>"],
         });
         let days =
             value!({"type": "json_schema", "json_schema": {"type": "integer", "minimum": 1}});
@@ -596,7 +606,7 @@ mod tests {
             .payload();
         let text = value!({
             "type": "any_text",
-            "excludes": ["</param>", "</function>"],
+            "excludes": ["</param>", "<param name=\"", "</function>"],
         });
         let newline =
             value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
@@ -643,7 +653,7 @@ mod tests {
             .payload();
         let text = value!({
             "type": "any_text",
-            "excludes": ["</parameter>", "</invoke>", "</dots_function_call>"],
+            "excludes": ["</parameter>", "<parameter name=\"", "</invoke>", "</dots_function_call>"],
         });
         assert_eq!(
             payload,

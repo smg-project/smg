@@ -1207,7 +1207,11 @@ fn ends(grammar: &Grammar, text: &str, at: usize) -> Vec<usize> {
             .collect(),
         Grammar::AnyText { excludes } => free(text, at, excludes),
         Grammar::JsonSchema { schema, .. } => json_ends(schema, text, at),
-        Grammar::Regex(_) | Grammar::Ebnf(_) => Vec::new(),
+        Grammar::Regex(pattern) => regex::Regex::new(&format!(r"\A(?:{pattern})"))
+            .ok()
+            .and_then(|re| re.find(&text[at..]))
+            .map_or_else(Vec::new, |m| vec![at + m.end()]),
+        Grammar::Ebnf(_) => Vec::new(),
         Grammar::Sequence(parts) => parts.iter().fold(vec![at], |starts, part| {
             starts
                 .iter()
@@ -1806,7 +1810,7 @@ fn a_tagged_value_stops_before_the_next_parameters_opening_word() {
     const MISSPELLED_SIGN: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon\n<parameter>days>\n3\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
     const SPLIT_OPENER: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon <parameters>\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
     const LESS_THAN: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon < Paris\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
-    let tools = [Tool {
+    let mut tools = [Tool {
         tool_type: "function".to_string(),
         function: Function {
             name: "forecast".to_string(),
@@ -1820,7 +1824,8 @@ fn a_tagged_value_stops_before_the_next_parameters_opening_word() {
             extra: Default::default(),
         },
     }];
-    let format = symphony::formats::Table::Qwen3Tagged.format();
+    use symphony::formats::Table;
+    let format = Table::Qwen3Tagged.format();
     for start in [
         GrammarStart::Unknown,
         GrammarStart::Either,
@@ -1873,6 +1878,22 @@ fn a_tagged_value_stops_before_the_next_parameters_opening_word() {
             }
         }
     }
+    tools[0].function.parameters.as_mut().expect("p")["required"] = json!(["location"]);
+    let mut stop = |t: Table, strict: bool, o: &str, n: &str, e: &str| {
+        tools[0].function.strict = strict.then_some(true);
+        let g = t.format().grammar(&tools, true, false).expect("a tag");
+        assert!(accepts(&g, &format!("{o}1{e}")) && !accepts(&g, &format!("{o}1{n}2{e}")));
+    };
+    let (d0, d1) = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"forecast\">\n<｜DSML｜ parameter name=\"location\" string=\"true\">", "\n<｜DSML｜ parameter name=\"days\" string=\"false\">");
+    let d2 = "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    stop(Table::DeepSeekV4_1, false, d0, d1, d2);
+    stop(Table::DeepSeekV4_1, true, d0, d1, d2);
+    let c0 = "<function name=\"forecast\"><param name=\"location\">";
+    let (c1, c2) = ("<param name=\"days\">", "</param></function>");
+    stop(Table::MiniCpm5, true, c0, c1, c2);
+    let k0 = "<tool_call>forecast\n<arg_key>location</arg_key>\n<arg_value>";
+    let k1 = "\n<arg_key>days</arg_key>\n<arg_value>";
+    stop(Table::Glm4, true, k0, k1, "</arg_value>\n</tool_call>");
 }
 
 #[test]
