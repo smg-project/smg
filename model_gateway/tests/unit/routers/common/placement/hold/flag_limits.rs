@@ -143,8 +143,6 @@ async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
         let engine = engine_under(&registry, &flags_spec(true));
         policies.set_engine(engine);
         engine.set_loads(monitor.subscribe());
-        // The engine's task takes the channel at its first run.
-        tokio::task::yield_now().await;
         let ask_http = || {
             select_single(
                 &registry,
@@ -156,6 +154,11 @@ async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
                 bulk,
             )
         };
+        until(
+            "both workers stand on the monitor's starting records",
+            || ask_http().is_ok() && usage(engine) == [(2, 0.0, 16.0), (2, 0.0, 1600.0)],
+        )
+        .await;
         let mut served: Vec<_> = (0..4)
             .map(|_| ask_http().expect("a placement").worker().url().to_owned())
             .collect();
