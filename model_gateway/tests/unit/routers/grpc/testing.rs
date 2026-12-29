@@ -21,7 +21,7 @@ use crate::{
     config::{PolicyConfig, RouterConfig, RouterConfigBuilder, RoutingMode},
     policies::PolicyRegistry,
     routers::{
-        common::snapshot::WorkerRegistry,
+        common::{placement::hold::placing_by, snapshot::WorkerRegistry},
         grpc::{
             backend_client::BasicWorkerBuilder,
             context::WorkerSelection,
@@ -79,7 +79,17 @@ pub(crate) fn grpc_ctx_from(
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
 ) -> Arc<AppContext> {
+    let policies = |workers: &WorkerRegistry| placing_by(config, workers);
+    grpc_ctx_placed_by(policies, config, mcp_orchestrator)
+}
+
+pub(crate) fn grpc_ctx_placed_by(
+    policies: impl FnOnce(&WorkerRegistry) -> PolicyRegistry,
+    config: &RouterConfig,
+    mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
+) -> Arc<AppContext> {
     grpc_ctx_over_stores(
+        policies,
         config,
         mcp_orchestrator,
         Arc::new(MemoryResponseStorage::new()),
@@ -89,19 +99,22 @@ pub(crate) fn grpc_ctx_from(
 }
 
 pub(crate) fn grpc_ctx_over_stores(
+    policies: impl FnOnce(&WorkerRegistry) -> PolicyRegistry,
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
     response_storage: Arc<dyn ResponseStorage>,
     conversation_storage: Arc<dyn ConversationStorage>,
     conversation_item_storage: Arc<dyn ConversationItemStorage>,
 ) -> Arc<AppContext> {
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let policies = policies(&worker_registry);
     Arc::new(
         AppContext::builder()
             .router_config(config.clone())
             .client(http_client())
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-            .worker_registry(Arc::new(WorkerRegistry::new()))
-            .policy_registry(Arc::new(PolicyRegistry::new(config.policy.clone())))
+            .worker_registry(worker_registry)
+            .policy_registry(Arc::new(policies))
             .response_storage(response_storage)
             .conversation_storage(conversation_storage)
             .conversation_item_storage(conversation_item_storage)
