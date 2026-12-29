@@ -121,6 +121,23 @@ fn zeroed(len: usize) -> Result<Vec<u8>, TryReserveError> {
     })
 }
 
+/// Newest idle entries inspected for an exact-length match before falling back to LIFO; covers an
+/// 8-thread decode+wire burst in one class while keeping the lock-held scan O(1).
+const MATCH_SCAN: usize = 16;
+
+fn pop_best(slot: &mut Vec<Vec<u8>>, prefer_len: usize) -> Option<Vec<u8>> {
+    let floor = slot.len().saturating_sub(MATCH_SCAN);
+    for index in (floor..slot.len()).rev() {
+        if slot[index].len() == prefer_len {
+            if index + 1 == slot.len() {
+                return slot.pop();
+            }
+            return Some(slot.remove(index));
+        }
+    }
+    slot.pop()
+}
+
 impl BufferPool {
     pub(crate) const fn new() -> Self {
         Self {
@@ -168,7 +185,7 @@ impl BufferPool {
             return Ok(Vec::new());
         }
         let class = class_capacity(min_len.max(SMALLEST));
-        let mut buf = match self.kept_for(min_len, class) {
+        let mut buf = match self.kept_for(min_len, class, min_len) {
             Some(buf) => buf,
             None => {
                 let mut fresh = Vec::new();
@@ -214,7 +231,7 @@ impl BufferPool {
 
     pub(crate) fn take_zeroed(&self, len: usize) -> Vec<u8> {
         let class = class_capacity(len);
-        let Some(mut buf) = self.kept_for(len, class) else {
+        let Some(mut buf) = self.kept_for(len, class, 0) else {
             let mut buf = vec![0u8; class.unwrap_or(len)];
             buf.truncate(len);
             return buf;
@@ -246,7 +263,7 @@ impl BufferPool {
             };
             return Ok(buf);
         };
-        let mut buf = match self.kept(capacity) {
+        let mut buf = match self.kept(capacity, len) {
             Some(buf) => buf,
             None => fresh(capacity)?,
         };
@@ -258,7 +275,7 @@ impl BufferPool {
 
     pub(crate) fn take_empty(&self, len: usize) -> Result<Vec<u8>, TryReserveError> {
         let class = class_capacity(len);
-        let mut buf = self.kept_for(len, class).unwrap_or_default();
+        let mut buf = self.kept_for(len, class, 0).unwrap_or_default();
         buf.clear();
         if let Err(refused) = buf.try_reserve_exact(class.unwrap_or(len)) {
             if len > LARGEST {
@@ -269,25 +286,25 @@ impl BufferPool {
         Ok(buf)
     }
 
-    fn kept_for(&self, len: usize, class: Option<usize>) -> Option<Vec<u8>> {
+    fn kept_for(&self, len: usize, class: Option<usize>, prefer_len: usize) -> Option<Vec<u8>> {
         match class {
-            Some(capacity) => self.kept(capacity),
+            Some(capacity) => self.kept(capacity, prefer_len),
             None if len > LARGEST => self.take_over(len),
             None => None,
         }
     }
 
-    fn kept(&self, capacity: usize) -> Option<Vec<u8>> {
+    fn kept(&self, capacity: usize, prefer_len: usize) -> Option<Vec<u8>> {
         let index = (capacity / SMALLEST).trailing_zeros() as usize;
         let in_bound = own_count(index).is_none();
         let mut idle = self.idle();
-        let mut kept = idle.classes[index].pop();
+        let mut kept = pop_best(&mut idle.classes[index], prefer_len);
         if kept.is_some() {
             if in_bound {
                 idle.held -= capacity;
             }
         } else {
-            kept = idle.aside[index].pop();
+            kept = pop_best(&mut idle.aside[index], prefer_len);
             if kept.is_some() && in_bound {
                 idle.held -= capacity;
             }
@@ -1100,5 +1117,232 @@ mod tests {
             shorter[min_len..].iter().all(|&b| b == SENTINEL),
             "bytes in min_len..len must also hold SENTINEL in debug"
         );
+    }
+
+    #[test]
+    fn shorter_take_preserves_longer_warm_buffer_in_the_same_class() {
+        static MATCH_POOL: BufferPool = BufferPool::new();
+        let short_len = 1024 * 768 * 3;
+        let long_len = 2520 * 768 * 2;
+        let cap = class_capacity(short_len).unwrap();
+        assert_eq!(Some(cap), class_capacity(long_len));
+
+        with_pool(&MATCH_POOL, || {
+            let _ = MATCH_POOL.trim_if_quiet() + MATCH_POOL.trim_if_quiet();
+
+            let short = take_kept(short_len);
+            let mut long = try_take(long_len).unwrap();
+            long[short_len..].fill(0x5A);
+            let (short_ptr, long_ptr) = (short.as_ptr(), long.as_ptr());
+            recycle(short);
+            recycle(long);
+            assert_eq!(MATCH_POOL.held(), 2 * cap);
+
+            let decode = take_kept(short_len);
+            assert_eq!(
+                (decode.as_ptr(), decode.len(), decode.capacity()),
+                (short_ptr, short_len, cap),
+                "exact-length match preferred over newer non-matching top buffer"
+            );
+            assert_eq!(
+                MATCH_POOL.held(),
+                cap,
+                "mid-list remove decrements held by one class capacity"
+            );
+            let wire = try_take(long_len).unwrap();
+            assert_eq!(
+                (wire.as_ptr(), wire.len(), wire.capacity()),
+                (long_ptr, long_len, cap)
+            );
+            assert_eq!(MATCH_POOL.held(), 0);
+            if !cfg!(debug_assertions) {
+                assert!(wire[short_len..].iter().all(|&b| b == 0x5A));
+            }
+
+            recycle(decode);
+            recycle(wire);
+            assert_eq!(MATCH_POOL.trim_if_quiet(), 0);
+            assert_eq!(MATCH_POOL.held(), 2 * cap);
+            let aside_short = take_kept(short_len);
+            assert_eq!(
+                (
+                    aside_short.as_ptr(),
+                    aside_short.len(),
+                    aside_short.capacity()
+                ),
+                (short_ptr, short_len, cap),
+                "aside list still prefers exact-length match after one quiet trim"
+            );
+            assert_eq!(MATCH_POOL.held(), cap);
+            let aside_long = try_take(long_len).unwrap();
+            assert_eq!(
+                (aside_long.as_ptr(), aside_long.len(), aside_long.capacity()),
+                (long_ptr, long_len, cap)
+            );
+            assert_eq!(MATCH_POOL.held(), 0);
+
+            let short2 = take_kept(short_len);
+            let short2_ptr = short2.as_ptr();
+            recycle(aside_short);
+            recycle(short2);
+            recycle(aside_long);
+            let newest_short = take_kept(short_len);
+            assert_eq!(
+                newest_short.as_ptr(),
+                short2_ptr,
+                "ties pick the newest matching buffer"
+            );
+            let older_short = take_kept(short_len);
+            assert_eq!(older_short.as_ptr(), short_ptr);
+            let kept_wire = try_take(long_len).unwrap();
+            assert_eq!(kept_wire.as_ptr(), long_ptr);
+
+            recycle(older_short);
+            recycle(kept_wire);
+            let unmatched_len = short_len + 4096;
+            let lifo = try_take(unmatched_len).unwrap();
+            assert_eq!(
+                (lifo.as_ptr(), lifo.len(), lifo.capacity()),
+                (long_ptr, unmatched_len, cap),
+                "no match falls back to LIFO top with exact len and capacity"
+            );
+            recycle(lifo);
+            recycle(newest_short);
+            let _ = MATCH_POOL.trim_if_quiet() + MATCH_POOL.trim_if_quiet();
+
+            let target_len = SMALLEST - 17;
+            let filler_len = SMALLEST - 3;
+            let target = take_kept(target_len);
+            let target_ptr = target.as_ptr();
+            let fillers: Vec<_> = (0..MATCH_SCAN).map(|_| take_kept(filler_len)).collect();
+            let top_ptr = fillers.last().unwrap().as_ptr();
+            recycle(target);
+            let mut fillers_iter = fillers.into_iter();
+            for _ in 0..MATCH_SCAN - 1 {
+                recycle(fillers_iter.next().unwrap());
+            }
+            let at_bound = take_kept(target_len);
+            assert_eq!(
+                (at_bound.as_ptr(), at_bound.len()),
+                (target_ptr, target_len),
+                "match at depth MATCH_SCAN is found"
+            );
+            let extra = fillers_iter.next().unwrap();
+            let mut under = Vec::with_capacity(MATCH_SCAN);
+            for _ in 0..MATCH_SCAN - 1 {
+                under.push(take_kept(filler_len));
+            }
+            under.push(extra);
+            recycle(at_bound);
+            for b in under {
+                recycle(b);
+            }
+            let past_bound = take_kept(target_len);
+            assert_eq!(
+                (past_bound.as_ptr(), past_bound.len(), past_bound.capacity()),
+                (top_ptr, target_len, SMALLEST),
+                "depth MATCH_SCAN + 1 falls back to LIFO top"
+            );
+            recycle(past_bound);
+            let _ = MATCH_POOL.trim_if_quiet() + MATCH_POOL.trim_if_quiet();
+        });
+    }
+
+    #[test]
+    fn poisoned_pool_keeps_wire_and_decode_buffers_paired_and_exact_len() {
+        use crate::{
+            encoder_inputs::{EncoderDtype, EncoderInput},
+            vision::{
+                execution::on_caller,
+                preprocessor_config::PreProcessorConfig,
+                processors::{Gemma4Processor, LlavaNextProcessor, Phi3VisionProcessor},
+                VisionPreProcessor,
+            },
+        };
+
+        let (w, h) = (1024u32, 768u32);
+        let decode_len = (w as usize) * (h as usize) * 3;
+        let pixels: Vec<u8> = (0..decode_len)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let image = DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, pixels).unwrap());
+
+        let gemma4 = Gemma4Processor::default();
+        let llava_next = LlavaNextProcessor::default();
+        let phi3_v = Phi3VisionProcessor::from_preprocessor_config(&PreProcessorConfig {
+            num_crops: Some(4),
+            ..Default::default()
+        });
+        let processors: [&dyn VisionPreProcessor; 3] = [&gemma4, &llava_next, &phi3_v];
+        static CLEAN: BufferPool = BufferPool::new();
+        static POISONED: BufferPool = BufferPool::new();
+
+        for processor in processors {
+            let (clean_bytes, clean_cap, clean_internal) = on_caller(|| {
+                with_pool(&CLEAN, || {
+                    let _ = CLEAN.trim_if_quiet() + CLEAN.trim_if_quiet();
+                    let out = processor
+                        .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+                        .unwrap()
+                        .unwrap();
+                    let internal = CLEAN.held();
+                    let _ = CLEAN.trim_if_quiet() + CLEAN.trim_if_quiet();
+                    match out.encoder_input {
+                        EncoderInput::Wire { bytes, .. } => {
+                            let cap = bytes.capacity();
+                            (bytes, cap, internal)
+                        }
+                        other => panic!("expected Wire, got {other:?}"),
+                    }
+                })
+            });
+            let wire_len = clean_bytes.len();
+            assert_eq!(class_capacity(decode_len), class_capacity(wire_len));
+
+            on_caller(|| {
+                with_pool(&POISONED, || {
+                    let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+                    let mut d = take_kept(decode_len);
+                    d.fill(SENTINEL);
+                    let mut wbuf = try_take(wire_len).unwrap();
+                    wbuf.fill(SENTINEL);
+                    let (d_ptr, w_ptr) = (d.as_ptr(), wbuf.as_ptr());
+                    recycle(d);
+                    recycle(wbuf);
+                    let held_before = POISONED.held();
+                    assert_eq!(held_before, 2 * clean_cap);
+
+                    for round in 0..2 {
+                        let mut dec = take_kept(decode_len);
+                        assert_eq!((dec.as_ptr(), dec.len()), (d_ptr, decode_len));
+                        let out = processor
+                            .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+                            .unwrap()
+                            .unwrap();
+                        let mut bytes = match out.encoder_input {
+                            EncoderInput::Wire { bytes, .. } => bytes,
+                            other => panic!("expected Wire, got {other:?}"),
+                        };
+                        assert_eq!(bytes.as_ptr(), w_ptr);
+                        assert_eq!((bytes.len(), bytes.capacity()), (wire_len, clean_cap));
+                        assert_eq!(
+                            bytes, clean_bytes,
+                            "poisoned buffer must be overwritten on round {round}"
+                        );
+                        dec.fill(0x5A);
+                        bytes.fill(0x5A);
+                        recycle(dec);
+                        recycle(bytes);
+                        assert_eq!(
+                            POISONED.held(),
+                            held_before + clean_internal,
+                            "exact pool held bytes after round {round}"
+                        );
+                    }
+                    let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+                    assert_eq!(POISONED.held(), 0);
+                });
+            });
+        }
     }
 }
