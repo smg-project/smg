@@ -410,8 +410,11 @@ a scripted `abort`) always carry `finished_requests`, matching vLLM's
 `_send_finish_outputs_to_client`. A realistic ZMQ rank honors
 `POST /admin/fault/zmq:<index>/fail` for unscripted requests (see [Fault
 hooks](#fault-hooks)): `stall_ms` holds the request without blocking other
-requests and is cancelled silently by a frontend `Abort` or `engine-dead`, with
-no counter moved; on regular and decode ranks, a status without `after_tokens`
+requests and is cancelled silently by a frontend `Abort` or `engine-dead`,
+moving neither `failed_total` nor `cut_total` (`stalled_total` counts when the
+fault is taken; `failed_total` and `cut_total` move only when the rank's output
+writer pushes the terminal batch, including under `--zmq-step-ms`); on regular
+and decode ranks, a status without `after_tokens`
 skips the engine and sends one empty `Error` batch carrying `finished_requests`,
 while `after_tokens=K` and `finish=error` lower the request's engine token limit
 to `K + 1` when it asks for more, so the engine runs it for `K + 1` tokens and
@@ -1168,14 +1171,16 @@ is set) is a pre-engine refusal on both `--prefill-engine false` and
 wins over a status and follows `include_finished_set` on both modes (and on
 `--prefill-engine true` runs the prompt on the engine first, keeping scheduling
 events and `scheduler_stats`, omitting `prefill_stats`, and leaving an internal
-`Engine::abort` as `Abort` without counting `cut_total`). ZMQ fault counters
-move only when the terminal is sent, so a frontend `Abort` or `engine-dead`
-during `stall_ms` or `--zmq-add-delay-ms` cancels silently with no output and
-no count. The engine itself never runs the prompt: nothing is admitted and no
+`Engine::abort` as `Abort` without counting `cut_total`). On ZMQ, `failed_total`
+and `cut_total` move only when the rank's output writer pushes the terminal
+batch, so a frontend `Abort` or `engine-dead` during `stall_ms`,
+`--zmq-add-delay-ms`, or before a queued `--zmq-step-ms` step cancels silently
+with no output and neither count (`stalled_total` counts when the fault is
+taken). The engine itself never runs the prompt: nothing is admitted and no
 record is left. A gRPC worker or ZMQ rank under `--prefill-engine true` is the
 exception: its engine admits and records the prompt and prefills it in its
-passes (after a pre-engine refusal or stall, and on gRPC after `admit`), so
-`pause` holds the prompt side's completion until `resume`.
+passes (once the prompt passes the pre-engine checks and any stall, and on gRPC
+after `admit`), so `pause` holds the prompt side's completion until `resume`.
 
 ## Long prompts
 
