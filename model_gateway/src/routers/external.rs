@@ -27,7 +27,7 @@ use super::{
         worker_selection::WorkerSelector,
     },
     grpc::utils::{error_reason_for_response, error_type_for_response, route_to_endpoint},
-    http::tenant_rate_limit::{self, TenantCharge},
+    http::{tenant_rate_limit, token_estimate::TenantCharge},
     inference_pool::{pool_unavailable, scope_of_extensions, scope_of_meta},
     RouterTrait,
 };

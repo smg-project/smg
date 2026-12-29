@@ -11,7 +11,7 @@ use serde::{
     Deserialize, Deserializer,
 };
 
-use super::tenant_rate_limit::usage_from_body;
+use super::token_estimate::usage_from_body;
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::common::{place_request::Callers, placement::RequestEnd},
