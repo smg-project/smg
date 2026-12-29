@@ -1502,28 +1502,35 @@ impl Controllers {
         self.deposed().await.map(|_| woken)
     }
 
-    /// The old leader answers within one renew period and again after it, never as the leader.
+    /// The old leader answers within one renew period, and a call made after it, never as the leader.
     pub async fn stays_deposed(&mut self) -> Result<(), String> {
         let period = self.election.renew_period;
         let until = Instant::now() + period;
-        if self.deposed().await? > until {
+        let (mut sent, returned) = self.deposed().await?;
+        if returned > until {
             return Err(format!("the old leader answered no call in {period:?}"));
         }
-        while self.deposed().await? <= until {
+        while sent <= until {
             time::sleep(PACE).await;
+            (sent, _) = self.deposed().await?;
         }
         self.record.check()
     }
 
-    async fn deposed(&mut self) -> Result<Instant, String> {
+    async fn deposed(&mut self) -> Result<(Instant, Instant), String> {
         let old = &mut self.processes.replicas[..1];
         let asked = Instant::now();
         while asked.elapsed() < ROOM {
             if let [answer] = &self.record.sample(old).await[..] {
-                if answer.info.is_leader || answer.info.controller_id == answer.replica {
+                if answer.info.is_leader {
                     return Err(format!("the old leader still leads: {answer:?}"));
                 }
-                return Ok(answer.returned);
+                if answer.info.controller_id == answer.replica {
+                    return Err(format!(
+                        "the old leader names itself the leader: {answer:?}"
+                    ));
+                }
+                return Ok((answer.sent, answer.returned));
             }
             time::sleep(PACE).await;
         }
