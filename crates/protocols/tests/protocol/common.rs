@@ -1677,7 +1677,7 @@ fn agents_chat_request() -> Value {
 #[test]
 fn text_with_sampling_and_tools_that_the_client_runs_is_harmless() {
     let sampling = json!({ "temperature": 0.5, "top_p": 0.9, "seed": 7, "stop": ["a", "b"], "n": 1,
-        "frequency_penalty": 0.1, "logit_bias": { "17": 1.0 }, "max_tokens": 8 });
+        "frequency_penalty": 0.1, "max_tokens": 8 });
     assert_second_sends(
         SecondSend::Harmless,
         [
@@ -1696,7 +1696,7 @@ fn text_with_sampling_and_tools_that_the_client_runs_is_harmless() {
             ),
             (
                 "messages",
-                json!({ "output_format": { "type": "json_schema", "schema": {} } }),
+                json!({ "output_config": { "format": { "type": "json_schema", "schema": {} } } }),
             ),
             ("chat", sampling.clone()),
             (
@@ -1714,7 +1714,7 @@ fn text_with_sampling_and_tools_that_the_client_runs_is_harmless() {
             ),
             (
                 "completion",
-                json!({ "prompt": [[1, 2], [3]], "regex": "a+" }),
+                json!({ "prompt": [[1, 2], [3]], "background": false }),
             ),
             ("generate", json!({})),
             (
@@ -1736,97 +1736,224 @@ fn text_with_sampling_and_tools_that_the_client_runs_is_harmless() {
     }
 }
 
-/// Writes a field into one object after the other of a request that is plain without it.
-#[test]
-fn a_field_that_no_list_names_is_unjudged_wherever_it_is_sent() {
-    fn objects(value: &Value, at: &str, found: &mut Vec<String>) {
-        // Anything may stand in what a tool takes, and in a schema.
-        if ["/input", "/input_schema", "/parameters", "/schema"]
-            .iter()
-            .any(|free| at.ends_with(free))
-        {
-            return;
-        }
-        match value {
-            Value::Object(fields) => {
-                found.push(at.to_owned());
-                fields
-                    .iter()
-                    .for_each(|(name, value)| objects(value, &format!("{at}/{name}"), found));
-            }
-            Value::Array(items) => {
-                items
-                    .iter()
-                    .enumerate()
-                    .for_each(|(i, item)| objects(item, &format!("{at}/{i}"), found));
-            }
-            _ => {}
+/// All that both agents send, as fields that a completions request passes on unread. So each
+/// object of it is judged as it was written, with no type that reads it first.
+#[expect(clippy::unwrap_used, reason = "test helper")]
+fn passed_on_request() -> Value {
+    let mut body = text_request("completion", &agents_chat_request());
+    let fields = body.as_object_mut().unwrap();
+    for (name, mut value) in agents_messages_request().as_object().unwrap().clone() {
+        match (fields.get_mut(&name), value.as_array_mut()) {
+            (Some(Value::Array(own)), Some(more)) => own.append(more),
+            (Some(_), _) => {}
+            (None, _) => drop(fields.insert(name, value)),
         }
     }
+    let format = json!({ "type": "json_schema", "schema": { "type": "object" } });
+    fields.insert(
+        "output_config".to_owned(),
+        json!({ "effort": "high", "format": format }),
+    );
+    fields.insert("sampling_params".to_owned(), json!({ "temperature": 0 }));
+    body
+}
 
+/// The path of each object of `value` but for those in which anything may stand.
+fn objects(value: &Value, at: &str, found: &mut Vec<String>) {
+    let free = ["/input", "/input_schema", "/parameters", "/schema"];
+    match value {
+        _ if free.iter().any(|free| at.ends_with(free)) => {}
+        Value::Object(fields) => {
+            found.push(at.to_owned());
+            for (name, value) in fields {
+                objects(value, &format!("{at}/{name}"), found);
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                objects(item, &format!("{at}/{i}"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Writes a field into one object after the other of a request that is plain without it: one of
+/// no list, and those in which anything may stand elsewhere.
+#[test]
+fn a_field_that_its_place_does_not_list_is_unjudged_wherever_it_is_sent() {
     let generate = json!({ "sampling_params": { "temperature": 0 } });
-    let usage = json!({ "stream": true, "stream_options": { "include_usage": true } });
-    for (kind, body, sent_in) in [
-        (
-            "messages",
-            agents_messages_request(),
-            vec![
-                "",
-                "/tools/0",
-                "/tools/1",
-                "/output_config",
-                "/context_management",
-                "/context_management/edits/0",
-                "/safeguards/0",
-                "/safeguards/0/classifier_context",
-            ],
-        ),
-        (
-            "chat",
-            agents_chat_request(),
-            vec![
-                "",
-                "/tools/0/function",
-                "/stream_options",
-                "/chat_template_kwargs",
-            ],
-        ),
-        (
-            "completion",
-            text_request("completion", &usage),
-            vec!["", "/stream_options"],
-        ),
-        ("generate", text_request("generate", &generate), vec![""]),
+    let values = [
+        json!(1),
+        json!(true),
+        json!([]),
+        json!({ "authorization": "t" }),
+    ];
+    for (kind, body, at_least) in [
+        ("messages", agents_messages_request(), 8),
+        ("chat", agents_chat_request(), 4),
+        ("completion", passed_on_request(), 40),
+        ("generate", text_request("generate", &generate), 1),
     ] {
-        let mut found = Vec::new();
-        objects(&body, "", &mut found);
-        let mut sent = Vec::new();
-        for at in found {
-            for (nested, value) in [
-                (false, json!(1)),
-                (false, json!(true)),
-                (true, json!({ "token": "t" })),
-            ] {
-                let mut written = body.clone();
-                written.pointer_mut(&at).unwrap()["x_new"] = value;
-                let Some((answer, body)) = judged(kind, &written) else {
-                    continue;
-                };
-                // A map takes a number of any name, and a field that is read away is not sent.
-                let named = nested || !["_kwargs", "_context"].iter().any(|map| at.ends_with(map));
-                if named && body.to_string().contains("x_new") {
-                    assert_eq!(answer, SecondSend::Unjudged, "{kind}: {written}");
-                    sent.push(at.clone());
+        let plain = judged(kind, &body).map(|(answer, _)| answer);
+        assert_eq!(plain, Some(SecondSend::Harmless), "{kind}");
+        let mut places = Vec::new();
+        objects(&body, "", &mut places);
+        let mut sent_in = std::collections::BTreeSet::new();
+        for at in &places {
+            for name in ["x_new", "input", "input_schema", "parameters", "schema"] {
+                let place = body.pointer(at).unwrap();
+                for value in values.iter().filter(|_| place.get(name).is_none()) {
+                    let mut written = body.clone();
+                    written.pointer_mut(at).unwrap()[name] = value.clone();
+                    let Some((answer, sent)) = judged(kind, &written) else {
+                        continue;
+                    };
+                    // A type that does not know the field may leave it out.
+                    if sent
+                        .pointer(at)
+                        .is_some_and(|own| own.get(name) == Some(value))
+                    {
+                        assert_eq!(answer, SecondSend::Unjudged, "{kind}: `{name}` in `{at}`");
+                        sent_in.insert(at);
+                    }
                 }
             }
         }
-        for at in sent_in {
-            assert!(
-                sent.iter().any(|own| own == at),
-                "{kind}: nothing was sent in `{at}`: {sent:?}"
+        assert!(
+            sent_in.len() >= at_least,
+            "{kind}: sent in {sent_in:?} alone of {places:?}"
+        );
+    }
+}
+
+/// Takes the kind of one object after the other away, or writes another one.
+#[test]
+fn an_object_whose_kind_is_missing_or_another_is_unjudged() {
+    let body = passed_on_request();
+    let mut places = Vec::new();
+    objects(&body, "", &mut places);
+    let mut tried = 0;
+    for at in &places {
+        let Some(kind) = body.pointer(at).unwrap().get("type") else {
+            continue;
+        };
+        tried += 1;
+        for other in [
+            Some(json!([kind])),
+            Some(json!([])),
+            Some(json!("web_search")),
+            Some(json!(1)),
+            Some(json!(null)),
+            None,
+        ] {
+            // The one kind that its API lets a client leave out.
+            if kind == "custom" && other.as_ref().is_none_or(Value::is_null) {
+                continue;
+            }
+            let mut written = body.clone();
+            let place = written.pointer_mut(at).unwrap().as_object_mut().unwrap();
+            match &other {
+                Some(other) => drop(place.insert("type".to_owned(), other.clone())),
+                None => drop(place.remove("type")),
+            }
+            let answer = judged("completion", &written).map(|(answer, _)| answer);
+            assert_eq!(
+                answer,
+                Some(SecondSend::Unjudged),
+                "`{at}` with the type {other:?}"
             );
         }
     }
+    assert!(tried >= 15, "{tried} objects with a kind");
+}
+
+/// The five values that are not looked at, each in its own place and in one beside it.
+#[test]
+fn a_value_that_is_not_looked_at_is_plain_in_its_own_place_alone() {
+    let open = json!({ "authorization": "t", "any": [{ "url": "https://files.example" }] });
+    let turn = |part: Value| json!({ "messages": [{ "role": "user", "content": [part] }] });
+    let tool = |tool: Value| json!({ "tools": [tool] });
+    let answer = |format: Value| json!({ "response_format": format });
+    let call = json!({ "type": "tool_use", "id": "t", "name": "f", "input": open });
+    let result = json!({ "type": "tool_result", "tool_use_id": "t", "input": open });
+    let pairs = [
+        (turn(call), turn(result)),
+        (
+            tool(json!({ "name": "f", "input_schema": open })),
+            tool(json!({ "name": "f", "schema": open })),
+        ),
+        (
+            tool(json!({ "type": "function", "function": { "name": "f", "parameters": open } })),
+            tool(json!({ "type": "function", "function": { "name": "f" }, "parameters": open })),
+        ),
+        (
+            answer(
+                json!({ "type": "json_schema", "json_schema": { "name": "a", "schema": open } }),
+            ),
+            answer(json!({ "type": "json_schema", "schema": open })),
+        ),
+        (
+            json!({ "output_config": { "format": { "type": "json_schema", "schema": open } } }),
+            json!({ "output_config": { "schema": open } }),
+        ),
+    ];
+    // A completions request passes all of it on as it was written.
+    for (own, beside) in pairs {
+        assert_second_sends(SecondSend::Harmless, [("completion", own)]);
+        assert_second_sends(SecondSend::Unjudged, [("completion", beside)]);
+    }
+}
+
+/// The three of the review, and what lies beside each.
+#[test]
+fn a_shape_of_one_place_is_unjudged_in_another() {
+    let turn = |part: Value| json!({ "messages": [{ "role": "user", "content": [part] }] });
+    let free = json!({ "authorization": "t" });
+    assert_second_sends(
+        SecondSend::Unjudged,
+        [
+            ("chat", turn(json!({ "input": free }))),
+            ("chat", turn(json!({ "type": ["tool_use"], "input": free }))),
+            (
+                "completion",
+                turn(json!({ "type": "text", "text": "x", "input": free })),
+            ),
+            (
+                "completion",
+                json!({ "tool_choice": { "type": "web_search" } }),
+            ),
+            (
+                "completion",
+                json!({ "tool_choice": { "type": "mcp", "name": "mail" } }),
+            ),
+            ("completion", json!({ "tool_choice": "web_search" })),
+            ("completion", json!({ "tool_choice": ["auto"] })),
+            (
+                "completion",
+                json!({ "tool_choice": { "type": "function",
+                "function": { "name": "f", "parameters": free } } }),
+            ),
+            ("messages", json!({ "output_config": { "schema": free } })),
+            (
+                "completion",
+                json!({ "response_format": { "type": "text", "schema": free } }),
+            ),
+            (
+                "completion",
+                json!({ "sampling_params": { "messages": [] } }),
+            ),
+            (
+                "completion",
+                json!({ "chat_template_kwargs": { "authorization": "t" } }),
+            ),
+            ("completion", json!({ "background": [] })),
+            ("chat", json!({ "background": [false] })),
+            ("chat", turn(json!({ "type": ["text"], "text": "q" }))),
+            ("completion", json!({ "background": [false] })),
+            ("completion", json!({ "background": true })),
+        ],
+    );
 }
 
 /// Each typed field alone, with an ordinary value. One that is added later is not on the list, so
@@ -1867,22 +1994,20 @@ fn a_typed_field_is_unjudged_until_it_is_listed() {
     ];
     for (kind, fields, plain) in [
         ("messages", fields::<CreateMessageRequest>(), "max_tokens messages metadata model \
-            output_config output_format rid service_tier stop_sequences stream system temperature \
+            output_config rid stop_sequences stream system temperature \
             thinking tool_choice tools top_k top_p"),
-        ("chat", fields::<ChatCompletionRequest>(), "chat_template_kwargs ebnf frequency_penalty \
-            ignore_eos logit_bias logprobs max_completion_tokens max_tokens messages metadata min_p \
-            min_tokens model n parallel_tool_calls presence_penalty prompt_cache_key reasoning_effort \
-            regex repetition_penalty response_format rid sampling_seed seed service_tier \
-            skip_special_tokens stop stop_token_ids stream stream_options temperature thinking \
-            tool_choice tools top_k top_logprobs top_p verbosity"),
-        ("completion", fields::<CompletionRequest>(), "best_of ebnf echo frequency_penalty \
-            ignore_eos json_schema logit_bias logprobs max_tokens min_p min_tokens model n \
-            presence_penalty prompt regex repetition_penalty rid sampling_seed seed \
+        ("chat", fields::<ChatCompletionRequest>(), "chat_template_kwargs frequency_penalty \
+            ignore_eos logprobs max_completion_tokens max_tokens messages metadata min_p min_tokens \
+            model n parallel_tool_calls presence_penalty prompt_cache_key reasoning_effort \
+            repetition_penalty response_format rid seed skip_special_tokens stop stop_token_ids \
+            stream stream_options temperature thinking tool_choice tools top_k top_logprobs top_p"),
+        ("completion", fields::<CompletionRequest>(), "echo frequency_penalty ignore_eos logprobs \
+            max_tokens min_p min_tokens model n presence_penalty prompt repetition_penalty rid seed \
             skip_special_tokens stop stop_token_ids stream stream_options suffix temperature top_k \
             top_p user"),
-        ("generate", fields::<GenerateRequest>(), "extra_key input_ids log_metrics \
-            logprob_start_len model no_logs priority return_bytes return_entropy return_logprob \
-            return_text_in_logprobs rid sampling_params stream text top_logprobs_num"),
+        ("generate", fields::<GenerateRequest>(), "extra_key input_ids log_metrics model no_logs \
+            priority return_bytes return_entropy return_logprob return_text_in_logprobs rid \
+            sampling_params stream text top_logprobs_num"),
     ] {
         let (mut harmless, mut untried) = (Vec::new(), Vec::new());
         for name in fields {
