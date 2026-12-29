@@ -79,9 +79,13 @@ fn model_inventory_unavailable() -> Response {
 }
 
 /// `router.takes`, not `RoutingSnapshot::eligible_for_model`, even in a one-provider fleet: the caller's key
-/// reaches every worker returned and must not reach another provider.
-fn router_takes(router: Option<&ExternalRouterSpec>, worker: &Arc<dyn Worker>) -> bool {
-    router.is_none_or(|router| router.takes(worker.default_provider()))
+/// reaches every worker taken and must not reach another provider. A worker that names no provider
+/// counts as the one all its declared cards share.
+fn takes_callers_key(router: Option<&ExternalRouterSpec>, worker: &Arc<dyn Worker>) -> bool {
+    router.is_none_or(|router| {
+        let named = worker.default_provider();
+        router.takes(named.or_else(|| worker.single_spec_provider()))
+    })
 }
 
 impl<'a> WorkerSelector<'a> {
@@ -195,12 +199,13 @@ impl<'a> WorkerSelector<'a> {
             req.worker_type,
             req.connection_mode,
             req.require_realtime_capable,
-            |p| router.is_none_or(|r| r.takes(p)),
+            // A worker that names no provider may be in scope by its cards.
+            |p| p.is_none() || router.is_none_or(|r| r.takes(p)),
             router.is_none_or(ExternalRouterSpec::may_take_custom_provider),
         );
         let readiness_before = self.registry.external_readiness_generation(scope);
         let fleet = self.registry.global_generation();
-        let in_scope = |w: &Arc<dyn Worker>| router_takes(req.router.as_ref(), w);
+        let in_scope = |w: &Arc<dyn Worker>| takes_callers_key(req.router.as_ref(), w);
         let eligible = |w: &Arc<dyn Worker>| {
             Self::matches_worker_filters(w, req)
                 && (!req.require_realtime_capable || w.is_realtime_capable())
@@ -332,7 +337,7 @@ impl<'a> WorkerSelector<'a> {
             .filter(|worker| {
                 worker.metadata().spec.runtime_type == RuntimeType::External
                     && worker.is_healthy()
-                    && router_takes(router, worker)
+                    && router.is_none_or(|router| router.takes(worker.default_provider()))
             })
             .cloned()
             .collect()
@@ -513,6 +518,19 @@ mod tests {
         .expect("worker spec");
         Arc::new(
             BasicWorkerBuilder::from_spec(spec)
+                .health_config(no_health_check())
+                .build(),
+        )
+    }
+
+    /// Names no provider of its own; every declared card names Anthropic.
+    fn claude_proxy(url: &str) -> Arc<dyn Worker> {
+        let card = ModelCard::new("proxied-claude").with_provider(ProviderType::Anthropic);
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .model(card)
                 .health_config(no_health_check())
                 .build(),
         )
@@ -2291,14 +2309,15 @@ mod tests {
         assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
     }
 
-    #[tokio::test]
-    async fn a_miss_behind_an_eligible_worker_becoming_healthy_during_refresh_answers_inventory_unavailable(
-    ) {
+    async fn miss_while_a_worker_becomes_ready(
+        router: ExternalRouterSpec,
+        provider: &str,
+        second: Arc<dyn Worker>,
+    ) -> Response {
         use axum::{routing::get, Json};
         use smg_worker::worker::WorkerStatus;
 
         let registry = Arc::new(WorkerRegistry::new());
-        let second = provider_worker("http://127.0.0.1:19992", "openai", "other-model");
         let second_id = registry
             .register(Arc::clone(&second))
             .expect("register second worker");
@@ -2314,7 +2333,7 @@ mod tests {
         };
         let app = axum::Router::new().route("/v1/models", get(listing));
         let (addr, server) = spawn_stub_server(app).await;
-        let first = provider_worker(&format!("http://{addr}"), "openai", "declared-model");
+        let first = provider_worker(&format!("http://{addr}"), provider, "declared-model");
         registry
             .register(Arc::clone(&first))
             .expect("register first worker");
@@ -2323,7 +2342,7 @@ mod tests {
         let refusal = WorkerSelector::new(&registry)
             .select_worker(&SelectWorkerRequest {
                 model_id: "missing-model",
-                router: Some(known::OPENAI),
+                router: Some(router),
                 ..Default::default()
             })
             .await
@@ -2334,6 +2353,20 @@ mod tests {
         assert!(first.supports_model("listed-model"));
         assert!(second.is_healthy());
         assert!(Arc::ptr_eq(before.members(), after.members()));
+        refusal
+    }
+
+    #[tokio::test]
+    async fn a_miss_behind_an_eligible_worker_becoming_healthy_during_refresh_answers_inventory_unavailable(
+    ) {
+        let url = "http://127.0.0.1:19992";
+        let named = provider_worker(url, "openai", "other-model");
+        let refusal = miss_while_a_worker_becomes_ready(known::OPENAI, "openai", named).await;
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
+
+        let by_cards = claude_proxy(url);
+        let refusal =
+            miss_while_a_worker_becomes_ready(known::ANTHROPIC, "anthropic", by_cards).await;
         assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
     }
 
@@ -2787,6 +2820,58 @@ mod tests {
         );
         assert_eq!(openai_seen.lock().expect("openai lock").len(), 1);
         assert_eq!(anthropic_seen.lock().expect("anthropic lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_miss_shows_the_callers_key_to_a_providerless_proxy_only_on_the_router_of_its_cards()
+    {
+        use std::sync::Mutex;
+
+        use axum::{
+            http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let recorded = Arc::clone(&seen);
+        let listing = move |headers: HeaderMap| {
+            let credentials = recorded_credentials(&headers);
+            recorded.lock().expect("seen lock").push(credentials);
+            std::future::ready(Json(serde_json::json!({"data": [{"id": "claude-new"}]})))
+        };
+        let app = Router::new().route("/v1/models", get(listing));
+        let (addr, server) = spawn_stub_server(app).await;
+        let url = format!("http://{addr}");
+        let registry = WorkerRegistry::new();
+        registry.register(claude_proxy(&url)).expect("register");
+        let selector = WorkerSelector::new(&registry);
+        let miss = async |router, key: &'static str| {
+            let headers = HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static(key))]);
+            let picked = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "claude-new",
+                    headers: Some(&headers),
+                    router: Some(router),
+                    ..Default::default()
+                })
+                .await;
+            picked
+                .map(|worker| worker.url().to_owned())
+                .map_err(|refusal| refusal.status())
+        };
+
+        let on_openai = miss(known::OPENAI, "Bearer openai-key").await;
+        assert_eq!(*seen.lock().expect("seen lock"), Vec::<Vec<String>>::new());
+        assert_eq!(on_openai, Err(StatusCode::NOT_FOUND));
+
+        let on_anthropic = miss(known::ANTHROPIC, "Bearer anthropic-key").await;
+        server.abort();
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            [["authorization=Bearer anthropic-key"]]
+        );
+        assert_eq!(on_anthropic, Ok(url));
     }
 
     #[tokio::test]
