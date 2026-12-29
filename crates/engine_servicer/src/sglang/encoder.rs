@@ -556,6 +556,8 @@ fn wire_error(error: impl std::fmt::Display) -> Status {
 }
 
 const PRE_DECODE_CACHE_MAX_ENTRIES: usize = 65_536;
+const SINGLEFLIGHT_WAIT_CAP: Duration = Duration::from_secs(30);
+const MAX_SINGLEFLIGHT_WAIT_ROUNDS: usize = 4;
 
 /// RAII cleanup guard for a `/dev/shm` pixel payload file owned by an in-flight encoder command.
 #[derive(Debug)]
@@ -646,12 +648,47 @@ struct CachedSourceMeta {
     token_count: u32,
 }
 
+#[derive(Clone)]
+struct InflightEntry {
+    flight_id: u64,
+    done_rx: watch::Receiver<bool>,
+}
+
+enum InflightOutcome {
+    Proceed,
+    Leader {
+        flight_id: u64,
+        keys: Vec<[u8; 32]>,
+        done_tx: watch::Sender<bool>,
+    },
+    Wait(Vec<InflightEntry>),
+}
+
+/// Releases claimed in-flight singleflight keys and wakes waiting followers on drop.
+struct InflightGuard {
+    runtime: Arc<EncoderRuntime>,
+    flight_id: u64,
+    keys: Vec<[u8; 32]>,
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.runtime.pre_decode_cache.lock() {
+            cache.release_inflight(self.flight_id, &self.keys);
+        }
+        self.done_tx.send_replace(true);
+    }
+}
+
 struct PreDecodeCache {
     by_source: HashMap<[u8; 32], (CachedSourceMeta, u64)>,
     order: VecDeque<([u8; 32], u64)>,
     by_item_key: HashMap<String, Vec<[u8; 32]>>,
+    inflight: HashMap<[u8; 32], InflightEntry>,
     max_entries: usize,
     next_gen: u64,
+    next_flight_id: u64,
 }
 
 impl PreDecodeCache {
@@ -660,8 +697,74 @@ impl PreDecodeCache {
             by_source: HashMap::new(),
             order: VecDeque::new(),
             by_item_key: HashMap::new(),
+            inflight: HashMap::new(),
             max_entries,
             next_gen: 0,
+            next_flight_id: 0,
+        }
+    }
+
+    /// Return waiters for any in-flight uncached keys without claiming new ones, or atomically
+    /// claim the remaining uncached keys (up to `max_entries`) as one leader flight.
+    fn begin_or_wait(&mut self, source_keys: &[Option<[u8; 32]>]) -> InflightOutcome {
+        let mut waiters: Vec<InflightEntry> = Vec::new();
+        let mut uncached: Vec<[u8; 32]> = Vec::new();
+        for key in source_keys.iter().flatten().copied() {
+            if self.by_source.contains_key(&key) {
+                continue;
+            }
+            if let Some(entry) = self.inflight.get(&key) {
+                if !waiters.iter().any(|w| w.flight_id == entry.flight_id) {
+                    waiters.push(entry.clone());
+                }
+            } else if waiters.is_empty() {
+                uncached.push(key);
+            }
+        }
+        if !waiters.is_empty() {
+            return InflightOutcome::Wait(waiters);
+        }
+        if uncached.is_empty() {
+            return InflightOutcome::Proceed;
+        }
+        if uncached.len() > 1 {
+            uncached.sort_unstable();
+            uncached.dedup();
+        }
+        let available = self.max_entries.saturating_sub(self.inflight.len());
+        if available == 0 {
+            return InflightOutcome::Proceed;
+        }
+        uncached.truncate(available);
+        let flight_id = self.next_flight_id;
+        self.next_flight_id = self.next_flight_id.wrapping_add(1);
+        let (done_tx, done_rx) = watch::channel(false);
+        for &key in &uncached {
+            self.inflight.insert(
+                key,
+                InflightEntry {
+                    flight_id,
+                    done_rx: done_rx.clone(),
+                },
+            );
+        }
+        InflightOutcome::Leader {
+            flight_id,
+            keys: uncached,
+            done_tx,
+        }
+    }
+
+    /// Remove `keys` from `inflight` if they are still owned by `flight_id`.
+    fn release_inflight(&mut self, flight_id: u64, keys: &[[u8; 32]]) {
+        for key in keys {
+            if self
+                .inflight
+                .get(key)
+                .is_some_and(|entry| entry.flight_id == flight_id)
+            {
+                self.inflight.remove(key);
+            }
         }
     }
 
@@ -1000,6 +1103,7 @@ pub struct EncoderRuntime {
     quarantined: AtomicUsize,
     fatal: Mutex<Option<String>>,
     cancel_grace: Duration,
+    singleflight_wait_cap: Duration,
 }
 
 impl EncoderRuntime {
@@ -1017,6 +1121,23 @@ impl EncoderRuntime {
         native: NativeEncoderLink,
         processor: EncoderProcessor,
         cancel_grace: Duration,
+    ) -> Result<Arc<Self>, Status> {
+        Self::with_timeouts(
+            config,
+            native,
+            processor,
+            cancel_grace,
+            SINGLEFLIGHT_WAIT_CAP,
+        )
+    }
+
+    /// Construct a runtime with explicit post-cancel receipt grace and singleflight wait cap.
+    fn with_timeouts(
+        config: EncoderConfig,
+        native: NativeEncoderLink,
+        processor: EncoderProcessor,
+        cancel_grace: Duration,
+        singleflight_wait_cap: Duration,
     ) -> Result<Arc<Self>, Status> {
         if config.max_active == 0
             || config.max_cpu == 0
@@ -1053,6 +1174,7 @@ impl EncoderRuntime {
             quarantined: AtomicUsize::new(0),
             fatal: Mutex::new(None),
             cancel_grace,
+            singleflight_wait_cap,
         }))
     }
 
@@ -1647,6 +1769,91 @@ impl EncoderRuntime {
         .map(Some)
     }
 
+    /// Await every in-flight leader in `waiters`, bounded by cancellation, request deadline,
+    /// and `wait_deadline`; returns `Ok(false)` when only `wait_deadline` elapsed.
+    async fn wait_for_inflight(
+        waiters: &mut [InflightEntry],
+        cancelled: &mut watch::Receiver<bool>,
+        owner: &EncodeOwner,
+        wait_deadline: Instant,
+    ) -> Result<bool, Status> {
+        let capped = wait_deadline < owner.deadline;
+        let wait_all = async {
+            for waiter in waiters.iter_mut() {
+                let _ = waiter.done_rx.wait_for(|&done| done).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = wait_cancel(cancelled, owner.deadline) => {
+                Err(if *owner.cancel.borrow() {
+                    Status::cancelled("encoder cancelled while waiting for in-flight image")
+                } else {
+                    Status::deadline_exceeded("encoder timed out waiting for in-flight image")
+                })
+            }
+            () = tokio::time::sleep_until(wait_deadline), if capped => Ok(false),
+            () = wait_all => Ok(true),
+        }
+    }
+
+    /// Coalesce concurrent requests sharing uncached inline image keys before acquiring
+    /// execution or CPU permits so waiting followers hold neither permits nor keys.
+    async fn acquire_singleflight(
+        self: &Arc<Self>,
+        source_keys: &[Option<[u8; 32]>],
+        cancelled: &mut watch::Receiver<bool>,
+        owner: &EncodeOwner,
+    ) -> Result<Option<InflightGuard>, Status> {
+        let wait_deadline = Instant::now()
+            .checked_add(self.singleflight_wait_cap)
+            .map_or(owner.deadline, |cap| cap.min(owner.deadline));
+        for round in 0..=MAX_SINGLEFLIGHT_WAIT_ROUNDS {
+            if *owner.cancel.borrow() {
+                return Err(Status::cancelled(
+                    "encoder cancelled before singleflight coordination",
+                ));
+            }
+            if Instant::now() >= owner.deadline {
+                return Err(Status::deadline_exceeded(
+                    "encoder timed out before singleflight coordination",
+                ));
+            }
+            let outcome = {
+                let Ok(mut cache) = self.pre_decode_cache.lock() else {
+                    return Ok(None);
+                };
+                cache.begin_or_wait(source_keys)
+            };
+            match outcome {
+                InflightOutcome::Proceed => return Ok(None),
+                InflightOutcome::Leader {
+                    flight_id,
+                    keys,
+                    done_tx,
+                } => {
+                    return Ok(Some(InflightGuard {
+                        runtime: self.clone(),
+                        flight_id,
+                        keys,
+                        done_tx,
+                    }));
+                }
+                InflightOutcome::Wait(mut waiters) => {
+                    if round == MAX_SINGLEFLIGHT_WAIT_ROUNDS {
+                        return Ok(None);
+                    }
+                    if !Self::wait_for_inflight(&mut waiters, cancelled, owner, wait_deadline)
+                        .await?
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Execute one admitted encode request, serving all-hit or partial-hit pre-decode matches
     /// when possible and falling back to full-request decoding on native cache race evictions.
     async fn execute(
@@ -1667,18 +1874,22 @@ impl EncoderRuntime {
             ..
         } = request;
         let item_count = raw_items.len();
-        let permit = tokio::select! {
-            biased;
-            () = wait_cancel(&mut cancelled, owner.deadline) => None,
-            permit = self.execution.clone().acquire_owned() => permit.ok(),
-        };
-        if permit.is_none() {
-            let status = if *owner.cancel.borrow() {
-                Status::cancelled("encoder cancelled before execution")
-            } else {
-                Status::deadline_exceeded("encoder timed out waiting for execution slot")
-            };
-            self.fail_before_execute(&rid, &owner, status);
+        if *owner.cancel.borrow() {
+            self.fail_before_execute(
+                &rid,
+                None,
+                &owner,
+                Status::cancelled("encoder cancelled before execution"),
+            );
+            return;
+        }
+        if Instant::now() >= owner.deadline {
+            self.fail_before_execute(
+                &rid,
+                None,
+                &owner,
+                Status::deadline_exceeded("encoder timed out waiting for execution slot"),
+            );
             return;
         }
         let items: Vec<EncoderMediaItem> = raw_items
@@ -1706,6 +1917,34 @@ impl EncoderRuntime {
         } else {
             Vec::new()
         };
+        let inflight = if can_pre_decode_cache && source_keys.iter().any(Option::is_some) {
+            match self
+                .acquire_singleflight(&source_keys, &mut cancelled, &owner)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(status) => {
+                    self.fail_before_execute(&rid, None, &owner, status);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let permit = tokio::select! {
+            biased;
+            () = wait_cancel(&mut cancelled, owner.deadline) => None,
+            permit = self.execution.clone().acquire_owned() => permit.ok(),
+        };
+        if permit.is_none() {
+            let status = if *owner.cancel.borrow() {
+                Status::cancelled("encoder cancelled before execution")
+            } else {
+                Status::deadline_exceeded("encoder timed out waiting for execution slot")
+            };
+            self.fail_before_execute(&rid, inflight, &owner, status);
+            return;
+        }
 
         // If Python reports a race eviction (`cache_miss=true`), fall through to the normal decode
         // path under the same owner and permit.
@@ -1744,7 +1983,7 @@ impl EncoderRuntime {
                 } else {
                     Status::deadline_exceeded("encoder expired before cache hit dispatch")
                 };
-                self.fail_before_execute(&rid, &owner, status);
+                self.fail_before_execute(&rid, inflight, &owner, status);
                 return;
             }
             let (receipt, timed_out_sent) = self
@@ -1778,7 +2017,7 @@ impl EncoderRuntime {
                 self.evict_cache_miss(&receipt, &hit_keys);
                 if let Some(status) = Self::status_after_cache_miss(&owner) {
                     drop(permit);
-                    self.fail_before_execute(&rid, &owner, status);
+                    self.fail_before_execute(&rid, inflight, &owner, status);
                     return;
                 }
             } else {
@@ -1787,7 +2026,7 @@ impl EncoderRuntime {
                         self.apply_cache_feedback(val, &source_keys, None);
                     }
                 }
-                self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
+                self.finish_execute(&rid, permit, inflight, &owner, receipt, timed_out_sent);
                 return;
             }
         } else if self.config.partial_cache_hit
@@ -1879,7 +2118,7 @@ impl EncoderRuntime {
                                 self.evict_cache_miss(&receipt, &hit_keys);
                                 if let Some(status) = Self::status_after_cache_miss(&owner) {
                                     drop(permit);
-                                    self.fail_before_execute(&rid, &owner, status);
+                                    self.fail_before_execute(&rid, inflight, &owner, status);
                                     return;
                                 }
                             } else {
@@ -1897,7 +2136,14 @@ impl EncoderRuntime {
                                     miss_memory.forget();
                                 }
                                 drop(miss_memory);
-                                self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
+                                self.finish_execute(
+                                    &rid,
+                                    permit,
+                                    inflight,
+                                    &owner,
+                                    receipt,
+                                    timed_out_sent,
+                                );
                                 return;
                             }
                         } else {
@@ -1916,14 +2162,14 @@ impl EncoderRuntime {
                     drop(miss_memory);
                     if let Some(status) = Self::status_before_preprocess(&owner) {
                         drop(permit);
-                        self.fail_before_execute(&rid, &owner, status);
+                        self.fail_before_execute(&rid, inflight, &owner, status);
                         return;
                     }
                 }
                 Err(error) => {
                     drop(miss_memory);
                     drop(permit);
-                    self.fail_before_execute(&rid, &owner, error);
+                    self.fail_before_execute(&rid, inflight, &owner, error);
                     return;
                 }
             }
@@ -1938,7 +2184,7 @@ impl EncoderRuntime {
             Err(error) => {
                 drop(memory);
                 drop(permit);
-                self.fail_before_execute(&rid, &owner, error);
+                self.fail_before_execute(&rid, inflight, &owner, error);
                 return;
             }
         };
@@ -1999,14 +2245,21 @@ impl EncoderRuntime {
             memory.forget();
         }
         drop(memory);
-        self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
+        self.finish_execute(&rid, permit, inflight, &owner, receipt, timed_out_sent);
     }
 
-    /// Release admission ownership, publish `error` to the gRPC caller, and then wake Prefill
-    /// facade waiters via `forget` so the gateway sees typed faults before Prefill's cascading
-    /// abort.
-    fn fail_before_execute(&self, rid: &str, owner: &EncodeOwner, error: Status) {
+    /// Release admission ownership and singleflight claims, publish `error` to the gRPC caller,
+    /// and wake Prefill facade waiters via `forget` so the gateway sees typed faults before
+    /// Prefill's cascading abort.
+    fn fail_before_execute(
+        &self,
+        rid: &str,
+        inflight: Option<InflightGuard>,
+        owner: &EncodeOwner,
+        error: Status,
+    ) {
         self.release_owner(rid);
+        drop(inflight);
         owner.result.send_replace(Some(Err(error)));
         self.native.notify_forget(rid);
     }
@@ -2022,6 +2275,7 @@ impl EncoderRuntime {
         &self,
         rid: &str,
         permit: Option<OwnedSemaphorePermit>,
+        inflight: Option<InflightGuard>,
         owner: &Arc<EncodeOwner>,
         receipt: PendingReply,
         timed_out_sent: bool,
@@ -2029,6 +2283,7 @@ impl EncoderRuntime {
         if let Err(NativeCallError::NotSent(error)) = receipt {
             self.release_owner(rid);
             drop(permit);
+            drop(inflight);
             if !timed_out_sent {
                 owner.result.send_replace(Some(Err(error)));
             }
@@ -2074,6 +2329,7 @@ impl EncoderRuntime {
                 permit.forget();
             }
         }
+        drop(inflight);
         if !timed_out_sent {
             owner.result.send_replace(Some(outcome));
         }
