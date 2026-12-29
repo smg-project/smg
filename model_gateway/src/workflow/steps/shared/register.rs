@@ -20,7 +20,6 @@ use wfaas::{
 };
 
 use crate::{
-    app_context::AppContext,
     routers::{
         common::{
             pd_admission,
@@ -208,13 +207,11 @@ async fn claim_registration<'a>(
 }
 
 fn write_batch(
-    app_context: &AppContext,
+    registry: &Arc<WorkerRegistry>,
     workers: &[Arc<dyn Worker>],
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
-    symphony_table: Option<&'static str>,
 ) -> WorkflowResult<()> {
-    let registry = &app_context.worker_registry;
     check_batch(
         registry,
         workers,
@@ -222,8 +219,7 @@ fn write_batch(
         expected_pool_tls_digest,
     )?;
 
-    let mut worker_ids = Vec::with_capacity(workers.len());
-    registry.batch_membership(workers.len(), || -> WorkflowResult<()> {
+    registry.batch_membership(workers.len(), || {
         for worker in workers {
             let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
             debug!(
@@ -233,19 +229,9 @@ fn write_batch(
                 worker_id
             );
             pd_admission::announce_decode_window(registry, worker);
-            worker_ids.push(worker_id);
         }
         Ok(())
-    })?;
-
-    after_write(workers, symphony_table);
-
-    debug!(
-        "Registered {} workers with IDs: {:?}",
-        worker_ids.len(),
-        worker_ids
-    );
-    Ok(())
+    })
 }
 
 fn after_write(workers: &[Arc<dyn Worker>], symphony_table: Option<&'static str>) {
@@ -295,13 +281,13 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         let left_models = models_left(&app_context.worker_registry, workers);
 
         write_batch(
-            &app_context,
+            &app_context.worker_registry,
             workers,
             &registration_mode,
             context.data.expected_pool_tls_digest(),
-            context.data.symphony_table(),
         )?;
         drop(publication);
+        after_write(workers, context.data.symphony_table());
 
         for model_id in &left_models {
             if !app_context.worker_registry.serves_model_locally(model_id) {

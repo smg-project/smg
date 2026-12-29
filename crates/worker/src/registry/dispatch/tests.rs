@@ -28,34 +28,6 @@ fn gate(registry: &WorkerRegistry<RoutingSnapshot>, id: &WorkerId) -> Arc<HttpDi
 }
 
 #[test]
-fn http_dispatch_cleanup_excludes_only_a_rejoin_at_the_claimed_url() {
-    let registry = WorkerRegistry::<RoutingSnapshot>::new();
-    let url = "http://rejoining:8000";
-    let claim = registry.claim_url_cleanup(url).unwrap();
-    thread::scope(|scope| {
-        let join = scope.spawn(|| registry.register(ready_worker(url, "m")).unwrap());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        // Wait for actual contention. A wake without a release must not publish.
-        while !registry.url_cleaned.notify_one() {
-            assert!(
-                Instant::now() < deadline,
-                "registration never reached the claim"
-            );
-            thread::yield_now();
-        }
-        let other = registry
-            .register(ready_worker("http://other:8000", "m"))
-            .unwrap();
-        assert!(registry.get(&other).is_some());
-        assert!(registry.get_by_url(url).is_none());
-        drop(claim);
-        let id = join.join().unwrap();
-        assert_eq!(registry.get_id_by_url(url), Some(id));
-        assert!(registry.claim_url_cleanup(url).is_none());
-    });
-}
-
-#[test]
 fn http_dispatch_missing_binding_invalidates_the_whole_column_not_the_membership() {
     let mut update = FleetUpdate::default();
     let external = Arc::new(

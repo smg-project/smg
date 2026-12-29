@@ -304,18 +304,53 @@ fn replace_by_id_does_not_restore_an_older_spec_over_a_newer_one() {
     assert!(registry.get_by_model("older-model").is_empty());
 }
 
-#[test]
-fn create_only_rejects_a_batch_that_repeats_a_url() {
-    let registry = WorkerRegistry::new();
+#[tokio::test]
+async fn create_only_rejects_a_batch_that_repeats_a_url() {
+    use openai_protocol::worker::WorkerSpec;
+    use wfaas::WorkflowInstanceId;
 
-    let batch = vec![
-        worker_at("http://rank0:8080", "new-model"),
-        worker_at("http://rank0:8080", "new-model"),
-    ];
-    let result = check_batch(&registry, &batch, &WorkerRegistrationMode::CreateOnly, None);
+    use crate::{
+        app_context::testing::app_context_for_tests, config::RouterConfig,
+        workflow::create_worker_workflow_data,
+    };
 
-    assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
-    assert!(registry.get_by_url("http://rank0:8080").is_none());
+    let registry = Arc::new(WorkerRegistry::new());
+    let app = app_context_for_tests(RouterConfig::default(), registry.clone());
+    let urls = ["http://rank0:8080", "http://rank1:8080"];
+    let mut data = create_worker_workflow_data(
+        WorkerSpec::new(urls[0]),
+        WorkerRegistrationMode::CreateOnly,
+        app,
+        WorkerJobAsker::Api,
+    );
+    data.actual_workers = Some(vec![
+        worker_at(urls[0], "new-model"),
+        worker_at(urls[0], "new-model"),
+        worker_at(urls[1], "new-model"),
+    ]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    let result = RegisterWorkersStep.execute(&mut ctx).await;
+    assert!(matches!(
+        result,
+        Err(WorkflowError::StepFailed { message, .. }) if message.contains("appears twice")
+    ));
+
+    // Admission precedes validation. A failed batch must leave both URLs
+    // vacant and available for cleanup, including the one claimed twice.
+    let (done, result) = tokio::sync::oneshot::channel();
+    let cleanup = std::thread::spawn(move || {
+        let _ = done.send(
+            urls.iter()
+                .all(|url| registry.claim_url_cleanup(url).is_some()),
+        );
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), result)
+            .await
+            .expect("failed registration leaked a publication claim")
+            .unwrap()
+    );
+    cleanup.join().unwrap();
 }
 
 #[test]
@@ -403,10 +438,9 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
     let overridden = gateway.max_retries + 3;
     let first = worker_overriding_retries(url, "model", &gateway, overridden);
     write_batch(
-        &app_context,
+        &registry,
         &[Arc::clone(&first)],
         &WorkerRegistrationMode::CreateOnly,
-        None,
         None,
     )
     .expect("the worker with the override registers");
@@ -420,10 +454,9 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
 
     let id = registry.get_id_by_url(url).expect("the worker has an id");
     write_batch(
-        &app_context,
+        &registry,
         &[worker_at(url, "model")],
         &replace_by_id(&id, first.revision()),
-        None,
         None,
     )
     .expect("a spec without an override replaces it");
@@ -449,10 +482,9 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
     let second = worker_overriding_retries("http://worker-b:8080", "model", &gateway, overridden);
     for worker in [Arc::clone(&first), second] {
         write_batch(
-            &app_context,
+            &registry,
             &[worker],
             &WorkerRegistrationMode::CreateOnly,
-            None,
             None,
         )
         .expect("a worker with the override registers");
@@ -460,10 +492,9 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
 
     let id = registry.get_id_by_url(url).expect("the worker has an id");
     write_batch(
-        &app_context,
+        &registry,
         &[worker_at(url, "model")],
         &replace_by_id(&id, first.revision()),
-        None,
         None,
     )
     .expect("a spec without an override replaces the first worker");
@@ -491,10 +522,9 @@ async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
     );
     for worker in [overriding, worker_at("http://worker-b:8080", "model")] {
         write_batch(
-            &app_context,
+            &registry,
             &[worker],
             &WorkerRegistrationMode::CreateOnly,
-            None,
             None,
         )
         .expect("a worker of the model registers");

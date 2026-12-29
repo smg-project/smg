@@ -27,12 +27,14 @@ pub use self::{
     snapshot::{
         url_fingerprint, InferencePoolCounts, PoolMemberIndex, RoutingPool, RoutingSnapshot,
     },
+    url_claims::{UrlCleanup, UrlPublications},
 };
 use self::{
     alias_claims::{is_self_hosted, registration_models, AliasClaims, ResolvedAlias},
     dispatch::{Dispatch, DispatchProjection},
     overload_edge::{CountedModels, EdgeHeld},
     publication::PendingModel,
+    url_claims::UrlActivity,
 };
 use crate::{
     connection::engine::EngineConnector,
@@ -58,6 +60,7 @@ pub mod event;
 mod pool;
 mod publication;
 mod snapshot;
+mod url_claims;
 #[cfg(feature = "workflow")]
 mod zmq_ranks;
 
@@ -361,9 +364,7 @@ struct FleetUpdate {
     pending_ready_promotions: Vec<PendingReadyPromotion>,
     next_promotion_id: u64,
     last_registration_revision: u64,
-    // A mesh update that meets a cleanup asks for a fresh read when it ends.
-    cleaning_urls: FxHashMap<String, Option<Arc<Notify>>>,
-    publishing_urls: FxHashMap<String, usize>,
+    url_activity: FxHashMap<String, UrlActivity>,
     pending_sampling_checks: Vec<Arc<dyn Worker>>,
     #[cfg(any(test, feature = "test-util"))]
     builds: usize,
@@ -579,54 +580,6 @@ impl<G: Generation> Drop for AtomicMembershipBatch<'_, G> {
     }
 }
 
-/// Exclusive right to evict state for an absent URL until this guard drops.
-#[must_use = "keep the claim through URL-specific cleanup"]
-pub struct UrlCleanup<'a, G: Generation> {
-    registry: &'a WorkerRegistry<G>,
-    url: &'a str,
-}
-
-impl<G: Generation> Drop for UrlCleanup<'_, G> {
-    fn drop(&mut self) {
-        let retry_import = self
-            .registry
-            .global_routing_update
-            .lock()
-            .cleaning_urls
-            .remove(self.url);
-        self.registry.url_cleaned.notify_all();
-        self.registry.cleanup_finished.notify_waiters();
-        if let Some(Some(retry)) = retry_import {
-            retry.notify_one();
-        }
-    }
-}
-
-/// Short-lived intent to publish. Registrations may still race one another;
-/// only a cleanup must wait for their synchronous commits to finish.
-#[must_use = "keep the claim through validation and publication of every worker"]
-pub struct UrlPublications<'a, G: Generation> {
-    registry: &'a WorkerRegistry<G>,
-    workers: &'a [Arc<dyn Worker>],
-}
-
-impl<G: Generation> Drop for UrlPublications<'_, G> {
-    fn drop(&mut self) {
-        let mut update = self.registry.global_routing_update.lock();
-        for worker in self.workers {
-            let url = worker.url();
-            if let Some(count) = update.publishing_urls.get_mut(url) {
-                *count -= 1;
-                if *count == 0 {
-                    update.publishing_urls.remove(url);
-                }
-            }
-        }
-        drop(update);
-        self.registry.url_cleaned.notify_all();
-    }
-}
-
 struct MutationLockGuard<'a> {
     guard: Option<MutexGuard<'a, ()>>,
     key: usize,
@@ -813,6 +766,8 @@ struct TransitionTestHooks {
     before_atomic_event_flush: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
+    #[cfg(test)]
+    on_url_wait: Option<test_mpsc::Sender<()>>,
 }
 
 pub(crate) struct ProbeSnapshot {
@@ -1004,67 +959,6 @@ impl<G: Generation> WorkerRegistry<G> {
     /// imported from a peer's published state.
     pub fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
         self.worker_origins.get(worker_id).map(|entry| *entry)
-    }
-
-    fn try_publish_urls<'a>(
-        &'a self,
-        workers: &'a [Arc<dyn Worker>],
-        retry_import: Option<&Arc<Notify>>,
-    ) -> Option<UrlPublications<'a, G>> {
-        let mut update = self.global_routing_update.lock();
-        for worker in workers {
-            if let Some(retry) = update.cleaning_urls.get_mut(worker.url()) {
-                if let Some(wake) = retry_import {
-                    *retry = Some(Arc::clone(wake));
-                }
-                return None;
-            }
-        }
-        for worker in workers {
-            *update
-                .publishing_urls
-                .entry(worker.url().to_owned())
-                .or_default() += 1;
-        }
-        Some(UrlPublications {
-            registry: self,
-            workers,
-        })
-    }
-
-    /// Wait without occupying an executor thread or reserving part of a batch.
-    /// Hold the returned claim through validation and synchronous publication only.
-    pub async fn claim_registration_batch<'a>(
-        &'a self,
-        workers: &'a [Arc<dyn Worker>],
-    ) -> UrlPublications<'a, G> {
-        loop {
-            // Subscribe before checking so a release before the first poll isn't lost.
-            let finished = self.cleanup_finished.notified();
-            if let Some(claim) = self.try_publish_urls(workers, None) {
-                return claim;
-            }
-            finished.await;
-        }
-    }
-
-    /// Claim an absent worker's exact URL while deleting URL-keyed state on a
-    /// blocking thread. Only a fresh registration at this URL has to wait. The
-    /// claim holds no registry lock; drop it before calling back into membership.
-    #[must_use = "do not evict unless the URL was claimed; hold the claim until eviction ends"]
-    pub fn claim_url_cleanup<'a>(&'a self, url: &'a str) -> Option<UrlCleanup<'a, G>> {
-        let mut update = self.global_routing_update.lock();
-        self.url_cleaned.wait_while(&mut update, |u| {
-            u.cleaning_urls.contains_key(url) || u.publishing_urls.contains_key(url)
-        });
-        if self.get_by_url(url).is_some() {
-            return None;
-        }
-        update.cleaning_urls.insert(url.to_owned(), None);
-        Some(UrlCleanup {
-            registry: self,
-            url,
-        })
     }
 
     /// Whether a worker this node owns serves the canonical model `model_id`.
@@ -3319,7 +3213,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // A cleanup may have claimed this URL while it was vacant, even if a
         // reservation already named this ID. Wait outside the mutation, overload
         // and publication locks, then resolve the binding again as for a lost ID.
-        let cleaning = update.cleaning_urls.contains_key(worker.url());
+        let cleaning = update.cleaning_url(worker.url());
         if cleaning
             || self
                 .url_to_id
@@ -3338,9 +3232,7 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(_write);
             drop(_drain);
             if cleaning {
-                let mut update = self.global_routing_update.lock();
-                self.url_cleaned
-                    .wait_while(&mut update, |u| u.cleaning_urls.contains_key(worker.url()));
+                self.wait_for_url_cleanup(worker.url());
             }
             return self.register_inner(worker, origin, use_reservation);
         }
