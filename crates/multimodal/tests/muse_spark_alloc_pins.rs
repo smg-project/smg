@@ -378,3 +378,114 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
         "Luma8 + Rgba8 adjacent equal-size run must match single-image calls"
     );
 }
+
+#[test]
+fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "warm alloc pins count the calling thread alone"
+    );
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+    let make = |w: u32, h: u32, seed: u8| {
+        let raw: Vec<u8> = (0..w as usize * h as usize * 3)
+            .map(|i| ((i * 23 + seed as usize * 41) % 251) as u8)
+            .collect();
+        DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, raw).expect("rgb"))
+    };
+    let one_crop = make(315, 300, 1);
+    let multi_band = make(1024, 768, 2);
+    let pair_a = make(350, 315, 3);
+    let pair_b = make(350, 315, 4);
+    let proc = MuseSparkVisionProcessor::new();
+
+    // Warm large-alloc (>= 256 KiB) literals on x86-64: 0 for single images (wire/frame/band
+    // pooled), 1 for same-size batch-of-2 (only ClipResizeScratch::mid fresh); any clone adds +1.
+    let cases: [(&str, Vec<&DynamicImage>, usize); 3] = [
+        ("one_crop_315x300", vec![&one_crop], 0),
+        ("multi_band_1024x768", vec![&multi_band], 0),
+        ("batch2_350x315", vec![&pair_a, &pair_b], 1),
+    ];
+
+    for (label, batch, want_large_x86) in cases {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        // Two warmup calls warm both `KEPT_KERNELS` and `BufferPool`.
+        for _ in 0..2 {
+            let out = proc
+                .preprocess_wire(&batch, EncoderDtype::BFloat16)
+                .expect("bf16 supported")
+                .expect("warm call");
+            buffer_pool::recycle(
+                out.encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .expect("bf16 bytes"),
+            );
+        }
+        let (bytes, count) = std::thread::scope(|s| {
+            s.spawn(|| {
+                counted(|| {
+                    let out = proc
+                        .preprocess_wire(&batch, EncoderDtype::BFloat16)
+                        .expect("bf16 supported")
+                        .expect("measured call");
+                    out.encoder_input
+                        .into_bytes_as(EncoderDtype::BFloat16)
+                        .expect("bf16 bytes")
+                })
+            })
+            .join()
+            .expect("pin thread")
+        });
+        buffer_pool::recycle(bytes);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            count.large, want_large_x86,
+            "{label}: warm pooled bf16 road large allocs must match literal pin: {count:?}"
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = want_large_x86;
+            assert!(
+                count.large >= 1,
+                "{label}: non-x86 unpooled road must allocate resized frame(s): {count:?}"
+            );
+        }
+    }
+
+    // Refused pooled frame / reuse_buf reservation returns ReserveRefused and leaks no wire buffer.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use llm_multimodal::vision::TransformError;
+
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let frame_cap = buffer_pool::allocation_capacity(336 * 308 * 3);
+        assert_eq!(frame_cap, 512 << 10);
+        let refuse_frame = common::counting_alloc::refuse(frame_cap);
+        let err_single = proc
+            .preprocess_wire(&[&one_crop], EncoderDtype::BFloat16)
+            .expect("bf16 supported")
+            .expect_err("refused pooled frame must fail");
+        let err_pair = proc
+            .preprocess_wire(&[&pair_a, &pair_b], EncoderDtype::BFloat16)
+            .expect("bf16 supported")
+            .expect_err("refused pooled reuse_buf must fail");
+        drop(refuse_frame);
+        assert!(
+            matches!(err_single, TransformError::ReserveRefused(_)),
+            "single frame refusal must be ReserveRefused, got {err_single:?}"
+        );
+        assert!(
+            matches!(err_pair, TransformError::ReserveRefused(_)),
+            "pair reuse_buf refusal must be ReserveRefused, got {err_pair:?}"
+        );
+        assert!(
+            buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet() >= 6 << 20,
+            "refused frame and reuse_buf paths must return both wire buffers (2 MiB + 4 MiB)"
+        );
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after OOM");
+    }
+}

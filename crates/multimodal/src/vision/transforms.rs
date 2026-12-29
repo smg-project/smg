@@ -8106,6 +8106,31 @@ pub(crate) fn resize_lanczos_torch_aa_rgb_into(
     out_h: u32,
     out: &mut [u8],
 ) -> Result<()> {
+    resize_lanczos_torch_aa_rgb_into_with(data, width, height, out_w, out_h, Buffers::Fresh, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn resize_lanczos_torch_aa_rgb_into_pooled(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+    out: &mut [u8],
+) -> Result<()> {
+    resize_lanczos_torch_aa_rgb_into_with(data, width, height, out_w, out_h, Buffers::Pooled, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn resize_lanczos_torch_aa_rgb_into_with(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+    buffers: Buffers,
+    out: &mut [u8],
+) -> Result<()> {
     let expected_out = check_lanczos_torch_aa_rgb_args(data, width, height, out_w, out_h)?;
     if out.len() != expected_out {
         return Err(TransformError::ShapeError(format!(
@@ -8118,7 +8143,7 @@ pub(crate) fn resize_lanczos_torch_aa_rgb_into(
         (width, height),
         (out_w, out_h),
         (PilResizeFilter::Lanczos, KernelQuantization::TorchUint8),
-        Buffers::Fresh,
+        buffers,
         out,
     );
     Ok(())
@@ -14016,6 +14041,199 @@ mod tests {
                 assert!(bad.iter().all(|&b| b == 0xa5));
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn resize_lanczos_torch_aa_rgb_into_pooled_reuses_band_and_matches_sweep() {
+        static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let make_rgb = |w: u32, h: u32, seed: u64| -> Vec<u8> {
+            (0..(w as usize) * (h as usize) * 3)
+                .map(|i| {
+                    let v = (i as u64)
+                        .wrapping_mul(37)
+                        .wrapping_add(seed.wrapping_mul(131));
+                    ((v ^ (v >> 8)) & 0xff) as u8
+                })
+                .collect()
+        };
+
+        buffer_pool::with_pool(&TEST_POOL, || {
+            let src_a = make_rgb(315, 300, 1);
+            let src_b = make_rgb(315, 300, 2);
+            let expected_b = {
+                let mut ref_out = vec![0x11_u8; 336 * 308 * 3];
+                resize_lanczos_torch_aa_rgb_into(&src_b, 315, 300, 336, 308, &mut ref_out).unwrap();
+                ref_out
+            };
+
+            let band_cap = buffer_pool::allocation_capacity(300 * 336 * 3);
+            assert_eq!(band_cap, 512 << 10);
+            // Empty-pool call must populate exactly one 512 KiB band buffer.
+            let mut cold_out = vec![0x5A_u8; 336 * 308 * 3];
+            resize_lanczos_torch_aa_rgb_into_pooled(&src_a, 315, 300, 336, 308, &mut cold_out)
+                .unwrap();
+            assert_eq!(TEST_POOL.held(), band_cap, "empty-pool call must pool band");
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0);
+
+            let mut seed_buf = buffer_pool::take_kept(300 * 336 * 3);
+            seed_buf.fill(0x5A);
+            let seed_ptr = seed_buf.as_ptr();
+            buffer_pool::recycle(seed_buf);
+            // Move seeded band to `aside`: an unpooled revert leaves it there to be freed.
+            assert_eq!(TEST_POOL.trim_if_quiet(), 0);
+            assert_eq!(TEST_POOL.held(), band_cap);
+
+            // Warm with a distinct image first so release builds cannot pass on matching pixels.
+            let mut warm_out = vec![0x5A_u8; 336 * 308 * 3];
+            resize_lanczos_torch_aa_rgb_into_pooled(&src_a, 315, 300, 336, 308, &mut warm_out)
+                .unwrap();
+            assert_eq!(
+                TEST_POOL.trim_if_quiet(),
+                0,
+                "warm call must reuse aside band"
+            );
+            let mut got_b = vec![0xA5_u8; 336 * 308 * 3];
+            resize_lanczos_torch_aa_rgb_into_pooled(&src_b, 315, 300, 336, 308, &mut got_b)
+                .unwrap();
+            assert_eq!(got_b, expected_b, "315x300->336x308 pooled vs unpooled");
+            assert_eq!(
+                TEST_POOL.trim_if_quiet(),
+                0,
+                "315x300 call must reuse aside band"
+            );
+
+            // Shorter image (280x280 -> 320x252, band 268,800 B -> same 512 KiB class) on the same
+            // pooled band buffer after 315x300 (band 302,400 B).
+            let src_short = make_rgb(280, 280, 3);
+            let mut ref_short = vec![0x11_u8; 320 * 252 * 3];
+            resize_lanczos_torch_aa_rgb_into(&src_short, 280, 280, 320, 252, &mut ref_short)
+                .unwrap();
+            let mut got_short = vec![0xA5_u8; 320 * 252 * 3];
+            resize_lanczos_torch_aa_rgb_into_pooled(&src_short, 280, 280, 320, 252, &mut got_short)
+                .unwrap();
+            assert_eq!(
+                got_short, ref_short,
+                "280x280->320x252 shorter image after 315x300"
+            );
+            assert_eq!(
+                TEST_POOL.trim_if_quiet(),
+                0,
+                "280x280 call must reuse aside band"
+            );
+            assert_eq!(
+                TEST_POOL.held(),
+                band_cap,
+                "band buffer must return to pool"
+            );
+            let popped = buffer_pool::take_kept(300 * 336 * 3);
+            assert_eq!(
+                popped.as_ptr(),
+                seed_ptr,
+                "pooled resize must reuse seeded band"
+            );
+            buffer_pool::recycle(popped);
+
+            let mut bad = vec![0xA5_u8; 336 * 308 * 3 - 1];
+            let err = resize_lanczos_torch_aa_rgb_into_pooled(&src_b, 315, 300, 336, 308, &mut bad)
+                .expect_err("short destination must fail");
+            assert!(matches!(err, TransformError::ShapeError(_)), "got {err:?}");
+            assert!(bad.iter().all(|&b| b == 0xA5));
+            assert_eq!(
+                TEST_POOL.held(),
+                band_cap,
+                "error must leave pool untouched"
+            );
+
+            // Seeded sweep >= 2,048 shapes: aspect 1:1..40:1, sides 1..=4096, scales 1.1x..20x,
+            // plus edge sizes around band/block/tile/256 KiB boundaries.
+            const SEED: u64 = 0x5EED_CAFE_1484_0001;
+            let mut rng = SEED;
+            let mut next = || -> u64 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let edges: [(u32, u32, u32, u32); 16] = [
+                (1, 1, 1, 1),
+                (1, 4096, 1, 102),
+                (4096, 1, 102, 1),
+                (4096, 2, 103, 2),
+                (2, 4096, 2, 103),
+                (255, 255, 256, 256),
+                (256, 256, 257, 257),
+                (280, 308, 280, 308),
+                (307, 307, 308, 308),
+                (309, 309, 308, 308),
+                (600, 350, 616, 364),
+                (350, 600, 364, 616),
+                (19, 760, 7, 280),
+                (760, 19, 280, 7),
+                (17, 17, 340, 340),
+                (340, 340, 17, 17),
+            ];
+            let ratios: [(u32, u32); 7] =
+                [(1, 1), (16, 9), (9, 16), (1, 8), (8, 1), (1, 40), (40, 1)];
+            for case_idx in 0..2048_usize {
+                let (in_w, in_h, out_w, out_h) = if case_idx < edges.len() {
+                    edges[case_idx]
+                } else {
+                    let (rw, rh) = ratios[case_idx % ratios.len()];
+                    let max_base = ((8_192 / (rw * rh)).isqrt()).clamp(1, 64);
+                    let base = 1 + (next() as u32 % max_base);
+                    let in_w = (base * rw).clamp(1, 4096);
+                    let in_h = (base * rh).clamp(1, 4096);
+                    let upscale = (next() & 1) == 0;
+                    let scale_x10 = 11 + (next() as u32 % 190);
+                    let (mut ow, mut oh) = if upscale {
+                        (
+                            (in_w.saturating_mul(scale_x10) / 10).clamp(1, 4096),
+                            (in_h.saturating_mul(scale_x10) / 10).clamp(1, 4096),
+                        )
+                    } else {
+                        (
+                            (in_w * 10 / scale_x10).clamp(1, 4096),
+                            (in_h * 10 / scale_x10).clamp(1, 4096),
+                        )
+                    };
+                    let budget = 16_384_u32;
+                    while ow.saturating_mul(oh) > budget && (ow > 1 || oh > 1) {
+                        if ow >= oh && ow > 1 {
+                            ow = (ow / 2).max(1);
+                        } else {
+                            oh = (oh / 2).max(1);
+                        }
+                    }
+                    (in_w, in_h, ow, oh)
+                };
+                let src = make_rgb(in_w, in_h, SEED.wrapping_add(case_idx as u64));
+                let out_len = out_w as usize * out_h as usize * 3;
+                let mut ref_out = vec![0x11_u8; out_len];
+                let mut got_out = vec![if case_idx & 1 == 0 { 0x5A } else { 0xA5 }; out_len];
+                resize_lanczos_torch_aa_rgb_into(&src, in_w, in_h, out_w, out_h, &mut ref_out)
+                    .unwrap();
+                resize_lanczos_torch_aa_rgb_into_pooled(
+                    &src,
+                    in_w,
+                    in_h,
+                    out_w,
+                    out_h,
+                    &mut got_out,
+                )
+                .unwrap();
+                assert_eq!(
+                    got_out, ref_out,
+                    "seed={SEED:#x} case={case_idx} {in_w}x{in_h}->{out_w}x{out_h}"
+                );
+            }
+
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0, "private pool must drain to 0");
+        });
     }
 
     #[test]
