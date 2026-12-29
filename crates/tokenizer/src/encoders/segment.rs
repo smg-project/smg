@@ -55,7 +55,7 @@ pub(crate) struct PromptSegment {
     /// marker string inside message text stays text.
     allow_special: bool,
     /// 1-based sealed static tag ID (`0` when uncached; `1..=SEAM_TAG_COUNT` pieced
-    /// via [`k3_tags::STATIC_SEAM_TABLES`]; `11..=STATIC_TAG_COUNT` unsplit cached).
+    /// via [`k3_tags::STATIC_SEAM_TABLES`]; `38..=STATIC_TAG_COUNT` unsplit cached).
     tag_id: u8,
 }
 
@@ -147,15 +147,6 @@ impl PromptSegment {
             i => k3_tags::STATIC_SEAM_TABLES[i - 1],
         }
     }
-
-    #[inline]
-    pub(crate) fn cow_text(text: Cow<'static, str>) -> Self {
-        Self {
-            text: SegmentText(text),
-            allow_special: false,
-            tag_id: 0,
-        }
-    }
 }
 
 /// The flat prompt string: segment texts concatenated in order.
@@ -203,36 +194,11 @@ mod tests {
             ("control", PromptSegment::control("c")),
             ("text", PromptSegment::text("t")),
             ("static_text", PromptSegment::static_text("s")),
-            ("cow_text", PromptSegment::cow_text(Cow::Borrowed("w"))),
         ] {
             assert_eq!(seg.tag_index(), None, "{label}: tag_index");
             assert!(seg.seam_offsets().is_empty(), "{label}: seams");
         }
-        let all: [PromptSegment; STATIC_TAG_COUNT] = [
-            PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN),
-            PromptSegment::from_static_tag(k3_tags::ROLE_SYSTEM_PLAIN),
-            PromptSegment::from_static_tag(k3_tags::ROLE_ASSISTANT_PLAIN),
-            PromptSegment::from_static_tag(k3_tags::ROLE_USER_NAME),
-            PromptSegment::from_static_tag(k3_tags::ROLE_SYSTEM_NAME),
-            PromptSegment::from_static_tag(k3_tags::ROLE_ASSISTANT_NAME),
-            PromptSegment::from_static_tag(k3_tags::SYS_TOOL_DECLARE),
-            PromptSegment::from_static_tag(k3_tags::SYS_THINKING_EFFORT),
-            PromptSegment::from_static_tag(k3_tags::SYS_TOOL_CHOICE),
-            PromptSegment::from_static_tag(k3_tags::SYS_RESPONSE_FORMAT),
-            PromptSegment::from_static_tag(k3_tags::THINK),
-            PromptSegment::from_static_tag(k3_tags::RESPONSE),
-            PromptSegment::from_static_tag(k3_tags::TOOLS),
-            PromptSegment::from_static_tag(k3_tags::MESSAGE),
-            PromptSegment::from_static_tag(k3_tags::QUOTE),
-            PromptSegment::from_static_tag(k3_tags::JSON),
-            PromptSegment::from_static_tag(k3_tags::CALL),
-            PromptSegment::from_static_tag(k3_tags::ARGUMENT),
-            PromptSegment::from_static_tag(k3_tags::OPEN),
-            PromptSegment::from_static_tag(k3_tags::CLOSE),
-            PromptSegment::from_static_tag(k3_tags::SEP),
-            PromptSegment::from_static_tag(k3_tags::END_OF_MSG),
-            PromptSegment::from_static_tag(k3_tags::MEDIA_ANCHOR),
-        ];
+        let all = super::super::tests::all_static_tag_segments();
         for (idx, seg) in all.iter().enumerate() {
             let tag_id = idx + 1;
             assert_eq!(
@@ -247,7 +213,7 @@ mod tests {
             );
             assert_eq!(
                 seg.allow_special(),
-                tag_id >= 19,
+                tag_id >= 49,
                 "tag_id={tag_id} (idx={idx}) allow_special"
             );
         }
@@ -272,7 +238,7 @@ mod tests {
         );
         assert!(
             format!("{:?}", PromptSegment::from_static_tag(k3_tags::MESSAGE))
-                .contains("tag_id: 14")
+                .contains("tag_id: 41")
         );
     }
 
