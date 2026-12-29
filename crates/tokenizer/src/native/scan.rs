@@ -375,6 +375,8 @@ impl Roles {
         self.words_end::<SCAN>(text, pos, bit, stop)
     }
 
+    /// With `ASCII`, `text` must be all ASCII and the word scan reads no `stop`: the caller has
+    /// read that no stop class holds an ASCII member of the set, as for `run_end_as_in`.
     #[inline(always)]
     pub(super) fn run_end_as_in_by<const SCAN: u8, const ASCII: bool>(
         &self,
@@ -413,6 +415,7 @@ impl Roles {
         self.run_end_as_in::<SCAN>(text, pos, bit, stop)
     }
 
+    // Separate from `run_end_ascii_rest`: sharing it adds ~0.8% encode on uncased single-stage.
     #[cold]
     #[inline(never)]
     fn run_end_ascii_in_rest<const SCAN: u8>(bytes: &[u8], mut pos: usize) -> usize {

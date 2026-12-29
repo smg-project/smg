@@ -253,7 +253,7 @@ impl Scanner {
         self.pieces_by_blocks::<true, F>(text, &mut f);
     }
 
-    /// Non-block route decided from the caller's word-scan and ASCII flags.
+    /// Route once the word-block path is ruled out; checks the text for bytewise blocks.
     #[inline(always)]
     fn other_route(&self, text: &str, words: bool, ascii: bool) -> OtherRoute {
         if words {
