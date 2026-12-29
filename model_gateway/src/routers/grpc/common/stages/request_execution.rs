@@ -1906,7 +1906,8 @@ async fn await_prepared_prefill(
             result => return Ok(result),
         },
         failure = encode_dispatch_failed(Some(&mut race.watch)) => (failure, None),
-        () = tokio::time::sleep_until(deadline) => return Ok(Err(limits.expired())),
+        // Neither the layout timer nor the encoder's own timeout is a prefill sample.
+        () = tokio::time::sleep_until(deadline) => return Ok(Err(encode_verdict(limits.expired()))),
     };
     // The encoder RPC can time out on the same tick as the grace timer.
     if tokio::time::Instant::now() >= deadline
@@ -2072,10 +2073,6 @@ async fn execute_parallel_pd(
                 let mut response = encode_refusal();
                 response.extensions_mut().insert(refused);
                 return Err(response);
-            }
-            // Expiry while waiting for embeddings is not an answer from prefill.
-            Ok(Err(error)) if smg_grpc_client::is_request_timeout(&error) => {
-                return Err(error.to_http_error("prepared_input", error.message().to_owned()));
             }
             Ok(Err(error)) => {
                 tell_sampled_prefill_failure(&prefill_guard, &error);
@@ -2923,6 +2920,8 @@ fn encode_dispatch_failure_response_for(status: &tonic::Status) -> Response {
     if status.metadata().contains_key(ENCODE_VERDICT_METADATA_KEY) {
         let mut response = if let Some(fault) = status.media_fault() {
             status.to_http_error(status.media_code().as_str(), status.media_message(fault))
+        } else if status.code() == tonic::Code::DeadlineExceeded {
+            status.to_http_error("prepared_input", status.message().to_owned())
         } else {
             status.to_http_error("invalid_request", status.client_message().to_string())
         };
@@ -4241,6 +4240,15 @@ pub(crate) mod tests {
         );
     }
 
+    fn assert_encode_timeout(workers: &WorkerSelection, status: &tonic::Status, code: &str) {
+        assert!(is_encode_dispatch_failure(status));
+        let conn = metrics_labels::CONNECTION_GRPC;
+        let response = pd_side_error(PdSide::Prefill, conn, status, workers);
+        assert_eq!(response.status(), http::StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(response.headers()[error::HEADER_X_SMG_ERROR_CODE], code);
+        assert!(!is_retryable_response(&response));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn prepared_retry_preserves_the_worker_verdict_at_the_deadline() {
         let workers = tokenspeed_pair();
@@ -4252,48 +4260,35 @@ pub(crate) mod tests {
             layout: at,
             request: Some(request),
         };
-        let failed: SideDispatch = Box::pin(async { Err(tonic::Status::not_found("prefill")) });
-        let result =
-            tokio::time::timeout_at(at, await_prepared_prefill(failed, &mut race, limits)).await;
-        assert!(matches!(result, Ok(Ok(Err(s))) if s.code() == tonic::Code::NotFound));
-        assert!(
-            matches!(await_prepared_prefill(never_answers(), &mut race, limits).await, Ok(Err(s)) if smg_grpc_client::is_request_timeout(&s))
-        );
-        race.watch.request_deadline = Some(request);
-        tx.send_replace(Some(EncodeDispatchFailure::Status(Box::new(
-            tonic::Status::deadline_exceeded("encoder"),
-        ))));
-        let failed: SideDispatch = Box::pin(async { Err(tonic::Status::not_found("prefill")) });
-        assert!(
-            matches!(await_prepared_prefill(failed, &mut race, limits).await, Ok(Err(s)) if s.code() == tonic::Code::NotFound)
-        );
-        assert!(
-            matches!(await_prepared_prefill(never_answers(), &mut race, limits).await, Ok(Err(s)) if smg_grpc_client::is_request_timeout(&s) && is_encode_dispatch_failure(&s))
-        );
-        // After layout export the same watch still owns the encoder acknowledgement.
-        let failure = encode_dispatch_failed(Some(&mut race.watch)).await;
-        let verdict = race.verdict(&failure);
-        assert!(is_encode_dispatch_failure(&verdict));
-        assert!(smg_grpc_client::is_request_timeout(&verdict));
-        assert_eq!(
-            encode_dispatch_failure_response_for(&verdict).status(),
-            http::StatusCode::GATEWAY_TIMEOUT
-        );
+        let local = PreparedDeadline {
+            layout: at,
+            request: None,
+        };
+        let timeout =
+            EncodeDispatchFailure::Status(Box::new(tonic::Status::deadline_exceeded("ack")));
+        // Preserve a definitive prefill error, whichever timer wins the race.
+        for reply in [None, Some(timeout)] {
+            tx.send_replace(reply);
+            let failed: SideDispatch = Box::pin(async { Err(tonic::Status::not_found("prefill")) });
+            let result =
+                tokio::time::timeout_at(at, await_prepared_prefill(failed, &mut race, limits))
+                    .await;
+            assert!(matches!(result, Ok(Ok(Err(s))) if s.code() == tonic::Code::NotFound));
+            for (deadline, code) in [(local, "prepared_input"), (limits, "call_upstream_timeout")] {
+                let Ok(Err(status)) =
+                    await_prepared_prefill(never_answers(), &mut race, deadline).await
+                else {
+                    panic!("expected layout timeout")
+                };
+                assert_encode_timeout(&workers, &status, code);
+            }
+        }
         let (layout, rx) = oneshot::channel();
         layout.send(vec![7]).unwrap();
         let mut decode = ProtoGenerateRequest::Sglang(Box::default());
         let error = limits.attach(rx, &mut decode).await.unwrap_err();
         assert!(smg_grpc_client::is_request_timeout(&error));
         assert!(decode.as_sglang().prepared_input.is_empty());
-        race.watch.request_deadline = None;
-        let local = PreparedDeadline {
-            layout: at,
-            request: None,
-        };
-        assert!(
-            matches!(await_prepared_prefill(never_answers(), &mut race, local).await,
-            Ok(Err(s)) if s.code() == tonic::Code::DeadlineExceeded && !smg_grpc_client::is_request_timeout(&s) && is_encode_dispatch_failure(&s))
-        );
         tx.send_replace(Some(encoder_media_fault(
             smg_grpc_client::WorkerMediaFault::Client,
             "invalid_multimodal_request",
@@ -5159,6 +5154,20 @@ pub(crate) mod tests {
             .expect("image produces a prepared plan")
     }
 
+    fn prepared_workers(encoder: Arc<dyn Worker>) -> WorkerSelection {
+        use crate::routers::grpc::context::EncodeWorkerAssignment;
+
+        WorkerSelection::Disaggregated {
+            encode_assignments: Some(vec![EncodeWorkerAssignment {
+                item_index: 0,
+                worker: encoder,
+            }]),
+            prefill: prepared_epd_worker(WorkerType::Prefill),
+            decode: prepared_epd_worker(WorkerType::Decode).into(),
+            runtime_type: RuntimeType::Sglang,
+        }
+    }
+
     #[test]
     fn pd_fanout_splits_prepared_epd_samples_with_unique_rooms_and_rids() {
         use std::collections::HashSet;
@@ -5166,17 +5175,7 @@ pub(crate) mod tests {
         use prost::Message as _;
         use smg_grpc_client::sglang_managed::{proto as managed_proto, LAYOUT, VERSION};
 
-        use crate::routers::grpc::context::EncodeWorkerAssignment;
-
-        let workers = WorkerSelection::Disaggregated {
-            encode_assignments: Some(vec![EncodeWorkerAssignment {
-                item_index: 0,
-                worker: prepared_epd_worker(WorkerType::Encode),
-            }]),
-            prefill: prepared_epd_worker(WorkerType::Prefill),
-            decode: prepared_epd_worker(WorkerType::Decode).into(),
-            runtime_type: RuntimeType::Sglang,
-        };
+        let workers = prepared_workers(prepared_epd_worker(WorkerType::Encode));
         let prepared = prepared_image_plan(3);
         let proto_request = ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
             request_id: "epd-fan".to_string(),
@@ -5212,6 +5211,70 @@ pub(crate) mod tests {
             assert!(prefill_rids.insert(binding.prefill_rid));
             assert!(decode_rids.insert(binding.decode_rid));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepared_encode_timeout_after_layout_is_terminal() {
+        use smg_worker::pd::prepared_input::CAPABILITY_LABEL;
+
+        use crate::routers::grpc::backend_client::tests::{
+            spawn_scripted_sglang_encoder_with_labels, ScriptedEncodeReply,
+        };
+
+        let replies = (0..3)
+            .map(|_| ScriptedEncodeReply::Immediate(Err(tonic::Status::deadline_exceeded("ack"))))
+            .collect();
+        let (encoder, server) = spawn_scripted_sglang_encoder_with_labels(
+            replies,
+            CircuitBreakerConfig::default(),
+            &[(CAPABILITY_LABEL, &prepared_epd_cap(WorkerType::Encode))],
+        )
+        .await;
+        let workers = prepared_workers(encoder);
+        let request = ProtoGenerateRequest::Sglang(Box::default());
+        let mut subs = pd_fanout_requests(&request, 3, &workers, None);
+        let mut single = subs.pop().unwrap();
+        let ledger = AttemptLedger::default();
+        let mut plan = prepared_image_plan(1);
+        let delay = Duration::from_secs(5);
+        plan.limit_deadline(RequestDeadline::after(delay));
+        let mut count = CountAtSend::default();
+        let mut jobs =
+            launch_fanout_prepared_encodes(&mut subs, plan.clone(), &workers, &mut count, &ledger)
+                .unwrap();
+        assert_eq!(jobs.len(), 2);
+        let mut watch = None;
+        let (_, at) = prepare_epd_attempt(
+            &mut single,
+            &workers,
+            Some(EncodeOutputs::PreparedInput(Box::new(plan))),
+            &mut watch,
+            &mut classic_ahead(&workers),
+            &ledger,
+        )
+        .await
+        .unwrap();
+        jobs.push((watch.unwrap(), at.unwrap()));
+        // Export every layout before polling the encoder acknowledgements.
+        for (decode, (_, at)) in subs.iter_mut().chain([&mut single]).zip(&jobs) {
+            let (tx, rx) = oneshot::channel();
+            tx.send(vec![7]).unwrap();
+            attach_decode_layout(*at, rx, decode).await.unwrap();
+        }
+        tokio::time::advance(delay).await;
+        tokio::time::resume();
+        for (watch, _) in jobs {
+            let race = encode_race(workers.prefill_worker().unwrap(), watch);
+            let dispatch =
+                dispatch_pd_sides(never_answers(), never_answers(), None, Some(race), None);
+            let PdDispatchOutcome::FailedFirst { error, .. } =
+                tokio::time::timeout(delay, dispatch).await.unwrap()
+            else {
+                panic!("missing encoder verdict")
+            };
+            assert_encode_timeout(&workers, &error, "call_upstream_timeout");
+        }
+        server.abort();
     }
 
     #[tokio::test(start_paused = true)]
