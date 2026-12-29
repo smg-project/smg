@@ -34,7 +34,7 @@ Its marks are the design's three: **[built]** is on main as described, **[partly
 | 18 | The workers a tree decision reads over a large list | decided: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off | (a) **[built]** |
 | 19 | A worker whose card states a context window of 0 | decided: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself | (a) **[built]** |
 | 20 | The requests that the KV limits leave to load | decided: (a) the engine judges the worker a request would follow, under every document | rule 6, for `cache_aware` where `--balance-token-usage-threshold` or `--overload-token-usage-threshold` is under 1 | (a) **[built]** |
-| 21 | An encoder over its thresholds beside an open one | decided: (a) the engine keeps the encoder overload veto while any encoder is open | rule 6, for an `epd` binding that steers, where an open encoder serves no pair the request can use | (a) **[built]** |
+| 21 | An encoder over its thresholds beside an open one | decided: (a) the engine keeps the encoder overload veto while any encoder is open | rule 6, for an `epd` binding that steers, where an open encoder serves no pair classic can place | (a) **[built]** |
 
 ### Decision 1: the name of a cache partition
 
@@ -714,7 +714,7 @@ The engine's rule stays, and the help of both flags says what each means under `
 
 ### Decision 21: an encoder over its thresholds beside an open one
 
-*Needed for:* rule 6 (section 1), for an `epd` binding that steers, where an open encoder serves no pair the request can use and an overloaded one does.
+*Needed for:* rule 6 (section 1), for an `epd` binding that steers, where an open encoder serves no pair classic can place and an overloaded one does.
 
 With overload shedding off, the encode pass lifts the encoder overload veto only where it left no encoder open (section 5.6, step 8).
 In a model with two encode classes, one open encoder keeps the veto on every overloaded encoder.
