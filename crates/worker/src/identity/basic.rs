@@ -1402,41 +1402,43 @@ impl BasicWorker {
         self.breaker_state(rt) != CircuitState::Open
     }
 
-    /// Whether a published transport cooldown still runs. The first read past its end publishes the
-    /// state without it, from the facts, so a newer failure's cooldown stands.
+    /// Whether the published state is stale or holds a cooldown. A routing read asks this behind the
+    /// live facts: ahead of them, a failure just before another veto ends would go unseen.
+    #[inline(always)]
+    fn doubted(rt: &WorkerRuntime) -> bool {
+        rt.published_state() & (STALE_BIT | COOLDOWN_BIT) != 0
+    }
+
+    /// Whether a cooldown still runs, for a doubted state. A stale state, or one past its cooldown's
+    /// end, is published again from the facts, so a newer failure's cooldown stands.
+    #[cold]
     #[inline(never)]
     fn cooling_down(&self, rt: &Arc<WorkerRuntime>) -> bool {
-        if rt.published_state() & COOLDOWN_BIT == 0 {
-            return false;
-        }
         let running = rt.in_transport_cooldown();
-        if !running && !self.superseded.load(Ordering::Acquire) {
+        let stale = rt.published_state() & STALE_BIT != 0;
+        if (stale || !running) && !self.superseded.load(Ordering::Acquire) {
             self.publish_state_under(rt, false, None);
         }
         running
     }
 
-    /// The rare road of a routing read, for a published `code` that is stale or holds a cooldown:
-    /// publishes a stale one again, and returns whether a cooldown runs.
-    #[cold]
-    #[inline(never)]
-    fn doubted(&self, rt: &Arc<WorkerRuntime>, code: u8) -> bool {
-        if code & STALE_BIT != 0 {
-            self.publish_state_under(rt, false, None);
-        }
-        self.cooling_down(rt)
-    }
-
+    /// Counted: a copy of the state costs a decision over a large pool a percent, so it is built in
+    /// the caller's return slot, and the facts are read through one reference.
     #[inline(always)]
     fn live_routing_state(&self, rt: &Arc<WorkerRuntime>) -> RoutingState {
-        RoutingState {
-            healthy: rt.status() == WorkerStatus::Ready,
+        let facts: &WorkerRuntime = rt;
+        let mut state = RoutingState {
+            healthy: facts.status() == WorkerStatus::Ready,
             can_execute: self.breaker_allows(rt),
-            load: rt.load(),
-            processed: rt.processed_requests(),
-            overloaded: rt.is_overloaded(),
-            stalled: rt.stall_reason().is_some(),
+            load: facts.load(),
+            processed: facts.processed_requests(),
+            overloaded: facts.is_overloaded(),
+            stalled: facts.stall_reason().is_some(),
+        };
+        if Self::doubted(facts) && self.cooling_down(rt) {
+            state.stalled = true;
         }
+        state
     }
 
     /// Returns `true` when this starts a cooldown, `false` when it extends one.
@@ -2223,21 +2225,19 @@ impl Worker for BasicWorker {
         if code == AVAILABLE_CODE {
             return true;
         }
-        if code & (STALE_BIT | COOLDOWN_BIT) != 0 && self.doubted(&rt, code) {
-            return false;
-        }
-        rt.status() == WorkerStatus::Ready
+        let available = rt.status() == WorkerStatus::Ready
             && !rt.is_overloaded()
             && rt.stall_reason().is_none()
-            && self.breaker_allows(&rt)
+            && self.breaker_allows(&rt);
+        !(Self::doubted(&rt) && self.cooling_down(&rt)) && available
     }
 
     fn is_healthy_and_eligible(&self) -> bool {
         let rt = self.runtime.load();
-        rt.status() == WorkerStatus::Ready
+        let eligible = rt.status() == WorkerStatus::Ready
             && !rt.is_overloaded()
-            && rt.stall_reason().is_none()
-            && !(rt.published_state() & COOLDOWN_BIT != 0 && self.cooling_down(&rt))
+            && rt.stall_reason().is_none();
+        !(Self::doubted(&rt) && self.cooling_down(&rt)) && eligible
     }
 
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
@@ -2257,7 +2257,7 @@ impl Worker for BasicWorker {
     fn routing_state(&self) -> RoutingState {
         let rt = self.runtime.load();
         // Every writer of a veto publishes, so an `available` code answers without the breaker's
-        // guard; a stale code is published again from the facts first.
+        // guard.
         let code = rt.published_state();
         if code == AVAILABLE_CODE {
             return RoutingState {
@@ -2267,12 +2267,6 @@ impl Worker for BasicWorker {
                 processed: rt.processed_requests(),
                 overloaded: false,
                 stalled: false,
-            };
-        }
-        if code & (STALE_BIT | COOLDOWN_BIT) != 0 && self.doubted(&rt, code) {
-            return RoutingState {
-                stalled: true,
-                ..self.live_routing_state(&rt)
             };
         }
         self.live_routing_state(&rt)

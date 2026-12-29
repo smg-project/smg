@@ -112,17 +112,71 @@ async fn a_later_failure_moves_the_end_also_past_an_end_nobody_read() {
     assert_eq!(reads(&worker), [true; 3]);
 }
 
+struct Unhook;
+
+impl Drop for Unhook {
+    fn drop(&mut self) {
+        SUMMARY_HOOK.set(None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_ahead_of_the_end_of_another_veto_is_seen_by_the_same_read() {
+    std::thread_local! {
+        static FAILING: std::cell::RefCell<Option<Arc<dyn Worker>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    const BEFORE_BREAKER_MOVE: u8 = 16;
+    type Read = fn(&dyn Worker) -> bool;
+    let each: [(&str, bool, Read); 3] = [
+        ("is_available", false, |w| w.is_available()),
+        ("routing_state", false, |w| w.routing_state().eligible()),
+        ("overload lifted", true, |w| {
+            w.routing_state().eligible_ignoring_overload()
+        }),
+    ];
+    let mut admitted = Vec::new();
+    for (name, overloaded, read) in each {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://engine:1")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker.set_overloaded(overloaded);
+        worker.record_circuit_breaker_outcome(false);
+
+        // The breaker's time has run out. The read that ends it meets a failure ahead of that end.
+        FAILING.set(Some(Arc::clone(&worker)));
+        let _unhook = Unhook;
+        SUMMARY_HOOK.set(Some(|point| {
+            if point == BEFORE_BREAKER_MOVE {
+                if let Some(worker) = FAILING.take() {
+                    fail(&worker);
+                }
+            }
+        }));
+        if read(worker.as_ref()) {
+            admitted.push(name);
+        }
+        assert!(FAILING.take().is_none(), "{name}: the failure raced");
+        advance(COOLDOWN).await;
+        assert!(read(worker.as_ref()), "{name}");
+    }
+    assert!(admitted.is_empty(), "{admitted:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failure_during_the_publish_of_an_expiry_keeps_the_worker_out() {
     std::thread_local! {
         static FAILING: std::cell::RefCell<Option<Arc<WorkerRuntime>>> =
             const { std::cell::RefCell::new(None) };
-    }
-    struct Unhook;
-    impl Drop for Unhook {
-        fn drop(&mut self) {
-            SUMMARY_HOOK.set(None);
-        }
     }
     const AFTER_STATE_STORE: u8 = 9;
 
@@ -324,8 +378,11 @@ impl WorkerReadinessObserver for Seen {
 #[tokio::test(start_paused = true)]
 async fn the_sweep_ends_a_cooldown_nobody_reads_and_vetoes_a_dead_worker_first() {
     let idle = ready("grpc://idle:1");
+    let busy = ready("grpc://busy:1");
+    busy.set_overloaded(true);
     let dead = ready("grpc://dead:1");
-    let seen = [&idle, &dead].map(|worker| Arc::new(Seen(Arc::clone(worker), Mutex::default())));
+    let seen =
+        [&idle, &busy, &dead].map(|worker| Arc::new(Seen(Arc::clone(worker), Mutex::default())));
     let _guards = seen.each_ref().map(|seen| {
         let observer = Arc::clone(seen) as Arc<dyn WorkerReadinessObserver>;
         runtime(&seen.0).register_readiness_observer(observer)
@@ -336,15 +393,17 @@ async fn the_sweep_ends_a_cooldown_nobody_reads_and_vetoes_a_dead_worker_first()
     };
 
     runtime(&dead).note_transport_failure();
-    fail(&idle);
-    fail(&dead);
-    assert_eq!(told(), [vec![false], vec![false]]);
+    [&idle, &busy, &dead].into_iter().for_each(fail);
+    assert_eq!(told(), [vec![false], vec![false], vec![false]]);
 
     // A sweep that runs late meets the stall threshold and the end of the cooldown at once.
     advance(COOLDOWN).await;
-    sweep(&idle);
-    sweep(&dead);
-    assert_eq!(told(), [vec![true], vec![]]);
+    [&idle, &busy, &dead].into_iter().for_each(sweep);
+    assert_eq!(told(), [vec![true], vec![true], vec![]]);
     assert_eq!(runtime(&idle).published_state(), AVAILABLE_CODE);
+    assert_eq!(
+        runtime(&busy).published_routing(),
+        PublishedRouting::Overloaded
+    );
     assert_eq!(dead.stall_reason(), Some(StallReason::Unreachable));
 }
