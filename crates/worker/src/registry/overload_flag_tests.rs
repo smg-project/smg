@@ -330,16 +330,22 @@ fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
 
     let inner = ready_worker("http://127.0.0.1:9738", "m");
     inner.set_overloaded(true);
+    let retired = PoolRoutingSummary::from_workers_gated(&[Arc::clone(&inner)]).expect("gated");
     let id = registry
         .register(without_overload_setter(Arc::clone(&inner)))
         .expect("registers");
     check(1);
     use crate::runtime::PoolRoutingSummary;
 
+    // An intermediate wrapper replacement clears active breaker ownership and retires summaries;
+    // unwrapping back to `inner` must restore ownership for fresh summaries without reviving old ones.
+    assert!(registry.replace(&id, without_overload_setter(Arc::clone(&inner))));
+    assert!(retired.try_snapshot().is_none());
     assert!(registry.replace(&id, Arc::clone(&inner)));
+    assert!(retired.try_snapshot().is_none());
     assert!(
         PoolRoutingSummary::from_workers_gated(&[Arc::clone(&inner)]).is_some(),
-        "wrapper-to-inner replacement sharing runtime must preserve active breaker ownership"
+        "wrapper-to-inner replacement sharing runtime must restore active breaker ownership"
     );
     assert!(inner.is_overloaded());
     assert!(!inner.is_available());

@@ -2215,12 +2215,14 @@ impl<G: Generation> WorkerRegistry<G> {
                     worker_url = old_worker.redacted_url(),
                     "replace() did not preserve shared mutable worker state"
                 );
+                let incoming_basic = (&*new_worker as &dyn Any)
+                    .downcast_ref::<BasicWorker>()
+                    .filter(|b| !b.superseded.load(Ordering::Acquire));
                 let preserves_active_breaker = old_worker
                     .runtime_state()
-                    .zip((&*new_worker as &dyn Any).downcast_ref::<BasicWorker>())
+                    .zip(incoming_basic)
                     .is_some_and(|(old_rt, new_basic)| {
-                        !new_basic.superseded.load(Ordering::Acquire)
-                            && Arc::ptr_eq(&old_rt, &new_basic.runtime.load())
+                        Arc::ptr_eq(&old_rt, &new_basic.runtime.load())
                             && old_rt.is_active_breaker(&new_basic.circuit_breaker.load_full())
                     });
                 if !preserves_active_breaker {
@@ -2230,6 +2232,14 @@ impl<G: Generation> WorkerRegistry<G> {
                             old_rt.clear_active_breaker();
                         }
                         old_rt.invalidate_routing_summaries();
+                    }
+                    if let Some(new_basic) = incoming_basic {
+                        let new_rt = new_basic.runtime.load();
+                        let new_cb = new_basic.circuit_breaker.load_full();
+                        let _publish = new_rt.publish_lock();
+                        if !new_rt.has_active_breaker() {
+                            new_rt.set_active_breaker(new_cb);
+                        }
                     }
                 }
             }
@@ -3263,6 +3273,22 @@ impl<G: Generation> WorkerRegistry<G> {
         Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         if let Some(rt) = worker.runtime_state() {
+            use std::any::Any;
+
+            use crate::identity::basic::BasicWorker;
+
+            if let Some(basic) = (&*worker as &dyn Any)
+                .downcast_ref::<BasicWorker>()
+                .filter(|b| !b.superseded.load(Ordering::Acquire))
+            {
+                let cb = basic.circuit_breaker.load_full();
+                if Arc::ptr_eq(&rt, &basic.runtime.load()) && !rt.has_active_breaker() {
+                    let _publish = rt.publish_lock();
+                    if !rt.has_active_breaker() {
+                        rt.set_active_breaker(cb);
+                    }
+                }
+            }
             rt.set_active_worker(&worker);
         }
         drop(edge);
@@ -3834,8 +3860,10 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(dropped);
         }
         for model_id in emptied_models {
-            if let Some((_, old)) = self.model_index.remove(&model_id) {
+            if self.model_index.contains_key(&model_id) {
                 self.notify_generation(GenerationScope::Model(&model_id), None);
+            }
+            if let Some((_, old)) = self.model_index.remove(&model_id) {
                 if !old.members().is_empty() {
                     self.indexed_models.fetch_sub(1, Ordering::Relaxed);
                 }

@@ -1587,6 +1587,7 @@ impl BasicWorker {
 
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
         let shared_runtime = other.shared_runtime();
+        let private_runtime = self.runtime.load_full();
         let same_engine = self.same_engine_identity(
             other.metadata.spec.connection_mode,
             other.metadata.spec.runtime_type,
@@ -1599,7 +1600,18 @@ impl BasicWorker {
         }
         let existing_cb = self.circuit_breaker.load_full();
         let other_cb = other.circuit_breaker.load_full();
-        if other_cb.config() == existing_cb.config() {
+        let same_config = other_cb.config() == existing_cb.config();
+        if !Arc::ptr_eq(&private_runtime, &shared_runtime) {
+            {
+                let _publish = private_runtime.publish_lock();
+                private_runtime.clear_active_breaker();
+                if !same_config {
+                    private_runtime.set_transferred_to(&shared_runtime);
+                }
+            }
+            private_runtime.invalidate_routing_summaries();
+        }
+        if same_config {
             self.circuit_breaker.store(Arc::clone(&other_cb));
             shared_runtime.set_active_breaker(other_cb);
             self.runtime.store(Arc::clone(&shared_runtime));

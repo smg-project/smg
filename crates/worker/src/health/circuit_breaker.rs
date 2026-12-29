@@ -277,7 +277,16 @@ impl CircuitBreaker {
         if state != CircuitState::Open {
             return None;
         }
-        let timeout = u64::try_from(self.config.timeout_duration.as_millis()).unwrap_or(u64::MAX);
+        let mut timeout =
+            u64::try_from(self.config.timeout_duration.as_millis()).unwrap_or(u64::MAX);
+        if !self
+            .config
+            .timeout_duration
+            .subsec_nanos()
+            .is_multiple_of(1_000_000)
+        {
+            timeout = timeout.saturating_add(1);
+        }
         Some(entered_ms.saturating_add(timeout))
     }
 

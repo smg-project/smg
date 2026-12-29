@@ -823,7 +823,7 @@ impl RoutingSnapshot {
                 realtime.has_external = true;
             } else if pool == Some(RoutingPool::HttpRegular) && worker.is_realtime_capable() {
                 realtime.has_http_realtime = true;
-                if spec.models.is_wildcard() {
+                if worker.supports_model(UNKNOWN_MODEL_ID) {
                     realtime.has_wildcard_http_realtime = true;
                 }
             } else if pool == Some(RoutingPool::GrpcPipelineRegular)
