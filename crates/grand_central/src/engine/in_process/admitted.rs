@@ -1058,6 +1058,7 @@ impl InProcess {
         if let Some(admitted) = document.spec.engine().admitted() {
             let (deferred, faults) = admitted.swept(&self.clock, now);
             self.note_upkeep(faults);
+            admitted.limits_swept(&self.clock, now);
             return deferred;
         }
         admission::DeferredDrops::default()
