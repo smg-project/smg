@@ -89,6 +89,35 @@ impl StreamBundle {
         reader.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
+
+    /// SHA-256 over the name and the bytes of each file, in name order: equal for two archives of
+    /// the same files, where [`Self::sha256`] changes with the time they were packed at.
+    pub fn content_sha256(&self) -> io::Result<String> {
+        let reader = BufReader::new(self.open_reader()?);
+        let mut archive = validate_zip_archive(reader).map_err(io::Error::other)?;
+        let mut files = Vec::with_capacity(archive.len());
+        let mut buffer = vec![0; SPOOL_MEMORY_THRESHOLD];
+        for index in 0..archive.len() {
+            let mut file = archive.by_index(index)?;
+            let mut bytes = Sha256::new();
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                bytes.update(&buffer[..read]);
+            }
+            files.push((file.name()?.into_owned(), bytes.finalize()));
+        }
+        files.sort_unstable();
+        let mut all = Sha256::new();
+        for (name, bytes) in files {
+            all.update((name.len() as u64).to_le_bytes());
+            all.update(name);
+            all.update(bytes);
+        }
+        Ok(hex_lower(&all.finalize()))
+    }
 }
 
 struct LockedSpool<'a>(MutexGuard<'a, SpooledTempFile>);
@@ -1037,6 +1066,39 @@ mod tests {
     fn checked_add_rejects_u64_overflow() {
         let err = checked_add_uncompressed_size(u64::MAX, 1).unwrap_err();
         assert!(err.contains("overflowed u64"));
+    }
+
+    #[test]
+    fn the_content_digest_reads_the_files_and_not_the_packing() {
+        let packed = |year: u16, method, files: &[(&str, &str)]| {
+            let time = zip::DateTime::from_date_and_time(year, 1, 1, 0, 0, 0).unwrap();
+            let options = SimpleFileOptions::default()
+                .last_modified_time(time)
+                .compression_method(method);
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, bytes) in files {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(bytes.as_bytes()).unwrap();
+            }
+            make_bundle(writer.finish().unwrap().into_inner(), String::new())
+        };
+        let (stored, deflated) = (CompressionMethod::Stored, CompressionMethod::Deflated);
+        let digest = |bundle: StreamBundle| bundle.content_sha256().unwrap();
+        let first = packed(2020, stored, &[("a", "one"), ("b", "two")]);
+        let again = packed(2021, deflated, &[("b", "two"), ("a", "one")]);
+        assert_ne!(first.computed_sha256, again.computed_sha256);
+        let first = digest(first);
+        assert_eq!(first, digest(again));
+        for other in [
+            [("a", "one"), ("b", "2")],
+            [("a", "one"), ("c", "two")],
+            [("a", "two"), ("b", "one")],
+        ] {
+            assert_ne!(first, digest(packed(2020, stored, &other)));
+        }
+        assert!(make_bundle(vec![0; 8], String::new())
+            .content_sha256()
+            .is_err());
     }
 
     #[test]

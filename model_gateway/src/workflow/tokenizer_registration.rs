@@ -1669,10 +1669,12 @@ async fn install_bundle(
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
-    let (sha256, template) = (bundle.sha256.clone(), chat_template_path.clone());
-    let read = move || FilesRead::of_bundle(&sha256, template.as_deref());
     let bundle = Arc::new(bundle);
-    let held = Arc::clone(&bundle);
+    let (packed, held) = (Arc::clone(&bundle), Arc::clone(&bundle));
+    // A bundle with no digest is not shared: its parse below reports what is wrong with it.
+    let content = on_the_pool(move || packed.content_sha256().ok()).await;
+    let template = chat_template_path.clone();
+    let read = move || FilesRead::of_bundle(content.as_deref()?, template.as_deref());
     let read_config =
         move || tokenizer_bundle::with_extracted_bundle(&held, try_load_multimodal_config);
     let parse = move || {
