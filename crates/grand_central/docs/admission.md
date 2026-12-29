@@ -801,8 +801,8 @@ This section is a host's own process.
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
   The pool then counts no worker.
-  One ticket's turn comes with no worker counted, each time the engine finds no list there.
-  The check once a second looks for that, and the early check does not.
+  One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.
+  Only the check once a second looks for that: neither the early check nor another model's new list gives such a turn.
   Such a turn books no capacity, so its request can go over the load limit.
   Its request has the next list asked, and the others wait.
 

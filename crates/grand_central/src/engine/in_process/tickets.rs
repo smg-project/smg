@@ -3885,7 +3885,7 @@ impl Tickets {
     /// still queues its stated band for its model; the new load limits then decide its turn.
     /// If the spec gives the band another queue, a waiting ticket is refiled there by its
     /// arrival ([`Order::refiled`]). The new load limits count no worker until a request asks
-    /// for the model's list, so one such ticket per pass gets its turn with nothing booked, and
+    /// for the model's list, so one such ticket per upkeep gets its turn with nothing booked, and
     /// its request asks for the list ([`Room::unlisted`]). Any other waiting ticket gets its
     /// turn at once, with nothing booked: the new spec decides its request without holding it.
     /// A turn booked under the old spec keeps naming the old room, so its booking is never

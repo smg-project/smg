@@ -1111,14 +1111,15 @@ impl LoadLimits {
 
     /// Preserve [`Self::members`] between lists. Set [`UNLISTED`] even on zero if no pool
     /// was asked, so a ticket requests a list. A never-asked pool beside one that was
-    /// asked needs no list for this model.
-    fn staff(&self, pool: usize, stand: Option<usize>, unasked: bool) {
+    /// asked needs no list for this model. The mark gives a turn with nothing booked, so for a
+    /// queued pool the upkeep alone sets it.
+    fn staff(&self, pool: usize, stand: Option<usize>, unasked: bool, upkeep: bool) {
         let members = &self.members[pool];
         let Some(stand) = stand else {
-            if members.load(Relaxed) & !UNLISTED != 0 || unasked {
-                members.fetch_or(UNLISTED, Relaxed);
-            } else {
+            if members.load(Relaxed) & !UNLISTED == 0 && !unasked {
                 members.fetch_and(!UNLISTED, Relaxed);
+            } else if upkeep || pool == Self::ENCODERS {
+                members.fetch_or(UNLISTED, Relaxed);
             }
             return;
         };
@@ -3789,8 +3790,8 @@ impl Admitted {
         faults
     }
 
-    /// Once a second, and every 100 ms while a request waits, refresh health and list
-    /// membership. Sweep ended eviction entries after restating, even for lists nobody visits.
+    /// Once a second, refresh health and list membership. Sweep ended eviction entries after
+    /// restating, even for lists nobody visits. The early check calls [`Self::swept_as`].
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
         self.swept_as(false, clock, now)
     }
@@ -3965,7 +3966,7 @@ impl Admitted {
         let refresh = matches!(update, Update::Refresh);
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep(_)));
-        let early = matches!(update, Update::Sweep(true));
+        let upkeep = matches!(update, Update::Sweep(false));
         let (given, published, is_sweep, mut first_panic) = match update {
             Update::Join(loads, panic) => (loads, latest, false, Some(panic)),
             Update::Publication => (None, latest, false, None),
@@ -4001,9 +4002,7 @@ impl Admitted {
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
-                    if !early || stand.is_some() || pool == LoadLimits::ENCODERS {
-                        known.load_limits.staff(pool, stand, unasked);
-                    }
+                    known.load_limits.staff(pool, stand, unasked, upkeep);
                 }
                 if !is_sweep && known.load_limits.has_waiters() && known.load_limits.unstaffed() {
                     **deferred_reopened = true;

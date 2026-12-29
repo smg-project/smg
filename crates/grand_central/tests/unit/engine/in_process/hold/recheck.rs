@@ -5,7 +5,7 @@ use std::{
     panic::panic_any,
     pin::Pin,
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
-    task::{Context, Waker},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -82,11 +82,17 @@ fn waiting(engine: &'static InProcess, list: &PublishedList) -> Waiting {
     Box::pin(engine.turn(waits(engine, list)))
 }
 
-/// How many turns came, each told once.
+/// How many turns came, each told once. No wait may end otherwise.
 fn came(waiting: &mut Vec<Waiting>) -> usize {
     let before = waiting.len();
     let mut cx = Context::from_waker(Waker::noop());
-    waiting.retain_mut(|turn| turn.as_mut().poll(&mut cx).is_pending());
+    waiting.retain_mut(|turn| match turn.as_mut().poll(&mut cx) {
+        Poll::Pending => true,
+        Poll::Ready(turn) => {
+            assert_eq!(turn, Turn::Now);
+            false
+        }
+    });
     before - waiting.len()
 }
 
@@ -214,6 +220,71 @@ async fn where_no_list_stands_only_the_upkeep_gives_the_turn_that_asks_one() {
             assert_eq!(came(&mut turns), 1, "reload: {reload}");
         }
     }
+}
+
+/// A list's first ask restates the load limits of every model, those with no list too.
+#[tokio::test(start_paused = true)]
+async fn another_models_new_list_gives_no_turn_where_no_list_stands() {
+    let list = PublishedList::new(pool(1));
+    let others = [1, 2].map(|at| {
+        let worker = ready_worker(&url(at), "another-model");
+        PublishedList::new(Arc::from([worker]))
+    });
+    let joins = |engine: &'static InProcess, at: usize| {
+        let lists = WorkerLists::Single(others[at].lent());
+        let asked = engine.place(&PlaceRequest::of("another-model", lists));
+        asked.expect("its worker is idle")
+    };
+    let engine = hosted(&one_request(1));
+    let task = spawned(engine.run()).await;
+    let _taken = asks(engine, &list, None).expect("an idle worker");
+    sleep(40 * MS).await;
+    let mut turns = vec![waiting(engine, &list), waiting(engine, &list)];
+    let next = validated(&one_request(2));
+    engine.apply(next).expect("the reload applies");
+    let _first = joins(engine, 0);
+    sleep(8 * EARLY).await;
+    assert_eq!(came(&mut turns), 0, "ahead of the upkeep");
+    sleep(2 * EARLY).await;
+    assert_eq!(came(&mut turns), 1, "the upkeep's");
+    let _second = joins(engine, 1);
+    sleep(8 * EARLY).await;
+    assert_eq!(came(&mut turns), 0, "behind the upkeep");
+    task.abort();
+}
+
+/// The upkeep panics at one model's worker, behind its look for lists and ahead of its wake.
+#[tokio::test(start_paused = true)]
+async fn an_early_check_gives_the_turn_that_a_panicking_upkeep_owes_another_model() {
+    let [ready, bound, lost] = [worker(), worker(), worker()];
+    let (stays, leaves, dropped) = (listed(&ready), listed(&bound), listed(&lost));
+    let engine = hosted(&one_request(1));
+    let other = |list: &PublishedList| {
+        let lists = WorkerLists::Single(list.lent());
+        let asked = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of("another-model", lists)
+        };
+        engine.place(&asked).map(|_| ())
+    };
+    for list in [&stays, &leaves] {
+        drop(asks(engine, list, None).expect("an idle worker"));
+    }
+    other(&dropped).expect("an idle worker");
+    NOT_READY(&lost, true);
+    upkeep(engine);
+    let Err(Unplaced::Held(ticket)) = other(&dropped) else {
+        panic!("its worker is lost");
+    };
+    let mut turns: Vec<Waiting> = vec![Box::pin(engine.turn(ticket))];
+    drop((leaves, dropped));
+    let faults = engine.upkeep_faults();
+    on_rebind(|_| panic_any("a rebind"));
+    upkeep(engine);
+    assert_eq!(engine.upkeep_faults(), faults + 1);
+    assert_eq!(came(&mut turns), 0);
+    engine.recheck();
+    assert_eq!(came(&mut turns), 1);
 }
 
 #[tokio::test(start_paused = true)]

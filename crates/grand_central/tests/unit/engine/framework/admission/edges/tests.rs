@@ -294,6 +294,41 @@ fn an_early_sweep_tells_a_lost_list_of_the_encoders_alone() {
     }
 }
 
+/// Per row, what stands behind an upkeep and behind any other pass, where the pool had no word
+/// before and where it had one.
+#[test]
+fn the_upkeep_alone_says_that_a_queued_pool_has_no_list() {
+    let (_, load_limits) = admitted();
+    let queued = [[true, true], [false, true]];
+    for (what, pool, members, unasked, told) in [
+        ("asked before", 1, 2, false, queued),
+        ("no pool asked", 1, 0, true, queued),
+        ("another asked", 1, 0, false, [[false; 2]; 2]),
+        ("encoders", LoadLimits::ENCODERS, 2, false, [[true; 2]; 2]),
+    ] {
+        for (upkeep, told) in [true, false].into_iter().zip(told) {
+            for (before, told) in [members, members | UNLISTED].into_iter().zip(told) {
+                load_limits.members[pool].store(before, Relaxed);
+                load_limits.staff(pool, None, unasked, upkeep);
+                let behind = members | if told { UNLISTED } else { 0 };
+                let stands = load_limits.members[pool].load(Relaxed);
+                assert_eq!(stands, behind, "{what}, upkeep: {upkeep}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_sweep_takes_the_word_off_a_pool_never_asked_beside_one_that_was() {
+    for early in [true, false] {
+        let (admitted, load_limits) = admitted();
+        load_limits.members[0].store(2, Relaxed);
+        load_limits.members[1].store(UNLISTED, Relaxed);
+        drop(admitted.swept_as(early, &DecisionClock::new(), Instant::now()));
+        assert_eq!(load_limits.members[1].load(Relaxed), 0, "early: {early}");
+    }
+}
+
 #[test]
 fn a_pool_that_counted_a_worker_warns_when_replaced_by_an_empty_list() {
     let (_, load_limits) = admitted();
