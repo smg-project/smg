@@ -191,7 +191,7 @@ fn circuit_breaker_state_clears_open_bit_when_overloaded_and_updates_summary() {
 
 #[test]
 fn a_pools_healthy_and_available_counts_are_those_of_a_live_read() {
-    let states: [&dyn Fn(&BasicWorker); 9] = [
+    let states: [&dyn Fn(&BasicWorker); 10] = [
         &|_| {},
         &|worker| worker.set_status(WorkerStatus::Pending),
         &|worker| worker.set_status(WorkerStatus::NotReady),
@@ -202,6 +202,10 @@ fn a_pools_healthy_and_available_counts_are_those_of_a_live_read() {
         &|worker| assert!(worker.set_stall(Some(StallReason::Wedged))),
         &|worker| {
             assert!(worker.set_overloaded(true));
+            worker.record_circuit_breaker_outcome(false);
+        },
+        &|worker| {
+            worker.set_status(WorkerStatus::NotReady);
             worker.record_circuit_breaker_outcome(false);
         },
     ];

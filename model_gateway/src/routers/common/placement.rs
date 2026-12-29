@@ -2996,8 +2996,8 @@ struct PoolState {
 struct RoleState {
     role: &'static str,
     workers: usize,
-    healthy: usize,
-    available: usize,
+    healthy: Option<usize>,
+    available: Option<usize>,
 }
 
 impl PoolState {
@@ -3010,15 +3010,8 @@ impl PoolState {
                     let summary = snapshot.routing().pool_summary(*pool);
                     let kept =
                         summary.and_then(|kept| kept.try_snapshot()?.healthy_and_available());
-                    let (healthy, available) = kept.unwrap_or_else(|| {
-                        let mut live = (0, 0);
-                        for worker in workers.iter() {
-                            overload::scan_step();
-                            live.0 += usize::from(worker.is_healthy());
-                            live.1 += usize::from(worker.is_available());
-                        }
-                        live
-                    });
+                    let nobody = workers.is_empty().then_some((0, 0));
+                    let (healthy, available) = kept.or(nobody).unzip();
                     RoleState {
                         role,
                         workers: workers.len(),
@@ -3034,21 +3027,24 @@ impl PoolState {
         self.roles.iter().map(|role| role.workers).sum()
     }
 
-    fn available(&self) -> usize {
+    fn available(&self) -> Option<usize> {
         self.roles.iter().map(|role| role.available).sum()
     }
 }
 
 impl fmt::Display for PoolState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A count that only a read of each worker would tell is written as not known.
+        let text = |count: Option<usize>| count.map_or_else(|| "?".to_owned(), |n| n.to_string());
         for (i, role) in self.roles.iter().enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
             }
+            let (healthy, available) = (text(role.healthy), text(role.available));
             write!(
                 f,
-                "{} {}/{} available ({} healthy)",
-                role.role, role.available, role.workers, role.healthy
+                "{} {available}/{} available ({healthy} healthy)",
+                role.role, role.workers
             )?;
         }
         Ok(())
