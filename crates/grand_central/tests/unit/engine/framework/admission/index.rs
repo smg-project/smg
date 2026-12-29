@@ -111,6 +111,7 @@ impl Fixture {
 
 #[derive(Debug)]
 struct DropsLoudly {
+    url: String,
     armed: Arc<AtomicBool>,
     fired: Arc<AtomicBool>,
 }
@@ -123,15 +124,17 @@ impl Drop for DropsLoudly {
     fn drop(&mut self) {
         if self.armed.load(SeqCst) {
             self.fired.store(true, SeqCst);
-            panic!("worker drop");
+            panic!("{}", self.url);
         }
     }
 }
 
+/// The panic's words are the worker's URL.
 fn arm_drop_panic(worker: &Arc<dyn Worker>) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
     let armed = Arc::new(AtomicBool::new(false));
     let fired = Arc::new(AtomicBool::new(false));
     let sink: Arc<dyn RequestCompletionSink> = Arc::new(DropsLoudly {
+        url: worker.url().to_owned(),
         armed: Arc::clone(&armed),
         fired: Arc::clone(&fired),
     });
@@ -1103,7 +1106,8 @@ fn passes_over_a_dropped_list(
     uncounted: Arc<dyn Worker>,
     by_sweep: bool,
     behind_the_drop: impl FnOnce() + 'static,
-) -> DeferredDrops {
+    deferred: &mut DeferredDrops,
+) {
     let counted = ready_worker("http://cut-in:8000", MODEL);
     let ids = [worker_id(&*counted), worker_id(&*uncounted)];
     let list: Arc<[Arc<dyn Worker>]> = Arc::from([counted, uncounted]);
@@ -1118,24 +1122,28 @@ fn passes_over_a_dropped_list(
         behind_the_drop();
     });
     if by_sweep {
-        return f.admitted.swept(&f.clock, f.now + Duration::from_secs(1)).0;
+        *deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1)).0;
+    } else {
+        let none: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+        let at = (&f.clock, f.now);
+        f.admitted
+            .staffed_into(&f.other, 0, (&none, &[], None), None, at, deferred);
     }
-    let mut deferred = DeferredDrops::default();
-    let none: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    let at = (&f.clock, f.now);
-    f.admitted
-        .staffed_into(&f.other, 0, (&none, &[], None), None, at, &mut deferred);
-    deferred
 }
 
 #[test]
 fn a_worker_outside_the_cut_of_a_list_dropped_during_a_pass_ends_after_kept_unlocks() {
-    for by_sweep in [false, true] {
+    for (by_sweep, unwinds) in [(false, false), (false, true), (true, false), (true, true)] {
         let f: &'static Fixture = Box::leak(Box::new(Fixture::new()));
         let uncounted = ready_worker("http://cut-out:8000", MODEL);
         let ended = ends_unlocked(&uncounted, &f.admitted);
-        passes_over_a_dropped_list(f, uncounted, by_sweep, || {});
-        assert!(ended.load(SeqCst), "by_sweep={by_sweep}");
+        let mut deferred = DeferredDrops::default();
+        let passed = catch_unwind(AssertUnwindSafe(|| {
+            let step = move || assert!(!unwinds, "rebind read");
+            passes_over_a_dropped_list(f, uncounted, by_sweep, step, &mut deferred);
+        }));
+        assert_eq!(passed.is_err(), unwinds);
+        assert!(ended.load(SeqCst), "by_sweep={by_sweep} unwinds={unwinds}");
         assert!(!f.admitted.kept.is_locked());
     }
 }
@@ -1146,16 +1154,19 @@ fn a_drop_panic_in_a_list_of_a_pass_that_panics_does_not_abort() {
         let f = Fixture::new();
         let uncounted = ready_worker("http://cut-out:8000", MODEL);
         let (armed, fired) = arm_drop_panic(&uncounted);
+        let mut deferred = DeferredDrops::default();
         let passed = catch_unwind(AssertUnwindSafe(|| {
-            passes_over_a_dropped_list(&f, uncounted, by_sweep, move || {
+            let step = move || {
                 armed.store(true, SeqCst);
                 look::at_the_look(|| panic!("restate read"));
-            });
+            };
+            passes_over_a_dropped_list(&f, uncounted, by_sweep, step, &mut deferred);
         }));
         assert!(fired.load(SeqCst), "by_sweep={by_sweep}");
         let panic = passed.expect_err("the pass's panic reaches the caller");
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"restate read"));
         assert!(!f.admitted.kept.is_locked());
+        assert!(deferred.panic.is_none(), "the list's panic is contained");
     }
 }
 
@@ -1170,19 +1181,23 @@ fn two_drop_panics_in_the_lists_of_a_pass(by_sweep: bool) {
     let cut = (&list, &ids[..], Some(&[0][..]));
     f.admitted.staffed(&f.other, 0, cut, None, &f.clock, f.now);
 
+    let mut deferred = DeferredDrops::default();
     let passed = catch_unwind(AssertUnwindSafe(|| {
-        passes_over_a_dropped_list(&f, first, by_sweep, move || {
+        let step = move || {
             armed1.store(true, SeqCst);
             armed2.store(true, SeqCst);
             look::at_the_look(|| drop(list));
-        })
+        };
+        passes_over_a_dropped_list(&f, first, by_sweep, step, &mut deferred);
     }));
-    let deferred = passed.expect("the pass returns, so its caller can wake the tickets");
+    passed.expect("the pass returns, so its caller can wake the tickets");
     assert!(fired1.load(SeqCst) && fired2.load(SeqCst), "both drops ran");
     assert!(!f.admitted.kept.is_locked());
     let raised = catch_unwind(AssertUnwindSafe(|| drop(deferred)));
     let panic = raised.expect_err("the first drop panic reaches the caller");
-    assert_eq!(panic.downcast_ref::<&str>(), Some(&"worker drop"));
+    // `f.plain` was made ahead of `f.other`, so its list goes first.
+    let said = panic.downcast_ref::<String>().map(String::as_str);
+    assert_eq!(said, Some(uncounted[0]));
 }
 
 #[test]
@@ -1197,12 +1212,27 @@ fn two_drop_panics_in_the_lists_of_a_sweep_are_raised_as_one_behind_it() {
 
 #[test]
 fn a_wake_that_panics_ahead_of_a_list_panic_does_not_abort() {
+    let fired = Arc::new(AtomicBool::new(false));
     let mut drops = DeferredDrops::default();
     drops.reopened = true;
-    drops.panic = Some(Box::new("worker drop"));
+    drops.panic = Some(Box::new(DropsLoudly {
+        url: "http://payload:8000".to_owned(),
+        armed: Arc::new(AtomicBool::new(true)),
+        fired: Arc::clone(&fired),
+    }));
     let raised = catch_unwind(AssertUnwindSafe(|| drops.finish(|| panic_any("wake"))));
     let panic = raised.expect_err("the wake's panic reaches the caller");
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"wake"));
+    assert!(fired.load(SeqCst), "the waiting payload was dropped");
+}
+
+#[test]
+fn a_waiting_list_panic_alone_reaches_the_caller() {
+    let mut drops = DeferredDrops::default();
+    drops.panic = Some(Box::new("worker drop"));
+    let raised = catch_unwind(AssertUnwindSafe(|| drops.finish(|| {})));
+    let panic = raised.expect_err("the waiting panic reaches the caller");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"worker drop"));
 }
 
 #[test]
