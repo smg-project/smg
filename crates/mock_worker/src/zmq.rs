@@ -8595,11 +8595,21 @@ mod tests {
             ("prefill-short", Some(Role::Prefill), false, 4_714),
             ("prefill-engine", Some(Role::Prefill), true, 4_715),
         ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
             let mut cfg = linear_cfg(false, 0.0);
             cfg.role = role;
             cfg.prefill_engine = prefill_engine;
             cfg.zmq_step_ms = 60_000;
-            let (mut rank, engine) = start_rank(cfg, index, None).await;
+            let (stop, mut tasks) = spawn_ranks(Arc::new(cfg), &hs, &[index]);
+            let task = tasks.pop().expect("rank task");
+            let transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+                .await
+                .expect("handshake");
+            let eid = transport.engines[0].engine_id.clone();
+            let client = EngineCoreClient::new(transport);
+            let engine = find_rank_engine(&format!("zmq:{index}")).await;
 
             let mut cases = vec![
                 ("step-abort-status", 503u16, None, false),
@@ -8610,7 +8620,16 @@ mod tests {
             }
             for (case, status, after, err) in cases {
                 arm_fault(&engine, status, 0, after, err, 1);
-                rank.add(case, &prompt, 4).await;
+                let mut stream = within(
+                    client.submit(EngineCoreRequest {
+                        request_id: case.into(),
+                        prompt_token_ids: Some(prompt.clone()),
+                        ..Default::default()
+                    }),
+                    case,
+                )
+                .await
+                .expect("submit");
                 within(
                     async {
                         while engine.fault_status().fail.is_some() {
@@ -8621,16 +8640,37 @@ mod tests {
                 )
                 .await;
                 wait_engine_idle(&engine).await;
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                // Ordered utility probe proves the terminal reached the writer's StepQueue and
+                // that failed_total/cut_total stayed 0 while queued.
+                assert!(client
+                    .call_utility(&eid, "probe_queued", vec![], Duration::from_secs(5))
+                    .await
+                    .is_err());
                 let st = engine.fault_status();
                 assert_eq!(
                     (st.failed_total, st.cut_total),
                     (0, 0),
                     "{tag}/{case}: queued terminal must not count before push"
                 );
-                rank.abort(&[case]).await;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                assert!(rank.batches.try_recv().is_err(), "{tag}/{case}: no batch");
+                client.abort(&eid, case).await.expect("abort");
+                // Ordered utility probe after Abort proves the rank read Abort and the writer
+                // drained Control::Abort from StepQueue before shutdown.
+                assert!(client
+                    .call_utility(&eid, "probe_aborted", vec![], Duration::from_secs(5))
+                    .await
+                    .is_err());
+                assert!(
+                    !matches!(within(stream.next(), "aborted stream").await, Some(Ok(_))),
+                    "{tag}/{case}: aborted queued terminal must produce no output"
+                );
+                assert_eq!(
+                    rank_output_counts(&format!("zmq:{index}"))
+                        .expect("counts")
+                        .read()
+                        .1,
+                    0,
+                    "{tag}/{case}: zero output batches pushed on the wire"
+                );
                 let st = engine.fault_status();
                 assert_eq!(
                     (st.failed_total, st.cut_total),
@@ -8638,7 +8678,9 @@ mod tests {
                     "{tag}/{case}: aborted queued terminal must not count"
                 );
             }
-            rank.drain_shutdown().await;
+            let _ = stop.send(true);
+            within(task, "drain stepped abort").await.expect("task ok");
+            drop(client);
             let st = engine.fault_status();
             assert_eq!((st.failed_total, st.cut_total), (0, 0), "{tag}: drained");
         }

@@ -1173,10 +1173,11 @@ wins over a status and follows `include_finished_set` on both modes (and on
 events and `scheduler_stats`, omitting `prefill_stats`, and leaving an internal
 `Engine::abort` as `Abort` without counting `cut_total`). On ZMQ, `failed_total`
 and `cut_total` move only when the rank's output writer pushes the terminal
-batch, so a frontend `Abort` or `engine-dead` during `stall_ms`,
-`--zmq-add-delay-ms`, or before a queued `--zmq-step-ms` step cancels silently
-with no output and neither count (`stalled_total` counts when the fault is
-taken). The engine itself never runs the prompt: nothing is admitted and no
+batch, so a frontend `Abort` during `stall_ms`, `--zmq-add-delay-ms`, or before
+a queued `--zmq-step-ms` step (or an `engine-dead` during `stall_ms`,
+`--zmq-add-delay-ms`, or observed by the writer before taking that step) cancels
+silently with no output and neither count (`stalled_total` counts when the fault
+is taken). The engine itself never runs the prompt: nothing is admitted and no
 record is left. A gRPC worker or ZMQ rank under `--prefill-engine true` is the
 exception: its engine admits and records the prompt and prefills it in its
 passes (once the prompt passes the pre-engine checks and any stall, and on gRPC
