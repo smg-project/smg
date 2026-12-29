@@ -391,7 +391,7 @@ fn a_worker_with_no_window_is_no_measure_and_every_part_fits_it() {
     let mut turns = |room: &Room| {
         let mut turns = Vec::new();
         room.load_limits
-            .edges(&mut said, |_, edge| turns.push(edge));
+            .edges(&mut said, |_| false, |_, edge| turns.push(edge));
         turns
     };
     let of = |tokens| Part {
