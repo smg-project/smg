@@ -914,12 +914,17 @@ async fn chat_under_alias(
         .await
 }
 
-async fn assert_refused_before_dispatch(response: Response, seen: &Seen, code: &str) {
-    assert_chat_error(response, code).await;
+async fn assert_refused_before_dispatch(
+    response: Response,
+    seen: &Seen,
+    code: &str,
+) -> serde_json::Value {
+    let payload = assert_chat_error(response, code).await;
     assert!(prompt_sent(seen).is_none(), "{code} must precede dispatch");
+    payload
 }
 
-async fn assert_chat_error(response: Response, code: &str) {
+async fn assert_chat_error(response: Response, code: &str) -> serde_json::Value {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -930,6 +935,7 @@ async fn assert_chat_error(response: Response, code: &str) {
         (StatusCode::BAD_REQUEST, Some(code)),
         "{payload}"
     );
+    payload
 }
 
 #[tokio::test]
@@ -2129,11 +2135,27 @@ async fn non_flash_glm_restores_sampling_and_rejects_flash_only_values() {
             json!({"do_sample":false, "temperature":-0.5}),
             "decimal_below_min_value",
         ),
-        (json!({"do_sample":false, "top_k":0}), "invalid_value"),
     ] {
         assert_refused_before_dispatch(chat_under_alias(&router, ALIAS, fields).await, &seen, code)
             .await;
     }
+    let payload = assert_refused_before_dispatch(
+        chat_under_alias(&router, ALIAS, json!({"do_sample":false, "top_k":0})).await,
+        &seen,
+        "invalid_value",
+    )
+    .await;
+    assert_eq!(
+        (
+            payload["error"]["param"].as_str(),
+            payload["error"]["message"].as_str(),
+        ),
+        (
+            Some("top_k"),
+            Some("Invalid 'top_k': top_k must be -1 (disabled) or at least 1."),
+        ),
+        "{payload}"
+    );
     let response = chat_under_alias(
         &router,
         ALIAS,
