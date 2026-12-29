@@ -789,8 +789,8 @@ mod pending_registration_tests {
         let (status, body) = send(&app, "DELETE", &format!("/workers/{id}"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
-        // A retried DELETE before the cancelled job has ended is 202 (404 once it has) and queues
-        // no removal.
+        // A retried DELETE before the cancelled job has ended is 202 (404 once it has). Its removal
+        // waits for that end and finds nothing.
         let (status, body) = send(&app, "DELETE", &format!("/workers/{id}"), None).await;
         assert!(
             status == StatusCode::ACCEPTED || status == StatusCode::NOT_FOUND,

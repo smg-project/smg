@@ -19,8 +19,8 @@ use crate::identity::{
 pub struct WorkerRemovalRequest {
     pub url: String,
     /// Revision guards by registry worker id; a worker missing from the map is left alone, an id
-    /// mapped to `None` is removed at any revision, and a `None` map removes every match. Mapped to
-    /// `None`, an id that names the URL and has no worker of its own is a group's: every rank goes.
+    /// mapped to `None` is removed at any revision, and a `None` map removes every match. Alone and
+    /// mapped to `None`, an id that names the URL and has no worker is a group's: every rank goes.
     pub expected_revisions: Option<HashMap<String, Option<u64>>>,
 }
 
@@ -60,8 +60,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
                 }
             }
             // Read when the removal runs: a registration that failed has given its id back by then.
-            let group = registry
-                .get_id_by_url_or_reservation(&request.url)
+            let group = (expected_revisions.len() == 1)
+                .then(|| registry.get_id_by_url_or_reservation(&request.url))
+                .flatten()
                 .filter(|id| registry.get(id).is_none());
             if group.is_some_and(|id| expected_revisions.get(id.as_str()) == Some(&None)) {
                 let ranks = workers_to_remove.iter();
@@ -231,6 +232,7 @@ mod tests {
             ("the group's id", 0),
             ("the group's id, a rank rebuilt since the selection", 0),
             ("the group's id at a revision", 2),
+            ("the group's id beside a rank's", 1),
             ("an id that was given back", 2),
         ] {
             let registry = Arc::new(WorkerRegistry::new());
@@ -243,7 +245,10 @@ mod tests {
                 registry.reserve_id_for_url(url);
             }
             let revision = (case == "the group's id at a revision").then_some(0);
-            let pins = HashMap::from([(id.as_str().to_owned(), revision)]);
+            let mut pins = HashMap::from([(id.as_str().to_owned(), revision)]);
+            if case == "the group's id beside a rank's" {
+                pins.insert(ids[0].as_str().to_owned(), None);
+            }
             remove_pinned(&registry, pins, || {
                 if case.ends_with("since the selection") {
                     assert!(registry.replace(&ids[0], rank(0)));

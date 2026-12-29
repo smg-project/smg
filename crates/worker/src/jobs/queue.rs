@@ -473,8 +473,9 @@ impl<H: JobHost> JobQueue<H> {
     pub async fn submit_claimed(&self, job: H::Job) -> Result<(), String> {
         let own_id = self.host().and_then(|host| host.mark_id(&job));
         let own = own_id.map(|id| (job.clone(), id));
-        // Declared before the guard, so in a dropped wait the claim frees the URL after the id that
-        // a retry would adopt is given back. A refusal frees it first: the queue takes no retry.
+        // Declared before the guard, so in a dropped wait the claim frees the URL after the id is
+        // given back: a removal kept for that id then finds nothing. A refusal frees it first, and
+        // the queue runs no removal any more.
         let submission = pin!(self.submit_inner(job, true, None));
         let mut unsent = Unsent { queue: self, own };
         submission.await?;

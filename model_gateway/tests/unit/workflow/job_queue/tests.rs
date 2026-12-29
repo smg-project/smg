@@ -497,18 +497,12 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
         };
         let (result, ()) =
             tokio::join!(execute_job(&job, &context, &marks, Some(&id)), finish_write,);
-        let failure = result.unwrap_err();
-        assert!(failure.contains("leave through a"), "{failure}");
-        let mut cleanup = next_job();
-        if cancelled {
-            // The DELETE's own removal is the first; the job's cleanup waits behind it.
-            let queue = context.worker_job_queue.get().unwrap();
-            let kept = QueueTest::state(queue).kept.get(url).unwrap();
-            cleanup = kept.removals.front().unwrap().clone();
-        }
+        assert!(result
+            .unwrap_err()
+            .contains("leave through a queued removal"));
         assert!(
             matches!(
-                cleanup,
+                next_job(),
                 Job::RemoveWorker { asker, expected_revisions: Some(_), .. } if asker == expected
             ),
             "{url}"

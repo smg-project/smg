@@ -27,6 +27,8 @@ use smg_worker::{
 };
 use tracing::warn;
 
+#[cfg(test)]
+use crate::workflow::steps::shared::registration_hold;
 use crate::{
     config::{
         unused_credentials_warning, validate_worker_url, validation::ConfigValidator,
@@ -723,8 +725,8 @@ impl WorkerService {
         }
 
         // The id for the 202, reserved behind the claim. A mapping found here has no job behind it:
-        // a data-parallel group leaves its base URL's. It is not adopted: a removal kept for that
-        // group would take the ranks of this one.
+        // a data-parallel group leaves its base URL's. It is not adopted: the removal of that group
+        // gives it back when it ends.
         self.worker_registry.release_reservation(&worker_url);
         let worker_id = self.worker_registry.reserve_id_for_url(&worker_url);
 
@@ -960,10 +962,13 @@ impl WorkerService {
             }
         }
 
+        #[cfg(test)]
+        registration_hold::honour(worker_id.as_str()).await;
         // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
-        // goes, one registered under a fresh id stays. A group's id is pinned alone: the removal
-        // finds the ranks when it runs, and those that stand now can be another registration's.
-        let mut entries = (!group)
+        // goes, one registered under a fresh id stays. With a registration in flight, a group's id
+        // is pinned alone: the removal finds after its end whether the ranks are this id's.
+        let in_flight = group && job_queue.has_registration_in_flight(&url);
+        let mut entries = (!in_flight)
             .then(|| find_workers_by_url(&self.worker_registry, &url))
             .into_iter()
             .flatten()
@@ -972,6 +977,15 @@ impl WorkerService {
                 Some((id.as_str().to_string(), None))
             })
             .collect::<HashMap<String, Option<u64>>>();
+        // Read after the ranks: once the id is given back, they are another registration's. An id
+        // without a rank is given back here: a removal of it alone would take ranks to come.
+        let named = self.worker_registry.get_id_by_url_or_reservation(&url);
+        if group && !in_flight && (entries.is_empty() || named.as_ref() != Some(&worker_id)) {
+            job_queue.clear_cancel_mark(&worker_id);
+            self.worker_registry
+                .release_reservation_if_id(&url, &worker_id);
+            return Ok(DeleteWorkerResult { worker_id, url });
+        }
         // The named worker's own id, not one read back through the URL: a registration landing at
         // the URL between the two reads is not this request's to remove.
         entries.insert(worker_id.as_str().to_string(), None);
