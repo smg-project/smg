@@ -1,4 +1,4 @@
-use std::{convert::Infallible, future::pending};
+use std::{convert::Infallible, future::pending, pin::Pin, sync::Mutex, task::Context};
 
 use axum::Json;
 use http::uri::PathAndQuery;
@@ -66,6 +66,46 @@ async fn answer(
 fn events(chunks: Vec<Result<&'static str, std::io::Error>>) -> Response {
     let body = Body::from_stream(stream::iter(chunks));
     ([(header::CONTENT_TYPE, EVENTS)], body).into_response()
+}
+
+/// A body of which only the least size is known, as of one whose first frame was read ahead.
+struct ReadAhead(Body, u64);
+
+impl http_body::Body for ReadAhead {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.0).poll_frame(cx)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let mut hint = http_body::SizeHint::new();
+        hint.set_lower(self.1);
+        hint
+    }
+}
+
+/// The call's one message as it goes over the wire.
+fn framed() -> Vec<u8> {
+    let message = chat("{}").into_inner().encode_to_vec();
+    let length = u32::try_from(message.len()).expect("a length");
+    [&[0][..], &length.to_be_bytes(), &message].concat()
+}
+
+/// The `grpc-status` in the headers of the answer to `body`, which only a refused call has there.
+async fn refused(app: Router, body: Body) -> Option<String> {
+    let request = http::Request::post(METHOD)
+        .header(header::CONTENT_TYPE, GRPC)
+        .body(body)
+        .expect("a request");
+    let app = mount(app, Arc::new(WorkerRegistry::new()), LIMIT);
+    let Ok(response) = app.oneshot(request).await;
+    let status = response.headers().get("grpc-status")?;
+    Some(status.to_str().expect("a status").to_owned())
 }
 
 /// Sets its flag when the work that holds it is dropped.
@@ -223,28 +263,21 @@ async fn any_other_answer_is_one_message_within_the_limit_of_a_workers_answer() 
     assert_eq!(messages[0].data, "{\"a\":1}");
 
     let long = Bytes::from(vec![b' '; LIMIT + 1]);
-    for in_memory in [true, false] {
-        let long = long.clone();
+    let streamed = |long: Bytes| Body::from_stream(stream::iter([Ok::<_, Infallible>(long)]));
+    let read_ahead = Body::new(ReadAhead(streamed(long.clone()), LIMIT as u64 + 1));
+    for (body, code) in [
+        (Body::from(long.clone()), Code::Ok),
+        (streamed(long), Code::Unavailable),
+        (read_ahead, Code::Unavailable),
+    ] {
+        let body = Arc::new(Mutex::new(Some(body)));
         let route = post(move || async move {
-            let chunk = stream::iter([Ok::<_, Infallible>(long.clone())]);
-            let streamed = Body::from_stream(chunk);
-            (
-                json,
-                if in_memory {
-                    Body::from(long)
-                } else {
-                    streamed
-                },
-            )
+            let body = body.lock().expect("the body").take();
+            (json, body.expect("one call"))
         });
         let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
-        assert_eq!(messages.len(), usize::from(in_memory));
-        let expected = if in_memory {
-            Code::Ok
-        } else {
-            Code::Unavailable
-        };
-        assert_eq!(status.code(), expected, "{status}");
+        assert_eq!(status.code(), code, "{status}");
+        assert_eq!(messages.len(), usize::from(code == Code::Ok));
     }
 }
 
@@ -271,6 +304,11 @@ async fn a_stream_that_fails_ends_with_the_failures_status() {
             Code::Internal,
             "{\"reason\":7}",
         ),
+        (
+            "data: {\"error\":{\"message\":\"lost\",\"at\":1e400}}\n\n",
+            Code::Internal,
+            "{\"message\":\"lost\",\"at\":1e400}",
+        ),
         ("data: {\"error\":null}\n\n", Code::Ok, ""),
     ] {
         let route = post(move || async move {
@@ -280,7 +318,7 @@ async fn a_stream_that_fails_ends_with_the_failures_status() {
             ([(header::CONTENT_TYPE, "Text/Event-Stream")], body)
         });
         let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
-        assert_eq!(messages.len(), 2, "{event}");
+        assert_eq!(messages.len(), 1 + usize::from(code == Code::Ok), "{event}");
         assert_eq!(messages[0].data, event);
         assert_eq!((status.code(), status.message()), (code, message));
     }
@@ -290,6 +328,40 @@ async fn a_stream_that_fails_ends_with_the_failures_status() {
     let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
     assert_eq!(messages.len(), 1);
     assert_eq!(status.code(), Code::Unavailable);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_ends_after_its_last_event_even_if_its_body_does_not() {
+    for (last, code) in [
+        ("data: [DONE]\n\n", Code::Ok),
+        (
+            "data: {\"error\":{\"message\":\"lost\"}}\n\n",
+            Code::Internal,
+        ),
+    ] {
+        let route = post(move || async move {
+            let chunks = stream::iter(["data: 1\n\n", last].map(Ok::<_, Infallible>));
+            let body = Body::from_stream(chunks.chain(stream::pending()));
+            ([(header::CONTENT_TYPE, EVENTS)], body)
+        });
+        let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
+        assert_eq!(status.code(), code, "{status}");
+        assert_eq!(messages.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn an_error_of_any_length_fits_the_headers_of_a_status() {
+    let route = post(|| async {
+        let error = json!({"message": "\u{e9}".repeat(LIMIT / 4), "param": "x".repeat(LIMIT / 4)});
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": error })))
+    });
+    let (_, _, status) = answer(&mut client(route, &[]), chat("{}")).await;
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.message().len(), MAX_MESSAGE);
+    let details = status.get_error_details();
+    let info = details.error_info().expect("an ErrorInfo");
+    assert_eq!(info.metadata["param"].len(), MAX_FIELD);
 }
 
 #[tokio::test]
@@ -325,30 +397,28 @@ async fn an_upload_that_goes_on_is_not_a_stalled_one() {
         stream_body_stall_timeout_secs: 5,
         ..RouterConfig::default()
     };
-    let message = chat("{}").into_inner().encode_to_vec();
-    let length = u32::try_from(message.len()).expect("a length");
-    let framed = [&[0][..], &length.to_be_bytes(), &message].concat();
-    for (pause, refused) in [(4, None), (6, Some("4"))] {
-        let parts: Vec<Bytes> = framed.chunks(16).map(Bytes::copy_from_slice).collect();
+    for (pause, status) in [(4, None), (6, Some("4"))] {
+        let parts: Vec<Bytes> = framed().chunks(16).map(Bytes::copy_from_slice).collect();
         let body = stream::iter(parts).then(move |part| async move {
             tokio::time::sleep(Duration::from_secs(pause)).await;
             Ok::<_, Infallible>(part)
         });
-        let timeouts = RequestBodyTimeouts::from_config(&config).layer();
         let route = post(|body: Bytes| async { body });
         let app = Router::new()
             .route("/v1/chat/completions", route)
-            .layer(timeouts);
-        let request = http::Request::post(METHOD)
-            .header(header::CONTENT_TYPE, GRPC)
-            .body(Body::from_stream(body))
-            .expect("a request");
-        let app = mount(app, Arc::new(WorkerRegistry::new()), LIMIT);
-        let Ok(response) = app.oneshot(request).await;
-        // The status of a refused call is in its headers.
-        let status = response.headers().get("grpc-status");
-        let status = status.and_then(|status| status.to_str().ok());
-        assert_eq!(status, refused, "{pause} s between two frames");
+            .layer(RequestBodyTimeouts::from_config(&config).layer());
+        let said = refused(app, Body::from_stream(body)).await;
+        assert_eq!(said.as_deref(), status, "{pause} s between two frames");
+    }
+}
+
+#[tokio::test]
+async fn a_call_has_one_message() {
+    for (messages, status) in [(1, None), (2, Some("3"))] {
+        let route = post(|body: Bytes| async { body });
+        let app = Router::new().route("/v1/chat/completions", route);
+        let said = refused(app, Body::from(framed().repeat(messages))).await;
+        assert_eq!(said.as_deref(), status, "{messages} messages");
     }
 }
 

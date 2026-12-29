@@ -26,7 +26,7 @@ use bytes::{Bytes, BytesMut};
 use futures::{stream, StreamExt};
 use memchr::memmem;
 use openai_protocol::UNKNOWN_MODEL_ID;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{
     json,
     value::{RawValue, Value},
@@ -45,12 +45,9 @@ use tracing::debug;
 
 use crate::{
     middleware::sse_keepalive::names_event_stream,
-    routers::{
-        common::{
-            snapshot::WorkerRegistry,
-            sse_rechunk::{DELIMITER_OVERLAP, MAX_FRAME_BYTES},
-        },
-        http::request_body::RawBody,
+    routers::common::{
+        snapshot::WorkerRegistry,
+        sse_rechunk::{DELIMITER_OVERLAP, MAX_FRAME_BYTES},
     },
 };
 
@@ -60,8 +57,12 @@ const GRPC: &str = "application/grpc";
 /// Room for the fields around the JSON, whose own size the app judges.
 const ENVELOPE_BYTES: usize = 64 * 1024;
 const MAX_ERROR_BYTES: usize = 1024 * 1024;
-/// The characters of an answer that is no OpenAI error that a status message repeats.
-const MAX_TEXT: usize = 1024;
+/// The bytes of a status message and of another field of its error. A status goes out in headers,
+/// of which many clients take 8 KiB, and its message is in them twice.
+const MAX_MESSAGE: usize = 1024;
+const MAX_FIELD: usize = 256;
+/// The time that a stream has to end after its last event.
+const END_WAIT: Duration = Duration::from_secs(1);
 
 /// `google.api.HttpBody`, without its `extensions`.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -179,6 +180,7 @@ impl Vertex {
                 held: BytesMut::new(),
                 deadline,
                 failed: None,
+                closing: false,
                 ended: false,
             };
             let messages = stream::unfold(answer, |mut answer| async move {
@@ -188,7 +190,8 @@ impl Vertex {
             messages.left_stream()
         } else {
             // A body of known size is in memory already; a worker's has the limit it has elsewhere.
-            let known = usize::try_from(body.size_hint().lower()).unwrap_or(usize::MAX);
+            let known = body.size_hint().exact().unwrap_or_default();
+            let known = usize::try_from(known).unwrap_or(usize::MAX);
             let data = within(deadline, to_bytes(body, known.max(self.max_payload_size))).await?;
             let data = data.map_err(|cut| Status::unavailable(cut.to_string()))?;
             stream::iter([Ok(HttpBody { content_type, data })]).right_stream()
@@ -223,9 +226,12 @@ impl Vertex {
         let decoder = Messages::default().decoder();
         let mut call = Streaming::new_request(decoder, body, encoding, Some(limit));
         let read = async move {
-            let message = call.message().await?;
-            call.trailers().await?;
-            let message = message.unwrap_or_default();
+            let message = call.message().await?.unwrap_or_default();
+            if call.message().await?.is_some() {
+                return Err(Status::invalid_argument(
+                    "the call has more than one message",
+                ));
+            }
             debug!(endpoint = ?message.endpoint, "Vertex AI chat completions call");
             let body = message.http_body;
             let body = body.ok_or_else(|| Status::invalid_argument("http_body is missing"))?;
@@ -257,13 +263,22 @@ impl Vertex {
     /// endpoint is the model. The parser needs the name to choose the vendor's rules. Every other
     /// byte stays, for the route to judge.
     fn with_only_model(&self, json: Bytes) -> Bytes {
+        /// Tells a `null` from a field that is not there.
+        fn stated<'de, D: Deserializer<'de>>(value: D) -> Result<Option<&'de RawValue>, D::Error> {
+            Deserialize::deserialize(value).map(Some)
+        }
+        #[derive(Deserialize)]
+        struct Named<'a> {
+            #[serde(borrow, default, deserialize_with = "stated")]
+            model: Option<&'a RawValue>,
+        }
         let named = || {
             // Of the index's keys only the wildcard names no model: a third key means two models.
             if json.len() > self.max_payload_size || self.workers.indexed_model_count() > 2 {
                 return None;
             }
-            let request = RawBody::parse(&json).ok()?;
-            let stated = request.get("model").map(RawValue::get);
+            let request = serde_json::from_slice::<Named>(&json).ok()?;
+            let stated = request.model.map(RawValue::get);
             let blank = |model| {
                 serde_json::from_str::<Option<Cow<'_, str>>>(model)
                     .is_ok_and(|model| model.is_none_or(|model| model.trim().is_empty()))
@@ -302,41 +317,56 @@ struct Events {
     held: BytesMut,
     deadline: Option<Instant>,
     failed: Option<Status>,
+    /// The last event is out: `[DONE]`, or an error.
+    closing: bool,
     ended: bool,
 }
 
 impl Events {
     async fn next(&mut self) -> Option<Result<HttpBody, Status>> {
         while !self.ended {
-            let read = match within(self.deadline, self.body.next()).await {
-                Ok(Some(Ok(chunk))) => self.whole(chunk),
-                Ok(Some(Err(cut))) => {
-                    self.ended = true;
-                    self.failed = Some(Status::unavailable(cut.to_string()));
-                    Bytes::new()
+            let failure = match within(self.deadline, self.body.next()).await {
+                Ok(Some(Ok(_))) if self.closing => continue,
+                Ok(Some(Ok(chunk))) => {
+                    let read = self.whole(chunk);
+                    if read.is_empty() {
+                        continue;
+                    }
+                    return Some(Ok(self.message(read)));
                 }
-                Ok(None) => {
-                    self.ended = true;
-                    self.held.split().freeze()
-                }
-                Err(expired) => {
-                    self.ended = true;
-                    self.failed = Some(expired);
-                    Bytes::new()
-                }
+                Ok(Some(Err(cut))) => Some(Status::unavailable(cut.to_string())),
+                Ok(None) => None,
+                Err(expired) => Some(expired),
             };
-            if read.is_empty() {
-                continue;
+            self.ended = true;
+            if !self.closing {
+                self.failed = failure;
+                let rest = self.held.split().freeze();
+                if self.failed.is_none() && !rest.is_empty() {
+                    return Some(Ok(self.message(rest)));
+                }
             }
-            if self.failed.is_none() {
-                self.failed = failure_in(&read);
-            }
-            return Some(Ok(HttpBody {
-                content_type: self.content_type.clone(),
-                data: read,
-            }));
         }
         self.failed.take().map(Err)
+    }
+
+    /// The route's body ends by itself after its last event. One that a worker holds open does not
+    /// hold the call, which has no other way to tell its client that the answer is complete.
+    fn message(&mut self, events: Bytes) -> HttpBody {
+        self.failed = failure_in(&events);
+        let last = events.trim_ascii_end();
+        if self.failed.is_some()
+            || last.ends_with(b"data: [DONE]")
+            || last.ends_with(b"data:[DONE]")
+        {
+            self.closing = true;
+            let end = Instant::now() + END_WAIT;
+            self.deadline = Some(self.deadline.map_or(end, |deadline| deadline.min(end)));
+        }
+        HttpBody {
+            content_type: self.content_type.clone(),
+            data: events,
+        }
     }
 
     /// What can go out once `chunk` is in: the events that are whole, and an event past
@@ -361,13 +391,16 @@ impl Events {
 /// What an answer holds under `error`: an OpenAI error, or whatever a worker puts there.
 fn error_in(json: &[u8]) -> Option<Value> {
     #[derive(Deserialize)]
-    struct ErrorBody {
-        error: Value,
+    struct ErrorBody<'a> {
+        #[serde(borrow)]
+        error: &'a RawValue,
     }
-    match serde_json::from_slice::<ErrorBody>(json).ok()?.error {
-        Value::Null => None,
-        Value::String(message) => Some(json!({ "message": message })),
-        error => Some(error),
+    let error = serde_json::from_slice::<ErrorBody>(json).ok()?.error.get();
+    match serde_json::from_str(error) {
+        Ok(Value::Null) => None,
+        Ok(Value::String(message)) => Some(json!({ "message": message })),
+        Ok(error @ Value::Object(_)) => Some(error),
+        _ => Some(json!({ "message": error })),
     }
 }
 
@@ -387,7 +420,6 @@ fn refusal(http: StatusCode, headers: HeaderMap, body: &[u8]) -> Status {
     };
     let error = error_in(body).unwrap_or_else(|| {
         let text = String::from_utf8_lossy(body);
-        let text: String = text.chars().take(MAX_TEXT).collect();
         json!({ "message": format!("{http}: {text}") })
     });
     let after = headers.get(header::RETRY_AFTER);
@@ -425,14 +457,20 @@ fn status_of(
     retry_after: Option<Duration>,
     headers: HeaderMap,
 ) -> Status {
-    let field = |name: &str| match error.get(name)? {
+    let bounded = |mut text: String, most| {
+        text.truncate(text.floor_char_boundary(most));
+        text
+    };
+    let text = |name: &str| match error.get(name)? {
         Value::Null => None,
         Value::String(text) => Some(text.clone()),
         other => Some(other.to_string()),
     };
+    let field = |name| Some(bounded(text(name)?, MAX_FIELD));
     let reason = field("code").or_else(|| field("type"));
     let reason = reason.map_or_else(|| format!("{code:?}"), |reason| reason.to_uppercase());
-    let message = field("message").unwrap_or_else(|| error.to_string());
+    let message = text("message").unwrap_or_else(|| error.to_string());
+    let message = bounded(message, MAX_MESSAGE);
     let fields = [
         ("code", field("code")),
         ("type", field("type")),
