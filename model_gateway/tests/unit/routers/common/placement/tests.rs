@@ -64,6 +64,9 @@ use crate::{
 
 pub(crate) const MODEL: &str = "m";
 
+/// Whether Grand Central places, in a case that asks the same of the classic policies.
+pub(crate) const UNDER_BOTH: [bool; 2] = [false, true];
+
 fn pd_worker(url: &str, worker_type: WorkerType, connector: Option<&str>) -> BasicWorker {
     let mut builder = BasicWorkerBuilder::new(url)
         .model(ModelCard::new(MODEL))
@@ -4092,6 +4095,40 @@ impl Scorer for Hears {
 
 pub(crate) fn engine_on(policies: &PolicyRegistry, spec: AppliedSpec) {
     policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+}
+
+/// A registry made for the engine, as a gateway under Grand Central holds one. No engine is set yet.
+pub(crate) fn engine_registry() -> PolicyRegistry {
+    PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    )
+}
+
+/// Sets an engine that places single requests and pairs by the stock `preset`, checked over the
+/// gateway's own stages and under the registry's own pairing.
+pub(crate) fn stock_engine_on(policies: &PolicyRegistry, preset: &str) {
+    use smg_grand_central::document::Pairing;
+
+    let single = PolicySpec::preset(preset).expect("a stock preset");
+    let mut document = PolicySpec::pair_presets(preset, preset).expect("the pair presets");
+    document.view = single.view;
+    document.profiles.extend(single.profiles);
+    document.sessions.extend(single.sessions);
+    document.bindings.extend(single.bindings);
+    document.plans.pd_pair.pairing = match policies.pd_pairing_mode() {
+        PdPairingMode::Off => Pairing::Off,
+        PdPairingMode::Lenient => Pairing::Lenient,
+        PdPairingMode::Strict => Pairing::Strict,
+    };
+    engine_on(policies, hold::hosted(&document));
+}
+
+/// A registry whose engine places by the stock `preset`.
+pub(crate) fn placing(preset: &str) -> PolicyRegistry {
+    let policies = engine_registry();
+    stock_engine_on(&policies, preset);
+    policies
 }
 
 pub(crate) fn lending_engine_on(

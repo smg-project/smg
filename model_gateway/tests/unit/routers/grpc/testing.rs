@@ -21,7 +21,7 @@ use crate::{
     config::{PolicyConfig, RouterConfig, RouterConfigBuilder, RoutingMode},
     policies::PolicyRegistry,
     routers::{
-        common::snapshot::WorkerRegistry,
+        common::{placement::hold::placing_by, snapshot::WorkerRegistry},
         grpc::{
             backend_client::BasicWorkerBuilder,
             context::WorkerSelection,
@@ -79,7 +79,20 @@ pub(crate) fn grpc_ctx_from(
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
 ) -> Arc<AppContext> {
+    grpc_ctx_placed_by(
+        placing_by(config, &WorkerRegistry::new()),
+        config,
+        mcp_orchestrator,
+    )
+}
+
+pub(crate) fn grpc_ctx_placed_by(
+    policies: PolicyRegistry,
+    config: &RouterConfig,
+    mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
+) -> Arc<AppContext> {
     grpc_ctx_over_stores(
+        policies,
         config,
         mcp_orchestrator,
         Arc::new(MemoryResponseStorage::new()),
@@ -89,6 +102,7 @@ pub(crate) fn grpc_ctx_from(
 }
 
 pub(crate) fn grpc_ctx_over_stores(
+    policies: PolicyRegistry,
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
     response_storage: Arc<dyn ResponseStorage>,
@@ -101,7 +115,7 @@ pub(crate) fn grpc_ctx_over_stores(
             .client(http_client())
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
             .worker_registry(Arc::new(WorkerRegistry::new()))
-            .policy_registry(Arc::new(PolicyRegistry::new(config.policy.clone())))
+            .policy_registry(Arc::new(policies))
             .response_storage(response_storage)
             .conversation_storage(conversation_storage)
             .conversation_item_storage(conversation_item_storage)

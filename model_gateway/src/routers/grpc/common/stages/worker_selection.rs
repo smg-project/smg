@@ -4542,6 +4542,7 @@ mod image_prefix;
 
 #[cfg(test)]
 mod tests {
+    pub(super) mod by_settings;
     mod counted_at_send;
     mod decode_window;
     mod hints;
@@ -4556,6 +4557,7 @@ mod tests {
     };
 
     use axum::http::{header::RETRY_AFTER, StatusCode};
+    use by_settings::{cache_aware, in_turns, keyed, shedding};
     use llm_tokenizer::TokenizerRegistry;
     use openai_protocol::{
         generate::GenerateRequest, model_card::ModelCard, worker::HealthCheckConfig,
@@ -4576,7 +4578,10 @@ mod tests {
         routers::{
             common::{
                 attempt_ledger::{mark_upstream_answer, AttemptLedger},
-                placement::tests::{overload_fallbacks, Refusing},
+                placement::tests::{
+                    engine_registry, overload_fallbacks, placing, stock_engine_on, Refusing,
+                    UNDER_BOTH,
+                },
                 prefill_admission::{test_support::select_worker, PrefillReservation},
                 prefill_load::PrefillLoadGuard,
                 retry::is_retryable_response,
@@ -4718,7 +4723,7 @@ mod tests {
         let occupied = occupy(&admission, &full).await;
         let stage = pd_stage(
             registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             Arc::clone(&admission),
         );
 
@@ -4748,7 +4753,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_cache_aware_request_commits_only_after_final_worker_selection() {
+    async fn classic_queued_cache_aware_request_commits_only_after_final_worker_selection() {
         let model_id = "test-model";
         let registry = Arc::new(WorkerRegistry::new());
         let first = worker("grpc://prefill-cache-1:30000", WorkerType::Prefill);
@@ -4840,7 +4845,7 @@ mod tests {
         let occupied = occupy(&admission, &target).await;
         let stage = pd_stage(
             registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+            Arc::new(placing("consistent_hashing")),
             Arc::clone(&admission),
         );
         let mut headers = HeaderMap::new();
@@ -4932,7 +4937,11 @@ mod tests {
 
         let stage = WorkerSelectionStage::new(
             Arc::clone(&worker_registry),
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(shedding(
+                WorkerSelectionMode::PrefillDecode,
+                PolicyConfig::RoundRobin,
+                true,
+            )),
             WorkerSelectionMode::PrefillDecode,
             None,
         );
@@ -4997,7 +5006,7 @@ mod tests {
 
         let stage = WorkerSelectionStage::new(
             Arc::clone(&worker_registry),
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(epd_policies(None, true, false)),
             WorkerSelectionMode::EncodePrefillDecode,
             None,
         );
@@ -5023,7 +5032,7 @@ mod tests {
     fn an_unserved_model_still_reports_not_found() {
         let stage = WorkerSelectionStage::new(
             Arc::new(WorkerRegistry::new()),
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             WorkerSelectionMode::PrefillDecode,
             None,
         );
@@ -5041,7 +5050,7 @@ mod tests {
     }
 
     #[test]
-    fn select_pd_pair_shared_round_robin_keeps_each_pool_even() {
+    fn classic_select_pd_pair_shared_round_robin_keeps_each_pool_even() {
         let model_id = "test-model-shared";
         let worker_registry = Arc::new(WorkerRegistry::new());
         let (prefill_urls, decode_urls) = register_pd_workers(&worker_registry, model_id, 4);
@@ -5071,7 +5080,7 @@ mod tests {
     }
 
     #[test]
-    fn select_pd_pair_independent_round_robin_passes_even_coverage() {
+    fn classic_select_pd_pair_independent_round_robin_passes_even_coverage() {
         let model_id = "test-model-independent";
         let worker_registry = Arc::new(WorkerRegistry::new());
         let (prefill_urls, decode_urls) = register_pd_workers(&worker_registry, model_id, 4);
@@ -5099,6 +5108,16 @@ mod tests {
             &prefill_hits,
             &decode_hits,
         );
+    }
+
+    #[test]
+    fn select_pd_pair_in_turns_keeps_each_pool_even() {
+        let model_id = "test-model-in-turns";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let (prefills, decodes) = register_pd_workers(&worker_registry, model_id, 4);
+        let stage = round_robin_pd_stage(worker_registry);
+        let (prefill_hits, decode_hits) = count_select_pd_pair_hits(&stage, model_id, 40);
+        assert_even_pd_round_robin_coverage(&prefills, &decodes, &prefill_hits, &decode_hits);
     }
 
     fn register_zmq_pd_workers(
@@ -5368,7 +5387,7 @@ mod tests {
 
     #[test]
     fn grpc_selection_pins_by_header_key_under_override() {
-        use crate::config::types::{ManualAssignmentMode, RoutingKeyOverrideConfig};
+        use crate::config::types::ManualAssignmentMode;
 
         let model_id = "test-model-rid-sticky";
         let worker_registry = Arc::new(WorkerRegistry::new());
@@ -5384,14 +5403,7 @@ mod tests {
                 ))
                 .unwrap();
         }
-        let policy_registry = Arc::new(PolicyRegistry::with_override(
-            PolicyConfig::RoundRobin,
-            RoutingKeyOverrideConfig {
-                enabled: true,
-                assignment_mode: ManualAssignmentMode::Delegate,
-                ..Default::default()
-            },
-        ));
+        let policy_registry = Arc::new(keyed(ManualAssignmentMode::Delegate));
         let stage = WorkerSelectionStage::new(
             worker_registry,
             policy_registry.clone(),
@@ -5434,7 +5446,7 @@ mod tests {
     }
 
     #[test]
-    fn the_regular_selection_names_its_pool_to_the_policy() {
+    fn classic_the_regular_selection_names_its_pool_to_the_policy() {
         use crate::policies::{as_cache_aware, test_support::hold_prompt};
 
         let model_id = "test-model-named-pool";
@@ -5520,7 +5532,7 @@ mod tests {
                 ))
                 .unwrap();
         }
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policy_registry = Arc::new(engine_registry());
         let stage = WorkerSelectionStage::new(
             worker_registry,
             Arc::clone(&policy_registry),
@@ -9975,7 +9987,7 @@ mod tests {
     #[tokio::test]
     async fn a_requests_stream_tells_the_engine_its_end_through_the_stages_guards() {
         use crate::routers::{
-            common::placement::{tests::hearing_engine_on, RequestEnd},
+            common::placement::tests::hearing_engine_on,
             grpc::{
                 context::LoadGuards,
                 proto_wrapper::{FanoutStream, ProtoStream},
@@ -9991,18 +10003,6 @@ mod tests {
             stream.report_through(selection.end(Some(guards)));
             stream
         };
-
-        let (classic, _policies) = stage_and_policies(model_id, 2);
-        let selection = WorkerSelection::Single {
-            worker: regular_pick(&classic, model_id, None),
-        };
-        let guards = LoadGuards::new(&selection, None);
-        assert!(!selection.tells_end());
-        assert!(selection.end(Some(&guards)).is_empty());
-        assert!(selection.end(None).is_empty());
-        let mut unreported = nothing();
-        unreported.report_through(RequestEnd::default());
-        assert!(matches!(unreported, ProtoStream::Fanout(_)));
 
         let (stage, policies) = stage_and_policies(model_id, 2);
         let heard = hearing_engine_on(&policies);
@@ -10065,6 +10065,34 @@ mod tests {
     }
 
     #[test]
+    fn classic_a_requests_stream_has_no_end_to_tell() {
+        use crate::routers::{
+            common::placement::RequestEnd,
+            grpc::{
+                context::LoadGuards,
+                proto_wrapper::{FanoutStream, ProtoStream},
+            },
+        };
+
+        let model_id = "test-model-classic-stream-end";
+        let (stage, _policies) = stage_and_policies(model_id, 2);
+        let stage = WorkerSelectionStage {
+            policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            ..stage
+        };
+        let selection = WorkerSelection::Single {
+            worker: regular_pick(&stage, model_id, None),
+        };
+        let guards = LoadGuards::new(&selection, None);
+        assert!(!selection.tells_end());
+        assert!(selection.end(Some(&guards)).is_empty());
+        assert!(selection.end(None).is_empty());
+        let mut unreported = ProtoStream::Fanout(FanoutStream::new(Vec::new()));
+        unreported.report_through(RequestEnd::default());
+        assert!(matches!(unreported, ProtoStream::Fanout(_)));
+    }
+
+    #[test]
     fn the_stage_states_the_requests_budget_to_the_engine() {
         use crate::routers::common::placement::tests::{hearing_engine_on, hearing_pairs_on};
 
@@ -10108,7 +10136,8 @@ mod tests {
         let model_id = "test-model-engine-pair-limit";
         let registry = Arc::new(WorkerRegistry::new());
         register_pd_workers(&registry, model_id, 1);
-        let stage = round_robin_pd_stage(Arc::clone(&registry));
+        let mode = WorkerSelectionMode::PrefillDecode;
+        let stage = stage_without_engine(Arc::clone(&registry), mode);
         let heard = hearing_pairs_on(&stage.policy_registry, false);
         let demand = PairDemands::default().with_context(budget);
         let placed = stage.placed_pd_pair(
@@ -10230,7 +10259,11 @@ mod tests {
             worker_registry.register(Arc::clone(&worker)).unwrap();
             workers.push(worker);
         }
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policy_registry = Arc::new(shedding(
+            WorkerSelectionMode::Regular,
+            PolicyConfig::RoundRobin,
+            true,
+        ));
         let stage = WorkerSelectionStage::new(
             Arc::clone(&worker_registry),
             policy_registry,
@@ -10295,7 +10328,7 @@ mod tests {
         worker_registry.register(Arc::clone(&worker)).unwrap();
         let stage = WorkerSelectionStage::new(
             Arc::clone(&worker_registry),
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -10338,7 +10371,7 @@ mod tests {
         decode.set_status(WorkerStatus::NotReady);
         let stage = WorkerSelectionStage::new(
             Arc::clone(&worker_registry),
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             WorkerSelectionMode::PrefillDecode,
             None,
         );
@@ -10490,7 +10523,7 @@ mod tests {
         }
         let stage = WorkerSelectionStage::new(
             worker_registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -10543,7 +10576,7 @@ mod tests {
         }
         let stage = WorkerSelectionStage::new(
             worker_registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -10634,12 +10667,7 @@ mod tests {
                     ))
                     .unwrap();
             }
-            let stage = WorkerSelectionStage::new(
-                registry,
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
-                mode,
-                None,
-            );
+            let stage = WorkerSelectionStage::new(registry, Arc::new(in_turns(mode)), mode, None);
             let mut ctx = dispatch_ctx(model_id, grpc_wire(RuntimeType::TokenSpeed));
             ctx.constraint_decided_on =
                 Some(utils::WorkerDecoding::of(Some(&WorkerSelection::Single {
@@ -10708,12 +10736,7 @@ mod tests {
                         .unwrap();
                 }
             }
-            let stage = WorkerSelectionStage::new(
-                registry,
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
-                mode,
-                None,
-            );
+            let stage = WorkerSelectionStage::new(registry, Arc::new(in_turns(mode)), mode, None);
             let mut ctx = dispatch_ctx(model_id, grpc_wire(RuntimeType::TokenSpeed));
             let prep = PreparationOutput::Generate {
                 original_text: None,
@@ -10782,7 +10805,7 @@ mod tests {
         }
         let stage = WorkerSelectionStage::new(
             worker_registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+            Arc::new(placing("consistent_hashing")),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -10849,7 +10872,6 @@ mod tests {
     async fn reselect_pd_skips_the_prefill_engines_the_failed_attempts_used() {
         let model_id = "tried-pd-prefill-model";
         let worker_registry = Arc::new(WorkerRegistry::new());
-        let mut prefills = Vec::new();
         for (url, worker_type) in [
             ("grpc://127.0.0.1:9330", WorkerType::Prefill),
             ("grpc://127.0.0.1:9331", WorkerType::Prefill),
@@ -10865,27 +10887,12 @@ mod tests {
                     .health_config(no_health_check())
                     .build(),
             );
-            worker_registry.register(Arc::clone(&worker)).unwrap();
-            if worker_type == WorkerType::Prefill {
-                prefills.push(worker);
-            }
+            worker_registry.register(worker).unwrap();
         }
-        // With the `CacheAwareConfig::default` margin of 0, the relative gate alone would spill the
-        // second pick off the owner, which still holds its first attempt's slot.
-        let cache_policy = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
-            cache_threshold: 0.5,
-            balance_abs_threshold: 32,
-            balance_rel_threshold: 1.1,
-            eviction_interval_secs: 0,
-            max_tree_size: 4096,
-            ..Default::default()
-        }));
-        cache_policy.init_workers(&prefills);
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
-        policy_registry.set_prefill_policy(cache_policy);
+        let policies = cache_aware(WorkerSelectionMode::PrefillDecode, &worker_registry);
         let stage = WorkerSelectionStage::new(
             worker_registry,
-            policy_registry,
+            Arc::new(policies),
             WorkerSelectionMode::PrefillDecode,
             None,
         );
@@ -10954,7 +10961,7 @@ mod tests {
         }
         let stage = WorkerSelectionStage::new(
             worker_registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+            Arc::new(placing("consistent_hashing")),
             WorkerSelectionMode::PrefillDecode,
             None,
         );
@@ -11035,7 +11042,7 @@ mod tests {
         }
         let stage = WorkerSelectionStage::new(
             worker_registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             WorkerSelectionMode::PrefillDecode,
             None,
         );
@@ -11090,7 +11097,11 @@ mod tests {
 
         let stage = WorkerSelectionStage::new(
             worker_registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(shedding(
+                WorkerSelectionMode::Regular,
+                PolicyConfig::RoundRobin,
+                true,
+            )),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -11130,11 +11141,10 @@ mod tests {
         for worker in &workers {
             worker_registry.register(Arc::clone(worker)).unwrap();
         }
+        let policies = cache_aware(WorkerSelectionMode::Regular, &worker_registry);
         let stage = WorkerSelectionStage::new(
             worker_registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::cache_aware(
-                0.5, 32, 1.1, 0, 4096,
-            ))),
+            Arc::new(policies),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -11177,7 +11187,7 @@ mod tests {
             for batch in [true, false] {
                 let stage = WorkerSelectionStage::new(
                     Arc::new(WorkerRegistry::new()),
-                    Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                    Arc::new(epd_policies(None, true, false)),
                     WorkerSelectionMode::EncodePrefillDecode,
                     None,
                 );
@@ -11428,7 +11438,7 @@ mod tests {
 
     #[test]
     fn the_encode_assignment_is_narrowed_to_encoders_that_pair_with_the_prefill() {
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             narrowed_to_the_prefills_encoders(engine);
         }
     }
@@ -11486,8 +11496,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_engine_places_an_encode_requests_pair_and_each_items_encoder() {
+    #[test]
+    fn classic_an_items_encoder_is_asked_of_the_encode_policy_once() {
         #[derive(Debug)]
         struct Counted {
             inner: Arc<dyn LoadBalancingPolicy>,
@@ -11522,24 +11532,48 @@ mod tests {
             }
         }
 
-        let model = "epd-engine";
-        let stage_over = |policies: PolicyRegistry| {
-            let registry = ec_registry(
+        let model = "epd-counted";
+        let item = [vec![1]];
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let counted = Arc::new(Counted {
+            inner: PolicyFactory::create_from_config(&PolicyConfig::RoundRobin),
+            asked: AtomicUsize::new(0),
+        });
+        policies.set_encode_policy(Arc::clone(&counted) as Arc<dyn LoadBalancingPolicy>);
+        let stage = one_encoder_and_pair(model, policies);
+        let (encoders, ..) = stage
+            .select_encode_prefill_decode_workers(
                 model,
-                &[
-                    (8930, WorkerType::Encode, "ECCPUConnector"),
-                    (8931, WorkerType::Prefill, "ECCPUConnector"),
-                    (8932, WorkerType::Decode, "ECCPUConnector"),
-                ],
-            );
-            WorkerSelectionStage::new(
-                registry,
-                Arc::new(policies),
-                WorkerSelectionMode::EncodePrefillDecode,
+                PlacementInputs::default(),
+                &item,
+                fanned_out(true),
                 None,
             )
-        };
-        let demand = |items: bool| EpdDemands {
+            .unwrap_or_else(|_| panic!("the EPD set is selected"));
+        assert_eq!(encoders.len(), 1);
+        assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:8930");
+        assert_eq!(counted.asked.load(Ordering::Relaxed), 1);
+    }
+
+    fn one_encoder_and_pair(model: &str, policies: PolicyRegistry) -> WorkerSelectionStage {
+        let registry = ec_registry(
+            model,
+            &[
+                (8930, WorkerType::Encode, "ECCPUConnector"),
+                (8931, WorkerType::Prefill, "ECCPUConnector"),
+                (8932, WorkerType::Decode, "ECCPUConnector"),
+            ],
+        );
+        WorkerSelectionStage::new(
+            registry,
+            Arc::new(policies),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        )
+    }
+
+    fn fanned_out(items: bool) -> EpdDemands {
+        EpdDemands {
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -11552,17 +11586,25 @@ mod tests {
             decode_vision: false,
             image_fanout: items,
             partition: CachePartitionDemand::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn the_engine_places_an_encode_requests_pair_and_each_items_encoder() {
+        let model = "epd-engine";
         let item = [vec![1]];
 
-        let stage = stage_over(epd_policies(Some(PolicyConfig::RoundRobin), true, false));
+        let stage = one_encoder_and_pair(
+            model,
+            epd_policies(Some(PolicyConfig::RoundRobin), true, false),
+        );
         let ((encoders, prefill, decode, _), _ahead) = stage
             .admit_encode_prefill_decode_workers(
                 model,
                 PlacementInputs::default,
                 None,
                 &item,
-                demand(true),
+                fanned_out(true),
                 || pictured(1),
             )
             .await
@@ -11587,7 +11629,7 @@ mod tests {
                 model,
                 PlacementInputs::default(),
                 &[],
-                demand(false),
+                fanned_out(false),
                 None,
             )
             .unwrap_or_else(|_| panic!("the engine places the pair"));
@@ -11597,26 +11639,6 @@ mod tests {
             ("grpc://127.0.0.1:8931", "grpc://127.0.0.1:8932")
         );
         assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
-
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        let counted = Arc::new(Counted {
-            inner: PolicyFactory::create_from_config(&PolicyConfig::RoundRobin),
-            asked: AtomicUsize::new(0),
-        });
-        policies.set_encode_policy(Arc::clone(&counted) as Arc<dyn LoadBalancingPolicy>);
-        let stage = stage_over(policies);
-        let (encoders, ..) = stage
-            .select_encode_prefill_decode_workers(
-                model,
-                PlacementInputs::default(),
-                &item,
-                demand(true),
-                None,
-            )
-            .unwrap_or_else(|_| panic!("the EPD set is selected"));
-        assert_eq!(encoders.len(), 1);
-        assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:8930");
-        assert_eq!(counted.asked.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -12006,7 +12028,7 @@ mod tests {
             image_fanout: true,
             partition: CachePartitionDemand::default(),
         };
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let stage = |decodes: &[RuntimeType]| {
                 WorkerSelectionStage::new(
                     fleet(decodes),
@@ -12146,7 +12168,7 @@ mod tests {
         let model = "epd-named";
         let ring = PolicyConfig::ConsistentHashing;
         let (vllm, cpu) = (RuntimeType::Vllm, "ECCPUConnector");
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let stage = |port: u16, workers: &[(WorkerType, RuntimeType, &str, bool)]| {
                 WorkerSelectionStage::new(
                     named_fleet(model, port, workers),
@@ -12291,7 +12313,7 @@ mod tests {
         let ring = PolicyConfig::ConsistentHashing;
         let (vllm, cpu) = (RuntimeType::Vllm, "ECCPUConnector");
         let headers = naming("0");
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let stage = WorkerSelectionStage::new(
                 named_fleet(
                     model,
@@ -12383,7 +12405,7 @@ mod tests {
                     None,
                 )
             };
-            for engine in [false, true] {
+            for engine in UNDER_BOTH {
                 let (encoders, prefill, decode, _) = stage(engine)
                     .select_encode_prefill_decode_workers(
                         model,
@@ -12549,7 +12571,7 @@ mod tests {
                 (WorkerType::Decode, vllm, cpu, true),
                 (WorkerType::Decode, vllm, cpu, true),
             ];
-            for engine in [false, true] {
+            for engine in UNDER_BOTH {
                 let registry = named_fleet(model, port, &workers);
                 if down {
                     let decode = registry.get_by_url(&first_decode);
@@ -12581,7 +12603,7 @@ mod tests {
             (port + 5, WorkerType::Decode, cpu, one, true),
         ];
         let first_decode = format!("grpc://127.0.0.1:{}", port + 3);
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let stage = WorkerSelectionStage::new(
                 hints_fleet(model, &fleet),
                 Arc::new(pair_side_policies(engine, &turn, &ring)),
@@ -12674,7 +12696,8 @@ mod tests {
         };
 
         let model = "epd-overload-model";
-        let (registry, classic, listed) = prepared_epd_overload_fixture(false);
+        let classic = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+        let (registry, classic, listed) = prepared_epd_overload_fixture(classic, false);
         let left = registry.remove_by_url(listed[1].url());
         assert!(left.is_some(), "the second encoder was registered");
         let demand = |items: bool| EpdDemands {
@@ -13006,7 +13029,7 @@ mod tests {
     fn a_decode_no_encoder_serves_takes_no_item_of_a_prepared_input_pair() {
         let model = "epd-prepared-decodes";
         let url = |port: u16| format!("grpc://127.0.0.1:{port}");
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let registry = Arc::new(WorkerRegistry::new());
             for (port, role, revision) in [
                 (9450, WorkerType::Encode, None),
@@ -13288,7 +13311,7 @@ mod tests {
     fn hinted_references_go_to_an_encoder_that_applies_hints_under_both() {
         let url = |port: u16| format!("grpc://127.0.0.1:{port}");
         let (cpu, one) = ("ECCPUConnector", "one");
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let stage = |model: &str, applies: [bool; 2]| {
                 let fleet = [
                     (9560, WorkerType::Encode, cpu, one, applies[0]),
@@ -13396,7 +13419,7 @@ mod tests {
     fn a_fleet_of_two_runtimes_places_an_image_on_the_doubted_pair_under_both() {
         let url = |port: u16| format!("grpc://127.0.0.1:{port}");
         let model = "epd-two-runtimes";
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let (encoders, prefill, decode, _) = doubted_pair_stage(model, engine, true)
                 .select_encode_prefill_decode_workers(
                     model,
@@ -13416,7 +13439,7 @@ mod tests {
     async fn a_standing_decode_behind_a_doubted_prefill_refuses_an_image_under_both() {
         let model = "epd-doubted-prefill";
         let mut answers = Vec::new();
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let refusal = doubted_pair_stage(model, engine, false)
                 .admit_encode_prefill_decode_workers(
                     model,
@@ -13496,7 +13519,7 @@ mod tests {
             (9574, WorkerType::Decode, "", "one", false),
             (9575, WorkerType::Decode, "", "two", true),
         ];
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let stage = WorkerSelectionStage::new(
                 hints_fleet(model, &fleet),
                 Arc::new(epd_policies(None, engine, false)),
@@ -13667,7 +13690,7 @@ mod tests {
             image_fanout: true,
             partition: CachePartitionDemand::default(),
         };
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let stage = WorkerSelectionStage::new(
                 fleet(),
                 Arc::new(epd_policies(None, engine, false)),
@@ -13701,7 +13724,7 @@ mod tests {
     async fn an_item_waits_for_its_prefills_slot_under_both() {
         let model = "epd-waits";
         let url = |port: u16| format!("grpc://127.0.0.1:{port}");
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             let registry = ec_registry(
                 model,
                 &[
@@ -13884,7 +13907,7 @@ mod tests {
         }
         let stage = WorkerSelectionStage::new(
             Arc::clone(&registry),
-            Arc::new(epd_policies(None, false, false)),
+            Arc::new(epd_policies(None, true, false)),
             WorkerSelectionMode::EncodePrefillDecode,
             None,
         );
@@ -14374,7 +14397,8 @@ mod tests {
 
         let registry = Arc::new(WorkerRegistry::new());
         register_pd_workers(&registry, "test-model", 1);
-        let stage = round_robin_pd_stage(Arc::clone(&registry));
+        let mode = WorkerSelectionMode::PrefillDecode;
+        let stage = stage_without_engine(Arc::clone(&registry), mode);
         let _heard = hearing_pairs_on(&stage.policy_registry, false);
         let mut sizes = Vec::new();
         for (limited, charged) in [(false, true), (true, true), (true, false)] {
@@ -14448,7 +14472,7 @@ mod tests {
 
     #[test]
     fn the_encode_stage_reads_the_hash_ring_for_a_policy_that_walks_it_alone() {
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             reads_the_ring_for_a_policy_that_walks_it(engine);
         }
     }
@@ -14553,7 +14577,7 @@ mod tests {
         }
         let stage = WorkerSelectionStage::new(
             Arc::clone(&registry),
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(epd_policies(None, true, false)),
             WorkerSelectionMode::EncodePrefillDecode,
             None,
         );
@@ -14674,7 +14698,7 @@ mod tests {
             Arc::clone(&registry),
             Arc::new(epd_policies(
                 Some(PolicyConfig::ConsistentHashing),
-                false,
+                true,
                 false,
             )),
             WorkerSelectionMode::EncodePrefillDecode,
@@ -15019,7 +15043,7 @@ mod tests {
         for policy in &by_load {
             for busy in [8956, 8957] {
                 let state = |port: u16| (true, if port == busy { 3 } else { 0 });
-                for engine in [false, true] {
+                for engine in UNDER_BOTH {
                     let placed = encoders_of(&fleet, policy, engine, &items, true, &state);
                     let idle = url(8956 + 8957 - busy);
                     let name = policy.name();
@@ -15034,7 +15058,7 @@ mod tests {
         let first = of(r#"{"type":"passthrough"}"#);
         for (down, port) in [(None, 8956), (Some(8956), 8957)] {
             let state = |port: u16| (Some(port) != down, 0);
-            for engine in [false, true] {
+            for engine in UNDER_BOTH {
                 let placed = encoders_of(&fleet, &first, engine, &items, true, &state);
                 assert_eq!(placed, vec![url(port); 3], "engine {engine}, down {down:?}");
             }
@@ -15054,7 +15078,7 @@ mod tests {
         let url = |port: u16| format!("grpc://127.0.0.1:{port}");
         let items: Vec<Vec<u8>> = (0u8..32).map(|item| vec![item]).collect();
         for policy in [PolicyConfig::RoundRobin, PolicyConfig::Random] {
-            for engine in [false, true] {
+            for engine in UNDER_BOTH {
                 let name = policy.name();
                 let placed = encoders_of(&fleet, &policy, engine, &items, true, &|_| (true, 0));
                 assert_eq!(placed.len(), items.len(), "{name}, engine {engine}");
@@ -15181,7 +15205,7 @@ mod tests {
         ] {
             let fleet = &whole[..registered];
             let mut answers = Vec::new();
-            for engine in [false, true] {
+            for engine in UNDER_BOTH {
                 let registry = ec_registry(model, fleet);
                 if let Some(port) = down {
                     registry
@@ -15287,7 +15311,7 @@ mod tests {
                     encoders[0].worker.url().to_owned()
                 })
         };
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             for (pin, port) in [(PipelinePin::Only, 8970), (PipelinePin::Never, 8971)] {
                 let placed = pick(&[own, "inprocess"], pin, engine);
                 let placed = placed.unwrap_or_else(|_| panic!("an encoder on the pin's side"));
@@ -15526,7 +15550,7 @@ mod tests {
 
     #[test]
     fn epd_filters_capabilities_and_pairs_before_encoding() {
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             filters_capabilities_and_pairs_before_encoding(engine);
         }
     }
@@ -15748,7 +15772,7 @@ mod tests {
             }
             WorkerSelectionStage::new(
                 registry,
-                Arc::new(epd_policies(None, false, false)),
+                Arc::new(epd_policies(None, true, false)),
                 WorkerSelectionMode::EncodePrefillDecode,
                 None,
             )
@@ -15818,7 +15842,7 @@ mod tests {
 
     #[test]
     fn epd_enforces_ec_roles_connectors_and_media_demands() {
-        for engine in [false, true] {
+        for engine in UNDER_BOTH {
             enforces_ec_roles_connectors_and_media_demands(engine);
         }
     }
@@ -16114,7 +16138,7 @@ mod tests {
                 ))
                 .unwrap();
         }
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policy_registry = Arc::new(placing("round_robin"));
         let stage = WorkerSelectionStage::new(
             Arc::clone(&worker_registry),
             Arc::clone(&policy_registry),
@@ -16169,7 +16193,7 @@ mod tests {
                 false,
             ))
             .unwrap();
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policy_registry = Arc::new(placing("round_robin"));
         let stage = WorkerSelectionStage::new(
             Arc::clone(&worker_registry),
             Arc::clone(&policy_registry),
@@ -16355,7 +16379,7 @@ mod tests {
         }
         let stage = WorkerSelectionStage::new(
             worker_registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -16971,7 +16995,7 @@ mod tests {
             }
             let stage = WorkerSelectionStage::new(
                 registry,
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                Arc::new(epd_policies(None, true, false)),
                 WorkerSelectionMode::EncodePrefillDecode,
                 None,
             );
@@ -17045,7 +17069,7 @@ mod tests {
             }
             let stage = WorkerSelectionStage::new(
                 registry,
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                Arc::new(epd_policies(None, true, false)),
                 WorkerSelectionMode::EncodePrefillDecode,
                 None,
             );
@@ -17127,7 +17151,7 @@ mod tests {
             }
             let stage = WorkerSelectionStage::new(
                 registry,
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                Arc::new(epd_policies(None, true, false)),
                 WorkerSelectionMode::EncodePrefillDecode,
                 None,
             );
@@ -17203,7 +17227,7 @@ mod tests {
             }
             let stage = WorkerSelectionStage::new(
                 registry,
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                Arc::new(epd_policies(None, true, false)),
                 WorkerSelectionMode::EncodePrefillDecode,
                 None,
             );
@@ -17325,7 +17349,9 @@ mod tests {
             .unwrap();
         let capable = regular_worker("grpc://127.0.0.1:8781", model_id, VISION_ENCODER);
         worker_registry.register(Arc::clone(&capable)).unwrap();
-        let stage = regular_stage(Arc::clone(&worker_registry));
+        let mode = WorkerSelectionMode::Regular;
+        let policies = Arc::new(shedding(mode, PolicyConfig::RoundRobin, true));
+        let stage = WorkerSelectionStage::new(Arc::clone(&worker_registry), policies, mode, None);
         worker_registry.set_worker_overloaded(&capable, true);
 
         assert!(stage
@@ -17562,15 +17588,14 @@ mod tests {
                 &["grpc://127.0.0.1:9390", "grpc://127.0.0.1:9391"][..],
             ),
         ] {
-            let mut first = Vec::new();
-            let mut retried = Vec::new();
+            let mut seen = Vec::new();
             for _ in 0..4 {
                 let mut ctx = prepared_ctx(Arc::clone(&registry), None);
                 let plan = image(hinted.then_some(504));
                 ctx.state.media_refs_hints = multimodal::plan_has_hints(&plan);
                 ctx.state.multimodal_refs = Some(plan);
                 stage.execute(&mut ctx).await.expect("the request selects");
-                first.push(picked(&ctx.state.workers));
+                seen.push(picked(&ctx.state.workers));
                 ctx.state.multimodal_refs = None;
                 ctx.state.media_refs_forwarded = true;
                 let mut dispatch = Box::new(ctx).into_dispatch().unwrap();
@@ -17579,18 +17604,17 @@ mod tests {
                     .reselect(&mut dispatch, &retained_plan(&[1, 2, 3]))
                     .await
                     .expect("the retry selects");
-                retried.push(picked(&dispatch.workers));
+                seen.push(picked(&dispatch.workers));
             }
-            for seen in [&mut first, &mut retried] {
-                seen.sort();
-                seen.dedup();
-                assert_eq!(seen.as_slice(), expected, "hinted: {hinted}");
-            }
+            // A first attempt and its retry take turns in one rotation.
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen, expected, "hinted: {hinted}");
         }
     }
 
     #[test]
-    fn grpc_all_overloaded_steers_to_the_least_loaded_by_default() {
+    fn classic_grpc_all_overloaded_steers_to_the_least_loaded_by_default() {
         let model_id = "test-model-overload-steer";
         let worker_registry = Arc::new(WorkerRegistry::new());
         let mut workers = Vec::new();
@@ -17669,7 +17693,11 @@ mod tests {
             worker_registry.register(Arc::clone(&worker)).unwrap();
             workers.push(worker);
         }
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policy_registry = Arc::new(shedding(
+            WorkerSelectionMode::Regular,
+            PolicyConfig::RoundRobin,
+            true,
+        ));
         let stage = WorkerSelectionStage::new(
             Arc::clone(&worker_registry),
             Arc::clone(&policy_registry),
@@ -17755,7 +17783,7 @@ mod tests {
                 .register(vllm_grpc_worker(url, model_id, worker_type, advertise_refs))
                 .unwrap();
         }
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         let document = PolicySpec::preset("round_robin").expect("a stock preset");
         let spec = AppliedSpec::validate(&document);
         engine_on(&policies, spec.expect("a valid document"));
@@ -18109,7 +18137,7 @@ mod tests {
         let stage = |mode| {
             WorkerSelectionStage::new(
                 Arc::new(WorkerRegistry::new()),
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                Arc::new(placing("round_robin")),
                 mode,
                 None,
             )
@@ -18575,6 +18603,9 @@ mod tests {
         assert_eq!(decode.url(), "grpc://127.0.0.1:9211");
 
         worker_registry.set_overload_shed(true);
+        let mode = WorkerSelectionMode::PrefillDecode;
+        let policies = Arc::new(shedding(mode, PolicyConfig::RoundRobin, true));
+        let stage = WorkerSelectionStage::new(worker_registry, policies, mode, None);
         let failure = stage
             .select_pd_pair(model_id, PlacementInputs::default(), None, None, demand)
             .expect_err("the admitted decode side is all-overloaded under shedding");
@@ -18586,10 +18617,18 @@ mod tests {
         );
     }
 
+    /// A stage for a test that sets its own engine: a registry keeps its first one.
+    pub(super) fn stage_without_engine(
+        registry: Arc<WorkerRegistry>,
+        mode: WorkerSelectionMode,
+    ) -> WorkerSelectionStage {
+        WorkerSelectionStage::new(registry, Arc::new(engine_registry()), mode, None)
+    }
+
     pub(super) fn regular_stage(registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
         WorkerSelectionStage::new(
             registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             WorkerSelectionMode::Regular,
             None,
         )
@@ -18648,9 +18687,7 @@ mod tests {
             .unwrap();
         let stage = WorkerSelectionStage::new(
             Arc::clone(&registry),
-            Arc::new(PolicyRegistry::new(PolicyConfig::cache_aware(
-                0.5, 32, 1.1, 0, 4096,
-            ))),
+            Arc::new(cache_aware(WorkerSelectionMode::Regular, &registry)),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -18707,19 +18744,13 @@ mod tests {
             ))
             .unwrap();
 
-        let classic = regular_stage(Arc::clone(&registry));
-        assert_eq!(classic.policy_registry.derive_rid_key(Some(RID)), None);
-        assert_eq!(kept(&classic).await, None, "no retry reads it");
+        let unkeyed = regular_stage(Arc::clone(&registry));
+        assert_eq!(unkeyed.policy_registry.derive_rid_key(Some(RID)), None);
+        assert_eq!(kept(&unkeyed).await, None, "no retry reads it");
 
         let sticky = WorkerSelectionStage::new(
             registry,
-            Arc::new(PolicyRegistry::with_override(
-                PolicyConfig::RoundRobin,
-                RoutingKeyOverrideConfig {
-                    enabled: true,
-                    ..RoutingKeyOverrideConfig::default()
-                },
-            )),
+            Arc::new(keyed(RoutingKeyOverrideConfig::default().assignment_mode)),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -18854,14 +18885,9 @@ mod tests {
     pub(super) fn round_robin_pd_stage(
         worker_registry: Arc<WorkerRegistry>,
     ) -> WorkerSelectionStage {
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
-        policy_registry
-            .set_prefill_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
-        policy_registry
-            .set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
         WorkerSelectionStage::new(
             worker_registry,
-            policy_registry,
+            Arc::new(placing("round_robin")),
             WorkerSelectionMode::PrefillDecode,
             None,
         )
@@ -19011,7 +19037,7 @@ mod tests {
         let stage = |mode| {
             WorkerSelectionStage::new(
                 Arc::new(WorkerRegistry::new()),
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                Arc::new(placing("round_robin")),
                 mode,
                 None,
             )
@@ -19514,17 +19540,12 @@ mod tests {
     }
 
     fn off_pairing_pd_stage(worker_registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
-        let policy_registry = Arc::new(
-            PolicyRegistry::new(PolicyConfig::RoundRobin)
-                .with_pd_pairing_mode(smg_worker::settings::PdPairingMode::Off),
-        );
-        policy_registry
-            .set_prefill_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
-        policy_registry
-            .set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        let policies =
+            engine_registry().with_pd_pairing_mode(smg_worker::settings::PdPairingMode::Off);
+        stock_engine_on(&policies, "round_robin");
         WorkerSelectionStage::new(
             worker_registry,
-            policy_registry,
+            Arc::new(policies),
             WorkerSelectionMode::PrefillDecode,
             None,
         )
@@ -20192,12 +20213,7 @@ mod tests {
         let model_id = "test-model";
         let registry = stripped_refs_registry(model_id, true, Some(NIXL_CONNECTOR));
         let stage = |mode| {
-            WorkerSelectionStage::new(
-                Arc::clone(&registry),
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
-                mode,
-                None,
-            )
+            WorkerSelectionStage::new(Arc::clone(&registry), Arc::new(in_turns(mode)), mode, None)
         };
         let pd = stage(WorkerSelectionMode::PrefillDecode);
         let epd = stage(WorkerSelectionMode::EncodePrefillDecode);
@@ -20671,7 +20687,7 @@ mod tests {
         let stage = Arc::new(
             pd_stage(
                 Arc::clone(&registry),
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                Arc::new(placing("round_robin")),
                 Arc::clone(&admission),
             )
             .with_queue_timeout(Duration::from_millis(50)),
@@ -20722,7 +20738,7 @@ mod tests {
         registry.register(Arc::clone(&prefill)).unwrap();
         let stage = pd_stage(
             Arc::clone(&registry),
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(5))),
         )
         .with_queue_timeout(Duration::from_millis(50));
@@ -20909,7 +20925,7 @@ mod tests {
         });
         let registry = Arc::new(WorkerRegistry::new());
         register_pd_workers(&registry, "test-model", 1);
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         let document = PolicySpec::preset("round_robin").expect("a stock preset");
         let spec = AppliedSpec::validate(&document);
         engine_on(&policies, spec.expect("a valid document"));
@@ -20979,7 +20995,7 @@ mod tests {
         for worker in workers {
             registry.register(Arc::clone(worker)).unwrap();
         }
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         match mode {
             WorkerSelectionMode::Regular => refusing.single_on(&policies),
             WorkerSelectionMode::PrefillDecode | WorkerSelectionMode::EncodePrefillDecode => {
@@ -21075,7 +21091,7 @@ mod tests {
                 .health_config(no_health_check())
                 .build();
             registry.register(Arc::new(open)).unwrap();
-            let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            let policies = engine_registry();
             refusing.single_on(&policies);
             let regular = WorkerSelectionMode::Regular;
             let stage = WorkerSelectionStage::new(registry, Arc::new(policies), regular, None);
@@ -21197,7 +21213,7 @@ mod tests {
         let stage_over = |registry: &Arc<WorkerRegistry>| {
             pd_stage(
                 Arc::clone(registry),
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                Arc::new(placing("round_robin")),
                 Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1))),
             )
         };
@@ -21348,7 +21364,7 @@ mod tests {
         let registry = Arc::new(WorkerRegistry::new());
         let stage = WorkerSelectionStage::new(
             Arc::clone(&registry),
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(placing("round_robin")),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -21408,7 +21424,7 @@ mod tests {
                 .register(Arc::new(worker.build()))
                 .expect("worker registers");
         }
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         let heard = hearing_pairs_on(&policies, false);
         let pairs = pairs_of(&registry, &policies);
         let inputs = PlacementInputs::default();
@@ -21852,6 +21868,7 @@ mod tests {
     }
 
     fn prepared_epd_overload_fixture(
+        policies: PolicyRegistry,
         overload_shed: bool,
     ) -> (
         Arc<WorkerRegistry>,
@@ -21901,16 +21918,22 @@ mod tests {
         }
         let stage = WorkerSelectionStage::new(
             Arc::clone(&registry),
-            Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+            Arc::new(policies),
             WorkerSelectionMode::EncodePrefillDecode,
             None,
         );
         (registry, stage, encoders)
     }
 
+    fn hashing_encoders(overload_shed: bool) -> PolicyRegistry {
+        let mode = WorkerSelectionMode::EncodePrefillDecode;
+        shedding(mode, PolicyConfig::ConsistentHashing, overload_shed)
+    }
+
     #[test]
     fn epd_encode_overload_falls_back_when_shed_disabled() {
-        let (registry, stage, encoders) = prepared_epd_overload_fixture(false);
+        let (registry, stage, encoders) =
+            prepared_epd_overload_fixture(hashing_encoders(false), false);
         for encoder in &encoders {
             registry.set_worker_overloaded(encoder, true);
         }
@@ -21947,9 +21970,36 @@ mod tests {
         assert_eq!(decode.url(), "grpc://127.0.0.1:8973");
     }
 
+    #[tokio::test]
+    async fn epd_encode_overload_sheds_when_shed_enabled() {
+        let (registry, stage, encoders) =
+            prepared_epd_overload_fixture(hashing_encoders(true), true);
+        for encoder in &encoders {
+            registry.set_worker_overloaded(encoder, true);
+        }
+        let refusal = stage
+            .admit_encode_prefill_decode_workers(
+                "epd-overload-model",
+                PlacementInputs::default,
+                None,
+                &[vec![0xaa, 0xbb]],
+                fanned_out(true),
+                || pictured(1),
+            )
+            .await
+            .err()
+            .expect("every encoder is over its thresholds");
+        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "worker_overload_protection_shed"
+        );
+    }
+
     #[test]
-    fn epd_encode_overload_sheds_when_shed_enabled() {
-        let (registry, stage, encoders) = prepared_epd_overload_fixture(true);
+    fn classic_epd_encode_overload_sheds_when_shed_enabled() {
+        let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+        let (registry, stage, encoders) = prepared_epd_overload_fixture(policies, true);
         for encoder in &encoders {
             registry.set_worker_overloaded(encoder, true);
         }
@@ -21984,8 +22034,9 @@ mod tests {
     }
 
     #[test]
-    fn epd_encode_overload_fallback_ignores_incompatible_healthy_encoder() {
-        let (registry, stage, encoders) = prepared_epd_overload_fixture(false);
+    fn classic_epd_encode_overload_fallback_ignores_incompatible_healthy_encoder() {
+        let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+        let (registry, stage, encoders) = prepared_epd_overload_fixture(policies, false);
         for encoder in &encoders {
             registry.set_worker_overloaded(encoder, true);
         }
@@ -22044,7 +22095,8 @@ mod tests {
     fn epd_encode_overload_fallback_preserves_healthy_encoder_with_stalled_prefill() {
         use smg_worker::identity::basic::StallReason;
 
-        let (registry, stage, _encoders) = prepared_epd_overload_fixture(false);
+        let (registry, stage, _encoders) =
+            prepared_epd_overload_fixture(hashing_encoders(false), false);
         let prefill_worker = registry.get_by_url("grpc://127.0.0.1:8972").unwrap();
         prefill_worker.set_stall(Some(StallReason::Wedged));
         let vllm_encoder: Arc<dyn Worker> = Arc::new(
@@ -22098,7 +22150,8 @@ mod tests {
         assert_eq!(prefill.url(), "grpc://127.0.0.1:8972");
         assert_eq!(decode.url(), "grpc://127.0.0.1:8973");
 
-        let (registry_b, stage_b, encoders_b) = prepared_epd_overload_fixture(false);
+        let (registry_b, stage_b, encoders_b) =
+            prepared_epd_overload_fixture(hashing_encoders(false), false);
         let prefill_b = registry_b.get_by_url("grpc://127.0.0.1:8972").unwrap();
         prefill_b.set_stall(Some(StallReason::Wedged));
         registry_b.set_worker_overloaded(&encoders_b[1], true);
