@@ -154,7 +154,7 @@ impl AppliedSpec {
             && document
                 .bindings
                 .iter()
-                .all(|binding| binding.shadow.is_none());
+                .all(|binding| binding.compare.is_none());
         let no_block = depth.read == HashDepth::Unread && !engine.needs().affinity;
         Self {
             engine,
@@ -589,6 +589,9 @@ impl AppliedSpec {
     pub(crate) fn hold_under(&mut self, number: u64, base: u64) {
         self.held_under = number;
         self.held_base = base;
+        if let Some(admitted) = self.engine.admitted() {
+            admitted.held_under(base);
+        }
     }
 
     #[cfg(feature = "in-process")]
@@ -717,7 +720,7 @@ fn keyed_profiles(binding: &BindingSpec) -> Vec<&str> {
             .chain(named.sides().filter_map(keyed))
     }
     let mut names: Vec<&str> = binding.profile.iter().flat_map(keyed_of).collect();
-    match &binding.shadow {
+    match &binding.compare {
         Some(ShadowSpec::Profile(name)) => names.push(name),
         Some(ShadowSpec::Sides(sides)) => {
             let sides = sides

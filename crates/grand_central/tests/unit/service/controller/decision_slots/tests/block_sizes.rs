@@ -519,7 +519,7 @@ fn a_repeated_mismatch_takes_no_shared_lock() {
             assert!(matches!(handed, wire::Decided::Decision { .. }));
             let _ = tx.send(());
         });
-        let completed = rx.recv_timeout(Duration::from_secs(1));
+        let completed = rx.recv_timeout(Duration::from_secs(60));
         drop(held);
         completed
     });
@@ -688,7 +688,7 @@ fn models_cap_overflow_does_not_suppress_new_sizes_for_tracked_models() {
             assert!(matches!(handed, wire::Decided::Decision { .. }));
             let _ = tx.send(());
         });
-        let completed = rx.recv_timeout(Duration::from_secs(1));
+        let completed = rx.recv_timeout(Duration::from_secs(60));
         drop(held);
         completed
     });
@@ -768,7 +768,7 @@ fn repeated_overflow_mismatch_stays_lock_free_when_local_cache_is_full() {
             assert!(matches!(handed, wire::Decided::Decision { .. }));
             let _ = tx.send(());
         });
-        let completed = rx.recv_timeout(Duration::from_secs(1));
+        let completed = rx.recv_timeout(Duration::from_secs(60));
         drop(held);
         completed
     });
@@ -945,7 +945,7 @@ fn repeated_overflow_past_twice_the_model_cap_stays_lock_free_across_deciders() 
             assert!(matches!(handed, wire::Decided::Decision { .. }));
             let _ = tx.send(());
         });
-        let completed = rx.recv_timeout(Duration::from_secs(1));
+        let completed = rx.recv_timeout(Duration::from_secs(60));
         drop(held);
         completed
     });

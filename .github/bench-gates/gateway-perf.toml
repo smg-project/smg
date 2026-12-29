@@ -31,12 +31,15 @@
 # allocated). The whole set also holds the file pages the kernel has mapped (RssFile:
 # mostly the gateway's own binary, and its shared libraries, 3.8 MB of 40 at idle) and
 # shared memory (RssShmem, zero here). A fault maps the cached neighbours inside the 64 KB
-# window around it, so the file part follows two things that are not the gateway's work.
-# One is how much of the measured FILE the page cache holds: on the pull-request job the
-# whole set read 7 to 15 % lower on the head on ten runs in a row (30 cells, every head
+# window around it, and on the hosted runner more of a file read back from disk, so the
+# file part follows two things that are not the gateway's work.
+# One is how much of the measured FILE the page cache holds, and how it got there: on the
+# pull-request job, with neither file read or copied first, the whole set read
+# 7 to 15 % lower on the head on ten runs in a row (30 cells, every head
 # repeat under every base repeat; the head's binary is built first and two more builds
 # push its pages out of the cache), while the anonymous part of the same cells read -2.0
-# to +2.4 %. The other is where the linker put the code that runs: with both files held
+# to +2.4 %; once the head's file was read back whole, the set often read higher instead.
+# The other is where the linker put the code that runs: with both files held
 # in the cache, a change that touched nearly as many pages of its binary on both sides read
 # the whole set 0.9 to 2.6 % higher on every path, the same code lying in more windows. The
 # anonymous band is the per-side spread of three repeats of one binary at the job's own

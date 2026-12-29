@@ -8,7 +8,7 @@ use super::*;
 
 fn shadowed_by(shadow: &str) -> String {
     format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n  {shadow}:\n    filter: [healthy]\n    pick: random\nbindings:\n  - match: {{ model: \"*\" }}\n    profile: default\n    shadow: {shadow}\n"
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n  {shadow}:\n    filter: [healthy]\n    pick: random\nbindings:\n  - match: {{ model: \"*\" }}\n    profile: default\n    compare: {shadow}\n"
     )
 }
 

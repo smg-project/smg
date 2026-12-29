@@ -125,7 +125,7 @@ use crate::{
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
-        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState},
+        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, PlaceholderObserve},
     },
     metrics::writers::Metrics,
     registry::{
@@ -627,7 +627,7 @@ struct MergedPoll {
     dropped_from_verdict: bool,
     replayed_push: bool,
     pushed_ranks: Vec<i32>,
-    placeholder_observe: Vec<(i32, Instant)>,
+    placeholder_observe: Vec<PlaceholderObserve>,
 }
 
 #[derive(Clone, Default)]
@@ -639,7 +639,7 @@ struct PollMerge {
     report_fresh: Option<Instant>,
     transient_window: bool,
     has_pushed: bool,
-    placeholder_observe: Vec<(i32, Instant)>,
+    placeholder_observe: Vec<PlaceholderObserve>,
 }
 
 struct PolledWidth {
@@ -981,7 +981,11 @@ impl PushedFile {
         let mut observe = Vec::new();
         for (row, sample) in load.loads.iter().zip(&self.samples) {
             if !row.verdict_excluded && row.is_placeholder {
-                observe.extend(sample.observe_at.map(|obs| (row.dp_rank, obs)));
+                observe.extend(
+                    sample
+                        .observe_at
+                        .map(|obs| (row.dp_rank, obs, sample.alone)),
+                );
             }
         }
         let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe).with_push_report(
@@ -1211,6 +1215,8 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     observe_at: Option<Instant>,
+    /// Its record states a servicer of this rank alone.
+    alone: bool,
     excluded: Option<PollStamp>,
     pushed_width: usize,
     verification: RankVerification,
@@ -1264,6 +1270,7 @@ impl RankSample {
             used: Some(at),
             total: Some(at),
             observe_at: None,
+            alone: false,
             excluded: None,
             pushed_width,
             verification,
@@ -1557,8 +1564,9 @@ impl<G: Generation> WorkerMonitor<G> {
             return;
         };
         let advertised = record.dp_rank_count();
-        let pushed_set = stated_rank_set(dp_rank, advertised, record.managed_rank_mask())
-            .filter(|_| file.pusher.dp_rank().is_none());
+        let stated_set = stated_rank_set(dp_rank, advertised, record.managed_rank_mask());
+        let alone = stated_set.flatten() == Some(rank_bit(dp_rank));
+        let pushed_set = stated_set.filter(|_| file.pusher.dp_rank().is_none());
         let reset_width =
             pushed_set.is_some_and(|ranks| ranks.is_some() || advertised.is_some_and(|w| w > 0));
         let stamp = (version, received_at);
@@ -1622,6 +1630,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 .is_placeholder
                 .then_some(observe_at)
                 .filter(|&obs| obs != sampled_at);
+            stated.alone = alone;
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
@@ -2028,7 +2037,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 cutoff.note(row);
                 pushed_ranks.push(row.dp_rank);
                 if row.is_placeholder {
-                    placeholder_observe.extend(sample.observe_at.map(|obs| (row.dp_rank, obs)));
+                    let observed = |obs| (row.dp_rank, obs, sample.alone);
+                    placeholder_observe.extend(sample.observe_at.map(observed));
                 }
             }
             if let Some(i) = slot {

@@ -58,7 +58,7 @@ fn an_audit_runs_the_standing_document_with_the_audited_profile_as_a_shadow() {
     };
     assert_eq!(binding.profile, Some("default".into()));
     assert_eq!(
-        binding.shadow,
+        binding.compare,
         Some(ShadowSpec::Profile("audit/default".to_owned()))
     );
     let world = store.snapshot();
@@ -115,7 +115,7 @@ fn an_audit_over_a_standing_audit_replaces_it_and_the_same_audit_is_no_change() 
     let profiles: Vec<_> = composed.profiles.keys().map(String::as_str).collect();
     assert_eq!(profiles, ["audit/two", "default"]);
     assert_eq!(
-        composed.bindings[0].shadow,
+        composed.bindings[0].compare,
         Some(ShadowSpec::Profile("audit/two".to_owned()))
     );
 }
@@ -200,7 +200,7 @@ fn an_audit_that_cannot_run_is_refused_with_the_running_generation_kept() {
     assert_eq!(refused.field_path(), "bindings");
     assert_eq!(
         refused.to_string(),
-        "bindings: an audit whose profiles are the standing spec's shadows nothing"
+        "bindings: an audit whose profiles are the standing spec's compares nothing"
     );
     let bound = format!("{RANDOM}bindings:\n  - match: {{ model: \"m\" }}\n    profile: default\n");
     let refused = audit(&generations, bound).expect_err("another match");

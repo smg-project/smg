@@ -60,7 +60,7 @@ fn a_draw_of_two_under_report_limits_alone_takes_no_lease_and_ends_no_send() {
     let mut named = with_profile("least_load", drawn());
     named.bindings[0].profile_override = Override::Allowed;
     let shadowed = |name: &str, mut document: PolicySpec| {
-        document.bindings[0].shadow = Some(ShadowSpec::Profile(name.into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile(name.into()));
         document
     };
     let mut twin = drawn();
@@ -116,7 +116,7 @@ fn a_draw_of_two_that_keeps_its_lease_is_counted_by_a_first_sent_limit() {
     let mut shadowed = drawn();
     let twin = shadowed.profiles["power_of_two"].clone();
     shadowed.profiles.insert("twin".to_owned(), twin);
-    shadowed.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    shadowed.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let cases = [
         ("a shadow", shadowed),
         ("a charge of tokens", charging_tokens(drawn())),
