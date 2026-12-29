@@ -13,7 +13,8 @@ use smg_worker::test_support::no_health_check;
 
 use super::{
     tests::{
-        fixed_status_upstream, plain_worker, spawn_capture_stub, streamed_request, streaming_router,
+        fixed_status_upstream, plain_worker, spawn_capture_stub, streamed_request,
+        streaming_router, streaming_router_with_registry,
     },
     *,
 };
@@ -22,6 +23,7 @@ use crate::{
     routers::{
         common::{
             place_request::callers::{callers_engine_on, limiting_tokens_on},
+            placement::tests::engine_registry,
             test_support::fast_retry_config,
         },
         grpc::backend_client::BasicWorkerBuilder,
@@ -87,7 +89,7 @@ pub(crate) fn a_limiter() -> Arc<RateLimitManager> {
     limiter.expect("a limiter that is on")
 }
 
-fn router_over(upstreams: &[&str], tries: u32) -> Router {
+fn router_over(policies: PolicyRegistry, upstreams: &[&str], tries: u32) -> Router {
     let worker = |url: &&str| {
         BasicWorkerBuilder::new(*url)
             .model(ModelCard::new(MODEL))
@@ -96,14 +98,14 @@ fn router_over(upstreams: &[&str], tries: u32) -> Router {
             .build()
     };
     let workers = upstreams.iter().map(worker).collect();
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let mut router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
     router.retry_config = fast_retry_config(tries);
     router
 }
 
-async fn router_over_one_worker() -> Router {
+async fn router_over_one_worker(policies: PolicyRegistry) -> Router {
     let (url, _hits) = fixed_status_upstream(&["/generate"], StatusCode::OK).await;
-    router_over(&[&url], 1)
+    router_over(policies, &[&url], 1)
 }
 
 async fn walks_of_one_request(
@@ -134,7 +136,7 @@ fn stated_first<T: TenantCharge>(callers: &Callers, request: &T) -> placement::S
 
 #[test]
 fn a_route_states_the_limiters_estimate_of_its_body_under_a_limit_of_tokens_alone() {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let callers = policies.callers();
     let (walked, walks) = WalkedRequest::of("one two three");
     let generate = |body| serde_json::from_value::<GenerateRequest>(body).expect("a body");
@@ -167,15 +169,20 @@ fn a_route_states_the_limiters_estimate_of_its_body_under_a_limit_of_tokens_alon
 }
 
 #[tokio::test]
+async fn classic_the_typed_route_walks_no_body_under_a_limit_of_tokens() {
+    let caller = a_caller();
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let router = router_over_one_worker(policies).await;
+    limiting_tokens_on(&router.policy_registry);
+    let walked = walks_of_one_request(&router, Some(&caller), &caller).await;
+    assert_eq!(walked, (0, StatusCode::OK));
+}
+
+#[tokio::test]
 async fn the_typed_route_sizes_a_body_under_a_limit_of_tokens_alone() {
     let caller = a_caller();
     let charged = Some(&caller);
-    let classic = router_over_one_worker().await;
-    limiting_tokens_on(&classic.policy_registry);
-    let walked = walks_of_one_request(&classic, charged, &caller).await;
-    assert_eq!(walked, (0, StatusCode::OK), "classic");
-
-    let router = router_over_one_worker().await;
+    let router = router_over_one_worker(engine_registry()).await;
     let _said = callers_engine_on(&router.policy_registry);
     let walked = walks_of_one_request(&router, charged, &caller).await;
     assert_eq!(walked, (0, StatusCode::OK), "no limit of tokens");
@@ -186,7 +193,7 @@ async fn the_typed_route_sizes_a_body_under_a_limit_of_tokens_alone() {
 
 #[tokio::test]
 async fn a_request_the_limiter_charged_states_the_limiters_estimate() {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let callers = policies.callers();
     limiting_tokens_on(&policies);
     let (limiter, tenant) = (a_limiter(), a_caller());
@@ -223,7 +230,7 @@ async fn a_request_the_limiter_charged_states_the_limiters_estimate() {
 #[tokio::test]
 async fn a_request_under_the_limiter_is_walked_once_under_a_limit_of_tokens() {
     let caller = a_caller();
-    let mut router = router_over_one_worker().await;
+    let mut router = router_over_one_worker(engine_registry()).await;
     router.rate_limit_manager = Some(a_limiter());
     let _said = callers_engine_on(&router.policy_registry);
     let walked = walks_of_one_request(&router, Some(&caller), &caller).await;
@@ -235,7 +242,7 @@ async fn a_request_under_the_limiter_is_walked_once_under_a_limit_of_tokens() {
 
 #[tokio::test]
 async fn a_route_that_charges_no_tenant_walks_no_body_under_a_limit_of_tokens() {
-    let router = router_over_one_worker().await;
+    let router = router_over_one_worker(engine_registry()).await;
     let _said = callers_engine_on(&router.policy_registry);
     limiting_tokens_on(&router.policy_registry);
     let walked = walks_of_one_request(&router, None, &a_caller()).await;
@@ -247,7 +254,7 @@ async fn a_retried_request_is_sized_once_under_a_limit_of_tokens() {
     let refusing = StatusCode::SERVICE_UNAVAILABLE;
     let (first, first_hits) = fixed_status_upstream(&["/generate"], refusing).await;
     let (second, second_hits) = fixed_status_upstream(&["/generate"], refusing).await;
-    let router = router_over(&[&first, &second], 2);
+    let router = router_over(engine_registry(), &[&first, &second], 2);
     let _said = callers_engine_on(&router.policy_registry);
     limiting_tokens_on(&router.policy_registry);
     let caller = a_caller();
@@ -262,8 +269,8 @@ async fn a_retried_request_is_sized_once_under_a_limit_of_tokens() {
 #[tokio::test]
 async fn a_streamed_request_is_handed_back_under_a_limit_of_tokens() {
     let (url, _captured) = spawn_capture_stub("application/json", "{}").await;
-    let router = streaming_router(
-        PolicyConfig::RoundRobin,
+    let router = streaming_router_with_registry(
+        Arc::new(engine_registry()),
         1024 * 1024,
         vec![plain_worker(&url)],
     );

@@ -474,7 +474,7 @@ async fn http_detection_aborts_before_fallback_probes_when_policy_guard_goes_sta
 
 #[tokio::test(start_paused = true)]
 async fn detect_runtime_step_identifies_slow_sglang_within_step_budget() {
-    const ANSWERS_AFTER: Duration = Duration::from_secs(6);
+    const ANSWERS_AFTER: Duration = Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS / 2 + 1);
     let entered = Arc::new(AtomicBool::new(false));
     let step_done = AtomicBool::new(false);
 
@@ -609,7 +609,7 @@ async fn detect_runtime_step_reserves_budget_for_fallback_when_models_stalls() {
     let result = on_held_clock(
         DetectRuntimeStep.execute(&mut ctx),
         || models_asked.load(Ordering::Acquire),
-        Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS / 2),
+        Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS) / 2,
     )
     .await
     .unwrap();
@@ -775,10 +775,14 @@ async fn worker_registration_fails_when_inconclusive_runtime_detection_exhausts_
         );
         data.worker_kind = Some(WorkerKind::Local);
         let definition = WorkflowId::new(WORKER_REGISTRATION_WORKFLOW);
-        // The clock follows any pause, so their sum is checked: 1 s and 2 s.
         let started = Instant::now();
-        let id = run_on_held_clock(&engine, definition, data).await;
-        assert_eq!(started.elapsed(), Duration::from_secs(3), "{label}");
+        let id = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_on_held_clock(&engine, definition, data),
+        )
+        .await
+        .expect("retries must end within 60 s of the paused clock");
+        let elapsed = started.elapsed();
         let state = engine
             .wait_for_terminal_state(id, &url, Duration::from_secs(60))
             .await
@@ -800,6 +804,8 @@ async fn worker_registration_fails_when_inconclusive_runtime_detection_exhausts_
             "{label}: {:?}",
             detect.last_error
         );
+        // The clock follows any pause, so their sum is checked: 1 s and 2 s.
+        assert_eq!(elapsed, Duration::from_secs(3), "{label}");
     }
 }
 
@@ -1620,17 +1626,24 @@ async fn http_detection_does_not_fall_back_to_generic_on_inconclusive_probe() {
         }),
     ))
     .await;
-    let err = on_held_clock(
-        detect_http_runtime(&url, 1, &worker_client(), None, None),
+    let started = Instant::now();
+    let (result, elapsed) = on_held_clock(
+        async {
+            let result = detect_http_runtime(&url, 1, &worker_client(), None, None).await;
+            (result, started.elapsed())
+        },
         || version_consumed.load(Ordering::Acquire),
         Duration::from_secs(1),
     )
-    .await
-    .expect_err("timed-out /server_info must retry instead of falling back to Generic");
+    .await;
+    let err =
+        result.expect_err("timed-out /server_info must retry instead of falling back to Generic");
     server.abort();
     // The other servers answer at once: their detections need no paused clock.
     tokio::time::resume();
-    assert!(err.contains("/server_info"), "{err}");
+    assert!(err.contains("/version: returned 404"), "{err}");
+    assert!(err.contains("/server_info: Failed to reach"), "{err}");
+    assert_eq!(elapsed, Duration::from_secs(1), "{err}");
 
     let (url, server) = serve_router(models().route(
         "/server_info",

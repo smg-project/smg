@@ -4,15 +4,14 @@ use smg_worker::identity::basic::{Worker, WorkerType};
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig,
     policies::PolicyRegistry,
     routers::{
         common::{
             placement::{
                 select_pair,
                 tests::{
-                    hearing_pair_sides_on, hearing_pairs_on, keyed_pairs_on, one_pair, pairs_of,
-                    MODEL,
+                    engine_registry, hearing_pair_sides_on, hearing_pairs_on, keyed_pairs_on,
+                    one_pair, pairs_of, MODEL,
                 },
                 PlacedPair, PlacementInputs, Stated,
             },
@@ -76,7 +75,7 @@ async fn acquired(
 async fn a_served_pair_of_the_engine_is_heard_at_its_prefills_send() {
     for admitted in [false, true] {
         let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         let heard = hearing_pairs_on(&policies, false);
         let said = || heard.lock().expect("the stage heard").clone();
         let admission = admitted.then(|| PrefillAdmission::new(1, 0, Duration::from_secs(1)));
@@ -119,7 +118,7 @@ async fn a_served_pair_of_the_engine_is_heard_at_its_prefills_send() {
 async fn a_prefill_never_sent_is_heard_as_a_release() {
     for admitted in [false, true] {
         let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         let heard = hearing_pairs_on(&policies, false);
         let said = || heard.lock().expect("the stage heard").clone();
         let admission = admitted.then(|| PrefillAdmission::new(1, 0, Duration::from_secs(1)));
@@ -157,7 +156,7 @@ async fn a_prefill_never_sent_is_heard_as_a_release() {
 async fn a_load_asks_ahead_of_its_send_for_the_engines_answer_alone() {
     for admitted in [false, true] {
         let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         let heard = hearing_pairs_on(&policies, false);
         let said = || heard.lock().expect("the stage heard").clone();
         let admission = admitted.then(|| PrefillAdmission::new(1, 0, Duration::from_secs(1)));
@@ -194,7 +193,10 @@ async fn a_load_asks_ahead_of_its_send_for_the_engines_answer_alone() {
         );
         drop((load, decode));
     }
+}
 
+#[test]
+fn a_load_with_no_engines_answer_asks_nothing_ahead_of_its_send() {
     let classic = PrefillAhead::classic(PrefillLoadGuard::Unbounded {
         _guard: WorkerLoadGuard::with_key(worker("grpc://classic:1"), None),
     });
@@ -208,7 +210,7 @@ async fn a_load_asks_ahead_of_its_send_for_the_engines_answer_alone() {
 async fn a_prefill_counts_under_the_engines_routing_value_from_its_send_on() {
     for admitted in [false, true] {
         let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         keyed_pairs_on(&policies);
         let admission = admitted.then(|| PrefillAdmission::new(1, 0, Duration::from_secs(1)));
         let inputs = PlacementInputs {
@@ -252,7 +254,7 @@ async fn every_replica_of_a_prefills_load_tells_the_one_side() {
     for (admitted, good_first) in orders.into_iter().flatten() {
         let order = format!("admission {admitted}, a good answer first {good_first:?}");
         let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         let heard = hearing_pair_sides_on(&policies);
         let ends = || {
             let heard = heard.lock().expect("the stage heard");
@@ -357,7 +359,7 @@ async fn a_drop_only_unobservable_prefill_skips_batch_refusal_and_keeps_its_drop
     );
     registry.register(decode).expect("decode registers");
 
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     document.generation = 1;
     engine_on(&policies, AppliedSpec::validate(&document).expect("valid"));
