@@ -36,7 +36,10 @@ use tokio::{sync::Semaphore, task::yield_now};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, warn};
 
-use super::prepared_tools::{prepare_tools_with_calls, ForcedCalls};
+use super::{
+    isolation::unfinished,
+    prepared_tools::{prepare_tools_with_calls, ForcedCalls},
+};
 use crate::{
     middleware::ReportedRefusal,
     observability::log_throttle::KeyedLogThrottle,
@@ -423,14 +426,17 @@ where
 
 /// The error a job on the blocking pool that panicked fails with, an
 /// encode's or a render's: one fixed sentence, so nothing the panic said
-/// reaches an answer. The join error, the panic's message with it, stays on
-/// the ERROR line of [`panicked_on_pool`].
+/// reaches an answer.
 const POOL_JOB_PANICKED: &str = "tokenizer task failed: the job panicked";
 
 /// The error of a job on the blocking pool that panicked: the fixed
-/// [`POOL_JOB_PANICKED`], with `failed` on one ERROR line.
+/// [`POOL_JOB_PANICKED`], with one ERROR line and `failed` at DEBUG.
 fn panicked_on_pool(failed: &tokio::task::JoinError) -> &'static str {
-    error!(error = %failed, "A job on the blocking pool panicked");
+    error!(
+        error = unfinished(failed),
+        "A job on the blocking pool panicked"
+    );
+    debug!(error = %failed, "Blocking pool panic text");
     POOL_JOB_PANICKED
 }
 
@@ -1938,6 +1944,19 @@ impl PromptError {
     /// server's class.
     pub fn is_template_failure(&self) -> bool {
         matches!(self, Self::TemplateFailed(_))
+    }
+
+    /// WARN for a refusal, ERROR for any other failure. A template may quote the request in its own
+    /// text, so above DEBUG only the text's length shows.
+    pub(crate) fn log(&self, function: &'static str, failed: &'static str) {
+        let error_bytes = self.to_string().len();
+        if self.is_refusal() {
+            warn!(function, error_bytes, "{failed}");
+        } else {
+            let template_failure = self.is_template_failure();
+            error!(function, error_bytes, template_failure, "{failed}");
+        }
+        debug!(function, error = %self, "Prompt error text");
     }
 
     /// A template render's failure: a template refusal or an `IndexedMessageError`
