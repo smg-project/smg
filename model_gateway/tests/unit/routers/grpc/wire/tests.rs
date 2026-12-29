@@ -36,8 +36,23 @@ fn the_model_refines_only_the_selected_profile() {
     ] {
         assert_eq!(Wire::for_model(model, None), wire, "{model}");
     }
-    let found = Wire::for_model("unrecorded/fast", Some("MiniMax-M3"));
-    assert_eq!(found, Wire::Minimax);
+    // Aliases of a card whose worker the parser has not heard of yet.
+    for (alias, canonical, wire) in [
+        ("unrecorded/fast", "MiniMax-M3", Wire::Minimax),
+        (
+            "unrecorded/fast",
+            "MiniMax-M3.1-Flash",
+            Wire::MinimaxM31Flash,
+        ),
+        ("unrecorded/MiniMax-M3", "MiniMax-M3.1-Flash", Wire::Minimax),
+        (
+            "unrecorded/MiniMax-M3.1-Flash",
+            "MiniMax-M3",
+            Wire::MinimaxM31Flash,
+        ),
+    ] {
+        assert_eq!(Wire::for_model(alias, Some(canonical)), wire, "{alias}");
+    }
 }
 
 #[test]

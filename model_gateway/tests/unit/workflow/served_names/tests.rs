@@ -187,6 +187,14 @@ fn an_inventory_of_a_provider_takes_no_name_from_the_workers() {
     assert!(fleet.registry.refresh_models(&provider, inventory));
     fleet.names.follow(&fleet.registry, None, false);
     assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Kimi);
+
+    // A worker without cards is registered under the name in its label.
+    let provider = BasicWorkerBuilder::new("https://labelled:443")
+        .label("model_id", FOO)
+        .runtime_type(RuntimeType::External)
+        .build();
+    fleet.register(Arc::new(provider));
+    assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Generic);
 }
 
 #[test]

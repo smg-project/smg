@@ -31,9 +31,14 @@ impl Wire {
         }
     }
 
-    /// `model` is the name as requested, alias included, and `canonical` what the route found.
+    /// `model` is the name as requested, and `canonical` what the route found, whose name tells
+    /// the batching while the parser does not know an alias as one of the vendor's.
     pub(crate) fn for_model(model: &str, canonical: Option<&str>) -> Self {
-        Self::of(ProviderProfile::for_resolved_model(model, canonical), model)
+        let provider = ProviderProfile::for_resolved_model(model, canonical);
+        if ProviderProfile::for_model(model) == provider {
+            return Self::of(provider, model);
+        }
+        Self::of(provider, canonical.unwrap_or(model))
     }
 
     pub(crate) fn stream(self, options: Option<&StreamOptions>) -> StreamShape {
