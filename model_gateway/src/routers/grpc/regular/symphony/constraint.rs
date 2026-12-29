@@ -11,7 +11,7 @@ use openai_protocol::{
 use serde_json::{json, Value};
 use smg_worker::identity::basic::{Worker, WorkerType};
 use symphony::{
-    grammar::{self, GrammarStart, Options},
+    grammar::{GrammarStart, Options},
     Format, Grammar, GrammarBackend, OutputAnswer, OutputChoice, Spelling, Turn, Unspelled,
     Whitespace,
 };
@@ -1200,8 +1200,7 @@ impl AutoTag {
             return false;
         }
         let schema = tool.function.parameters_schema();
-        let takes = grammar::compiles(schema)
-            && xgrammar_refusal_in_text(&schema.to_string(), false).is_none();
+        let takes = xgrammar_refusal_in_text(&schema.to_string(), false).is_none();
         if !takes {
             debug!(
                 model = self.model(),

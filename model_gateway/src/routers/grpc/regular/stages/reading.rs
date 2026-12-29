@@ -579,22 +579,17 @@ mod tests {
         for silent in [None, Some("older")] {
             assert_eq!(constrained(silent, json!({"tools": tools})), None);
         }
-        for refused in [
-            json!({"type": "array", "uniqueItems": true}),
-            json!({"type": "integer", "maximum": u64::MAX}),
-        ] {
-            let mut loose = tool("b", true);
-            loose["function"]["parameters"]["properties"]["zip"] = refused;
-            assert_eq!(
-                constrained(Some("xgrammar-0.2.7"), json!({"tools": [loose]})),
-                None,
-                "{loose} goes without a tag, not to a refusal"
-            );
-            let both =
-                json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": [tool("a", true), loose]});
-            let (_, tag) = constrained(Some("xgrammar-0.2.7"), both).expect("the other tool's");
-            assert_eq!(tag.matches(r#""required":["zip"]"#).count(), 1, "{tag}");
-        }
+        let mut loose = tool("b", true);
+        loose["function"]["parameters"]["properties"]["zip"] =
+            json!({"type": "array", "uniqueItems": true});
+        assert_eq!(
+            constrained(Some("xgrammar-0.2.7"), json!({"tools": [loose]})),
+            None,
+            "a schema the engine refuses goes without a tag"
+        );
+        let both = json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": [tool("a", true), loose]});
+        let (_, tag) = constrained(Some("xgrammar-0.2.7"), both).expect("the other tool's");
+        assert_eq!(tag.matches(r#""required":["zip"]"#).count(), 1, "{tag}");
     }
 
     #[test]

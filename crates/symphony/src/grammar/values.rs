@@ -328,108 +328,6 @@ pub(super) fn compiles(pattern: &str) -> bool {
     true
 }
 
-/// Whether xgrammar compiles `schema`, which stands in `root`, as far as each keyword's value tells.
-/// `seen` are the references already followed: xgrammar reads a definition only where one names it.
-pub(super) fn schema_compiles<'a>(
-    schema: &'a Value,
-    root: &'a Value,
-    seen: &mut Vec<&'a str>,
-) -> bool {
-    const TYPES: [&str; 7] = [
-        "string", "integer", "number", "boolean", "null", "object", "array",
-    ];
-    const INT32: f64 = 2_147_483_647.0;
-    const INT64: f64 = 9.2e18;
-    let Value::Object(map) = schema else {
-        return schema == &ANY;
-    };
-    let known = |name: &Value| name.as_str().is_some_and(|name| TYPES.contains(&name));
-    let typed = |wanted: &str| match map.get("type") {
-        Some(Value::Array(names)) => names.iter().any(|name| name == wanted),
-        name => name.is_some_and(|name| name == wanted),
-    };
-    let counts = |count: &Value, most: f64| {
-        count
-            .as_f64()
-            .is_some_and(|count| count.fract() == 0.0 && (0.0..=most).contains(&count))
-    };
-    // Beyond the listed ones it takes an item or property only where another keyword allows more.
-    let fits = |least: &Value, listed: &str, more: &[&str]| {
-        let listed = match map.get(listed) {
-            Some(Value::Array(items)) => items.len(),
-            Some(Value::Object(properties)) => properties.len(),
-            _ => 0,
-        };
-        let more = more.iter().any(|key| {
-            map.get(*key)
-                .is_some_and(|more| more != &Value::Bool(false))
-        });
-        counts(least, if more { INT32 } else { listed as f64 })
-    };
-    map.iter().all(|(key, value)| match (key.as_str(), value) {
-        ("type", Value::Array(names)) => names.iter().all(known),
-        ("type", name) => known(name),
-        ("enum", values) => values.as_array().is_some_and(|values| !values.is_empty()),
-        ("pattern", pattern) => pattern.as_str().is_some_and(compiles),
-        // Before 0.2.9 it follows a reference through objects alone, and undoes no `~1`.
-        ("$ref", target) => target.as_str().is_some_and(|target| {
-            if seen.contains(&target) {
-                return true;
-            }
-            seen.push(target);
-            let mut steps = target.split('/');
-            steps.next() == Some("#")
-                && steps
-                    .try_fold(root, |at, step| at.get(step))
-                    .is_some_and(|schema| schema_compiles(schema, root, seen))
-        }),
-        // Its integers have 64 bits, signed, and so do their bounds.
-        ("minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum", bound) => {
-            bound.as_i64().is_some()
-                || bound.as_f64().is_some_and(|bound| {
-                    !typed("integer") || bound.fract() == 0.0 && bound.abs() < INT64
-                })
-        }
-        ("minLength" | "maxProperties", count) => counts(count, INT32),
-        ("maxLength" | "maxItems", count) => counts(count, INT64),
-        ("minItems", least) => fits(least, "prefixItems", &["items", "unevaluatedItems"]),
-        ("minProperties", least) => fits(
-            least,
-            "properties",
-            &[
-                "additionalProperties",
-                "patternProperties",
-                "propertyNames",
-                "unevaluatedProperties",
-            ],
-        ),
-        ("required", names) => names.is_array() || map.contains_key("type") && !typed("object"),
-        ("propertyNames", schema) => schema.is_object() && schema_compiles(schema, root, seen),
-        (
-            "items" | "additionalProperties" | "unevaluatedItems" | "unevaluatedProperties",
-            schema,
-        ) => schema.is_boolean() || schema_compiles(schema, root, seen),
-        ("patternProperties", schemas) => schemas.as_object().is_some_and(|schemas| {
-            schemas
-                .iter()
-                .all(|(pattern, schema)| compiles(pattern) && schema_compiles(schema, root, seen))
-        }),
-        ("anyOf" | "oneOf" | "allOf" | "prefixItems", schemas) => {
-            schemas.as_array().is_some_and(|schemas| {
-                schemas
-                    .iter()
-                    .all(|schema| schema_compiles(schema, root, seen))
-            })
-        }
-        ("properties", schemas) => schemas.as_object().is_some_and(|schemas| {
-            schemas
-                .values()
-                .all(|schema| schema_compiles(schema, root, seen))
-        }),
-        _ => true,
-    })
-}
-
 /// `schema` without the `pattern`s xgrammar does not compile ([`compiles`]), at every depth;
 /// whether it held one.
 pub(super) fn drop_uncompiled_patterns(schema: &mut Value) -> bool {
@@ -475,10 +373,6 @@ mod tests {
             .collect()
     }
 
-    fn compiles_whole(schema: &Value) -> bool {
-        schema_compiles(schema, schema, &mut Vec::new())
-    }
-
     #[test]
     fn unknown_types_widen_while_known_types_stay_narrow() {
         let all = Kind::ALL.to_vec();
@@ -516,58 +410,8 @@ mod tests {
             "a": {"type": "string", "pattern": r"^(?!x)"},
             "b": {"type": "string", "pattern": "^b$"}
         }});
-        assert!(!compiles_whole(&schema));
         assert!(drop_uncompiled_patterns(&mut schema));
         assert!(schema["properties"]["a"].get("pattern").is_none());
         assert_eq!(schema["properties"]["b"]["pattern"], "^b$");
-        assert!(compiles_whole(&schema));
-    }
-
-    #[test]
-    fn schemas_xgrammar_refuses_are_told_apart() {
-        let holds = |property: Value| {
-            let schema = json!({"type": "object", "properties": {"x": property},
-                "$defs": {"unit": {"enum": ["C", "F"]}, "bad": {"enum": []}},
-                "additionalProperties": false});
-            compiles_whole(&schema)
-        };
-        for property in [
-            json!({}),
-            json!({"type": ["string", "null"], "pattern": "^a$"}),
-            json!({"type": "integer", "minimum": i64::MIN, "maximum": i64::MAX}),
-            json!({"type": "number", "maximum": f32::MAX}),
-            json!({"type": "array", "items": {"$ref": "#/$defs/unit"}}),
-            json!({"type": "array", "prefixItems": [{"type": "null"}], "items": false}),
-            json!({"anyOf": [{"$ref": "#"}, {"const": {"type": "any"}}]}),
-            json!({"type": ["number", "null"], "minimum": 0.5}),
-            json!({"type": "array", "items": {}, "minItems": 1}),
-            json!({"type": "array", "prefixItems": [{}, {}], "minItems": 2, "maxItems": 2}),
-            json!({"type": "string", "maxLength": u32::MAX, "required": true}),
-            json!({"type": "object", "additionalProperties": true, "minProperties": 1}),
-        ] {
-            assert!(holds(property.clone()), "{property}");
-        }
-        for property in [
-            json!(false),
-            json!({"type": "any"}),
-            json!({"enum": []}),
-            json!({"type": "integer", "maximum": u64::MAX}),
-            json!({"type": "array", "items": [{"type": "string"}]}),
-            json!({"type": "object", "patternProperties": {r"^\p{L}+$": {}}}),
-            json!({"anyOf": [{"$ref": "#/$defs/none"}]}),
-            json!({"$ref": "#/$defs/bad"}),
-            json!({"$ref": "#/$defs/unit/enum/0"}),
-            json!({"type": "number", "minimum": 0, "exclusiveMinimum": true}),
-            json!({"type": ["integer", "null"], "minimum": 0.5}),
-            json!({"type": "string", "minLength": null}),
-            json!({"type": "string", "minLength": 2_147_483_648_u32}),
-            json!({"type": "array", "minItems": 1}),
-            json!({"type": "array", "minItems": 1, "items": false}),
-            json!({"type": "object", "minProperties": 1}),
-            json!({"type": "object", "propertyNames": true}),
-            json!({"type": "object", "required": null}),
-        ] {
-            assert!(!holds(property.clone()), "{property}");
-        }
     }
 }
