@@ -223,12 +223,11 @@ impl PrefixAffinityParams {
     }
 }
 
-/// The KV limits of the profile's affinity stages. Where a candidate that
-/// `prefix-affinity` would prefer for a request is past one, load decides
-/// that request; `warmup-slice` passes over such a candidate. The stage
-/// orders nothing itself. A profile has one pair of limits: its
-/// `kv-pressure` entries write the same. Limits that are off (1 and above)
-/// count as the same.
+/// The KV limits of the affinity stages. Where the candidate `prefix-affinity`
+/// would prefer for a request is past one, load decides that request;
+/// `warmup-slice` passes over such a candidate. The stage orders nothing
+/// itself. All `kv-pressure` entries of a profile write the same limits;
+/// limits that are off (1 and above) count as the same.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]

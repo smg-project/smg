@@ -384,7 +384,8 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - `warmup-slice` passes over a worker past a limit: it neither warms, nor counts as a holder, nor as the least loaded.
 
-- The classic policy stops both stages for the whole pool where one worker is past a limit.
+- The classic policy stops both for the whole pool where one worker is past a limit.
+  [Decision 20](design-decisions.md#decision-20-the-requests-that-the-kv-limits-leave-to-load) keeps that difference.
 
 - Each limit at 1 or above is off.
 
