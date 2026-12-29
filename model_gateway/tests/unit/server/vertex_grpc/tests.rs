@@ -1,7 +1,7 @@
 use std::{convert::Infallible, future::pending, pin::Pin, sync::Mutex, task::Context};
 
 use axum::Json;
-use http::uri::PathAndQuery;
+use http::{uri::PathAndQuery, HeaderName};
 use openai_protocol::model_card::ModelCard;
 use prost::Message;
 use tonic::{client::Grpc, Request as Call};
@@ -104,15 +104,21 @@ fn framed() -> Vec<u8> {
     [&[0][..], &length.to_be_bytes(), &message].concat()
 }
 
-/// The `grpc-status` in the headers of the answer to `body`, which only a refused call has there.
-async fn refused(app: Router, body: Body) -> Option<String> {
+/// The headers of the answer to `body`.
+async fn called(app: Router, body: Body) -> HeaderMap {
     let request = http::Request::post(METHOD)
         .header(header::CONTENT_TYPE, GRPC)
         .body(body)
         .expect("a request");
     let app = mount(app, Arc::new(WorkerRegistry::new()), LIMIT);
     let Ok(response) = app.oneshot(request).await;
-    let status = response.headers().get("grpc-status")?;
+    response.headers().clone()
+}
+
+/// The `grpc-status` in the headers of the answer to `body`, which only a refused call has there.
+async fn refused(app: Router, body: Body) -> Option<String> {
+    let headers = called(app, body).await;
+    let status = headers.get("grpc-status")?;
     Some(status.to_str().expect("a status").to_owned())
 }
 
@@ -127,21 +133,24 @@ impl Drop for Work {
 
 #[tokio::test]
 async fn a_call_is_the_chat_request_it_carries() {
-    let route = post(|headers: HeaderMap, body: String| async move {
-        let seen = |name| {
-            headers
-                .get(name)
-                .map(|value| value.to_str().map(str::to_owned))
-        };
-        let seen = |name| seen(name).and_then(Result::ok);
-        let said = json!({
-            "body": body,
-            "authorization": seen("authorization"),
-            "content-type": seen("content-type"),
-            "te": seen("te"),
-        });
-        ([("x-request-id", "chatcmpl-1")], Json(said))
-    });
+    let route = post(
+        |path: MatchedPath, headers: HeaderMap, body: String| async move {
+            let seen = |name| {
+                headers
+                    .get(name)
+                    .map(|value| value.to_str().map(str::to_owned))
+            };
+            let seen = |name| seen(name).and_then(Result::ok);
+            let said = json!({
+                "body": body,
+                "authorization": seen("authorization"),
+                "content-type": seen("content-type"),
+                "te": seen("te"),
+                "route": path.as_str(),
+            });
+            ([("x-request-id", "chatcmpl-1")], Json(said))
+        },
+    );
     let mut client = client(route, &[]).send_compressed(CompressionEncoding::Gzip);
     let mut call = chat(r#"{"model":"m", "seed":1}"#);
     let key = "Bearer key".parse().expect("a value");
@@ -161,6 +170,7 @@ async fn a_call_is_the_chat_request_it_carries() {
             "authorization": "Bearer key",
             "content-type": "application/json",
             "te": null,
+            "route": "/v1/chat/completions",
         })
     );
 }
@@ -302,6 +312,27 @@ async fn a_refusal_becomes_a_status_with_the_error_in_its_details() {
 }
 
 #[tokio::test]
+async fn a_refusal_in_an_engines_own_form_is_read_too() {
+    let route = post(|| async {
+        let error = json!({
+            "object": "error",
+            "message": "the prompt is too long",
+            "type": "BadRequestError",
+            "param": null,
+            "code": 400,
+        });
+        (StatusCode::BAD_REQUEST, Json(error))
+    });
+    let (_, _, status) = answer(&mut client(route, &[]), chat("{}")).await;
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.message(), "the prompt is too long");
+    let details = status.get_error_details();
+    let info = details.error_info().expect("an ErrorInfo");
+    assert_eq!(info.reason, "BADREQUESTERROR");
+    assert_eq!(info.metadata["code"], "400");
+}
+
+#[tokio::test]
 async fn a_refusal_without_an_openai_error_repeats_its_text() {
     let route = post(|| async { (StatusCode::BAD_GATEWAY, "no upstream") });
     let (_, _, status) = answer(&mut client(route, &[]), chat("{}")).await;
@@ -368,7 +399,19 @@ async fn a_stream_that_fails_ends_with_the_failures_status() {
             Code::Internal,
             "{\"message\":\"lost\",\"at\":1e400}",
         ),
+        (
+            "data: {\"error\":{\"message\":\"lost\",\"type\":\"SERVICE_UNAVAILABLE\",\"code\":503}}\n\n",
+            Code::Unavailable,
+            "lost",
+        ),
+        (
+            "data: {\"object\":\"error\",\"message\":\"lost\",\"code\":400}\n\n",
+            Code::InvalidArgument,
+            "lost",
+        ),
         ("data: {\"error\":null}\n\n", Code::Ok, ""),
+        ("data: {\"error\":\"\"}\n\n", Code::Ok, ""),
+        ("data: {\"error\":false}\n\n", Code::Ok, ""),
     ] {
         let route = post(move || async move {
             let chunks = [event, "data: 2\n\n"].map(Ok::<_, Infallible>);
@@ -386,6 +429,12 @@ async fn a_stream_that_fails_ends_with_the_failures_status() {
     let route = post(move || async move { events(vec![Ok("data: 1\n\n"), Ok("data"), cut()]) });
     let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
     assert_eq!(messages.len(), 1);
+    assert_eq!(status.code(), Code::Unavailable);
+
+    // The answer of a request preempted behind the head of a 200.
+    let route = post(|| async { events(vec![]) });
+    let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
+    assert!(messages.is_empty());
     assert_eq!(status.code(), Code::Unavailable);
 }
 
@@ -440,15 +489,37 @@ async fn a_stream_ends_with_its_last_event_whatever_its_body_does_then() {
 #[tokio::test]
 async fn an_error_of_any_length_fits_the_headers_of_a_status() {
     let route = post(|| async {
-        let error = json!({"message": "\u{e9}".repeat(LIMIT / 4), "param": "x".repeat(LIMIT / 4)});
+        let long = "x".repeat(LIMIT / 8);
+        let message = "\u{e9}".repeat(LIMIT / 8);
+        let error = json!({"message": message, "param": long, "type": long, "code": long});
         (StatusCode::BAD_REQUEST, Json(json!({ "error": error })))
     });
-    let (_, _, status) = answer(&mut client(route, &[]), chat("{}")).await;
-    assert_eq!(status.code(), Code::InvalidArgument);
-    assert_eq!(status.message().len(), MAX_MESSAGE);
-    let details = status.get_error_details();
-    let info = details.error_info().expect("an ErrorInfo");
-    assert_eq!(info.metadata["param"].len(), MAX_FIELD);
+    let app = Router::new().route("/v1/chat/completions", route);
+    let headers = called(app, Body::from(framed())).await;
+    let length = |(name, value): (&HeaderName, &HeaderValue)| name.as_str().len() + value.len();
+    let length: usize = headers.iter().map(length).sum();
+    let message = headers["grpc-message"].to_str().expect("a message");
+    assert!(message.starts_with("%C3%A9"), "{message}");
+    assert!(length < 8 * 1024, "{length} bytes of headers");
+}
+
+#[tokio::test]
+async fn a_workers_grpc_headers_stay_behind_and_its_stream_is_read_to_its_end() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let end = Arc::clone(&ended);
+    let route = post(move || async move {
+        let done = stream::iter([Ok::<_, Infallible>("data: [DONE]\n\n")]);
+        let end = stream::poll_fn(move |_| {
+            end.store(true, Ordering::SeqCst);
+            Poll::Ready(None)
+        });
+        let headers = [("content-type", EVENTS), ("grpc-status", "13")];
+        (headers, Body::from_stream(done.chain(end)))
+    });
+    let (headers, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
+    assert_eq!(headers.get("grpc-status"), None);
+    assert_eq!((messages.len(), status.code()), (1, Code::Ok), "{status}");
+    assert!(ended.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -564,6 +635,16 @@ async fn a_request_that_names_no_model_goes_to_the_only_one() {
         assert_eq!(status.code(), Code::Ok, "{status}");
         assert_eq!(messages[0].data, received, "{models:?}");
     }
+
+    let large = format!("{{\"pad\": \"{}\"}}", " ".repeat(OFFLOAD_BYTES));
+    let route = post(|request: Request| async {
+        let read = to_bytes(request.into_body(), usize::MAX).await;
+        read.expect("the request").slice(..12)
+    });
+    let mut client = client_within(2 * OFFLOAD_BYTES, route, &["m"]);
+    let (_, messages, status) = answer(&mut client, chat(large)).await;
+    assert_eq!(status.code(), Code::Ok, "{status}");
+    assert_eq!(messages[0].data, r#"{"model":"m""#);
 }
 
 #[tokio::test]

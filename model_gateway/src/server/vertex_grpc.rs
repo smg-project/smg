@@ -32,7 +32,10 @@ use serde_json::{
     value::{RawValue, Value},
 };
 use smg_external_router::sse::{blank_lines, find_frame_boundary_from, parse_block};
-use tokio::time::{timeout_at, Instant};
+use tokio::{
+    task::spawn_blocking,
+    time::{timeout_at, Instant},
+};
 use tonic::{
     codec::{Codec, CompressionEncoding, EncodeBody, SingleMessageCompressionOverride, Streaming},
     metadata::MetadataMap,
@@ -59,6 +62,8 @@ const MAX_MESSAGE: usize = 1024;
 const MAX_FIELD: usize = 256;
 /// The time that a stream has to end after its last event.
 const END_WAIT: Duration = Duration::from_secs(1);
+/// The JSON from which on the route's parser leaves the runtime's threads.
+const OFFLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 /// `google.api.HttpBody`, without its `extensions`.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -232,7 +237,11 @@ impl Vertex {
             debug!(endpoint = ?message.endpoint, "Vertex AI chat completions call");
             let body = message.http_body;
             let body = body.ok_or_else(|| Status::invalid_argument("http_body is missing"))?;
-            Ok(self.with_only_model(body.data))
+            if body.data.len() < OFFLOAD_BYTES {
+                return Ok(self.with_only_model(body.data));
+            }
+            let named = spawn_blocking(move || self.with_only_model(body.data)).await;
+            named.map_err(|lost| Status::internal(lost.to_string()))
         };
         let mut read = Some(Box::pin(read));
         Body::from_stream(stream::poll_fn(move |cx| {
@@ -328,11 +337,14 @@ impl Events {
             self.finish().await;
             return end.map(|()| None);
         }
-        let Some(data) = self.event().await? else {
-            return Ok(None);
+        let event = self.event().await?;
+        let begun = std::mem::replace(&mut self.begun, true);
+        let Some(data) = event else {
+            // A preempted request can lose its answer behind the head of a 200.
+            let cut = || Status::unavailable("the answer ended before its first event");
+            return if begun { Ok(None) } else { Err(cut()) };
         };
         // A reader of the stream passes over a byte order mark at its very start alone.
-        let begun = std::mem::replace(&mut self.begun, true);
         let mark: &[u8] = if begun { b"" } else { b"\xef\xbb\xbf" };
         self.end = end_after(data.strip_prefix(mark).unwrap_or(&data));
         let content_type = self.content_type.clone();
@@ -392,26 +404,33 @@ impl Events {
     }
 }
 
-/// What an answer holds under `error`: an OpenAI error, or whatever a worker puts there.
+/// What an answer holds under `error`, an OpenAI error or whatever a worker puts there, or the
+/// answer itself where it calls itself an error, as SGLang and vLLM write theirs.
 fn error_in(json: &[u8]) -> Option<Value> {
     #[derive(Deserialize)]
-    struct ErrorBody<'a> {
-        #[serde(borrow)]
-        error: &'a RawValue,
+    struct Said<'a> {
+        #[serde(borrow, default)]
+        error: Option<&'a RawValue>,
+        #[serde(borrow, default)]
+        object: Option<&'a RawValue>,
     }
-    let error = serde_json::from_slice::<ErrorBody>(json).ok()?.error.get();
+    let said = serde_json::from_slice::<Said>(json).ok()?;
+    let error = said.error.map(RawValue::get);
+    // What every client reads as no error.
+    let Some(error) = error.filter(|error| !matches!(*error, "false" | "0" | "\"\"")) else {
+        let itself = said.object.map(RawValue::get) == Some("\"error\"");
+        return itself.then(|| serde_json::from_slice(json).ok()).flatten();
+    };
     match serde_json::from_str(error) {
-        Ok(Value::Null) => None,
         Ok(Value::String(message)) => Some(json!({ "message": message })),
         Ok(error @ Value::Object(_)) => Some(error),
         _ => Some(json!({ "message": error })),
     }
 }
 
-/// The status of a refused call: the code after `google/rpc/code.proto`, the fields of the OpenAI
-/// error in an `ErrorInfo`, and `Retry-After` in a `RetryInfo`.
-fn refusal(http: StatusCode, headers: HeaderMap, body: &[u8]) -> Status {
-    let code = match http.as_u16() {
+/// The code that `google/rpc/code.proto` gives an HTTP status.
+fn code_of(http: u16) -> Code {
+    match http {
         401 => Code::Unauthenticated,
         403 => Code::PermissionDenied,
         404 => Code::NotFound,
@@ -421,7 +440,13 @@ fn refusal(http: StatusCode, headers: HeaderMap, body: &[u8]) -> Status {
         502 | 503 => Code::Unavailable,
         400..=499 => Code::InvalidArgument,
         _ => Code::Internal,
-    };
+    }
+}
+
+/// The status of a refused call, with the fields of the OpenAI error in an `ErrorInfo` and
+/// `Retry-After` in a `RetryInfo`.
+fn refusal(http: StatusCode, headers: HeaderMap, body: &[u8]) -> Status {
+    let code = code_of(http.as_u16());
     let error = error_in(body).unwrap_or_else(|| {
         let text = String::from_utf8_lossy(body);
         json!({ "message": format!("{http}: {text}") })
@@ -454,7 +479,11 @@ fn end_after(event: &[u8]) -> Option<Result<(), Status>> {
         Some("invalid_request_error") => Code::InvalidArgument,
         Some("rate_limit_error") => Code::ResourceExhausted,
         Some("stream_error" | "overloaded_error") => Code::Unavailable,
-        _ => Code::Internal,
+        // SGLang and vLLM put the HTTP status there.
+        _ => match error["code"].as_u64().map(u16::try_from) {
+            Some(Ok(http @ 400..=599)) => code_of(http),
+            _ => Code::Internal,
+        },
     };
     let status = status_of(code, &error, None, None, HeaderMap::new());
     Some(Err(status))
@@ -477,7 +506,8 @@ fn status_of(
         other => Some(other.to_string()),
     };
     let field = |name| Some(bounded(text(name)?, MAX_FIELD));
-    let reason = field("code").or_else(|| field("type"));
+    let named = |code: &String| code.parse::<u64>().is_err();
+    let reason = field("code").filter(named).or_else(|| field("type"));
     let reason = reason.map_or_else(|| format!("{code:?}"), |reason| reason.to_uppercase());
     let message = text("message").unwrap_or_else(|| error.to_string());
     let message = bounded(message, MAX_MESSAGE);
@@ -499,14 +529,19 @@ fn status_of(
     Status::with_error_details_and_metadata(code, message, details, metadata)
 }
 
-/// The route's headers that go out with the call: those that do not describe its HTTP body.
+/// The route's headers that go out with the call: those that describe neither its HTTP body nor a
+/// gRPC call, which this one is not to its worker.
 fn metadata_of(mut headers: HeaderMap) -> HeaderMap {
     for name in [
-        header::CONTENT_TYPE,
-        header::CONTENT_LENGTH,
-        header::CONTENT_ENCODING,
-        header::TRANSFER_ENCODING,
-        header::CONNECTION,
+        "content-type",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+        "connection",
+        "grpc-status",
+        "grpc-message",
+        "grpc-status-details-bin",
+        "grpc-encoding",
     ] {
         headers.remove(name);
     }
