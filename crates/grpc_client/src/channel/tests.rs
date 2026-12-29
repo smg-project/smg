@@ -2,6 +2,9 @@ mod credentials;
 #[cfg(feature = "engine-port")]
 mod policy;
 mod probe;
+mod transport_hook;
+#[cfg(all(feature = "engine-port", feature = "test-util"))]
+mod transport_hook_liveness;
 
 use std::{
     future::{poll_fn, Future},

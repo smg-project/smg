@@ -723,12 +723,14 @@ pub enum IndexKind {
 #[non_exhaustive]
 pub struct IndexSpec {
     pub kind: IndexKind,
-    /// How long a placement of the classic hash index stays routable, in
-    /// seconds. The in-process engine reads a placement map its host lends
-    /// by it: a holder touched longer ago is not named. Its own record
-    /// does not read it: no placement of the record expires.
+    /// The seconds a placement in a lent hash map, or an unused prefix in a
+    /// lent tree, stays routable: 180 under `hash` and 86400 under `tree` if
+    /// left out. A tree drops it at a sweep, never at `4294967295`, and a
+    /// changed value starts new trees. The engine's own record holds hashes,
+    /// not prompts, and no placement of it expires.
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
-    pub ttl_s: u32,
+    pub ttl_s: Option<u32>,
     /// The size bound of a tree index, summed over the workers: on a text
     /// host the characters of the nodes each worker stands on plus 1024 for
     /// each such node, otherwise the tokens each worker holds, so a prefix
@@ -743,10 +745,10 @@ pub struct IndexSpec {
     pub max_size: u64,
     /// The index's sweep cadence, in seconds. At each sweep the gateway trims
     /// each tree of a model, by itself, toward `max_size`, and writes take a
-    /// tree past it until the next. At `4294967295` it starts no sweep: a
-    /// tree under such an entry is held to no size. The engine's record
-    /// keeps its bound at any cadence. Under a hash index each sweep takes
-    /// the placements past `ttl_s` out of the gateway's map, and with no
+    /// tree past it until the next. At `4294967295` it starts no sweep: a tree
+    /// under such an entry is held to no size and no lifetime. The engine's
+    /// record keeps its bound at any cadence. Under a hash index each sweep
+    /// takes the placements past `ttl_s` out of the gateway's map, and with no
     /// sweep the map is held to no size.
     #[schemars(range(min = 1))]
     pub sweep_s: u32,
@@ -760,10 +762,45 @@ impl Default for IndexSpec {
     fn default() -> Self {
         Self {
             kind: IndexKind::Tree,
-            ttl_s: 180,
+            ttl_s: None,
             max_size: 67_108_864,
             sweep_s: 120,
             peer_reads: None,
+        }
+    }
+}
+
+impl IndexSpec {
+    /// [`Self::ttl_s`], or its kind's default.
+    pub fn ttl_seconds(&self) -> u32 {
+        self.ttl_s
+            .unwrap_or_else(|| self.kind.default_ttl_seconds())
+    }
+}
+
+impl IndexKind {
+    /// The [`IndexSpec::ttl_s`] of an entry that states none.
+    pub fn default_ttl_seconds(self) -> u32 {
+        match self {
+            Self::Tree => 24 * 60 * 60,
+            Self::Hash => 180,
+        }
+    }
+}
+
+impl PolicySpec {
+    /// A supplied document may state the lifetime that the settings leave to the default.
+    pub(in crate::document) fn match_index_ttl_defaults(&mut self, given: &Self) {
+        // The settings write no entry that is all defaults.
+        if given.index.contains_key("*") {
+            self.index.entry("*".to_owned()).or_default();
+        }
+        for (model, entry) in &mut self.index {
+            if let Some(stated) = given.index.get(model) {
+                if entry.ttl_seconds() == stated.ttl_seconds() {
+                    entry.ttl_s = stated.ttl_s;
+                }
+            }
         }
     }
 }

@@ -200,7 +200,7 @@ async fn a_lagged_stream_ends_with_the_relays_failure_after_its_notice_left_the_
         surviving.publish().await;
     }
     let relayed = async {
-        while relay.counts().relayed < PAST_LIVE_CHANNEL + 2 {
+        while relay.counts().relayed < surviving.next_sequence {
             yield_now().await;
         }
     };

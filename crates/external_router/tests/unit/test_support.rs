@@ -30,6 +30,35 @@ pub(crate) const CREDENTIALED_WORKER_URL: &str = "https://user:secret@127.0.0.1:
 
 pub(crate) const MASKED_WORKER_URL: &str = "https://***@127.0.0.1:1";
 
+/// For `logs_assert`: one line at `level` holds every one of `parts`.
+pub(crate) fn a_line_holds<'a>(
+    level: &'a str,
+    parts: &'a [&str],
+) -> impl Fn(&[&str]) -> Result<(), String> + 'a {
+    move |lines| {
+        let found = lines.iter().any(|line| {
+            line.contains(&format!(" {level} ")) && parts.iter().all(|part| line.contains(part))
+        });
+        found
+            .then_some(())
+            .ok_or_else(|| format!("no {level} line holds {parts:?}"))
+    }
+}
+
+/// For `logs_assert`: a line quotes `text`, and every line that does is at DEBUG.
+pub(crate) fn only_debug_quotes(text: &str) -> impl Fn(&[&str]) -> Result<(), String> + '_ {
+    move |lines| {
+        let mut quoting = lines.iter().filter(|line| line.contains(text)).peekable();
+        if quoting.peek().is_none() {
+            return Err(format!("no line quotes {text:?}"));
+        }
+        match quoting.find(|line| !line.contains(" DEBUG ")) {
+            Some(line) => Err(format!("a line above DEBUG quotes {text:?}: {line}")),
+            None => Ok(()),
+        }
+    }
+}
+
 pub(crate) mod realtime_frames {
     pub(crate) const ERROR_FRAME: &str = r#"{"type":"error","event_id":"event_1","error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"Rate limit reached for realtime-model in organization org-abc123 project proj_xyz789 on tokens per min (TPM): Limit 40000, Used 39500, Requested 1000.","param":null,"event_id":null}}"#;
 
