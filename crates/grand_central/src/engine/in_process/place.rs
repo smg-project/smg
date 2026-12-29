@@ -306,10 +306,27 @@ impl RequestMaker for Made<'_, '_> {
                     let held = kept.get().answer(place);
                     held.unwrap_or_else(|| self.asks(list, place, kept))
                 };
-                target.pair.is_some_and(|pair| {
-                    (self.decode_alone || side(lists.prefill, target.position, &self.sent))
-                        && side(lists.decode, pair.decode_position, &self.decodes)
-                })
+                match target.pair {
+                    Some(pair) => {
+                        (self.decode_alone || side(lists.prefill, target.position, &self.sent))
+                            && side(lists.decode, pair.decode_position, &self.decodes)
+                    }
+                    None if self.request.local_overflow.is_some() => {
+                        let matches_id = |list: LentList<'_>| {
+                            list.workers
+                                .get(target.position as usize)
+                                .is_some_and(|w| worker_id(w.as_ref()) == target.id)
+                        };
+                        if matches_id(lists.prefill) {
+                            self.asks_local(lists.prefill, target.position)
+                        } else if matches_id(lists.decode) {
+                            self.asks_local(lists.decode, target.position)
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                }
             }
         }
     }

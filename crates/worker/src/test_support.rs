@@ -25,7 +25,7 @@ use crate::{
     },
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
-        basic::{BasicWorker, ConnectionMode, RoutingState, Worker, WorkerMetadata},
+        basic::{ConnectionMode, RoutingState, Worker, WorkerMetadata},
         builder,
         error::WorkerResult,
     },
@@ -1200,114 +1200,5 @@ impl Worker for UnobservableWorker {
 
     async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
         self.inner.engine_connection().await
-    }
-}
-
-#[derive(Debug)]
-struct BareCustomWorker {
-    metadata: WorkerMetadata,
-    resilience: ResolvedResilience,
-    client: Arc<reqwest::Client>,
-}
-
-/// Drops `worker` after copying its metadata so no `BasicWorker` runtime or `LoadKey` remains live.
-pub fn bare_custom_worker(worker: BasicWorker) -> Arc<dyn Worker> {
-    let metadata = worker.metadata().clone();
-    let resilience = worker.resilience().clone();
-    let client = worker.http_client();
-    drop(worker);
-    Arc::new(BareCustomWorker {
-        metadata,
-        resilience,
-        client,
-    })
-}
-
-#[async_trait]
-impl Worker for BareCustomWorker {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn url(&self) -> &str {
-        &self.metadata.spec.url
-    }
-
-    fn api_key(&self) -> Option<&String> {
-        None
-    }
-
-    fn worker_type(&self) -> &WorkerType {
-        &self.metadata.spec.worker_type
-    }
-
-    fn connection_mode(&self) -> &ConnectionMode {
-        &self.metadata.spec.connection_mode
-    }
-
-    fn status(&self) -> WorkerStatus {
-        WorkerStatus::Ready
-    }
-
-    fn set_status(&self, _: WorkerStatus) {}
-
-    fn load(&self) -> usize {
-        0
-    }
-
-    fn increment_load(&self) {}
-
-    fn decrement_load(&self) {}
-
-    fn routing_key_load(&self) -> usize {
-        0
-    }
-
-    fn routing_key_inflight(&self, _: &str) -> usize {
-        0
-    }
-
-    fn increment_routing_key_load(&self, _: &str) {}
-
-    fn decrement_routing_key_load(&self, _: &str) {}
-
-    fn processed_requests(&self) -> usize {
-        0
-    }
-
-    fn increment_processed(&self) {}
-
-    fn metadata(&self) -> &WorkerMetadata {
-        &self.metadata
-    }
-
-    fn circuit_breaker_state(&self) -> CircuitState {
-        CircuitState::Closed
-    }
-
-    fn circuit_breaker_can_execute(&self) -> bool {
-        true
-    }
-
-    fn record_circuit_breaker_outcome(&self, _: bool) {}
-
-    fn resilience(&self) -> &ResolvedResilience {
-        &self.resilience
-    }
-
-    fn http_client(&self) -> Arc<reqwest::Client> {
-        Arc::clone(&self.client)
-    }
-
-    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
-        Some(Arc::clone(&self.client))
-    }
-
-    async fn check_health_async(&self) -> WorkerResult<()> {
-        Ok(())
-    }
-
-    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
-        Ok(None)
     }
 }

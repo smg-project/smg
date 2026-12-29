@@ -81,7 +81,7 @@ use crate::{
                 RoutingSnapshot, WireConstraint, WorkerSelection,
             },
             multimodal::{self, pipeline_admits},
-            proto_wrapper::ProtoGenerateRequest,
+            proto_wrapper::{ProtoGenerateRequest, ProtoRequest},
         },
         http::router::take_paid_admission,
         inference_pool::{
@@ -628,13 +628,15 @@ fn plan_one_decode_room(
     compiled_reading: bool,
 ) -> OneDecodeRoom {
     match plan {
-        ExecutionPlan::PrefillDecode(req) => one_decode_room(
-            mode,
-            true,
-            req.has_mm_inputs() || req.has_vllm_media_refs(),
-            compiled_reading,
-            req.sampling_n(),
-        ),
+        ExecutionPlan::PrefillDecode(req) | ExecutionPlan::Single(ProtoRequest::Generate(req)) => {
+            one_decode_room(
+                mode,
+                true,
+                req.has_mm_inputs() || req.has_vllm_media_refs(),
+                compiled_reading,
+                req.sampling_n(),
+            )
+        }
         ExecutionPlan::EncodePrefillDecode { .. }
         | ExecutionPlan::Single(_)
         | ExecutionPlan::Batch { .. }
@@ -10171,7 +10173,6 @@ mod tests {
 
             use crate::routers::grpc::{
                 context::{CompletionItem, EmbeddingInput, ExecutionPlanKind},
-                proto_wrapper::ProtoRequest,
                 spec::TranscriptionResponseFormat,
                 ProcessedMessages,
             };
@@ -10346,8 +10347,26 @@ mod tests {
                     OneDecodeRoom::Never,
                 ),
                 (
-                    "single n=1",
+                    "pd local-overflow single n=1",
                     pd,
+                    1,
+                    false,
+                    false,
+                    ExecutionPlan::Single(ProtoRequest::Generate(vllm_proto(1, false, false))),
+                    OneDecodeRoom::Always,
+                ),
+                (
+                    "pd local-overflow single n=2",
+                    pd,
+                    2,
+                    false,
+                    false,
+                    ExecutionPlan::Single(ProtoRequest::Generate(vllm_proto(2, false, false))),
+                    OneDecodeRoom::Sequential,
+                ),
+                (
+                    "regular single n=1",
+                    WorkerSelectionMode::Regular,
                     1,
                     false,
                     false,
@@ -10358,12 +10377,10 @@ mod tests {
             for (name, mode, n, has_media, compiled, plan, expected) in cases {
                 let plan_one = plan_one_decode_room(mode, &plan, compiled);
                 assert_eq!(plan_one, expected, "{name}: plan_one_decode_room");
-                if !matches!(plan, ExecutionPlan::Single(_)) {
-                    let first_one =
-                        first_one_decode_room(mode, &gen_req(n), &gen_prep, has_media, compiled);
-                    assert_eq!(first_one, expected, "{name}: first_one_decode_room");
-                    assert_eq!(first_one, plan_one, "{name}: first/retry parity");
-                }
+                let first_one =
+                    first_one_decode_room(mode, &gen_req(n), &gen_prep, has_media, compiled);
+                assert_eq!(first_one, expected, "{name}: first_one_decode_room");
+                assert_eq!(first_one, plan_one, "{name}: first/retry parity");
             }
             let cmpl_one: CompletionRequest =
                 serde_json::from_value(serde_json::json!({"model": MODEL, "prompt": "Hi"}))

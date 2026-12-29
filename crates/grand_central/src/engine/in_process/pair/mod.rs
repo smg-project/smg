@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, worker::WorkerType};
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use self::side_shadows::ask_sides;
 pub(super) use self::side_shadows::{count_sides, sides_under, Room, SidesSaid};
@@ -37,7 +37,10 @@ use crate::{
         in_process::lists::LentList,
         lease_events,
         prompt_hashes::PromptHashes,
-        records::{vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, PoolRecords},
+        records::{
+            vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, OverflowPoolSnapshot,
+            PoolRecords,
+        },
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
@@ -147,33 +150,69 @@ impl GatesRead {
     }
 }
 
+struct BuiltPairOverflow<'a> {
+    prefill: Option<(Arc<OverflowPoolSnapshot>, bool)>,
+    decode: Option<(Arc<OverflowPoolSnapshot>, bool)>,
+    prefill_records: &'a PoolRecords,
+    decode_records: &'a PoolRecords,
+    prefill_workers: &'a [Arc<dyn Worker>],
+    decode_workers: &'a [Arc<dyn Worker>],
+    has_verdicts: bool,
+    local_demands: Demands,
+    overflow_prompt_tokens: Option<u32>,
+    local_admits: Option<LocalAdmits<'a>>,
+}
+
+impl<'a> BuiltPairOverflow<'a> {
+    fn as_pair_overflow(&self) -> PairOverflow<'_> {
+        PairOverflow {
+            prefill_overflow: self.prefill.as_ref().map(|(snap, synced)| OverflowLookup {
+                records: self.prefill_records,
+                workers: self.prefill_workers,
+                snapshot: snap,
+                tracker_synced: *synced,
+                has_verdicts: self.has_verdicts,
+            }),
+            decode_overflow: self.decode.as_ref().map(|(snap, synced)| OverflowLookup {
+                records: self.decode_records,
+                workers: self.decode_workers,
+                snapshot: snap,
+                tracker_synced: *synced,
+                has_verdicts: self.has_verdicts,
+            }),
+            prefill_demands: (!self.prefill_records.demand_facts().is_empty())
+                .then_some(self.prefill_records.demand_facts()),
+            decode_demands: (!self.decode_records.demand_facts().is_empty())
+                .then_some(self.decode_records.demand_facts()),
+            local_demands: self.local_demands,
+            overflow_prompt_tokens: self.overflow_prompt_tokens,
+            local_admits: self.local_admits,
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn build_pair_overflow<'a>(
     loads: Option<&'a Arc<LoadSnapshot>>,
-    model: &str,
     demands: Demands,
-    (workers, prefill_records): (&'a [Arc<dyn Worker>], &'a PoolRecords),
-    (decode_workers, decode_records): (&'a [Arc<dyn Worker>], &'a PoolRecords),
+    (workers, prefill_records, prefills): (&'a [Arc<dyn Worker>], &'a PoolRecords, &[Candidate]),
+    (decode_workers, decode_records, decodes): (
+        &'a [Arc<dyn Worker>],
+        &'a PoolRecords,
+        &[Candidate],
+    ),
+    has_verdicts: bool,
     local: Option<&'a super::request::LocalOverflow<'a>>,
-) -> PairOverflow<'a> {
-    let prefill_overflow = loads.and_then(|loads| {
-        let (members, slots) = prefill_records.overflow_slots()?;
-        let index = loads.overflow_side_index(model, WorkerType::Prefill, members)?;
-        Some(OverflowLookup { index, slots })
-    });
-    let decode_overflow = loads.and_then(|loads| {
-        let (members, slots) = decode_records.overflow_slots()?;
-        let index = loads.overflow_side_index(model, WorkerType::Decode, members)?;
-        Some(OverflowLookup { index, slots })
-    });
-    PairOverflow {
-        prefill_overflow,
-        decode_overflow,
-        prefill_demands: (!prefill_records.demand_facts().is_empty())
-            .then_some(prefill_records.demand_facts()),
-        decode_demands: (!decode_records.demand_facts().is_empty())
-            .then_some(decode_records.demand_facts()),
+) -> BuiltPairOverflow<'a> {
+    BuiltPairOverflow {
+        prefill: prefill_records.overflow_snapshot(loads, prefills),
+        decode: decode_records.overflow_snapshot(loads, decodes),
+        prefill_records,
+        decode_records,
+        prefill_workers: workers,
+        decode_workers,
+        has_verdicts,
         local_demands: demands.held_by_local(),
         overflow_prompt_tokens: local.and_then(|ov| ov.prompt_tokens),
         local_admits: local.and_then(|ov| ov.admits).map(|rule| LocalAdmits {
@@ -898,17 +937,20 @@ impl<'a> PairLists<'a> {
                     .map(|side| side.as_ref().and_then(HeldCells::cells)),
                 None => [None; 2],
             };
-            let overflow_ctx =
+            let overflow_built =
                 (spec.pd_overflow().is_some() && cx.allow_local_overflow).then(|| {
                     build_pair_overflow(
                         loads,
-                        facts.model,
                         cx.demands,
-                        (workers, prefill_records),
-                        (decode_workers, decode_records),
+                        (workers, prefill_records, prefills),
+                        (decode_workers, decode_records, decodes),
+                        verdicts.is_some(),
                         late.and_then(Made::local_overflow),
                     )
                 });
+            let overflow_ctx = overflow_built
+                .as_ref()
+                .map(BuiltPairOverflow::as_pair_overflow);
             let spent;
             let (cx, prefill_side, decode_side) = match cut {
                 Some(([prefill_side, decode_side], counted)) => {
@@ -1054,7 +1096,10 @@ impl<'a> PairLists<'a> {
                 }
                 if holders == PrefillHolders::Stated
                     && (spec.pd_overflow().is_none()
-                        || decision.pick().and_then(Pick::local_side).is_none())
+                        || !matches!(
+                            decision.pick().and_then(Pick::local_side),
+                            Some(PairSide::Decode)
+                        ))
                 {
                     let column = Feed::Column(prefill_column);
                     overlap::state(decision, column, facts, spec.block_size());

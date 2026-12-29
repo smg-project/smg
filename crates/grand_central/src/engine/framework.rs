@@ -7540,6 +7540,11 @@ impl Engine {
         }
     }
 
+    #[inline]
+    pub(crate) fn pd_overflow(&self) -> Option<PdOverflowSpec> {
+        self.pd_overflow.as_deref().copied()
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -7989,7 +7994,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn pair_rows_stand(&self, facts: &RequestFacts<'_>) -> bool {
-        self.pd_overflow.is_none() && self.rows_stand_by(|| self.pair_entry_of(facts), || false)
+        self.rows_stand_by(|| self.pair_entry_of(facts), || false)
     }
 
     #[cfg(feature = "in-process")]

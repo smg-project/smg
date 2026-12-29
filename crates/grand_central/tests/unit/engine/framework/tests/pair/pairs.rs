@@ -1566,28 +1566,35 @@ fn pd_overflow_decode_to_prefill_and_hard_filters_and_combined_demands() {
 #[cfg(feature = "in-process")]
 #[test]
 fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop() {
-    use std::{num::NonZeroU32, sync::Arc};
+    use std::sync::Arc;
 
-    use rustc_hash::FxHashMap;
     use smg_worker::{
         identity::{
             basic::{ConnectionMode, Worker, WorkerType},
             builder::BasicWorkerBuilder,
         },
         labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
-        load::state::{LoadKey, LoadSnapshot},
+        load::state::LoadSnapshot,
         model_card::ModelCard,
-        runtime::DecodeMembers,
+        test_support::no_health_check,
         worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
     };
 
-    use crate::engine::framework::OverflowLookup;
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            framework::OverflowLookup,
+            records::{DecisionClock, Live, OverflowScope, PoolRecords},
+        },
+        stages::StageRegistry,
+    };
 
     let make_worker = |url: &str, kind: WorkerType, local: bool| -> Arc<dyn Worker> {
         let mut builder = <BasicWorkerBuilder>::new(url)
             .worker_type(kind)
             .connection_mode(ConnectionMode::Grpc)
-            .model(ModelCard::new("m"));
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check());
         if local {
             builder = builder.label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true");
         }
@@ -1631,55 +1638,62 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
     let snap = LoadSnapshot::from_loads_with_sources_for_test(loads_vec, |url| {
         all_workers.iter().find(|w| w.url() == url).cloned()
     });
-    let slot_map = |workers: &[Arc<dyn Worker>]| -> FxHashMap<NonZeroU32, u32> {
-        workers
-            .iter()
-            .enumerate()
-            .map(|(at, w)| (LoadKey::for_url(w.url()).slot().unwrap(), at as u32))
-            .collect()
-    };
-    let p_slots = slot_map(&p_workers);
-    let d_slots = slot_map(&d_workers);
-    let p_members = DecodeMembers::from_workers(&p_workers);
-    let d_members = DecodeMembers::from_workers(&d_workers);
-    let p_index = snap
-        .overflow_side_index("m", WorkerType::Prefill, p_members)
-        .expect("prefill overflow index matches members");
-    let d_index = snap
-        .overflow_side_index("m", WorkerType::Decode, d_members)
-        .expect("decode overflow index matches members");
-    assert!(snap
-        .overflow_side_index("m", WorkerType::Decode, DecodeMembers::default())
-        .is_none());
-    let plain_slot = LoadKey::for_url("grpc://d-plain:30100").slot().unwrap();
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 4,
+                        "max_overflow_prompt_tokens": 12288,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [
+                { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "rr", "decode": "rr" } }
+            ]
+        }"#,
+    )
+    .expect("valid policy");
+    let spec = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[]).expect("validated");
+    let clock = DecisionClock::new();
+    let p_records = PoolRecords::new(&p_workers, &spec, &clock);
+    let d_records = PoolRecords::new(&d_workers, &spec, &clock);
+    let live = Live::of_front(
+        spec.engine(),
+        &clock,
+        std::time::Instant::now(),
+        Some(&snap),
+        None,
+    );
+    let mut p_rows = Vec::new();
+    let mut d_rows = Vec::new();
+    let (prefills, _) = p_records.write(&p_workers, &live, &mut p_rows);
+    let (decodes, _) = d_records.write(&d_workers, &live, &mut d_rows);
+    for row in prefills.iter_mut().chain(decodes.iter_mut()) {
+        row.pair_class = 1;
+    }
+    let (p_snap, p_synced) = p_records
+        .overflow_snapshot(Some(&snap), prefills)
+        .expect("prefill overflow snapshot");
+    let (d_snap, d_synced) = d_records
+        .overflow_snapshot(Some(&snap), decodes)
+        .expect("decode overflow snapshot");
     assert!(
-        d_index
-            .targets_by_kv()
-            .all(|(_, _, slot)| slot != plain_slot),
-        "unlabelled worker must be excluded from targets_by_kv"
+        d_snap
+            .targets_for(OverflowScope::All)
+            .0
+            .iter()
+            .all(|&(_, _, pos)| pos != 0),
+        "unlabelled worker must be excluded from targets_for"
     );
 
-    let prefills = [
-        overflow_row(0, 10, Role::Prefill, 4, 0, Some(200)),
-        overflow_row(1, 11, Role::Prefill, 3, 2, Some(150)),
-    ];
-    let mut d_plain = overflow_row(0, 19, Role::Decode, 0, 0, Some(50));
-    d_plain.local_overflow = false;
-    let decodes = [
-        d_plain,
-        overflow_row(1, 20, Role::Decode, 0, 0, Some(100)),
-        overflow_row(2, 21, Role::Decode, 1, 0, Some(150)),
-        overflow_row(3, 22, Role::Decode, 0, 0, Some(200)),
-        overflow_row(4, 23, Role::Decode, 0, 0, Some(250)),
-        overflow_row(5, 24, Role::Decode, 0, 0, Some(300)),
-    ];
-    let engine = overflow_engine(Some(PdOverflowSpec {
-        prefill_load_threshold: 4,
-        max_overflow_prompt_tokens: 12_288,
-        decode_kv_ceiling_permille: 450,
-        decode_surge_kv_threshold_permille: 680,
-        prefill_kv_ceiling_permille: 650,
-    }));
+    let engine = spec.engine();
     let facts = RequestFacts {
         model: "m",
         prompt_tokens: 1_024,
@@ -1689,24 +1703,30 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
 
     let sorted_ov = PairOverflow {
         prefill_overflow: Some(OverflowLookup {
-            index: p_index,
-            slots: &p_slots,
+            records: &p_records,
+            workers: &p_workers,
+            snapshot: &p_snap,
+            tracker_synced: p_synced,
+            has_verdicts: false,
         }),
         decode_overflow: Some(OverflowLookup {
-            index: d_index,
-            slots: &d_slots,
+            records: &d_records,
+            workers: &d_workers,
+            snapshot: &d_snap,
+            tracker_synced: d_synced,
+            has_verdicts: false,
         }),
         ..Default::default()
     };
     let sorted_pools = PairPools {
-        prefills: &prefills,
-        decodes: &decodes,
+        prefills,
+        decodes,
         overflow: Some(&sorted_ov),
         ..PairPools::default()
     };
     let fallback_pools = PairPools {
-        prefills: &prefills,
-        decodes: &decodes,
+        prefills,
+        decodes,
         ..PairPools::default()
     };
     let sorted_pick = engine
@@ -1721,8 +1741,8 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
         .expect("fallback P->D pick");
     assert_eq!(sorted_pick.local_side(), Some(PairSide::Decode));
     assert_eq!(sorted_pick.targets, fallback_pick.targets);
-    assert_eq!(sorted_pick.targets.as_slice()[0].id, WorkerId(20));
-    assert_eq!(sorted_pick.targets.as_slice()[3].id, WorkerId(23));
+    assert_eq!(sorted_pick.targets.as_slice()[0].position, 1);
+    assert_eq!(sorted_pick.targets.as_slice()[3].position, 4);
     assert_eq!(sorted_pick.trace.survivors, Survivors::NOT_COUNTED);
     assert_eq!(fallback_pick.trace.survivors, Survivors::counted(5));
 
@@ -1740,32 +1760,35 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
     let surge_snap = LoadSnapshot::from_loads_with_sources_for_test(surging_loads, |url| {
         all_workers.iter().find(|w| w.url() == url).cloned()
     });
-    let sp_idx = surge_snap
-        .overflow_side_index("m", WorkerType::Prefill, p_members)
-        .unwrap();
-    let sd_idx = surge_snap
-        .overflow_side_index("m", WorkerType::Decode, d_members)
-        .unwrap();
-    let dp_prefills = [
-        overflow_row(0, 10, Role::Prefill, 1, 0, Some(500)),
-        overflow_row(1, 11, Role::Prefill, 0, 0, Some(200)),
-    ];
-    let dp_decodes = [
-        overflow_row(0, 19, Role::Decode, 2, 0, Some(700)),
-        overflow_row(1, 20, Role::Decode, 2, 0, Some(710)),
-        overflow_row(2, 21, Role::Decode, 2, 0, Some(720)),
-        overflow_row(3, 22, Role::Decode, 2, 0, Some(730)),
-        overflow_row(4, 23, Role::Decode, 2, 0, Some(740)),
-        overflow_row(5, 24, Role::Decode, 2, 0, Some(750)),
-    ];
+    let surge_live = Live::of_front(
+        engine,
+        &clock,
+        std::time::Instant::now(),
+        Some(&surge_snap),
+        None,
+    );
+    let (dp_prefills, _) = p_records.write(&p_workers, &surge_live, &mut p_rows);
+    let (dp_decodes, _) = d_records.write(&d_workers, &surge_live, &mut d_rows);
+    let (sp_snap, sp_synced) = p_records
+        .overflow_snapshot(Some(&surge_snap), dp_prefills)
+        .expect("surge prefill snapshot");
+    let (sd_snap, sd_synced) = d_records
+        .overflow_snapshot(Some(&surge_snap), dp_decodes)
+        .expect("surge decode snapshot");
     let dp_sorted_ov = PairOverflow {
         prefill_overflow: Some(OverflowLookup {
-            index: sp_idx,
-            slots: &p_slots,
+            records: &p_records,
+            workers: &p_workers,
+            snapshot: &sp_snap,
+            tracker_synced: sp_synced,
+            has_verdicts: false,
         }),
         decode_overflow: Some(OverflowLookup {
-            index: sd_idx,
-            slots: &d_slots,
+            records: &d_records,
+            workers: &d_workers,
+            snapshot: &sd_snap,
+            tracker_synced: sd_synced,
+            has_verdicts: false,
         }),
         ..Default::default()
     };
@@ -1774,8 +1797,8 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
             &facts,
             &pool,
             PairPools {
-                prefills: &dp_prefills,
-                decodes: &dp_decodes,
+                prefills: dp_prefills,
+                decodes: dp_decodes,
                 overflow: Some(&dp_sorted_ov),
                 ..PairPools::default()
             },
@@ -1791,8 +1814,8 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
             &facts,
             &pool,
             PairPools {
-                prefills: &dp_prefills,
-                decodes: &dp_decodes,
+                prefills: dp_prefills,
+                decodes: dp_decodes,
                 ..PairPools::default()
             },
             &cx,
@@ -1804,7 +1827,7 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
         .expect("fallback D->P pick");
     assert_eq!(dp_sorted.local_side(), Some(PairSide::Prefill));
     assert_eq!(dp_sorted.targets, dp_fallback.targets);
-    assert_eq!(dp_sorted.targets.first().unwrap().id, WorkerId(11));
+    assert_eq!(dp_sorted.targets.first().unwrap().position, 1);
     assert_eq!(dp_sorted.trace.survivors, Survivors::counted(2));
 }
 
@@ -2456,7 +2479,7 @@ async fn pd_overflow_retains_fallback_load_keys_for_custom_workers() {
         load::state::{LoadKey, LoadSnapshot},
         model_card::ModelCard,
         registry::{RoutingSnapshot, WorkerRegistry},
-        test_support::{bare_custom_worker, no_health_check},
+        test_support::{no_health_check, without_runtime_state},
         worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
     };
     use tokio::sync::watch;
@@ -2485,7 +2508,7 @@ async fn pd_overflow_retains_fallback_load_keys_for_custom_workers() {
     }
 
     let make_custom = |url: &str, kind: WorkerType| {
-        bare_custom_worker(
+        without_runtime_state(Arc::new(
             <BasicWorkerBuilder>::new(url)
                 .worker_type(kind)
                 .connection_mode(ConnectionMode::Grpc)
@@ -2493,7 +2516,7 @@ async fn pd_overflow_retains_fallback_load_keys_for_custom_workers() {
                 .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
                 .health_config(no_health_check())
                 .build(),
-        )
+        ))
     };
     let p0 = make_custom("grpc://custom-slot-p0:32000", WorkerType::Prefill);
     let d0 = make_custom("grpc://custom-slot-d0:32100", WorkerType::Decode);
@@ -2549,32 +2572,9 @@ async fn pd_overflow_retains_fallback_load_keys_for_custom_workers() {
     let prompt = [7u32; 8];
     let local_overflow = crate::engine::LocalOverflow::default();
 
-    // Verify PoolRecords directly retains the fallback LoadKey leases before any load report exists.
-    let direct_spec = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[])
-        .expect("validated direct spec");
-    let direct_clock = crate::engine::DecisionClock::new();
-    let direct_records = PoolRecords::new(&decodes, &direct_spec, &direct_clock);
-    let (_, cached_slots) = direct_records
-        .overflow_slots()
-        .expect("custom PD pool tracks overflow slots");
-    let cached_d0 = *cached_slots
-        .iter()
-        .find_map(|(slot, &pos)| (pos == 0).then_some(slot))
-        .expect("d0 slot cached");
-    let cached_d1 = *cached_slots
-        .iter()
-        .find_map(|(slot, &pos)| (pos == 1).then_some(slot))
-        .expect("d1 slot cached");
-
-    // Unrelated URLs allocated before any load report must not steal the custom workers' cached slots.
+    // Unrelated URLs allocated before any load report must not interfere with custom worker pools.
     let interloper0 = LoadKey::for_url("grpc://custom-slot-interloper-0:32998");
     let interloper1 = LoadKey::for_url("grpc://custom-slot-interloper-1:32999");
-    assert_ne!(interloper0.slot(), Some(cached_d0));
-    assert_ne!(interloper0.slot(), Some(cached_d1));
-    assert_ne!(interloper1.slot(), Some(cached_d0));
-    assert_ne!(interloper1.slot(), Some(cached_d1));
-    assert_eq!(LoadKey::for_url(d0.url()).slot(), Some(cached_d0));
-    assert_eq!(LoadKey::for_url(d1.url()).slot(), Some(cached_d1));
 
     // First placement builds PoolRecords before any load report exists for the custom workers.
     let lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &Open);
@@ -2584,7 +2584,6 @@ async fn pd_overflow_retains_fallback_load_keys_for_custom_workers() {
     let initial = engine.place(&init_req).expect("initial pair placement");
     assert!(initial.decode.is_some());
     drop(initial);
-    drop(direct_records);
 
     let load_resp = |queued: i32, kv_permille: u16| WorkerLoadResponse {
         dp_rank_count: 1,
@@ -2624,28 +2623,31 @@ async fn pd_overflow_retains_fallback_load_keys_for_custom_workers() {
 #[cfg(feature = "in-process")]
 #[test]
 fn pd_overflow_bounded_probes_on_large_pool() {
-    use std::{
-        num::NonZeroU32,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
     };
 
-    use rustc_hash::FxHashMap;
     use smg_worker::{
         identity::{
             basic::{ConnectionMode, Worker, WorkerType},
             builder::BasicWorkerBuilder,
         },
         labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
-        load::state::{LoadKey, LoadSnapshot},
+        load::state::LoadSnapshot,
         model_card::ModelCard,
-        runtime::DecodeMembers,
+        test_support::no_health_check,
         worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
     };
 
-    use crate::engine::framework::{LocalAdmits, OverflowLookup};
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            framework::{LocalAdmits, OverflowLookup},
+            records::{DecisionClock, Live, PoolRecords},
+        },
+        stages::StageRegistry,
+    };
 
     const LARGE: usize = 128;
     let make_worker = |url: &str, kind: WorkerType| -> Arc<dyn Worker> {
@@ -2654,6 +2656,7 @@ fn pd_overflow_bounded_probes_on_large_pool() {
                 .worker_type(kind)
                 .connection_mode(ConnectionMode::Grpc)
                 .model(ModelCard::new("m"))
+                .health_config(no_health_check())
                 .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
                 .build(),
         )
@@ -2686,41 +2689,54 @@ fn pd_overflow_bounded_probes_on_large_pool() {
     let snap = LoadSnapshot::from_loads_with_sources_for_test(loads_vec, |url| {
         all_workers.iter().find(|w| w.url() == url).cloned()
     });
-    let slot_map = |workers: &[Arc<dyn Worker>]| -> FxHashMap<NonZeroU32, u32> {
-        workers
-            .iter()
-            .enumerate()
-            .map(|(at, w)| (LoadKey::for_url(w.url()).slot().unwrap(), at as u32))
-            .collect()
-    };
-    let p_slots = slot_map(&p_workers);
-    let d_slots = slot_map(&d_workers);
-    let p_index = snap
-        .overflow_side_index(
-            "m",
-            WorkerType::Prefill,
-            DecodeMembers::from_workers(&p_workers),
-        )
-        .unwrap();
-    let d_index = snap
-        .overflow_side_index(
-            "m",
-            WorkerType::Decode,
-            DecodeMembers::from_workers(&d_workers),
-        )
-        .unwrap();
 
-    let prefills = [overflow_row(0, 10, Role::Prefill, 5, 0, Some(200))];
-    let decodes: Vec<Candidate> = (0..LARGE)
-        .map(|i| overflow_row(i as u32, 100 + i as u64, Role::Decode, 0, 0, Some(0)))
-        .collect();
-    let engine = overflow_engine(Some(PdOverflowSpec {
-        prefill_load_threshold: 4,
-        max_overflow_prompt_tokens: 12_288,
-        decode_kv_ceiling_permille: 450,
-        decode_surge_kv_threshold_permille: 680,
-        prefill_kv_ceiling_permille: 650,
-    }));
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 4,
+                        "max_overflow_prompt_tokens": 12288,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [
+                { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "rr", "decode": "rr" } }
+            ]
+        }"#,
+    )
+    .expect("valid policy");
+    let spec = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[]).expect("validated");
+    let clock = DecisionClock::new();
+    let p_records = PoolRecords::new(&p_workers, &spec, &clock);
+    let d_records = PoolRecords::new(&d_workers, &spec, &clock);
+    let live = Live::of_front(
+        spec.engine(),
+        &clock,
+        std::time::Instant::now(),
+        Some(&snap),
+        None,
+    );
+    let mut p_rows = Vec::new();
+    let mut d_rows = Vec::new();
+    let (prefills, _) = p_records.write(&p_workers, &live, &mut p_rows);
+    let (decodes, _) = d_records.write(&d_workers, &live, &mut d_rows);
+    for row in prefills.iter_mut().chain(decodes.iter_mut()) {
+        row.pair_class = 1;
+    }
+    let (p_snap, p_synced) = p_records
+        .overflow_snapshot(Some(&snap), prefills)
+        .expect("prefill snapshot");
+    let (d_snap, d_synced) = d_records
+        .overflow_snapshot(Some(&snap), decodes)
+        .expect("decode snapshot");
+    let engine = spec.engine();
     let facts = RequestFacts {
         model: "m",
         prompt_tokens: 128,
@@ -2736,12 +2752,18 @@ fn pd_overflow_bounded_probes_on_large_pool() {
     };
     let ov = PairOverflow {
         prefill_overflow: Some(OverflowLookup {
-            index: p_index,
-            slots: &p_slots,
+            records: &p_records,
+            workers: &p_workers,
+            snapshot: &p_snap,
+            tracker_synced: p_synced,
+            has_verdicts: false,
         }),
         decode_overflow: Some(OverflowLookup {
-            index: d_index,
-            slots: &d_slots,
+            records: &d_records,
+            workers: &d_workers,
+            snapshot: &d_snap,
+            tracker_synced: d_synced,
+            has_verdicts: false,
         }),
         local_admits: Some(LocalAdmits {
             prefills: &p_workers,
@@ -2755,8 +2777,8 @@ fn pd_overflow_bounded_probes_on_large_pool() {
             &facts,
             &pool,
             PairPools {
-                prefills: &prefills,
-                decodes: &decodes,
+                prefills,
+                decodes,
                 overflow: Some(&ov),
                 ..PairPools::default()
             },
@@ -2795,8 +2817,8 @@ fn pd_overflow_bounded_probes_on_large_pool() {
             &facts,
             &pool,
             PairPools {
-                prefills: &prefills,
-                decodes: &decodes,
+                prefills,
+                decodes,
                 overflow: Some(&ov_reject),
                 ..PairPools::default()
             },
@@ -2809,38 +2831,881 @@ fn pd_overflow_bounded_probes_on_large_pool() {
         .expect("falls back to normal pair");
     assert_eq!(fallback_pair.local_side(), None);
     assert_eq!(reject_checks.load(Ordering::Relaxed), 32);
+}
 
-    // 3. Unindexed fallback on a 128-worker pool is also strictly bounded to 32 probes.
-    let unindexed_checks = AtomicUsize::new(0);
-    let reject_unindexed = |_: &dyn Worker| {
-        unindexed_checks.fetch_add(1, Ordering::Relaxed);
-        false
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn pd_overflow_saturation_aggregate_across_32_worker_boundary() {
+    use std::sync::Arc;
+
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, Worker, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        load::state::LoadSnapshot,
+        model_card::ModelCard,
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::PoolRoutingSummary,
+        test_support::no_health_check,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
     };
-    let ov_unindexed = PairOverflow {
-        local_admits: Some(LocalAdmits {
-            prefills: &p_workers,
-            decodes: &d_workers,
-            rule: &reject_unindexed,
-        }),
+    use tokio::sync::watch;
+
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            framework::pair_classes::PartnerClasses, InProcess, Members, PairAdmission, PairLists,
+            PlaceRequest, PublishedList, WorkerData, WorkerLists,
+        },
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    const COUNT: usize = 33;
+    let make = |url: &str, kind: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(kind)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+                .build(),
+        )
+    };
+    let prefills_vec: Vec<Arc<dyn Worker>> = (0..COUNT)
+        .map(|i| {
+            make(
+                &format!("grpc://sat33-p{i}:{}", 34000 + i),
+                WorkerType::Prefill,
+            )
+        })
+        .collect();
+    let decodes_vec: Vec<Arc<dyn Worker>> = (0..COUNT)
+        .map(|i| {
+            make(
+                &format!("grpc://sat33-d{i}:{}", 34100 + i),
+                WorkerType::Decode,
+            )
+        })
+        .collect();
+    let all: Vec<Arc<dyn Worker>> = prefills_vec
+        .iter()
+        .chain(decodes_vec.iter())
+        .cloned()
+        .collect();
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    for w in &all {
+        registry.register(Arc::clone(w)).unwrap();
+    }
+
+    let load_resp = |kv_permille: u16| WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            token_usage: f64::from(kv_permille) / 1000.0,
+            ..Default::default()
+        }],
         ..Default::default()
     };
-    let unindexed_pair = engine
-        .decide_pair(
-            &facts,
-            &pool,
-            PairPools {
-                prefills: &prefills,
-                decodes: &decodes,
-                overflow: Some(&ov_unindexed),
-                ..PairPools::default()
+    let snap_all = |p_kv: u16, d_kv: u16, skip_last_p: bool, skip_last_d: bool| {
+        let mut entries = Vec::new();
+        for (i, w) in prefills_vec.iter().enumerate() {
+            if !(skip_last_p && i + 1 == COUNT) {
+                entries.push((w.url().to_owned(), load_resp(p_kv)));
+            }
+        }
+        for (i, w) in decodes_vec.iter().enumerate() {
+            if !(skip_last_d && i + 1 == COUNT) {
+                entries.push((w.url().to_owned(), load_resp(d_kv)));
+            }
+        }
+        LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+            all.iter().find(|w| w.url() == url).cloned()
+        })
+    };
+
+    let (feed, loads) = watch::channel(snap_all(100, 100, false, false));
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 4,
+                        "max_overflow_prompt_tokens": 12288,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
             },
-            &cx,
-            &cx,
-            &mut Scratch::new(),
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [
+                { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "rr", "decode": "rr" } }
+            ]
+        }"#,
+    )
+    .expect("valid policy");
+    let spec = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[]).expect("validated");
+    let (engine, task) = InProcess::start(
+        spec,
+        WorkerData::of(Arc::clone(&registry) as Arc<dyn Members>, Some(loads), None),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives InProcess background task for the duration of this test"
+    )]
+    let bg = tokio::spawn(task);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let prefills: Arc<[Arc<dyn Worker>]> = Arc::from(prefills_vec.clone());
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from(decodes_vec.clone());
+    let p_list = PublishedList::with_summary(
+        Arc::clone(&prefills),
+        PoolRoutingSummary::from_workers(&prefills),
+    );
+    let d_list = PublishedList::with_summary(
+        Arc::clone(&decodes),
+        PoolRoutingSummary::from_workers(&decodes),
+    );
+    let every: Vec<u32> = (0..COUNT as u32).collect();
+    let classes = PartnerClasses::number(COUNT, [&every[..], &every[..]]);
+    let prompt = [7u32; 8];
+    let local_overflow = crate::engine::LocalOverflow::default();
+    let place = || {
+        let lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &Open);
+        let mut req = PlaceRequest::of("m", WorkerLists::Pair(lists));
+        req.prompt.tokens = Some(&prompt);
+        req.local_overflow = Some(&local_overflow);
+        engine.place(&req).expect("placed")
+    };
+
+    // 32 prefills at in_flight=4 + 33rd at in_flight=3 (reported running=0, queued=0): unsaturated.
+    for w in &prefills_vec[..COUNT - 1] {
+        for _ in 0..4 {
+            w.increment_load();
+        }
+    }
+    for _ in 0..3 {
+        prefills_vec[COUNT - 1].increment_load();
+    }
+    assert!(
+        place().decode.is_some(),
+        "33rd prefill below threshold keeps paired"
+    );
+
+    // Bump 33rd prefill to in_flight=4: all 33 meet threshold -> saturates and overflows P->D.
+    prefills_vec[COUNT - 1].increment_load();
+    let p2d = place();
+    assert!(
+        p2d.decode.is_none(),
+        "33 prefills at in_flight=4 must saturate"
+    );
+    assert!(decodes_vec.iter().any(|d| d.url() == p2d.worker.url()));
+    drop(p2d);
+
+    // Partial load report (33rd prefill unreported): still saturated at 4, unsaturated at 3.
+    feed.send(snap_all(100, 100, true, false)).unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        place().decode.is_none(),
+        "partial report with all 33 at in_flight=4 still saturates"
+    );
+    prefills_vec[COUNT - 1].decrement_load();
+    assert!(
+        place().decode.is_some(),
+        "partial report with 33rd at in_flight=3 stays paired"
+    );
+
+    // Marking the lone unsaturated 33rd prefill overloaded saturates the pool; clearing restores paired.
+    prefills_vec[COUNT - 1].set_overloaded(true);
+    assert!(
+        place().decode.is_none(),
+        "overloaded 33rd prefill completes saturation"
+    );
+    prefills_vec[COUNT - 1].set_overloaded(false);
+    assert!(
+        place().decode.is_some(),
+        "clearing overload restores paired"
+    );
+
+    // Reset prefill in-flight load and test 33-decode surge boundary (full vs partial report).
+    for w in &prefills_vec[..COUNT - 1] {
+        for _ in 0..4 {
+            w.decrement_load();
+        }
+    }
+    for _ in 0..3 {
+        prefills_vec[COUNT - 1].decrement_load();
+    }
+    feed.send(snap_all(100, 750, false, true)).unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        place().decode.is_some(),
+        "33rd decode unreported (kv=0) prevents surge"
+    );
+    feed.send(snap_all(100, 750, false, false)).unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let d2p = place();
+    assert!(
+        d2p.decode.is_none(),
+        "all 33 decodes at kv=750 must trigger D->P"
+    );
+    assert!(prefills_vec.iter().any(|p| p.url() == d2p.worker.url()));
+    drop(d2p);
+    drop(feed);
+    bg.abort();
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn pd_overflow_mixed_binding_and_custom_places_do_not_exhaust_probes() {
+    use std::sync::Arc;
+
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, Worker, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        load::state::LoadSnapshot,
+        model_card::ModelCard,
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::PoolRoutingSummary,
+        test_support::no_health_check,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+    use tokio::sync::watch;
+
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            framework::pair_classes::PartnerClasses, InProcess, Members, PairAdmission, PairLists,
+            PlaceRequest, PublishedList, WorkerData, WorkerLists,
+        },
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    const OUTSIDE: usize = 32;
+    const INSIDE: usize = 33;
+    const TOTAL: usize = OUTSIDE + INSIDE;
+    let make = |url: &str, kind: WorkerType, tier: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(kind)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+                .label("tier", tier)
+                .build(),
         )
-        .pick()
-        .copied()
-        .expect("unindexed falls back to normal pair");
-    assert_eq!(unindexed_pair.local_side(), None);
-    assert_eq!(unindexed_checks.load(Ordering::Relaxed), 32);
+    };
+    let prefills_vec: Vec<Arc<dyn Worker>> = (0..TOTAL)
+        .map(|i| {
+            let tier = if i < OUTSIDE { "other" } else { "target" };
+            make(
+                &format!("grpc://mix-p{i}:{}", 35000 + i),
+                WorkerType::Prefill,
+                tier,
+            )
+        })
+        .collect();
+    let decodes_vec: Vec<Arc<dyn Worker>> = (0..TOTAL)
+        .map(|i| {
+            let tier = if i < OUTSIDE { "other" } else { "target" };
+            make(
+                &format!("grpc://mix-d{i}:{}", 35100 + i),
+                WorkerType::Decode,
+                tier,
+            )
+        })
+        .collect();
+    let all: Vec<Arc<dyn Worker>> = prefills_vec
+        .iter()
+        .chain(decodes_vec.iter())
+        .cloned()
+        .collect();
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    for w in &all {
+        registry.register(Arc::clone(w)).unwrap();
+    }
+
+    // Outside prefills stay idle (in_flight=0); inside prefills are saturated (in_flight=4).
+    for w in &prefills_vec[OUTSIDE..] {
+        for _ in 0..4 {
+            w.increment_load();
+        }
+    }
+    let load_resp = |kv_permille: u16| WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            token_usage: f64::from(kv_permille) / 1000.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut entries = Vec::new();
+    for w in &prefills_vec {
+        entries.push((w.url().to_owned(), load_resp(100)));
+    }
+    // 32 outside decodes have lower KV (50) than all 33 inside decodes (200..232).
+    for (i, w) in decodes_vec.iter().enumerate() {
+        let kv = if i < OUTSIDE {
+            50
+        } else {
+            200 + (i - OUTSIDE) as u16
+        };
+        entries.push((w.url().to_owned(), load_resp(kv)));
+    }
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+        all.iter().find(|w| w.url() == url).cloned()
+    });
+    let (feed, loads) = watch::channel(snap);
+
+    // 1. Binding label-scoped pool: 32 lower-KV outside decodes + 32 idle outside prefills
+    // must neither prevent saturation nor exhaust target probes for the 33 in-binding workers.
+    let label_doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "view": { "labels": ["tier=target"] },
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 4,
+                        "max_overflow_prompt_tokens": 12288,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [
+                {
+                    "match": { "model": "*" },
+                    "labels": ["tier=target"],
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "rr", "decode": "rr" }
+                }
+            ]
+        }"#,
+    )
+    .expect("valid label policy");
+    let label_spec =
+        AppliedSpec::validate_in(&label_doc, &StageRegistry::builtin().holding_labels(), &[])
+            .expect("validated");
+    let (label_engine, label_task) = InProcess::start(
+        label_spec,
+        WorkerData::of(
+            Arc::clone(&registry) as Arc<dyn Members>,
+            Some(loads.clone()),
+            None,
+        ),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives InProcess background task for the duration of this test"
+    )]
+    let bg_label = tokio::spawn(label_task);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let prefills: Arc<[Arc<dyn Worker>]> = Arc::from(prefills_vec.clone());
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from(decodes_vec.clone());
+    let p_list = PublishedList::with_summary(
+        Arc::clone(&prefills),
+        PoolRoutingSummary::from_workers(&prefills),
+    );
+    let d_list = PublishedList::with_summary(
+        Arc::clone(&decodes),
+        PoolRoutingSummary::from_workers(&decodes),
+    );
+    let every: Vec<u32> = (0..TOTAL as u32).collect();
+    let classes = PartnerClasses::number(TOTAL, [&every[..], &every[..]]);
+    let prompt = [7u32; 8];
+    let local_overflow = crate::engine::LocalOverflow::default();
+    let lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &Open);
+    let mut req = PlaceRequest::of("m", WorkerLists::Pair(lists));
+    req.prompt.tokens = Some(&prompt);
+    req.local_overflow = Some(&local_overflow);
+    let picked = label_engine
+        .place(&req)
+        .expect("in-binding P->D overflow succeeds");
+    assert!(picked.decode.is_none());
+    assert_eq!(picked.worker.url(), decodes_vec[OUTSIDE].url());
+    drop(picked);
+    bg_label.abort();
+
+    // 2. Caller-supplied `prefill_places` / `decode_places` (33 allowed, 32 lower-KV outside):
+    // out-of-places workers must not exhaust the 32-probe target budget.
+    let plain_doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 4,
+                        "max_overflow_prompt_tokens": 12288,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [
+                { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "rr", "decode": "rr" } }
+            ]
+        }"#,
+    )
+    .expect("valid plain policy");
+    let plain_spec =
+        AppliedSpec::validate_in(&plain_doc, &StageRegistry::builtin(), &[]).expect("validated");
+    let (plain_engine, plain_task) = InProcess::start(
+        plain_spec,
+        WorkerData::of(Arc::clone(&registry) as Arc<dyn Members>, Some(loads), None),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives InProcess background task for the duration of this test"
+    )]
+    let bg_plain = tokio::spawn(plain_task);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let allowed: Vec<u32> = (OUTSIDE as u32..TOTAL as u32).collect();
+    let mut custom_lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &Open);
+    custom_lists.prefill_places = Some(&allowed);
+    custom_lists.decode_places = Some(&allowed);
+    let mut custom_req = PlaceRequest::of("m", WorkerLists::Pair(custom_lists));
+    custom_req.prompt.tokens = Some(&prompt);
+    custom_req.local_overflow = Some(&local_overflow);
+    let custom_picked = plain_engine
+        .place(&custom_req)
+        .expect("custom places P->D overflow succeeds");
+    assert!(custom_picked.decode.is_none());
+    assert_eq!(custom_picked.worker.url(), decodes_vec[OUTSIDE].url());
+    drop(custom_picked);
+    drop(feed);
+    bg_plain.abort();
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn pd_overflow_local_prefill_retains_cached_token_credit_through_dispatch() {
+    use std::sync::Arc;
+
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, Worker, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        load::state::LoadSnapshot,
+        model_card::ModelCard,
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::PoolRoutingSummary,
+        test_support::no_health_check,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+    use tokio::sync::watch;
+
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            framework::pair_classes::PartnerClasses, InProcess, Members, PairAdmission, PairLists,
+            PlaceRequest, PublishedList, WorkerData, WorkerLists,
+        },
+        stages::StageRegistry,
+        tracking::lease::Side,
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    let make = |url: &str, kind: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(kind)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+                .build(),
+        )
+    };
+    let p0 = make("grpc://credit-p0:36000", WorkerType::Prefill);
+    let d0 = make("grpc://credit-d0:36100", WorkerType::Decode);
+    let all = [Arc::clone(&p0), Arc::clone(&d0)];
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    for w in &all {
+        registry.register(Arc::clone(w)).unwrap();
+    }
+    let load_resp = |kv_permille: u16| WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            token_usage: f64::from(kv_permille) / 1000.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (p0.url().to_owned(), load_resp(150)),
+            (d0.url().to_owned(), load_resp(800)),
+        ],
+        |url| all.iter().find(|w| w.url() == url).cloned(),
+    );
+    let (feed, loads) = watch::channel(snap);
+
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "view": { "block_size": 64 },
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 4,
+                        "max_overflow_prompt_tokens": 12288,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": {
+                "prefill_aff": {
+                    "filter": ["healthy"],
+                    "score": [{ "prefix-affinity": {} }],
+                    "pick": "best"
+                },
+                "rr": { "filter": ["healthy"], "pick": "round-robin" }
+            },
+            "admissions": {
+                "uncached_cap": {
+                    "load_limits": {
+                        "prefill": [{ "limit": 4096, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+                        "decode": [{ "limit": 100000, "metrics": [{ "name": "sent.uncached_tokens" }] }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 1 },
+                        "queues": [{ "priority": 0, "size": 4, "timeout_ms": 200 }]
+                    }
+                }
+            },
+            "bindings": [
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "prefill_aff", "decode": "rr" },
+                    "admission": "uncached_cap"
+                }
+            ]
+        }"#,
+    )
+    .expect("valid policy");
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validated");
+    let (engine, task) = InProcess::start(
+        spec,
+        WorkerData::of(Arc::clone(&registry) as Arc<dyn Members>, Some(loads), None),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives InProcess background task for the duration of this test"
+    )]
+    let bg = tokio::spawn(task);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let prefills: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let p_list = PublishedList::with_summary(
+        Arc::clone(&prefills),
+        PoolRoutingSummary::from_workers(&prefills),
+    );
+    let d_list = PublishedList::with_summary(
+        Arc::clone(&decodes),
+        PoolRoutingSummary::from_workers(&decodes),
+    );
+    let every = [0u32];
+    let classes = PartnerClasses::number(1, [&every[..], &every[..]]);
+    let local_overflow = crate::engine::LocalOverflow::default();
+    let cached_prompt: Vec<u32> = (0..4096u32).collect();
+    let fresh_prompt: Vec<u32> = (100_000..102_048u32).collect();
+
+    let place = |use_cached: bool| {
+        let lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &Open);
+        let mut req = PlaceRequest::of("m", WorkerLists::Pair(lists));
+        req.prompt.tokens = Some(if use_cached {
+            &cached_prompt
+        } else {
+            &fresh_prompt
+        });
+        req.local_overflow = Some(&local_overflow);
+        engine.place(&req)
+    };
+
+    // Warm p0's predictor with the 4096-token prompt via D->P local overflow.
+    let mut warm = place(true).expect("initial D->P miss fits 4096 limit");
+    assert!(warm.decode.is_none());
+    assert_eq!(warm.worker.url(), p0.url());
+    warm.sent(Side::Single);
+    drop(warm);
+
+    // Repeat the fully cached 4096-token prompt via D->P local overflow:
+    // overlap must be preserved and dispatch must credit the cached tokens under sent.uncached_tokens.
+    let mut cached_pick = place(true).expect("cached D->P pick");
+    assert!(cached_pick.decode.is_none());
+    assert_eq!(cached_pick.worker.url(), p0.url());
+    assert!(
+        cached_pick.overlap.of > 0 && cached_pick.overlap.blocks == cached_pick.overlap.of,
+        "D->P local pick must retain selected prefill's overlap, got {:?}",
+        cached_pick.overlap
+    );
+    cached_pick.sent(Side::Single);
+
+    // With cached_pick dispatched and in flight, a 2048-token uncached prompt must still fit under
+    // the 4096 sent.uncached_tokens limit (would be held if cached_pick had been charged all 4096).
+    let fresh =
+        place(false).expect("cached D->P dispatch must not overcharge sent.uncached_tokens");
+    assert!(fresh.decode.is_none());
+    drop(fresh);
+    drop(cached_pick);
+    drop(feed);
+    bg.abort();
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn pd_overflow_preserves_row_reuse_at_rest() {
+    use std::{cell::Cell, sync::Arc};
+
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, Worker, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        load::state::LoadSnapshot,
+        model_card::ModelCard,
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::PoolRoutingSummary,
+        test_support::no_health_check,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+    use tokio::sync::watch;
+
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            framework::pair_classes::PartnerClasses, records::RECORDS_WRITTEN, InProcess, Members,
+            PairAdmission, PairLists, PlaceRequest, PublishedList, WorkerData, WorkerLists,
+        },
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    const COUNT: usize = 64;
+    let make = |url: &str, kind: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(kind)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+                .build(),
+        )
+    };
+    let prefills_vec: Vec<Arc<dyn Worker>> = (0..COUNT)
+        .map(|i| {
+            make(
+                &format!("grpc://rest64-p{i}:{}", 37000 + i),
+                WorkerType::Prefill,
+            )
+        })
+        .collect();
+    let decodes_vec: Vec<Arc<dyn Worker>> = (0..COUNT)
+        .map(|i| {
+            make(
+                &format!("grpc://rest64-d{i}:{}", 37100 + i),
+                WorkerType::Decode,
+            )
+        })
+        .collect();
+    let all: Vec<Arc<dyn Worker>> = prefills_vec
+        .iter()
+        .chain(decodes_vec.iter())
+        .cloned()
+        .collect();
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    for w in &all {
+        registry.register(Arc::clone(w)).unwrap();
+    }
+    let load_resp = |kv_permille: u16| WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            token_usage: f64::from(kv_permille) / 1000.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut entries = Vec::new();
+    for w in &prefills_vec {
+        entries.push((w.url().to_owned(), load_resp(100)));
+    }
+    for (i, w) in decodes_vec.iter().enumerate() {
+        entries.push((w.url().to_owned(), load_resp(100 + (i as u16) * 2)));
+    }
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+        all.iter().find(|w| w.url() == url).cloned()
+    });
+    let (feed, loads) = watch::channel(snap);
+
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 4,
+                        "max_overflow_prompt_tokens": 12288,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [
+                { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "rr", "decode": "rr" } }
+            ]
+        }"#,
+    )
+    .expect("valid policy");
+    let spec = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[]).expect("validated");
+    assert!(spec.engine().pair_rows_stand(&RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    }));
+    let (engine, task) = InProcess::start(
+        spec,
+        WorkerData::of(Arc::clone(&registry) as Arc<dyn Members>, Some(loads), None),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives InProcess background task for the duration of this test"
+    )]
+    let bg = tokio::spawn(task);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let prefills: Arc<[Arc<dyn Worker>]> = Arc::from(prefills_vec.clone());
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from(decodes_vec.clone());
+    let p_list = PublishedList::with_summary(
+        Arc::clone(&prefills),
+        PoolRoutingSummary::from_workers(&prefills),
+    );
+    let d_list = PublishedList::with_summary(
+        Arc::clone(&decodes),
+        PoolRoutingSummary::from_workers(&decodes),
+    );
+    let every: Vec<u32> = (0..COUNT as u32).collect();
+    let classes = PartnerClasses::number(COUNT, [&every[..], &every[..]]);
+    let prompt = [7u32; 8];
+    let local_overflow = crate::engine::LocalOverflow::default();
+    let place = || {
+        let lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &Open);
+        let mut req = PlaceRequest::of("m", WorkerLists::Pair(lists));
+        req.prompt.tokens = Some(&prompt);
+        req.local_overflow = Some(&local_overflow);
+        engine.place(&req).expect("placed")
+    };
+
+    // Warm thread-local buffers once.
+    let warm = place();
+    assert!(warm.decode.is_some());
+    drop(warm);
+
+    // Repeated at-rest paired decision reuses cached rows without refreshing all 64 workers.
+    RECORDS_WRITTEN.with(|w| w.set(0));
+    let steady = place();
+    assert!(steady.decode.is_some());
+    assert_eq!(RECORDS_WRITTEN.with(Cell::get), 0);
+    drop(steady);
+
+    // Saturate all 64 prefills via live in_flight: overflow fires with ZERO row refreshes.
+    for w in &prefills_vec {
+        for _ in 0..4 {
+            w.increment_load();
+        }
+    }
+    RECORDS_WRITTEN.with(|w| w.set(0));
+    let overflowed = place();
+    assert!(overflowed.decode.is_none());
+    assert_eq!(overflowed.worker.url(), decodes_vec[0].url());
+    assert_eq!(RECORDS_WRITTEN.with(Cell::get), 0);
+    drop(overflowed);
+    drop(feed);
+    bg.abort();
 }

@@ -34,7 +34,7 @@ use crate::{
     document::spec::{AppliedSpec, IndexKind},
     engine::{
         affinity_feed::Feed,
-        decision::{Decision, Overlap, Target},
+        decision::{Decision, Overlap, PairSide, Pick, Target},
         decision_engine::{DecideOutcome, RequestMaker, TextKey, TokenKey},
         framework::{undecided, NamedBy},
         lease_events,
@@ -5610,11 +5610,25 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         let prefill_workers = prefill_list.map_or(&[][..], |list| list.workers);
         let decode_workers = decode_list.map_or(&[][..], |list| list.workers);
         let prefill_address = |decision: &Decision| {
+            if matches!(
+                decision.pick().and_then(Pick::local_side),
+                Some(PairSide::Decode)
+            ) {
+                return None;
+            }
             let at = sent_for(decision, Side::Prefill)?.position as usize;
             Some(prefill_workers.get(at)?.url())
         };
         let decode_address = |decision: &Decision| {
-            let at = sent_for(decision, Side::Decode)?.pair?.decode_position as usize;
+            let sent = sent_for(decision, Side::Decode)?;
+            let at = if matches!(
+                decision.pick().and_then(Pick::local_side),
+                Some(PairSide::Decode)
+            ) {
+                sent.position as usize
+            } else {
+                sent.pair?.decode_position as usize
+            };
             Some(decode_workers.get(at)?.url())
         };
         let mut decide_over = |prefills: &Column, decodes: &[AffinityFacts]| {
@@ -5645,7 +5659,11 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         );
         let (prefills, decodes) = (prefill_column.rows(), decode_column.rows());
         let decision = decided.unwrap_or_else(|| decide_over(prefill_column, decodes));
-        if let (Some(read), Some(list)) = (prefill_read, prefill_list) {
+        let local_decode = matches!(
+            decision.pick().and_then(Pick::local_side),
+            Some(PairSide::Decode)
+        );
+        if let (Some(read), Some(list)) = (prefill_read.filter(|_| !local_decode), prefill_list) {
             if let Some(sent) = sent_for(&decision, Side::Prefill) {
                 with_hashes(listed, prefill_pred, |f| {
                     record_by_column(list.pool, Phase::Prefill, f, read, prefills, sent.id);
@@ -5653,8 +5671,14 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             }
         }
         if let (Some(read), Some(list)) = (decode_read, decode_list) {
-            if let Some(pair) = sent_for(&decision, Side::Decode).and_then(|sent| sent.pair) {
-                let id = pair.decode_id;
+            let id = sent_for(&decision, Side::Decode).and_then(|sent| {
+                if local_decode {
+                    Some(sent.id)
+                } else {
+                    sent.pair.map(|pair| pair.decode_id)
+                }
+            });
+            if let Some(id) = id {
                 record_by_column(list.pool, Phase::Decode, listed, read, decodes, id);
             }
         }
@@ -5750,15 +5774,25 @@ pub(super) fn decide_by_columns<'a, 'p, S>(
     let Some(sent) = sent_to(decision, sends_to) else {
         return;
     };
-    if let (Some(read), Some(list)) = (prefill_read, &prefill) {
+    let local_decode = matches!(
+        decision.pick().and_then(Pick::local_side),
+        Some(PairSide::Decode)
+    );
+    if let (Some(read), Some(list)) = (prefill_read.filter(|_| !local_decode), &prefill) {
         let (pool, id) = (list().pool, sent.id);
         with_hashes(facts, prefill_hashes.as_deref(), |f| {
             record_by_column(pool, Phase::Prefill, f, read, prefill_column, id);
         });
     }
-    if let (Some(read), Some(pair)) = (decode_read, sent.pair) {
-        let (pool, id) = (decode().pool, pair.decode_id);
-        record_by_column(pool, Phase::Decode, facts, read, decode_column, id);
+    if let Some(read) = decode_read {
+        let id = if local_decode {
+            Some(sent.id)
+        } else {
+            sent.pair.map(|pair| pair.decode_id)
+        };
+        if let Some(id) = id {
+            record_by_column(decode().pool, Phase::Decode, facts, read, decode_column, id);
+        }
     }
 }
 

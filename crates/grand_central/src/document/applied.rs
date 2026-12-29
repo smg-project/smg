@@ -130,7 +130,6 @@ pub struct AppliedSpec {
     index: BTreeMap<String, IndexSpec>,
     pairing: Pairing,
     decode_pick: DecodePick,
-    pd_overflow: Option<super::spec::PdOverflowSpec>,
     lists: ViewLists,
     view_headers: Box<[(Box<str>, KeptName)]>,
     key_sources: Box<[Option<KeySources>]>,
@@ -275,7 +274,6 @@ impl AppliedSpec {
             index: document.index.clone(),
             pairing: document.plans.pd_pair.pairing,
             decode_pick: document.plans.pd_pair.decode,
-            pd_overflow: document.plans.pd_pair.overflow,
             lists: ViewLists::of(&document.view),
             view_headers: document
                 .view
@@ -379,7 +377,6 @@ impl AppliedSpec {
             index: BTreeMap::new(),
             pairing: Pairing::default(),
             decode_pick: DecodePick::default(),
-            pd_overflow: None,
             lists: ViewLists::default(),
             view_headers: Box::default(),
             key_sources: Box::default(),
@@ -817,7 +814,7 @@ impl AppliedSpec {
     /// The spec's optional `plans.pd-pair.overflow` bidirectional local overflow rules.
     #[must_use]
     pub fn pd_overflow(&self) -> Option<super::spec::PdOverflowSpec> {
-        self.pd_overflow
+        self.engine.pd_overflow()
     }
 
     /// Lists used to build worker candidate rows.

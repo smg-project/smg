@@ -927,7 +927,7 @@ pub struct PdPairPlanSpec {
     pub decode: DecodePick,
     /// Optional bidirectional local overflow rules; absent keeps paired routing.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub overflow: Option<PdOverflowSpec>,
+    pub overflow: Option<Box<PdOverflowSpec>>,
 }
 
 /// The plans' rules, by plan name.

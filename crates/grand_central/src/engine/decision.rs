@@ -137,12 +137,12 @@ impl PairSide {
 /// The targets of a decision, best first: the pick, then its alternates.
 #[derive(Clone, Copy, Default)]
 pub struct Targets {
-    /// Entries from `len` on are stale: read and compare only those below it.
+    /// Entries from `len & LEN_MASK` on are stale: read and compare only those below it.
     items: [Target; MAX_TARGETS],
     /// [`Self::lead`] and [`Self::clear`] retain placement. [`Self::pair_under`] transfers it.
-    /// A [`Placing`] below the pick's class (or local overflow side when `overlap.of == 0`).
-    /// Ahead of `len`: decisions run slower the other way.
+    /// A [`Placing`] below the pick's class. Ahead of `len`: decisions run slower the other way.
     placing: u8,
+    /// Low 3 bits hold target count (`0..=MAX_TARGETS`); top 2 bits hold optional local overflow side.
     len: u8,
     overlap: Overlap,
 }
@@ -150,7 +150,8 @@ pub struct Targets {
 /// Equality and debug output ignore stale entries beyond `len` left by [`Targets::clear`].
 impl PartialEq for Targets {
     fn eq(&self, other: &Self) -> bool {
-        self.placing == other.placing
+        self.len == other.len
+            && self.placing == other.placing
             && self.overlap == other.overlap
             && self.as_slice() == other.as_slice()
     }
@@ -173,8 +174,15 @@ impl fmt::Debug for Targets {
 }
 
 impl Targets {
+    const LEN_MASK: u8 = 0x07;
+    const LOCAL_SIDE_SHIFT: u32 = 6;
     const LOCAL_SIDE_PREFILL: u8 = 1;
     const LOCAL_SIDE_DECODE: u8 = 2;
+
+    #[inline]
+    const fn count(&self) -> usize {
+        (self.len & Self::LEN_MASK) as usize
+    }
 
     pub const fn new() -> Self {
         Self {
@@ -195,10 +203,7 @@ impl Targets {
     #[inline]
     #[must_use]
     pub const fn local_side(&self) -> Option<PairSide> {
-        if self.overlap.of != 0 {
-            return None;
-        }
-        match self.placing >> Placing::BITS {
+        match self.len >> Self::LOCAL_SIDE_SHIFT {
             Self::LOCAL_SIDE_PREFILL => Some(PairSide::Prefill),
             Self::LOCAL_SIDE_DECODE => Some(PairSide::Decode),
             _ => None,
@@ -207,12 +212,11 @@ impl Targets {
 
     #[inline]
     pub(crate) fn set_local_side(&mut self, side: PairSide) {
-        debug_assert_eq!(self.overlap.of, 0);
         let bits = match side {
             PairSide::Prefill => Self::LOCAL_SIDE_PREFILL,
             PairSide::Decode => Self::LOCAL_SIDE_DECODE,
         };
-        self.placing = (self.placing & Placing::MASK) | (bits << Placing::BITS);
+        self.len = (self.len & Self::LEN_MASK) | (bits << Self::LOCAL_SIDE_SHIFT);
     }
 
     pub(crate) const fn untold() -> Self {
@@ -223,10 +227,6 @@ impl Targets {
     }
 
     pub(crate) fn state(&mut self, overlap: Overlap) {
-        debug_assert!(
-            self.local_side().is_none(),
-            "pair overlap must not overwrite a local-overflow side"
-        );
         self.overlap = overlap;
         self.placing &= Placing::MASK;
     }
@@ -281,7 +281,8 @@ impl Targets {
             return;
         }
         let word = held.decode_placing.0 & !DecodePlacing::CANARY;
-        for target in &mut self.items[..usize::from(self.len)] {
+        let count = self.count();
+        for target in &mut self.items[..count] {
             if let Some(pair) = &mut target.pair {
                 let own = pair.decode_placing.0 & DecodePlacing::CANARY;
                 pair.decode_placing.0 = word | own;
@@ -291,8 +292,9 @@ impl Targets {
 
     /// Append a target; a list already full keeps what it has.
     pub fn push(&mut self, target: Target) {
-        if usize::from(self.len) < MAX_TARGETS {
-            self.items[usize::from(self.len)] = target;
+        let count = self.count();
+        if count < MAX_TARGETS {
+            self.items[count] = target;
             self.len += 1;
         }
     }
@@ -310,7 +312,9 @@ impl Targets {
         let mut verdict = DecodeVerdict::of(decode);
         let bit = if canary { DecodePlacing::CANARY } else { 0 };
         let placing = DecodePlacing(self.placing | bit);
-        for target in &mut self.items[..usize::from(self.len)] {
+        self.len &= Self::LEN_MASK;
+        let count = self.count();
+        for target in &mut self.items[..count] {
             *target = Target {
                 position: prefill.position,
                 id: prefill.id,
@@ -328,7 +332,8 @@ impl Targets {
         self.overlap = Overlap::NONE;
     }
 
-    /// Clears targets, overlap and selection class, retaining placement and booking.
+    /// Clears targets, overlap, local overflow side and selection class, retaining placement and
+    /// booking.
     pub fn clear(&mut self) {
         self.len = 0;
         self.placing &= Placing::MASK;
@@ -352,11 +357,11 @@ impl Targets {
     }
 
     pub fn len(&self) -> usize {
-        usize::from(self.len)
+        self.count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.count() == 0
     }
 
     pub fn first(&self) -> Option<&Target> {
@@ -364,7 +369,7 @@ impl Targets {
     }
 
     pub fn as_slice(&self) -> &[Target] {
-        &self.items[..usize::from(self.len)]
+        &self.items[..self.count()]
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, Target> {

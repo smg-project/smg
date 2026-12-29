@@ -1,9 +1,9 @@
 #[cfg(feature = "in-process")]
-use std::{num::NonZeroU32, sync::Arc};
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::{identity::basic::Worker, load::state::OverflowSideIndex};
+use smg_worker::identity::basic::Worker;
 
 #[cfg(feature = "in-process")]
 use super::pair_classes::PartnerClasses;
@@ -11,7 +11,11 @@ use super::pair_classes::PartnerClasses;
 use super::Engine;
 use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
 #[cfg(feature = "in-process")]
-use crate::engine::in_process::request::LocalWorkerRule;
+use crate::engine::{
+    in_process::request::LocalWorkerRule,
+    records::{OverflowPoolSnapshot, PoolRecords},
+    view::Constraints,
+};
 use crate::{
     engine::{
         decision::PairSide,
@@ -25,16 +29,37 @@ use crate::{
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy)]
 pub(crate) struct OverflowLookup<'a> {
-    pub(crate) index: &'a OverflowSideIndex,
-    pub(crate) slots: &'a FxHashMap<NonZeroU32, u32>,
+    pub(crate) records: &'a PoolRecords,
+    pub(crate) workers: &'a [Arc<dyn Worker>],
+    pub(crate) snapshot: &'a OverflowPoolSnapshot,
+    pub(crate) tracker_synced: bool,
+    pub(crate) has_verdicts: bool,
 }
 
 #[cfg(feature = "in-process")]
-impl OverflowLookup<'_> {
+impl<'a> OverflowLookup<'a> {
     #[inline]
-    pub(crate) fn position(self, slot: NonZeroU32, len: usize) -> Option<u32> {
-        let &pos = self.slots.get(&slot)?;
-        ((pos as usize) < len).then_some(pos)
+    pub(crate) fn is_pressured(self, cx: &Constraints<'_>) -> Option<bool> {
+        if !self.tracker_synced {
+            return None;
+        }
+        self.records.overflow_is_pressured(cx, self.has_verdicts)
+    }
+
+    #[inline]
+    pub(crate) fn targets_for(self, cx: &Constraints<'_>) -> (&'a [(u16, u32, u32)], bool) {
+        let scope = self.records.overflow_scope(cx.places);
+        self.snapshot.targets_for(scope)
+    }
+
+    #[inline]
+    pub(crate) fn live_in_flight(self, pos: u32, fallback: u32) -> u32 {
+        if let Some(load) = self.records.worker_in_flight(pos) {
+            return load;
+        }
+        self.workers
+            .get(pos as usize)
+            .map_or(fallback, |w| u32::try_from(w.load()).unwrap_or(u32::MAX))
     }
 }
 

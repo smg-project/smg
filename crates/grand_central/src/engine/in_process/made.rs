@@ -1017,6 +1017,31 @@ impl Made<'_, '_> {
         sendable
     }
 
+    pub(super) fn asks_local(&self, list: LentList<'_>, place: u32) -> bool {
+        let Some(worker) = list.workers.get(place as usize) else {
+            return false;
+        };
+        let worker = worker.as_ref();
+        if self.panicked.get().is_some() {
+            return false;
+        }
+        let check = |res: std::thread::Result<bool>| match res {
+            Ok(admitted) => admitted,
+            Err(panic) => {
+                drop(self.panicked.set(panic));
+                false
+            }
+        };
+        ready(worker)
+            && match self.request.local_overflow.and_then(|ov| ov.admits) {
+                Some(admits) => check(catch_unwind(AssertUnwindSafe(|| admits(worker)))),
+                None => self
+                    .request
+                    .admits
+                    .is_none_or(|admits| check(catch_unwind(AssertUnwindSafe(|| admits(worker))))),
+            }
+    }
+
     /// The rule's panic is caught here and kept, so the engine's catch does not count it as its own
     /// fault; the call raises it behind the pass.
     pub(super) fn asked_at_a_pick(

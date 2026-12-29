@@ -1,5 +1,7 @@
 mod held_places;
 mod kinds;
+#[cfg(feature = "in-process")]
+mod overflow;
 mod pair_drawn;
 mod places;
 mod single;
@@ -11,7 +13,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     mem,
-    num::{NonZeroU32, NonZeroU64},
+    num::NonZeroU64,
     ptr,
     rc::Rc,
     sync::{
@@ -27,11 +29,15 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     labels::spec_supports_local_overflow,
-    load::state::{load_clock_packed, LoadKey, LoadSnapshot, ScoredRow, ScoredRowTable},
+    load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
     runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
+#[cfg(feature = "in-process")]
+use self::overflow::PoolOverflowState;
+#[cfg(feature = "in-process")]
+pub(crate) use self::overflow::{OverflowPoolSnapshot, OverflowScope};
 pub use self::single::decide;
 pub(crate) use self::{
     held_places::HeldPlaces,
@@ -43,6 +49,8 @@ pub(crate) use self::{
 use self::{kinds::Kinds, places::Places};
 #[cfg(feature = "in-process")]
 use super::decision::PairSide;
+#[cfg(feature = "in-process")]
+use super::view::Constraints;
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -801,6 +809,17 @@ struct Cut {
     key: u64,
 }
 
+#[cfg(feature = "in-process")]
+impl Cut {
+    #[inline]
+    pub(super) fn contains(&self, pos: u32) -> bool {
+        let idx = pos as usize;
+        self.bits
+            .get(idx / 64)
+            .is_some_and(|&word| (word >> (idx % 64)) & 1 != 0)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
@@ -837,54 +856,12 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
 
 type Held = Guard<Option<Arc<Reported>>>;
 
-#[derive(Debug)]
-struct OverflowSlots {
-    slots: FxHashMap<NonZeroU32, u32>,
-    /// Retains fallback leases for non-`BasicWorker` objects so their slots cannot be recycled.
-    _keys: Box<[LoadKey]>,
-}
-
 #[cold]
 #[inline(never)]
-fn init_overflow(
-    workers: &[Arc<dyn Worker>],
-    states: &[Arc<WorkerRuntime>],
-    fixed: &mut [Candidate],
-) -> (Option<Box<OverflowSlots>>, DecodeMembers) {
-    let mut has_pd = false;
+fn mark_local_overflow(workers: &[Arc<dyn Worker>], fixed: &mut [Candidate]) {
     for (row, worker) in fixed.iter_mut().zip(workers) {
         row.local_overflow = spec_supports_local_overflow(&worker.metadata().spec);
-        has_pd |= matches!(row.role, Role::Prefill | Role::Decode);
     }
-    if !has_pd || workers.is_empty() {
-        return (None, DecodeMembers::default());
-    }
-    let mut map = FxHashMap::with_capacity_and_hasher(workers.len(), Default::default());
-    let mut fallback_keys = Vec::new();
-    for (at, worker) in workers.iter().enumerate() {
-        let slot = match states.get(at) {
-            Some(state) => state.load_key().slot(),
-            None => {
-                let key = LoadKey::for_url(worker.url());
-                let slot = key.slot();
-                fallback_keys.push(key);
-                slot
-            }
-        };
-        let Some(slot) = slot else {
-            return (None, DecodeMembers::default());
-        };
-        if map.insert(slot, at as u32).is_some() {
-            return (None, DecodeMembers::default());
-        }
-    }
-    (
-        Some(Box::new(OverflowSlots {
-            slots: map,
-            _keys: fallback_keys.into_boxed_slice(),
-        })),
-        DecodeMembers::from_workers(workers),
-    )
 }
 
 /// One list of worker objects as the engine reads it: records built once per membership, and the
@@ -921,7 +898,8 @@ pub struct PoolRecords {
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
-    overflow_slots: Option<Box<OverflowSlots>>,
+    #[cfg(feature = "in-process")]
+    overflow: Option<Box<PoolOverflowState>>,
 }
 
 impl PoolRecords {
@@ -1030,16 +1008,19 @@ impl PoolRecords {
             RoundRobin::set_key(&fixed, places)
         });
         let states = states.unwrap_or_default();
-        let (overflow_slots, decode_members) = if spec.pd_overflow().is_some() {
-            init_overflow(workers, &states, &mut fixed)
-        } else {
-            (None, DecodeMembers::default())
-        };
+        let pd_overflow = spec.pd_overflow();
+        if pd_overflow.is_some() {
+            mark_local_overflow(workers, &mut fixed);
+        }
+        #[cfg(feature = "in-process")]
+        let overflow = pd_overflow
+            .and_then(|ov| PoolOverflowState::new(workers, &states, &fixed, &carrying, ov));
         Self {
             states,
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
-            overflow_slots,
+            #[cfg(feature = "in-process")]
+            overflow,
             fixed,
             ids,
             demand_facts,
@@ -1062,7 +1043,7 @@ impl PoolRecords {
             conversions: AtomicU64::new(0),
             serial: serial(),
             summary: None,
-            decode_members,
+            decode_members: DecodeMembers::default(),
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
@@ -1077,11 +1058,73 @@ impl PoolRecords {
         }
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn overflow_snapshot(
+        &self,
+        loads: Option<&Arc<LoadSnapshot>>,
+        live_rows: &[Candidate],
+    ) -> Option<(Arc<OverflowPoolSnapshot>, bool)> {
+        let overflow = self.overflow.as_deref()?;
+        match loads {
+            Some(loads) => {
+                let held = self.reported.load();
+                if let Some(reported) = held.as_deref().filter(|r| r.is_of(loads)) {
+                    Some((
+                        overflow.sync(reported.serial, &reported.rows, &self.carrying),
+                        true,
+                    ))
+                } else {
+                    Some((overflow.snapshot_uncached(live_rows, &self.carrying), false))
+                }
+            }
+            None => Some((
+                overflow.sync(self.serial, &self.fixed, &self.carrying),
+                true,
+            )),
+        }
+    }
+
+    #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn overflow_slots(&self) -> Option<(DecodeMembers, &FxHashMap<NonZeroU32, u32>)> {
-        self.overflow_slots
-            .as_deref()
-            .map(|ov| (self.decode_members, &ov.slots))
+    pub(crate) fn overflow_scope(&self, places: Option<&[u32]>) -> OverflowScope {
+        let Some(places) = places else {
+            return OverflowScope::All;
+        };
+        if places.is_empty() {
+            return OverflowScope::Empty;
+        }
+        if let Some(cut) = self.carrying.iter().position(|cut| {
+            ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
+        }) {
+            return OverflowScope::Cut(cut);
+        }
+        OverflowScope::Custom
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn overflow_is_pressured(
+        &self,
+        cx: &Constraints<'_>,
+        has_verdicts: bool,
+    ) -> Option<bool> {
+        let overflow = self.overflow.as_deref()?;
+        let scope = self.overflow_scope(cx.places);
+        overflow.is_pressured(
+            scope,
+            cx,
+            &self.carrying,
+            self.summary.as_deref(),
+            has_verdicts,
+        )
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn worker_in_flight(&self, pos: u32) -> Option<u32> {
+        self.states
+            .get(pos as usize)
+            .map(|state| u32::try_from(state.load()).unwrap_or(u32::MAX))
     }
 
     pub(crate) fn set_decode_members(&mut self, members: DecodeMembers) {

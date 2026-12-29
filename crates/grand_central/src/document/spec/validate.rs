@@ -113,7 +113,7 @@ fn unit_interval(v: f32) -> bool {
 }
 
 fn check_plans(plans: &PlansSpec, catalog: &StageRegistry) -> Result<(), SpecError> {
-    if let Some(overflow) = plans.pd_pair.overflow {
+    if let Some(overflow) = plans.pd_pair.overflow.as_deref() {
         let at = At::new("plans.pd-pair.overflow");
         #[cfg(feature = "in-process")]
         if catalog.asks_controller() {
@@ -2054,7 +2054,7 @@ impl PolicySpec {
             needs.prompt_size = true;
         }
         let mut engine = Engine::built(build, bindings, self.generation, needs);
-        engine.set_pd_overflow(self.plans.pd_pair.overflow);
+        engine.set_pd_overflow(self.plans.pd_pair.overflow.as_deref().copied());
         #[cfg(feature = "in-process")]
         {
             let states = self.tenants.values().any(|tenant| tenant.states_priority());
