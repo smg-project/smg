@@ -4281,12 +4281,12 @@ mod tests {
     #[tokio::test]
     async fn run_with_aggregates_prefill_medians_warnings_and_skips_decode_below_two_uncached() {
         let mut prefill_plan: std::collections::VecDeque<(Option<(u32, u32)>, f64)> = [
-            (Some((32, 0)), 20.0),
             (Some((48, 8)), 100.0),
             (Some((64, 4)), 10.0),
+            (Some((32, 0)), 20.0),
+            (Some((184, 4)), 40.0),
             (Some((112, 0)), 60.0),
             (Some((132, 4)), 400.0),
-            (Some((184, 4)), 40.0),
         ]
         .into();
         let cfg = fixed_cfg(vec![32, 128], 3, None);
@@ -4391,6 +4391,8 @@ mod tests {
         );
 
         let mut cfg = fixed_cfg(vec![32, 128], 3, Some(vec![1, 2]));
+        cfg.answer_tokens = 5;
+        cfg.decode_tokens = 16;
         cfg.chat_template_kwargs = Some(json!({"enable_thinking": false}));
         let mut prefill_bodies = Vec::new();
         let mut decode_bodies = Vec::new();
@@ -4435,7 +4437,7 @@ mod tests {
         assert_eq!(decode_bodies.len(), 9);
         let mut prompts = std::collections::HashSet::new();
         for body in &prefill_bodies {
-            assert_eq!(body["max_tokens"], json!(DEFAULT_ANSWER_TOKENS));
+            assert_eq!(body["max_tokens"], json!(cfg.answer_tokens));
             assert_eq!(body["stream"], json!(true));
             assert_eq!(body["stream_options"]["include_usage"], json!(true));
             assert_eq!(
@@ -4445,7 +4447,7 @@ mod tests {
             assert!(prompts.insert(body["messages"][0]["content"].as_str().unwrap().to_string()));
         }
         for body in &decode_bodies {
-            assert_eq!(body["max_tokens"], json!(DEFAULT_DECODE_TOKENS));
+            assert_eq!(body["max_tokens"], json!(cfg.decode_tokens));
             assert_eq!(body["stream"], json!(true));
             assert_eq!(body["stream_options"]["include_usage"], json!(true));
             assert_eq!(
