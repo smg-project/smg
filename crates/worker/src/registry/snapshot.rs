@@ -535,10 +535,10 @@ struct NativeRealtimeIndex {
     operations_mask: u32,
     all_operations_mask: u32,
     version_mask: u64,
-    high_version_ranges: Vec<(u32, u32)>,
+    high_version_range: Option<(u32, u32)>,
     listeners: FxHashMap<Box<str>, NativeListenerMeta>,
     models_by_base_url: FxHashMap<Box<str>, Vec<Arc<str>>>,
-    is_fleet: bool,
+    model_id: Option<Box<str>>,
     // Indexed projection of wildcard-capable workers on fleet snapshots (`UNKNOWN_MODEL_ID`).
     wildcard: Option<Box<Self>>,
 }
@@ -652,10 +652,10 @@ impl Default for NativeRealtimeIndex {
             operations_mask: 0,
             all_operations_mask: u32::MAX,
             version_mask: 0,
-            high_version_ranges: Vec::new(),
+            high_version_range: None,
             listeners: FxHashMap::default(),
             models_by_base_url: FxHashMap::default(),
-            is_fleet: false,
+            model_id: None,
             wildcard: None,
         }
     }
@@ -686,7 +686,13 @@ impl NativeRealtimeIndex {
             }
         }
         if high >= 64 {
-            self.high_version_ranges.push((low.max(64), high));
+            let range = (low.max(64), high);
+            // Every admitted worker's range contains `REALTIME_PROTOCOL_VERSION`, so the union
+            // of admitted ranges above 63 is one contiguous `[min_low, max_high]` interval.
+            self.high_version_range = Some(match self.high_version_range {
+                Some((min_low, max_high)) => (min_low.min(range.0), max_high.max(range.1)),
+                None => range,
+            });
         }
         if let Some(meta) = self.listeners.get_mut(worker.base_url()) {
             meta.max_sessions = meta.max_sessions.min(caps.max_sessions);
@@ -728,9 +734,8 @@ impl NativeRealtimeIndex {
         if protocol_version < 64 {
             self.version_mask & (1u64 << protocol_version) != 0
         } else {
-            self.high_version_ranges
-                .iter()
-                .any(|&(low, high)| (low..=high).contains(&protocol_version))
+            self.high_version_range
+                .is_some_and(|(low, high)| (low..=high).contains(&protocol_version))
         }
     }
 }
@@ -960,9 +965,10 @@ impl RoutingSnapshot {
                     target.summary = PoolRoutingSummary::from_workers(&target.workers);
                 }
             };
-            index.is_fleet = model_id.is_none();
+            index.model_id = model_id.map(Box::from);
             finalize(index, native_workers, native_by_base, model_id.is_some());
             if let Some(wild) = wildcard_realtime.as_deref_mut() {
+                wild.model_id = Some(Box::from(UNKNOWN_MODEL_ID));
                 finalize(wild, wildcard_workers, wildcard_by_base, true);
                 index.wildcard = wildcard_realtime;
             }
@@ -1286,10 +1292,11 @@ impl RoutingSnapshot {
     #[must_use]
     pub fn native_realtime_view(&self, model_id: &str) -> Option<NativeRealtimeView<'_>> {
         let index = self.native_realtime.as_deref()?;
-        if model_id == UNKNOWN_MODEL_ID && index.is_fleet {
-            index.wildcard.as_deref().map(NativeRealtimeView)
-        } else {
-            Some(NativeRealtimeView(index))
+        match index.model_id.as_deref() {
+            None => (model_id == UNKNOWN_MODEL_ID)
+                .then(|| index.wildcard.as_deref().map(NativeRealtimeView))
+                .flatten(),
+            Some(key) => (key == model_id).then_some(NativeRealtimeView(index)),
         }
     }
 
@@ -1298,7 +1305,7 @@ impl RoutingSnapshot {
     pub fn model_native_realtime_view(&self) -> Option<NativeRealtimeView<'_>> {
         self.native_realtime
             .as_deref()
-            .filter(|index| !index.is_fleet)
+            .filter(|index| index.model_id.is_some())
             .map(NativeRealtimeView)
     }
 
@@ -3841,7 +3848,13 @@ mod tests {
         assert!(lsum.set_available_gate(&agg, 2, false));
         assert_eq!(agg.try_read_with_sequence().map(|g| g.available), Some(0));
 
-        // Fleet snapshot exposes an indexed wildcard-only view for UNKNOWN_MODEL_ID.
+        // Fleet snapshot exposes an indexed wildcard-only view for UNKNOWN_MODEL_ID and returns
+        // None for named models rather than leaking the unindexed fleet set.
+        assert!(fleet.native_realtime_view("model-a").is_none());
+        assert!(fleet.native_realtime_view(UNKNOWN_MODEL_ID).is_none());
+        let snap_a =
+            RoutingSnapshot::of_model("model-a", Arc::from([Arc::clone(&wild_fleet.members()[0])]));
+        assert!(snap_a.native_realtime_view("model-b").is_none());
         let fleet_wild = wild_fleet
             .native_realtime_view(UNKNOWN_MODEL_ID)
             .expect("fleet wildcard view");
@@ -3849,5 +3862,45 @@ mod tests {
         assert!(fleet_wild
             .listener_summary("grpc://wild-dp:50051")
             .is_some());
+        assert!(wild_fleet.native_realtime_view("model-w").is_none());
+
+        // High protocol version (> 63) checks union bounds in O(1).
+        let high_caps = NativeRealtimeCapabilities {
+            protocol_version: REALTIME_PROTOCOL_VERSION,
+            min_protocol_version: REALTIME_PROTOCOL_VERSION,
+            max_protocol_version: 80,
+            engine: "vllm".to_owned(),
+            model_id: "model-hi".to_owned(),
+            model_revision: String::new(),
+            operations: vec![RealtimeOperation::Transcription],
+            supported_input_formats: vec![pcm],
+            native_input_format: pcm,
+            supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+            max_sessions: 2,
+            data_parallel_size: 1,
+            available_dp_ranks: vec![0],
+            limits: RealtimeSessionLimits::default(),
+            emits_provisional_partials: false,
+            supports_language_hint: false,
+            supports_prompt_hint: false,
+            emits_pre_commit_partials: false,
+            segment_duration_ms: None,
+        }
+        .encode_label()
+        .expect("valid high caps");
+        let w_hi: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://hi:50051")
+                .connection_mode(ConnectionMode::Grpc)
+                .models(WorkerModels::Single(Box::new(ModelCard::new("model-hi"))))
+                .label(REALTIME_NATIVE_CAPABILITIES_LABEL, high_caps)
+                .build(),
+        );
+        let snap_hi = RoutingSnapshot::of_model("model-hi", Arc::from([w_hi]));
+        let view_hi = snap_hi
+            .native_realtime_view("model-hi")
+            .expect("indexed model-hi view");
+        assert!(view_hi.matches(op, 64));
+        assert!(view_hi.matches(op, 80));
+        assert!(!view_hi.matches(op, 81));
     }
 }

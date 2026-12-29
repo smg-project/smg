@@ -3160,3 +3160,68 @@ fn atomic_alias_handoff_remove_both_and_register_deferred_target_never_exposes_o
     assert!(registry.get_by_model("m").is_empty());
     assert!(registry.get_by_model("y").is_empty());
 }
+
+#[test]
+fn generation_observer_distinguishes_wildcard_model_from_fleet() {
+    #[derive(Debug, Default)]
+    struct Log(parking_lot::Mutex<Vec<(String, Option<usize>)>>);
+    impl GenerationObserver<Counted> for Log {
+        fn on_generation(&self, scope: GenerationScope<'_>, generation: Option<&Arc<Counted>>) {
+            let label = match scope {
+                GenerationScope::Model(m) => format!("model:{m}"),
+                GenerationScope::Fleet => "fleet".to_owned(),
+            };
+            self.0
+                .lock()
+                .push((label, generation.map(|g| g.members().len())));
+        }
+    }
+
+    let registry = WorkerRegistry::<Counted>::new();
+    let named_id = registry
+        .register(ready_worker("http://named:8000", "model-a"))
+        .expect("named");
+    let wild_worker: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://wild:8000")
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let wild_id = registry.register(wild_worker).expect("wildcard");
+
+    let log = Arc::new(Log::default());
+    let observer: Arc<dyn GenerationObserver<Counted>> = Arc::<Log>::clone(&log);
+    registry.register_generation_observer(&observer);
+    {
+        let events = log.0.lock();
+        assert!(events.contains(&("model:model-a".to_owned(), Some(1))));
+        assert!(events.contains(&(format!("model:{UNKNOWN_MODEL_ID}"), Some(1))));
+        assert!(events.contains(&("fleet".to_owned(), Some(2))));
+    }
+
+    log.0.lock().clear();
+    registry.remove(&wild_id).expect("remove wildcard");
+    {
+        let events = log.0.lock();
+        assert_eq!(
+            *events,
+            vec![
+                (format!("model:{UNKNOWN_MODEL_ID}"), None),
+                ("fleet".to_owned(), Some(1)),
+            ]
+        );
+    }
+    registry.remove(&named_id).expect("remove named");
+
+    // `publish_again` must never notify `Some(empty)` for a removed model entry.
+    log.0.lock().clear();
+    registry.publish_again();
+    {
+        let events = log.0.lock();
+        assert!(
+            events
+                .iter()
+                .all(|(label, count)| label == "fleet" || *count != Some(0)),
+            "publish_again must not emit Some(empty) for a model scope: {events:?}"
+        );
+    }
+}

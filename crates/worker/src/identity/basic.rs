@@ -2379,18 +2379,11 @@ impl Worker for BasicWorker {
             return card_by_name(&active.models, &active.index, model_id)
                 .is_some_and(|card| card.id == caps.model_id);
         }
-        let cards = self.metadata.spec.models.all();
-        if cards.is_empty() {
+        if self.metadata.spec.models.is_wildcard() {
             caps.model_id == model_id
         } else {
-            cards
-                .iter()
-                .find(|card| card.id == model_id)
-                .or_else(|| {
-                    cards
-                        .iter()
-                        .find(|card| card.aliases.iter().any(|a| a == model_id))
-                })
+            self.metadata
+                .find_model(model_id)
                 .is_some_and(|card| card.id == caps.model_id)
         }
     }

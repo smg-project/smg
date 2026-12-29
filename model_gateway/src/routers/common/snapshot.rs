@@ -292,6 +292,13 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
+    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        Some(Self::from_routing(Arc::new(RoutingSnapshot::of_model(
+            model_id,
+            Arc::clone(members),
+        ))))
+    }
+
     fn of_fleet(
         members: &Arc<[Arc<dyn Worker>]>,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
@@ -304,6 +311,10 @@ impl Generation for ModelWorkerSnapshot {
 
     fn again(&self) -> Self {
         Self::from_routing(Arc::clone(&self.routing))
+    }
+
+    fn again_model(&self, _model_id: &str) -> Option<Self> {
+        Some(self.again())
     }
 
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
