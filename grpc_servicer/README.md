@@ -1443,6 +1443,43 @@ first release with them), under `xgrammar` or an unresolved backend, and
 worker's structural tags without `optional`, `plus` and `star` (a
 `token` node stays as derived).
 
+#### Start settings for SGLang
+
+For a hybrid model on SGLang behind SMG, three engine start settings help keep cache hits high and avoid long pauses during generation:
+
+```bash
+python -m smg_grpc_servicer.sglang --model-path MODEL \
+    --enable-hierarchical-cache --hicache-ratio 2 \
+    --prefill-decode-interval 2 \
+    --mamba-radix-cache-strategy extra_buffer_lazy
+```
+
+- **`--enable-hierarchical-cache --hicache-ratio 2`** keeps cached prefixes and states in host memory as well as GPU memory so prefixes stay warm longer.
+  Grand Central's prefix index tracks blocks stored there too.
+  It needs host memory equal to twice each server's GPU KV-cache room (about 70 GB per server in the runs below) and adds about a minute to startup.
+  Reserve that memory on the pod.
+- **`--prefill-decode-interval 2`** runs two decode steps between prefill chunks, so long prompts do not pause running answers for seconds.
+- **`--mamba-radix-cache-strategy extra_buffer_lazy`** reserves fewer recurrent-state slots per request, raising concurrent running requests (124 instead of 99 per server in the runs below).
+  Check `max_running_requests` in SGLang's startup log for your model.
+
+Set the gateway's `--max-concurrent-requests` to about 90 % of `max_running_requests * servers / gateways`.
+The default scales with gateway CPU cores rather than GPU slots.
+Do not add per-worker load-limit queues for this bound: a held request can lose its cached prefix while waiting.
+
+To check the setup, read `max_running_requests` in SGLang's startup log, `smg_admission_queue_depth` on the gateway, and `sglang:prefill_effective_tokens_total{mode="host_hit"}` on SGLang for tokens restored from host memory.
+
+Measured on December 29, 2026 on single-GPU servers running one hybrid model (Qwen4-35B-A3B, FP8) with SGLang 1.0.1 behind the Rust servicer.
+With all three settings together:
+
+- Chats beside long documents at 4 requests a second per server (two pairs of runs): 76 to 79 % of answers finished in time without them, and 96 to 97 % with them.
+- Mixed chat, coding, and agent traffic (one run per fleet): sustained rate at 1 % missed answers or less moved from 4.3 to 5.1 requests a second per server, and the 99th-percentile mid-answer pause fell from 1.3–1.9 s to 0.24–0.27 s.
+
+When a setting does not help:
+
+- `--mamba-radix-cache-strategy extra_buffer_lazy` is for hybrid models with recurrent states and does not apply to plain transformer models.
+- Skip `--enable-hierarchical-cache --hicache-ratio 2` (or lower `--hicache-ratio`) when host memory is tight.
+- Only all three settings together were measured, on one model and SGLang 1.0.1; other models, traffic mixes, SGLang versions, or engines may behave differently.
+
 #### Preloaded LoRA adapters
 
 Both SGLang gRPC servicers support inference with adapters loaded at startup:
