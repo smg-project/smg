@@ -358,12 +358,14 @@ async fn a_failed_answer_under_a_stock_spec_bears_no_end_owed() {
         fail_always: true,
         ..Default::default()
     };
+    let calls = Arc::clone(&scheduler.started);
     let policies = Arc::new(placing("round_robin"));
     let (pipeline, components, _worker) = placed_by(policies, scheduler, NO_DEADLINE).await;
 
     let response = complete(&pipeline, &components, completion_request(false), None).await;
 
     assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the worker was asked");
     assert!(!bears_untold_end(&response));
 }
 

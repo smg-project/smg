@@ -327,12 +327,12 @@ async fn served_beside<T>(
     (response, stepped)
 }
 
-fn completion_request() -> Arc<CompletionRequest> {
+fn completion_request(max_tokens: Option<u32>) -> Arc<CompletionRequest> {
     Arc::new(
         serde_json::from_value(json!({
             "model": MODEL,
             "prompt": "hello world",
-            "max_tokens": 1,
+            "max_tokens": max_tokens,
             "stream": false,
         }))
         .expect("valid completion request"),
@@ -344,9 +344,18 @@ async fn send_completion(
     components: &Arc<SharedComponents>,
     retry: &RetryConfig,
 ) -> axum::response::Response {
+    send_completion_of(Some(1), pipeline, components, retry).await
+}
+
+async fn send_completion_of(
+    max_tokens: Option<u32>,
+    pipeline: &RequestPipeline,
+    components: &Arc<SharedComponents>,
+    retry: &RetryConfig,
+) -> axum::response::Response {
     pipeline
         .execute_completion(
-            completion_request(),
+            completion_request(max_tokens),
             None,
             MODEL.to_owned(),
             Arc::clone(components),
@@ -359,57 +368,65 @@ async fn send_completion(
 
 #[tokio::test]
 async fn grpc_sequential_pd_rejects_deregistered_and_replaced_decode_at_same_url() {
-    let prefill_stub = HeldVllmStub::held(Some(r#"{"remote_engine_id":"eng0"}"#));
-    let decode_stub = HeldVllmStub::immediate();
-    let prefill_port = serve_vllm(prefill_stub.clone()).await;
-    let decode_port = serve_vllm(decode_stub.clone()).await;
+    // With no limit stated the engine is owed nothing of the decode, and nothing is asked behind
+    // the prefill.
+    for max_tokens in [Some(1), None] {
+        let prefill_stub = HeldVllmStub::held(Some(r#"{"remote_engine_id":"eng0"}"#));
+        let decode_stub = HeldVllmStub::immediate();
+        let prefill_port = serve_vllm(prefill_stub.clone()).await;
+        let decode_port = serve_vllm(decode_stub.clone()).await;
 
-    let registry = Arc::new(WorkerRegistry::new());
-    let prefill = grpc_vllm_worker(prefill_port, WorkerType::Prefill, "v1");
-    let d1 = grpc_vllm_worker(decode_port, WorkerType::Decode, "v1");
-    registry.register(Arc::clone(&prefill));
-    registry.register(Arc::clone(&d1));
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = grpc_vllm_worker(prefill_port, WorkerType::Prefill, "v1");
+        let d1 = grpc_vllm_worker(decode_port, WorkerType::Decode, "v1");
+        registry.register(Arc::clone(&prefill));
+        registry.register(Arc::clone(&d1));
 
-    let pipeline = build_pipeline(Arc::clone(&registry));
-    let components = build_components(Arc::clone(&registry)).await;
-    let retry = retry_config(1);
+        let pipeline = build_pipeline(Arc::clone(&registry));
+        let components = build_components(Arc::clone(&registry)).await;
+        let retry = retry_config(1);
 
-    let served = send_completion(&pipeline, &components, &retry);
-    let meanwhile = async {
-        prefill_stub.reached.notified().await;
-        assert_eq!((prefill.load(), d1.load()), (1, 1));
+        let served = send_completion_of(max_tokens, &pipeline, &components, &retry);
+        let meanwhile = async {
+            prefill_stub.reached.notified().await;
+            assert_eq!((prefill.load(), d1.load()), (1, 1));
 
-        let removed = registry.remove_by_url(d1.url());
-        assert!(removed.is_some());
+            let removed = registry.remove_by_url(d1.url());
+            assert!(removed.is_some());
 
-        let d2 = grpc_vllm_worker(decode_port, WorkerType::Decode, "v2");
-        registry.register(Arc::clone(&d2));
+            let d2 = grpc_vllm_worker(decode_port, WorkerType::Decode, "v2");
+            registry.register(Arc::clone(&d2));
 
-        let req_b = send_completion(&pipeline, &components, &retry).await;
-        assert_eq!(req_b.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let req_b = send_completion_of(max_tokens, &pipeline, &components, &retry).await;
+            assert_eq!(req_b.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                extract_error_code_from_response(&req_b),
+                "no_compatible_pd_pair"
+            );
+
+            prefill_stub.release.notify_one();
+            d2
+        };
+
+        let (response, d2) = served_beside(served, meanwhile).await;
         assert_eq!(
-            extract_error_code_from_response(&req_b),
-            "no_compatible_pd_pair"
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{max_tokens:?}"
         );
-
-        prefill_stub.release.notify_one();
-        d2
-    };
-
-    let (response, d2) = served_beside(served, meanwhile).await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        extract_error_code_from_response(&response),
-        "decode_worker_failed_to_start"
-    );
-    assert_eq!(
-        error_reason_for_response(&response),
-        metrics_labels::REASON_NO_AVAILABLE_WORKERS
-    );
-    assert_eq!(decode_stub.hits.load(Ordering::SeqCst), 0);
-    assert_eq!((prefill.load(), d1.load(), d2.load()), (0, 0, 0));
-    assert_eq!(prefill.circuit_breaker_state(), CircuitState::Closed);
-    assert_eq!(d2.circuit_breaker_state(), CircuitState::Closed);
+        assert_eq!(
+            extract_error_code_from_response(&response),
+            "decode_worker_failed_to_start"
+        );
+        assert_eq!(
+            error_reason_for_response(&response),
+            metrics_labels::REASON_NO_AVAILABLE_WORKERS
+        );
+        assert_eq!(decode_stub.hits.load(Ordering::SeqCst), 0);
+        assert_eq!((prefill.load(), d1.load(), d2.load()), (0, 0, 0));
+        assert_eq!(prefill.circuit_breaker_state(), CircuitState::Closed);
+        assert_eq!(d2.circuit_breaker_state(), CircuitState::Closed);
+    }
 }
 
 #[tokio::test]

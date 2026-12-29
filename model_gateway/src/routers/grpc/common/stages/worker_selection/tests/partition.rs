@@ -333,7 +333,7 @@ async fn a_pd_pair_needs_a_prefill_with_the_encoder_and_the_fields() {
             &[(CACHE_PARTITION_FIELDS_LABEL, "cache_salt")],
         ),
     ]);
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage(&registry, WorkerSelectionMode::PrefillDecode);
     let pick =
         |demand| stage.select_pd_pair(model_id, PlacementInputs::default(), None, None, demand);
     assert!(pick(PairDemands::new(true, false)).is_ok());
@@ -749,8 +749,7 @@ fn an_epd_pair_gap_is_judged_with_no_encoder_registered() {
     ));
 }
 
-#[test]
-fn under_grand_central_an_epd_request_goes_only_to_a_pair_that_applies_it() {
+fn an_epd_request_goes_only_to_a_pair_that_applies_it(engine: bool) {
     let fleet = |listed: bool| {
         registry_of(&[
             ec_worker(9731, WorkerType::Encode, "ECCPUConnector", None, true),
@@ -781,50 +780,55 @@ fn under_grand_central_an_epd_request_goes_only_to_a_pair_that_applies_it() {
         image_fanout: false,
         partition: salt(),
     };
-    for engine in [false, true] {
-        let stage = |registry| {
-            WorkerSelectionStage::new(
-                registry,
-                Arc::new(epd_policies(None, engine, false)),
-                WorkerSelectionMode::EncodePrefillDecode,
-                None,
-            )
-        };
-        let pick = |stage: &WorkerSelectionStage| {
-            stage.select_encode_prefill_decode_workers(
-                "test-model",
-                PlacementInputs::default(),
-                &[vec![1]],
-                demand,
-                None,
-            )
-        };
-        let listed = stage(fleet(true));
-        for call in 0..6 {
-            let (encoders, prefill, decode, _) = pick(&listed)
-                .unwrap_or_else(|_| panic!("a pair applies the salt, engine {engine}"));
-            assert_eq!(encoders.len(), 1, "engine {engine}, call {call}");
-            assert_eq!(
-                (prefill.url(), decode.url()),
-                ("grpc://127.0.0.1:9732", "grpc://127.0.0.1:9734"),
-                "engine {engine}, call {call}"
-            );
-        }
-        let unlisted = stage(fleet(false));
-        assert!(
-            matches!(
-                pick(&unlisted),
-                Err(EpdSelectionFailure::CachePartitionUnsupported(_))
-            ),
-            "engine {engine}"
+    let stage = |registry| {
+        WorkerSelectionStage::new(
+            registry,
+            Arc::new(epd_policies(None, engine, false)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        )
+    };
+    let pick = |stage: &WorkerSelectionStage| {
+        stage.select_encode_prefill_decode_workers(
+            "test-model",
+            PlacementInputs::default(),
+            &[vec![1]],
+            demand,
+            None,
+        )
+    };
+    let listed = stage(fleet(true));
+    for call in 0..6 {
+        let (encoders, prefill, decode, _) =
+            pick(&listed).unwrap_or_else(|_| panic!("a pair applies the salt"));
+        assert_eq!(encoders.len(), 1, "call {call}");
+        assert_eq!(
+            (prefill.url(), decode.url()),
+            ("grpc://127.0.0.1:9732", "grpc://127.0.0.1:9734"),
+            "call {call}"
         );
     }
+    let unlisted = stage(fleet(false));
+    assert!(matches!(
+        pick(&unlisted),
+        Err(EpdSelectionFailure::CachePartitionUnsupported(_))
+    ));
+}
+
+#[test]
+fn under_grand_central_an_epd_request_goes_only_to_a_pair_that_applies_it() {
+    an_epd_request_goes_only_to_a_pair_that_applies_it(true);
+}
+
+#[test]
+fn classic_an_epd_request_goes_only_to_a_pair_that_applies_it() {
+    an_epd_request_goes_only_to_a_pair_that_applies_it(false);
 }
 
 async fn salted_refs_pairs(
     registry: &Arc<WorkerRegistry>,
 ) -> Result<Vec<(String, String)>, Response> {
-    let stage = round_robin_pd_stage(Arc::clone(registry));
+    let stage = stage(registry, WorkerSelectionMode::PrefillDecode);
     let mut seen = Vec::new();
     for _ in 0..6 {
         let body = serde_json::json!({
