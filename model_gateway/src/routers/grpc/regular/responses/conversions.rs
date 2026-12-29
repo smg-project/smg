@@ -276,7 +276,7 @@ fn chat_request_over(
         Some(effort) => Some(effort.to_string()),
         None => match req.reasoning.as_ref().and_then(|r| r.effort) {
             Some(effort) => {
-                profile
+                let level = profile
                     .provider
                     .validate_responses_reasoning_effort(&req.model, None, effort.as_str())
                     .map_err(|err| {
@@ -285,12 +285,7 @@ fn chat_request_over(
                                 .map_or_else(|| err.code.into_owned(), Cow::into_owned),
                         )
                     })?;
-                Some(
-                    profile
-                        .provider
-                        .responses_reasoning_effort(&req.model, None, effort.as_str())
-                        .to_string(),
-                )
+                Some(level.to_string())
             }
             None => None,
         },

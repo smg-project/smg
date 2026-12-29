@@ -763,10 +763,9 @@ impl GrpcRouter {
         .map_err(|e| match e {
             message_utils::CountError::Render(e) => {
                 if e.is_template_failure() {
-                    tracing::error!(model = %model_id, error = %e, "the chat template failed to render");
-                } else {
-                    debug!(model = %model_id, error = %e, "the request does not render");
+                    tracing::error!(model = %model_id, "the chat template failed to render");
                 }
+                debug!(model = %model_id, error = %e, "Prompt error text");
                 e.answer()
             }
             message_utils::CountError::Encode(e) => {
@@ -1205,8 +1204,8 @@ fn canonicalize_responses_request<'a>(
     let resolved = ProviderProfile::resolve(model_id, canonical_model.as_deref());
     let provider = resolved.provider;
     let (prompt_effort, effort_refusal) = match body.reasoning.as_ref().and_then(|r| r.effort) {
-        Some(effort) => match resolved.validate_responses_effort(effort.as_str()) {
-            Ok(()) => (Some(resolved.responses_effort(effort.as_str())), None),
+        Some(effort) => match resolved.responses_effort(effort.as_str()) {
+            Ok(level) => (Some(level), None),
             Err(err) => (
                 None,
                 Some(openai_protocol::validated::validation_error_response(&err)),

@@ -203,6 +203,106 @@ fn processors() -> usize {
     std::thread::available_parallelism().map_or(usize::MAX, usize::from)
 }
 
+/// Appends the ids of a prompt's serial segments straight to the caller's buffer, lazily borrowing
+/// this thread's [`PieceCache`] at the first serial piece and reusing `mapped`. A pool-sized piece
+/// (which encodes into a temporary buffer and copies) or a declined piece releases the borrow.
+pub(crate) struct PieceSession<'a> {
+    encoder: &'a NativeEncoder,
+    total_bytes: usize,
+    cache: Option<RefMut<'a, PieceCache>>,
+    mapped: String,
+    inside: Option<Inside<'a>>,
+    warmed: bool,
+}
+
+impl PieceSession<'_> {
+    /// Appends the ids of `text` to `ids`. On `Err`, `ids` is truncated back to its length on
+    /// entry and the cache borrow and contention guard are released for the caller's fallback.
+    /// After a non-empty serial call the session retains this thread's piece cache until a pool
+    /// handoff, `Err`, or drop; while held, another encode on the same encoder on this thread
+    /// panics in `borrow_mut`.
+    pub(crate) fn encode_into(
+        &mut self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        added: bool,
+        at_start: bool,
+        ids: &mut Vec<u32>,
+    ) -> Result<(), Fallback> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if NativeEncoder::worth_the_pool(text) {
+            self.cache = None;
+            self.inside = None;
+            let tmp = self
+                .encoder
+                .encode_units(model, text, true, added, false, at_start)?;
+            ids.extend_from_slice(&tmp);
+            return Ok(());
+        }
+        let cache = self.cache.get_or_insert_with(|| {
+            let first = !std::mem::replace(&mut self.warmed, true);
+            let mut cache = if first {
+                self.encoder.piece_cache_for_text(self.total_bytes)
+            } else {
+                self.encoder.piece_cache_for_call()
+            };
+            if self.total_bytes >= READ_BACK_MIN_BYTES {
+                let others = self.encoder.inside.fetch_add(1, Ordering::Relaxed);
+                self.inside = Some(Inside(&self.encoder.inside));
+                if first {
+                    if others >= self.encoder.processors {
+                        if cache.reads_back(Instant::now(), self.total_bytes) {
+                            cache.packed.read_through();
+                        }
+                    } else {
+                        cache.last_long = None;
+                    }
+                }
+            }
+            cache
+        });
+        let words = text.len() >= WORD_SCAN_MIN_BYTES;
+        let saved = ids.len();
+        let res = if !added && self.encoder.normalizer == Normalizer::None {
+            self.encoder.encode_serial(
+                model,
+                &[Segment::Text(text)],
+                words,
+                at_start,
+                &mut self.mapped,
+                ids,
+                cache,
+            )
+        } else {
+            let gaps = (self.encoder.normalizer != Normalizer::None && !self.encoder.in_form(text))
+                .then(|| self.encoder.normalized_gaps(text, added));
+            let units = match &gaps {
+                Some(gaps) => self.encoder.units_of(gaps, false, added),
+                None => self.encoder.units(text, false, added),
+            };
+            self.encoder.encode_serial(
+                model,
+                units.as_slice(),
+                words,
+                at_start,
+                &mut self.mapped,
+                ids,
+                cache,
+            )
+        };
+        if let Err(fb) = res {
+            cache.waiting.clear();
+            ids.truncate(saved);
+            self.cache = None;
+            self.inside = None;
+            return Err(fb);
+        }
+        Ok(())
+    }
+}
+
 struct Inside<'a>(&'a AtomicUsize);
 
 impl Drop for Inside<'_> {
@@ -322,6 +422,7 @@ struct Walks {
     chain_block_words: usize,
     chain_block_non_words: usize,
     chain_as_words: usize,
+    chain_as_ascii: usize,
     chain_as_non_words: usize,
     folded_compares: [usize; Walks::COUNT],
 }
@@ -354,6 +455,7 @@ impl Walks {
         chain_block_words: 0,
         chain_block_non_words: 0,
         chain_as_words: 0,
+        chain_as_ascii: 0,
         chain_as_non_words: 0,
         folded_compares: [0; Self::COUNT],
     };
@@ -409,10 +511,13 @@ impl Walks {
         });
     }
 
-    fn count_chain_as(words: bool) {
+    fn count_chain_as(words: bool, ascii: bool) {
         Self::update(|walks| {
             if words {
                 walks.chain_as_words += 1;
+                if ascii {
+                    walks.chain_as_ascii += 1;
+                }
             } else {
                 walks.chain_as_non_words += 1;
             }
@@ -3176,6 +3281,17 @@ impl NativeEncoder {
         )
     }
 
+    pub(crate) fn open_piece_session(&self, total_bytes: usize) -> PieceSession<'_> {
+        PieceSession {
+            encoder: self,
+            total_bytes,
+            cache: None,
+            mapped: String::new(),
+            inside: None,
+            warmed: false,
+        }
+    }
+
     pub(crate) fn encode_with(
         &self,
         model: Option<&ModelWrapper>,
@@ -3318,24 +3434,35 @@ impl NativeEncoder {
             Some(_) => cache.last_long = None,
             None => {}
         }
-        self.encode_serial(model, units, words, at_start, &mut ids, &mut cache)?;
+        let mut mapped = String::new();
+        self.encode_serial(
+            model,
+            units,
+            words,
+            at_start,
+            &mut mapped,
+            &mut ids,
+            &mut cache,
+        )?;
         ids.extend_from_slice(after);
         Ok(ids)
     }
 
+    #[inline(always)]
+    #[expect(clippy::too_many_arguments)]
     fn encode_serial(
         &self,
         model: Option<&ModelWrapper>,
         units: &[Segment<'_>],
         words: bool,
         at_start: bool,
+        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
-        let mut mapped = String::new();
         for (index, unit) in units.iter().enumerate() {
             let marker = self.marker_before(units, index, at_start);
-            self.encode_unit(model, unit, marker, words, &mut mapped, ids, cache)?;
+            self.encode_unit(model, unit, marker, words, mapped, ids, cache)?;
         }
         self.answer_rest(ids, cache);
         Ok(())
@@ -3348,11 +3475,20 @@ impl NativeEncoder {
             "Caf\u{e9} na\u{ef}ve \u{4f60}\u{597d} \u{2014} the user's question: what is 2 + 2?\n",
         ];
         let mut cache = PieceCache::with_share(self.piece_cache_share());
+        let mut mapped = String::new();
         for text in TEXTS {
             let units = self.units(text, false, true);
             let mut ids = Vec::with_capacity(text.len() / 3 + 8);
             if self
-                .encode_serial(model, units.as_slice(), false, true, &mut ids, &mut cache)
+                .encode_serial(
+                    model,
+                    units.as_slice(),
+                    false,
+                    true,
+                    &mut mapped,
+                    &mut ids,
+                    &mut cache,
+                )
                 .is_err()
             {
                 break;
@@ -3385,6 +3521,11 @@ impl NativeEncoder {
             let starts_text = index == 0 || matches!(units[index - 1], Segment::Added(_));
             chars.prepends(starts_text, index == 0 && at_start)
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unit_count_for_test(&self, text: &str, chunked: bool, added: bool) -> usize {
+        self.units(text, chunked, added).as_slice().len()
     }
 
     fn units<'t>(&self, text: &'t str, chunked: bool, added: bool) -> Units<'t> {
@@ -3768,6 +3909,7 @@ impl NativeEncoder {
                     chain.pieces_other(
                         text,
                         words,
+                        cache.unit_ascii,
                         #[inline(always)]
                         move |start, end| {
                             if let Err(declined) = self.tokenize_piece_in_place_split(
@@ -5134,3 +5276,5 @@ impl NativeEncoder {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::byte_level_tokenizer_without_0x7f;

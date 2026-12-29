@@ -189,6 +189,36 @@ pub(crate) fn is_request_media_fault(error: &anyhow::Error) -> bool {
             && media_verdict(error).is_some_and(|media| media.fault() == MediaFault::Client))
 }
 
+/// What a log may show of the failure above DEBUG. A media error's text may name the media's URL or
+/// quote a decoder's panic, so its kind alone shows, and no panic's message does.
+pub(crate) fn loggable_failure(error: &anyhow::Error) -> Option<String> {
+    let Some(media) = media_verdict(error) else {
+        let panicked = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<tokio::task::JoinError>()
+                .is_some_and(tokio::task::JoinError::is_panic)
+        });
+        return Some(if panicked {
+            "a task panicked".to_string()
+        } else {
+            format!("{error:#}")
+        });
+    };
+    match media {
+        MediaConnectorError::Blocking(_) => Some("the media decode task failed".to_string()),
+        MediaConnectorError::DecodeIo(io) => {
+            Some(format!("I/O error while decoding media: {:?}", io.kind()))
+        }
+        MediaConnectorError::DecoderUnavailable(io) => {
+            Some(format!("media decoder unavailable: {:?}", io.kind()))
+        }
+        MediaConnectorError::InputBudgetExhausted(_) => {
+            Some("the input budget is exhausted".to_string())
+        }
+        _ => None,
+    }
+}
+
 /// Left retryable: nothing of the model is kept from the failed attempt, so the next request
 /// resolves the checkpoint again.
 pub(crate) fn config_unavailable_response(error: &anyhow::Error) -> Option<Response> {
