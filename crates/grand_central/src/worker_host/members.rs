@@ -737,10 +737,9 @@ impl Members {
             }
             let mut facts = stated.facts;
             if facts.demands.support.native_realtime
-                && self
-                    .model
-                    .as_deref()
-                    .is_some_and(|model| !member.supports_native_realtime_model(model))
+                && self.model.as_deref().is_some_and(|model| {
+                    !worker_supports_native_realtime_model(member.as_ref(), model)
+                })
             {
                 facts.demands.support.native_realtime = false;
             }
@@ -754,6 +753,35 @@ impl Members {
             reach,
             decode_members,
         }
+    }
+}
+
+#[cfg(feature = "in-process")]
+fn worker_supports_native_realtime_model(worker: &dyn Worker, model_id: &str) -> bool {
+    let Some(caps) = worker.native_realtime_capabilities() else {
+        return false;
+    };
+    if model_id == UNKNOWN_MODEL_ID {
+        return true;
+    }
+    let mut has_cards = false;
+    let mut exact = None;
+    let mut first_alias = None;
+    worker.any_model(&mut |card| {
+        has_cards = true;
+        if card.id == model_id {
+            exact = Some(card.id == caps.model_id);
+            return true;
+        }
+        if first_alias.is_none() && card.aliases.iter().any(|a| a == model_id) {
+            first_alias = Some(card.id == caps.model_id);
+        }
+        false
+    });
+    if has_cards {
+        exact.or(first_alias).unwrap_or(false)
+    } else {
+        caps.model_id == model_id
     }
 }
 
