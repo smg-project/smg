@@ -222,6 +222,7 @@ pub(crate) fn upstream_request_id(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// A name or an ID that a model or provider wrote, cut to a length a log line can hold.
+#[cfg(any(feature = "anthropic", feature = "openai"))]
 pub(crate) fn shown(text: &str) -> &str {
     &text[..text.floor_char_boundary(SHOWN_BYTES)]
 }

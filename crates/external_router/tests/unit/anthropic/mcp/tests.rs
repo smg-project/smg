@@ -667,5 +667,11 @@ async fn a_failed_tool_call_is_logged_without_the_servers_text_or_name() {
     assert!(text_of(response).await.contains("my private argument"));
     assert!(logs_contain("MCP tool execution failed"));
     logs_assert(only_debug_quotes("my private argument"));
-    logs_assert(only_debug_quotes("my-private-key"));
+    logs_assert(|lines| {
+        let mut quoting = lines.iter().filter(|line| line.contains("my-private-key"));
+        match quoting.find(|line| !line.contains(" DEBUG ")) {
+            Some(line) => Err(format!("a line above DEBUG holds the credential: {line}")),
+            None => Ok(()),
+        }
+    });
 }

@@ -350,6 +350,7 @@ fn an_unreadable_stored_item_is_logged_without_its_content() {
         "WARN",
         &["Failed to deserialize item", "msg_1xxx"],
     ));
+    logs_assert(only_debug_quotes("the end"));
     logs_assert(only_debug_quotes("my private prompt"));
 }
 
