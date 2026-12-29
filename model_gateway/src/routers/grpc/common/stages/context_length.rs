@@ -104,6 +104,15 @@ impl ContextRequirements {
                 .is_none_or(|(window, holds_the_budget)| self.holds(window, holds_the_budget))
     }
 
+    /// One read of a worker's window, `u32::MAX` if it states none, and whether it holds its part.
+    pub(super) fn read(self, worker: &dyn Worker, model_id: &str) -> (u32, bool) {
+        let window = worker.context_length(model_id);
+        let binds = matches!(worker.connection_mode(), ConnectionMode::Grpc);
+        let budget = !matches!(worker.worker_type(), WorkerType::Prefill);
+        let holds = !binds || window.is_none_or(|window| self.holds(window, budget));
+        (window.unwrap_or(u32::MAX), holds)
+    }
+
     /// Unlike `admits`, this requires a known window even for an empty demand.
     pub(crate) fn known_to_admit(self, worker: &dyn Worker, model_id: &str) -> bool {
         bound_window(worker, model_id)

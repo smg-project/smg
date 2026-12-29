@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     future::Future,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -13,6 +14,7 @@ use axum::{
 };
 use futures::{future::Either, FutureExt};
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use smg_grand_central::{
     engine::{Demands, EncodeItems, Identity, InProcess, MediaCounts, References, UnmetDemand},
     store,
@@ -30,7 +32,7 @@ use tracing::{debug, error, warn};
 
 use super::{
     cache_partition::{self, CachePartitionDemand},
-    context_length::{context_window_refused, output_budget, pair_context_length},
+    context_length::{context_window_refused, output_budget},
     helpers,
     pd_protocol::{EncodeHandoff, PdProtocol},
     ContextRequirements,
@@ -2156,13 +2158,18 @@ impl PairDemands {
         wire: Option<WireConstraint>,
         caller: Option<CandidateFilter<'_>>,
     ) -> DecodeVision {
+        // The prompt check rests on these too: an engine id can come between the two.
+        let returned = RefCell::new(FxHashMap::default());
+        let returns_identity = |prefill: &dyn Worker| {
+            let live = || multimodal::prefill_returns_media_identity(prefill);
+            let place = std::ptr::from_ref(prefill).cast::<()>();
+            *returned.borrow_mut().entry(place).or_insert_with(live)
+        };
         let fallback_side = |worker: &dyn Worker| {
             self.takes_refs(worker)
                 && self.partition.met_by(worker)
                 && match worker.worker_type() {
-                    WorkerType::Prefill => {
-                        vision_capable(worker) && multimodal::prefill_returns_media_identity(worker)
-                    }
+                    WorkerType::Prefill => vision_capable(worker) && returns_identity(worker),
                     _ => {
                         multimodal::decode_takes_media_identity(worker) && !is_moriio_worker(worker)
                     }
@@ -2190,6 +2197,7 @@ impl PairDemands {
         DecodeVision {
             required: self.decode && pair_admitted_by(pairs, wire, &preferred),
             fallback_paired,
+            returned: returned.into_inner(),
         }
     }
 }
@@ -2197,6 +2205,8 @@ impl PairDemands {
 struct DecodeVision {
     required: bool,
     fallback_paired: bool,
+    /// What each prefill that was asked said of the media's identity, by its address.
+    returned: FxHashMap<*const (), bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2228,70 +2238,72 @@ fn unheld_by(
     context.enforce(limit, model_id).err()
 }
 
-/// `returns_identity` is `None` for a prefill that does not take the media. A walk reads it once for
-/// each prefill: recovery can supply the engine id behind it meanwhile.
+/// What the prompt check keeps of a group.
+#[derive(Clone, Copy, Default)]
+struct GroupRead {
+    /// Of those that take the media, then of the others: the widest window, and whether one fits.
+    decodes: [Option<(u32, bool)>; 2],
+    /// No other prefill of the group changes the answer or a limit that it names.
+    settled: bool,
+}
+
+/// `sends` is whether a prefill returns the media's identity, `takes` whether a decode takes that
+/// instead of the media. Both are `None` for a worker that cannot serve the request.
 fn pair_unheld_by(
     pairs: &PdPairIndex,
     wire: Option<WireConstraint>,
     context: ContextRequirements,
     model_id: &str,
-    returns_identity: &dyn Fn(&dyn Worker) -> Option<bool>,
-    takes_media: &dyn Fn(bool, &dyn Worker) -> bool,
+    sends: &dyn Fn(&dyn Worker) -> Option<bool>,
+    takes: &dyn Fn(&dyn Worker) -> Option<bool>,
 ) -> Result<(), Response> {
     if context.binds_nobody() {
         return Ok(());
     }
-    let admits = |worker: &dyn Worker| {
-        WireConstraint::admits(wire, worker) && context.admits(worker, model_id)
-    };
-    let sends = |prefill: &dyn Worker| returns_identity(prefill).filter(|_| admits(prefill));
-    if some_pair(pairs, &sends, &|identity, d| {
-        admits(d) && takes_media(identity, d)
-    }) {
-        return Ok(());
-    }
-    // The limits of a refusal: the widest prefill of a group gives those of all that return the
-    // identity as it does.
-    let group = |at: &usize| pairs.group_of[*at];
-    let groups = pairs.by_group.chunk_by(|a, b| group(a) == group(b));
-    let widest = groups.flat_map(|prefills| {
-        let mut widest = [None; 2];
-        for at in prefills {
-            let prefill = pairs.prefill[*at].as_ref();
-            if let Some(identity) = returns_identity(prefill) {
-                let window = prefill.context_length(model_id).unwrap_or(u32::MAX);
-                let widest = &mut widest[usize::from(identity)];
-                *widest = (*widest).max(Some((window, *at, identity)));
-            }
-        }
-        widest.into_iter().flatten()
-    });
     let mut largest = None;
     let mut widest_decode = None;
-    for (_, at, identity) in widest {
-        let (prefill, partners) = (&pairs.prefill[at], &pairs.partners[at]);
-        if !WireConstraint::admits(wire, prefill.as_ref()) {
+    let mut groups: Vec<GroupRead> = Vec::new();
+    for (at, prefill) in pairs.prefill.iter().enumerate() {
+        let mut group = groups.get(pairs.group_of[at]).copied().unwrap_or_default();
+        if group.settled || !WireConstraint::admits(wire, prefill.as_ref()) {
             continue;
         }
+        let Some(identity) = sends(prefill.as_ref()) else {
+            continue;
+        };
+        let (window, holds) = context.read(prefill.as_ref(), model_id);
         let runtime = prefill.metadata().spec.runtime_type;
-        for decode in partners.iter().filter(|decode| {
-            WireConstraint::admits(wire, decode.as_ref())
-                && decode.metadata().spec.runtime_type == runtime
-                && takes_media(identity, decode.as_ref())
-        }) {
-            if context.admits(prefill.as_ref(), model_id)
-                && context.admits(decode.as_ref(), model_id)
-            {
+        // A group's decodes are read once: what is kept of them stands for them from then on.
+        let kept = group.decodes.into_iter().zip([false, true]);
+        let kept = kept.filter_map(|(read, instead)| Some((instead, read?)));
+        let unread = (group.decodes == [None; 2]).then_some(pairs.partners[at].iter());
+        let unread = unread.into_iter().flatten().map(AsRef::as_ref);
+        let unread = unread.filter_map(|decode| {
+            let paired = WireConstraint::admits(wire, decode)
+                && decode.metadata().spec.runtime_type == runtime;
+            let instead = takes(decode).filter(|_| paired)?;
+            Some((instead, context.read(decode, model_id)))
+        });
+        for (instead, (decode, fits)) in kept.chain(unread) {
+            let known = group.decodes[usize::from(instead)].get_or_insert((decode, fits));
+            *known = (known.0.max(decode), known.1 || fits);
+            if instead && !identity {
+                continue;
+            }
+            if holds && fits {
                 return Ok(());
             }
-            let limit = pair_context_length(prefill.as_ref(), decode.as_ref(), model_id);
-            largest = largest.max(limit);
+            let limit = window.min(decode);
+            largest = largest.max(Some(limit));
             // The budget is judged among the pairs that hold the input: two maxima from different
             // pairs would pass a request no single pair holds.
-            if limit.is_none_or(|limit| context.input_fits(limit)) {
-                widest_decode = widest_decode.max(decode.context_length(model_id));
+            if context.input_fits(limit) {
+                widest_decode = widest_decode.max(Some(decode));
             }
         }
+        group.settled = group.decodes == [None; 2] || identity && context.input_fits(window);
+        groups.resize(pairs.group_of.len(), GroupRead::default());
+        groups[pairs.group_of[at]] = group;
     }
     context.enforce_for_pair(largest, widest_decode, model_id)
 }
@@ -2304,41 +2316,29 @@ fn pair_admitted_by(
 ) -> bool {
     #[cfg(test)]
     encode_callers::PAIR_CHECKS.set(encode_callers::PAIR_CHECKS.get() + 1);
-    let admitted = |worker: &dyn Worker| WireConstraint::admits(wire, worker) && accepts(worker);
-    some_pair(pairs, &|p| admitted(p).then_some(true), &|_, d| admitted(d))
-}
-
-/// Whether some prefill that `sends` has a decode that `takes`. In pool order, so a pair near the
-/// front is found before the rest is read. A decode takes no less from a prefill that returns the
-/// identity, so one asked for such a prefill is asked for no other of its group. That is kept for
-/// the first 128 groups.
-fn some_pair(
-    pairs: &PdPairIndex,
-    sends: &dyn Fn(&dyn Worker) -> Option<bool>,
-    takes: &dyn Fn(bool, &dyn Worker) -> bool,
-) -> bool {
-    let mut asked = [0u128; 2];
+    let admitted = |worker: &Arc<dyn Worker>| {
+        WireConstraint::admits(wire, worker.as_ref()) && accepts(worker.as_ref())
+    };
+    // The groups whose decodes were asked: none, or a flag for each.
+    let mut asked = Vec::new();
     pairs
         .prefill
         .iter()
         .zip(&pairs.partners)
         .zip(&pairs.group_of)
-        .any(|((prefill, partners), group)| {
-            let group = 1u128.checked_shl(*group).unwrap_or(0);
-            let asked_for = |identity: bool| asked[usize::from(identity)] & group != 0;
-            let identity = if asked_for(true) {
-                None
-            } else {
-                sends(prefill.as_ref())
-            };
-            let Some(identity) = identity.filter(|identity| !asked_for(*identity)) else {
+        .any(|((prefill, partners), &group)| {
+            if asked.get(group) == Some(&true) || !admitted(prefill) {
                 return false;
-            };
-            asked[usize::from(identity)] |= group;
+            }
             let runtime = prefill.metadata().spec.runtime_type;
-            partners
+            let paired = partners
                 .iter()
-                .any(|d| takes(identity, d.as_ref()) && d.metadata().spec.runtime_type == runtime)
+                .any(|decode| admitted(decode) && decode.metadata().spec.runtime_type == runtime);
+            if !paired {
+                asked.resize(pairs.group_of.len(), false);
+                asked[group] = true;
+            }
+            paired
         })
 }
 
@@ -3447,6 +3447,7 @@ impl WorkerSelectionStage {
         let DecodeVision {
             required: require_decode_vision,
             fallback_paired,
+            returned,
         } = demand.decode_vision(model_id, pairs, wire, caller);
         let returns_identity = |worker: &dyn Worker| {
             !matches!(worker.worker_type(), WorkerType::Prefill)
@@ -3480,14 +3481,13 @@ impl WorkerSelectionStage {
                 && (fallback_paired || !require_decode_vision || demand.vision_met_by(worker))
         };
         let sends = |prefill: &dyn Worker| {
-            side_takes_media(prefill).then(|| !fallback_paired || returns_identity(prefill))
+            let read = returned.get(&std::ptr::from_ref(prefill).cast()).copied();
+            let returned = || read.unwrap_or_else(|| returns_identity(prefill));
+            side_takes_media(prefill).then(|| !fallback_paired || returned())
         };
-        // Whatever a decode takes from a prefill, it takes from one that returns the identity too.
-        let takes_media = |identity: bool, decode: &dyn Worker| {
-            side_takes_media(decode)
-                && (!fallback_paired
-                    || (!is_moriio_worker(decode)
-                        && (!multimodal::decode_takes_media_identity(decode) || identity)))
+        let takes = |decode: &dyn Worker| {
+            let taken = side_takes_media(decode) && !(fallback_paired && is_moriio_worker(decode));
+            taken.then(|| fallback_paired && multimodal::decode_takes_media_identity(decode))
         };
         let fits = |worker: &dyn Worker| {
             candidate_filter.is_none_or(|accepts| accepts(worker))
@@ -3496,7 +3496,7 @@ impl WorkerSelectionStage {
         // A request no pair holds is refused here, by membership. A demand
         // that binds nobody fits every pair there is.
         let binds = !demand.context.binds_nobody();
-        pair_unheld_by(pairs, wire, demand.context, model_id, &sends, &takes_media)
+        pair_unheld_by(pairs, wire, demand.context, model_id, &sends, &takes)
             .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
         // The context demand adds its filter only while a window can refuse
         // it: otherwise the candidates reach the placement as they were.

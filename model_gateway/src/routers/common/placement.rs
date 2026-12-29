@@ -20,7 +20,6 @@ use axum::{
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use rand::RngExt;
-use rustc_hash::FxHashMap;
 pub(crate) use smg_external_router::error::{
     HOLD_FULL_CODE, HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
 };
@@ -4352,13 +4351,12 @@ fn pair_pass(
     let partner_open = |d: &Arc<dyn Worker>, runtime: Option<RuntimeType>| {
         eligible(d, lift_decode) && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
     };
-    // The prefills of a group share their decodes: they are asked once for each runtime.
-    let mut asked = FxHashMap::default();
+    // A group shares its decodes and its runtime: they are asked once with it, and once without.
+    let mut asked = vec![[None; 2]; pairs.group_of.len()];
     let mut can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
-        let partners = &pairs.partners[i];
-        let walk = || partners.iter().any(|d| partner_open(d, runtime));
-        let group = (pairs.group_of[i], runtime);
-        *asked.entry(group).or_insert_with(walk)
+        let walk = || pairs.partners[i].iter().any(|d| partner_open(d, runtime));
+        let asked = &mut asked[pairs.group_of[i]][usize::from(runtime.is_some())];
+        *asked.get_or_insert_with(walk)
     };
     if !pairs.prefill.iter().any(&prefill_eligible) {
         let admitted = admitted_pool(&pairs.prefill, wire, inputs);
