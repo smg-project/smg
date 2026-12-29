@@ -2,7 +2,7 @@
 //! only an explicit released response permits the control owner to return execution permits.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -712,9 +712,10 @@ impl PreDecodeCache {
     fn begin_or_wait(
         &mut self,
         source_keys: &[Option<[u8; 32]>],
-        waited_keys: &[[u8; 32]],
+        waited_keys: &HashSet<[u8; 32]>,
     ) -> InflightOutcome {
         let mut waiters: Vec<InflightEntry> = Vec::new();
+        let mut seen_flights: HashSet<u64> = HashSet::new();
         let mut awaited_keys: Vec<[u8; 32]> = Vec::new();
         let mut uncached: Vec<[u8; 32]> = Vec::new();
         for key in source_keys.iter().flatten().copied() {
@@ -722,12 +723,10 @@ impl PreDecodeCache {
                 continue;
             }
             if let Some(entry) = self.inflight.get(&key) {
-                if !waiters.iter().any(|w| w.flight_id == entry.flight_id) {
+                if seen_flights.insert(entry.flight_id) {
                     waiters.push(entry.clone());
                 }
-                if !awaited_keys.contains(&key) {
-                    awaited_keys.push(key);
-                }
+                awaited_keys.push(key);
             } else if waiters.is_empty() {
                 uncached.push(key);
             }
@@ -1548,6 +1547,14 @@ impl EncoderRuntime {
             Ok(header) => header,
             Err(error) => return (Err(error), false),
         };
+        if self.draining.load(Ordering::Acquire) {
+            return (
+                Err(NativeCallError::NotSent(Status::unavailable(
+                    "encoder is draining",
+                ))),
+                false,
+            );
+        }
         let mut timed_out_sent = false;
         let receipt: PendingReply = match self.native.enqueue(sequence, header, binary_frame).await
         {
@@ -1844,7 +1851,7 @@ impl EncoderRuntime {
         let now = Instant::now();
         let remaining = owner.deadline.saturating_duration_since(now);
         let wait_deadline = now + self.singleflight_wait_cap.min(remaining / 2);
-        let mut waited_keys: Vec<[u8; 32]> = Vec::new();
+        let mut waited_keys: HashSet<[u8; 32]> = HashSet::new();
         for round in 0..=MAX_SINGLEFLIGHT_WAIT_ROUNDS {
             if *owner.cancel.borrow() {
                 return Err(Status::cancelled(

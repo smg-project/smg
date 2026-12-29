@@ -4515,16 +4515,17 @@ async fn singleflight_follower_falls_back_when_leader_fails_or_cancels() {
         (&cancel_msg["operation"], &cancel_msg["rid"]),
         (&json!("cancel"), &json!("leader-cancel"))
     );
+    let takeover = h.recv().await;
+    assert_eq!(
+        (&takeover["rid"], &takeover["artifact_v2"]["kind"]),
+        (&json!("follower-cancel"), &json!("compact")),
+        "follower must take over while the cancelled leader's receipt is still outstanding"
+    );
     h.send_reply(json!({
         "sequence": cancel_exec["sequence"],
         "result": {"released": true, "error": "cancelled"}
     }))
     .await;
-    let takeover = h.recv().await;
-    assert_eq!(
-        (&takeover["rid"], &takeover["artifact_v2"]["kind"]),
-        (&json!("follower-cancel"), &json!("compact"))
-    );
     h.reply_released(&takeover, Some(json!(["cc".repeat(32)])))
         .await;
     follower_cancel
@@ -4961,9 +4962,10 @@ async fn singleflight_serves_partial_cache_hit_after_partial_completion() {
 #[test]
 fn pre_decode_cache_inflight_map_respects_max_entries_bound() {
     let mut cache = PreDecodeCache::new(2);
+    let empty = HashSet::new();
     let (k1, k2, k3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
     let (flight_id, keys, _tx) =
-        match cache.begin_or_wait(&[Some(k3), Some(k1), Some(k1), Some(k2)], &[]) {
+        match cache.begin_or_wait(&[Some(k3), Some(k1), Some(k1), Some(k2)], &empty) {
             InflightOutcome::Leader {
                 flight_id,
                 keys,
@@ -4973,11 +4975,11 @@ fn pre_decode_cache_inflight_map_respects_max_entries_bound() {
         };
     assert_eq!(keys, vec![k1, k2]);
     assert!(matches!(
-        cache.begin_or_wait(&[Some(k3)], &[]),
+        cache.begin_or_wait(&[Some(k3)], &empty),
         InflightOutcome::Proceed
     ));
     assert_eq!(cache.inflight.len(), 2);
-    match cache.begin_or_wait(&[Some(k1), Some(k3)], &[]) {
+    match cache.begin_or_wait(&[Some(k1), Some(k3)], &empty) {
         InflightOutcome::Wait {
             waiters,
             keys: awaited,
@@ -4989,9 +4991,10 @@ fn pre_decode_cache_inflight_map_respects_max_entries_bound() {
         }
         _ => panic!("in-flight key must still yield a waiter at capacity"),
     }
+    let waited = HashSet::from([k1]);
     assert!(
         matches!(
-            cache.begin_or_wait(&[Some(k1)], &[k1]),
+            cache.begin_or_wait(&[Some(k1)], &waited),
             InflightOutcome::Proceed
         ),
         "already-waited key must proceed without waiting or re-claiming"
@@ -5202,5 +5205,76 @@ async fn singleflight_rejects_resumed_follower_when_unconfirmed_release_drains_r
             h.inflight_len()
         ),
         (1, (1, 0), 0)
+    );
+
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let (f_started_tx, f_started_rx) = oneshot::channel::<()>();
+    let f_started = Arc::new(Mutex::new(Some(f_started_tx)));
+    let (f_release_tx, f_release_rx) = watch::channel(false);
+    let calls2_proc = calls2.clone();
+    let proc2: EncoderProcessor = Arc::new(move |_, items, _| {
+        let call = calls2_proc.fetch_add(1, Ordering::SeqCst);
+        let (f_started, mut f_release) = (f_started.clone(), f_release_rx.clone());
+        Box::pin(async move {
+            if call == 1 {
+                if let Some(tx) = f_started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = f_release.wait_for(|&go| go).await;
+            }
+            Ok(compact_artifact_for_items(&items))
+        })
+    });
+    let mut cfg2 = test_config();
+    (cfg2.execution_capacity, cfg2.max_cpu) = (2, 2);
+    let mut h2 = EncoderHarness::start_ready(cfg2, proc2).await;
+
+    let leader2 = h2.spawn_items("fatal-cancel-leader", &[]);
+    let leader2_cmd = h2.recv().await;
+    let follower2 = h2.spawn_items("fatal-cancel-follower", &[]);
+    h2.wait_for(|| h2.runtime.loads() == (1, 1)).await;
+
+    leader2.abort();
+    let cancel_cmd = h2.recv().await;
+    assert_eq!(
+        (&cancel_cmd["operation"], &cancel_cmd["rid"]),
+        (&json!("cancel"), &json!("fatal-cancel-leader"))
+    );
+    tokio::time::timeout(Duration::from_secs(2), f_started_rx)
+        .await
+        .expect("follower must wake on cancel and enter gated preprocessing")
+        .unwrap();
+
+    h2.send_reply(json!({
+        "sequence": leader2_cmd["sequence"],
+        "result": {"released": false, "error": "busy"}
+    }))
+    .await;
+    h2.wait_for(|| h2.runtime.fatal_error().is_some()).await;
+
+    f_release_tx.send_replace(true);
+    let f2_err = follower2
+        .await
+        .unwrap()
+        .expect_err("follower finishing preprocessing after fatal release must not enqueue");
+    assert_eq!(f2_err.code(), tonic::Code::Unavailable);
+    let f2_forget = h2.recv().await;
+    assert_eq!(
+        (&f2_forget["operation"], &f2_forget["rid"]),
+        (&json!("forget"), &json!("fatal-cancel-follower"))
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), h2.pull.as_mut().unwrap().recv())
+            .await
+            .is_err(),
+        "fatal runtime must not enqueue follower execute after preprocessing"
+    );
+    assert_eq!(
+        (
+            calls2.load(Ordering::SeqCst),
+            h2.runtime.loads(),
+            h2.inflight_len()
+        ),
+        (2, (1, 0), 0)
     );
 }
