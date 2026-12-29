@@ -1365,33 +1365,45 @@ impl ByEngine {
         guard: WorkerLoadGuard,
         expected: u64,
     ) -> Result<WorkerLoadGuard, (WorkerLoadGuard, SessionGone)> {
-        let taken = {
+        let (taken, primary) = {
             let mut slot = self.side.lock();
-            if let SideSlot::DropOnly(t) = *slot {
-                drop(slot);
-                return Ok(attach_in_flight(t, guard));
+            match &mut *slot {
+                SideSlot::DropOnly(t) => {
+                    let t = *t;
+                    drop(slot);
+                    return Ok(attach_in_flight(t, guard));
+                }
+                SideSlot::Sent(target) => {
+                    let target = *target;
+                    drop(slot);
+                    return Ok(Self::attach_sent_guard(guard, target));
+                }
+                SideSlot::Unsent(side) => {
+                    // Record the primary guard ahead of `try_sent_on_session`, matching `send()`.
+                    let target = side.in_flight_target();
+                    let primary = target.and_then(|(door, (worker, rank), lease)| {
+                        if lease.is_some_and(|id| guard.has_kept::<GuardHold>(|h| h.lease() == id))
+                        {
+                            None
+                        } else {
+                            InProcess::primary_guard_added(door, worker, rank, lease)
+                        }
+                    });
+                    if let Err(gone) = side.try_sent_on_session(expected) {
+                        debug_assert!(
+                            target.is_none(),
+                            "only remote link guards reject on session"
+                        );
+                        return Err((guard, gone));
+                    }
+                    (slot.take_for_send(), primary)
+                }
             }
-            slot.take_for_send()
         };
-        let (mut side, target) = match taken {
+        let (side, target) = match taken {
             Ok(pair) => pair,
             Err(target) => return Ok(Self::attach_sent_guard(guard, target)),
         };
-        if let Err(gone) = side.try_sent_on_session(expected) {
-            debug_assert!(
-                target.is_none(),
-                "only remote link guards reject on session"
-            );
-            *self.side.lock() = SideSlot::Unsent(side);
-            return Err((guard, gone));
-        }
-        let primary = target.and_then(|(door, (worker, rank), lease)| {
-            if lease.is_some_and(|id| guard.has_kept::<GuardHold>(|h| h.lease() == id)) {
-                None
-            } else {
-                InProcess::primary_guard_added(door, worker, rank, lease)
-            }
-        });
         Ok(self.finish_sent_side(guard, side, target, primary, false))
     }
 

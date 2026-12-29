@@ -36,7 +36,7 @@ pub struct Members {
     summaries: [Option<Arc<PoolRoutingSummary>>; 4],
     #[cfg(feature = "controller")]
     staged_reach: Option<Arc<[ListReach; 4]>>,
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     model: Option<Arc<str>>,
     #[cfg(feature = "in-process")]
     by_role: OnceLock<ByRole>,
@@ -66,7 +66,7 @@ impl Members {
             summaries,
             #[cfg(feature = "controller")]
             staged_reach: None,
-            #[cfg(feature = "controller")]
+            #[cfg(feature = "in-process")]
             model: None,
             #[cfg(feature = "in-process")]
             by_role: OnceLock::new(),
@@ -84,7 +84,7 @@ impl Generation for Members {
         this
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
         let mut this = Self::uninitialized(Arc::clone(members));
         if members.iter().any(|m| m.is_native_realtime_capable()) {
@@ -123,7 +123,7 @@ impl Generation for Members {
                 .is_none()
                 .then(|| self.staged_reach.clone())
                 .flatten(),
-            #[cfg(feature = "controller")]
+            #[cfg(feature = "in-process")]
             model: self.model.clone(),
             #[cfg(feature = "in-process")]
             by_role: by_role
@@ -735,21 +735,15 @@ impl Members {
             if at == place(Role::Decode) {
                 decode_members.add_worker(member.as_ref());
             }
-            #[cfg(feature = "controller")]
-            let facts = {
-                let mut facts = stated.facts;
-                if facts.demands.support.native_realtime
-                    && self
-                        .model
-                        .as_deref()
-                        .is_some_and(|model| !member.supports_native_realtime_model(model))
-                {
-                    facts.demands.support.native_realtime = false;
-                }
-                facts
-            };
-            #[cfg(not(feature = "controller"))]
-            let facts = stated.facts;
+            let mut facts = stated.facts;
+            if facts.demands.support.native_realtime
+                && self
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| !member.supports_native_realtime_model(model))
+            {
+                facts.demands.support.native_realtime = false;
+            }
             workers[at].push(Arc::clone(member));
             facts_out[at].push(facts);
             reach[at].push(stated.reach);

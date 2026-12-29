@@ -733,6 +733,9 @@ impl Client {
     /// State a hard demand only where [`Client::welcome`] chose protocol 2 or later, as an older
     /// controller would decide among the workers the demand rules out.
     pub async fn decide(&mut self, mut request: DecideRequest) -> Result<Answer, Error> {
+        if !self.welcome.supports_tried_engines && !request.tried_engines.is_empty() {
+            return Err(Error::OutOfRange("tried_engines"));
+        }
         let cut = fit(&mut request)?;
         let wait = self.wait;
         // The stream is the ask's own while it is asked: an ask that ends

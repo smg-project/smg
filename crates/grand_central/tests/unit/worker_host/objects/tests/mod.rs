@@ -537,27 +537,36 @@ fn a_stored_workers_object_says_whether_it_takes_a_native_realtime_session() {
         other => panic!("expected realtime shed, got {other:?}"),
     }
 
-    #[cfg(feature = "controller")]
-    {
-        let multi = replica.write(WorkerFacts {
-            models: vec!["m".to_owned(), "other".to_owned()],
-            wire_modes: WireModes::GRPC,
-            labels: native_labels(),
-            reachable_from: Reachability::Any,
-            ..facts("grpc://multi-card:50053", 1)
-        });
-        let row = replica.objects.read_row(multi).expect("registered row");
-        replica
-            .objects
-            .connect_row(&replica.store, multi, row.revision);
-        let other_gen = registry
-            .model_generation("other")
-            .expect("other generation");
-        let other_lent = replica.objects.lent(&other_gen, Role::Single);
-        assert!(matches!(
-            demanding(&engine, other_lent, b"other", demands),
-            Decision::Shed(_)
-        ));
+    let multi = replica.write(WorkerFacts {
+        models: vec!["m".to_owned(), "other".to_owned()],
+        wire_modes: WireModes::GRPC,
+        labels: native_labels(),
+        reachable_from: Reachability::Any,
+        ..facts("grpc://multi-card:50053", 1)
+    });
+    let row = replica.objects.read_row(multi).expect("registered row");
+    replica
+        .objects
+        .connect_row(&replica.store, multi, row.revision);
+    let other_gen = registry
+        .model_generation("other")
+        .expect("other generation");
+    let other_lent = replica.objects.lent(&other_gen, Role::Single);
+    match demanding(&engine, other_lent, b"other", demands) {
+        Decision::Shed(shed) => {
+            assert_eq!(
+                (shed.reason, shed.emptied_by),
+                (ShedReason::NoEndpoints, "realtime")
+            );
+        }
+        other => panic!("expected realtime shed under other, got {other:?}"),
+    }
+    match demanding(&engine, other_lent, b"other-plain", Demands::default()) {
+        Decision::Pick(pick) => {
+            let ids: Vec<WorkerId> = pick.targets.iter().map(|t| t.id).collect();
+            assert_eq!(ids, [multi]);
+        }
+        other => panic!("expected plain pick of multi under other, got {other:?}"),
     }
 }
 
