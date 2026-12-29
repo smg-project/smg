@@ -83,7 +83,8 @@ pub(super) struct Live {
 
 impl Live {
     pub(super) fn holds(&self, name: &str, matches: impl Fn(&str) -> bool) -> bool {
-        self.profile.is_live_series(name, None, Some(self), matches)
+        self.profile
+            .is_live_series(name, Some(&self.model), Some(self), matches)
     }
 }
 
@@ -97,8 +98,15 @@ pub(super) fn live(name: &str) -> Option<Live> {
     served.get(name).cloned()
 }
 
-pub(super) fn loaded(model: &str) -> Option<&'static str> {
-    live(model).filter(|live| *live.model == *model)?.loaded
+/// The entry that tells the rules of the model the route found behind `requested`: its own. One
+/// that took its name over from an alias has the alias's until the next event. The request was
+/// parsed under that, so it counts where the names of the model leave its rules open.
+pub(super) fn found(requested: &str, canonical: Option<&str>) -> Option<Live> {
+    let model = canonical.unwrap_or(requested);
+    live(model).filter(|live| {
+        let open = || Named::of(model).leaves_open(live.profile);
+        *live.model == *model || (canonical.is_none() && open())
+    })
 }
 
 pub(super) fn versioned(release: &str) -> bool {
@@ -134,11 +142,19 @@ impl Named {
         self.releases.iter().any(|release| versioned(release))
     }
 
+    fn tells_other_vendor(&self, vendor: ProviderProfile) -> bool {
+        self.vendor.is_vendor_contract() && self.vendor != vendor
+    }
+
+    fn leaves_open(&self, vendor: ProviderProfile) -> bool {
+        !self.tells_release() && !self.tells_other_vendor(vendor)
+    }
+
     fn contradicts(&self, loaded: &str) -> bool {
         let vendor = ProviderProfile::from_model_segments(loaded);
-        let other_vendor = self.vendor.is_vendor_contract() && self.vendor != vendor;
-        other_vendor
-            || (self.tells_release() && versioned(loaded) && !self.releases.contains(&loaded))
+        let other_release =
+            || self.tells_release() && versioned(loaded) && !self.releases.contains(&loaded);
+        vendor.is_vendor_contract() && (self.tells_other_vendor(vendor) || other_release())
     }
 }
 
@@ -178,6 +194,9 @@ impl ProviderProfile {
     /// own name or in a configured alias ([`Self::register_model_aliases`]) comes before the
     /// checkpoints. An alias is judged as the route judges it.
     pub fn set_served_models(told: &BTreeMap<&str, &ServedModel>) {
+        if told.is_empty() {
+            return;
+        }
         // One writer at a time: the names it finds to replace are still there when it does.
         static WRITER: Mutex<()> = Mutex::new(());
         let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,38 +263,38 @@ impl ProviderProfile {
     /// its workers loaded.
     fn loaded_release(model: &str, told: &ServedModel) -> Option<&'static str> {
         let named = Named::of(model);
-        let Some(vendor) = told.vendor() else {
-            if !named.tells_release() && told.checkpoints.len() > 1 {
-                tracing::warn!(
-                    model,
-                    checkpoints = ?told.checkpoints,
-                    "requests for this model follow no checkpoint's rules: its workers loaded \
-                     models of several vendors, or one does not tell what it loaded"
-                );
-            }
-            return None;
-        };
-        let mut releases = RELEASES.iter().map(|(_, release, _)| *release);
-        let loaded = releases.find(|release| told.checkpoints.contains(release))?;
-        if named.contradicts(loaded) {
+        let checkpoints = &told.checkpoints;
+        if checkpoints.iter().any(|loaded| named.contradicts(loaded)) {
             tracing::warn!(
                 model,
-                checkpoints = ?told.checkpoints,
-                "requests for this model follow its name or its configured aliases, not the \
-                 checkpoint its workers loaded"
+                ?checkpoints,
+                "requests for this model follow its name or its configured aliases, not what \
+                 some of its workers loaded"
             );
             return None;
         }
         if named.tells_release() {
             return None;
         }
+        let Some(vendor) = told.vendor() else {
+            if checkpoints.len() > 1 {
+                tracing::warn!(
+                    model,
+                    ?checkpoints,
+                    "requests for this model follow no checkpoint's rules: its workers loaded \
+                     models of several vendors, or one does not tell what it loaded"
+                );
+            }
+            return None;
+        };
         tracing::info!(
             model,
             ?vendor,
-            checkpoints = ?told.checkpoints,
+            ?checkpoints,
             "requests for this model follow the rules of its checkpoint's vendor"
         );
-        Some(loaded)
+        let mut releases = RELEASES.iter().map(|(_, release, _)| *release);
+        releases.find(|release| checkpoints.contains(release))
     }
 }
 
@@ -604,40 +623,60 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_became_a_model_keeps_the_rules_it_was_parsed_under_until_the_next_event() {
-        const PROD: &str = "served-handoff/prod";
-        for (owner, checkpoint) in [
-            ("served-handoff/foo", "glm-5.4"),
-            ("served-handoff/GLM-5.4", UNKNOWN_MODEL_ID),
+    fn a_model_that_took_over_an_alias_has_the_rules_of_its_names_or_else_of_the_alias() {
+        use ProviderProfile::{Kimi, Zai};
+        const CONFIGURED: &str = "served-handoff/configured";
+        const PRO: &str = "deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([("served-handoff/kimi-k3-fast", CONFIGURED)]);
+        let greedy = json!({"top_p": 0});
+        let medium = json!({"thinking": {"type": "enabled", "effort": "medium"}});
+        let too_low = Some("decimal_below_min_value");
+        let not_of_k3 = Some("thinking_effort_invalid");
+        for (name, owner, checkpoint, fields, profile, code) in [
+            ("prod", "foo", "glm-5.4", &greedy, Zai, None),
+            ("live", "GLM-5.4", UNKNOWN_MODEL_ID, &greedy, Zai, None),
+            ("glm-5.2", "foo", "glm-5.4", &greedy, Zai, too_low),
+            ("kimi-k3", "bar", "kimi-k3.1", &medium, Kimi, not_of_k3),
+            ("configured", "bar", "kimi-k3.1", &medium, Kimi, not_of_k3),
+            ("glm-5.3", PRO, PRO, &json!({}), Zai, None),
         ] {
-            set(owner, &told([checkpoint], [PROD]));
-            let mut request = parse(PROD, &json!({"top_p": 0})).expect("GLM-5.4 takes it");
-            let routed = ProviderProfile::for_resolved_model(PROD, None);
-            let prepared = routed.prepare_resolved_chat(&mut request, PROD, None);
-            assert_eq!(prepared, Ok(()), "{owner}");
+            let [name, owner] = [name, owner].map(|name| format!("served-handoff/{name}"));
+            set(&owner, &told([checkpoint], [&name]));
+            let mut request = parse(&name, fields).expect("the owner takes it");
+            let sampling = (request.top_p, request.top_k);
+            if fields == &greedy {
+                assert_eq!(sampling, (Some(1.0), Some(1)), "{name}");
+            }
+
+            let routed = ProviderProfile::for_resolved_model(&name, None);
+            assert_eq!(routed, profile, "{name}");
+            let prepared = routed.prepare_resolved_chat(&mut request, &name, None);
+            let refused = prepared.err().map(|refused| refused.code);
+            assert_eq!(refused.as_deref(), code, "{name}");
+            if code.is_none() && fields == &greedy {
+                assert_eq!((request.top_p, request.top_k), sampling, "{name}");
+            }
         }
     }
 
     #[test]
-    fn a_name_contradicts_a_checkpoint_of_another_vendor_or_release() {
-        const FOO: &str = "served-contradicts/foo";
-        ProviderProfile::register_model_aliases([("served-contradicts/kimi-k3", FOO)]);
-        for (model, checkpoint, contradicts) in [
+    fn names_contradict_a_checkpoint_of_another_vendor_or_release() {
+        const FOO: &str = "served-contradict/foo";
+        ProviderProfile::register_model_aliases([("served-contradict/kimi-k3", FOO)]);
+        for (model, checkpoint, contradict) in [
             (FOO, "kimi-k3", false),
             (FOO, "kimi", false),
+            (FOO, UNKNOWN_MODEL_ID, false),
             (FOO, "kimi-k3.1", true),
             (FOO, "glm", true),
             ("GLM-5.3", "glm-5.4", true),
             ("kimi-prod", "kimi-k3", false),
+            ("kimi-prod", UNKNOWN_MODEL_ID, false),
             ("kimi-prod", "glm-5.4", true),
             ("llama-prod", "glm-5.4", false),
         ] {
-            let named = Named::of(model);
-            assert_eq!(
-                named.contradicts(checkpoint),
-                contradicts,
-                "{model} on {checkpoint}"
-            );
+            let said = Named::of(model).contradicts(checkpoint);
+            assert_eq!(said, contradict, "{model} on {checkpoint}");
         }
     }
 

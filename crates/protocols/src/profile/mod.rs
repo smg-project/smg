@@ -453,10 +453,11 @@ impl ProviderProfile {
     /// can supply the contract only when the served model has none of its own and no
     /// configured alias gives the name to another vendor.
     pub fn for_resolved_model(requested: &str, canonical: Option<&str>) -> Self {
+        let live = served::found(requested, canonical);
         let Some(served) = canonical else {
-            return Self::for_model(requested);
+            return live.map_or_else(|| for_model_in(&REGISTRY, requested), |live| live.profile);
         };
-        Self::for_live_alias(requested, served, served::loaded(served))
+        Self::for_live_alias(requested, served, live.and_then(|live| live.loaded))
     }
 
     fn for_live_alias(requested: &str, served: &str, loaded: Option<&str>) -> Self {
@@ -520,7 +521,7 @@ impl ProviderProfile {
             crate::chat::validate_tool_choice(req, self, tool_choice)?;
         }
         // One reading of the live target for every version rule.
-        let live = served::live(canonical.unwrap_or(requested));
+        let live = served::found(requested, canonical);
         let live = live.as_ref();
         let is = |rule: fn(&str) -> bool| self.is_live_series(requested, canonical, live, rule);
         let flash = self == Self::Zai && is(zai::is_flash_name);
@@ -579,7 +580,7 @@ impl ProviderProfile {
         canonical: Option<&str>,
         matches: fn(&str) -> bool,
     ) -> bool {
-        let live = served::live(canonical.unwrap_or(requested));
+        let live = served::found(requested, canonical);
         self.is_live_series(requested, canonical, live.as_ref(), matches)
     }
 
@@ -590,10 +591,6 @@ impl ProviderProfile {
         live: Option<&served::Live>,
         matches: impl Fn(&str) -> bool,
     ) -> bool {
-        // The entry the request was parsed under. Where a model took over the name of an alias,
-        // that is the alias's until the next event.
-        let canonical = canonical.or_else(|| live.map(|live| &*live.model));
-        let live = live.filter(|live| canonical == Some(&*live.model));
         let loaded = live.and_then(|live| live.loaded);
         // Only a live target can impose K3 rules on a K2 name or GLM-5.3 rules on a GLM-5.2
         // name. A K3.1 alias cannot give K3 a fourth effort level, nor can an alias grant Flash.
@@ -616,10 +613,12 @@ impl ProviderProfile {
         let Some(served) = canonical else {
             // A direct version wins only at dispatch: a route can refuse what ingress
             // accepted but cannot undo an earlier refusal. Opaque ids retain alias inference.
-            return if family(requested) {
-                matches(requested)
-            } else {
-                served_under_in(&REGISTRY, requested, matches)
+            if family(requested) {
+                return matches(requested);
+            }
+            return match live {
+                Some(entry) => self.is_live_series(requested, Some(&entry.model), live, matches),
+                None => served_under_in(&REGISTRY, requested, matches),
             };
         };
         served_series(served, loaded, family, &matches)
