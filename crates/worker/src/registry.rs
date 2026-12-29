@@ -2211,6 +2211,13 @@ impl<G: Generation> WorkerRegistry<G> {
                     worker_url = old_worker.redacted_url(),
                     "replace() did not preserve shared mutable worker state"
                 );
+                if let Some(old_rt) = old_worker.runtime_state() {
+                    {
+                        let _publish = old_rt.publish_lock();
+                        old_rt.clear_active_breaker();
+                    }
+                    old_rt.invalidate_routing_summaries();
+                }
             }
             let reset_probes = || {
                 if let Some(state) = new_worker.runtime_state() {
@@ -3002,6 +3009,10 @@ impl<G: Generation> WorkerRegistry<G> {
             // The ZMQ handshake driver's bound sockets would otherwise block a re-registration at
             // the same URL until it times out.
             worker.abort_background_tasks();
+            if let Some(rt) = worker.runtime_state() {
+                let _publish = rt.publish_lock();
+                rt.clear_active_breaker();
+            }
 
             self.announce_with_models(
                 WorkerEvent::Removed {

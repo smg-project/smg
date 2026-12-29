@@ -1448,32 +1448,37 @@ impl BasicWorker {
 
     /// Probe an expired open circuit breaker on behalf of a [`PoolRoutingSummary`].
     ///
-    /// Revalidates breaker ownership against `rt.is_active_breaker` under `publish_lock`: a
-    /// same-config replacement shares the live breaker and still publishes recovery, while a
-    /// different-config replacement leaves the old handle superseded without marking `STALE_BIT`.
+    /// Revalidates breaker ownership against `rt.is_active_breaker` under `publish_lock` so only
+    /// the live breaker publishes recovery without marking `STALE_BIT`.
     pub(crate) fn probe_due_breaker(&self) -> crate::runtime::DueBreakerProbe {
         use crate::runtime::DueBreakerProbe;
 
         let rt = self.runtime.load();
         let breaker = self.circuit_breaker.load_full();
-        if self.superseded.load(Ordering::Acquire) && !rt.is_active_breaker(&breaker) {
+        if !rt.is_active_breaker(&breaker) {
             return DueBreakerProbe::Superseded;
         }
         if breaker.peek_state() != CircuitState::Open {
-            if rt.published_state() & BREAKER_OPEN_BIT != 0 {
-                self.publish_breaker_probe(&rt, &breaker, None);
+            if rt.published_state() & BREAKER_OPEN_BIT != 0
+                && !self.publish_breaker_probe(&rt, &breaker, None)
+            {
+                return DueBreakerProbe::Superseded;
             }
             return DueBreakerProbe::Recovered;
         }
         let g = breaker
             .open_window_left()
             .is_none()
-            .then(|| self.begin_routing_mutation());
+            .then(|| rt.begin_routing_mutation());
         let (state, transitioned) = breaker.state_with_transition();
-        if transitioned
-            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
+        if (transitioned
+            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0))
+            && !self.publish_breaker_probe(&rt, &breaker, g)
         {
-            self.publish_breaker_probe(&rt, &breaker, g);
+            return DueBreakerProbe::Superseded;
+        }
+        if !rt.is_active_breaker(&breaker) {
+            return DueBreakerProbe::Superseded;
         }
         if state == CircuitState::Open {
             DueBreakerProbe::StillOpen
@@ -1494,10 +1499,11 @@ impl BasicWorker {
         rt: &Arc<WorkerRuntime>,
         breaker: &Arc<CircuitBreaker>,
         in_flight: Option<crate::runtime::RoutingMutationGuard>,
-    ) {
+    ) -> bool {
         let _defer = WorkerRuntime::defer_readiness_notifications();
         let mut publish = rt.publish_lock();
-        let notify = if !self.superseded.load(Ordering::Acquire) || rt.is_active_breaker(breaker) {
+        let active = rt.is_active_breaker(breaker);
+        let notify = if active {
             self.publish_state_for_breaker_locked(rt, breaker, false)
         } else {
             false
@@ -1505,6 +1511,7 @@ impl BasicWorker {
         publish.record_readiness(notify);
         drop(publish);
         drop(in_flight);
+        active
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
@@ -1675,19 +1682,19 @@ impl BasicWorker {
             self.engine_activity
                 .store(other.engine_activity.load_full());
         }
-        self.runtime.store(Arc::clone(&shared_runtime));
-
         let existing_cb = self.circuit_breaker.load_full();
         let other_cb = other.circuit_breaker.load_full();
         if other_cb.config() == existing_cb.config() {
             self.circuit_breaker.store(Arc::clone(&other_cb));
             shared_runtime.set_active_breaker(other_cb);
+            self.runtime.store(Arc::clone(&shared_runtime));
         } else {
             {
                 let _publish = shared_runtime.publish_lock();
                 other.superseded.store(true, Ordering::Release);
                 shared_runtime.set_active_breaker(existing_cb);
             }
+            self.runtime.store(Arc::clone(&shared_runtime));
             shared_runtime.invalidate_routing_summaries();
         }
         self.publish_state();
