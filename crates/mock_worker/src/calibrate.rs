@@ -2,7 +2,7 @@ use std::{
     io::Write,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -14,6 +14,8 @@ use crate::{
     engine::TimingModel,
     sse::{LineSplitter, SplitError, MAX_SSE_EVENT_BYTES},
 };
+
+type Instant = tokio::time::Instant;
 
 const WORDS: [&str; 8] = [
     "time", "year", "people", "way", "day", "thing", "life", "world",
@@ -616,7 +618,10 @@ impl SseStream {
     }
 
     fn close(&mut self) -> Result<()> {
-        let at = Instant::now();
+        self.close_at(Instant::now())
+    }
+
+    fn close_at(&mut self, at: Instant) -> Result<()> {
         let mut visible = 0u64;
         let mut lines = std::mem::take(&mut self.lines);
         let res = lines.finish(|raw| {
@@ -1767,11 +1772,13 @@ mod tests {
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2}}\n\n\
                     data: [DONE]\n\n";
 
+        tokio::time::pause();
+
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
         let origin = Instant::now();
-        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
-            std::thread::sleep(Duration::from_millis(15));
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
+            tokio::time::advance(Duration::from_millis(15)).await;
             tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
             drop(tx);
@@ -1787,7 +1794,7 @@ mod tests {
             sample.bursts
         );
         assert!(
-            sample.bursts[1].time_ms - sample.bursts[0].time_ms >= 10.0,
+            (sample.bursts[1].time_ms - sample.bursts[0].time_ms - 15.0).abs() < 1e-9,
             "second burst kept stale timestamp: {:?}",
             sample.bursts
         );
@@ -1808,6 +1815,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
         let (sse, ()) = tokio::join!(
+            biased;
             read_decode_sse_with_window(rx, Duration::ZERO),
             async move {
                 tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
@@ -1828,7 +1836,7 @@ mod tests {
 
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
-        let (sse, ()) = tokio::join!(read_decode_sse_with_window(rx, Duration::MAX), async move {
+        let (sse, ()) = tokio::join!(biased; read_decode_sse_with_window(rx, Duration::MAX), async move {
             tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
             drop(tx);
@@ -1856,8 +1864,8 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(role_only.as_bytes())).unwrap();
         let started = Instant::now();
-        let (sse, ()) = tokio::join!(read_prefill_sse(rx), async move {
-            std::thread::sleep(Duration::from_millis(20));
+        let (sse, ()) = tokio::join!(biased; read_prefill_sse(rx), async move {
+            tokio::time::advance(Duration::from_millis(20)).await;
             tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
             drop(tx);
@@ -1867,9 +1875,11 @@ mod tests {
             .finish(started)
             .expect("finish");
         assert!(
-            ttft_ms >= 15.0,
+            (ttft_ms - 20.0).abs() < 1e-9,
             "prefill TTFT inherited earlier role-only chunk stamp: {ttft_ms:.2}ms"
         );
+
+        tokio::time::resume();
 
         let fit = run_with_sse_stub(
             |body| {
@@ -1904,6 +1914,390 @@ mod tests {
                 "HTTP prefill len={len} TTFT inherited role-only chunk: {ttft_ms:.2}ms"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_decode_reader_timestamps_bursts_coalescing_and_stall_catchup() {
+        let tok = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n";
+        let three_toks = format!("{tok}{tok}{tok}");
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<String>>();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+            for i in 0..5usize {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                tx.unbounded_send(Ok(tok.to_string())).unwrap();
+            }
+            tx.unbounded_send(Ok(
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":5}}\n\n\
+                 data: [DONE]\n\n"
+                    .to_string(),
+            ))
+            .unwrap();
+        });
+        let regular = sse.expect("regular").finish_decode(origin).expect("sample");
+        let got_times: Vec<f64> = regular.bursts.iter().map(|b| b.time_ms).collect();
+        assert_eq!(got_times, vec![0.0, 20.0, 40.0, 60.0, 80.0]);
+        assert!(regular.bursts.iter().all(|b| b.visible_events == 1));
+        let regular_ms = decode_step_ms(&[regular]).expect("regular step");
+        assert!(
+            (regular_ms - 20.0).abs() < 1e-9,
+            "regular 20ms bursts gave {regular_ms}"
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<String>>();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+            for i in 0..3usize {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                tx.unbounded_send(Ok(three_toks.clone())).unwrap();
+            }
+            tx.unbounded_send(Ok(
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":9}}\n\n\
+                 data: [DONE]\n\n"
+                    .to_string(),
+            ))
+            .unwrap();
+        });
+        let coalesced = sse
+            .expect("coalesced")
+            .finish_decode(origin)
+            .expect("sample");
+        assert_eq!(
+            coalesced.bursts,
+            vec![
+                DecodeBurst {
+                    time_ms: 0.0,
+                    visible_events: 3,
+                },
+                DecodeBurst {
+                    time_ms: 30.0,
+                    visible_events: 3,
+                },
+                DecodeBurst {
+                    time_ms: 60.0,
+                    visible_events: 3,
+                },
+            ]
+        );
+        let coalesced_ms = decode_step_ms(&[coalesced]).expect("coalesced step");
+        assert!(
+            (coalesced_ms - 10.0).abs() < 1e-9,
+            "3-per-30ms coalesced bursts gave {coalesced_ms}"
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<String>>();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+            let mut next_at = origin;
+            for i in 0..10usize {
+                if i > 0 {
+                    next_at += Duration::from_millis(20);
+                    if i == 3 {
+                        tokio::time::sleep(Duration::from_millis(70)).await;
+                    } else {
+                        tokio::time::sleep_until(next_at).await;
+                    }
+                }
+                tx.unbounded_send(Ok(tok.to_string())).unwrap();
+            }
+            tx.unbounded_send(Ok(
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":10}}\n\n\
+                 data: [DONE]\n\n"
+                    .to_string(),
+            ))
+            .unwrap();
+        });
+        let stalled = sse.expect("stalled").finish_decode(origin).expect("sample");
+        assert_eq!(
+            stalled.bursts,
+            vec![
+                DecodeBurst {
+                    time_ms: 0.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 20.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 40.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 110.0,
+                    visible_events: 3,
+                },
+                DecodeBurst {
+                    time_ms: 120.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 140.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 160.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 180.0,
+                    visible_events: 1,
+                },
+            ]
+        );
+        let stalled_ms = decode_step_ms(&[stalled]).expect("stalled step");
+        assert!(
+            (stalled_ms - 20.0).abs() < 1e-9,
+            "mid-stream stall with catch-up gave {stalled_ms}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_decode_reader_enforces_exact_burst_join_window_boundary() {
+        let tok_a = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+        let tok_b = "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n";
+        let tok_c = "data: {\"choices\":[{\"delta\":{\"content\":\"c\"}}]}\n\n";
+        let done =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2}}\n\n\
+             data: [DONE]\n\n";
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+            drop(tx);
+            tokio::time::advance(BURST_JOIN_WINDOW - Duration::from_micros(1)).await;
+        });
+        let inside = sse.expect("inside").finish_decode(origin).expect("sample");
+        assert_eq!(
+            inside.bursts,
+            vec![DecodeBurst {
+                time_ms: 0.0,
+                visible_events: 2,
+            }],
+            "chunk ready just before BURST_JOIN_WINDOW must join burst 0: {:?}",
+            inside.bursts
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+            drop(tx);
+            tokio::time::advance(BURST_JOIN_WINDOW).await;
+        });
+        let at_edge = sse.expect("at edge").finish_decode(origin).expect("sample");
+        assert_eq!(
+            at_edge.bursts,
+            vec![
+                DecodeBurst {
+                    time_ms: 0.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 1.0,
+                    visible_events: 1,
+                },
+            ],
+            "chunk ready at exact BURST_JOIN_WINDOW must start a new burst: {:?}",
+            at_edge.bursts
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tokio::time::advance(Duration::from_micros(600)).await;
+            tx.unbounded_send(Ok(tok_c.as_bytes())).unwrap();
+            tokio::time::advance(Duration::from_micros(600)).await;
+            tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+        });
+        let chained = sse.expect("chained").finish_decode(origin).expect("sample");
+        assert_eq!(
+            chained.bursts,
+            vec![
+                DecodeBurst {
+                    time_ms: 0.0,
+                    visible_events: 2,
+                },
+                DecodeBurst {
+                    time_ms: 1.2,
+                    visible_events: 1,
+                },
+            ],
+            "BURST_JOIN_WINDOW must be measured from burst start, not latest join: {:?}",
+            chained.bursts
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_prefill_reader_stamps_first_visible_token_and_ignores_later_delay() {
+        let role_only =
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n";
+        let tok_a = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+        let tok_b = "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n";
+        let done_two =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":2}}\n\n\
+             data: [DONE]\n\n";
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        let started = Instant::now();
+        let (sse, ()) = tokio::join!(read_prefill_sse(rx), async move {
+            tx.unbounded_send(Ok(role_only.as_bytes())).unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tx.unbounded_send(Ok(done_two.as_bytes())).unwrap();
+        });
+        let (usage, ttft_ms) = sse.expect("prefill").finish(started).expect("finish");
+        assert_eq!(usage, Some((32, 0)));
+        assert!(
+            (ttft_ms - 40.0).abs() < 1e-9,
+            "expected TTFT=40.0ms (ignoring role-only and later 300ms delay), got {ttft_ms}"
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        let started = Instant::now();
+        let (sse, ()) = tokio::join!(read_prefill_sse(rx), async move {
+            tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tx.unbounded_send(Ok(done_two.as_bytes())).unwrap();
+        });
+        let (_, zero_ttft) = sse
+            .expect("immediate first")
+            .finish(started)
+            .expect("finish");
+        assert!(
+            zero_ttft.abs() < 1e-9,
+            "immediate token 1 followed by 300ms delay gave {zero_ttft}ms"
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        let started = Instant::now();
+        let (sse, ()) = tokio::join!(read_prefill_sse(rx), async move {
+            tx.unbounded_send(Ok(role_only.as_bytes())).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tx.unbounded_send(Ok(
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            ))
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.unbounded_send(Ok(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":1}}\n\n\
+                  data: [DONE]\n\n",
+            ))
+            .unwrap();
+        });
+        let (_, stop_ttft) = sse.expect("stop fallback").finish(started).expect("finish");
+        assert!(
+            (stop_ttft - 300.0).abs() < 1e-9,
+            "1-token finish_signal fallback gave {stop_ttft}ms"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sse_stream_close_at_stamps_trailing_unterminated_event_with_given_instant() {
+        let trailing = "data: [DONE]\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}";
+
+        let origin = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes_at(trailing.as_bytes(), origin)
+            .expect("feed trailing");
+        assert!(sse.first_token.is_none());
+        assert!(sse.bursts.is_empty());
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let explicit = origin + Duration::from_millis(75);
+        sse.close_at(explicit).expect("close_at flushes trailing");
+        assert_eq!(sse.first_token, Some(explicit));
+        assert_eq!(sse.bursts, vec![(explicit, 1)]);
+
+        let origin = Instant::now();
+        let mut sse_prefill = SseStream::default();
+        sse_prefill
+            .feed_bytes_at(trailing.as_bytes(), origin)
+            .expect("feed trailing prefill");
+        tokio::time::advance(Duration::from_millis(75)).await;
+        let (_, ttft_ms) = sse_prefill.finish(origin).expect("finish closes at now");
+        assert!(
+            (ttft_ms - 75.0).abs() < 1e-9,
+            "finish close() gave {ttft_ms}ms instead of 75.0ms"
+        );
+
+        let origin = Instant::now();
+        let mut sse_decode = SseStream::default();
+        sse_decode
+            .feed_bytes_at(trailing.as_bytes(), origin)
+            .expect("feed trailing decode");
+        tokio::time::advance(Duration::from_millis(75)).await;
+        let sample = sse_decode
+            .finish_decode(origin)
+            .expect("finish_decode closes at now");
+        assert_eq!(
+            sample.bursts,
+            vec![DecodeBurst {
+                time_ms: 75.0,
+                visible_events: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn calibrate_clock_does_not_panic_outside_tokio_runtime() {
+        std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10)).await;
+            });
+        })
+        .join()
+        .expect("paused runtime thread");
+
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n\
+              data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2}}\n\n\
+              data: [DONE]\n\n",
+        )
+        .expect("feed outside runtime");
+        let (usage, _) = sse.finish(started).expect("finish outside runtime");
+        assert_eq!(usage, Some((16, 0)));
+
+        let origin = Instant::now();
+        let mut dec = SseStream::default();
+        dec.feed_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+            .expect("feed burst 1");
+        std::thread::sleep(Duration::from_millis(2));
+        dec.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        .expect("feed burst 2");
+        let sample = dec
+            .finish_decode(origin)
+            .expect("finish_decode outside runtime");
+        assert_eq!(sample.bursts.len(), 2);
+        assert!(
+            sample.bursts[1].time_ms - sample.bursts[0].time_ms >= 2.0,
+            "clock outside the runtime did not advance: {:?}",
+            sample.bursts
+        );
     }
 
     #[tokio::test]
