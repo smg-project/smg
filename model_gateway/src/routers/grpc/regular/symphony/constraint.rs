@@ -1193,8 +1193,9 @@ impl AutoTag {
         )
     }
 
-    /// Whether `tool` is strict and xgrammar takes its schema. No call is owed, so a schema the
-    /// engine would refuse leaves the tool free, as before, rather than failing the request.
+    /// Whether `tool` is strict and its schema has no keyword SMG knows xgrammar does not hold; one
+    /// that has goes free. A schema xgrammar cannot compile for another reason fails in the engine,
+    /// as in a forced call.
     fn holds(&self, tool: &Tool) -> bool {
         if tool.function.strict != Some(true) {
             return false;

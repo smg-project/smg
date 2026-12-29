@@ -585,7 +585,7 @@ mod tests {
         assert_eq!(
             constrained(Some("xgrammar-0.2.7"), json!({"tools": [loose]})),
             None,
-            "a schema the engine refuses goes without a tag"
+            "a keyword xgrammar does not hold leaves the tool free"
         );
         let both = json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": [tool("a", true), loose]});
         let (_, tag) = constrained(Some("xgrammar-0.2.7"), both).expect("the other tool's");
