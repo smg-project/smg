@@ -43,7 +43,9 @@ use crate::{
         GivenUp,
     },
     service::{
-        client::{reads_demands, wire, DecisionUnavailable, Error, Kept, Link, SessionGone},
+        client::{
+            reads_demands, wire, DecisionUnavailable, DeferredClose, Error, Kept, Link, SessionGone,
+        },
         proto,
     },
 };
@@ -635,7 +637,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         expected: u64,
         decode: bool,
         now: Instant,
-    ) -> Result<Owed, SessionGone> {
+    ) -> Result<Owed, (SessionGone, Option<DeferredClose>)> {
         let Owed::Dispatch {
             lease,
             side,
@@ -653,14 +655,14 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             linked.session
         };
         if session != expected {
-            return Err(SessionGone::Changed);
+            return Err((SessionGone::Changed, None));
         }
         let dispatch = Dispatch {
             target_index: self.index,
             side,
             since_decision_micros: micros(now.saturating_duration_since(decided)),
         };
-        linked.link.queue_dispatched_on_session(
+        linked.link.queue_dispatched_on_session_deferred(
             expected,
             wire::frame(lease, side, Said::Dispatched(dispatch, now)),
         )?;
@@ -678,7 +680,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         &mut self,
         expected: u64,
         now: Instant,
-    ) -> Result<(), SessionGone> {
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
         if matches!(self.owed, Owed::Dispatch { .. }) {
             self.owed = self.try_dispatch(self.owed, self.target.id, expected, false, now)?;
             if let Some(leased) = &mut self.decided.lease {
@@ -694,7 +696,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         &mut self,
         expected: u64,
         now: Instant,
-    ) -> Result<(), SessionGone> {
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
         if self.out() {
             self.set_out(false);
             self.decode = Owed::Nothing;

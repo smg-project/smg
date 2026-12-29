@@ -53,7 +53,7 @@ use crate::{
 mod records;
 mod session;
 
-const FRAME_QUEUE: usize = 65_536;
+pub(crate) const FRAME_QUEUE: usize = 65_536;
 
 /// Most reports kept with no session open: half a queue, so the next takes all and has room left.
 const LINE: usize = FRAME_QUEUE / 2;
@@ -395,11 +395,27 @@ impl Link {
         self.shared.report(frame, false);
     }
 
+    #[cfg(test)]
     pub(crate) fn queue_dispatched_on_session(
         &self,
         expected: u64,
         frame: gateway_frame::Frame,
     ) -> Result<(), SessionGone> {
+        self.shared
+            .report_dispatched_on_session(expected, frame)
+            .map_err(|(gone, teardown)| {
+                if let Some(teardown) = teardown {
+                    teardown.finish();
+                }
+                gone
+            })
+    }
+
+    pub(crate) fn queue_dispatched_on_session_deferred(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
         self.shared.report_dispatched_on_session(expected, frame)
     }
 
@@ -1218,6 +1234,30 @@ impl Open {
         }
         if let Some(panic) = first {
             resume_unwind(panic);
+        }
+    }
+}
+
+/// Session teardown returned to callers that must drop their own lock before waking `Link::closed`.
+#[must_use = "finish after dropping any caller lock"]
+pub(crate) struct DeferredClose(Option<Box<Open>>);
+
+impl DeferredClose {
+    fn new(open: Open) -> Self {
+        Self(Some(Box::new(open)))
+    }
+
+    pub(crate) fn finish(mut self) {
+        if let Some(open) = self.0.take() {
+            open.drop_contained();
+        }
+    }
+}
+
+impl Drop for DeferredClose {
+    fn drop(&mut self) {
+        if let Some(open) = self.0.take() {
+            open.drop_contained();
         }
     }
 }

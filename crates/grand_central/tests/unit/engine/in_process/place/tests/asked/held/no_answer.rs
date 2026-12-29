@@ -509,3 +509,88 @@ async fn hold_without_fallback_files_kept_ask_without_local_placement() {
     assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
     assert!(silent(&mut peer));
 }
+
+#[tokio::test(start_paused = true)]
+async fn no_fallback_unanswered_releases_engine_issued_ticket_on_one_slot_queue() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let mut document = in_part(admitting());
+    let written = json!({
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "retry_after_s": { "min": HINT, "max": HINT },
+            "queues": [{ "priority": TOP, "size": 1, "timeout_ms": 1000 }],
+        },
+    });
+    let admission: Admission = serde_json::from_value(written).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    let host = Host::of(holds(document), 1, &peer);
+
+    // Hold an engine-issued ticket (`LeaseId::OWN`, not on the asked file), turn it, and fail
+    // the re-ask through `place_saying_without_fallback`.
+    let first = host.engine.place(&host.request()).expect("first slot");
+    let waits = unanswered(&host, &mut peer, &host.request())
+        .await
+        .map(drop);
+    let Err(Unplaced::Held(engines)) = waits else {
+        panic!("expected engine-issued Held ticket: {waits:?}");
+    };
+    assert_ne!(engines.id & LeaseId::OWN, 0);
+    assert!(host.engine.asked_waiter(engines.id).is_none());
+
+    drop(first);
+    host.engine.upkeep(Instant::now());
+    assert_eq!(host.engine.turn(engines).await, Turn::Now);
+
+    let retry = PlaceRequest {
+        ticket: Some(engines),
+        ..host.request()
+    };
+    let asked = host
+        .engine
+        .place_asked(&host.link, &host.objects, &retry, Duration::ZERO)
+        .await;
+    assert!(asked.by_host().is_some());
+    let (res, gave_up) = asked.place_saying_without_fallback(&retry);
+    assert!(matches!(res, Err(Unplaced::Shed { .. })), "got {res:?}");
+    assert_eq!(gave_up, None);
+
+    // The engine-issued reservation must be gone so a new arrival takes the single slot at once.
+    let mut page = String::new();
+    host.engine.render_series(&mut page);
+    let waiting = r#"smg_policy_admission_held{admission="batch"} 0"#;
+    assert!(page.lines().any(|row| row == waiting), "leaked: {page}");
+    let next = host
+        .engine
+        .place(&host.request())
+        .expect("single slot is immediately free after release");
+
+    // Same release path when `hold_without_fallback` cannot keep an engine-issued ticket.
+    let waits2 = unanswered(&host, &mut peer, &host.request())
+        .await
+        .map(drop);
+    let Err(Unplaced::Held(engines2)) = waits2 else {
+        panic!("expected second engine-issued Held ticket: {waits2:?}");
+    };
+    drop(next);
+    host.engine.upkeep(Instant::now());
+    assert_eq!(host.engine.turn(engines2).await, Turn::Now);
+
+    let retry2 = PlaceRequest {
+        ticket: Some(engines2),
+        ..host.request()
+    };
+    let asked2 = host
+        .engine
+        .place_asked(&host.link, &host.objects, &retry2, Duration::ZERO)
+        .await;
+    assert!(asked2.hold_without_fallback(&retry2).is_none());
+    let mut page2 = String::new();
+    host.engine.render_series(&mut page2);
+    assert!(page2.lines().any(|row| row == waiting), "leaked2: {page2}");
+    let final_slot = host
+        .engine
+        .place(&host.request())
+        .expect("single slot is immediately free after hold_without_fallback");
+    drop(final_slot);
+}

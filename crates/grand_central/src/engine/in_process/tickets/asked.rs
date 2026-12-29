@@ -429,6 +429,15 @@ impl InProcess {
         follows_own.then(|| counted_at_mint(stated))
     }
 
+    pub(in crate::engine::in_process) fn end_no_fallback_ticket(&self, stated: Ticket) {
+        if self
+            .asked_ended_as(stated.id, Some(ReleaseReason::Abandoned), TicketEnd::Turn)
+            .is_none()
+        {
+            self.given_up(stated.id);
+        }
+    }
+
     /// `None` for a number that is not this file's; else whether the ticket left the file here as
     /// one that followed a ticket the file minted itself.
     fn asked_ended_as(&self, id: u64, said: Option<ReleaseReason>, end: TicketEnd) -> Option<bool> {

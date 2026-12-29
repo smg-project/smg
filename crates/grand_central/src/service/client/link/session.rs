@@ -894,7 +894,7 @@ impl Shared {
         &self,
         expected: u64,
         frame: gateway_frame::Frame,
-    ) -> Result<(), SessionGone> {
+    ) -> Result<(), (SessionGone, Option<super::DeferredClose>)> {
         let info = match &frame {
             gateway_frame::Frame::Dispatched(sent) => {
                 Some((sent.side(), sent.lease_id, sent.target_index))
@@ -903,10 +903,10 @@ impl Shared {
         };
         let mut state = self.state.lock();
         let Some(open) = state.open.as_ref() else {
-            return Err(SessionGone::Closed);
+            return Err((SessionGone::Closed, None));
         };
         if state.session != expected {
-            return Err(SessionGone::Changed);
+            return Err((SessionGone::Changed, None));
         }
         let close_full = match open.reports.try_send((frame, None)) {
             Ok(()) => {
@@ -919,10 +919,10 @@ impl Shared {
             Err(mpsc::error::TrySendError::Closed(_)) => None,
         };
         drop(state);
-        if let Some(open) = close_full {
-            open.drop_contained();
-        }
-        Err(SessionGone::Closed)
+        Err((
+            SessionGone::Closed,
+            close_full.map(super::DeferredClose::new),
+        ))
     }
 
     pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {

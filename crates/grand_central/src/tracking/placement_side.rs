@@ -25,7 +25,7 @@ use crate::engine::{
 #[cfg(feature = "follower")]
 use crate::{
     engine::{DecodeAsked, GivenUp},
-    service::client::SessionGone,
+    service::client::{DeferredClose, SessionGone},
     worker_host::Objects,
 };
 
@@ -204,7 +204,11 @@ impl Of {
     }
 
     #[cfg(feature = "follower")]
-    fn try_sent_on_session(&mut self, side: Side, expected: u64) -> Result<(), SessionGone> {
+    fn try_sent_on_session(
+        &mut self,
+        side: Side,
+        expected: u64,
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
         match self {
             Self::Whole(placement) => placement.try_sent_on_session(side, expected),
             Self::Shared(pair) => {
@@ -427,7 +431,10 @@ impl PlacementSide {
     }
 
     #[cfg(feature = "follower")]
-    pub(super) fn try_sent_on_session(&mut self, expected: u64) -> Result<(), SessionGone> {
+    pub(super) fn try_sent_on_session(
+        &mut self,
+        expected: u64,
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
         match &mut self.kept {
             Kept::Own(of) => of.try_sent_on_session(self.side, expected),
             Kept::Told(told) => told.lock().of.try_sent_on_session(self.side, expected),
