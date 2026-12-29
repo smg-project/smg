@@ -389,6 +389,10 @@ impl TokenizerLoadFailures {
         let reserve = needs_restore();
         if reserve {
             entry.or_default().pending_restores += 1;
+        } else if let Entry::Occupied(mut occupied) = entry {
+            // Permanent release while a load is still retiring: that job already published and
+            // will not republish, so it must not suppress fresh imports for the same candidate.
+            occupied.get_mut().active_candidates.clear();
         }
         Some((taken, reserve))
     }
@@ -466,6 +470,7 @@ impl TokenizerLoadFailures {
         state.pending_recoveries.clear();
         state.reconcile_armed_workers.clear();
         if state.has_active() {
+            state.active_candidates.clear();
             state.removed_during_flight = true;
             state.pending_failure = None;
             return false;

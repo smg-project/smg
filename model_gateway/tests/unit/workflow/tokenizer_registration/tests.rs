@@ -4186,3 +4186,101 @@ fn should_submit_direct_deduplicates_in_flight_candidates_except_when_removed() 
     assert!(failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
     assert!(failures.blocks_reconcile("m", "/src/a", Some("/tpl/a.jinja")));
 }
+
+#[test]
+fn mid_flight_removal_invalidates_pre_removal_candidates_after_different_source_import() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+
+    // Job A starts and (conceptually) publishes before DELETE removes the entry while A is
+    // still tracked in flight.
+    failures.load_started_job(
+        "m",
+        "j-a-old",
+        ("/src/a".to_owned(), Some("/tpl/a.jinja".to_owned())),
+    );
+    failures.record_removed("m");
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert_eq!(failures.active_candidate_count("m"), 0);
+
+    // A fresh import with source B starts and clears `removed_during_flight`.
+    assert!(failures.should_submit_direct("m", "/src/b", Some("/tpl/b.jinja")));
+    failures.load_started_job(
+        "m",
+        "j-b",
+        ("/src/b".to_owned(), Some("/tpl/b.jinja".to_owned())),
+    );
+    assert_eq!(failures.in_flight_count("m"), 2);
+    // Source B is deduplicated while its post-removal job is active.
+    assert!(!failures.should_submit_direct("m", "/src/b", Some("/tpl/b.jinja")));
+    assert!(failures.blocks_reconcile("m", "/src/b", Some("/tpl/b.jinja")));
+
+    // A fresh import with original source A must NOT be suppressed by pre-removal `j-a-old`,
+    // which will retire without republishing.
+    assert!(failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+    assert!(!failures.blocks_reconcile("m", "/src/a", Some("/tpl/a.jinja")));
+
+    // Once the fresh A job starts, duplicates of A are deduplicated again.
+    failures.load_started_job(
+        "m",
+        "j-a-new",
+        ("/src/a".to_owned(), Some("/tpl/a.jinja".to_owned())),
+    );
+    assert!(!failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+    assert_eq!(failures.in_flight_count("m"), 3);
+
+    // Pre-removal `j-a-old` retiring must not disturb `j-b` or `j-a-new`, and failing `j-b`
+    // must still keep `j-a-new` tracked until it completes.
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-a-old"));
+    assert_eq!(failures.in_flight_count("m"), 2);
+    assert!(!failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-b"), "b failed", |_| false)
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert!(!failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-a-new"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+}
+
+#[test]
+fn permanent_release_invalidates_active_candidates_while_retiring_job_is_in_flight() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+
+    failures.load_started_job(
+        "m",
+        "j-1",
+        ("/src/a".to_owned(), Some("/tpl/a.jinja".to_owned())),
+    );
+    assert!(!failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+
+    // A release that reserves a restore keeps existing active candidates intact.
+    assert_eq!(
+        failures.take_for_restore("m", || Some("entry"), || true),
+        Some(("entry", true))
+    );
+    assert!(!failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+    failures.finish_completion(
+        &registry,
+        &workers,
+        "m",
+        None,
+        CompletionKind::RestoreSuccess,
+    );
+
+    // A permanent release (no restore) removes the published entry while `j-1` has not yet
+    // retired, so a fresh import for `/src/a` must submit instead of being deduplicated.
+    assert_eq!(
+        failures.take_for_restore("m", || Some("entry"), || false),
+        Some(("entry", false))
+    );
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert_eq!(failures.active_candidate_count("m"), 0);
+    assert!(failures.should_submit_direct("m", "/src/a", Some("/tpl/a.jinja")));
+
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-1"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+}

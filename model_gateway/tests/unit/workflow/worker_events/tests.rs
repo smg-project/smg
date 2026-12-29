@@ -2531,6 +2531,34 @@ async fn fresh_import_loads_tokenizer_after_removal_and_deduplicates_remaining_r
         );
     }
 
+    // 3. Mid-flight removal followed by a fresh import with a different source must not let
+    //    the pre-removal candidate suppress a subsequent fresh import of the original source.
+    app.tokenizer_load_failures.load_started_job(
+        "removed-cross-source",
+        "pre-delete-src-a",
+        ("/engines/src-a".to_owned(), None),
+    );
+    app.tokenizer_load_failures
+        .record_removed("removed-cross-source");
+    register_grpc_import(
+        &app,
+        "grpc://10.0.0.12:8000",
+        None,
+        "removed-cross-source",
+        "/engines/src-b",
+        None,
+    );
+    for rank in 0..2 {
+        register_grpc_import(
+            &app,
+            "grpc://10.0.0.13:8000",
+            Some((rank, 2)),
+            "removed-cross-source",
+            "/engines/src-a",
+            None,
+        );
+    }
+
     wait_for_event_fence(&app, "removed-import-done").await;
 
     let load = |model: &str, src: &str| (model.to_owned(), src.to_owned(), None);
@@ -2539,6 +2567,8 @@ async fn fresh_import_loads_tokenizer_after_removal_and_deduplicates_remaining_r
         vec![
             load("removed-idle", "/engines/removed-idle"),
             load("removed-in-flight", "/engines/removed-in-flight"),
+            load("removed-cross-source", "/engines/src-b"),
+            load("removed-cross-source", "/engines/src-a"),
         ]
     );
 }
