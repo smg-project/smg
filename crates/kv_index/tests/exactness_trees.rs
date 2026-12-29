@@ -825,11 +825,13 @@ mod use_order {
         Match(usize),
         InsertElsewhere,
         HitElsewhere,
+        MissElsewhere,
         EvictElsewhere,
         EvictNothing,
     }
     use Step::{
         EvictElsewhere, EvictNothing, Hit, HitElsewhere, Insert, InsertElsewhere, Lookup, Match,
+        MissElsewhere,
     };
 
     const STEPS: [Step; 11] = [
@@ -854,7 +856,7 @@ mod use_order {
         fn separates(self) -> bool {
             matches!(
                 self,
-                Insert(_) | InsertElsewhere | EvictElsewhere | EvictNothing
+                Insert(_) | InsertElsewhere | MissElsewhere | EvictElsewhere | EvictNothing
             )
         }
     }
@@ -869,32 +871,35 @@ mod use_order {
 
     /// Whether the order puts `newer` after `older`, by the log alone.
     fn ordered(log: &[Done], older: usize, newer: usize, matches_count: bool) -> bool {
-        let after = |step: &Done, but: &Done| {
+        let after = |step: &Done| {
             let mut uses = log.iter().filter(|done| done.step.uses(older));
-            uses.all(|used| ptr::eq(used, but) || used.returned < step.began)
+            uses.all(|used| ptr::eq(used, step) || used.returned < step.began)
         };
         log.iter()
-            .filter(|last| last.step.uses(newer) && after(last, last))
+            .filter(|last| last.step.uses(newer) && after(last))
             .filter(|last| matches_count || !matches!(last.step, Match(_)))
             .any(|last| {
                 log.iter()
                     .filter(|mid| mid.step.separates())
-                    .any(|mid| after(mid, mid) && (ptr::eq(mid, last) || mid.returned < last.began))
+                    .any(|mid| after(mid) && (ptr::eq(mid, last) || mid.returned < last.began))
             })
     }
 
     /// What the trait of both trees leaves out.
     trait Uses: RadixTree<Key: Sync> {
-        /// A fused hit that calls `inside` after its match and before its insert.
-        fn hit(&self, key: &Self::Key, tenant: &str, inside: &dyn Fn());
+        /// A fused request that calls `inside` after its match and before its insert. It matches the
+        /// whole key if it is a `hit`, and else nothing.
+        fn fused(&self, key: &Self::Key, tenant: &str, hit: bool, inside: &dyn Fn());
         fn lookup(&self, key: &Self::Key, tenant: &str);
         fn evict_to(&self, size: usize);
         fn size(&self) -> usize;
     }
 
     impl Uses for StringTree {
-        fn hit(&self, key: &str, tenant: &str, inside: &dyn Fn()) {
-            self.match_and_insert_with(key, |_| {
+        fn fused(&self, key: &str, tenant: &str, hit: bool, inside: &dyn Fn()) {
+            self.match_and_insert_with(key, |found| {
+                let whole = found.input_char_count;
+                assert_eq!(found.matched_char_count, if hit { whole } else { 0 });
                 inside();
                 Some(tenant)
             });
@@ -914,8 +919,10 @@ mod use_order {
     }
 
     impl Uses for TokenTree {
-        fn hit(&self, key: &[u32], tenant: &str, inside: &dyn Fn()) {
-            self.match_and_insert_with(key, |_| {
+        fn fused(&self, key: &[u32], tenant: &str, hit: bool, inside: &dyn Fn()) {
+            self.match_and_insert_with(key, |found| {
+                let whole = found.input_token_count;
+                assert_eq!(found.matched_token_count, if hit { whole } else { 0 });
                 inside();
                 Some(tenant)
             });
@@ -970,11 +977,12 @@ mod use_order {
             let (tree, began) = (&self.tree, tick());
             match step {
                 Insert(leaf) => tree.insert(self.leaves[leaf], "owner"),
-                Hit(leaf) => tree.hit(self.leaves[leaf], "owner", inside),
+                Hit(leaf) => tree.fused(self.leaves[leaf], "owner", true, inside),
                 Lookup(leaf) => tree.lookup(self.leaves[leaf], "owner"),
                 Match(leaf) => assert!(tree.prefix_match(self.leaves[leaf]).is_some()),
                 InsertElsewhere => tree.insert(self.elsewhere, "other"),
-                HitElsewhere => tree.hit(self.elsewhere, "other", inside),
+                HitElsewhere => tree.fused(self.elsewhere, "other", true, inside),
+                MissElsewhere => tree.fused(self.elsewhere, "other", false, inside),
                 EvictElsewhere => tree.evict_to(tree.size() - 1),
                 EvictNothing => tree.evict_to(usize::MAX),
             }
@@ -1020,9 +1028,9 @@ mod use_order {
         assert!(found[1] > found[0], "open and decided: {found:?}");
     }
 
-    /// One thread stops inside a fused hit while another takes three steps, and goes on beside two
-    /// more.
-    fn check_uses_beside_a_held_hit<T: Uses>(
+    /// One thread stops inside a fused request, a hit or a miss, while another takes three steps, and
+    /// goes on beside two more.
+    fn check_uses_beside_a_held_request<T: Uses>(
         tree: impl Fn() -> T,
         spare: &[&T::Key],
         keys: [&T::Key; 3],
@@ -1031,31 +1039,35 @@ mod use_order {
         let mut decided = 0;
         for round in 0..4_000 {
             let (world, mut log) = World::new(tree(), spare, keys);
+            // Beside a request for a third leaf, the order also decides about the uses inside it.
+            let fused = [Hit(0), Hit(1), HitElsewhere, MissElsewhere][round % 4];
+            if fused == HitElsewhere {
+                log.push(world.run(InsertElsewhere));
+            }
             let (entered, inside) = mpsc::channel();
             let (release, released) = mpsc::channel::<()>();
             thread::scope(|scope| {
                 let world = &world;
                 let held = scope.spawn(move || {
-                    // Beside a hit on a third leaf, the order also decides about the uses inside it.
-                    let held = [Hit(0), Hit(1), HitElsewhere][round % 3];
-                    world.run_with(held, &|| {
+                    world.run_with(fused, &|| {
                         entered.send(()).expect("the other thread is gone");
-                        // An error means that the other thread failed: its panic is to show.
+                        // Nothing is ever sent. This returns when the other thread drops its sender:
+                        // before its fourth step, or as it unwinds.
                         let _ = released.recv();
                     })
                 });
                 inside
                     .recv()
-                    .expect("the held hit never reached its insert");
+                    .expect("the held request never reached its insert");
                 let mut release = Some(release);
                 for place in 0..5 {
                     if place == 3 {
                         drop(release.take());
                     }
-                    let pick = round / 3 * 7_919 / STEPS.len().pow(place) % STEPS.len();
+                    let pick = round / 4 * 7_919 / STEPS.len().pow(place) % STEPS.len();
                     log.push(world.run(STEPS[pick]));
                 }
-                let held = held.join().expect("the held hit panicked");
+                let held = held.join().expect("the held request panicked");
                 let within =
                     |done: &&Done| held.began < done.began && done.returned < held.returned;
                 assert!(
@@ -1101,9 +1113,9 @@ mod use_order {
     }
 
     #[test]
-    fn string_tree_eviction_keeps_the_order_beside_a_held_hit() {
+    fn string_tree_eviction_keeps_the_order_beside_a_held_request() {
         let _clock = string_clock();
-        check_uses_beside_a_held_hit(
+        check_uses_beside_a_held_request(
             StringTree::new,
             &SPARE,
             TEXTS,
@@ -1112,9 +1124,14 @@ mod use_order {
     }
 
     #[test]
-    fn token_tree_eviction_keeps_the_order_beside_a_held_hit() {
+    fn token_tree_eviction_keeps_the_order_beside_a_held_request() {
         with_pages(|spare, keys| {
-            check_uses_beside_a_held_hit(TokenTree::new, spare, keys, TOKEN_MATCHES_KEEP_THE_ORDER);
+            check_uses_beside_a_held_request(
+                TokenTree::new,
+                spare,
+                keys,
+                TOKEN_MATCHES_KEEP_THE_ORDER,
+            );
         });
     }
 

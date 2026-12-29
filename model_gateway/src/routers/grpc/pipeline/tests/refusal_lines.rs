@@ -12,7 +12,10 @@ fn marked(response: &Response) -> bool {
 
 #[tokio::test]
 async fn a_refusal_block_with_a_503_leaves_the_report_to_the_access_log() {
-    use placement::hold::{engine_under, holding_spec, limited_spec};
+    use placement::{
+        hold::{engine_under, holding_spec, limited_spec},
+        tests::engine_registry,
+    };
 
     let registry = Arc::new(WorkerRegistry::new());
     register_worker(&registry, 1, WorkerType::Regular);
@@ -21,7 +24,7 @@ async fn a_refusal_block_with_a_503_leaves_the_report_to_the_access_log() {
         "refusal": { "status": 503 }
     }]);
     let spec = limited_spec(holding_spec(1000, false), limits);
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     policies.set_engine(engine_under(&registry, &spec));
     let deps = PipelineDeps::new(
         registry.clone(),
@@ -370,7 +373,7 @@ async fn both_doors_over(
     let components = shared_components(tokenizer_registry, worker_registry.clone(), false);
     let deps = PipelineDeps::new(
         worker_registry,
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        Arc::new(placement::tests::placing("random")),
         None,
         None,
         Duration::from_secs(60),
