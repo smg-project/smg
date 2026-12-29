@@ -26,6 +26,7 @@ mod bed;
 #[cfg(feature = "discovery")]
 mod join_leave;
 mod leader_killed;
+mod leader_paused;
 mod load;
 mod many_gateways;
 mod worker_churn;
