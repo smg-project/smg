@@ -5423,7 +5423,7 @@ mod tests {
         }
         let unkeyed = ["request-5", "request-6"].map(|rid| pick(None, rid));
         assert_ne!(unkeyed[0], unkeyed[1], "with no header, each id is a key");
-        assert_eq!(pick(None, "request-5_t2"), unkeyed[0]);
+        assert_eq!(pick(None, "request-6_t2"), unkeyed[1]);
     }
 
     #[test]
