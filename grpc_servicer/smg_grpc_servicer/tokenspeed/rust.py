@@ -425,9 +425,7 @@ def server_facts(server_args: Any) -> dict[str, Any]:
             settled.resolve_model_defaults()
             grammar_backend = tokenspeed_grammar_backend(settled)
     grammar_backend_entry(args_dict, grammar_backend)
-    # The vocabulary of structural-tag nodes that backend takes, when the
-    # xgrammar installed beside the engine predates the current one: the
-    # Router spells such a worker's structural tags in the older vocabulary.
+    # The vocabulary of structural-tag nodes that backend takes.
     structural_tag_vocabulary_entry(args_dict, grammar_backend)
     # The encode role's worker names its own address in every encode request
     # (the Rust servicer reads it off these args, next to the bootstrap port).
