@@ -4679,7 +4679,7 @@ mod tests {
         policy
             .open_repair_stream("test-model", TreeKind::Token)
             .expect("token tree should be initialized")
-            .any(|entry| {
+            .any(|(entry, _)| {
                 matches!(
                     entry,
                     RepairEntry::Token {
