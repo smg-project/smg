@@ -3533,6 +3533,104 @@ fn assert_tojson_cache_separates(
 }
 
 #[test]
+fn qwen4_template_translates_openai_efforts_and_reports_on_off_words() {
+    const QWEN4: &str = "\
+{%- set enable_thinking = enable_thinking | default(none) -%}\
+{%- set reasoning_effort = reasoning_effort | default(none) -%}\
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}\
+{%- endif -%}\
+{%- if enable_thinking is none -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- elif enable_thinking -%}\
+{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- else -%}\
+{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = 'off' -%}\
+{%- endif -%}\
+effort={{ effort }}:{{ messages[0]['content'] }}:<think>{% if effort == 'off' %}</think>{% endif %}";
+
+    let mut state = ChatTemplateState::new(Some(QWEN4.to_string())).unwrap();
+    assert_eq!(
+        state.native_reasoning_effort_values(),
+        &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+    );
+    assert_eq!(state.native_reasoning_effort_off_values(), &["none", "off"]);
+
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    for (input, thinking, expected) in [
+        ("none", Some(false), "effort=off:hi:<think></think>"),
+        ("off", None, "effort=off:hi:<think></think>"),
+        ("minimal", Some(false), "effort=low:hi:<think>"),
+        ("low", None, "effort=low:hi:<think>"),
+        ("medium", None, "effort=high:hi:<think>"),
+        ("high", None, "effort=high:hi:<think>"),
+        ("xhigh", None, "effort=xhigh:hi:<think>"),
+        ("max", None, "effort=xhigh:hi:<think>"),
+        ("ultra", None, "effort=xhigh:hi:<think>"),
+    ] {
+        let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!(input))]);
+        let rendered = state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&kwargs),
+                    thinking,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{input}: {e}"));
+        assert_eq!(rendered, expected, "{input}");
+    }
+
+    for kwargs in [
+        HashMap::from([("reasoning_effort".to_string(), serde_json::json!("bogus"))]),
+        HashMap::from([
+            ("enable_thinking".to_string(), serde_json::json!(false)),
+            ("reasoning_effort".to_string(), serde_json::json!("minimal")),
+        ]),
+        HashMap::from([
+            ("enable_thinking".to_string(), serde_json::json!(true)),
+            ("reasoning_effort".to_string(), serde_json::json!("none")),
+        ]),
+    ] {
+        assert!(
+            state
+                .apply(
+                    &messages,
+                    ChatTemplateParams {
+                        add_generation_prompt: true,
+                        template_kwargs: Some(&kwargs),
+                        ..Default::default()
+                    },
+                )
+                .is_err(),
+            "{kwargs:?}"
+        );
+    }
+
+    state
+        .set("effort={{ reasoning_effort | default('unset') }}".to_string())
+        .unwrap();
+    assert!(state.native_reasoning_effort_values().is_empty());
+    let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!("medium"))]);
+    assert_eq!(
+        state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    template_kwargs: Some(&kwargs),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        "effort=medium"
+    );
+}
+
+#[test]
 fn prepared_tools_tojson_cache_separates_marked_and_unmarked_templates() {
     let specs = [crate::native::Added::plain("<|im_start|>".to_owned(), 1)];
     let controls = AddedTokens::build(&specs).unwrap().unwrap();

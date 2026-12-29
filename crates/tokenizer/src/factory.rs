@@ -336,6 +336,11 @@ pub fn discover_chat_template_in_dir(dir: &Path) -> Option<String> {
         }
     }
 
+    let compat_jinja_path = dir.join("tokenizer-compat").join("chat_template.jinja");
+    if compat_jinja_path.is_file() {
+        return compat_jinja_path.to_str().map(|s| s.to_string());
+    }
+
     None
 }
 
@@ -1252,6 +1257,42 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn discovery_falls_back_to_tokenizer_compat_jinja() {
+        use crate::chat_template::ChatTemplateParams;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("tiktoken.model"), "YQ== 0\n").unwrap();
+        std::fs::write(path.join("tokenizer_config.json"), "{}").unwrap();
+        std::fs::create_dir(path.join("tokenizer-compat")).unwrap();
+        std::fs::write(
+            path.join("tokenizer-compat").join("chat_template.jinja"),
+            "compat:{{ messages[0]['content'] }}",
+        )
+        .unwrap();
+        let messages = [json!({"role": "user", "content": "hi"})];
+        let loaded = create_tokenizer(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            loaded
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "compat:hi"
+        );
+        std::fs::write(
+            path.join("chat_template.jinja"),
+            "root:{{ messages[0]['content'] }}",
+        )
+        .unwrap();
+        let root_wins = create_tokenizer(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            root_wins
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "root:hi"
+        );
     }
 
     #[test]

@@ -92,6 +92,20 @@ pub const REASONING_EFFORT_ON_VALUES: &[&str] = &["high"];
 /// `reasoning_effort` values that switch it off.
 pub const REASONING_EFFORT_OFF_VALUES: &[&str] = &["no_think"];
 
+const QWEN4_EFFORT_ON_VALUES: &[&str] =
+    &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const QWEN4_EFFORT_OFF_VALUES: &[&str] = &["none", "off"];
+
+fn map_qwen4_effort(value: &JsonValue) -> Option<&'static str> {
+    match value.as_str()? {
+        "none" | "off" => Some("off"),
+        "minimal" | "low" => Some("low"),
+        "medium" | "high" => Some("high"),
+        "xhigh" | "max" | "ultra" => Some("xhigh"),
+        _ => None,
+    }
+}
+
 impl ThinkingKeyName {
     /// The template kwarg name this toggle uses.
     pub fn as_kwarg(self) -> &'static str {
@@ -6593,6 +6607,7 @@ pub struct ChatTemplateState {
     /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's), as
     /// its renders show.
     thinking_mode_words: bool,
+    qwen4_efforts: bool,
     /// Whether the template injects `<think>` in the generation prompt.
     think_in_prefill: bool,
     /// Whether the generation prompt opens a `<think>` block it does not
@@ -6691,6 +6706,7 @@ impl ChatTemplateState {
             thinking_key_name,
             enable_thinking_alias: false,
             thinking_mode_words: false,
+            qwen4_efforts: false,
             think_in_prefill,
             prefill_opens_think_block,
             developer_role_supported,
@@ -6734,6 +6750,7 @@ impl ChatTemplateState {
                 || tool_use.thinking_key_name != state.thinking_key_name
                 || tool_use.enable_thinking_alias != state.enable_thinking_alias
                 || tool_use.thinking_mode_words != state.thinking_mode_words
+                || tool_use.qwen4_efforts != state.qwen4_efforts
                 || tool_use.think_in_prefill != state.think_in_prefill
                 || tool_use.prefill_opens_think_block != state.prefill_opens_think_block
             {
@@ -6890,6 +6907,7 @@ impl ChatTemplateState {
             // answers.
             && other.enable_thinking_alias == self.enable_thinking_alias
             && other.thinking_mode_words == self.thinking_mode_words
+            && other.qwen4_efforts == self.qwen4_efforts
             && other.think_in_prefill == self.think_in_prefill
             && other.prefill_opens_think_block == self.prefill_opens_think_block
             // The answer the gateway reads: a named pair's comes from its
@@ -6910,6 +6928,7 @@ impl ChatTemplateState {
             thinking_key_name: None,
             enable_thinking_alias: false,
             thinking_mode_words: false,
+            qwen4_efforts: false,
             think_in_prefill: false,
             prefill_opens_think_block: false,
             developer_role_supported: true,
@@ -7158,6 +7177,35 @@ impl ChatTemplateState {
                     false
                 }
             });
+        }
+
+        let mut params = params;
+        let mapped_kwargs = if self.qwen4_efforts {
+            params
+                .template_kwargs
+                .and_then(|kwargs| kwargs.get("reasoning_effort"))
+                .and_then(map_qwen4_effort)
+                .and_then(|effort| {
+                    params.thinking = None;
+                    let unchanged = params
+                        .template_kwargs
+                        .and_then(|kwargs| kwargs.get("reasoning_effort"))
+                        .and_then(JsonValue::as_str)
+                        == Some(effort);
+                    (!unchanged).then(|| {
+                        let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
+                        kwargs.insert(
+                            "reasoning_effort".to_string(),
+                            JsonValue::String(effort.to_string()),
+                        );
+                        kwargs
+                    })
+                })
+        } else {
+            None
+        };
+        if let Some(kwargs) = mapped_kwargs.as_ref() {
+            params.template_kwargs = Some(kwargs);
         }
 
         // Apply the thinking preference under the template's own toggle key
@@ -7521,6 +7569,7 @@ impl ChatTemplateState {
             thinking_key_name: self.thinking_key_name,
             enable_thinking_alias: self.enable_thinking_alias,
             thinking_mode_words: self.thinking_mode_words,
+            qwen4_efforts: self.qwen4_efforts,
             think_in_prefill: self.think_in_prefill,
             prefill_opens_think_block: self.prefill_opens_think_block,
             developer_role_supported: self.developer_role_supported,
@@ -7971,6 +8020,9 @@ impl ChatTemplateState {
 
     /// `reasoning_effort` values that turn thinking on for this template.
     pub fn native_reasoning_effort_values(&self) -> &'static [&'static str] {
+        if self.qwen4_efforts {
+            return QWEN4_EFFORT_ON_VALUES;
+        }
         match self.thinking_key_name {
             Some(ThinkingKeyName::ReasoningEffort) => REASONING_EFFORT_ON_VALUES,
             _ => &[],
@@ -7979,6 +8031,9 @@ impl ChatTemplateState {
 
     /// `reasoning_effort` values that turn thinking off for this template.
     pub fn native_reasoning_effort_off_values(&self) -> &'static [&'static str] {
+        if self.qwen4_efforts {
+            return QWEN4_EFFORT_OFF_VALUES;
+        }
         match self.thinking_key_name {
             Some(ThinkingKeyName::ReasoningEffort) => REASONING_EFFORT_OFF_VALUES,
             _ => &[],
@@ -8201,6 +8256,45 @@ impl ChatTemplateState {
         })
     }
 
+    fn uses_qwen4_efforts(&self) -> bool {
+        if self.env.is_none() || !self.reads("reasoning_effort") {
+            return false;
+        }
+        let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+        let now = render_instant();
+        let render = |effort: &str| {
+            let kwargs = HashMap::from([(
+                "reasoning_effort".to_string(),
+                JsonValue::String(effort.to_string()),
+            )]);
+            let params = ChatTemplateParams {
+                add_generation_prompt: true,
+                template_kwargs: Some(&kwargs),
+                now: Some(now),
+                ..Default::default()
+            };
+            self.apply(&messages, params).ok()
+        };
+        let Some(off) = render("off") else {
+            return false;
+        };
+        let Some(low) = render("low") else {
+            return false;
+        };
+        let Some(high) = render("high") else {
+            return false;
+        };
+        let Some(xhigh) = render("xhigh") else {
+            return false;
+        };
+        off != low
+            && low != high
+            && high != xhigh
+            && ["none", "minimal", "medium", "max"]
+                .into_iter()
+                .all(|effort| render(effort).is_none())
+    }
+
     /// The answers read from the template's behaviour once its environment
     /// is in place: how it writes a history tool call's arguments, the
     /// thinking switch's key and its default where its renders say them
@@ -8212,6 +8306,7 @@ impl ChatTemplateState {
         self.raw_tool_call_arguments = self.writes_tool_call_arguments_as_text();
         self.enable_thinking_alias = false;
         self.thinking_mode_words = false;
+        self.qwen4_efforts = false;
         if let Some(rendered) = self.rendered_thinking_key(boolean_toggle) {
             self.thinking_key_name = Some(rendered.key);
             if let Some(toggle) = rendered.toggle {
@@ -8226,6 +8321,7 @@ impl ChatTemplateState {
         if !self.prefill_opens_think_block {
             self.prefill_opens_think_block = self.rendered_prefill_opens_think_block();
         }
+        self.qwen4_efforts = self.uses_qwen4_efforts();
     }
 
     /// Whether one bare user turn's prompt, as the template renders it with

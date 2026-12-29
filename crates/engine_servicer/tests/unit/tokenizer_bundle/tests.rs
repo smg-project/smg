@@ -60,6 +60,25 @@ fn selection_matches_the_python_builder() {
 }
 
 #[test]
+fn selection_includes_tokenizer_compat_chat_template() {
+    let dir = tempfile::tempdir().unwrap();
+    touch(dir.path(), "tiktoken.model");
+    fs::create_dir(dir.path().join("tokenizer-compat")).unwrap();
+    touch(dir.path(), "tokenizer-compat/chat_template.jinja");
+    touch(dir.path(), "tokenizer-compat/tokenizer.json");
+
+    let bundle = TokenizerBundle::build(dir.path()).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(bundle.zip.as_slice())).unwrap();
+    let names: Vec<String> = (0..archive.len())
+        .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["tiktoken.model", "tokenizer-compat/chat_template.jinja"]
+    );
+}
+
+#[test]
 fn an_empty_or_missing_directory_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing");
