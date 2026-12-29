@@ -11,7 +11,7 @@ use crate::{
         common::{
             attempt_ledger::mark_pending_charge,
             pd_failure::{PdSide, SidePhase},
-            prefill_admission::PrefillLoadGuard,
+            prefill_load::PrefillLoadGuard,
             retry::mark_non_retryable,
         },
         error,

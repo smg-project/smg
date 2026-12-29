@@ -74,6 +74,7 @@ struct Cell {
     callers: usize,
     decisions: u64,
     reports: bool,
+    over_limit: bool,
     not_ready: usize,
     ready: usize,
     overloaded: bool,
@@ -111,6 +112,7 @@ fn cell() -> Cell {
         callers: 1,
         decisions: 1_000_000,
         reports: true,
+        over_limit: true,
         not_ready: 0,
         ready: 0,
         overloaded: false,
@@ -167,6 +169,7 @@ fn cell() -> Cell {
             "--callers" => cell.callers = value.parse().unwrap(),
             "--decisions" => cell.decisions = value.parse().unwrap(),
             "--reports" => cell.reports = value.parse().unwrap(),
+            "--over-limit" => cell.over_limit = value.parse().unwrap(),
             "--not-ready" => cell.not_ready = value.parse().unwrap(),
             "--ready" => cell.ready = value.parse().unwrap(),
             "--overloaded" => cell.overloaded = value.parse().unwrap(),
@@ -438,7 +441,30 @@ fn overload(fleet: &[Arc<dyn Worker>]) {
     }
 }
 
-fn reports(fleet: &[Arc<dyn Worker>]) -> Vec<(Arc<dyn Worker>, WorkerLoadResponse)> {
+/// `over_limit` leaves at least one worker of each pool of two or more over the default worker
+/// overload limit of 80 percent token usage; without it every worker reads under the limit.
+fn reports(
+    fleet: &[Arc<dyn Worker>],
+    over_limit: bool,
+) -> Vec<(Arc<dyn Worker>, WorkerLoadResponse)> {
+    let usages = if over_limit { 95 } else { 80 };
+    let mut usage: Vec<_> = (0..fleet.len() as u64)
+        .map(|i| mix(i * 16 + 2) % usages)
+        .collect();
+    if over_limit {
+        let mut pools: HashMap<_, (usize, usize, bool)> = HashMap::new();
+        for (i, worker) in fleet.iter().enumerate() {
+            let pool = (worker.model_id(), worker.worker_type().as_str());
+            let (_, size, over) = pools.entry(pool).or_insert((i, 0, false));
+            *size += 1;
+            *over |= usage[i] >= 80;
+        }
+        for (first, size, over) in pools.into_values() {
+            if size > 1 && !over {
+                usage[first] = 90;
+            }
+        }
+    }
     fleet
         .iter()
         .enumerate()
@@ -446,7 +472,7 @@ fn reports(fleet: &[Arc<dyn Worker>]) -> Vec<(Arc<dyn Worker>, WorkerLoadRespons
             let draw = |salt: u64| mix(i as u64 * 16 + salt);
             let mut report = one_rank_load(
                 (draw(1) % 8_192) as i32,
-                (draw(2) % 95) as f64 / 100.0,
+                usage[i] as f64 / 100.0,
                 if draw(3) % 4 == 0 {
                     0.0
                 } else {
@@ -870,7 +896,7 @@ fn build(cell: &Cell) -> Built {
     let mut receiver = None;
     let feed = cell.reports.then(|| {
         let feed = TestFeed::attached_to(|rx| receiver = rx);
-        let loads: HashMap<String, WorkerLoadResponse> = reports(&every)
+        let loads: HashMap<String, WorkerLoadResponse> = reports(&every, cell.over_limit)
             .into_iter()
             .map(|(worker, report)| (worker.url().to_owned(), report))
             .collect();
@@ -1252,6 +1278,9 @@ fn main() {
     }
     if cell.sticky {
         println!("override=true");
+    }
+    if !cell.over_limit {
+        println!("over_limit=false");
     }
     println!(
         "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes={} alloc_bytes_per_decision={} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",

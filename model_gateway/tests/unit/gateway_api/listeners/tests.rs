@@ -460,6 +460,55 @@ fn defaults_and_gateway_api_connection_limit_attribution() {
 }
 
 #[tokio::test]
+async fn invalid_http2_connection_window_fails_before_binding() {
+    for bytes in [65_534, 2_147_483_648] {
+        let config = ListenerSetConfig {
+            http2_connection_window_bytes: Some(bytes),
+            ..ListenerSetConfig::default()
+        };
+        let manager = ListenerManager::new(Router::new(), config);
+        let binding = ListenerBinding {
+            port: 0,
+            protocol: ListenerProtocol::Http,
+        };
+        assert!(matches!(
+            manager.reconcile(vec![binding]).await,
+            Err(ListenerError::Config(_))
+        ));
+        assert!(manager.active_addr(0).await.is_none());
+    }
+}
+
+/// Rebinding a port with TLS must preserve its HTTP/2 settings.
+#[tokio::test]
+async fn http2_connection_window_on_dynamic_http_and_https() {
+    use crate::server::tls::tests::assert_http2_windows;
+
+    let cert = generate_self_signed("localhost", &["localhost"], 1);
+    let root = openssl::x509::X509::from_pem(&cert.cert_pem).unwrap();
+    for bytes in [None, Some(8 * 1024 * 1024)] {
+        let config = ListenerSetConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            http2_connection_window_bytes: bytes,
+            ..ListenerSetConfig::default()
+        };
+        let manager = ListenerManager::new(Router::new(), config);
+        let https = ListenerProtocol::Https(SniTableConfig {
+            default: Some(cert.clone()),
+            ..SniTableConfig::default()
+        });
+        for (protocol, ca) in [(ListenerProtocol::Http, None), (https, Some(root.clone()))] {
+            manager
+                .reconcile(vec![ListenerBinding { port: 0, protocol }])
+                .await
+                .unwrap();
+            assert_http2_windows(manager.active_addr(0).await.unwrap(), ca, bytes).await;
+        }
+        manager.shutdown_all().await;
+    }
+}
+
+#[tokio::test]
 async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
     let cert_v1 = generate_self_signed("api.example.com", &["api.example.com"], 21);
     let cert_v2 = generate_self_signed("api.example.com", &["api.example.com"], 22);

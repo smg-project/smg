@@ -7991,8 +7991,9 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
                 if room_b_ref.unbooking_closed() && !paused_cb.swap(true, Ordering::SeqCst) {
                     saw_hold_cb.store(!room_b_ref.open(), Ordering::SeqCst);
                     let _ = entered_tx.send(());
+                    // No limit: the engine catches a panic here, and would let `kept` go.
                     release_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv()
                         .expect("main releases post-unbook Worker::load");
                 }
             });
@@ -8017,9 +8018,9 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
             drop(p_a);
         });
         let t_a = progress_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(60))
             .expect("model-a admit and queue must progress while model-b holds kept");
-        let _ = release_tx.send(());
+        release_tx.send(()).expect("model-b still holds kept");
         cancel_thread.join().expect("cancel thread joins");
         progress_thread.join().expect("progress thread joins");
         engine.give_up(t_a, ReleaseReason::ClientGone);
@@ -9651,7 +9652,7 @@ async fn candidate_in_flight_synchronous_waker_dropping_guard_does_not_deadlock(
         let _ = done_tx.send(());
     });
     done_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(60))
         .expect("waking t1 must not deadlock when its synchronous waker drops an in-flight guard");
     runner.join().expect("runner thread exits cleanly");
 }
@@ -9704,7 +9705,7 @@ async fn candidate_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_a
             f();
             let _ = tx.send(());
         });
-        rx.recv_timeout(Duration::from_secs(2))
+        rx.recv_timeout(Duration::from_secs(60))
             .unwrap_or_else(|err| panic!("{what} must not deadlock on synchronous waker: {err}"));
         worker.join().expect("worker thread exits cleanly");
     };

@@ -7,7 +7,7 @@ use smg_worker::test_support::RefusedAddress;
 use super::*;
 use crate::routers::{
     common::{
-        attempt_ledger::AttemptLedger, placement::tests::engine_on, prefill_admission::PrefillAhead,
+        attempt_ledger::AttemptLedger, placement::tests::engine_on, prefill_load::PrefillAhead,
     },
     grpc::{
         common::stages::{

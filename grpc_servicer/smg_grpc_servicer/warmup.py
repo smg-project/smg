@@ -126,6 +126,9 @@ REQUEST_TIMEOUT_SECS = 600.0
 #: clamps it: the engine gets a second to answer the shape before the request
 #: counts as failed and the pass ends on the budget.
 REQUEST_TIMEOUT_FLOOR_SECS = 1.0
+#: How long the flush lets SGLang and vLLM become idle first: a flush without a
+#: wait is refused while the last blocks are still copied to a host cache.
+FLUSH_IDLE_WAIT_SECS = 5.0
 #: The running window the staircase assumes when the engine's configuration
 #: does not state one (the engines' common default).
 DEFAULT_WINDOW = 128

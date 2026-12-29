@@ -486,7 +486,7 @@ Classic's recorded rows under a decay replay through the stage (`tests/classic/s
 With the classic policies a registration can name its model's policy.
 Under the engine the gateway follows the label where its document is built from the routing settings.
 
-The document's builder takes the label, and the engine's table of the workers' labels puts the document the gateway builds in force on the running engine (`engine/in_process/policy_labels.rs`, the gateway's host of it in `model_gateway/src/policies/labels.rs`).
+The document's builder takes the label, and the engine's table of the workers' labels puts the document the gateway builds in force on the running engine (`engine/in_process/policy_labels.rs`, the gateway's host of it in `model_gateway/src/engine_host/labels.rs`).
 A document put in force keeps the stages of a profile that did not change.
 What stays different from classic is named below, where it stands.
 

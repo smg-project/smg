@@ -567,7 +567,7 @@ On main four pickers pick so: round robin, `random`, `passthrough` and `best`.
 So the `bucket` preset decides a single request by one pick.
 A `least-cost` scorer with no send term and no signal term orders no single request's workers under round robin, `random` or `passthrough`, which read no score: the engine leaves it unasked there.
 
-A binding that names an admission that is on is decided by none: wherever this section asks for no shadow and no canary, it asks for no such admission too.
+A binding that names an admission that is on is decided by none: wherever this section asks for no shadow and no canary, it asks for no such admission too, but for the draw of two in step 3.
 
 A binding that lists labels is decided by none either, but for the pick that the one call for a request makes among the workers that carry them (section 3.1): wherever this section asks for no shadow and no canary, it asks for no label too.
 
@@ -689,7 +689,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    So does `consistent-hash` under a bounded-load rule, which holds a key's owner against the mean of the requests in flight.
    So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
 
-   A first attempt that states no demand and no budget is the exception, over 16 workers or more, where every single place of the document is a draw of two (step 3).
+   A first attempt that states no demand and no budget is the exception, over 16 workers or more, where every single place of the document is a draw of two under no load limit (step 3).
    Its place is drawn ahead of its making: the draw asks the rule of each worker drawn, and draws past one it refuses, as past one a filter refuses.
    So it compares two distinct uniform draws among the rule's workers the filters keep: the full path's pick.
    Past the draws' bound, or over a data-parallel engine's ranks, the rule is asked of the list and the full path decides.
@@ -808,9 +808,16 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    The worker is read once: one that leaves ready between that read and the call's answer is handed, as under a pick, and no alternate stands behind it.
    A plain request that states a rule and no budget is drawn among the workers its rule takes, over 16 workers or more with no such ranks (step 1).
 
+   A place whose admission states report-only load limits and nothing else is drawn too, where the engine ends no send under them ([admission-spec.md](admission-spec.md) names the terms).
+   One count of the admission's room says how many workers the verdicts refuse, and each write of a worker's marks keeps it.
+   It reads the marks as a verdict does, so a worker refused for want of a first judgment counts too.
+   At zero the draw stands as above.
+   Else the decision runs whole at that seed, under the verdicts.
+   A request that states a rule is asked its decision there.
+
    A document a binding of which asks a fact of the request in its `match` is asked that draw too, where every single place is such a place but for its match and the document's `view` lists no header.
    A match by the estimated uncached tokens is the exception here too: no request of such a document is drawn ahead of its making.
-   The binding of each single place names no sessions rule, no shadow, no canary, no label and no admission that is on.
+   The binding of each single place names no sessions rule, no shadow, no canary, no label and no admission that is on, but for such load limits.
    No single decision of the document reads who holds a prompt: under a binding that says `override: allowed`, that counts every profile.
    The call states the model, phase, tenant, priority band and prompt size without building the request.
    The binding those facts find names the profile that draws the place.

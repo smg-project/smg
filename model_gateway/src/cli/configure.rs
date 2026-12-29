@@ -1171,6 +1171,7 @@ impl CliArgs {
             .stream_body_stall_timeout_secs(self.serving.stream_body_stall_timeout_secs)
             .header_read_timeout_secs(self.serving.header_read_timeout_secs)
             .idle_connection_timeout_secs(self.serving.idle_connection_timeout_secs)
+            .http2_connection_window_bytes(self.serving.http2_connection_window_bytes)
             .max_connections(self.serving.max_connections)
             .enable_responses_websocket(self.serving.enable_responses_websocket)
             .admin_max_connections(self.serving.admin_max_connections)

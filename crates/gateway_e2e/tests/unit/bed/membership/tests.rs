@@ -1227,7 +1227,7 @@ async fn stop_propagates_missing_aborts_and_carries_over_from_same_snapshot() {
 }
 
 #[tokio::test]
-async fn join_worker_posts_role_and_bootstrap_port_for_disaggregated_workers() {
+async fn join_worker_posts_what_the_cell_states_of_the_worker() {
     let root = tempfile::tempdir().unwrap();
     let (worker_addr, _) = mock_server(|_, _| ok("OK"));
     let worker_port = port_of(&worker_addr);
@@ -1270,10 +1270,24 @@ async fn join_worker_posts_role_and_bootstrap_port_for_disaggregated_workers() {
             ports: (worker_port, admin_port),
             bootstrap_port: None,
         },
+        WorkerPlace {
+            spec: serde_yaml::from_str("{ name: o, provider: openai, joins: later }").unwrap(),
+            ports: (worker_port, admin_port),
+            bootstrap_port: None,
+        },
+        WorkerPlace {
+            spec: serde_yaml::from_str(
+                "{ name: g, provider: openai, joins: later, args: [--model, gpt] }",
+            )
+            .unwrap(),
+            ports: (worker_port, admin_port),
+            bootstrap_port: None,
+        },
     ];
 
-    bed.join_worker("p2").await.unwrap();
-    bed.join_worker("d2").await.unwrap();
+    for name in ["p2", "d2", "o", "g"] {
+        bed.join_worker(name).await.unwrap();
+    }
     bed.stop().await;
 
     let bodies = posted.lock().unwrap();
@@ -1288,6 +1302,16 @@ async fn join_worker_posts_role_and_bootstrap_port_for_disaggregated_workers() {
             json!({
                 "url": url,
                 "worker_type": "decode",
+            }),
+            json!({
+                "url": url,
+                "runtime_type": "external",
+                "models": [{ "id": "mock-model", "provider": "openai" }],
+            }),
+            json!({
+                "url": url,
+                "runtime_type": "external",
+                "models": [{ "id": "gpt", "provider": "openai" }],
             }),
         ]
     );

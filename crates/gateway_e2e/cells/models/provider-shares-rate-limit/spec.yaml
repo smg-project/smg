@@ -1,0 +1,17 @@
+# One binding takes every model, a provider's among them, to one admission: a
+# budget of 3 requests a minute, enforced. A bucket starts full: 3 requests,
+# then one more every 20 seconds.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  shared:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 3
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: shared

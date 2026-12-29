@@ -105,6 +105,41 @@ fn a_sides_pick_is_recorded_and_its_next_column_holds_it() {
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
+/// The record keys four blocks of a prompt.
+#[test]
+fn a_match_is_cut_where_the_prompt_goes_on_behind_the_last_block_of_the_record() {
+    let (affinity, _, _) = hosted(false);
+    let spec = paired_as(|mut document| {
+        document.view.max_block_hashes = 4;
+        document
+    });
+    let bed = Bed::new(affinity, spec, 2);
+    let hashed = |ids: &[u32]| {
+        PromptHashes::under_document(&bed.spec, Some(BLOCK), Some(ids), None, HashSeeds::PLAIN)
+    };
+    let sent = tokens(1_000, 20);
+    let asked = hashed(&sent);
+    let facts = request(&asked, 7, NOW);
+    let (column, read) = bed.column(&facts, Phase::Prefill);
+    let read = read.expect("the record speaks for the prefills");
+    record_by_column(&bed.pool, Phase::Prefill, &facts, read, &column, bed.ids[1]);
+    let stated = |ids: &[u32]| {
+        let (column, _) = bed.column(&request(&hashed(ids), 7, NOW), Phase::Prefill);
+        assert_eq!((column[0].predicted_blocks, column[0].cut), (0, false));
+        (column[1].predicted_blocks, column[1].cut)
+    };
+    assert_eq!(stated(&sent), (4, true));
+    assert_eq!(stated(&sent[..80]), (4, true), "one block goes on");
+    assert_eq!(stated(&sent[..79]), (4, false), "no whole block does");
+    assert_eq!(
+        stated(&sent[..48]),
+        (3, false),
+        "a short prompt ends itself"
+    );
+    let parted = [&sent[..48], &tokens(9_000, 17)[..]].concat();
+    assert_eq!(stated(&parted), (3, false), "it ends ahead of the last");
+}
+
 #[test]
 fn a_write_handed_no_entry_for_its_worker_is_no_repeat() {
     let (affinity, _, _) = hosted(false);

@@ -1968,7 +1968,23 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (worker("ranks: 2"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: openai"),
-            "the worker `idle`: `workers[].provider`",
+            "the worker `idle`: `workers[].provider` without `joins: later`",
+        ),
+        (
+            worker("provider: openai\n    joins: later\n    wire: grpc"),
+            "the worker `idle`: `workers[].provider` with `wire: grpc` or a `role`",
+        ),
+        (
+            worker("provider: openai\n    joins: later\n    role: decode"),
+            "the worker `idle`: `workers[].provider` with `wire: grpc` or a `role`",
+        ),
+        (
+            worker("provider: openai").replacen(
+                "workers:",
+                "controller: { replicas: [lead] }\nworkers:",
+                1,
+            ),
+            "`workers[].provider` under `controller`",
         ),
         (
             step("pause: idle"),
@@ -2058,10 +2074,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 2 of the expected answers: `received.fleet`",
         ),
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
-        (
-            worker("provider: ~"),
-            "the worker `idle`: `workers[].provider`",
-        ),
         (
             step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
             "step 3 of the script: `state_load.rank`",
@@ -2699,6 +2711,10 @@ expect:
         (
             "shows: Null joins.\nworkers: [{ name: a, joins: ~ }]\nscript: [{ send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
             "the worker `a`: `joins` is null",
+        ),
+        (
+            "shows: Null provider.\nworkers: [{ name: a, provider: ~ }]\nscript: [{ send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "the worker `a`: `provider` is null",
         ),
         (
             "shows: No start worker.\nworkers: [{ name: a, joins: later }]\nscript: [{ join: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",

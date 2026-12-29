@@ -45,7 +45,7 @@ use crate::{
             pd_admission,
             pd_failure::{deregistered_response, PdSide, SidePhase},
             placement::{CountAtSend, Placed, RequestEnd},
-            prefill_admission::{PrefillAhead, PrefillLoadGuard},
+            prefill_load::{PrefillAhead, PrefillLoadGuard},
             retry::mark_non_retryable,
             snapshot::WorkerRegistry,
         },
@@ -8250,7 +8250,7 @@ pub(crate) mod tests {
                         select_pair, tests::engine_on, PipelinePin, PlacementInputs, Stated,
                         WireConstraint,
                     },
-                    prefill_admission::hold_unbounded,
+                    prefill_load::hold_unbounded,
                     snapshot::{WorkerRegistry, WorkerRegistryExt},
                 },
                 grpc::{
