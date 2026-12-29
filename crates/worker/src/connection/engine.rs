@@ -184,6 +184,8 @@ pub trait EngineConnection: Any + Send + Sync {
     }
 
     /// Subscribe to the engine's KV cache events from `start_seq` on.
+    /// Here and on each stream below, a status without a source reads as the engine's own answer,
+    /// for all of its ranks: a failure of the connection keeps its error as the source.
     async fn subscribe_kv_events(
         &self,
         start_seq: u64,

@@ -6737,7 +6737,7 @@ async fn recovery_poll_completion_preserves_open_ordinary_engine_fetch() {
     );
     assert!(Arc::ptr_eq(&open.asked[0], &r0));
 
-    // On tick 2 rank 1's push has expired to Fallback, yet open.asked keeps it from double-polling.
+    // On tick 2 rank 1's push has expired to Fallback: it is asked over its own connection.
     let t1_tokio = tokio::time::Instant::now();
     poll_group(
         &monitor,
@@ -6750,9 +6750,12 @@ async fn recovery_poll_completion_preserves_open_ordinary_engine_fetch() {
     )
     .await;
     assert_eq!(
-        r1_polls.load(Ordering::SeqCst),
-        1,
-        "open ordinary fetch on rank 0 must prevent a duplicate ordinary fetch on rank 1"
+        (
+            r0_polls.load(Ordering::SeqCst),
+            r1_polls.load(Ordering::SeqCst)
+        ),
+        (1, 2),
+        "an open fetch of rank 0 holds up no fetch of rank 1"
     );
     r0_release.notify_one();
     poll_group(
@@ -6847,9 +6850,12 @@ async fn recovery_poll_completion_preserves_open_ordinary_engine_fetch() {
     )
     .await;
     assert_eq!(
-        b1_polls.load(Ordering::SeqCst),
-        1,
-        "late recovery poll whose mode became Fallback must not start a second ordinary fetch while rank 0 is open"
+        (
+            b0_polls.load(Ordering::SeqCst),
+            b1_polls.load(Ordering::SeqCst)
+        ),
+        (1, 2),
+        "a late recovery poll whose mode became Fallback is followed by one ordinary fetch"
     );
     b0_release.notify_one();
     poll_group(
@@ -7098,7 +7104,7 @@ async fn late_recovery_retry_runs_while_sibling_ordinary_fetch_is_open() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn open_engine_does_not_claim_non_recovery_rank_across_groups() {
+async fn two_groups_ask_a_failed_rank_once_while_its_sibling_is_open() {
     struct AgeSink {
         pushed_rank: usize,
         pushed_at: Instant,
@@ -7271,22 +7277,16 @@ async fn open_engine_does_not_claim_non_recovery_rank_across_groups() {
     );
 
     assert!(ran.load(Ordering::SeqCst));
-    assert_eq!(fast_open.answers.len(), 1);
-    assert!(!fast_open.claims.own.contains_key(&Arc::as_ptr(&r1).addr()));
-    let mut slow = Arc::try_unwrap(slow_open)
-        .ok()
-        .expect("callback dropped")
-        .into_inner();
     assert_eq!(
-        slow.answers.len(),
-        1,
-        "open 1s group must not claim Fallback rank 1 and block the 10s group's recovery poll"
+        (fast_open.answers.len(), slow_open.lock().answers.len()),
+        (2, 0),
+        "the 1s group asks rank 1 beside its open fetch of rank 0, and the 10s group leaves it"
     );
-    assert!(slow.claims.own.contains_key(&Arc::as_ptr(&r1).addr()));
-    let answer = futures::StreamExt::next(&mut slow.answers)
-        .await
-        .expect("recovery answer");
-    assert!(answer.recovery_only);
+    for _ in 0..2 {
+        futures::StreamExt::next(&mut fast_open.answers)
+            .await
+            .expect("each rank answers");
+    }
     assert_eq!(r1_polls.load(Ordering::SeqCst), 1);
     assert!(!r1_rt.transport_failure_pending());
 }

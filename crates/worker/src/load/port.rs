@@ -78,7 +78,7 @@ pub trait LoadSink: Send + Sync {
     fn poll_mode(&self, worker: &Arc<dyn Worker>, now: Instant, interval: Duration) -> PollMode;
 
     /// One engine's answer to the poll asked at `polled_at`, whole: its polled members, at least
-    /// one of which brought a row.
+    /// one of which brought a row. A gRPC rank is polled as an engine of its own, here and below.
     fn report(&self, answer: &[PolledMember<'_>], polled_at: Instant) -> PolledRanks;
 
     /// One engine's answer with no row for any of its polled members, a member whose own fetch
