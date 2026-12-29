@@ -64,6 +64,7 @@ from smg_grpc_servicer.sglang.scheduler_launcher import (
 from smg_grpc_servicer.sglang.scheduler_metrics import sidecar_port
 from smg_grpc_servicer.sglang.scheduler_watchdog import wait_for_scheduler_shutdown
 from smg_grpc_servicer.sglang.servicer import SGLangSchedulerServicer
+from smg_grpc_servicer.sglang.start_defaults import apply_start_defaults, start_defaults_enabled
 from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, warmup_inputs, warmup_wire
 from smg_grpc_servicer.warmup import parse_setting, plan_for, run_warmup
 
@@ -196,6 +197,7 @@ async def serve_grpc(
     # the entrypoint and every ServerArgs flag stay the same, and the Router
     # cannot tell them apart.
     try:
+        start_defaults_enabled()
         impl, origin = servicer_impl_source(server_args)
         announce_servicer_impl(impl, origin, SERVICER_IMPL_ENV, logger)
         if impl == "rust":
@@ -255,6 +257,7 @@ async def serve_grpc(
     # already published, provided it resolved any ``auto`` parser first:
     # SGLang refuses a declaration on a published record.
     resolve_server_args(server_args)
+    apply_start_defaults(server_args)
     resolve_auto_parsers(server_args)
     publish(server_args, role="tokenizer")
 

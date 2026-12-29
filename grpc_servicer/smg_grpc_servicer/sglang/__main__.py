@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> None:
 
     from smg_grpc_servicer.rust_lifecycle import ServicerConfigError, configuration_exit
     from smg_grpc_servicer.sglang import epd_plugin
+    from smg_grpc_servicer.sglang.start_defaults import remember_cli_argv, start_defaults_enabled
 
     load_plugins()
     server_args = prepare_server_args(argv)
@@ -95,6 +96,8 @@ def main(argv: list[str] | None = None) -> None:
     configure_logger(server_args)
     try:
         _check_managed_epd_plugin_allowed(epd_plugin.ENABLE_ENV, server_args)
+        remember_cli_argv(server_args, argv)
+        start_defaults_enabled()
         epd_plugin.native_launch(_run_serve_grpc, server_args)
     except ServicerConfigError as error:
         raise configuration_exit(error, logger) from None
