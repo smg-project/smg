@@ -1479,11 +1479,11 @@ impl<G: Generation> WorkerMonitor<G> {
     /// receipt less the record's age and, for remote servicers, the one-way margin.
     ///
     /// Negative ranks and other virtual workers' ranks reach no reader and update
-    /// no state. Other records mark the stream live, even if the rank exceeds
-    /// the report's bounds or the handle cannot start a report. Only the current
-    /// handle at the URL can start or replace one. The sink and liveness still
-    /// hear a worker outside `Ready`. Its rows and gauges follow when a join
-    /// or flush finds it `Ready`.
+    /// no state. Other records mark the stream live, even if the rank exceeds the
+    /// report's bounds or the handle is not registered yet, but not if the registry
+    /// let go of it. Only the current handle at the URL can start or replace a report.
+    /// The sink and liveness still hear a worker outside `Ready`. Its rows and gauges
+    /// follow when a join or flush finds it `Ready`.
     pub fn apply_pushed_load<R: LoadRecord>(
         self: &Arc<Self>,
         worker: &Arc<dyn Worker>,
@@ -1528,7 +1528,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let url = worker.url();
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
-            state.note_load_record();
+            liveness::on_load_record(worker, state);
             state.enable_load_timeline();
         } else {
             worker.enable_load_timeline();
@@ -13731,6 +13731,86 @@ mod native_loads_tests {
             successor_rt.engine_stalled(),
             "stale handle retirement must not clear successor engine_stalled"
         );
+    }
+
+    #[tokio::test]
+    async fn a_late_record_of_a_replaced_worker_marks_no_pushed_loads_on_its_replacement() {
+        use crate::common_proto::EngineLoad;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let grpc = |b: BasicWorkerBuilder| b.connection_mode(ConnectionMode::Grpc);
+        let record = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            ..Default::default()
+        };
+        let push = |worker: &Arc<dyn Worker>| {
+            monitor.apply_pushed_load(worker, 0, &record, Instant::now());
+        };
+        let marked =
+            |worker: &Arc<dyn Worker>| worker.runtime_state().unwrap().pushes_load_records();
+        let replaced_by = |url: &str, runtime: RuntimeType| {
+            let old = reg_worker(&registry, url, |b| {
+                grpc(b).runtime_type(RuntimeType::Sglang)
+            });
+            push(&old);
+            assert!(marked(&old), "{url}: a registered worker's record marks it");
+            let new: Arc<dyn Worker> = Arc::new(
+                grpc(BasicWorkerBuilder::new(url))
+                    .runtime_type(runtime)
+                    .model(ModelCard::new("m"))
+                    .build(),
+            );
+            (old, new)
+        };
+
+        // Another engine, whose stream pushes no records, with the registry swapped.
+        let (old, new) = replaced_by("grpc://late-swapped.invalid:1", RuntimeType::Mlx);
+        registry.register_or_replace(Arc::clone(&new));
+        push(&old);
+        assert!(
+            !marked(&new),
+            "a replaced worker's record is not its replacement's"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        liveness::sweep_with(
+            &new,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        assert_eq!(
+            new.stall_reason(),
+            None,
+            "no record of its own ever stopped"
+        );
+
+        // The same with the runtime taken over and the registry not swapped yet.
+        let (old, new) = replaced_by("grpc://late-taken-over.invalid:1", RuntimeType::Mlx);
+        assert!(new.inherit_shared_state_from(&*old));
+        assert!(registry.is_current_handle(&old));
+        push(&old);
+        assert!(!marked(&new), "another engine's record before the swap");
+
+        // The same engine, whose replacement was added without a stream.
+        let (old, new) = replaced_by("grpc://late-streamless.invalid:1", RuntimeType::Sglang);
+        registry.register_or_replace(Arc::clone(&new));
+        assert!(marked(&new), "the same engine's mark stays across the swap");
+        monitor.retire_pushed_loads(&new);
+        push(&old);
+        assert!(
+            !marked(&new),
+            "a record behind the retirement of its stream"
+        );
+        push(&new);
+        assert!(marked(&new), "the replacement's own record marks it");
     }
 
     #[tokio::test(start_paused = true)]

@@ -8,11 +8,15 @@ use std::{
     pin::{pin, Pin},
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
     body::Body,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode},
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderMap, HeaderValue, StatusCode,
+    },
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
@@ -33,6 +37,7 @@ use tracing::{debug, warn, Instrument as _};
 use super::{
     accumulator::StreamingResponseAccumulator,
     common::{extract_output_index, get_event_type, parse_sse_block, ChunkProcessor},
+    usage::CountedStream,
     utils::{
         patch_response_with_request_metadata, response_tool_to_value, restore_original_tools,
         rewrite_streaming_block,
@@ -655,8 +660,10 @@ pub(super) async fn handle_simple_streaming_passthrough(
     }
 
     let mut preserved_headers = preserve_response_headers(response.headers());
+    // The relay rewrites events, so the provider's length is not the body's.
+    preserved_headers.remove(CONTENT_LENGTH);
     insert_routed_worker_id(&mut preserved_headers, worker.redacted_url());
-    let mut upstream_stream = response.bytes_stream();
+    let mut upstream_stream = CountedStream::new(response.bytes_stream(), req.usage);
 
     let (tx, rx) = sse_channel();
 
@@ -774,6 +781,9 @@ pub(super) async fn handle_simple_streaming_passthrough(
 
 /// Bytes of upstream read-ahead after which reads pause; the chunk that crosses it is kept.
 const READ_AHEAD_BOUND: usize = 8 * 1024 * 1024;
+
+/// How long a turn that the call limit ends is read on, behind the answer, for its usage.
+const READ_ON_BOUND: Duration = Duration::from_secs(30);
 
 /// While tools run, pause upstream reads once the queue reaches the byte threshold.
 /// When the relay resumes, yield queued chunks in order before polling upstream.
@@ -1093,6 +1103,7 @@ pub(super) fn handle_streaming_with_tool_interception(
     let existing_mcp_list_tools_labels = req.existing_mcp_list_tools_labels;
     let url = req.url;
     let storage = req.storage;
+    let usage = req.usage;
 
     let url_clone = url.clone();
     let headers_opt = headers.cloned();
@@ -1178,7 +1189,8 @@ pub(super) fn handle_streaming_with_tool_interception(
                 return;
             }
 
-            let mut upstream_stream = TurnStream::new(response.bytes_stream());
+            let answer = CountedStream::new(response.bytes_stream(), usage.clone());
+            let mut upstream_stream = TurnStream::new(answer);
             let mut handler = StreamingToolHandler::with_starting_index(next_output_index)
                 .with_client_functions(client_functions.clone())
                 .with_original_response_id(preserved_response_id.clone());
@@ -1294,6 +1306,11 @@ pub(super) fn handle_streaming_with_tool_interception(
                 }
 
                 if !skipped.is_empty() {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "bounded; gateway shutdown need not wait for the usage of one call"
+                    )]
+                    tokio::spawn(upstream_stream.upstream.read_on(READ_ON_BOUND));
                     // A limit stop also skips calls whose arguments are still streaming.
                     skipped.extend(handler.take_half_open_calls());
                     warn!(

@@ -11,6 +11,15 @@ use super::{Admitted, Bookings, Part, Standing, SHARDS};
 
 thread_local! {
     static LOOKUPS: Cell<u32> = const { Cell::new(0) };
+    static PREEMPTION_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn visited_for_preemption() {
+    PREEMPTION_VISITS.with(|count| count.set(count.get() + 1));
+}
+
+pub(crate) fn preemption_visits() -> usize {
+    PREEMPTION_VISITS.with(Cell::get)
 }
 
 pub(super) fn looked_up() {
