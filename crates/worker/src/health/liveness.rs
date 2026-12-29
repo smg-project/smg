@@ -668,6 +668,15 @@ fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
         .is_some_and(|worker| worker.superseded.load(Ordering::Acquire))
 }
 
+/// Whether the registry has let go of `worker`. One whose replacement has another breaker config is
+/// superseded ahead of that, while its stream still speaks for the engine of both.
+fn is_retired(worker: &Arc<dyn Worker>) -> bool {
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|worker| worker.liveness_retired.load(Ordering::Acquire))
+}
+
 /// A reachable transport is not health: a draining engine answering 503 on `/health` still relays
 /// KV batches and answers `GetLoads`, so only an outage demotion is signalled for promotion.
 pub fn on_contact(worker: &Arc<dyn Worker>) {
@@ -1109,7 +1118,7 @@ fn on_load_report_on(
     wedge: Duration,
 ) {
     let _liveness = state.map(WorkerRuntime::liveness_lock);
-    if is_superseded(worker) {
+    if is_retired(worker) {
         return;
     }
     let activity = worker.engine_activity();

@@ -101,6 +101,87 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
     assert_eq!(live_loads.circuit_breaker_state(), CircuitState::Closed);
 }
 
+#[tokio::test]
+async fn a_frozen_engines_record_in_the_middle_of_a_replacement_keeps_its_worker_out() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let load_sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&monitor) as Weak<dyn PushedLoadSink>;
+    let with_breaker = |failure_threshold| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(URL)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let record_of = |worker: &Arc<dyn Worker>, silence_ms| {
+        let sub = WorkerSubscription::<Said> {
+            worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(worker),
+            role: Role::Loads,
+            model_id: "m",
+            load_sink: Some(&load_sink),
+            wake: None,
+            avail: &parking_lot::Mutex::new(()),
+            incarnation: AtomicU64::new(0),
+        };
+        let load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(silence_ms),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+        let batch = KvEventBatch {
+            dp_rank: Some(0),
+            load: Some(load.clone()),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        Rounds::forward_record(&sub, &batch, &load, now, now);
+    };
+
+    let old = with_breaker(5);
+    registry.register(Arc::clone(&old)).expect("register");
+    old.set_stall(Some(StallReason::Unreachable));
+
+    // What `WorkerRegistry::replace` does ahead of the swap of the two workers.
+    let new = with_breaker(3);
+    assert!(new.inherit_shared_state_from(&*old));
+    assert!(registry.is_current_handle(&old));
+    record_of(&old, 120_000);
+    assert_eq!(
+        new.stall_reason(),
+        Some(StallReason::Wedged),
+        "the record that ends Unreachable must be judged too"
+    );
+    registry.register_or_replace(Arc::clone(&new));
+    assert!(!new.is_available(), "a frozen engine takes no request");
+
+    record_of(&old, 0);
+    assert_eq!(
+        new.stall_reason(),
+        Some(StallReason::Wedged),
+        "past the swap the old worker's stream says nothing of its replacement"
+    );
+    record_of(&new, 0);
+    assert!(
+        new.is_available(),
+        "the replacement's own record lets it in"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn purged_roster_and_signalled_shutdown_suppress_contact_and_run_sink_cleanup() {
     // 1. Purged roster with a buffered batch must suppress carrier fallback on_contact.

@@ -10370,7 +10370,7 @@ mod tests {
         };
 
         // 1. Deferred retire_unstarted_stalls: superseded A still has a pushed file in monitor
-        //    (rejected by liveness::on_load_report's is_superseded check).
+        //    (rejected by liveness::on_load_report's is_retired check).
         let (_, host) = NotifyHost::pair();
         let registry = Arc::new(WorkerRegistry::new());
         let monitor = Arc::new(WorkerMonitor::new(
