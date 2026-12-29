@@ -106,6 +106,9 @@ profiles:
 - `has-room` counts that token once, at the larger coefficient, if the worker says that it has exactly one rank and both coefficients are above zero.
   For any other worker it counts twice.
 
+- It also counts twice for a `decode` worker whose profile sets no `sent_report_delay_ms`.
+  A decode counts from its pair's decision, so the report can come before the worker has the request.
+
 - The names are the ones `least-cost` reads, and two of the request's own.
 
 - `request.prompt_tokens` is the request's size: its token count, and for a request of text alone its bytes over four.

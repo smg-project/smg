@@ -341,7 +341,27 @@ async fn buffered_grpc_placeholder_stalled_reader_observe_at_bounded_by_sent_by_
 }
 
 #[tokio::test]
-async fn pd_decode_booking_inside_sent_report_delay_is_not_absorbed_by_placeholder() {
+async fn an_estimate_covers_a_booked_decode_only_past_the_profiles_report_delay() {
+    // The delay, how long after the booking the estimate arrives, and the next pair's decode.
+    for (delay_ms, arrives_after_ms, decode) in [
+        (None, 5, 1),
+        (None, 19, 1),
+        (Some(100), 5, 1),
+        (Some(100), 99, 1),
+        (Some(100), 101, 0),
+        (Some(100), 119, 0),
+    ] {
+        assert_eq!(
+            decode_after_a_booking(delay_ms, arrives_after_ms),
+            Some(decode),
+            "a delay of {delay_ms:?}, an estimate {arrives_after_ms} ms after the booking"
+        );
+    }
+}
+
+/// `d0` is booked 4,000 tokens and then estimates 4,000: 8,000 of its 5,000 if they are two
+/// requests'. `d1` is empty with more requests in flight.
+fn decode_after_a_booking(delay_ms: Option<u32>, arrives_after_ms: u64) -> Option<u32> {
     struct PairAsk<'a> {
         lists: PairLists<'a>,
         loads: &'a Arc<LoadSnapshot>,
@@ -407,7 +427,7 @@ async fn pd_decode_booking_inside_sent_report_delay_is_not_absorbed_by_placehold
         "profiles": {
             "prefill": { "filter": ["healthy"], "pick": "round-robin" },
             "decode": {
-                "sent_report_delay_ms": 100,
+                "sent_report_delay_ms": delay_ms,
                 "filter": [
                     {
                         "has-room": {
@@ -469,39 +489,13 @@ async fn pd_decode_booking_inside_sent_report_delay_is_not_absorbed_by_placehold
     assert_eq!(decode_of(&snap1, 4_000, 1, "pd-s1", t_issue), Some(0));
     d0.increment_load();
 
-    // Inside the 100 ms delay, d0's pending 4k booking must not match the 4k placeholder (8k > 5k).
-    let t_early = t_issue + Duration::from_millis(20);
-    monitor.apply_pushed_load(&d0, 0, &lone_estimate(4_000), t_early);
-    monitor.apply_pushed_load(&d1, 0, &idle_load(), t_early);
+    let arrived = t_issue + Duration::from_millis(arrives_after_ms);
+    monitor.apply_pushed_load(&d0, 0, &lone_estimate(4_000), arrived);
+    monitor.apply_pushed_load(&d1, 0, &idle_load(), arrived);
     monitor.flush_pushed_for_test();
     let snap2 = monitor.load_snapshot();
-    assert_eq!(
-        decode_of(
-            &snap2,
-            1_000,
-            2,
-            "pd-s2",
-            t_early + Duration::from_millis(5)
-        ),
-        Some(1)
-    );
-
-    // Past the 100 ms delay (inside the 20 ms gRPC margin), d0 reconciles to 4k <= 5k.
-    let t_after = t_issue + Duration::from_millis(105);
-    monitor.apply_pushed_load(&d0, 0, &lone_estimate(4_000), t_after);
-    monitor.apply_pushed_load(&d1, 0, &idle_load(), t_after);
-    monitor.flush_pushed_for_test();
-    let snap3 = monitor.load_snapshot();
-    assert_eq!(
-        decode_of(
-            &snap3,
-            1_000,
-            3,
-            "pd-s3",
-            t_after + Duration::from_millis(5)
-        ),
-        Some(0)
-    );
+    let next = arrived + Duration::from_millis(1);
+    decode_of(&snap2, 1_000, 2, "pd-s2", next)
 }
 
 #[tokio::test]

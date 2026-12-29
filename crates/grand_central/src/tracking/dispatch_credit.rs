@@ -13,7 +13,7 @@ use arc_swap::Guard;
 use parking_lot::Mutex;
 
 #[cfg(feature = "in-process")]
-use crate::engine::view::WorkerId;
+use crate::engine::view::{Role, WorkerId};
 #[cfg(feature = "in-process")]
 use crate::stages::cost_terms::Coefficients;
 #[cfg(feature = "in-process")]
@@ -618,8 +618,10 @@ impl DispatchCreditPass<'_> {
     pub(crate) fn reconciled(&self, row: &mut Candidate, terms: &Coefficients) -> DispatchCounts {
         let sampled_at = row.load_sampled_at_micros;
         let (waiting, sent) = (terms.waiting_uncached_tokens, terms.sent_tokens);
-        // A report older than the clock reads 0, which is no date to count from.
-        let counts_both = sampled_at > 0 && waiting > 0.0 && sent > 0.0;
+        // A report older than the clock reads 0, which is no date to count from. A decode is booked
+        // while its prefill runs, and the report delay alone dates its arrival.
+        let dated = sampled_at > 0 && (self.delay > 0 || row.role != Role::Decode);
+        let counts_both = dated && waiting > 0.0 && sent > 0.0;
         let since = self.tally.get(&(row.id, row.dp_rank));
         let (Some(load), Some(since)) = (&mut row.load, since.filter(|_| counts_both)) else {
             return self.counts(row);
