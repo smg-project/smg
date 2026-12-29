@@ -1,4 +1,4 @@
-//! Logs the loss and return of the last counted worker once per load limit, and nothing between two
+//! Logs the loss and return of the last counted worker once per load limit, and no loss between two
 //! worker lists; an empty encoder pool closes nothing and has a separate warning.
 
 use std::sync::atomic::Ordering::Relaxed;

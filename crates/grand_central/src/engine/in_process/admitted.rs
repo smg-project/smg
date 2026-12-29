@@ -330,9 +330,7 @@ impl<'d> Loaded<'_, 'd> {
             if m.load_limits[pool].get().is_some() {
                 continue;
             }
-            // Beside a pair, an empty list alone says that the last encoder left.
-            let encoders_left = pool == LoadLimits::ENCODERS && !first.workers.is_empty();
-            if m.workers.is_empty() && !schedules && !encoders_left {
+            if m.workers.is_empty() && !schedules {
                 let _ = m.load_limits[pool].set((place.0.into(), None));
                 continue;
             }
@@ -1037,7 +1035,8 @@ impl InProcess {
     }
 
     /// It takes the lock the load limits are restated under: `each` must not ask the engine a
-    /// decision. Between two lists of its pool, a load limit that counts no worker is left out.
+    /// decision. Between two lists of a `single`, `prefill` or `decode` pool, a load limit that
+    /// counts no worker is left out.
     pub fn admission_load_limits(&self, each: impl FnMut(AdmissionLoadLimitUse<'_>)) {
         if let Some(admitted) = self.in_force().spec.engine().admitted() {
             admitted.uses(each);

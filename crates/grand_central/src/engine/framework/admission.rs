@@ -899,9 +899,12 @@ impl LoadLimits {
     }
 
     /// The pool was listed and no list of it lives: the next request brings the next list, so a
-    /// count of no worker says nothing of the workers that stay.
+    /// count of no worker says nothing of the workers that stay. A request can leave out the
+    /// encoders' list, so their pool is never between two.
     fn between_lists(&self, pool: usize, lists: &[Listed]) -> bool {
-        self.members[pool].load(Relaxed) & !UNLISTED != 0 && !lists.iter().any(listed_live)
+        pool != Self::ENCODERS
+            && self.members[pool].load(Relaxed) & !UNLISTED != 0
+            && !lists.iter().any(listed_live)
     }
 
     /// Read the latch before the counts. A concurrent close invalidates that read

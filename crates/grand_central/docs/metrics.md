@@ -687,9 +687,9 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
   Zero means no worker qualified: none is ready, a needed report field or fresh signal is missing, or a `limit` signal reads 0 or less.
   An `encode` limit also reads 0 with no encode worker.
 
-- A load limit has no row between two worker lists.
+- A `single`, `prefill` or `decode` load limit has no row between two worker lists.
   A worker that joins or leaves ends the pool's list, and the rows go within about a second.
-  The next request on the new list brings them back, and no alert on their values fires in between.
+  The next request brings them back, and no alert on their values fires in between.
 
 - A prefill or decode role whose last worker left has no such request.
   The gateway refuses each request for that pair ahead of the engine, so neither role has a row until a worker joins the empty one and a request follows.
@@ -874,7 +874,7 @@ No worker of its pool has capacity from the warning until that line.
 No line says that a worker turns overloaded or has capacity again.
 A gateway under a controller writes none of these lines for a load limit that reads a load report.
 
-Between two worker lists the engine warns of no load limit: the workers that stay can all be ready.
+Between two worker lists the engine warns of no `single`, `prefill` or `decode` load limit: the workers that stay can all be ready.
 So a model, or a prefill or decode role, whose last worker leaves at once gets no warning, and `smg_worker_pool_size` reads 0 for it.
 That gauge counts a worker under its primary model alone.
 For a model that is served as a secondary one only, ask `GET /v1/models/{id}`: it answers 404 once no worker serves it.
@@ -892,7 +892,7 @@ Each line carries `room`, a number that changes whenever a model's load limit is
 Where a warned load limit retires with no list naming its model, an INFO line (`is retired`) closes the warning.
 
 A new spec's engine starts each load limit anew, and a load limit is also made anew when a retired model comes back.
-It says again a load limit that it finds with no counted worker, unless the pool is between two lists, or a non-encoder pool lists none and never counted one.
+It says again a load limit that it finds with no counted worker, unless a non-encoder pool is between two lists, or lists none and never counted one.
 
 A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
 It writes the line under a spec whose bindings name an admission, and wherever the close ended a ticket.

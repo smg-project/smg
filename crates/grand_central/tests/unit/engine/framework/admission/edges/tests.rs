@@ -289,25 +289,23 @@ fn a_pool_with_no_listed_worker_skips_stale_without_clearing_prior_warning() {
 
 #[test]
 fn between_two_lists_no_loss_is_told_and_what_was_told_stands() {
-    for pool in [0, LoadLimits::ENCODERS] {
-        let (_, load_limits) = admitted_over(pool);
-        load_limits.members[pool].store(2 | UNLISTED, Relaxed);
-        let between = |said: &mut [Said]| {
-            let mut told = Vec::new();
-            load_limits.edges(said, |of| of == pool, |_, edge| told.push(edge));
-            told
-        };
-        let mut said = [Said::default()];
-        assert_eq!(between(&mut said), []);
-        assert_eq!(said, [Said::default()]);
+    let (_, load_limits) = admitted();
+    load_limits.members[0].store(2 | UNLISTED, Relaxed);
+    let between = |said: &mut [Said]| {
+        let mut told = Vec::new();
+        load_limits.edges(said, |of| of == 0, |_, edge| told.push(edge));
+        told
+    };
+    let mut said = [Said::default()];
+    assert_eq!(between(&mut said), []);
+    assert_eq!(said, [Said::default()]);
 
-        load_limits.members[pool].store(2, Relaxed);
-        assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
-        assert_eq!(between(&mut said), []);
-        assert!(said[0].is_stale());
-        counted(&load_limits, pool, true);
-        assert_eq!(between(&mut said), [Edge::Fresh], "a worker still counts");
-    }
+    load_limits.members[0].store(2, Relaxed);
+    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
+    assert_eq!(between(&mut said), []);
+    assert!(said[0].is_stale());
+    counted(&load_limits, 0, true);
+    assert_eq!(between(&mut said), [Edge::Fresh], "a worker still counts");
 }
 
 #[test]
