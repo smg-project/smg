@@ -1882,8 +1882,6 @@ struct Held {
     samples: Vec<ReportSample>,
     cells: SignalCells,
     valid_through: u64,
-    /// Where `Kept::expiries` has this worker, `u64::MAX` for nowhere.
-    indexed_at: u64,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
     of: Vec<Member>,
@@ -1904,7 +1902,6 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
-            indexed_at: u64::MAX,
             usage_panic_state: AtomicU8::new(0),
             of: Vec::new(),
         }
@@ -2647,8 +2644,7 @@ struct Kept {
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
     unobservable: Unobservable,
-    /// Each worker's finite `indexed_at`: its `valid_through` or, behind a refresh's walk, an earlier
-    /// bound that is over. A bound that moved goes here before any code that can unwind.
+    /// Each finite `Held::valid_through` and nothing else, behind every pass, ended or unwound.
     expiries: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
     /// Keys whose last read or restate failed, or that a sweep rebound, with any unread request
@@ -2663,10 +2659,7 @@ struct Kept {
     share_changed: bool,
 }
 
-/// Moves the worker's entry to its bound.
-fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, held: &mut Held) {
-    let new = held.valid_through;
-    let old = std::mem::replace(&mut held.indexed_at, new);
+fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u64) {
     if old == new {
         return;
     }
@@ -2678,14 +2671,19 @@ fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, held: &mut Held)
     }
 }
 
-fn next_live_expiry(workers: &FxHashMap<Key, Held>, expiries: &mut BTreeSet<(u64, Key)>) -> u64 {
-    while let Some(&(at, key)) = expiries.first() {
-        if workers.contains_key(&key) {
-            return at;
+/// Replaces the entries ahead of `.1` by `.2` in one step, also on an unwind: one by one costs more.
+struct Restated<'a>(&'a mut BTreeSet<(u64, Key)>, (u64, Key), Vec<(u64, Key)>);
+
+impl Drop for Restated<'_> {
+    fn drop(&mut self) {
+        let Self(expiries, restated_to, bounds) = self;
+        **expiries = expiries.split_off(restated_to);
+        if bounds.len() > expiries.len() / 4 {
+            expiries.append(&mut std::mem::take(bounds).into_iter().collect());
+        } else {
+            expiries.extend(bounds.drain(..));
         }
-        expiries.pop_first();
     }
-    u64::MAX
 }
 
 fn index_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
@@ -2826,17 +2824,17 @@ fn rebind_held(
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
 ) -> (Arc<dyn Worker>, bool) {
+    let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
     #[cfg(test)]
     tests::run_the_rebind_step(worker);
     let mut incoming = Held::of(worker);
     incoming.valid_through = 0;
-    incoming.indexed_at = held.indexed_at;
     if held.filed != incoming.filed {
         unindex_url(by_url, &held.filed, key);
         index_url(by_url, &incoming.filed, key);
     }
-    update_expiry(expiries, key, &mut incoming);
+    update_expiry(expiries, key, old_valid, 0);
     held.stand_as(incoming, key, wake)
 }
 
@@ -3501,7 +3499,6 @@ impl Admitted {
         for (&key, held) in workers.iter_mut() {
             held.forget_report();
             held.valid_through = 0;
-            held.indexed_at = 0;
             expiries.insert((0, key));
         }
         *last_cursor = LoadCursor::default();
@@ -4119,7 +4116,7 @@ impl Admitted {
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
                 mark_dirty(dirty, key, held.ranks);
                 unindex_url(by_url, &held.filed, key);
-                expiries.remove(&(held.indexed_at, key));
+                expiries.remove(&(held.valid_through, key));
                 retry.remove(&key);
                 deferred_workers.push(held.worker);
             }
@@ -4162,9 +4159,9 @@ impl Admitted {
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
         let mut scoped_latch = false;
-        // Past a quarter due, a walk over all workers costs less. It leaves their entries early.
-        let due = expiries.iter().take_while(|entry| entry.0 < now_micros);
-        let walks = refresh && due.take(workers.len() / 4 + 1).count() > workers.len() / 4;
+        // With more workers due than rooms, to latch every room costs less than to mark each.
+        let mut due = expiries.iter().take_while(|entry| entry.0 < now_micros);
+        let forced = forced || due.nth(known.len()).is_some();
         let through = if let Some(changed_urls) = incremental {
             scoped_latch = true;
             let mut pending = if retry.is_empty() {
@@ -4176,10 +4173,11 @@ impl Admitted {
                 let Some(held) = workers.get_mut(&key) else {
                     return;
                 };
+                let old = held.valid_through;
                 let was_pending = pend.is_some();
                 let retained = pend.flatten().filter(|_| !no_report);
                 let out = (&mut *retry, &mut cleared, &mut *payloads);
-                let (_, woke, _) = held.step_update(
+                let (until, woke, _) = held.step_update(
                     key,
                     (None, published, retained.as_deref()),
                     ctx,
@@ -4191,7 +4189,7 @@ impl Admitted {
                         pending_latches.push(m.load_limits.number());
                     }
                 }
-                update_expiry(expiries, key, held);
+                update_expiry(expiries, key, old, until);
                 reopened |= woke;
             };
             for url in changed_urls {
@@ -4215,8 +4213,8 @@ impl Admitted {
                 now_micros,
                 payloads,
             );
-            next_live_expiry(workers, expiries)
-        } else if !whole && !walks && published.is_none() {
+            expiries.first().map_or(u64::MAX, |entry| entry.0)
+        } else if !whole && published.is_none() {
             scoped_latch = true;
             reopened |= self.restate_expired(
                 workers,
@@ -4226,7 +4224,7 @@ impl Admitted {
                 now_micros,
                 payloads,
             );
-            next_live_expiry(workers, expiries)
+            expiries.first().map_or(u64::MAX, |entry| entry.0)
         } else {
             let force_all = whole
                 && (!is_sweep
@@ -4273,7 +4271,7 @@ impl Admitted {
                     keep_stale(&mut stale_gens, known, held);
                 }
                 if whole || published.is_some() || !ok {
-                    update_expiry(expiries, key, held);
+                    update_expiry(expiries, key, old, until);
                 }
                 through = through.min(until);
                 reopened |= woke;
@@ -4438,17 +4436,18 @@ impl Admitted {
         payloads: &mut DeferredPayloads,
     ) -> bool {
         let mut reopened = false;
-        while let Some(&(at, key)) = expiries.first() {
-            if at != 0 && now_micros <= at {
-                break;
-            }
+        // The first place that is not due: a bound of 0 is over at any time.
+        let end = (now_micros.max(1), (WorkerId(0), 0));
+        if expiries.first().is_none_or(|first| *first >= end) {
+            return reopened;
+        }
+        let mut index = Restated(expiries, end, Vec::new());
+        for &(at, key) in index.0.range(..end) {
+            index.1 = (at, key);
             if let Some(held) = workers.get_mut(&key) {
                 let due = held.due(now_micros);
                 let res =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads);
-                // Only now: an unwind above leaves the worker to the next pass.
-                expiries.pop_first();
-                held.indexed_at = u64::MAX;
                 if let Some(pending) = pending_latches.as_mut().filter(|_| due) {
                     for m in &held.of {
                         pending.push(m.load_limits.number());
@@ -4459,13 +4458,13 @@ impl Admitted {
                     retry.entry(key).or_insert(None);
                     continue;
                 };
-                debug_assert!(until >= now_micros.max(1), "this loop ends");
-                update_expiry(expiries, key, held);
+                if until != u64::MAX {
+                    index.2.push((until, key));
+                }
                 reopened |= woke;
-            } else {
-                expiries.pop_first();
             }
         }
+        index.1 = end;
         reopened
     }
 

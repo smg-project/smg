@@ -3008,12 +3008,12 @@ async fn a_live_expiry_beside_a_retired_batch_meets_no_retired_deadline() {
     );
     assert_eq!(
         admitted.kept.lock().expiries.len(),
-        2,
-        "refreshing a live expiry in a small fleet leaves its deadline for the sweep"
+        1,
+        "refreshing a live expiry must take that deadline out and no other"
     );
 
     admitted.refresh(&clock, t1 + MAX_AGE + Duration::from_millis(1));
-    assert_eq!(admitted.kept.lock().expiries.len(), 2);
+    assert_eq!(admitted.kept.lock().expiries.len(), 1);
     assert_eq!(
         admitted
             .verdicts(&lim_b, Some(-100))
@@ -3032,15 +3032,15 @@ async fn a_live_expiry_beside_a_retired_batch_meets_no_retired_deadline() {
     assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
     assert_eq!(
         admitted.kept.lock().expiries.len(),
-        2,
-        "the second live expiry before sweep must still leave both for the sweep"
+        0,
+        "the second live expiry must leave no deadline"
     );
 
     admitted.swept(&clock, t2 + MAX_AGE + Duration::from_millis(10));
     assert_eq!(
         admitted.kept.lock().expiries.len(),
         0,
-        "sweep must prune expired deadlines off the request path"
+        "sweep must add no deadline of a worker whose value ended"
     );
 }
 

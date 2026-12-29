@@ -4,7 +4,6 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     io::Write as _,
-    ops::Range,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
@@ -143,47 +142,32 @@ impl Fleet {
         self.admitted.kept.lock().workers[&(worker_id(&**worker), 0)].valid_through
     }
 
-    /// What a refresh at `at` is to visit: nobody, the due workers, or past a quarter of them all.
-    fn to_visit(&self, at: Instant) -> (usize, bool) {
+    /// How many workers a refresh at `at` is to visit, if one runs, and how many are held.
+    fn to_visit(&self, at: Instant) -> Option<(usize, usize)> {
         let over = |bound| bound == 0 || bound < self.clock.micros(at);
         let kept = self.admitted.kept.lock();
-        let due = kept.expiries.iter().filter(|entry| over(entry.0)).count();
-        let held = kept.workers.len();
-        let walks = over(self.through()) && due > held / 4;
-        let few = if over(self.through()) { due } else { 0 };
-        (if walks { held } else { few }, walks)
+        let bounds = kept.workers.values().map(|held| held.valid_through);
+        let due = bounds.filter(|&bound| over(bound)).count();
+        over(self.through()).then_some((due, kept.workers.len()))
     }
 
-    /// The slow recount behind any pass, ended or not: the index has each worker where that worker
-    /// says and nobody else. That is at its bound or ahead of it, at a bound among the `over`.
-    fn assert_index_holds(&self, over: Range<u64>, behind: &str) {
+    /// The slow recount, for behind any pass, ended or unwound: the index has each worker whose
+    /// bound is finite, at that bound, and no other entry.
+    fn assert_index_is_exact(&self, behind: &str) {
         let kept = self.admitted.kept.lock();
-        let said = kept
+        let bounds = kept
             .workers
             .iter()
-            .map(|(key, held)| (held.indexed_at, *key));
-        let said: BTreeSet<_> = said.filter(|entry| entry.0 != u64::MAX).collect();
-        assert_eq!(kept.expiries, said, "the index {behind}");
-        for (key, held) in &kept.workers {
-            let (entry, bound) = (held.indexed_at, held.valid_through);
-            assert!(
-                entry == bound || (entry < bound && over.contains(&entry)),
-                "{key:?} stands at {entry}, its bound is {bound} {behind}"
-            );
-        }
+            .map(|(key, held)| (held.valid_through, *key));
+        let finite: BTreeSet<_> = bounds.filter(|entry| entry.0 != u64::MAX).collect();
+        assert_eq!(kept.expiries, finite, "the index {behind}");
     }
 
-    /// No later than the first bound, and ahead of it only where the index is.
+    /// For behind a pass that ended.
     fn assert_first_bound_is_published(&self, behind: &str) {
         let kept = self.admitted.kept.lock();
-        let bounds = kept.workers.values().map(|held| held.valid_through);
-        let entries = kept.expiries.iter().map(|entry| entry.0);
-        let [entry, bound] = [entries.min(), bounds.min()].map(|at| at.unwrap_or(u64::MAX));
-        let through = self.through();
-        assert!(
-            entry <= through && through <= bound,
-            "{entry} {through} {bound} {behind}"
-        );
+        let first = kept.workers.values().map(|held| held.valid_through).min();
+        assert_eq!(self.through(), first.unwrap_or(u64::MAX), "{behind}");
     }
 }
 
@@ -193,13 +177,16 @@ struct Trouble<'a> {
     unwinds: Option<usize>,
 }
 
+/// The payload of the panic that a `Trouble` plants.
+struct Planted;
+
 impl Trouble<'_> {
-    /// `None` where the pass unwound.
+    /// `None` where the planted panic ended the pass. Any other panic goes on.
     fn meets<T>(&self, pass: impl FnOnce() -> T) -> Option<T> {
         fn unwind_behind(looks: usize) {
             look::at_the_look(move || match looks.checked_sub(1) {
                 Some(looks) => unwind_behind(looks),
-                None => resume_unwind(Box::new("a pass that unwinds")),
+                None => resume_unwind(Box::new(Planted)),
             });
         }
         if let Some(mask) = self.faulty {
@@ -208,12 +195,16 @@ impl Trouble<'_> {
         if let Some(looks) = self.unwinds {
             unwind_behind(looks);
         }
-        let ended = catch_unwind(AssertUnwindSafe(pass)).ok();
+        let ended = catch_unwind(AssertUnwindSafe(pass));
         look::at_the_look(|| {});
         if let Some(mask) = self.faulty {
             mask.store(0, SeqCst);
         }
-        ended
+        match ended {
+            Ok(told) => Some(told),
+            Err(panic) if panic.is::<Planted>() => None,
+            Err(panic) => resume_unwind(panic),
+        }
     }
 }
 
@@ -268,38 +259,56 @@ async fn a_refresh_visits_only_the_due_worker_and_latches_only_its_rooms() {
 
     assert_eq!(visits(|| assert!(!fleet.refresh(past + TICK))), 1);
     assert!(!next.open() && other.open());
-    fleet.assert_index_holds(0..0, "behind the second worker's bound");
+    fleet.assert_index_is_exact("behind the second worker's bound");
     fleet.assert_first_bound_is_published("behind the second worker's bound");
 }
 
+/// Two refreshes with no report and no sweep between: each visits the workers due by then.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_refresh_walks_the_fleet_where_more_than_a_quarter_is_due() {
-    for (due, visited) in [(2, 2), (3, 8)] {
+async fn a_refresh_visits_the_due_workers_alone_however_many_were_due_ahead_of_it() {
+    for due in [2, 3, 7] {
         let workers = ready("many", 8);
         let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
         let start = fleet.start;
+        let later = Duration::from_millis(1);
         fleet.report(&workers[..due], start);
         fleet.report(&workers[due..7], start + Duration::from_secs(1));
-        fleet.report(&workers[7..], start + Duration::from_millis(1));
+        fleet.report(&workers[7..], start + later);
         let (limits, _list) = fleet.list("many", &workers[..due], start);
         let (other, _other) = fleet.list("other", &workers[due..], start);
         fleet.publish(start);
 
         let past = start + SHORT + TICK;
-        assert_eq!(visits(|| assert!(!fleet.refresh(past))), visited, "{due}");
+        let first = visits(|| assert!(!fleet.refresh(past)));
         assert!(!limits.open() && other.open(), "{due}");
-        let over = if due == 3 {
-            fleet.clock.micros(past)
-        } else {
-            0
-        };
-        fleet.assert_index_holds(0..over, "behind the first refresh");
-
-        fleet.publish(past);
-        fleet.assert_index_holds(0..0, "behind a publication");
-        let last = past + Duration::from_millis(1);
-        assert_eq!(visits(|| assert!(!fleet.refresh(last))), 1, "{due}");
+        let next = visits(|| assert!(!fleet.refresh(past + later)));
+        assert_eq!((first, next), (due, 1));
+        fleet.assert_index_is_exact("behind the second refresh");
     }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_publication_that_ends_late_behind_a_refresh_leaves_the_next_one_nothing() {
+    let workers = ready("late", 9);
+    let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
+    let start = fleet.start;
+    fleet.report(&workers[..3], start);
+    fleet.report(&workers[3..8], start + Duration::from_secs(1));
+    let (limits, _list) = fleet.list("late", &workers[..8], start);
+    fleet.publish(start);
+    let at_the_bound = start + SHORT;
+    let past = at_the_bound + TICK;
+    let first = visits(|| assert!(!fleet.refresh(past)));
+
+    // It read the clock ahead of the refresh, and tells of a worker in no list.
+    fleet.report([&workers[8]], at_the_bound);
+    fleet.publish(at_the_bound);
+    let latch = limits.latch.load(Relaxed);
+    let next = visits(|| assert!(!fleet.refresh(past)));
+    assert_eq!((first, next), (3, 0));
+    assert_eq!(limits.latch.load(Relaxed), latch, "no refresh ran");
+    fleet.assert_index_is_exact("behind the late publication");
+    fleet.assert_first_bound_is_published("behind the late publication");
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -345,7 +354,7 @@ async fn the_index_of_bounds_holds_behind_every_pass() {
         usize::try_from(seed >> 40).expect("24 bits") % below
     };
     let mut lists: [Option<Workers>; 3] = [None, None, None];
-    let (mut latest, mut over) = (fleet.start, 0..0);
+    let mut latest = fleet.start;
     let mut met: BTreeMap<String, usize> = BTreeMap::new();
     for step in 0..10_000 {
         let mut millis = |below| Duration::from_millis(u64::try_from(roll(below)).expect("small"));
@@ -354,8 +363,7 @@ async fn the_index_of_bounds_holds_behind_every_pass() {
         let now = (latest - behind_by).max(fleet.start);
         if step == 9_500 {
             fleet.admitted.hear_no_report();
-            over = 0..0;
-            fleet.assert_index_holds(over.clone(), "behind the end of the reports");
+            fleet.assert_index_is_exact("behind the end of the reports");
         }
         let mask = &*masks[roll(3)];
         let trouble = Trouble {
@@ -372,16 +380,18 @@ async fn the_index_of_bounds_holds_behind_every_pass() {
                 ("a report", trouble.meets(|| fleet.publish(now)))
             }
             3..=12 => {
-                let (visited, walks) = fleet.to_visit(now);
-                let pass = match (visited, walks) {
-                    (0, _) => continue,
-                    (_, true) => "a walk",
-                    (_, false) => "an indexed refresh",
+                let Some((due, held)) = fleet.to_visit(now) else {
+                    continue;
+                };
+                let pass = if due > held / 4 {
+                    "a refresh of many"
+                } else {
+                    "a refresh of few"
                 };
                 let mut faults = 0;
                 let refresh = || visits(|| faults = fleet.admitted.refresh(&fleet.clock, now).1);
                 let seen = trouble.meets(refresh);
-                assert!(seen.is_none_or(|seen| seen == visited), "{pass}: {seen:?}");
+                assert!(seen.is_none_or(|seen| seen == due), "{pass}: {seen:?}");
                 (pass, seen.map(|_| faults))
             }
             13 => {
@@ -410,22 +420,15 @@ async fn the_index_of_bounds_holds_behind_every_pass() {
             Some(_) => ", with a fault",
         };
         *met.entry(format!("{pass}{how}")).or_default() += 1;
-        let at = fleet.clock.micros(now);
-        match (pass, faults) {
-            ("a walk", _) => over = 0..at.max(over.end),
-            (_, None) => {}
-            ("a sweep" | "a join", _) => over = 0..0,
-            _ => over.start = at.max(over.start),
-        }
         let behind = format!("behind {pass}{how}, step {step}");
-        fleet.assert_index_holds(over.clone(), &behind);
+        fleet.assert_index_is_exact(&behind);
         if faults.is_some() {
             fleet.assert_first_bound_is_published(&behind);
         }
     }
     for pass in [
-        "a walk",
-        "an indexed refresh",
+        "a refresh of many",
+        "a refresh of few",
         "a report",
         "a sweep",
         "a join",
@@ -436,7 +439,7 @@ async fn the_index_of_bounds_holds_behind_every_pass() {
             "{unwound}: {met:?}"
         );
     }
-    for pass in ["a walk", "an indexed refresh"] {
+    for pass in ["a refresh of many", "a refresh of few"] {
         let faulty = format!("{pass}, with a fault");
         assert!(
             met.get(&faulty).is_some_and(|&n| n > 10),
@@ -458,17 +461,41 @@ async fn a_refresh_that_unwinds_leaves_its_worker_to_the_next_one() {
 
     let past = start + SHORT + TICK;
     assert!(UNWINDS.meets(|| fleet.refresh(past)).is_none());
+    fleet.assert_index_is_exact("behind the unwound refresh");
     assert!(due.open(), "the pass ended ahead of its latch");
     let latch = other.latch.load(Relaxed);
 
     let _ = fleet.refresh(past);
     assert!(!due.open(), "the next request closes the room");
     assert_ne!(other.latch.load(Relaxed), latch, "and latches every room");
-    fleet.assert_index_holds(0..0, "behind the second refresh");
+    fleet.assert_index_is_exact("behind the second refresh");
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_sweep_that_unwinds_behind_a_walk_leaves_every_worker_to_the_next_refresh() {
+async fn a_publication_that_unwinds_leaves_its_due_worker_to_the_next_one() {
+    let workers = ready("told", 5);
+    let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
+    let start = fleet.start;
+    fleet.report([&workers[0]], start);
+    fleet.report(&workers[1..4], start + Duration::from_secs(1));
+    let (due, _due) = fleet.list("due", &workers[..1], start);
+    let (_, _others) = fleet.list("others", &workers[1..4], start);
+    fleet.publish(start);
+
+    // Each tells of the worker in no list, so only the index leads to the due one.
+    let past = start + SHORT + TICK;
+    fleet.report([&workers[4]], past);
+    assert!(UNWINDS.meets(|| fleet.publish(past)).is_none());
+    fleet.assert_index_is_exact("behind the unwound publication");
+    assert!(due.open(), "the pass ended ahead of its latch");
+
+    fleet.report([&workers[4]], past + TICK);
+    assert_eq!(fleet.publish(past + TICK), 0);
+    assert!(!due.open(), "the next publication closes the room");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_sweep_that_unwinds_behind_a_refresh_leaves_every_worker_to_the_next_one() {
     let workers = ready("swept", 4);
     let fleet = Fleet::of(&workers, [SHORT, LONG], ENFORCE);
     let (start, second) = (fleet.start, Duration::from_secs(1));
@@ -477,31 +504,28 @@ async fn a_sweep_that_unwinds_behind_a_walk_leaves_every_worker_to_the_next_refr
     let (_, _list) = fleet.list("swept", &workers[..1], start);
     let (_, _others) = fleet.list("others", &workers[1..], start);
     fleet.publish(start);
-    let walk = start + second + SHORT + TICK;
-    assert_eq!(visits(|| assert!(!fleet.refresh(walk))), 4);
+    let first = start + second + SHORT + TICK;
+    assert_eq!(visits(|| assert!(!fleet.refresh(first))), 4);
 
-    // The sweep restates the one worker whose readiness moved, and ends there.
-    workers[0].set_status(WorkerStatus::NotReady);
-    assert!(UNWINDS.meets(|| fleet.sweep(false, walk)).is_none());
+    // The admission reads sends, so the sweep restates every worker and unwinds at the first.
+    assert!(UNWINDS.meets(|| fleet.sweep(false, first)).is_none());
+    fleet.assert_index_is_exact("behind the unwound sweep");
     let second_ends = fleet.clock.micros(start + LONG);
     assert_eq!(fleet.bound_of(&workers[0]), second_ends);
 
     let past = start + LONG + TICK;
-    let _ = fleet.refresh(past);
+    assert_eq!(visits(|| _ = fleet.refresh(past)), 1);
     let bound = fleet.bound_of(&workers[0]);
     assert_eq!(
         bound,
         u64::MAX,
         "the refresh found it: no signal of it stands"
     );
-    fleet.assert_index_holds(
-        0..fleet.clock.micros(past),
-        "behind the refresh after the sweep",
-    );
+    fleet.assert_index_is_exact("behind the refresh after the sweep");
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_worker_that_leaves_behind_a_walk_is_not_due_at_the_next_refresh() {
+async fn a_worker_that_leaves_behind_a_refresh_is_not_due_at_the_next_one() {
     let workers = ready("left", 8);
     let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
     let start = fleet.start;
@@ -512,13 +536,13 @@ async fn a_worker_that_leaves_behind_a_walk_is_not_due_at_the_next_refresh() {
     let (_, _stays) = fleet.list("stays", &workers[3..], start);
     fleet.publish(start);
     let past = start + SHORT + TICK;
-    assert_eq!(visits(|| assert!(!fleet.refresh(past))), 8);
+    assert_eq!(visits(|| assert!(!fleet.refresh(past))), 3);
 
     drop(leaves);
     let (_, _nobody) = fleet.list("leaves", &[], past);
     let next = visits(|| assert!(!fleet.refresh(past + TICK)));
     assert_eq!(next, 1, "one worker of the five that stay is due");
-    fleet.assert_index_holds(0..0, "behind the second refresh");
+    fleet.assert_index_is_exact("behind the second refresh");
 }
 
 /// `SMG_REFRESH_CELL` picks one cell, as `2048 half next`, for an instruction count.
@@ -534,6 +558,7 @@ async fn cost_of_a_refresh_by_fleet_size_and_due_workers() {
         for (due_name, due) in [
             ("one", 1),
             ("quarter", size / 4),
+            ("third", size / 3),
             ("half", size / 2),
             ("all", size),
         ] {
