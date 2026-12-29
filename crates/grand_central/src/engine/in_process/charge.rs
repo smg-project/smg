@@ -23,7 +23,8 @@ impl InProcess {
 
     /// Charges `request` in the rate limits of its binding's admission, and picks no worker: no hold
     /// or load limit is asked, and nothing corrects the charge. One spec answers the whole call:
-    /// `prompt` is asked where it reads a prompt's size, `size` (the body's) where it limits tokens.
+    /// `prompt` is asked where a decision for the model may read its size, and `size` (the body's)
+    /// where the binding's admission counts tokens.
     ///
     /// # Errors
     ///
@@ -36,10 +37,11 @@ impl InProcess {
     ) -> Result<(), Unplaced> {
         let document = self.in_force();
         let (own, spec) = (self.under(&document), &document.spec);
-        if spec.needs().prompt_size {
+        let engine = spec.engine();
+        if spec.needs().prompt_size && engine.needs_for(request.model, request.phase()).prompt_size
+        {
             request.prompt = prompt();
         }
-        let tokens = if spec.limits_tokens() { size() } else { 0 };
         let (request, call) = (&*request, Call::default());
         let made = Made::asked(own, request, &call);
         let charged = self.caught(|| {
@@ -48,6 +50,12 @@ impl InProcess {
                 tried: request.tried,
                 ..made.matched_whole(spec)
             };
+            let counting = engine.admitted().filter(|admitted| admitted.trues_up());
+            let counts = counting.is_some_and(|admitted| {
+                let at = engine.binding_position_of(&facts, facts.phase);
+                at.is_some_and(|at| admitted.trues_at(at))
+            });
+            let tokens = if counts { size() } else { 0 };
             let now = Instant::now();
             Ok(charge_keeping(
                 own,

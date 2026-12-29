@@ -53,7 +53,7 @@ fn unread<'a>() -> Prompt<'a> {
 }
 
 fn charge(engine: &InProcess, tenant: &str, body_tokens: u32) -> Result<(), Unplaced> {
-    engine.charge(&mut request_of(tenant), || Prompt::NONE, || body_tokens)
+    engine.charge(&mut request_of(tenant), unread, || body_tokens)
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn a_limit_refuses_the_request_that_is_over_its_budget() {
     let mut over = request_of("alice");
     over.refusal_amount_kept = Some(&amount);
     over.refusal_block_kept = Some(&block);
-    let refused = engine.charge(&mut over, || Prompt::NONE, || 60);
+    let refused = engine.charge(&mut over, unread, || 60);
     let refused = refused.expect_err("40 of 100 tokens are left");
     assert!(
         matches!(
@@ -95,17 +95,33 @@ fn a_limit_refuses_the_request_that_is_over_its_budget() {
     assert!(charge(&engine, "bob", 1).is_err(), "the fourth of three");
 }
 
+/// A limit of tokens on one model costs the requests of another no look at their prompt or body.
 #[test]
-fn a_prompt_and_a_body_are_sized_only_where_the_spec_reads_it() {
-    let engine = engine(json!([{ "requests_per_minute": 1, "mode": "enforce" }]));
-    let unsized_body = || panic!("no limit counts tokens");
-    let passed = engine.charge(&mut request_of("alice"), unread, unsized_body);
-    assert_eq!(passed, Ok(()));
-    let mut unlimited = PlaceRequest::of("batch-1", WorkerLists::None);
+fn a_body_is_sized_only_where_its_own_binding_counts_tokens() {
+    let mut spec = spec_of(1, json!([{ "tokens_per_minute": 100, "mode": "enforce" }]));
+    spec["admissions"]["counted"] =
+        json!({ "rate_limits": [{ "requests_per_minute": 1, "mode": "enforce" }] });
+    let counted =
+        json!({ "match": { "model": "small-*" }, "profile": "p", "admission": "counted" });
+    let bindings = spec["bindings"].as_array_mut().expect("the bindings");
+    bindings.insert(0, counted);
+    let engine = InProcess::new(applied(spec));
+    let ask = |model| {
+        let mut request = PlaceRequest::of(model, WorkerLists::None);
+        engine.charge(&mut request, unread, || {
+            panic!("no limit of `{model}` counts tokens")
+        })
+    };
     for _ in 0..2 {
-        let passed = engine.charge(&mut unlimited, unread, unsized_body);
-        assert_eq!(passed, Ok(()), "its binding names no admission");
+        assert_eq!(ask("batch-1"), Ok(()), "its binding names no admission");
     }
+    assert_eq!(ask("small-1"), Ok(()));
+    assert!(ask("small-1").is_err(), "a limit of requests alone");
+    assert_eq!(charge(&engine, "alice", 60), Ok(()));
+    assert!(
+        charge(&engine, "alice", 60).is_err(),
+        "40 of 100 tokens are left"
+    );
 }
 
 /// The output is unknown ahead of the call, and the whole input counts as uncached.
@@ -192,7 +208,8 @@ fn one_spec_answers_a_whole_charge() {
     };
     let over = engine.charge(&mut request_of("alice"), reloading, || 8);
     assert!(over.is_err(), "the first spec's budget is spent");
-    assert_eq!(charge(&engine, "alice", 8), Ok(()), "the later spec's word");
+    let again = engine.charge(&mut request_of("alice"), || long, || 8);
+    assert_eq!(again, Ok(()), "the later spec limits nobody");
 }
 
 #[test]

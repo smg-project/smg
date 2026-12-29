@@ -30,10 +30,13 @@ const REFUSED: &str = "policy_rate_limit_exceeded";
 #[derive(Debug)]
 struct Scripted;
 
-/// States more tokens than any budget of these tests has.
+/// More tokens than any budget of these tests has.
+fn usage() -> Value {
+    json!({ "prompt_tokens": 10, "completion_tokens": 200 })
+}
+
 fn whole() -> Response {
-    let usage = json!({ "prompt_tokens": 10, "completion_tokens": 200 });
-    Json(json!({ "id": "a", "usage": usage })).into_response()
+    Json(json!({ "id": "a", "usage": usage() })).into_response()
 }
 
 #[async_trait]
@@ -60,12 +63,15 @@ impl ExternalRouter for Scripted {
         if !body.stream {
             return whole();
         }
-        let event = json!({ "choices": [], "posted": body.stream_options });
-        let event = Ok::<_, Infallible>(Bytes::from(format!("data: {event}\n\n")));
-        let sent = stream::iter([event]);
+        let event = |data: Value| Ok::<_, Infallible>(Bytes::from(format!("data: {data}\n\n")));
+        let first = event(json!({ "choices": [], "posted": body.stream_options }));
+        let last = event(json!({ "choices": [], "usage": usage() }));
         match prompt.as_str() {
-            "endless" => Body::from_stream(sent.chain(stream::pending())).into_response(),
-            _ => Body::from_stream(sent).into_response(),
+            "endless" => {
+                let sent = stream::iter([first]).chain(stream::pending());
+                Body::from_stream(sent).into_response()
+            }
+            _ => Body::from_stream(stream::iter([first, last])).into_response(),
         }
     }
 
@@ -245,16 +251,19 @@ async fn a_request_counts_by_its_estimated_input_whatever_its_answer_is() {
             let response = send().await;
             assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{prompt}");
             let mut body = response.into_body().into_data_stream();
-            let first = body.next().await;
-            if stream {
-                let first = first.expect("a chunk").expect("no error");
-                let first = String::from_utf8_lossy(&first);
-                assert!(
-                    first.contains(r#""posted":null"#),
-                    "no usage is asked: {first}"
-                );
+            let mut read = Vec::new();
+            while let Some(chunk) = body.next().await {
+                read.extend(chunk.expect("no error"));
+                // This client leaves; every other one reads to the end.
+                if prompt == "endless" {
+                    break;
+                }
             }
-            // The client of the endless stream leaves here.
+            let read = String::from_utf8(read).expect("UTF-8");
+            let (asks_no_usage, states_usage) = (r#""posted":null"#, r#""completion_tokens":200"#);
+            assert_eq!(read.contains(asks_no_usage), stream, "{prompt}: {read}");
+            let stated = matches!(prompt, "answered" | "streamed");
+            assert_eq!(read.contains(states_usage), stated, "{prompt}: {read}");
         }
         assert_refused(&send().await, prompt);
     }
