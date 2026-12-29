@@ -2401,10 +2401,8 @@ impl Held {
             .list
             .upgrade()
             .is_some_and(|l| Arc::ptr_eq(&l, workers));
-        let same_worker = entry
-            .worker
-            .upgrade()
-            .is_some_and(|w| Arc::ptr_eq(&w, &self.worker));
+        // No handle: it could be the worker's last. The weak one keeps the address from reuse.
+        let same_worker = entry.worker.as_ptr().cast::<()>() == self.object();
         let since = entry.since.upgrade()?;
         let retired = since.load.over.load(SeqCst) & RETIRED != 0;
         (same_list && same_worker && retired && since.unobservable == unobservable)
@@ -2758,10 +2756,13 @@ pub(crate) struct DeferredDrops {
     pub(super) rooms: Vec<RetiredRoom>,
 }
 
+/// The last part takes the lists a pass reads: the host may drop them meanwhile, and the caller
+/// lets them go behind `kept`.
 type WholeDrops<'a> = (
     &'a mut Vec<Arc<dyn Worker>>,
     &'a mut bool,
     &'a mut Vec<RetiredRoom>,
+    &'a mut Vec<Option<Workers>>,
 );
 
 impl DeferredDrops {
@@ -3609,6 +3610,7 @@ impl Admitted {
         let before = defer.sink().faults;
         let mut join_panic = None;
         let mut restate_panic = None;
+        let mut lists = Vec::new();
         let mut kept = self.kept.lock();
         let Some(&known_idx) = kept.known_by_number.get(&load_limits.number()) else {
             return (false, 0);
@@ -3646,7 +3648,7 @@ impl Admitted {
             let woke = self.restated(
                 &mut kept,
                 update,
-                Some((workers, reopened, rooms)),
+                Some((workers, reopened, rooms, &mut lists)),
                 defer.sink(),
                 clock,
                 now,
@@ -3845,11 +3847,12 @@ impl Admitted {
                 rooms,
             } = &mut deferred;
             let mut defer = LoadDefer::enter(payloads);
+            let mut lists = Vec::new();
             let mut kept = self.kept.lock();
             let _ = self.restated(
                 &mut kept,
                 Update::Sweep(early),
-                Some((workers, reopened, rooms)),
+                Some((workers, reopened, rooms, &mut lists)),
                 defer.sink(),
                 clock,
                 now,
@@ -4006,7 +4009,7 @@ impl Admitted {
             Update::Refresh => (None, None, false, None),
             Update::Sweep(_) => (None, None, true, None),
         };
-        if let Some((deferred_workers, deferred_reopened, _)) = deferred.as_mut() {
+        if let Some((deferred_workers, deferred_reopened, _, deferred_lists)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
             let mut expired_lists: FxHashMap<(u64, usize, Key), Vec<WeakWorkers>> =
                 FxHashMap::default();
@@ -4043,10 +4046,11 @@ impl Admitted {
             }
             let at_of = |l: &Arc<LoadLimits>| known_by_number.get(&l.number()).copied();
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
-            let alive: Vec<_> = lists
-                .filter_map(|entry| Some((listed_upgrade(entry)?, &entry.3)))
-                .collect();
-            let objects = alive.iter().flat_map(|(list, keys)| {
+            **deferred_lists = lists.clone().map(listed_upgrade).collect();
+            let alive = lists
+                .zip(deferred_lists.iter())
+                .filter_map(|(entry, list)| Some((list.as_ref()?, &entry.3)));
+            let objects = alive.clone().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);
                 places.filter_map(move |place| list.get(place)).map(object)
             });
@@ -4085,8 +4089,8 @@ impl Admitted {
                     let stands = if is_sweep {
                         let index = first_alive.get_or_insert_with(|| {
                             let mut by_key = FxHashMap::default();
-                            for (list, keys) in &alive {
-                                for &(place, key) in *keys {
+                            for (list, keys) in alive.clone() {
+                                for &(place, key) in keys {
                                     if let Some(worker) = list.get(place as usize) {
                                         by_key.entry(key).or_insert(worker);
                                     }
@@ -4096,7 +4100,7 @@ impl Admitted {
                         });
                         index.get(key).copied()
                     } else {
-                        alive.iter().find_map(|(list, keys)| {
+                        alive.clone().find_map(|(list, keys)| {
                             let (at, _) = keys.iter().find(|(_, named)| named == key)?;
                             list.get(*at as usize)
                         })
@@ -4317,7 +4321,7 @@ impl Admitted {
             self.latched(known, payloads);
         }
         *latch_all = false;
-        if let Some((_, _, deferred_rooms)) = deferred.as_mut() {
+        if let Some((_, _, deferred_rooms, _)) = deferred.as_mut() {
             self.retire_quiescent(known, known_by_number, deferred_rooms);
         }
         self.valid_through.store(through, Release);
@@ -4325,7 +4329,7 @@ impl Admitted {
             retry.remove(&key);
         }
         let woke = reopened | self.takes_owed();
-        if let Some((_, deferred_reopened, _)) = deferred {
+        if let Some((_, deferred_reopened, ..)) = deferred {
             *deferred_reopened |= woke;
             return *deferred_reopened;
         }

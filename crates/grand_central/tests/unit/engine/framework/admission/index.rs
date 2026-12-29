@@ -1053,42 +1053,105 @@ fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
     drop(w_old);
 }
 
+#[derive(Debug)]
+struct CheckUnlocked {
+    admitted: &'static Admitted,
+    saw_unlocked: Arc<AtomicBool>,
+}
+
+impl RequestCompletionSink for CheckUnlocked {
+    fn request_completed(&self, _worker: &dyn Worker) {}
+}
+
+impl Drop for CheckUnlocked {
+    fn drop(&mut self) {
+        assert!(
+            !self.admitted.kept.is_locked(),
+            "worker destructor must run after kept unlocks"
+        );
+        self.saw_unlocked.store(true, SeqCst);
+    }
+}
+
+/// Whether `worker` has ended, which must happen with `kept` released.
+fn ends_unlocked(worker: &Arc<dyn Worker>, admitted: &'static Admitted) -> Arc<AtomicBool> {
+    let saw_unlocked = Arc::new(AtomicBool::new(false));
+    worker.set_completion_sink(Some(Arc::new(CheckUnlocked {
+        admitted,
+        saw_unlocked: Arc::clone(&saw_unlocked),
+    })));
+    saw_unlocked
+}
+
 #[test]
 fn deferred_worker_drops_run_after_kept_unlocks() {
-    #[derive(Debug)]
-    struct CheckUnlocked {
-        admitted: &'static Admitted,
-        saw_unlocked: Arc<AtomicBool>,
-    }
-
-    impl RequestCompletionSink for CheckUnlocked {
-        fn request_completed(&self, _worker: &dyn Worker) {}
-    }
-
-    impl Drop for CheckUnlocked {
-        fn drop(&mut self) {
-            assert!(
-                !self.admitted.kept.is_locked(),
-                "worker destructor must run after kept unlocks"
-            );
-            self.saw_unlocked.store(true, SeqCst);
-        }
-    }
-
     let f: &'static Fixture = Box::leak(Box::new(Fixture::new()));
     let incoming = ready_worker("http://unlocked-b:8000", MODEL);
     let outgoing = ready_worker("http://unlocked-a:8000", MODEL);
     let id = worker_id(&*outgoing);
-    let saw_worker = Arc::new(AtomicBool::new(false));
-    outgoing.set_completion_sink(Some(Arc::new(CheckUnlocked {
-        admitted: &f.admitted,
-        saw_unlocked: Arc::clone(&saw_worker),
-    })));
+    let saw_worker = ends_unlocked(&outgoing, &f.admitted);
     let _standing = f.staffed(&f.plain, id, &incoming);
     drop(f.staffed(&f.plain, id, &outgoing));
     drop(outgoing);
     f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
     assert!(saw_worker.load(SeqCst));
+}
+
+#[test]
+fn a_worker_outside_the_cut_of_a_list_dropped_during_a_pass_ends_after_kept_unlocks() {
+    for by_sweep in [false, true] {
+        let f: &'static Fixture = Box::leak(Box::new(Fixture::new()));
+        let counted = ready_worker("http://cut-in:8000", MODEL);
+        let uncounted = ready_worker("http://cut-out:8000", MODEL);
+        let ids = [worker_id(&*counted), worker_id(&*uncounted)];
+        let ended = ends_unlocked(&uncounted, &f.admitted);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&counted), uncounted]);
+        let cut = (&list, &ids[..], Some(&[0][..]));
+        f.admitted.staffed(&f.plain, 0, cut, None, &f.clock, f.now);
+
+        // The next pass finds this registration's list gone and takes `counted` from `list`.
+        let another = ready_worker("http://cut-in:8000", MODEL);
+        drop(f.staffed(&f.plain, ids[0], &another));
+        on_rebind(move |_| drop(list));
+        if by_sweep {
+            f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+        } else {
+            f.empty_join();
+        }
+        assert!(ended.load(SeqCst), "by_sweep={by_sweep}");
+        assert!(!f.admitted.kept.is_locked());
+    }
+}
+
+#[test]
+fn a_parked_member_of_another_registration_does_not_return_with_its_list() {
+    let f = Fixture::new();
+    let first = ready_worker("http://parked-key:8000", MODEL);
+    let second = ready_worker("http://parked-key:8000", MODEL);
+    let id = worker_id(&*first);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&first)]);
+    let publish = || {
+        let live = Arc::new(());
+        let listed = (&list, Some(&live), &[id][..], None, 0);
+        f.admitted
+            .staffed_published(&f.plain, 0, listed, None, &f.clock, f.now);
+        live
+    };
+    let member = || {
+        let member = f.admitted.member_of(&f.plain, 0, (id, 0));
+        member.expect("a load limit counts the worker")
+    };
+    let live = publish();
+    let others = f.staffed(&f.plain, id, &second);
+    let of_second = member();
+    drop((live, others));
+    f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+
+    let _live = publish();
+    assert!(!Arc::ptr_eq(&member(), &of_second));
+    let kept = f.admitted.kept.lock();
+    let held = kept.workers.get(&(id, 0)).expect("held");
+    assert!(held.holds(&first));
 }
 
 #[test]
