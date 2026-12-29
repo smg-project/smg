@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use openai_protocol::responses::ResponseInput;
 use smg_data_connector::ResponseStorage;
+use tracing::{info_span, instrument::Instrumented};
 
 use super::*;
 
@@ -283,6 +284,41 @@ async fn an_unread_refusal_is_answered_without_the_workers_address() {
         body,
         "Failed to read upstream error body: error decoding response body"
     );
+}
+
+fn under_a_request<F: Future>(call: F) -> Instrumented<F> {
+    call.instrument(info_span!("http_request", request_id = "req-1"))
+}
+
+/// The task's own line, as `traced_test` keeps its span entered for spawned tasks too.
+fn one_line_of_the_request_says(lines: &[&str], message: &str) -> Result<(), String> {
+    let of_request = |line: &&&str| line.contains("req-1") && line.contains(message);
+    match lines.iter().filter(of_request).count() {
+        1 => Ok(()),
+        found => Err(format!("{found} lines of req-1 say {message:?}: {lines:?}")),
+    }
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_streamed_error_is_logged_under_its_request_without_the_providers_text() {
+    use crate::test_support::{answering, text_of};
+
+    let event = "event: response.error\ndata: {\"type\":\"response.error\",\"error\":{\"type\":\"server_error\",\"code\":\"overloaded\",\"message\":\"about my private prompt\"}}\n\n";
+    let addr = answering(200, event, false).await;
+
+    let answer = under_a_request(streamed_answer_from(&format!("http://{addr}"))).await;
+    let text = text_of(answer).await;
+
+    assert!(text.contains("my private prompt"), "{text}");
+    logs_assert(|lines| one_line_of_the_request_says(lines, "error_code=\"overloaded\""));
+    logs_assert(|lines| {
+        let quoting = |line: &&&str| line.contains("my private prompt") && !line.contains("DEBUG");
+        match lines.iter().find(quoting) {
+            Some(line) => Err(format!("above DEBUG: {line}")),
+            None => Ok(()),
+        }
+    });
 }
 
 async fn streamed_answer_from(worker_url: &str) -> Response {
@@ -1390,12 +1426,15 @@ async fn an_upstream_terminal_behind_a_call_that_ran_ends_the_turn_not_the_reque
 }
 
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn a_stream_that_ends_without_its_terminal_behind_a_call_that_ran_ends_the_turn() {
     use crate::test_support::http_client;
 
-    let (requests, text) = a_turn_cut_behind_its_first_call(Cut::End, http_client()).await;
+    let cut = a_turn_cut_behind_its_first_call(Cut::End, http_client());
+    let (requests, text) = under_a_request(cut).await;
     assert_served_from_the_first_call(&requests, &text);
     assert_the_half_open_call_is_closed(&text);
+    logs_assert(|lines| one_line_of_the_request_says(lines, "ended without its terminal event"));
 }
 
 #[tokio::test]
