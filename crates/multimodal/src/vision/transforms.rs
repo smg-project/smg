@@ -8106,31 +8106,6 @@ pub(crate) fn resize_lanczos_torch_aa_rgb_into(
     out_h: u32,
     out: &mut [u8],
 ) -> Result<()> {
-    resize_lanczos_torch_aa_rgb_into_with(data, width, height, out_w, out_h, Buffers::Fresh, out)
-}
-
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn resize_lanczos_torch_aa_rgb_into_pooled(
-    data: &[u8],
-    width: u32,
-    height: u32,
-    out_w: u32,
-    out_h: u32,
-    out: &mut [u8],
-) -> Result<()> {
-    resize_lanczos_torch_aa_rgb_into_with(data, width, height, out_w, out_h, Buffers::Pooled, out)
-}
-
-#[cfg(target_arch = "x86_64")]
-fn resize_lanczos_torch_aa_rgb_into_with(
-    data: &[u8],
-    width: u32,
-    height: u32,
-    out_w: u32,
-    out_h: u32,
-    buffers: Buffers,
-    out: &mut [u8],
-) -> Result<()> {
     let expected_out = check_lanczos_torch_aa_rgb_args(data, width, height, out_w, out_h)?;
     if out.len() != expected_out {
         return Err(TransformError::ShapeError(format!(
@@ -8143,7 +8118,7 @@ fn resize_lanczos_torch_aa_rgb_into_with(
         (width, height),
         (out_w, out_h),
         (PilResizeFilter::Lanczos, KernelQuantization::TorchUint8),
-        buffers,
+        Buffers::Fresh,
         out,
     );
     Ok(())
