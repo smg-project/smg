@@ -2695,9 +2695,11 @@ mod tests {
                     .encoder_input
                     .into_bytes_as(EncoderDtype::BFloat16)
                     .unwrap();
-                // Unpooled reference (`write_as` allocates a fresh Vec) so neither dev SENTINEL
-                // nor release warm reuse can mask an unwritten byte in frame, band, or wire.
-                let want = two_pass.encoder_input.write_as(EncoderDtype::BFloat16);
+                // Independent Vec filled with 0x11 via `view().write_into` bypasses `buffer_pool`
+                // completely so neither dev SENTINEL nor release pool poison can mask a missed write.
+                let view = two_pass.encoder_input.view();
+                let mut want = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+                view.write_into(EncoderDtype::BFloat16, &mut want).unwrap();
                 assert_same_bytes(&got, &want, label);
                 buffer_pool::recycle(got);
             }
