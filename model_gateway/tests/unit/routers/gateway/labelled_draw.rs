@@ -6,9 +6,10 @@ use smg_worker::identity::basic::WorkerType;
 
 use super::*;
 use crate::{
-    config::types::{PolicyConfig, RouterConfig},
+    config::types::RouterConfig,
     routers::{
-        common::placement::tests::engine_on, factory::router_ids,
+        common::placement::tests::{engine_on, engine_registry},
+        factory::router_ids,
         grpc::backend_client::BasicWorkerBuilder,
     },
 };
@@ -80,7 +81,7 @@ fn gateway(workers: &[(ConnectionMode, bool)], spec: Option<&str>) -> Gateway {
         };
         registry.register(Arc::new(worker.build())).unwrap();
     }
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     if let Some(spec) = spec {
         let document: PolicySpec = serde_json::from_str(spec).expect("a policy document");
         let stages = RouterConfig::default().stage_table(None);

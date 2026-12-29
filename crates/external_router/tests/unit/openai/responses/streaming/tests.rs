@@ -441,6 +441,47 @@ async fn the_streamed_answer_keeps_every_value_of_a_repeated_upstream_header() {
     assert_eq!(cookies, ["a=1", "b=2"]);
 }
 
+#[tokio::test]
+async fn a_client_reads_a_rewritten_answer_whole_where_the_provider_declared_its_length() {
+    use axum::{routing::any, Router};
+
+    use crate::test_support::{answering, http_client};
+
+    const EVENT: &str = "event: response.completed\n\
+        data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n";
+    let provider = answering(200, EVENT, false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a listener");
+    let gateway = listener.local_addr().expect("an address");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test gateway serving one relayed answer; aborted at the test's end"
+    )]
+    let serving = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move || async move {
+            streamed_answer_from(&format!("http://{provider}")).await
+        }));
+        axum::serve(listener, app).await.expect("the relay serves");
+    });
+
+    let answer = http_client()
+        .get(format!("http://{gateway}"))
+        .send()
+        .await
+        .expect("an answer");
+    let declared = answer.headers().get("content-length").cloned();
+    let body = answer.text().await.expect("a whole body");
+    serving.abort();
+
+    assert_eq!(
+        body,
+        "event: response.completed\n\
+         data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"store\":true}}\n\n"
+    );
+    assert_eq!(declared, None);
+}
+
 fn chunks(blocks: &[&str]) -> impl Stream<Item = reqwest::Result<Bytes>> + Unpin {
     let frames: Vec<reqwest::Result<Bytes>> = blocks
         .iter()

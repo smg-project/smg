@@ -9,8 +9,9 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::routers::grpc::{
-    backend_client::BasicWorkerBuilder, proto_wrapper::ENGINE_ERROR_MESSAGE,
+use crate::{
+    observability::logging::test_support::every_line,
+    routers::grpc::{backend_client::BasicWorkerBuilder, proto_wrapper::ENGINE_ERROR_MESSAGE},
 };
 
 fn dispatch() -> DispatchMetadata {
@@ -859,4 +860,14 @@ fn a_reading_that_panicked_is_an_internal_error_under_its_code_and_charges_no_wo
         "{rendered}"
     );
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+}
+
+#[test]
+fn a_stream_the_engine_ends_is_logged_without_its_text() {
+    let logs = every_line();
+
+    account_on_a_fresh_worker(tonic::Status::internal("bad value: my private prompt"));
+
+    assert!(logs.contain("Stream ended by the engine before completion"));
+    logs.assert_only_debug_quotes("my private prompt");
 }
