@@ -1,0 +1,21 @@
+# A worker may hold two requests, the gateways' together. The profile skips a
+# worker at that limit, and the binding sheds when every worker is at it. A
+# load report ends a send only when it is sampled 192 s after it, so none
+# does within the cell.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+    sent_report_delay_ms: 192000
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 2
+          metrics: [{ name: sent.requests }]
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
+    overload: { shed_when_all_vetoed: true }
