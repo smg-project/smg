@@ -215,8 +215,8 @@ pub fn xgrammar_refusal_in_text(text: &str, structural_tag: bool) -> Option<Xgra
     xgrammar_refusal_in_text_for(text, structural_tag, true)
 }
 
-/// [`xgrammar_refusal_in_text`] where the engine's xgrammar is known: from 0.2.7 it enforces an
-/// `additionalProperties` schema beside `propertyNames` (mlc-ai/xgrammar#836).
+/// [`xgrammar_refusal_in_text`], which assumes an xgrammar before 0.2.7, for a known one: 0.2.7
+/// enforces an `additionalProperties` schema beside `propertyNames` (mlc-ai/xgrammar#836).
 pub fn xgrammar_refusal_in_text_for(
     text: &str,
     structural_tag: bool,
@@ -244,9 +244,9 @@ pub fn xgrammar_refusal_in_text_for(
     };
     if names_a_keyword {
         let unsupported = if before_0_2_7 {
-            unsupported_keyword_before_0_2_7_of
-        } else {
             unsupported_keyword_of
+        } else {
+            unsupported_keyword_since_0_2_7_of
         };
         if let Some(feature) = first_hit(unsupported, Places::Every) {
             return Some(XgrammarRefusal::Unsupported(feature));
@@ -393,7 +393,9 @@ fn unsupported_in(
 
 /// The rule one schema object breaks, as its keyword (a `format` with the value xgrammar does not
 /// know): vLLM's checks in their order, or `None`.
-fn unsupported_keyword_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'static, str>> {
+fn unsupported_keyword_since_0_2_7_of(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<Cow<'static, str>> {
     let has = |wanted: &str| names_type(obj, wanted);
     if (has("integer") || has("number")) && obj.contains_key("multipleOf") {
         return Some("multipleOf".into());
@@ -446,10 +448,8 @@ fn unsupported_keyword_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'s
     None
 }
 
-fn unsupported_keyword_before_0_2_7_of(
-    obj: &serde_json::Map<String, Value>,
-) -> Option<Cow<'static, str>> {
-    unsupported_keyword_of(obj).or_else(|| {
+fn unsupported_keyword_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'static, str>> {
+    unsupported_keyword_since_0_2_7_of(obj).or_else(|| {
         let drops_the_values = names_type(obj, "object")
             && obj.contains_key("propertyNames")
             && obj
@@ -1372,6 +1372,12 @@ mod tests {
             }
             assert_eq!(
                 xgrammar_refusal_in_text(&schema, false),
+                before.map(refused),
+                "{schema}"
+            );
+            assert_eq!(
+                xgrammar_unsupported_feature_in_schema_text(&schema)
+                    .map(XgrammarRefusal::Unsupported),
                 before.map(refused),
                 "{schema}"
             );

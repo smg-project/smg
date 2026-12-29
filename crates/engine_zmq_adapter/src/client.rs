@@ -4135,13 +4135,10 @@ mod tests {
                     client.generate_trtllm_streams(request, None).await.err()
                 }
             };
-            let refusal = outcome.as_ref().map(|status| status.message());
-            assert_eq!(
-                refusal.is_some_and(|it| it.contains("enforced from xgrammar 0.2.7")),
-                refused,
-                "{version}: {outcome:?}"
-            );
-            assert_eq!(outcome.is_some(), refused, "{version}: {outcome:?}");
+            let named = outcome
+                .as_ref()
+                .map(|status| status.message().contains("enforced from xgrammar 0.2.7"));
+            assert_eq!(named, refused.then_some(true), "{version}: {outcome:?}");
         }
     }
 

@@ -905,8 +905,8 @@ circuit breaker against the worker. It replays nothing on the premise that
 every worker of the kind refuses the request alike. That need not hold in a
 pool that mixes backends or engine releases for one model: the refusal of
 whichever worker an attempt picks is the client's answer, though another worker
-of the pool could serve the request. Pin one backend across a model's workers
-where that matters. On
+of the pool could serve the request. Run one backend and one engine
+release across a model's workers where that matters. On
 `/v1/messages` the answer is the request's `invalid_request_error`, whose
 envelope carries no code (it rides in `X-SMG-Error-Code`). A router that
 predates the trailer answers a 400 under the code of whatever failed to start.
