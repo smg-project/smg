@@ -3566,6 +3566,19 @@ fn a_prompt_lent_to_the_blocking_pool_is_not_copied() {
     );
 }
 
+#[tokio::test]
+async fn a_pool_jobs_panic_text_is_logged_at_debug_only() {
+    let logs = every_line();
+    let quoting = "begin <= end (4 <= 2) when slicing `my private prompt`";
+    let failed = tokio::task::spawn_blocking(move || std::panic::panic_any(quoting))
+        .await
+        .expect_err("the panic");
+
+    assert_eq!(panicked_on_pool(&failed), POOL_JOB_PANICKED);
+    assert!(logs.contain("A job on the blocking pool panicked"));
+    logs.assert_only_debug_quotes("my private prompt");
+}
+
 /// A failed encode hands the lent text back beside its error; an encode that
 /// panics takes the text with its task: the call answers the one fixed text
 /// of a job that panicked, nothing of the panic's own, and leaves the text

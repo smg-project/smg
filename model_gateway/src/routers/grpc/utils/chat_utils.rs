@@ -426,8 +426,7 @@ where
 
 /// The error a job on the blocking pool that panicked fails with, an
 /// encode's or a render's: one fixed sentence, so nothing the panic said
-/// reaches an answer. The join error, the panic's message with it, stays on
-/// the ERROR line of [`panicked_on_pool`].
+/// reaches an answer.
 const POOL_JOB_PANICKED: &str = "tokenizer task failed: the job panicked";
 
 /// The error of a job on the blocking pool that panicked: the fixed
