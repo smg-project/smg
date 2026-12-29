@@ -41,7 +41,9 @@ use crate::{
         Role,
     },
     service::{
-        client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
+        client::{
+            reads_demands, reads_names, wire, DecisionUnavailable, Error as ClientError, Link,
+        },
         protocol::{
             frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID, MAX_RING_POSITIONS},
             TAKES_TICKETS,
@@ -451,6 +453,17 @@ fn frame<G: Generation>(
         None
     };
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
+    let engine_rows = if request.tried_engines.is_empty() {
+        Vec::new()
+    } else if !link.stands() {
+        return Err(Some(DecisionUnavailable::Ended));
+    } else if link.welcome().supports_tried_engines {
+        tried_rows(objects, lists.into_iter().flatten(), request.tried_engines)
+    } else {
+        return Err(Some(DecisionUnavailable::Unsent(ClientError::OutOfRange(
+            "tried_engines",
+        ))));
+    };
     let made = Made {
         budget_micros,
         asking: Some(link),
@@ -527,6 +540,9 @@ fn frame<G: Generation>(
     }
     // Zero omits the field. Token limits can charge the stated size on any protocol.
     asked.body_tokens = request.body_tokens;
+    if !engine_rows.is_empty() {
+        asked.tried_engines = engine_rows.into_iter().map(|id| id.0).collect();
+    }
     // The host measures the lease's dispatch deadline from frame creation.
     Ok(((asked, left_out), Instant::now()))
 }
