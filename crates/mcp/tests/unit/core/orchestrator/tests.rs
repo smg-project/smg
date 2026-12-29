@@ -243,7 +243,9 @@ async fn an_expired_call_maps_to_the_timeout_error() {
     assert!(result.is_err(), "the bound must fire");
 
     let mapped = McpOrchestrator::map_call_result("srv", "order", 7, result);
-    assert!(matches!(mapped, Err(McpError::CallTimeout { secs: 7, .. })));
+    assert!(
+        matches!(&mapped, Err(e @ McpError::CallTimeout { secs: 7, .. }) if e.kind() == "timeout")
+    );
 }
 
 #[test]
