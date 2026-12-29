@@ -7,7 +7,10 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, LazyLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+    },
     time::Duration,
 };
 
@@ -1268,6 +1271,7 @@ pub struct EngineDial {
     key_unsent: bool,
     policy: Option<Arc<dyn GrpcSendPolicy>>,
     transport_hook: Option<TransportStateHook>,
+    refused: Arc<AtomicBool>,
 }
 
 impl EngineDial {
@@ -1293,6 +1297,17 @@ impl EngineDial {
 
     pub fn transport_hook(&self) -> Option<&TransportStateHook> {
         self.transport_hook.as_ref()
+    }
+
+    /// The `reason` of a connector that refuses a connect before it dials: not the worker's fault.
+    pub fn refuse<E>(&self, reason: E) -> E {
+        self.refused.store(true, Ordering::Release);
+        reason
+    }
+
+    /// Whether [`Self::refuse`] was called since the last ask.
+    pub fn take_refusal(&self) -> bool {
+        self.refused.swap(false, Ordering::AcqRel)
     }
 
     // HTTP/2 allows an internal tab but no trailing whitespace.

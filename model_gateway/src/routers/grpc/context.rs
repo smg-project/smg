@@ -262,7 +262,8 @@ pub(crate) struct ProcessingState {
     pub tokenizer: Option<Arc<dyn Tokenizer>>,
 
     pub workers: Option<WorkerSelection>,
-    /// The attempts that ended at a failed connect, with their charges and the engines they tried.
+    /// The attempts that ended ahead of the build, the first at a failed connect. The attempt loop
+    /// goes on from this count, from the charges in `ledger` and from the engines in `tried`.
     pub attempt: u32,
     pub ledger: AttemptLedger,
     pub tried: Vec<String>,

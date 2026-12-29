@@ -791,6 +791,23 @@ async fn connect_channel_rejects_malformed_key_before_dialing() {
     );
 }
 
+#[tokio::test]
+async fn a_dial_is_marked_refused_only_when_nothing_was_dialed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+
+    let dial = EngineDial::default();
+    for (scheme, refused) in [("grpcs", true), ("grpc", false)] {
+        let endpoint = format!("{scheme}://{addr}");
+        let connected =
+            super::connect_channel_with(&endpoint, DEFAULT_CONNECT_TIMEOUT, &dial).await;
+        let failure = connected.err().expect("nothing listens there");
+        assert_eq!(dial.take_refusal(), refused, "{failure}");
+        assert!(!dial.take_refusal(), "an ask takes the mark");
+    }
+}
+
 #[test]
 fn the_header_maker_refuses_a_key_that_is_no_header_value_in_words_without_it() {
     for key in ["made-up-key ", "made-up-key\t", "made-up\nkey"] {

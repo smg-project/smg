@@ -29,12 +29,9 @@ use smg_grpc_client::{
     SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
 };
 use smg_worker::{
-    connection::{
-        engine::{
-            AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-            HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
-        },
-        http_client::STALE_POOL_TLS_POLICY,
+    connection::engine::{
+        AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
+        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
     },
     identity::{
         basic::{ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
@@ -727,6 +724,10 @@ impl Fronted {
             }
             let stock = match connect_stock_grpc(base_url, *runtime, dial).await {
                 Ok(stock) => stock,
+                Err(reason) if dial.take_refusal() => {
+                    tracing::warn!(worker_url = %url, %reason, "The gateway's client cannot dial the engine behind a host's connection");
+                    return Ok(None);
+                }
                 Err(reason) => return Err(failed.record(reason)),
             };
             match asked(stock.health_check()).await {
@@ -950,20 +951,11 @@ fn behind(connection: Arc<dyn EngineConnection>) -> Behind {
 
 const NOT_THE_GATEWAYS_REASON: &str = "its engine connection is not the gateway's backend client";
 
-/// Whether the gateway itself refused to connect `worker`, which says nothing of the worker.
-pub(crate) fn is_local_refusal(worker: &dyn Worker, error: &WorkerError) -> bool {
-    matches!(
-        error,
-        WorkerError::ConnectionFailed { reason, .. }
-            if reason == STALE_POOL_TLS_POLICY || reason == NOT_THE_GATEWAYS_REASON
-    ) || EngineDial::for_worker(worker).is_err()
-        || !GrpcClient::has_wire(worker.metadata().spec.runtime_type)
-}
-
 #[cold]
 fn not_the_gateways(worker: &dyn Worker) -> WorkerError {
-    WorkerError::ConnectionFailed {
+    WorkerError::OperationFailed {
         url: worker.url().to_string(),
+        operation: "Connection".to_string(),
         reason: NOT_THE_GATEWAYS_REASON.to_string(),
     }
 }
@@ -1152,7 +1144,7 @@ pub(crate) fn record_sglang_encode_outcome(
 /// Dispatch one SGLang `Encode` RPC to `worker` and record its circuit-breaker outcome (through
 /// `charges`) and worker error metric once the call resolves.
 ///
-/// Local TLS policy refusals (`STALE_POOL_TLS_POLICY`) and backend-type mismatches do not charge
+/// Refused connects ([`WorkerError::is_refused_connect`]) and wrong backend types do not charge
 /// the worker's breaker or error counter; a dropped future leaves the worker uncharged as well.
 pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
@@ -1172,7 +1164,7 @@ pub(crate) async fn send_sglang_encode_rpc(
         }
         Err(err) => {
             let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
-            if !is_local_refusal(worker, &err) {
+            if !err.is_refused_connect() {
                 record_sglang_encode_outcome(worker, &outcome, charges);
             }
             return outcome;
@@ -1852,6 +1844,69 @@ pub(crate) mod tests {
         tokio::select! {
             () = server => panic!("the listener serves until the requests end"),
             () = requests => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_connect_that_was_never_dialed_is_a_refused_one() {
+        let closed = RefusedAddress::reserve();
+        let plain = format!("grpc://127.0.0.1:{}", closed.port());
+        let tls = plain.replacen("grpc://", "grpcs://", 1);
+        let stock = |url: &str, runtime| -> Box<dyn Worker> {
+            Box::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(runtime)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let speed = RuntimeType::TokenSpeed;
+        let bare = <builder::BasicWorkerBuilder>::new(&plain)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(speed)
+            .build();
+        let cases: [(&str, Box<dyn Worker>, bool); 6] = [
+            ("a dead engine", stock(&plain, speed), false),
+            ("one behind a front", Box::new(hosted(&plain, speed)), false),
+            ("no TLS settings", stock(&tls, speed), true),
+            ("none behind a front", Box::new(hosted(&tls, speed)), true),
+            ("no wire", stock(&plain, RuntimeType::Generic), true),
+            ("no connector", Box::new(bare), true),
+        ];
+        for (case, worker, refused) in cases {
+            for ask in 1..=2 {
+                let error = get_backend_client(worker.as_ref()).await.err();
+                let error = error.expect("nothing listens");
+                assert_eq!(error.is_refused_connect(), refused, "{case}, ask {ask}");
+                let text = error.to_string();
+                let shown = format!("Connection failed for worker {}: ", worker.url());
+                assert!(text.starts_with(&shown), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_encoder_is_charged_for_a_failed_connect_and_not_for_a_refused_one() {
+        for (scheme, errors, breaker) in [
+            ("grpc", Some(1), CircuitState::Open),
+            ("grpcs", None, CircuitState::Closed),
+        ] {
+            let rendered = with_encode_metrics_rt(|_| async move {
+                let closed = RefusedAddress::reserve();
+                let worker =
+                    BasicWorkerBuilder::new(format!("{scheme}://127.0.0.1:{}", closed.port()))
+                        .worker_type(WorkerType::Encode)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::Sglang)
+                        .circuit_breaker_config(encode_cb(1, Duration::from_secs(60)))
+                        .health_config(no_health_check())
+                        .build();
+                assert!(send_encode(&worker, "first").await.is_err());
+                assert_eq!(worker.circuit_breaker_state(), breaker, "{scheme}");
+            });
+            let counted = encode_error_count(&rendered, metrics_labels::ERROR_BACKEND);
+            assert_eq!(counted, errors, "{scheme}:\n{rendered}");
         }
     }
 

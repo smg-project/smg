@@ -75,7 +75,7 @@ use crate::{
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
-            attempt_ledger::owes_charge,
+            attempt_ledger::charged_engine,
             json_response, placement,
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
@@ -531,32 +531,50 @@ impl RequestPipeline {
         });
         step!(stages.preparation.name(), prepared)?;
         step!("RateLimitReserve", stages.rate_limit.execute(ctx).await)?;
+        // The build needs a connection: retry a failed connect here, by the attempt loop's rules.
         let selection = &stages.worker_selection;
-        ctx.state.clients = Some(loop {
-            let placed: Result<ClientSelection, Response> = async {
+        loop {
+            let placed: Result<(), Response> = async {
                 step!("WorkerSelection", selection.execute(ctx).await)?;
                 let workers = stage_output(ctx.state.workers.as_ref(), "run_ingress")?;
                 // For paths without pre-filtering (EPD, direct ZMQ) and a model card just updated.
                 let prep = stage_output(ctx.state.preparation.as_ref(), "run_ingress")?;
-                step!(
-                    "ContextLength",
-                    enforce_context_length(prep, workers, &ctx.input.model_id)
-                )?;
-                step!(
-                    "OutputBudget",
-                    enforce_output_budget(&ctx.input.request_type, workers, &ctx.input.model_id)
-                )?;
-                step!(
-                    "ClientAcquisition",
-                    acquire_clients(workers, &ctx.input.model_id, selection.dispatch_shed()).await
-                )
+                let model = &ctx.input.model_id;
+                let fits = enforce_context_length(prep, workers, model);
+                step!("ContextLength", fits)?;
+                let fits = enforce_output_budget(&ctx.input.request_type, workers, model);
+                step!("OutputBudget", fits)?;
+                let connected = acquire_clients(workers, model, selection.dispatch_shed()).await;
+                ctx.state.clients = Some(step!("ClientAcquisition", connected)?);
+                Ok(())
             }
             .await;
-            match placed {
-                Ok(clients) => break clients,
-                Err(failure) => self.retry(&mut ctx.state, failure, endpoint, retry).await?,
+            let Err(failure) = placed else { break };
+            let state = &mut ctx.state;
+            state.ledger.charge_pending(&failure);
+            let charged = charged_engine(&failure);
+            let begun = state.attempt > 0 || charged.is_some();
+            let retryable = retry.filter(|_| begun && is_retryable_response(&failure));
+            let Some(config) = retryable.filter(|c| state.attempt + 1 < c.max_retries) else {
+                if let Some((endpoint, _)) = endpoint.zip(retryable) {
+                    self.record_retries_exhausted(endpoint);
+                }
+                return Err(failure);
+            };
+            let engines = state.workers.iter().flat_map(WorkerSelection::engines);
+            for engine in engines.filter(|e| charged.is_none_or(|charged| charged == *e)) {
+                placement::note_tried(&mut state.tried, engine);
             }
-        });
+            (state.workers, state.pd_prefill_guard) = (None, None);
+            let delay = BackoffCalculator::calculate_delay(config, state.attempt);
+            state.attempt += 1;
+            if let Some(endpoint) = endpoint {
+                self.record_retry(endpoint);
+                Metrics::record_worker_retry_backoff(state.attempt, delay);
+            }
+            tokio::time::sleep(delay).await;
+            selection_tag::clear();
+        }
         if let Some(encode) = &stages.encode {
             step!(encode.name(), encode.execute(ctx).await)?;
         }
@@ -571,39 +589,6 @@ impl RequestPipeline {
             cache_partition::request_partition(&ctx.input.request_type),
         );
         Ok(build)
-    }
-
-    /// Ends an attempt whose worker did not take the connect, and those behind it, by the attempt
-    /// loop's rules: the build needs a connected worker, so they come before that loop.
-    async fn retry(
-        &self,
-        state: &mut ProcessingState,
-        failure: Response,
-        endpoint: Option<&'static str>,
-        retry: Option<&RetryConfig>,
-    ) -> Result<(), Response> {
-        state.ledger.charge_pending(&failure);
-        let begun = state.attempt > 0 || owes_charge(&failure);
-        let retryable = retry.filter(|_| begun && is_retryable_response(&failure));
-        let Some(config) = retryable.filter(|config| state.attempt + 1 < config.max_retries) else {
-            if let Some((endpoint, _)) = endpoint.zip(retryable) {
-                self.record_retries_exhausted(endpoint);
-            }
-            return Err(failure);
-        };
-        for engine in state.workers.iter().flat_map(WorkerSelection::engines) {
-            placement::note_tried(&mut state.tried, engine);
-        }
-        (state.workers, state.pd_prefill_guard) = (None, None);
-        let delay = BackoffCalculator::calculate_delay(config, state.attempt);
-        state.attempt += 1;
-        if let Some(endpoint) = endpoint {
-            self.record_retry(endpoint);
-            Metrics::record_worker_retry_backoff(state.attempt, delay);
-        }
-        tokio::time::sleep(delay).await;
-        selection_tag::clear();
-        Ok(())
     }
 
     async fn run_attempt(
@@ -863,7 +848,9 @@ impl RequestPipeline {
                     return Err(failure);
                 };
 
-                for engine in dctx.workers.iter().flat_map(WorkerSelection::engines) {
+                let charged = charged_engine(&failure);
+                let engines = dctx.workers.iter().flat_map(WorkerSelection::engines);
+                for engine in engines.filter(|e| charged.is_none_or(|charged| charged == *e)) {
                     placement::note_tried(&mut dctx.tried, engine);
                 }
                 if let Some(stated) = dctx

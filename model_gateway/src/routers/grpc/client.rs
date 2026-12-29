@@ -141,7 +141,7 @@ impl GrpcClient {
             "tokenspeed" => Ok(Self::TokenSpeed(
                 TokenSpeedSchedulerClient::connect_with(url, traces, dial).await?,
             )),
-            _ => Err(format!("Unknown runtime type: {runtime_type}").into()),
+            _ => Err(dial.refuse(format!("Unknown runtime type: {runtime_type}").into())),
         }
     }
 

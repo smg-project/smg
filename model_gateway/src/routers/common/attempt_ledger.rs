@@ -54,8 +54,10 @@ pub(crate) fn mark_pending_charge(
     });
 }
 
-pub(crate) fn owes_charge(response: &Response) -> bool {
-    response.extensions().get::<PendingCharge>().is_some()
+/// The one engine a failed attempt tried; `None` if it charges no worker and tried all it placed.
+pub(crate) fn charged_engine(response: &Response) -> Option<&str> {
+    let charge = response.extensions().get::<PendingCharge>()?;
+    Some(charge.worker.base_url())
 }
 
 pub(crate) fn failed_side_type(response: &Response) -> Option<WorkerType> {

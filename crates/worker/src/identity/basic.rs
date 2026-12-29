@@ -2382,8 +2382,9 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
-                let refused = |reason: &str| WorkerError::ConnectionFailed {
+                let refused = |reason: &str| WorkerError::OperationFailed {
                     url: self.metadata.spec.url.clone(),
+                    operation: "Connection".to_owned(),
                     reason: reason.to_owned(),
                 };
                 self.key_check.result().map_err(refused)?;
@@ -2423,8 +2424,9 @@ impl Worker for BasicWorker {
                                     connector
                                         .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
                                         .await
+                                        .map_err(|e| (dial.take_refusal(), e))
                                 }
-                                None => Err(NO_ENGINE_CONNECTOR.to_string()),
+                                None => Err((true, NO_ENGINE_CONNECTOR.to_string())),
                             };
                             if !self.http_client.is_policy_current() {
                                 return Err(stale_err());
@@ -2437,12 +2439,15 @@ impl Worker for BasicWorker {
                                     );
                                     Ok(client)
                                 }
-                                Err(e) => {
+                                Err((is_refusal, e)) => {
                                     tracing::error!(
                                         "Failed to connect gRPC client for worker {}: {}",
                                         self.metadata.redacted_url,
                                         e
                                     );
+                                    if is_refusal {
+                                        return Err(refused(&format!("{GRPC_CONNECT_FAILED}{e}")));
+                                    }
                                     Err(failure(&self.engine_connection.failed.record(e)))
                                 }
                             }

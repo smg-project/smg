@@ -49,6 +49,11 @@ fn shown_unranked(url: &str) -> String {
 }
 
 impl WorkerError {
+    /// Whether this process refused a connect before it dialed, which says nothing of the worker.
+    pub fn is_refused_connect(&self) -> bool {
+        matches!(self, Self::OperationFailed { operation, .. } if operation == "Connection")
+    }
+
     /// Formats this error with `redacted_url` when `url` matches `raw_url` (avoiding
     /// `Display`'s rank-reading mask on unranked `user@<digits>` addresses) and masks
     /// routed HTTP request URLs as unranked.
