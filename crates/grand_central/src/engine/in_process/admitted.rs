@@ -23,7 +23,7 @@ use super::{
     pair::{self, PairLists},
     request::PlaceRequest,
     short_eq::eq as str_eq,
-    tickets::{Rooms, TRUED_UP},
+    tickets::{Rooms, TurnCharge, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::{
@@ -212,6 +212,22 @@ impl<'d> Loaded<'_, 'd> {
         } else {
             WorkerVerdicts::Plain(verdicts)
         })
+    }
+
+    /// Whether a verdict refuses any worker of the list's room. A list's first ask enters its
+    /// workers and judges them.
+    #[inline(never)]
+    pub(super) fn refuses_one(
+        self,
+        facts: &RequestFacts<'_>,
+        members: &PoolMembers,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> bool {
+        members.admits_ahead(&self.document.spec, facts.model, facts.phase)
+            && self
+                .worker_limits(facts, (&[members], None), loads, now)
+                .is_some_and(|(_, limits)| limits.refuses_one())
     }
 
     fn worker_limits<'m>(
@@ -642,13 +658,8 @@ fn charge_at(
             Some((under, filed_under == asker.minted_under, first))
         }),
         None => late.and_then(|made| {
-            let (ticket, named) = (made.ticket()?, admitted.limited_of(at)?.2);
             let (under, _, charged_here, first) =
-                own.tickets
-                    .turned_charged(ticket.id, named, facts.model, pools)?;
-            if !charged_here {
-                made.mark_uncharged();
-            }
+                turned_ticket(own, made, (admitted, at), facts, pools)?;
             Some((under, charged_here, first))
         }),
     };
@@ -683,6 +694,24 @@ fn charge_at(
         },
     };
     Err(limited_at(own, facts, no_room, late, asker, at))
+}
+
+fn turned_ticket(
+    own: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    (admitted, at): (&Admitted, u32),
+    facts: &RequestFacts<'_>,
+    pools: u8,
+) -> Option<TurnCharge> {
+    // Most requests state no ticket: read nothing else ahead of it.
+    let (ticket, named) = (made.ticket()?, admitted.limited_of(at)?.2);
+    let tickets = &own.tickets;
+    let charge = tickets.turned_charged(ticket.id, named, facts.model, pools);
+    made.turned.set(charge);
+    if matches!(charge, Some((_, _, false, _))) {
+        made.mark_uncharged();
+    }
+    charge
 }
 
 /// A ticket that states [`TRUED_UP`] is a put-back whose charge a good end trued up first; its turn
@@ -757,17 +786,10 @@ pub(super) fn charge_looking<'d>(
     let tenant = facts.tenant.hash;
     // The part is read ahead of the profile's word: a spec pushed since may have turned the
     // profile, and the part still stands in the cached budget.
-    let turn = sized
-        .zip(late.and_then(|made| Some((made, made.ticket()?))))
-        .filter(|_| first());
-    let turn = turn.and_then(|(place, (made, ticket))| {
-        let named = admitted.limited_of(at)?.2;
+    let turn = sized.zip(late).filter(|_| first());
+    let turn = turn.and_then(|(place, made)| {
         let (under, cached, charged_here, first) =
-            own.tickets
-                .turned_charged(ticket.id, named, facts.model, pools)?;
-        if !charged_here {
-            made.mark_uncharged();
-        }
+            turned_ticket(own, made, (admitted, at), facts, pools)?;
         let issued = (under, charged_here, first);
         let word = turned(own, issued, list, place, (tenant, body_tokens));
         // No estimate stands beside a kept first charge.

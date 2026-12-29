@@ -1654,12 +1654,40 @@ async fn in_process_runtime_binds_ephemeral_listener_serves_service_and_pool_and
         .is_err());
 }
 
+/// Standalone callers can supply listener settings without going through RouterConfig.
+#[tokio::test]
+async fn invalid_http2_connection_window_prevents_runtime_startup() {
+    for bytes in [65_534, 2_147_483_648] {
+        let listener_config = ListenerSetConfig {
+            http2_connection_window_bytes: Some(bytes),
+            ..ListenerSetConfig::default()
+        };
+        let result = GatewayApiRuntime::start_with_snapshot(
+            snapshot_channel().1,
+            Arc::new(EndpointSliceStore::new()),
+            Arc::new(ServicePortStore::new()),
+            None,
+            GatewayApiRuntimeOptions {
+                listener_config,
+                ..GatewayApiRuntimeOptions::default()
+            },
+            CancellationToken::new(),
+        );
+        let Err(GatewayApiRuntimeError::Config(ConfigError::InvalidValue { field, .. })) = result
+        else {
+            panic!("expected a configuration error for {bytes}");
+        };
+        assert_eq!(field, "http2_connection_window_bytes");
+    }
+}
+
 #[test]
 fn runtime_options_from_router_config_and_gateway_port_filtering() {
     let router_config = RouterConfig {
         port: 30000,
         admin_port: Some(30001),
         health_check_port: Some(30002),
+        http2_connection_window_bytes: Some(8 * 1024 * 1024),
         gateway_api: GatewayApiConfig {
             enabled: true,
             gateway_name: Some("prod/inference-gw".to_owned()),
@@ -1681,6 +1709,10 @@ fn runtime_options_from_router_config_and_gateway_port_filtering() {
         [29000, 39527],
     )
     .unwrap();
+    assert_eq!(
+        options.listener_config.http2_connection_window_bytes,
+        Some(8 * 1024 * 1024)
+    );
     assert_eq!(options.namespace.as_deref(), Some("prod"));
     assert_eq!(options.gateway_name.as_deref(), Some("inference-gw"));
     assert_eq!(
