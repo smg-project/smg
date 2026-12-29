@@ -1,14 +1,12 @@
 use std::{any::TypeId, cell::Cell, fmt::Debug, sync::Arc};
 
-use openai_protocol::UNKNOWN_MODEL_ID;
 use rand::RngExt as _;
 use smg_worker::{identity::basic::Worker, load::state::LoadReceiver, runtime::RoutingState};
 
-use crate::{config::CacheIndexKind, policies::hash_ring::HashRing};
+use crate::{config::CacheIndexKind, engine_host::hash_ring::HashRing};
 
 mod bucket;
 mod cache_aware;
-mod cache_namespace;
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "a recorder says where its sheet went")]
 mod classic_all_vetoed_rows;
@@ -32,9 +30,6 @@ pub mod cost;
 mod dp_min_token;
 pub mod expected_wait;
 mod factory;
-pub mod hash_ring;
-mod kept_rings;
-mod labels;
 mod least_load;
 mod lent_trees;
 mod manual;
@@ -44,7 +39,6 @@ mod prefix_hash;
 mod random;
 mod registry;
 mod round_robin;
-pub mod selection_tag;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
@@ -52,13 +46,11 @@ mod worker_load_tests;
 
 pub use ::kv_index::PrefixMatchResult;
 pub use bucket::BucketPolicy;
-pub(crate) use cache_aware::{keyed_prefill_tokens, with_prefill_image_prefix, PrefillImagePrefix};
+pub(crate) use cache_aware::with_prefill_image_prefix;
 pub use cache_aware::{CacheAwarePolicy, TreeHandle, TreeKind};
-pub use cache_namespace::{CacheNamespace, TEXT_MARKER_LEN, TOKEN_MARKER_LEN};
 pub use consistent_hashing::ConsistentHashingPolicy;
 pub use dp_min_token::MinimumTokensPolicy;
 pub use factory::PolicyFactory;
-pub(crate) use labels::{cut_mark, Respec};
 pub use least_load::LeastLoadPolicy;
 pub(crate) use lent_trees::{EngineCaches, LentTrees};
 pub use manual::{ManualConfig, ManualPolicy};
@@ -71,8 +63,17 @@ pub use registry::{PolicyRegistry, Side};
 pub use round_robin::RoundRobinPolicy;
 pub(crate) use smg_worker::periodic_task as utils;
 
-// The public path that crates outside this one know the module by.
-pub use crate::kv_events as kv_index;
+pub(crate) use crate::engine_host::normalize_model_key;
+// The public paths that crates outside this one know these items by.
+pub use crate::{
+    engine_host::hash_ring,
+    kv_events as kv_index,
+    observability::selection_tag,
+    routers::common::{
+        cache_namespace::{CacheNamespace, TEXT_MARKER_LEN, TOKEN_MARKER_LEN},
+        placement::WorkerRole,
+    },
+};
 
 /// A load balancing policy, for regular single-worker selection and for PD dual-worker selection.
 pub trait LoadBalancingPolicy: Send + Sync + Debug {
@@ -347,35 +348,6 @@ pub(crate) fn draw_eligible(
         let idx = rng.random_range(0..workers.len());
         (taken != Some(idx) && info.admits(workers[idx].routing_state())).then_some(idx)
     })
-}
-
-#[inline]
-pub(crate) fn normalize_model_key(model_id: &str) -> &str {
-    if model_id.is_empty() {
-        UNKNOWN_MODEL_ID
-    } else {
-        model_id
-    }
-}
-
-/// Which PD role a selection is for.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum WorkerRole {
-    #[default]
-    Single,
-    Prefill,
-    Decode,
-}
-
-impl WorkerRole {
-    /// Prefix that namespaces sticky routing IDs per role; empty for `Single`.
-    pub fn routing_id_prefix(self) -> &'static str {
-        match self {
-            WorkerRole::Single => "",
-            WorkerRole::Prefill => "prefill:",
-            WorkerRole::Decode => "decode:",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]

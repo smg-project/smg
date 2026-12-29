@@ -47,8 +47,8 @@ use crate::{
     middleware::{request_id::OWN_REQUEST_ID, test_support::json_of},
     observability::logging::test_support::test_subscriber,
     policies::{
-        hash_ring::HashRing, CacheAwareConfig, CacheAwarePolicy, ConsistentHashingPolicy,
-        LeastLoadPolicy, PowerOfTwoPolicy, RoundRobinPolicy,
+        CacheAwareConfig, CacheAwarePolicy, ConsistentHashingPolicy, LeastLoadPolicy,
+        PowerOfTwoPolicy, RoundRobinPolicy,
     },
     routers::{
         common::{

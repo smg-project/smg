@@ -2,10 +2,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 
-use super::trim_serialization_slack;
-use crate::{
-    config::types::RetryConfig, observability::metrics::Metrics, policies::CacheNamespace,
-};
+use super::{cache_namespace::CacheNamespace, trim_serialization_slack};
+use crate::{config::types::RetryConfig, observability::metrics::Metrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReleasePoint {

@@ -228,5 +228,5 @@ impl Changed {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/policies/kept_rings/tests.rs"]
+#[path = "../../tests/unit/engine_host/kept_rings/tests.rs"]
 mod tests;

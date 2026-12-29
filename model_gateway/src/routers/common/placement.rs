@@ -57,6 +57,7 @@ use tracing::{debug, warn};
 pub(crate) use super::place_request::stating;
 use crate::{
     config::policy_document::extend_refusal_headers,
+    engine_host::hash_ring::{HashRing, Unfilled},
     middleware::{
         shutdown_notice::shutting_down, sse_keepalive, ReportedRefusal, TenantRequestMeta,
         HEADER_X_SMG_PREEMPTED,
@@ -65,18 +66,16 @@ use crate::{
         cache_trace,
         log_throttle::KeyedLogThrottle,
         metrics::{intern_model_label, metrics_labels, Metrics},
+        selection_tag::{self, PickClass},
     },
     policies::{
-        as_consistent_hashing,
-        hash_ring::{HashRing, Unfilled},
-        policy_filters_unavailable_workers, policy_misses_only_on_availability,
-        policy_reads_hash_ring,
-        selection_tag::{self, PickClass},
-        CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry, PrefillImagePrefix,
-        SelectWorkerInfo, UnderController, WorkerRole,
+        as_consistent_hashing, policy_filters_unavailable_workers,
+        policy_misses_only_on_availability, policy_reads_hash_ring, LoadBalancingPolicy, NamedList,
+        PolicyRegistry, SelectWorkerInfo, UnderController,
     },
     routers::{
         common::{
+            cache_namespace::{CacheNamespace, PrefillImagePrefix},
             header_utils,
             kv_transfer::is_moriio_worker,
             overload,
@@ -366,6 +365,26 @@ impl From<Pair> for PlacedPair {
     #[inline(always)]
     fn from(pair: Pair) -> Self {
         Self::of(pair.prefill.into(), pair.decode.into(), pair.runtime)
+    }
+}
+
+/// Which PD role a selection is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkerRole {
+    #[default]
+    Single,
+    Prefill,
+    Decode,
+}
+
+impl WorkerRole {
+    /// Prefix that namespaces sticky routing IDs per role; empty for `Single`.
+    pub fn routing_id_prefix(self) -> &'static str {
+        match self {
+            WorkerRole::Single => "",
+            WorkerRole::Prefill => "prefill:",
+            WorkerRole::Decode => "decode:",
+        }
     }
 }
 
