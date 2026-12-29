@@ -3123,6 +3123,7 @@ impl SchedulerState {
             sends,
             batch,
             spans,
+            // `finish_pass` fills in the waiting uncached count after the pass's tier write.
             snapshot: self.snapshot_with(p, 0),
             inserted,
             evicted,
