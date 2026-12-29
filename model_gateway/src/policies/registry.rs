@@ -5451,29 +5451,31 @@ mod tests {
         let engine = reg.engine().expect("engine set");
         assert!(!reg.callers().limits_tokens());
 
-        let next = build(2, tokens);
-        let under_way = reg.text_needs_refresh.lock();
-        join_needs(
-            [&reg.text_needs, &reg.pair_text_needs],
-            reg.callers(),
-            &next,
-        );
-        let (tx, rx) = mpsc::sync_channel::<bool>(1);
-        let reads = reg.clone();
-        let reads = thread::spawn(move || {
-            REFRESH_CONTENDED.with(|cell| *cell.borrow_mut() = Some(tx));
-            reads.read_spec_again(engine);
-        });
-        let contended = rx.recv_timeout(Duration::from_secs(5));
-        assert_eq!(contended, Ok(true), "it finds the lock held");
-        assert!(
-            reg.callers().limits_tokens(),
-            "it takes no joined need back ahead of the apply"
-        );
-        engine.apply(next).expect("a later generation");
-        drop(under_way);
-        reads.join().expect("the thread ends");
-        assert!(reg.callers().limits_tokens(), "it reads the spec in force");
+        for (next, sized) in [(build(2, tokens), true), (build(3, requests), false)] {
+            let under_way = reg.text_needs_refresh.lock();
+            join_needs(
+                [&reg.text_needs, &reg.pair_text_needs],
+                reg.callers(),
+                &next,
+            );
+            let (tx, rx) = mpsc::sync_channel::<bool>(1);
+            let reads = reg.clone();
+            let reads = thread::spawn(move || {
+                REFRESH_CONTENDED.with(|cell| *cell.borrow_mut() = Some(tx));
+                reads.read_spec_again(engine);
+            });
+            let contended = rx.recv_timeout(Duration::from_secs(5));
+            assert_eq!(contended, Ok(true), "it finds the lock held");
+            assert!(
+                reg.callers().limits_tokens(),
+                "it takes no joined need back ahead of the apply"
+            );
+            engine.apply(next).expect("a later generation");
+            drop(under_way);
+            reads.join().expect("the thread ends");
+            let sizes = reg.callers().limits_tokens();
+            assert_eq!(sizes, sized, "it reads the spec in force");
+        }
     }
 
     #[test]
