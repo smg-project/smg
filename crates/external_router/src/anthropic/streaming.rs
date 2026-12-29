@@ -9,7 +9,7 @@ use bytes::Bytes;
 use openai_protocol::messages::{InputContent, InputMessage, Role};
 use smg_mcp::McpToolSession;
 use tokio::sync::mpsc;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, warn, Instrument as _};
 
 use super::{
     context::{RequestContext, RouterContext},
@@ -124,11 +124,7 @@ fn execute_mcp_streaming(router: &RouterContext, req_ctx: RequestContext) -> Res
 
     let router = router.clone();
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "fire-and-forget streaming task; gateway shutdown need not wait for individual MCP tool loops"
-    )]
-    tokio::spawn(async move {
+    let tool_loop = async move {
         if let Err(e) = run_tool_loop(tx.clone(), router, req_ctx).await {
             if e == sse::CLIENT_DISCONNECTED_ERROR {
                 debug!(error = %e, "Streaming tool loop ended: client disconnected");
@@ -139,7 +135,12 @@ fn execute_mcp_streaming(router: &RouterContext, req_ctx: RequestContext) -> Res
             let mut enc = SseEncoder::new();
             let _ = sse::send_error(&tx, &mut enc, &e).await;
         }
-    });
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fire-and-forget streaming task; gateway shutdown need not wait for individual MCP tool loops"
+    )]
+    tokio::spawn(tool_loop.in_current_span());
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let body = Body::from_stream(stream);
