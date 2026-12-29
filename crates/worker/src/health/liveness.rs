@@ -5533,6 +5533,8 @@ mod tests {
 
     #[test]
     fn a_recovery_overtaken_by_a_replacement_lets_no_request_past_its_open_breaker() {
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
         use crate::health::circuit_breaker::CircuitState;
 
         let build = |failure_threshold| -> Arc<dyn Worker> {
@@ -5547,24 +5549,45 @@ mod tests {
                     .build(),
             )
         };
-        for (name, point, recover) in RECOVERIES {
-            let old = build(3);
-            old.set_stall(Some(StallReason::Unreachable));
-            let second = build(2);
-            assert!(second.inherit_shared_state_from(old.as_ref()));
-            let third = build(1);
-            let next = Arc::clone(&third);
-            recover_around((point, recover), &old, move || {
-                assert!(next.inherit_shared_state_from(second.as_ref()));
-                let published = next.runtime_state().unwrap().published_state();
-                assert_eq!(published & STALE_BIT, 0, "it speaks for itself at once");
-                next.record_circuit_breaker_outcome(false);
+        for ((name, point, recover), opens) in
+            RECOVERIES.into_iter().flat_map(|r| [(r, true), (r, false)])
+        {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let third = metrics::with_local_recorder(&recorder, || {
+                let old = build(3);
+                old.set_stall(Some(StallReason::Unreachable));
+                let second = build(2);
+                assert!(second.inherit_shared_state_from(old.as_ref()));
+                let third = build(1);
+                let next = Arc::clone(&third);
+                recover_around((point, recover), &old, move || {
+                    assert!(next.inherit_shared_state_from(second.as_ref()));
+                    let published = next.runtime_state().unwrap().published_state();
+                    assert_eq!(published & STALE_BIT, 0, "it speaks for itself at once");
+                    if opens {
+                        next.record_circuit_breaker_outcome(false);
+                    }
+                });
+                third
             });
 
             assert_eq!(third.stall_reason(), None, "{name}: the engine was heard");
-            assert_eq!(third.circuit_breaker_state(), CircuitState::Open, "{name}");
-            assert!(!third.is_available(), "{name}: its own breaker is open");
-            assert!(!third.routing_state().can_execute, "{name}");
+            let reason = if opens { "circuit_open" } else { "none" };
+            let shown = handle.render();
+            let shown: Vec<_> = shown
+                .lines()
+                .filter(|line| line.starts_with("smg_worker_state{") && line.ends_with(" 1"))
+                .collect();
+            assert!(
+                shown.len() == 1 && shown[0].contains(&format!("reason=\"{reason}\"")),
+                "{name}: ahead of any read, with its breaker open: {opens}: {shown:?}"
+            );
+            assert_eq!(third.published_available(), !opens, "{name}");
+            let open = third.circuit_breaker_state() == CircuitState::Open;
+            assert_eq!(open, opens, "{name}");
+            assert_eq!(third.is_available(), !opens, "{name}: open: {opens}");
+            assert_eq!(third.routing_state().can_execute, !opens, "{name}");
             third.reset_circuit_breaker();
             assert!(third.published_available(), "{name}: its own publish holds");
         }

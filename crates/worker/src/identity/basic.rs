@@ -1424,9 +1424,12 @@ impl BasicWorker {
                 .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
                 .1;
         }
-        if !self.has_current_breaker(rt) {
-            rt.mark_published_stale();
-            return false;
+        let owner = rt.liveness_guard.load_full();
+        if let Some(g) = owner.filter(|g| !Arc::ptr_eq(&g.breaker, &self.circuit_breaker.load())) {
+            // A replacement with another breaker has overtaken this view: its breaker counts.
+            let view = self.liveness_view();
+            view.circuit_breaker.store(Arc::clone(&g.breaker));
+            return view.publish_state_locked(rt, forget_previous);
         }
         if forget_previous {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
@@ -1450,16 +1453,6 @@ impl BasicWorker {
             Metrics::set_worker_state(self.url(), state, reason, false);
         }
         notify
-    }
-
-    /// Whether the runtime's owner routes by this instance's breaker. A liveness view keeps the one
-    /// it was made with when a replacement brings another.
-    fn has_current_breaker(&self, rt: &WorkerRuntime) -> bool {
-        let guard = rt.liveness_guard.load();
-        let breaker = self.circuit_breaker.load();
-        guard
-            .as_deref()
-            .is_none_or(|g| Arc::ptr_eq(&g.breaker, &breaker))
     }
 
     fn same_engine_identity(
@@ -1582,7 +1575,7 @@ impl BasicWorker {
         }
 
         self.adopt_backend_client_from(other);
-        // Ahead of the publish, which refuses a breaker that is not the guard's.
+        // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
         self.publish_state();
         if !same_engine {
