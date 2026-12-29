@@ -27,7 +27,7 @@ use crate::{
     routers::http::stream_failure::{note_sent, on_frame_boundary, SentTail},
 };
 
-const COMMENT: &[u8] = b": ping\n\n";
+pub(crate) const COMMENT: &[u8] = b": ping\n\n";
 /// The keep-alive of a Messages stream: the API's `ping` event, accepted at any point.
 const MESSAGES_PING: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
 const MESSAGES_ROUTE: &str = "/v1/messages";

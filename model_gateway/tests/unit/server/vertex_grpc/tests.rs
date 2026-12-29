@@ -158,21 +158,23 @@ async fn a_call_is_the_chat_request_it_carries() {
 }
 
 #[tokio::test]
-async fn a_message_of_a_stream_holds_whole_events() {
+async fn a_message_of_a_stream_is_one_event() {
     let route = post(|| async {
         events(vec![
             Ok("data: 1\n"),
             Ok("\ndata: 2\r\n\r\ndata"),
-            Ok(": 3\n\n"),
+            Ok(": 3\n\n: ping\n\n"),
             Ok("data: [DONE]\n\n"),
         ])
     });
     let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
     assert_eq!(status.code(), Code::Ok, "{status}");
     let data: Vec<_> = messages.iter().map(|message| &message.data[..]).collect();
-    let expected: [&[u8]; 3] = [
-        b"data: 1\n\ndata: 2\r\n\r\n",
+    let expected: [&[u8]; 5] = [
+        b"data: 1\n\n",
+        b"data: 2\r\n\r\n",
         b"data: 3\n\n",
+        b": ping\n\n",
         b"data: [DONE]\n\n",
     ];
     assert_eq!(data, expected);
@@ -182,25 +184,62 @@ async fn a_message_of_a_stream_holds_whole_events() {
 }
 
 #[tokio::test]
+async fn a_stream_reads_the_same_wherever_it_is_cut() {
+    const FIRST: &str = "\u{feff}data: 1\n\n";
+    const LAST: &str = "data: {\"error\":\"lost\"}\r\n\r\n";
+    let whole = Bytes::from([FIRST, LAST, "data: 2\n\n"].concat());
+    for one in 0..=whole.len() {
+        for two in one..=whole.len() {
+            let chunks = [
+                whole.slice(..one),
+                whole.slice(one..two),
+                whole.slice(two..),
+            ];
+            let route = post(move || async move {
+                let chunks = stream::iter(chunks).map(Ok::<_, Infallible>);
+                ([(header::CONTENT_TYPE, EVENTS)], Body::from_stream(chunks))
+            });
+            let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
+            assert_eq!((status.code(), status.message()), (Code::Internal, "lost"));
+            let data: Vec<_> = messages.iter().map(|message| &message.data[..]).collect();
+            // The blank line can end with a CR whose LF comes in the next chunk.
+            assert!(
+                data == [FIRST, LAST].map(str::as_bytes)
+                    || data == [FIRST, &LAST[..LAST.len() - 1]].map(str::as_bytes),
+                "cut at {one} and {two}: {data:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_event_is_held_whole_up_to_the_limit_of_a_workers_answer() {
+    const ONE: &str = "data: 1\n\n";
     for (length, code) in [(LIMIT, Code::Ok), (LIMIT + 1, Code::Unavailable)] {
-        let event = Bytes::from(vec![b'x'; length]);
-        let chunks = [event, Bytes::from_static(b"\n\n")];
-        let route = post(move || async move {
-            let chunks = stream::iter(chunks.map(Ok::<_, Infallible>));
-            ([(header::CONTENT_TYPE, EVENTS)], Body::from_stream(chunks))
-        });
-        let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
-        assert_eq!(status.code(), code, "{status}");
-        let lengths: Vec<_> = messages.iter().map(|message| message.data.len()).collect();
-        assert_eq!(
-            lengths,
-            if code == Code::Ok {
-                vec![length + 2]
-            } else {
-                vec![]
-            }
-        );
+        let event = "x".repeat(length);
+        for chunks in [
+            vec![ONE.to_owned(), event.clone(), "\n\n".to_owned()],
+            vec![
+                ONE.to_owned(),
+                event.clone(),
+                "\r\n".to_owned(),
+                "\r\n".to_owned(),
+            ],
+            vec![ONE.to_owned(), format!("{event}\n\n")],
+            vec![format!("{ONE}{event}"), "\n\n".to_owned()],
+            vec![format!("{ONE}{event}")],
+        ] {
+            let sent: usize = chunks.iter().map(String::len).sum();
+            let route = post(move || async move {
+                let chunks = stream::iter(chunks).map(Ok::<_, Infallible>);
+                ([(header::CONTENT_TYPE, EVENTS)], Body::from_stream(chunks))
+            });
+            let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
+            assert_eq!(status.code(), code, "{status}");
+            let lengths: Vec<_> = messages.iter().map(|message| message.data.len()).collect();
+            let expected = [ONE.len(), sent - ONE.len()];
+            assert_eq!(lengths, expected[..1 + usize::from(code == Code::Ok)]);
+        }
     }
 }
 
@@ -345,6 +384,7 @@ async fn a_stream_ends_with_its_last_event_whatever_its_body_does_then() {
     const DONE: &str = "data: [DONE]\n\n";
     const LOST: &str = "data: {\"error\":{\"message\":\"lost\"}}\n\n";
     const COMMENT: &str = ": data: [DONE]\n\n";
+    const PING: &str = ": ping\n\n";
     for (events, sent, code) in [
         (&[ONE, DONE, COMMENT, ONE][..], &[ONE, DONE][..], Code::Ok),
         (&[ONE, LOST, DONE], &[ONE, LOST], Code::Internal),
@@ -359,7 +399,22 @@ async fn a_stream_ends_with_its_last_event_whatever_its_body_does_then() {
             &["data: 1\n\r\n", LOST],
             Code::Internal,
         ),
-        // A byte order mark counts at the start of a stream alone.
+        (
+            &["data: 1\r\n\r", "\ndata: [DONE]\r\n\r\n", ONE],
+            &["data: 1\r\n\r", "\ndata: [DONE]\r\n\r\n"],
+            Code::Ok,
+        ),
+        (
+            &["data: {\"\\u0065rror\":\"lost\"}\n\n", DONE],
+            &["data: {\"\\u0065rror\":\"lost\"}\n\n"],
+            Code::Internal,
+        ),
+        // A byte order mark counts at the start of a stream alone, behind the gateway's keepalives.
+        (
+            &[PING, "\u{feff}data: {\"error\":\"lost\"}\n\n", DONE],
+            &[PING, "\u{feff}data: {\"error\":\"lost\"}\n\n"],
+            Code::Internal,
+        ),
         (
             &["\u{feff}data: [DONE]\n\n", ONE],
             &["\u{feff}data: [DONE]\n\n"],

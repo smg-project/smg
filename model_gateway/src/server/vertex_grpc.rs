@@ -31,7 +31,7 @@ use serde_json::{
     json,
     value::{RawValue, Value},
 };
-use smg_external_router::sse::{find_frame_boundary_from, SseDecoder};
+use smg_external_router::sse::{find_frame_boundary_from, parse_block};
 use tokio::time::{timeout_at, Instant};
 use tonic::{
     codec::{Codec, CompressionEncoding, EncodeBody, SingleMessageCompressionOverride, Streaming},
@@ -44,7 +44,8 @@ use tower::ServiceExt;
 use tracing::debug;
 
 use crate::{
-    middleware::sse_keepalive::names_event_stream, routers::common::snapshot::WorkerRegistry,
+    middleware::sse_keepalive::{self, names_event_stream},
+    routers::common::snapshot::WorkerRegistry,
 };
 
 const SERVICE: &str = "/google.cloud.aiplatform.v1beta1.PredictionService/{method}";
@@ -171,20 +172,18 @@ impl Vertex {
 
         let messages = if events {
             let answer = Events {
-                body: body.into_data_stream(),
+                body: Some(body.into_data_stream()),
                 content_type,
                 held: BytesMut::new(),
                 searched: 0,
                 limit: self.max_payload_size,
                 deadline,
-                failed: None,
                 begun: false,
-                closing: false,
-                ended: false,
+                end: None,
             };
-            let messages = stream::unfold(answer, |mut answer| async move {
+            let messages = stream::try_unfold(answer, |mut answer| async move {
                 let message = answer.next().await?;
-                Some((message, answer))
+                Ok::<_, Status>(message.map(|message| (message, answer)))
             });
             messages.left_stream()
         } else {
@@ -309,93 +308,82 @@ impl Vertex {
     }
 }
 
-/// A stream of the route as the messages of the call, each of whole events.
+/// A stream of the route as the messages of the call, an event each.
 struct Events {
-    body: BodyDataStream,
+    /// `None` once it has ended.
+    body: Option<BodyDataStream>,
     content_type: Bytes,
-    /// An event that is not whole yet, of at most `limit` bytes.
+    /// What is read and not sent, and how far it was searched for the end of an event.
     held: BytesMut,
     searched: usize,
     limit: usize,
     deadline: Option<Instant>,
-    failed: Option<Status>,
     begun: bool,
-    /// The last event is out: `[DONE]`, or an error.
-    closing: bool,
-    ended: bool,
+    /// How the call ends, once its last event is out.
+    end: Option<Result<(), Status>>,
 }
 
 impl Events {
-    async fn next(&mut self) -> Option<Result<HttpBody, Status>> {
-        while !self.ended {
-            let failure = match within(self.deadline, self.body.next()).await {
-                Ok(Some(Ok(_))) if self.closing => continue,
-                Ok(Some(Ok(chunk))) => {
-                    let read = self.whole(chunk);
-                    if !read.is_empty() {
-                        return Some(Ok(self.message(read)));
-                    }
-                    if self.held.len() <= self.limit {
-                        continue;
-                    }
-                    Some(Status::unavailable("a worker's event is too large"))
-                }
-                Ok(Some(Err(cut))) => Some(Status::unavailable(cut.to_string())),
-                Ok(None) => None,
-                Err(expired) => Some(expired),
-            };
-            self.ended = true;
-            if !self.closing {
-                self.failed = failure;
-                let rest = self.held.split().freeze();
-                if self.failed.is_none() && !rest.is_empty() {
-                    return Some(Ok(self.message(rest)));
-                }
-            }
+    async fn next(&mut self) -> Result<Option<HttpBody>, Status> {
+        if let Some(end) = self.end.take() {
+            self.finish().await;
+            return end.map(|()| None);
         }
-        self.failed.take().map(Err)
+        let Some(data) = self.event().await? else {
+            return Ok(None);
+        };
+        // A worker's stream may begin with a byte order mark, behind keepalives of the gateway.
+        let mark: &[u8] = if self.begun { b"" } else { b"\xef\xbb\xbf" };
+        self.begun |= data != sse_keepalive::COMMENT;
+        self.end = end_after(data.strip_prefix(mark).unwrap_or(&data));
+        let content_type = self.content_type.clone();
+        Ok(Some(HttpBody { content_type, data }))
+    }
+
+    /// The next event with the blank line that ends it, or what a body that ends has left.
+    async fn event(&mut self) -> Result<Option<Bytes>, Status> {
+        loop {
+            let found = find_frame_boundary_from(&self.held, self.searched);
+            // A line ending that comes last may begin the blank line, so it does not count yet.
+            let length = found.map_or_else(|searched| searched, |(length, _)| length);
+            if length > self.limit {
+                return Err(Status::unavailable("a worker's event is too large"));
+            }
+            if let Ok((_, blank)) = found {
+                self.searched = 0;
+                return Ok(Some(self.held.split_to(length + blank).freeze()));
+            }
+            self.searched = length;
+
+            let Some(body) = &mut self.body else {
+                return Ok(None);
+            };
+            let Some(chunk) = within(self.deadline, body.next()).await? else {
+                self.body = None;
+                let rest = self.held.split().freeze();
+                return Ok((!rest.is_empty()).then_some(rest));
+            };
+            let chunk = chunk.map_err(|cut| Status::unavailable(cut.to_string()))?;
+            // Most events come in a chunk of their own, which goes on as it is.
+            let is_event = || {
+                find_frame_boundary_from(&chunk, 0)
+                    .is_ok_and(|(length, blank)| length + blank == chunk.len())
+            };
+            if self.held.is_empty() && chunk.len() <= self.limit && is_event() {
+                return Ok(Some(chunk));
+            }
+            self.held.extend_from_slice(&chunk);
+        }
     }
 
     /// The route's body ends by itself after its last event. One that a worker holds open does not
     /// hold the call, which has no other way to tell its client that the answer is complete.
-    fn message(&mut self, mut events: Bytes) -> HttpBody {
-        // A stream may begin with a byte order mark.
-        let first = !std::mem::replace(&mut self.begun, true);
-        let mark = if first && events.starts_with(b"\xef\xbb\xbf") {
-            3
-        } else {
-            0
-        };
-        if let Some((length, failed)) = last_event(&events[mark..]) {
-            events.truncate(mark + length);
-            self.failed = failed;
-            self.closing = true;
-            let end = Instant::now() + END_WAIT;
-            self.deadline = Some(self.deadline.map_or(end, |deadline| deadline.min(end)));
+    async fn finish(&mut self) {
+        let end = Instant::now() + END_WAIT;
+        let end = self.deadline.map_or(end, |deadline| deadline.min(end));
+        if let Some(body) = &mut self.body {
+            while let Ok(Some(Ok(_))) = within(Some(end), body.next()).await {}
         }
-        HttpBody {
-            content_type: self.content_type.clone(),
-            data: events,
-        }
-    }
-
-    /// The events that are whole once `chunk` is in.
-    fn whole(&mut self, chunk: Bytes) -> Bytes {
-        if self.held.is_empty() && chunk.ends_with(b"\n\n") {
-            return chunk;
-        }
-        self.held.extend_from_slice(&chunk);
-        let mut whole = 0;
-        self.searched = loop {
-            match find_frame_boundary_from(&self.held[whole..], self.searched) {
-                Ok((end, both)) => {
-                    whole += end + both;
-                    self.searched = 0;
-                }
-                Err(next) => break next,
-            }
-        };
-        self.held.split_to(whole).freeze()
     }
 }
 
@@ -444,35 +432,27 @@ fn refusal(http: StatusCode, headers: HeaderMap, body: &[u8]) -> Status {
     )
 }
 
-/// The length of `events` up to the end of a stream's last one, `[DONE]` or an error, and the status
-/// of that error.
-fn last_event(events: &[u8]) -> Option<(usize, Option<Status>)> {
-    let named = |mark: &[u8]| memmem::find(events, mark).is_some();
-    if !named(b"[DONE]") && !named(b"\"error\"") {
+/// How a stream ends after `event`, if that is its last one: `[DONE]`, or an error.
+fn end_after(event: &[u8]) -> Option<Result<(), Status>> {
+    let has = |mark: &[u8]| memmem::find(event, mark).is_some();
+    // JSON may spell the letters of a key as escapes.
+    if !has(b"[DONE]") && !has(b"\"error\"") && !has(b"\\u00") {
         return None;
     }
-    let mut decoder = SseDecoder::with_max_size(events.len());
-    decoder.push(events).ok()?;
-    while let Some(event) = decoder.next_frame().or_else(|| decoder.flush()) {
-        let Ok(event) = event else {
-            continue;
-        };
-        let length = events.len() - decoder.buffered_len();
-        if event.is_done() {
-            return Some((length, None));
-        }
-        if let Some(error) = error_in(event.data.as_bytes()) {
-            let code = match error["type"].as_str() {
-                Some("invalid_request_error") => Code::InvalidArgument,
-                Some("rate_limit_error") => Code::ResourceExhausted,
-                Some("stream_error" | "overloaded_error") => Code::Unavailable,
-                _ => Code::Internal,
-            };
-            let status = status_of(code, &error, None, None, HeaderMap::new());
-            return Some((length, Some(status)));
-        }
+    let event = String::from_utf8_lossy(event);
+    let event = parse_block(&event)?;
+    if event.is_done() {
+        return Some(Ok(()));
     }
-    None
+    let error = error_in(event.data.as_bytes())?;
+    let code = match error["type"].as_str() {
+        Some("invalid_request_error") => Code::InvalidArgument,
+        Some("rate_limit_error") => Code::ResourceExhausted,
+        Some("stream_error" | "overloaded_error") => Code::Unavailable,
+        _ => Code::Internal,
+    };
+    let status = status_of(code, &error, None, None, HeaderMap::new());
+    Some(Err(status))
 }
 
 fn status_of(
