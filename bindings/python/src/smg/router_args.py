@@ -547,6 +547,7 @@ class RouterArgs:
     history_memory_max_items: int = 100000
     history_memory_max_responses: int = 10000
     history_memory_retention_secs: int = 86400
+    http2_connection_window_bytes: int | None = None
     # HTTP edge: seconds a keep-alive connection may sit with no request in flight
     # (0 disables)
     idle_connection_timeout_secs: int = 90
@@ -2557,6 +2558,16 @@ class RouterArgs:
                 " within this many seconds of being accepted (and a keep-alive"
                 " connection whose next request head stalls for this long after"
                 " its first byte). 0 disables"
+            ),
+        )
+        request_group.add_argument(
+            f"--{prefix}http2-connection-window-bytes",
+            type=int,
+            default=RouterArgs.http2_connection_window_bytes,
+            help=(
+                "Initial HTTP/2 receive window in bytes shared by all streams on each"
+                " data connection (65535..=2147483647). Hyper currently defaults to 1 MiB"
+                " per connection and per stream. Larger windows can buffer more request data"
             ),
         )
         request_group.add_argument(

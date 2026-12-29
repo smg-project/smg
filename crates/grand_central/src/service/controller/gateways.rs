@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use super::session::{self, HashingSnapshot};
 use crate::{
-    engine::view::WorkerId,
+    engine::{view::WorkerId, InProcess},
     service::{elector::Fence, proto::gateway_veto::Kind, protocol::frame_ranges::VETOES_MAX},
     store::{GatewayId, MemoryStore, VetoWrite},
     worker_host::{KvTables, SentTrees},
@@ -667,6 +667,7 @@ impl Gateways {
     pub(crate) async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut tick = tokio::time::interval((self.grace / 10).max(Duration::from_millis(1)));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut recheck = InProcess::recheck_tick();
         let wake_orders = self
             .store
             .with_snapshot(|world| world.applied().ticket_wake());
@@ -686,6 +687,7 @@ impl Gateways {
                         drop(tokio::task::spawn_blocking(move || pass.run()));
                     }
                 }
+                _ = recheck.tick() => self.store.deciding(|world| world.front().recheck()),
                 () = wake_orders.notified() => {
                     let now = tokio::time::Instant::now().into_std();
                     self.store.deciding(|world| {

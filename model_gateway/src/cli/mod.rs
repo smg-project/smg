@@ -1492,6 +1492,12 @@ struct ServingArgs {
     #[arg(long, default_value_t = 90, help_heading = "Request Handling")]
     idle_connection_timeout_secs: u64,
 
+    /// Initial HTTP/2 receive window in bytes shared by all streams on each
+    /// data connection (65535..=2147483647). Hyper currently defaults to 1 MiB
+    /// per connection and per stream. Larger windows can buffer more request data
+    #[arg(long, help_heading = "Request Handling")]
+    http2_connection_window_bytes: Option<u32>,
+
     /// Most client connections the data listener (--port) holds open at
     /// once, counted from accept to close (idle keep-alive connections,
     /// connections inside a TLS handshake and upgraded connections included).
@@ -3878,6 +3884,17 @@ mod tests {
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.header_read_timeout_secs, 30);
         assert_eq!(defaults.idle_connection_timeout_secs, 90);
+    }
+
+    /// Both the default and explicit HTTP/2 window reach the data listeners.
+    #[test]
+    fn http2_connection_window_flows_into_router_config() {
+        let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert_eq!(defaults.http2_connection_window_bytes, None);
+        let config = cli_args_from(&["--http2-connection-window-bytes", "8388608"])
+            .to_router_config(vec![], vec![])
+            .unwrap();
+        assert_eq!(config.http2_connection_window_bytes, Some(8 * 1024 * 1024));
     }
 
     /// The connection limit is a router setting and must flow into

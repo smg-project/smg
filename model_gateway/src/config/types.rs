@@ -171,6 +171,9 @@ pub struct RouterConfig {
     /// connections until the client closes them.
     #[serde(default = "default_idle_connection_timeout_secs")]
     pub idle_connection_timeout_secs: u64,
+    /// HTTP/2 receive credit shared by all streams on a data connection. Omit for Hyper's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_connection_window_bytes: Option<u32>,
     /// Most client connections the data listener holds open at once, counted
     /// from accept to close (idle keep-alive connections, connections inside
     /// a TLS handshake and upgraded connections included). A connection
@@ -2129,6 +2132,7 @@ impl Default for RouterConfig {
             stream_body_stall_timeout_secs: default_stream_body_stall_timeout_secs(),
             header_read_timeout_secs: default_header_read_timeout_secs(),
             idle_connection_timeout_secs: default_idle_connection_timeout_secs(),
+            http2_connection_window_bytes: None,
             max_connections: 0,
             enable_responses_websocket: false,
             admin_max_connections: 0,
@@ -2959,6 +2963,30 @@ mod tests {
         let with: RouterConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(with.header_read_timeout_secs, 0);
         assert_eq!(with.idle_connection_timeout_secs, 0);
+    }
+
+    /// Older configurations inherit the default. Both protocol limits are inclusive.
+    #[test]
+    fn http2_connection_window_defaults_and_bounds() {
+        let json = serde_json::to_value(RouterConfig::default()).unwrap();
+        assert!(json.get("http2_connection_window_bytes").is_none());
+        let config: RouterConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.http2_connection_window_bytes, None);
+        for bytes in [65_535, 2_147_483_647] {
+            RouterConfig::builder()
+                .regular_mode(vec![])
+                .http2_connection_window_bytes(Some(bytes))
+                .build()
+                .unwrap();
+        }
+        for bytes in [65_534, 2_147_483_648] {
+            let err = RouterConfig::builder()
+                .regular_mode(vec![])
+                .http2_connection_window_bytes(Some(bytes))
+                .build()
+                .unwrap_err();
+            assert!(err.to_string().contains("http2_connection_window_bytes"));
+        }
     }
 
     #[test]
