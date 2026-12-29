@@ -7,6 +7,7 @@ pub use smg_worker::jobs::WorkerRegistrationMode;
 use smg_worker::{
     identity::basic::Worker, jobs::WorkerJobAsker, registry::WorkerId, workflow as worker_workflow,
 };
+use tokio::time::Instant;
 use wfaas::{WorkflowData, WorkflowError, WorkflowResult};
 
 use super::{
@@ -39,6 +40,11 @@ pub trait WorkerRegistrationData: WorkflowData {
         None
     }
 
+    /// Queued registrations share their job's deadline with any wait for cleanup.
+    fn registration_deadline(&self) -> Option<Instant> {
+        None
+    }
+
     /// The semantics of the final registry write; defaults to upsert.
     fn registration_mode(&self) -> WorkerRegistrationMode {
         WorkerRegistrationMode::Upsert
@@ -55,6 +61,7 @@ pub trait WorkerRegistrationData: WorkflowData {
 #[derive(Debug, Clone, Default)]
 pub struct RegistrationNotes {
     pub symphony_table: Option<&'static str>,
+    pub(crate) registration_deadline: Option<Instant>,
 }
 
 /// `ClassifyWorkerTypeStep` runs first and sets `worker_kind`; branch-specific steps return
@@ -76,6 +83,10 @@ impl WorkerRegistrationData for WorkerWorkflowData {
 
     fn symphony_table(&self) -> Option<&'static str> {
         self.host_notes.symphony_table
+    }
+
+    fn registration_deadline(&self) -> Option<Instant> {
+        self.host_notes.registration_deadline
     }
 
     fn registration_mode(&self) -> WorkerRegistrationMode {

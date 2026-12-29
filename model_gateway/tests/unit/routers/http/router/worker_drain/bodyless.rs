@@ -109,6 +109,80 @@ async fn issue_9777_proxy_uses_the_captured_registration() {
 }
 
 #[tokio::test]
+async fn issue_9777_proxy_reselects_after_pause_or_unpublished_replacement() {
+    use futures_util::FutureExt;
+
+    for replace in [false, true] {
+        timeout(LIMIT, async {
+            let mut original = Peer::listen("m").await;
+            let mut alternate = Peer::listen("m").await;
+            let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![original.worker()]);
+            let registry = &router.worker_registry;
+            let selected = router.select_first_worker(None).unwrap();
+            let mut send =
+                std::pin::pin!(selected.proxy_get(&router, "get_server_info", None, vec![]));
+            let winner = if replace {
+                let id = registry.get_id_by_url(&original.url).unwrap();
+                registry.batch_membership_atomic(2, || {
+                    assert!(registry.replace(&id, Arc::new(original.worker())));
+                    assert!(send.as_mut().now_or_never().is_none());
+                    assert_eq!(original.arrivals.load(Ordering::SeqCst), 0);
+                });
+                &mut original
+            } else {
+                status_of(&router, &original, WorkerStatus::Draining);
+                registry.register(Arc::new(alternate.worker())).unwrap();
+                &mut alternate
+            };
+            let gate = winner.gate(&router);
+            let (_, out) = bodyless_head(winner, &mut send, Method::GET, INFO).await;
+            registry.remove_by_url(&winner.url).unwrap();
+            assert_eq!(gate.state(), Stopped);
+            reply(out, StatusCode::OK, b"fresh");
+            let response = send.await;
+            assert_eq!(response.status(), StatusCode::OK);
+            drop(response);
+            assert_eq!(gate.state(), Drained);
+            assert_eq!(
+                original.arrivals.load(Ordering::SeqCst),
+                usize::from(replace)
+            );
+            assert_eq!(
+                alternate.arrivals.load(Ordering::SeqCst),
+                usize::from(!replace)
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn issue_9777_published_alternative_never_waits_for_a_batched_replacement() {
+    use futures_util::FutureExt;
+
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024,
+        vec![plain_worker("http://a:8000"), plain_worker("http://b:8000")],
+    );
+    let registry = &router.worker_registry;
+    let selected = router.select_first_worker(None).unwrap();
+    let worker = selected.target();
+    let id = registry.get_id_by_url(worker.url()).unwrap();
+    registry.batch_membership_atomic(2, || {
+        assert!(registry.replace(&id, Arc::new(plain_worker(worker.url()))));
+        assert!(selected.reserve().is_err());
+        assert_eq!(
+            selected
+                .can_reselect(registry, UNKNOWN_MODEL_ID, None, worker)
+                .now_or_never(),
+            Some(true)
+        );
+    });
+}
+
+#[tokio::test]
 async fn issue_9777_proxy_holds_the_capped_answer() {
     for (end, limit) in [
         (End::Complete, WINDOW + 1),

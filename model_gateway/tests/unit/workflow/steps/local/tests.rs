@@ -184,7 +184,8 @@ fn strict_removal(status: WorkerStatus) -> WorkflowContext<WorkerRemovalWorkflow
         app,
         WorkerJobAsker::Api,
     );
-    data.config.exact_http_registration = Some(registry.observe_http_drain(&id).unwrap().target);
+    data.config.exact_http_registration =
+        Some(registry.observe_http_drain(&id).unwrap().into_parts().0);
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
@@ -195,7 +196,7 @@ async fn issue_9777_strict_removal_settles_only_previously_ready_or_draining_wor
         let mut ctx = strict_removal(status);
         let registry = ctx.data.host.as_ref().unwrap().worker_registry.clone();
         let id = registry.get_id_by_url(HTTP_URL).unwrap();
-        let gate = registry.observe_http_drain(&id).unwrap().gate;
+        let gate = registry.observe_http_drain(&id).unwrap().into_parts().2;
         FindWorkersToRemoveStep.execute(&mut ctx).await.unwrap();
         assert_eq!(ctx.data.worker_urls, [HTTP_URL]);
         let start = tokio::time::Instant::now();
@@ -265,7 +266,8 @@ async fn issue_9777_strict_removal_leaves_replacements_before_and_during_settle(
         assert!(registry
             .observe_http_drain(&id)
             .unwrap()
-            .gate
+            .gate()
+            .clone()
             .try_reserve()
             .is_some());
     }
@@ -278,14 +280,9 @@ async fn issue_9777_restored_strict_removal_rejects_a_different_registry() {
     let mut fresh = strict_removal(WorkerStatus::Ready);
     // Isolate the instance check: even the ID and the registration revision collide.
     let target = fresh.data.config.exact_http_registration.take().unwrap();
-    ctx.data
-        .config
-        .exact_http_registration
-        .as_mut()
-        .unwrap()
-        .worker_id = target.worker_id.clone();
-    let saved = serde_json::to_vec(&ctx.data).unwrap();
-    ctx.data = serde_json::from_slice(&saved).unwrap();
+    let mut saved = serde_json::to_value(&ctx.data).unwrap();
+    saved["config"]["exact_http_registration"]["worker_id"] = serde_json::json!(target.worker_id());
+    ctx.data = serde_json::from_value(saved).unwrap();
     ctx.data.host = fresh.data.host;
     DrainWorkersStep.execute(&mut ctx).await.unwrap();
     RemoveFromWorkerRegistryStep
@@ -295,9 +292,10 @@ async fn issue_9777_restored_strict_removal_rejects_a_different_registry() {
     let registry = &ctx.data.host.as_ref().unwrap().worker_registry;
     assert!(ctx.data.removed_workers.is_empty());
     assert!(registry
-        .observe_http_drain(&target.worker_id)
+        .observe_http_drain(target.worker_id())
         .unwrap()
-        .gate
+        .gate()
+        .clone()
         .try_reserve()
         .is_some());
 }
@@ -327,7 +325,7 @@ async fn issue_9777_strict_fence_survives_a_failed_detach() {
     assert_eq!(registry.get(&id).unwrap().status(), WorkerStatus::Draining);
     assert_eq!(registry.transition_status(&id, WorkerStatus::Ready), None);
     assert_eq!(
-        registry.observe_http_drain(&id).unwrap().gate.state(),
+        registry.observe_http_drain(&id).unwrap().gate().state(),
         HttpDrainState::Drained
     );
 }

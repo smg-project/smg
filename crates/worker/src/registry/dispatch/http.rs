@@ -24,6 +24,15 @@ impl<G: Generation> WorkerRegistry<G> {
         self.registration_instance_id
     }
 
+    /// Whether a strict removal has permanently fenced this live registration.
+    /// This early admin check is repeated by the metadata writer under the ID lock.
+    pub fn http_registration_fenced(&self, id: &WorkerId) -> bool {
+        let lock = self.mutation_lock_for(id);
+        let _guard = lock.lock();
+        self.registration(id)
+            .is_some_and(|row| row.dispatch.http_fenced())
+    }
+
     /// Capture the gate and queue key together, without closing admission.
     pub fn observe_http_drain(
         &self,
@@ -134,6 +143,7 @@ type HttpRegistration = (Arc<dyn Worker>, Arc<HttpDispatchGate>);
 
 /// The admission rule for one position in a published regular HTTP pool.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum HttpDispatch {
     /// Each send must reserve on the gate issued to this registration.
     Tracked(Arc<HttpDispatchGate>),
@@ -149,25 +159,72 @@ pub struct MissingHttpDispatch;
 /// A registration revision is unique only within the registry that issued it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HttpDrainTarget {
-    pub worker_id: WorkerId,
-    pub registration_revision: u64,
-    pub registry_instance_id: Uuid,
+    worker_id: WorkerId,
+    registration_revision: u64,
+    registry_instance_id: Uuid,
+}
+
+impl HttpDrainTarget {
+    /// The registry row named by the request.
+    pub fn worker_id(&self) -> &WorkerId {
+        &self.worker_id
+    }
+
+    /// The gate's immutable registration revision, not the mutable worker revision.
+    pub fn registration_revision(&self) -> u64 {
+        self.registration_revision
+    }
+
+    /// The instance that issued this revision.
+    pub fn registry_instance_id(&self) -> Uuid {
+        self.registry_instance_id
+    }
 }
 
 /// The URL schedules the job; only the target authorizes removal.
 pub struct HttpDrainObservation {
-    pub target: HttpDrainTarget,
-    pub url: String,
-    pub gate: Arc<HttpDispatchGate>,
+    target: HttpDrainTarget,
+    url: String,
+    gate: Arc<HttpDispatchGate>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl HttpDrainObservation {
+    /// The exact registration to validate at each removal step.
+    pub fn target(&self) -> &HttpDrainTarget {
+        &self.target
+    }
+
+    /// The scheduling key observed with this registration. May contain credentials.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The gate to observe even if the registry later replaces the worker.
+    pub fn gate(&self) -> &Arc<HttpDispatchGate> {
+        &self.gate
+    }
+
+    /// Move the target and queue key to the removal job and the gate to its receipt.
+    pub fn into_parts(self) -> (HttpDrainTarget, String, Arc<HttpDispatchGate>) {
+        (self.target, self.url, self.gate)
+    }
+}
+
+/// Why a registry could not issue a strict HTTP removal target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum HttpDrainObservationError {
+    /// Neither a live registration nor a reservation has this ID.
+    #[error("worker not found")]
     NotFound,
+    /// The ID is reserved or the registration is outside the strict drain contract.
+    #[error("worker does not support HTTP drain reporting")]
     Unsupported,
 }
 
+/// Evidence about gateway handoffs and unfinished owners for one HTTP registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HttpDrainState {
     /// Admission is open or temporarily paused, or a send hasn't finished its first poll.
     Pending,
@@ -323,6 +380,11 @@ impl HttpDispatchGate {
         true
     }
 
+    // A fenced gate with an outstanding first poll still reports Pending.
+    pub(super) fn is_fenced(&self) -> bool {
+        self.inner.lock().admission == AdmissionState::Fenced
+    }
+
     /// Permanently stop new reservations under the worker ID's mutation lock.
     pub(super) fn fence(&self) {
         self.set_admission(AdmissionState::Fenced);
@@ -344,6 +406,7 @@ impl HttpDispatchGate {
         }
     }
 
+    /// Sample admission and both owner counts together, independently of registry membership.
     pub fn state(&self) -> HttpDrainState {
         self.inner.lock().drain_state()
     }
@@ -361,6 +424,7 @@ pub struct HttpDispatchHandoff {
     reason = "only first_polled takes the gate and it consumes the handoff"
 )]
 impl HttpDispatchHandoff {
+    /// Keep this attempt active until the transport releases the upload, even after a reply.
     pub fn fork_upload(&self) -> HttpDispatchPermit {
         HttpDispatchPermit::fork_from(self.gate.as_ref().expect("live HTTP handoff"))
     }
@@ -391,6 +455,7 @@ pub struct HttpDispatchPermit {
 }
 
 impl HttpDispatchPermit {
+    /// Track another independent owner of this attempt, not a new send.
     pub fn fork(&self) -> Self {
         Self::fork_from(&self.gate)
     }

@@ -56,11 +56,32 @@ impl HttpSelection<Arc<dyn Worker>> {
         scope: Option<&InferencePoolScope>,
         headers: Vec<(String, String)>,
     ) -> Response {
-        let handoff = match self.reserve() {
-            Ok(handoff) => handoff,
-            Err(fenced) => return fenced.response(),
+        let next;
+        let (selection, handoff) = match self.reserve() {
+            Ok(handoff) => (self, handoff),
+            Err(fenced) => {
+                if !self
+                    .can_reselect(
+                        &router.worker_registry,
+                        super::UNKNOWN_MODEL_ID,
+                        scope,
+                        self.target(),
+                    )
+                    .await
+                {
+                    return fenced.response();
+                }
+                next = match router.first_worker_except(scope, Some(self.target())) {
+                    Ok(selection) => selection,
+                    Err(response) => return response,
+                };
+                match next.reserve() {
+                    Ok(handoff) => (&next, handoff),
+                    Err(fenced) => return fenced.response(),
+                }
+            }
         };
-        let worker = self.target();
+        let worker = selection.target();
         let outbound = match router.outbound_for(worker.as_ref(), &format!("/{endpoint}"), scope) {
             Ok(outbound) => outbound,
             Err(response) => return response,
@@ -72,7 +93,7 @@ impl HttpSelection<Arc<dyn Worker>> {
                 builder = builder.header(name, value);
             }
         }
-        match execute_bodyless(self, handoff, builder).await {
+        match execute_bodyless(selection, handoff, builder).await {
             Ok(head) => {
                 head.buffer_simple(router.max_payload_size, Some(worker.url()))
                     .await

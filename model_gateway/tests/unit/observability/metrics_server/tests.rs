@@ -373,7 +373,7 @@ async fn issue_9777_drain_receipt_scrapes_belong_to_the_issuing_gateway() {
             .lines()
             .filter(|line| line.contains("smg_worker_drain_"))
             .collect();
-        assert_eq!(lines.len(), 12, "{lines:?}");
+        assert_eq!(lines.len(), 15, "{lines:?}");
         for (name, kind) in [
             ("smg_worker_drain_receipts", "gauge"),
             (
@@ -381,6 +381,7 @@ async fn issue_9777_drain_receipt_scrapes_belong_to_the_issuing_gateway() {
                 "counter",
             ),
             ("smg_worker_drain_receipt_expirations_total", "counter"),
+            ("smg_worker_drain_receipt_evictions_total", "counter"),
             ("smg_worker_drain_oldest_pending_age_seconds", "gauge"),
         ] {
             assert!(lines

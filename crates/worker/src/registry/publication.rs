@@ -17,16 +17,20 @@ pub trait Publication<G: Generation>: sealed::Sealed<G> {
     /// Initialize registration and projection state only for hosts that publish routing pools.
     fn on_routed<T: Default>(self, init: impl FnOnce() -> T) -> T;
 
+    /// Refresh a model over its existing membership and registration bindings.
     fn default_again_model(self, previous: &G, model_id: &str) -> Option<G>;
 
+    /// Refresh the fleet without replacing its members or their dispatch gates.
     fn default_again_fleet(
         self,
         previous: &G,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Option<G>;
 
+    /// Borrow the published routing snapshot, absent for membership-only hosts.
     fn routing(self, generation: &G) -> Option<&RoutingSnapshot>;
 
+    /// Construct a model generation, invoking `build` only for routing hosts.
     fn model(
         self,
         model_id: &str,
@@ -34,6 +38,7 @@ pub trait Publication<G: Generation>: sealed::Sealed<G> {
         build: impl FnOnce(Workers) -> RoutingSnapshot,
     ) -> G;
 
+    /// Construct a fleet generation with its aliases and optional routing snapshot.
     fn fleet(
         self,
         members: Workers,
@@ -89,15 +94,20 @@ impl<G: Generation> Publication<G> for Membership {
 /// A routing host owns the completed snapshot. Overrides of [`Generation`]'s refresh
 /// methods must preserve the snapshot's registration bindings.
 pub trait RoutedGeneration: Generation {
+    /// Borrow this generation's immutable routing state.
     fn routing(&self) -> &RoutingSnapshot;
 
+    /// Wrap the completed model snapshot without rebuilding its dispatch column.
     fn from_model(model_id: &str, routing: RoutingSnapshot) -> Self;
+
+    /// Wrap the complete fleet snapshot and materialize aliases only if needed.
     fn from_fleet(
         routing: RoutingSnapshot,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Self;
 }
 
+/// Selects registry-built routing snapshots for a [`RoutedGeneration`] host.
 pub struct Routed;
 
 impl<G: RoutedGeneration> sealed::Sealed<G> for Routed {}

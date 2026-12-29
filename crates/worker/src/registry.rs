@@ -579,7 +579,9 @@ impl<G: Generation> Drop for AtomicMembershipBatch<'_, G> {
     }
 }
 
-struct UrlCleanup<'a, G: Generation> {
+/// Exclusive right to evict state for an absent URL until this guard drops.
+#[must_use = "keep the claim through URL-specific cleanup"]
+pub struct UrlCleanup<'a, G: Generation> {
     registry: &'a WorkerRegistry<G>,
     url: &'a str,
 }
@@ -602,15 +604,17 @@ impl<G: Generation> Drop for UrlCleanup<'_, G> {
 
 /// Short-lived intent to publish. Registrations may still race one another;
 /// only a cleanup must wait for their synchronous commits to finish.
-struct UrlPublications<'a, G: Generation, U: Iterator<Item = &'a str>> {
+#[must_use = "keep the claim through validation and publication of every worker"]
+pub struct UrlPublications<'a, G: Generation> {
     registry: &'a WorkerRegistry<G>,
-    urls: U,
+    workers: &'a [Arc<dyn Worker>],
 }
 
-impl<'a, G: Generation, U: Iterator<Item = &'a str>> Drop for UrlPublications<'a, G, U> {
+impl<G: Generation> Drop for UrlPublications<'_, G> {
     fn drop(&mut self) {
         let mut update = self.registry.global_routing_update.lock();
-        for url in &mut self.urls {
+        for worker in self.workers {
+            let url = worker.url();
             if let Some(count) = update.publishing_urls.get_mut(url) {
                 *count -= 1;
                 if *count == 0 {
@@ -1002,29 +1006,29 @@ impl<G: Generation> WorkerRegistry<G> {
         self.worker_origins.get(worker_id).map(|entry| *entry)
     }
 
-    fn try_publish_urls<'a, U>(
+    fn try_publish_urls<'a>(
         &'a self,
-        urls: U,
+        workers: &'a [Arc<dyn Worker>],
         retry_import: Option<&Arc<Notify>>,
-    ) -> Option<UrlPublications<'a, G, U>>
-    where
-        U: Iterator<Item = &'a str> + Clone,
-    {
+    ) -> Option<UrlPublications<'a, G>> {
         let mut update = self.global_routing_update.lock();
-        for url in urls.clone() {
-            if let Some(retry) = update.cleaning_urls.get_mut(url) {
+        for worker in workers {
+            if let Some(retry) = update.cleaning_urls.get_mut(worker.url()) {
                 if let Some(wake) = retry_import {
                     *retry = Some(Arc::clone(wake));
                 }
                 return None;
             }
         }
-        for url in urls.clone() {
-            *update.publishing_urls.entry(url.to_owned()).or_default() += 1;
+        for worker in workers {
+            *update
+                .publishing_urls
+                .entry(worker.url().to_owned())
+                .or_default() += 1;
         }
         Some(UrlPublications {
             registry: self,
-            urls,
+            workers,
         })
     }
 
@@ -1033,11 +1037,11 @@ impl<G: Generation> WorkerRegistry<G> {
     pub async fn claim_registration_batch<'a>(
         &'a self,
         workers: &'a [Arc<dyn Worker>],
-    ) -> impl Drop + 'a {
+    ) -> UrlPublications<'a, G> {
         loop {
             // Subscribe before checking so a release before the first poll isn't lost.
             let finished = self.cleanup_finished.notified();
-            if let Some(claim) = self.try_publish_urls(workers.iter().map(|w| w.url()), None) {
+            if let Some(claim) = self.try_publish_urls(workers, None) {
                 return claim;
             }
             finished.await;
@@ -1047,7 +1051,8 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Claim an absent worker's exact URL while deleting URL-keyed state on a
     /// blocking thread. Only a fresh registration at this URL has to wait. The
     /// claim holds no registry lock; drop it before calling back into membership.
-    pub fn claim_url_cleanup<'a>(&'a self, url: &'a str) -> Option<impl Drop + 'a> {
+    #[must_use = "do not evict unless the URL was claimed; hold the claim until eviction ends"]
+    pub fn claim_url_cleanup<'a>(&'a self, url: &'a str) -> Option<UrlCleanup<'a, G>> {
         let mut update = self.global_routing_update.lock();
         self.url_cleaned.wait_while(&mut update, |u| {
             u.cleaning_urls.contains_key(url) || u.publishing_urls.contains_key(url)
@@ -2133,7 +2138,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Replace an existing worker and claim local ownership of its URL; `false` when it is gone or
-    /// its revision is not `expected_revision`.
+    /// its revision is not `expected_revision`, or a strict fence forbids rebuilding it.
     pub fn replace_claiming_local(
         &self,
         worker_id: &WorkerId,
@@ -2243,7 +2248,11 @@ impl<G: Generation> WorkerRegistry<G> {
                 );
                 return false;
             }
-            if refuse_draining && old_worker.status() == WorkerStatus::Draining {
+            // A metadata rebuild would inherit Draining under a new gate that the
+            // strict job cannot remove. Ordinary reversible pauses still carry.
+            if (refuse_draining && old_worker.status() == WorkerStatus::Draining)
+                || (!Arc::ptr_eq(old_worker, &new_worker) && old.dispatch.http_fenced())
+            {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
@@ -4916,7 +4925,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let spec_applied = spec.is_some();
         let worker: Arc<dyn Worker> = Arc::new(self.import_from(state, spec));
         let _publication = if let Some(retry) = retry {
-            let Some(claim) = self.try_publish_urls(std::iter::once(worker.url()), Some(retry))
+            let Some(claim) = self.try_publish_urls(std::slice::from_ref(&worker), Some(retry))
             else {
                 return;
             };

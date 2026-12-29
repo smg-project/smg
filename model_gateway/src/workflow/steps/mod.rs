@@ -44,6 +44,11 @@ use crate::{
     workflow::data::{WorkerRegistrationMode, WorkerWorkflowData},
 };
 
+// Allow one policy cleanup (the removal workflow's default step timeout).
+// Its blocking cache purge may outlive that step, so admission needs its own bound.
+const REGISTRATION_CLEANUP_WAIT: Duration = Duration::from_secs(300);
+const REGISTRATION_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Returns the workflow that registers a local or external worker, timed by `router_config`.
 pub fn create_worker_registration_workflow(
     router_config: &RouterConfig,
@@ -131,7 +136,7 @@ pub fn create_worker_registration_workflow(
             "Register Workers",
             Arc::new(RegisterWorkersStep),
         )
-        .with_timeout(Duration::from_secs(5))
+        .with_timeout(REGISTRATION_CLEANUP_WAIT + REGISTRATION_COMMIT_TIMEOUT)
         .with_failure_action(FailureAction::FailWorkflow)
         .depends_on(&[CHECK_LOCAL_WORKER_STEP, "create_external_workers"]),
     )

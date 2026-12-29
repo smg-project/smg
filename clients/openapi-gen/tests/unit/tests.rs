@@ -151,6 +151,7 @@ fn worker_drain_contract() {
         json!(["registration_changed"])
     );
     for (path, method, codes) in [
+        (worker, "patch", &["409"][..]),
         (worker, "delete", &["400", "404", "409", "500"][..]),
         (drain, "get", &["400", "404"][..]),
     ] {
@@ -161,6 +162,59 @@ fn worker_drain_contract() {
             );
         }
     }
+}
+
+#[test]
+fn worker_drain_retention_and_eviction_are_disclosed() {
+    let doc = document_value();
+    let delete = &doc["paths"]["/workers/{worker_id}"]["delete"]["responses"];
+    let accepted = delete["202"]["description"].as_str().expect("retention");
+    for detail in [
+        "reuse",
+        "without extending",
+        "up to 48 hours",
+        "oldest eligible terminal",
+        "drained",
+        "not_proven",
+    ] {
+        assert!(accepted.contains(detail), "{detail}: {accepted}");
+    }
+    let full = delete["503"]["description"].as_str().expect("capacity");
+    assert!(full.contains("WORKER_DRAIN_RECEIPTS_FULL") && full.contains("reclaimed"));
+    let missing = &doc["paths"]["/worker-drains/{gateway_instance_id}/{receipt_id}"]["get"]
+        ["responses"]["404"];
+    assert!(missing["description"]
+        .as_str()
+        .expect("lookup failure")
+        .contains("evicted"));
+}
+
+#[test]
+fn worker_drain_cancellation_distinguishes_skipped_holders_from_attempted_failures() {
+    let doc = document_value();
+    let path = "/v1/responses/{response_id}/cancel";
+    let cancel = &doc["paths"][path]["post"];
+    assert_eq!(cancel["operationId"], "cancelResponse");
+    assert_eq!(
+        response_schema(&doc, path, "post", "200").expect("success"),
+        &schema_ref("ResponsesResponse")
+    );
+    let responses = &cancel["responses"];
+    for code in ["404", "503"] {
+        let error = &responses[code];
+        let description = error["description"].as_str().expect("cancellation error");
+        assert!(description.contains("ErrorResponse") && description.contains("pass through"));
+        assert_eq!(error["content"]["*/*"]["schema"], json!({}));
+        assert!(error["content"].get("application/json").is_none());
+    }
+    let unavailable = responses["503"]["description"]
+        .as_str()
+        .expect("all skipped");
+    assert!(unavailable.contains("worker_draining"));
+    let missing = responses["404"]["description"]
+        .as_str()
+        .expect("possible miss");
+    assert!(missing.contains("skipped"));
 }
 
 #[test]

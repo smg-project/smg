@@ -73,7 +73,7 @@ async fn issue_9777_strict_cleanup_republishes_labels_only_after_the_last_worker
         let id = registry.get_id_by_url(url).unwrap();
         let mut ctx = removal_of(&app, registry.get(&id).unwrap());
         ctx.data.config.exact_http_registration =
-            Some(registry.observe_http_drain(&id).unwrap().target);
+            Some(registry.observe_http_drain(&id).unwrap().into_parts().0);
         RemoveFromWorkerRegistryStep
             .execute(&mut ctx)
             .await

@@ -7,6 +7,7 @@ use axum::{
     response::Response,
 };
 use openai_protocol::validated::{ValidatedJson, ValueBody};
+use smg_worker::http_dispatch::HttpDrainState::{Drained, Stopped};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -16,7 +17,7 @@ use super::{
     rebuild_response, run_request_hook, run_response_hook, RequestHook,
 };
 use crate::{
-    middleware::edge_body::{attach_worker_drain, read_buffered_at_edge},
+    middleware::edge_body::{at_the_edge, attach_worker_drain, read_buffered_at_edge},
     wasm::{
         module::{MiddlewareAttachPoint, WasmModule, WasmModuleAttachPoint, WasmModuleMeta},
         module_manager::WasmModuleManager,
@@ -25,6 +26,8 @@ use crate::{
     },
 };
 
+#[path = "../../../../../crates/wasm/tests/fixtures/middleware.rs"]
+mod middleware;
 #[derive(Clone, Debug, PartialEq)]
 struct Marker(&'static str);
 
@@ -38,13 +41,16 @@ fn manager_with_an_inert_module_under(config: WasmRuntimeConfig) -> WasmModuleMa
     module.section(&TypeSection::new());
     let mut component = Component::new();
     component.section(&ModuleSection(&module));
-    let bytes = component.as_slice().to_vec();
+    manager_with_module(config, "inert", component.finish())
+}
+
+fn manager_with_module(config: WasmRuntimeConfig, name: &str, bytes: Vec<u8>) -> WasmModuleManager {
     let manager = WasmModuleManager::new(config);
     manager
         .register_module_internal(WasmModule {
             module_uuid: Uuid::now_v7(),
             module_meta: WasmModuleMeta {
-                name: "inert".to_string(),
+                name: name.to_string(),
                 file_path: String::new(),
                 sha256_hash: [0; 32],
                 size_bytes: bytes.len() as u64,
@@ -58,7 +64,7 @@ fn manager_with_an_inert_module_under(config: WasmRuntimeConfig) -> WasmModuleMa
                 wasm_bytes: Arc::new(bytes),
             },
         })
-        .expect("the inert module registers");
+        .expect("the middleware module registers");
     manager
 }
 
@@ -245,6 +251,41 @@ async fn issue_9777_the_response_hook_rebuilds_a_plain_response_unchanged() {
         Some(&b"yes"[..])
     );
     assert_eq!(read_buffered_at_edge(response, &gate), r#"{"ok":true}"#);
+}
+
+#[tokio::test]
+async fn issue_9777_guest_rewrite_owns_the_dispatch_until_delivery_or_drop() {
+    // Canonical ABI for action::modify: tag 2 at offset 0, then the aligned
+    // modify-action record at 4. Return Some(503) and only the first four
+    // bytes of the input body (on-response's fourth parameter is its pointer).
+    let guest = middleware::middleware_component(
+        "",
+        "(i32.const 0)",
+        r#"
+        (i32.store8 (i32.const 0) (i32.const 2))
+        (i32.store8 (i32.const 4) (i32.const 1))
+        (i32.store16 (i32.const 6) (i32.const 503))
+        (i32.store8 (i32.const 32) (i32.const 1))
+        (i32.store (i32.const 36) (local.get 3))
+        (i32.store (i32.const 40) (i32.const 4))
+        (i32.const 0)"#,
+    );
+    let manager = manager_with_module(WasmRuntimeConfig::default(), "rewrite", guest);
+    for deliver in [true, false] {
+        let mut response = Response::new(Body::from("busy: internal details"));
+        let gate = attach_worker_drain(&mut response);
+        let response = run_response_hook(&manager, response).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "4");
+        if deliver {
+            assert_eq!(read_buffered_at_edge(response, &gate), "busy");
+        } else {
+            let body = at_the_edge(response).into_body();
+            assert_eq!(gate.state(), Stopped);
+            drop(body);
+            assert_eq!(gate.state(), Drained);
+        }
+    }
 }
 
 #[test]

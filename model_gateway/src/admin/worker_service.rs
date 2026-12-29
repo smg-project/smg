@@ -995,13 +995,6 @@ impl WorkerService {
             worker_id: worker_id_raw.to_string(),
         };
         let (url, exact) = if report_drain {
-            let observed = self
-                .worker_registry
-                .observe_http_drain(&worker_id)
-                .map_err(|error| match error {
-                    HttpDrainObservationError::NotFound => missing(),
-                    HttpDrainObservationError::Unsupported => WorkerServiceError::DrainUnsupported,
-                })?;
             let config = &self.router_config;
             if config.connection_mode != ConnectionMode::Http
                 || !matches!(config.mode, RoutingMode::Regular { .. })
@@ -1009,7 +1002,15 @@ impl WorkerService {
             {
                 return Err(WorkerServiceError::DrainUnsupported);
             }
-            (observed.url, Some((observed.target, observed.gate)))
+            let (target, url, gate) = self
+                .worker_registry
+                .observe_http_drain(&worker_id)
+                .map_err(|error| match error {
+                    HttpDrainObservationError::NotFound => missing(),
+                    _ => WorkerServiceError::DrainUnsupported,
+                })?
+                .into_parts();
+            (url, Some((target, gate)))
         } else {
             (
                 self.worker_registry
@@ -1065,8 +1066,8 @@ impl WorkerService {
             };
             (job, None)
         };
-        // Both immediate submission and deferral count as acceptance. Commit in
-        // this poll: losing the caller's response cannot roll back the job.
+        // Reuse the receipt, not the submission: a previous removal may have
+        // failed. Commit on either submission or deferral in this same poll.
         job_queue
             .submit_or_defer(job)
             .await
@@ -1110,6 +1111,17 @@ impl WorkerService {
                 worker_id: worker_id_raw.to_string(),
             })?;
         let worker = self.worker_registry.get_by_url(&url);
+        if let Some(worker) = &worker {
+            // An ordinary Draining pause remains patchable. Only a permanent
+            // removal fence prevents replacing this registration.
+            if self.worker_registry.http_registration_fenced(&worker_id) {
+                return Err(WorkerServiceError::RemovalInProgress {
+                    url: worker.redacted_url().to_string(),
+                    worker_id,
+                    drain_secs: worker.metadata().health_config.drain_settle_secs,
+                });
+            }
+        }
         // Decided before the body is validated, as for a PUT, so reserved labels sent to a
         // discovered worker are told where to make the change.
         if let (Some(_), Some(worker)) = (&update.labels, &worker) {

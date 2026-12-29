@@ -4,6 +4,9 @@ use smg_worker::jobs::WorkerJobAsker;
 use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
+#[path = "cleanup_wait.rs"]
+mod cleanup_wait;
+
 fn worker_at(url: &str, model_id: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)

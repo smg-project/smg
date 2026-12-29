@@ -302,41 +302,58 @@ async fn issue_9777_cancel_fences_a_queued_regular_before_first_poll() {
 }
 
 #[tokio::test]
-async fn issue_9777_raw_route_refuses_a_fenced_pick_without_reading_the_upload() {
-    let (url, arrivals) = counting_worker("/generate", StatusCode::OK).await;
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
-        1024,
-        vec![holds::worker_of(&url, "m")],
-    );
-    let (policies, heard) = hearing_session_engine();
-    router.policy_registry = Arc::new(policies);
-    let registry = Arc::clone(&router.worker_registry);
-    let worker = registry.get_by_url(&url).unwrap();
-    let polls = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&polls);
-    let mut req = tests::streamed_request(&[b"{}"]).map(|_| {
-        Body::from_stream(stream::once(async move {
-            seen.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, Infallible>(Bytes::from_static(b"{}"))
-        }))
-    });
-    req.headers_mut()
-        .insert(&OWN_REQUEST_ID, HeaderValue::from_static("req-raw"));
-    req.extensions_mut()
-        .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
-    let (response, rows, sent) = observe_pick(
-        move || rejoin(&registry, &url),
-        router.route_streaming_request(req, "/generate", false),
-    )
-    .await;
-    let response = response.unwrap_or_else(|_| panic!("unexpected buffering: {heard:?}, {rows:?}"));
-    assert_terminal_fence(&response, &rows, "generate");
-    assert_eq!(polls.load(Ordering::SeqCst), 0);
-    assert_eq!(arrivals.load(Ordering::SeqCst), 0);
-    assert_eq!(worker.load(), 0);
-    assert_eq!(sent, 0);
-    assert_eq!(*heard.lock().unwrap(), ["issued", "released Abandoned"]);
+async fn issue_9777_raw_route_reselects_before_reading_the_upload_or_refuses_it_unread() {
+    for alternate in [false, true] {
+        let (other, hits) = counting_worker("/generate", StatusCode::OK).await;
+        let (url, arrivals) = counting_worker("/generate", StatusCode::OK).await;
+        let mut router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024,
+            vec![holds::worker_of(&url, "m")],
+        );
+        let (policies, heard) = hearing_session_engine();
+        router.policy_registry = Arc::new(policies);
+        let registry = Arc::clone(&router.worker_registry);
+        let worker = registry.get_by_url(&url).unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&polls);
+        let mut req = tests::streamed_request(&[b"{}"]).map(|_| {
+            Body::from_stream(stream::once(async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, Infallible>(Bytes::from_static(b"{}"))
+            }))
+        });
+        req.headers_mut()
+            .insert(&OWN_REQUEST_ID, HeaderValue::from_static("req-raw"));
+        req.extensions_mut()
+            .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
+        let (response, rows, sent) = observe_pick(
+            move || {
+                rejoin(&registry, &url);
+                if alternate {
+                    registry
+                        .register(Arc::new(holds::worker_of(&other, "m")))
+                        .unwrap();
+                }
+            },
+            router.route_streaming_request(req, "/generate", false),
+        )
+        .await;
+        let response =
+            response.unwrap_or_else(|_| panic!("unexpected buffering: {heard:?}, {rows:?}"));
+        if alternate {
+            assert_eq!(response.status(), StatusCode::OK, "{heard:?}, {rows:?}");
+            assert!(holds::rows_of(&rows, RETRIES).is_empty());
+        } else {
+            assert_terminal_fence(&response, &rows, "generate");
+            assert_eq!(*heard.lock().unwrap(), ["issued", "released Abandoned"]);
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), usize::from(alternate));
+        assert_eq!(hits.load(Ordering::SeqCst), usize::from(alternate));
+        assert_eq!(sent, usize::from(alternate));
+        assert_eq!(arrivals.load(Ordering::SeqCst), 0);
+        assert_eq!(worker.load(), 0);
+    }
 }
 
 #[tokio::test]
@@ -347,6 +364,8 @@ async fn issue_9777_multipart_fence_only_counts_a_terminal_router_error_or_the_r
     for (tries, limit, retry) in [
         (1, budget, None),
         (2, budget - 1, None),
+        (1, budget, Some(StatusCode::OK)),
+        (2, budget - 1, Some(StatusCode::OK)),
         (2, budget, Some(StatusCode::OK)),
         (2, budget, Some(StatusCode::SERVICE_UNAVAILABLE)),
     ] {
@@ -406,7 +425,11 @@ async fn issue_9777_multipart_fence_only_counts_a_terminal_router_error_or_the_r
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(answer.headers()[&header_utils::HEADER_ROUTED_WORKER_ID], b);
         assert!(answer.headers().contains_key("x-talk"));
-        assert_one(&rows, RETRIES, "regular");
+        if tries > 1 && limit >= budget {
+            assert_one(&rows, RETRIES, "regular");
+        } else {
+            assert!(holds::rows_of(&rows, RETRIES).is_empty());
+        }
         assert_one(&rows, WORKER_REQUESTS, &b);
         assert_one(&rows, BREAKER, &b);
         assert_one(&rows, UPSTREAM, status.as_str());

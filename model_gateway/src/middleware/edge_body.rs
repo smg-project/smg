@@ -158,7 +158,7 @@ impl Drop for BodyDuties {
 }
 
 pub(crate) struct EdgeBody {
-    inner: Body,
+    inner: Option<Body>,
     http_drain: Option<HttpDispatchPermit>,
     guard: Option<InFlightGuard>,
     tracker: Arc<InFlightRequestTracker>,
@@ -172,7 +172,6 @@ pub(crate) struct EdgeBody {
     /// be sent (the answer to a HEAD request), not cut short by the client.
     polled: bool,
     first_data_out: bool,
-    ended: bool,
 }
 
 impl EdgeBody {
@@ -185,7 +184,7 @@ impl EdgeBody {
         mut duties: BodyDuties,
     ) -> Self {
         let mut body = Self {
-            inner,
+            inner: Some(inner),
             http_drain: duties.http_drain.take(),
             guard: Some(guard),
             tracker,
@@ -197,10 +196,9 @@ impl EdgeBody {
             failure: duties.failure.take(),
             polled: false,
             first_data_out: false,
-            ended: false,
         };
         // An already-complete body (an empty unary response) may never be polled: finish it now.
-        if body.inner.is_end_stream() {
+        if body.is_end_stream() {
             body.finished_unpolled();
         }
         body
@@ -264,7 +262,8 @@ impl EdgeBody {
     }
 
     fn end_before_first_byte(&mut self) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        self.ended = true;
+        // Close the relay receiver now, even if the consumer retains this ended wrapper.
+        self.inner = None;
         self.finished();
         Poll::Ready(None)
     }
@@ -282,10 +281,10 @@ impl HttpBody for EdgeBody {
         // `get_mut` is sound.
         let this = self.get_mut();
         this.polled = true;
-        if this.ended {
+        let Some(inner) = &mut this.inner else {
             return Poll::Ready(None);
-        }
-        match Pin::new(&mut this.inner).poll_frame(cx) {
+        };
+        match Pin::new(inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     if !this.data_frame_allowed() {
@@ -297,7 +296,7 @@ impl HttpBody for EdgeBody {
                 }
                 // At its end a consumer may stop polling and never ask for the None, under the
                 // http_body contract (an HTTP/1.1 server stops at the declared length).
-                if this.progress.frame_out(&frame, this.inner.is_end_stream()) {
+                if this.progress.frame_out(&frame, this.is_end_stream()) {
                     this.finished();
                 }
                 Poll::Ready(Some(Ok(frame)))
@@ -328,11 +327,13 @@ impl HttpBody for EdgeBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.ended || self.inner.is_end_stream()
+        self.inner.as_ref().is_none_or(HttpBody::is_end_stream)
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        self.inner
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), HttpBody::size_hint)
     }
 }
 

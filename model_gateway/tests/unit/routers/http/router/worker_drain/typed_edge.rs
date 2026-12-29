@@ -434,9 +434,11 @@ fn stale_handback(
 
 #[tokio::test]
 async fn issue_9777_fenced_handback_retries_on_b_and_counts_only_its_real_answer() {
-    for (status, payload, completed) in [
-        (StatusCode::OK, "{}", "completed Ok 200"),
+    for (tries, status, payload, completed) in [
+        (1, StatusCode::OK, "{}", "completed Ok 200"),
+        (2, StatusCode::OK, "{}", "completed Ok 200"),
         (
+            2,
             StatusCode::SERVICE_UNAVAILABLE,
             r#"{"error":{"code":"worker_draining"}}"#,
             "completed ServerError 503",
@@ -446,7 +448,7 @@ async fn issue_9777_fenced_handback_retries_on_b_and_counts_only_its_real_answer
             let mut a = Peer::listen("m").await;
             let mut b = Peer::listen("m").await;
             let mut router = streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![a.worker()]);
-            router.retry_config = fast_retry_config(2);
+            router.retry_config = fast_retry_config(tries);
             let (policies, heard) = hearing_session_engine();
             router.policy_registry = Arc::new(policies);
             let router = Arc::new(router);
@@ -499,7 +501,11 @@ async fn issue_9777_fenced_handback_retries_on_b_and_counts_only_its_real_answer
             assert_one(&rows, WORKER_REQUESTS, &b.url);
             assert_one(&rows, BREAKER, &b.url);
             assert_one(&rows, UPSTREAM, status.as_str());
-            assert_one(&rows, RETRIES, "regular");
+            if tries == 1 {
+                assert!(holds::rows_of(&rows, RETRIES).is_empty());
+            } else {
+                assert_one(&rows, RETRIES, "regular");
+            }
             assert!(holds::rows_of(&rows, RESENDS).is_empty());
             if status.is_success() {
                 assert!(holds::rows_of(&rows, WORKER_ERRORS).is_empty());

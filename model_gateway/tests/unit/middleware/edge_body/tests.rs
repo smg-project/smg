@@ -258,6 +258,28 @@ async fn issue_9777_a_permit_that_refuses_the_first_frame_ends_the_body_without_
 }
 
 #[tokio::test]
+async fn issue_9777_preemption_closes_the_relay_while_the_ended_body_is_retained() {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+    tx.try_send(Ok(Bytes::from_static(b"withheld"))).unwrap();
+    let (gate, response_owner) = fenced_response_permit();
+    let producer = response_owner.fork();
+    let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    BodyDuties::hand(&mut response, |duties| {
+        duties.http_drain = Some(response_owner);
+        duties.permit = Some(Box::new(permit(&Arc::new(Mutex::new(false)), false)));
+    });
+    let mut body = at_the_edge(response).into_body();
+    assert!(!tx.is_closed());
+    assert!(body.frame().now_or_never().expect("queued frame").is_none());
+    assert!(tx.is_closed(), "preemption must wake the relay producer");
+    assert_eq!(gate.state(), Stopped, "the producer still owns its work");
+    drop(producer);
+    assert_eq!(gate.state(), Drained);
+    assert!(body.is_end_stream());
+    assert_eq!(body.size_hint().exact(), Some(0));
+}
+
+#[tokio::test]
 async fn issue_9777_an_already_complete_body_is_finished_at_the_edge() {
     let tracker = InFlightRequestTracker::new();
     let released = Arc::new(Mutex::new(false));

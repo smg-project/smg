@@ -1,6 +1,8 @@
 use std::{
     collections::{HashMap, HashSet},
+    pin::pin,
     sync::Arc,
+    task::Poll,
 };
 
 use async_trait::async_trait;
@@ -8,8 +10,9 @@ use smg_worker::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     health::bootstrap_probe,
     identity::basic::{is_tls_policy_current, BasicWorker, Worker},
-    registry::WorkerId,
+    registry::{UrlPublications, WorkerId},
 };
+use tokio::time::{timeout_at, Instant};
 use tracing::debug;
 use wfaas::{
     StepExecutor, StepId, StepResult, StepStatus, WorkflowContext, WorkflowData, WorkflowError,
@@ -19,10 +22,16 @@ use wfaas::{
 use crate::{
     app_context::AppContext,
     routers::{
-        common::{pd_admission, snapshot::WorkerRegistry},
+        common::{
+            pd_admission,
+            snapshot::{ModelWorkerSnapshot, WorkerRegistry},
+        },
         grpc::regular::symphony::telemetry,
     },
-    workflow::data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode},
+    workflow::{
+        data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode},
+        steps::{REGISTRATION_CLEANUP_WAIT, REGISTRATION_COMMIT_TIMEOUT},
+    },
 };
 
 /// Registers workers in the registry, singly or as a batch.
@@ -167,6 +176,37 @@ fn models_left(registry: &WorkerRegistry, workers: &[Arc<dyn Worker>]) -> HashSe
         .collect()
 }
 
+/// Spend only the job's remaining time, reserving the normal commit window.
+/// An uncontended claim needs neither a timer nor a change to startup semantics.
+async fn claim_registration<'a>(
+    registry: &'a WorkerRegistry,
+    workers: &'a [Arc<dyn Worker>],
+    job_deadline: Option<Instant>,
+) -> WorkflowResult<UrlPublications<'a, ModelWorkerSnapshot>> {
+    let mut claim = pin!(registry.claim_registration_batch(workers));
+    if let Poll::Ready(publication) = futures::poll!(&mut claim) {
+        return Ok(publication);
+    }
+
+    let now = Instant::now();
+    let mut wait = REGISTRATION_CLEANUP_WAIT;
+    if let Some(end) = job_deadline {
+        wait = wait.min(
+            end.saturating_duration_since(now)
+                .saturating_sub(REGISTRATION_COMMIT_TIMEOUT),
+        );
+    }
+    let deadline = now + wait;
+    match timeout_at(deadline, claim).await {
+        // timeout_at polls the claim first, even if the deadline also elapsed.
+        Ok(publication) if Instant::now() < deadline => Ok(publication),
+        _ => Err(step_failed(
+            "Timed out waiting for same-URL cache cleanup; retry registration after cleanup finishes"
+                .to_string(),
+        )),
+    }
+}
+
 fn write_batch(
     app_context: &AppContext,
     workers: &[Arc<dyn Worker>],
@@ -243,10 +283,12 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
 
         // No validation or partial write before a possible wait. A new cleanup
         // cannot start between this admission and the last registry insertion.
-        let publication = app_context
-            .worker_registry
-            .claim_registration_batch(workers)
-            .await;
+        let publication = claim_registration(
+            &app_context.worker_registry,
+            workers,
+            context.data.registration_deadline(),
+        )
+        .await?;
         let registration_mode = context.data.registration_mode();
 
         // Read before the write: only the registry as it is now knows the replaced workers.

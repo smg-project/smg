@@ -231,8 +231,8 @@ async fn issue_9777_only_opted_in_deletes_mint_a_gateway_local_receipt() {
     let revision = registry
         .observe_http_drain(&id)
         .unwrap()
-        .target
-        .registration_revision;
+        .target()
+        .registration_revision();
     let receipt = report(&app, &id, revision).await;
     wait_for_worker(&mut events, &id, None).await;
     expect_state(&app, &receipt, "drained").await;
@@ -241,52 +241,102 @@ async fn issue_9777_only_opted_in_deletes_mint_a_gateway_local_receipt() {
 }
 
 #[tokio::test]
-async fn issue_9777_full_store_rejects_removal_until_receipts_expire() {
+async fn issue_9777_repeated_reports_reuse_the_receipt_without_extending_its_expiry() {
+    let (context, app) = gateway().await;
+    let registry = &context.worker_registry;
+    let url = "http://held:8000";
+    let id = registry.register(worker(url, "m", 0)).unwrap();
+    let observed = registry.observe_http_drain(&id).unwrap();
+    let revision = observed.target().registration_revision();
+    QueueTest::hold_url_for_tests(context.worker_job_queue.get().unwrap(), url, "UpdateWorker");
+
+    time::pause();
+    let receipt = report(&app, &id, revision).await;
+    let day = Duration::from_secs(24 * 60 * 60);
+    time::advance(day).await;
+    assert_eq!(report(&app, &id, revision).await, receipt);
+    let tick = Duration::from_nanos(1);
+    time::advance(day - tick).await;
+    expect_state(&app, &receipt, "pending").await;
+    time::advance(tick).await;
+    expect_missing(&app, &receipt).await;
+    let renewed = report(&app, &id, revision).await;
+    assert_ne!(renewed["receipt_id"], receipt["receipt_id"]);
+    expect_state(&app, &renewed, "pending").await;
+}
+
+#[tokio::test]
+async fn issue_9777_full_store_evicts_oldest_terminal_receipts_before_live_drains() {
+    const CAPACITY: usize = 4096;
     let (context, app) = gateway().await;
     let registry = &context.worker_registry;
     let queue = context.worker_job_queue.get().unwrap();
-    let url = "http://held:8000";
-    let next = "http://next:8000";
-    let id = registry.register(worker(url, "m", 0)).unwrap();
-    let other = registry.register(worker(next, "m", 0)).unwrap();
-    let revision = registry
-        .observe_http_drain(&id)
-        .unwrap()
-        .target
-        .registration_revision;
+
+    // The oldest receipt stays pending until first poll, then stopped until release.
+    let active = registry
+        .register(worker("http://active:8000", "m", 0))
+        .unwrap();
+    let observed = registry.observe_http_drain(&active).unwrap();
+    let handoff = observed.gate().clone().try_reserve().unwrap();
     let mut events = registry.subscribe_events();
+    let live = report(&app, &active, observed.target().registration_revision()).await;
+    wait_for_worker(&mut events, &active, None).await;
+    drop(events);
+
+    // Alternate two handles at one URL. Each publication has a distinct revision
+    // and supersedes the previous gate before its deferred job can fence it.
+    let url = "http://held:8000";
+    let handles = [worker(url, "m", 0), worker(url, "m", 0)];
+    let mut handles = handles.iter().cycle().cloned();
+    let id = registry.register(handles.next().unwrap()).unwrap();
     QueueTest::hold_url_for_tests(queue, url, "UpdateWorker");
+    let mut replace = || {
+        assert!(registry.replace(&id, handles.next().unwrap()));
+        // Discard only the now-stale deferred removal to avoid a quadratic queue scan.
+        QueueTest::state(queue).kept.remove(url).unwrap();
+    };
+    let report_current = || {
+        let revision = registry
+            .observe_http_drain(&id)
+            .unwrap()
+            .target()
+            .registration_revision();
+        report(&app, &id, revision)
+    };
+
     time::pause();
-    let receipt = report(&app, &id, revision).await;
-    // These submissions share one deferred job but each consumes a receipt slot.
-    for _ in 1..4096 {
+    let first = report_current().await;
+    let tick = Duration::from_secs(1);
+    time::advance(tick).await;
+    replace();
+    let second = report_current().await;
+    time::advance(tick).await;
+    for _ in 3..CAPACITY {
+        replace();
         context
             .worker_service
             .delete_worker_with_drain(id.as_str())
             .await
             .unwrap();
     }
-    let uri = format!("/workers/{}?report_drain=true", other.as_str());
-    let result = send(&app, "DELETE", &uri, None).await;
-    assert_eq!(
-        result,
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"code":"WORKER_DRAIN_RECEIPTS_FULL", "error":"The gateway cannot retain another worker drain receipt"})
-        )
-    );
-    assert!(queue.get_status(next).is_none() && !QueueTest::kept_for(queue, next));
-    let tick = Duration::from_nanos(1);
-    time::advance(Duration::from_secs(48 * 60 * 60) - tick).await;
-    expect_state(&app, &receipt, "pending").await;
-    time::advance(tick).await;
-    expect_missing(&app, &receipt).await;
-    time::resume();
-    assert_eq!(
-        send(&app, "DELETE", &uri, None).await.0,
-        StatusCode::ACCEPTED
-    );
-    wait_for_worker(&mut events, &other, None).await;
+    expect_state(&app, &first, "not_proven").await;
+    expect_state(&app, &second, "not_proven").await;
+
+    replace();
+    let next = report_current().await;
+    expect_missing(&app, &first).await;
+    expect_state(&app, &second, "not_proven").await;
+    expect_state(&app, &live, "pending").await;
+    let owner = handoff.first_polled();
+    assert_eq!(report_current().await, next);
+    expect_state(&app, &second, "not_proven").await;
+    replace();
+    let newest = report_current().await;
+    expect_missing(&app, &second).await;
+    expect_state(&app, &newest, "pending").await;
+    expect_state(&app, &live, "stopped").await;
+    drop(owner);
+    expect_state(&app, &live, "drained").await;
 }
 
 // Keep loopback I/O on the real clock. Only jump over the workflow's settle timer.
@@ -297,6 +347,35 @@ async fn pass_settle_window() {
 }
 
 #[tokio::test]
+async fn issue_9777_patch_cannot_replace_a_fenced_worker_during_settle() {
+    let (context, app) = gateway().await;
+    let registry = &context.worker_registry;
+    let original = worker("http://settling:8000", "m", SETTLE);
+    let id = registry.register(original.clone()).unwrap();
+    let observed = registry.observe_http_drain(&id).unwrap();
+    let mut events = registry.subscribe_events();
+    let receipt = report(&app, &id, observed.target().registration_revision()).await;
+    wait_for_worker(&mut events, &id, Some(WorkerStatus::Draining)).await;
+
+    let uri = format!("/workers/{}", id.as_str());
+    let (status, error) = send(&app, "PATCH", &uri, Some(json!({"priority": 7}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "WORKER_ALREADY_EXISTS");
+    let message = error["error"].as_str().unwrap();
+    assert!(
+        message.contains(id.as_str()) && message.contains("being removed"),
+        "{error}"
+    );
+    assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &original));
+
+    pass_settle_window().await;
+    wait_for_worker(&mut events, &id, None).await;
+    assert!(registry.get(&id).is_none());
+    assert_eq!(send(&app, "GET", &uri, None).await.0, StatusCode::NOT_FOUND);
+    expect_state(&app, &receipt, "drained").await;
+}
+
+#[tokio::test]
 async fn issue_9777_queued_removal_tracks_the_original_registration_on_either_side_of_the_fence() {
     let url = "http://replaced:8000";
     for before_fence in [true, false] {
@@ -304,7 +383,12 @@ async fn issue_9777_queued_removal_tracks_the_original_registration_on_either_si
         let registry = &context.worker_registry;
         let id = registry.register(worker(url, "old", SETTLE)).unwrap();
         let observed = registry.observe_http_drain(&id).unwrap();
-        let owner = observed.gate.clone().try_reserve().unwrap().first_polled();
+        let owner = observed
+            .gate()
+            .clone()
+            .try_reserve()
+            .unwrap()
+            .first_polled();
         let queue = context.worker_job_queue.get().unwrap();
         let dispatcher = QueueTest::state(queue).concurrency_limit;
         let hold = dispatcher
@@ -312,7 +396,7 @@ async fn issue_9777_queued_removal_tracks_the_original_registration_on_either_si
             .await
             .unwrap();
         let mut events = registry.subscribe_events();
-        let receipt = report(&app, &id, observed.target.registration_revision).await;
+        let receipt = report(&app, &id, observed.target().registration_revision()).await;
         assert!(queue.get_status(url).is_some());
         expect_state(&app, &receipt, "pending").await;
         let successor = worker(url, "new", 0);
@@ -340,9 +424,9 @@ async fn issue_9777_queued_removal_tracks_the_original_registration_on_either_si
             registry
                 .observe_http_drain(&id)
                 .unwrap()
-                .target
-                .registration_revision,
-            observed.target.registration_revision
+                .target()
+                .registration_revision(),
+            observed.target().registration_revision()
         );
         expect_state(
             &app,
@@ -484,12 +568,12 @@ async fn issue_9777_worker_drain_tracks_held_headers_and_sse_after_row_removal()
     let open_a = tokio::spawn(chat(app.clone(), "worker-a"));
     timeout(LIMIT, a.entered).await.unwrap().unwrap();
     let mut events = registry.subscribe_events();
-    let receipt = report(&app, &id, observed.target.registration_revision).await;
+    let receipt = report(&app, &id, observed.target().registration_revision()).await;
     wait_for_worker(&mut events, &id, Some(WorkerStatus::Draining)).await;
     assert!(!open_a.is_finished());
     assert!(registry.get(&id).is_some());
     expect_state(&app, &receipt, "stopped").await;
-    assert!(observed.gate.try_reserve().is_none());
+    assert!(observed.gate().clone().try_reserve().is_none());
     let refused = chat(app.clone(), "worker-a").await;
     assert!(!refused.status().is_success());
     assert_eq!(a.arrivals.load(Ordering::SeqCst), 1);

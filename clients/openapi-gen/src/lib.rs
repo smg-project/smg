@@ -554,7 +554,7 @@ fn worker_drain_schema(status: bool) -> Value {
         properties["state"] = serde_json::json!({
             "type": "string",
             "enum": ["pending", "stopped", "drained", "not_proven"],
-            "description": "pending does not prove a fence and can persist after a failed job. stopped prevents new gateway handoffs but admitted work remains. drained means all gateway-owned work for this registration ended, not that the backend is idle. not_proven means replacement before fencing."
+            "description": "pending does not prove a fence and can persist after a failed job. stopped prevents new gateway handoffs but admitted work remains. drained means all gateway-owned work for this registration ended. It does not cover detached backend work or prove that the backend is idle. not_proven means replacement before fencing."
         });
         properties["reason"] = serde_json::json!({
             "type": "string", "enum": ["registration_changed"],
@@ -591,7 +591,10 @@ fn drain_middleware_responses(edge_error: &str) -> BTreeMap<String, Response> {
 
 fn worker_deletion_responses(worker_error: &str, edge_error: &str) -> BTreeMap<String, Response> {
     let accepted = inline_status_response(
-        "Removal queued or deferred, not necessarily fenced. Losing this response does not cancel an accepted job.",
+        "Removal queued or deferred, not necessarily fenced. Losing this response does not cancel an accepted job. \
+         Reporting retries for the same registration reuse its receipt without extending its lifetime of up to 48 hours from the original reservation. \
+         At capacity the gateway evicts the oldest eligible terminal receipt (drained or not_proven) at reservation time. \
+         Receipts with submissions in progress and live pending or stopped receipts are not eligible.",
         serde_json::json!({
             "type": "object", "additionalProperties": false,
             "properties": {
@@ -613,7 +616,7 @@ fn worker_deletion_responses(worker_error: &str, edge_error: &str) -> BTreeMap<S
         },
     );
     responses.insert("503".into(), inline_status_response(
-        "A top-level code of WORKER_DRAIN_RECEIPTS_FULL means all 4,096 receipt slots are occupied and this request submitted no removal. An error.code of server_shutting_down means the gateway stopped waiting for an answer; the removal may still run.",
+        "A top-level code of WORKER_DRAIN_RECEIPTS_FULL means a new receipt was required but none of the gateway's 4,096 slots could be reclaimed. This request submitted no removal. An error.code of server_shutting_down means the gateway stopped waiting for an answer; the removal may still run.",
         serde_json::json!({"oneOf": [schema_ref(worker_error), schema_ref(edge_error)]}),
     ));
     for (code, description) in [
@@ -862,10 +865,26 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         PathItem {
             post: Some(operation(
                 "cancelResponse",
-                "Cancel an in-progress response",
+                "Cancel an in-progress response. HTTP fan-out skips paused or fenced tracked regular workers. \
+                 Decode workers and exempt workers are unaffected. Drain receipts do not track detached backend work.",
                 Some(response_id_param.clone()),
                 None,
-                json_response(&resp_name, "Cancel an in-progress response"),
+                {
+                    let mut responses = json_response(
+                        &resp_name,
+                        "The first 2xx ends the search. If none succeeds, the gateway returns the last failure from an attempted branch, ignoring skipped workers.",
+                    );
+                    for (status, reason) in [
+                        ("404", "A 404 can miss the response holder if that worker was skipped. It does not prove the response is absent or cancelled."),
+                        ("503", "When all targeted branches are paused or fenced, the gateway returns a local error with error.code worker_draining without contacting a worker."),
+                    ] {
+                        responses.insert(status.into(), Response {
+                            description: format!("{reason} Local errors use JSON {error_name}. An attempted worker's failure can instead pass through with its own media type and body, including arbitrary JSON."),
+                            content: Some(BTreeMap::from([("*/*".into(), MediaType { schema: serde_json::json!({}) })])),
+                        });
+                    }
+                    responses
+                },
             )),
             ..PathItem::default()
         },
@@ -1077,14 +1096,22 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Update a worker: priority, cost, labels, API key or health checks",
                 Some(worker_id_param.clone()),
                 Some(json_body(&worker_update_name)),
-                refused_with(
-                    worker_accepted_response("Worker update accepted"),
-                    &worker_error_name,
-                ),
+                {
+                    let mut responses = refused_with(
+                        worker_accepted_response("Worker update accepted"),
+                        &worker_error_name,
+                    );
+                    responses.extend(status_response(
+                        "409",
+                        &worker_error_name,
+                        "Worker update conflict. WORKER_ALREADY_EXISTS with Retry-After means the HTTP registration is fenced for removal and cannot be updated.",
+                    ));
+                    responses
+                },
             )),
             delete: Some(operation(
                 "deleteWorker",
-                "Remove a worker. report_drain=true targets this exact registration and returns a local receipt valid for 48 hours from reservation. Omit it or pass false for ordinary removal without a receipt.",
+                "Remove a worker. report_drain=true targets this exact registration and returns a gateway-local receipt. Omit it or pass false for ordinary removal without a receipt.",
                 Some({
                     let mut params = worker_id_param;
                     params.push(typed_query_param("report_drain", ParameterSchema {
@@ -1110,7 +1137,7 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                     let mut responses = drain_middleware_responses(&error_name);
                     responses.extend(json_response("DrainStatus", "Current registration status on the issuing gateway. Cache-Control: no-store covers receipt lookup, authentication and UUID validation responses, not errors generated by outer middleware."));
                     responses.extend(status_response("400", &worker_error_name, "BAD_REQUEST: invalid gateway or receipt UUID"));
-                    responses.extend(status_response("404", &worker_error_name, "WORKER_DRAIN_NOT_FOUND: missing, expired or foreign receipt; not proof of completion"));
+                    responses.extend(status_response("404", &worker_error_name, "WORKER_DRAIN_NOT_FOUND: missing, expired, evicted or foreign receipt; not proof of completion"));
                     responses.extend(status_response("503", &error_name, "server_shutting_down: the gateway stopped waiting for the lookup"));
                     responses
                 },

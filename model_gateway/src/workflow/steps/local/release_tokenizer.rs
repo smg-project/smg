@@ -33,13 +33,19 @@ impl StepExecutor<WorkerRemovalWorkflowData> for ReleaseTokenizerStep {
         if app_context.router_config.disable_tokenizer_autoload {
             return Ok(StepResult::Skip);
         }
-        // A same-URL replacement during drain may be the worker actually removed.
-        let removed: Vec<&Arc<dyn Worker>> = context
-            .data
-            .actual_workers_to_remove
+        // Legacy removal can select one worker and remove its same-URL replacement.
+        // Exact removal may leave the selected worker untouched.
+        let selected = if context.data.config.exact_http_registration.is_some() {
+            &[][..]
+        } else {
+            context
+                .data
+                .actual_workers_to_remove
+                .as_deref()
+                .unwrap_or_default()
+        };
+        let removed: Vec<_> = selected
             .iter()
-            .filter(|_| context.data.config.exact_http_registration.is_none())
-            .flatten()
             .chain(&context.data.removed_workers)
             .collect();
         let mut released = 0usize;

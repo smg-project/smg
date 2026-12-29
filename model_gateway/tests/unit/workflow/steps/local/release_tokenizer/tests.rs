@@ -142,8 +142,13 @@ async fn issue_9777_strict_release_only_unloads_the_departed_workers_unserved_mo
         let id = app.worker_registry.get_id_by_url(url).unwrap();
         let mut data =
             create_worker_removal_workflow_data(url.into(), None, app.clone(), WorkerJobAsker::Api);
-        data.config.exact_http_registration =
-            Some(app.worker_registry.observe_http_drain(&id).unwrap().target);
+        data.config.exact_http_registration = Some(
+            app.worker_registry
+                .observe_http_drain(&id)
+                .unwrap()
+                .into_parts()
+                .0,
+        );
         data.keep_only(vec![old]);
         let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
         RemoveFromWorkerRegistryStep

@@ -40,16 +40,60 @@ struct Slot {
     worker_id: WorkerId,
     gate: Arc<HttpDispatchGate>,
     expires_at: Instant,
+    order: u64,
     committed: bool,
+    submitting: usize,
+}
+
+impl Slot {
+    fn idle(&self) -> bool {
+        self.committed && self.submitting == 0
+    }
 }
 
 #[derive(Default)]
 struct Receipts {
     slots: HashMap<Uuid, Slot>,
-    // Rollback can leave an early hint, never a late one.
+    // A registration owns exactly one gate. The slot holds its Arc for the
+    // lifetime of this index entry, so its address cannot be reused.
+    by_gate: HashMap<usize, Uuid>,
+    next_order: u64,
+    // Rollback or eviction can leave an early hint, never a late one.
     next_expiry: Option<Instant>,
     refusals: u64,
     expirations: u64,
+    evictions: u64,
+}
+
+impl Receipts {
+    fn remove(&mut self, id: Uuid) {
+        if let Some(slot) = self.slots.remove(&id) {
+            self.by_gate.remove(&Arc::as_ptr(&slot.gate).addr());
+        }
+        if self.slots.is_empty() {
+            self.next_expiry = None;
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.next_expiry.is_none_or(|deadline| deadline > now) {
+            return;
+        }
+        let before = self.slots.len();
+        let mut next = None;
+        self.slots.retain(|_, slot| {
+            if slot.expires_at <= now {
+                self.by_gate.remove(&Arc::as_ptr(&slot.gate).addr());
+                return false;
+            }
+            next = Some(slot.expires_at.min(next.unwrap_or(slot.expires_at)));
+            true
+        });
+        self.next_expiry = next;
+        self.expirations = self
+            .expirations
+            .saturating_add((before - self.slots.len()) as u64);
+    }
 }
 
 pub(crate) struct DrainReceiptStore {
@@ -70,22 +114,46 @@ impl DrainReceiptStore {
     fn live(&self) -> (MutexGuard<'_, Receipts>, Instant) {
         let mut records = self.inner.lock();
         let now = Instant::now();
-        if records.next_expiry.is_some_and(|deadline| deadline <= now) {
-            let before = records.slots.len();
-            let mut next = None;
-            records.slots.retain(|_, slot| {
-                if slot.expires_at <= now {
-                    return false;
-                }
-                next = Some(slot.expires_at.min(next.unwrap_or(slot.expires_at)));
-                true
-            });
-            records.next_expiry = next;
-            records.expirations = records
-                .expirations
-                .saturating_add((before - records.slots.len()) as u64);
-        }
+        records.expire(now);
         (records, now)
+    }
+
+    fn admission(&self, key: usize) -> Option<(MutexGuard<'_, Receipts>, Instant)> {
+        let (mut records, mut now) = self.live();
+        while records.slots.len() == RECEIPT_CAPACITY && !records.by_gate.contains_key(&key) {
+            let candidates: Vec<_> = records
+                .slots
+                .iter()
+                .filter(|(_, slot)| slot.idle())
+                .map(|(&id, slot)| (id, slot.order, Arc::clone(&slot.gate)))
+                .collect();
+            drop(records);
+
+            // Terminal states cannot revert. Never take a gate lock under the
+            // store lock, and recheck both admission and ownership on return.
+            let oldest = candidates
+                .into_iter()
+                .filter(|(_, _, gate)| {
+                    matches!(
+                        gate.state(),
+                        HttpDrainState::Drained | HttpDrainState::Superseded
+                    )
+                })
+                .min_by_key(|(_, order, _)| *order);
+            (records, now) = self.live();
+            if records.slots.len() < RECEIPT_CAPACITY || records.by_gate.contains_key(&key) {
+                break;
+            }
+            let Some((id, _, _)) = oldest else {
+                records.refusals = records.refusals.saturating_add(1);
+                return None;
+            };
+            if records.slots.get(&id).is_some_and(Slot::idle) {
+                records.remove(id);
+                records.evictions = records.evictions.saturating_add(1);
+            }
+        }
+        Some((records, now))
     }
 
     pub(super) fn reserve<'a>(
@@ -94,25 +162,33 @@ impl DrainReceiptStore {
         gate: Arc<HttpDispatchGate>,
     ) -> Option<DrainReservation<'a>> {
         let registration_revision = gate.registration_revision();
-        let (mut records, now) = self.live();
-        if records.slots.len() >= RECEIPT_CAPACITY {
-            records.refusals = records.refusals.saturating_add(1);
-            return None;
-        }
-        let expires_at = now + RECEIPT_TTL;
-        let receipt_id = loop {
-            let id = Uuid::now_v7();
-            if let Entry::Vacant(entry) = records.slots.entry(id) {
-                entry.insert(Slot {
-                    worker_id: worker_id.clone(),
-                    gate,
-                    expires_at,
-                    committed: false,
-                });
-                break id;
-            }
+        let key = Arc::as_ptr(&gate).addr();
+        let (mut records, now) = self.admission(key)?;
+        let receipt_id = if let Some(&id) = records.by_gate.get(&key) {
+            records.slots.get_mut(&id)?.submitting += 1;
+            id
+        } else {
+            let expires_at = now + RECEIPT_TTL;
+            let order = records.next_order;
+            records.next_order += 1;
+            let id = loop {
+                let id = Uuid::now_v7();
+                if let Entry::Vacant(entry) = records.slots.entry(id) {
+                    entry.insert(Slot {
+                        worker_id: worker_id.clone(),
+                        gate,
+                        expires_at,
+                        order,
+                        committed: false,
+                        submitting: 1,
+                    });
+                    break id;
+                }
+            };
+            records.by_gate.insert(key, id);
+            records.next_expiry = Some(expires_at.min(records.next_expiry.unwrap_or(expires_at)));
+            id
         };
-        records.next_expiry = Some(expires_at.min(records.next_expiry.unwrap_or(expires_at)));
         Some(DrainReservation {
             store: self,
             worker_id,
@@ -155,10 +231,10 @@ impl DrainReceiptStore {
             (slot.worker_id.clone(), Arc::clone(&slot.gate))
         };
         let (state, reason) = match gate.state() {
-            HttpDrainState::Pending => ("pending", None),
             HttpDrainState::Stopped => ("stopped", None),
             HttpDrainState::Drained => ("drained", None),
             HttpDrainState::Superseded => ("not_proven", Some("registration_changed")),
+            _ => ("pending", None),
         };
         Some(DrainStatus {
             receipt: self.receipt(worker_id, gate.registration_revision(), receipt_id),
@@ -172,6 +248,7 @@ pub(super) struct DrainReceiptMetrics {
     pub(super) occupied: usize,
     pub(super) refusals: u64,
     pub(super) expirations: u64,
+    pub(super) evictions: u64,
     pub(super) oldest_pending: Duration,
 }
 
@@ -182,6 +259,7 @@ impl DrainReceiptStore {
             occupied: records.slots.len(),
             refusals: records.refusals,
             expirations: records.expirations,
+            evictions: records.evictions,
             oldest_pending: Duration::ZERO,
         };
         let candidates: Vec<_> = records
@@ -217,8 +295,15 @@ impl DrainReceiptStore {
             "Unexpired worker drain receipt slots, including provisional reservations.",
             metrics.occupied,
         );
-        series(out, "smg_worker_drain_receipt_capacity_refusals_total", "counter",
-            "Worker drain receipt reservations refused because the store was full after expiry cleanup.", metrics.refusals);
+        series(
+            out,
+            "smg_worker_drain_receipt_capacity_refusals_total",
+            "counter",
+            "Worker drain receipt reservations refused because no slot could be reclaimed.",
+            metrics.refusals,
+        );
+        series(out, "smg_worker_drain_receipt_evictions_total", "counter",
+            "Terminal worker drain receipts evicted before expiry to make room for new registrations.", metrics.evictions);
         series(out, "smg_worker_drain_receipt_expirations_total", "counter",
             "Worker drain receipt slots reclaimed after expiry, including provisional reservations.", metrics.expirations);
         series(out, "smg_worker_drain_oldest_pending_age_seconds", "gauge",
@@ -227,7 +312,8 @@ impl DrainReceiptStore {
     }
 }
 
-/// A cancelled submission releases its receipt, not any job the queue kept.
+/// Each submission holds one claim. Only the last cancellation of an
+/// uncommitted reservation releases the slot.
 #[must_use]
 pub(super) struct DrainReservation<'a> {
     store: &'a DrainReceiptStore,
@@ -239,10 +325,6 @@ pub(super) struct DrainReservation<'a> {
 
 impl DrainReservation<'_> {
     pub(super) fn commit(mut self) -> DrainReceipt {
-        // A very late handoff cannot restart a receipt's lifetime.
-        if let Some(slot) = self.store.live().0.slots.get_mut(&self.receipt_id) {
-            slot.committed = true;
-        }
         self.committed = true;
         self.store.receipt(
             self.worker_id.clone(),
@@ -254,11 +336,13 @@ impl DrainReservation<'_> {
 
 impl Drop for DrainReservation<'_> {
     fn drop(&mut self) {
-        if !self.committed {
-            let (mut records, _) = self.store.live();
-            records.slots.remove(&self.receipt_id);
-            if records.slots.is_empty() {
-                records.next_expiry = None;
+        let (mut records, _) = self.store.live();
+        // An expired submission must never affect a later receipt for this gate.
+        if let Some(slot) = records.slots.get_mut(&self.receipt_id) {
+            slot.committed |= self.committed;
+            slot.submitting -= 1;
+            if !slot.committed && slot.submitting == 0 {
+                records.remove(self.receipt_id);
             }
         }
     }

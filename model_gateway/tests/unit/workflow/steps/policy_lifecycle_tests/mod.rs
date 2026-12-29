@@ -455,8 +455,13 @@ fn issue_9777_strict_cleanup_rechecks_publication_when_blocking_work_starts() {
             register(&app, old.clone(), "cache_aware").await;
             let id = app.worker_registry.get_id_by_url(url).unwrap();
             let mut ctx = removal_of(&app, old);
-            ctx.data.config.exact_http_registration =
-                Some(app.worker_registry.observe_http_drain(&id).unwrap().target);
+            ctx.data.config.exact_http_registration = Some(
+                app.worker_registry
+                    .observe_http_drain(&id)
+                    .unwrap()
+                    .into_parts()
+                    .0,
+            );
             RemoveFromWorkerRegistryStep
                 .execute(&mut ctx)
                 .await

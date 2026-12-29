@@ -58,6 +58,20 @@ async fn issue_9777_drain_receipt_requires_one_eligible_worker_without_cancellin
         RouterConfig::builder().igw(true).build_unchecked(),
     ] {
         let (app, id) = setup(config);
+        let service = &app.worker_service;
+        let absent = Uuid::nil().to_string();
+        assert!(matches!(
+            service.delete_worker_with_drain("bad").await,
+            Err(WorkerServiceError::InvalidId { .. })
+        ));
+        assert!(matches!(
+            service.delete_worker_with_drain(&absent).await,
+            Err(WorkerServiceError::DrainUnsupported)
+        ));
+        assert!(matches!(
+            service.delete_worker(&absent).await,
+            Err(WorkerServiceError::NotFound { .. })
+        ));
         assert!(matches!(
             app.worker_service
                 .delete_worker_with_drain(id.as_str())
@@ -135,9 +149,17 @@ async fn issue_9777_drain_receipt_full_store_refuses_before_submission_then_recl
     app.worker_job_queue.set(queue.clone()).unwrap();
     let observed = app.worker_registry.observe_http_drain(&id).unwrap();
     let store = &service.drain_receipts;
-    for _ in 0..RECEIPT_CAPACITY {
-        store.reserve(&id, observed.gate.clone()).unwrap().commit();
-    }
+    let registry = &app.worker_registry;
+    registry.batch_membership(RECEIPT_CAPACITY, || {
+        for index in 0..RECEIPT_CAPACITY {
+            let url = format!("http://pending-{index}:8000");
+            let pending = registry
+                .register(Arc::new(BasicWorkerBuilder::new(&url).build()))
+                .unwrap();
+            let (_, _, gate) = registry.observe_http_drain(&pending).unwrap().into_parts();
+            store.reserve(&pending, gate).unwrap().commit();
+        }
+    });
     let (status, body, _) = answer(
         service
             .delete_worker_with_drain(id.as_str())
@@ -150,11 +172,11 @@ async fn issue_9777_drain_receipt_full_store_refuses_before_submission_then_recl
     assert_eq!(store.metrics_snapshot().refusals, 1);
     assert!(queue.get_status(URL).is_none() && !QueueTest::kept_for(&queue, URL));
     assert!(next().is_none());
-    assert!(observed.gate.try_reserve().is_some());
+    assert!(observed.gate().clone().try_reserve().is_some());
     advance(RECEIPT_TTL).await;
     let result = service.delete_worker_with_drain(id.as_str()).await.unwrap();
     assert!(
-        matches!(next(), Some(Job::RemoveHttpRegistration { target, url }) if target == observed.target && url == URL)
+        matches!(next(), Some(Job::RemoveHttpRegistration { target, url }) if &target == observed.target() && url == URL)
     );
     let receipt = result.drain.as_ref().unwrap();
     let (instance, key) = (receipt.gateway_instance_id, receipt.receipt_id);
@@ -165,7 +187,7 @@ async fn issue_9777_drain_receipt_full_store_refuses_before_submission_then_recl
         (StatusCode::ACCEPTED, expected.clone(), None)
     );
     expected["drain"] = json!({
-        "worker_id": id, "registration_revision": observed.target.registration_revision,
+        "worker_id": id, "registration_revision": observed.target().registration_revision(),
         "gateway_instance_id": instance, "receipt_id": key,
         "status_url": format!("/worker-drains/{instance}/{key}"),
     });
@@ -204,9 +226,114 @@ async fn issue_9777_drain_receipt_cancellation_before_channel_acceptance_release
         .worker_registry
         .observe_http_drain(&id)
         .unwrap()
-        .gate
+        .gate()
+        .clone()
         .try_reserve()
         .is_some());
+}
+
+#[tokio::test]
+async fn issue_9777_drain_receipt_failed_resubmission_keeps_the_accepted_receipt() {
+    let (app, id) = setup(RouterConfig::default());
+    let (queue, mut next) = QueueTest::recording(&app);
+    app.worker_job_queue.set(queue.clone()).unwrap();
+    let service = &app.worker_service;
+    let receipt = service
+        .delete_worker_with_drain(id.as_str())
+        .await
+        .unwrap()
+        .drain
+        .unwrap();
+    let job = next().unwrap();
+    QueueTest::<AppContext>::record_job_completion(
+        job.job_type(),
+        URL,
+        Duration::ZERO,
+        &Err("failed".into()),
+        QueueTest::state(&queue).status_map,
+    );
+    drop(next);
+    assert!(matches!(
+        service.delete_worker_with_drain(id.as_str()).await,
+        Err(WorkerServiceError::QueueSubmitFailed { .. })
+    ));
+    let status = service
+        .get_worker_drain(receipt.gateway_instance_id, receipt.receipt_id)
+        .unwrap();
+    assert_eq!(status.state, "pending");
+    assert_eq!(service.drain_receipts.metrics_snapshot().occupied, 1);
+}
+
+#[tokio::test]
+async fn issue_9777_drain_receipt_deferred_acceptance_survives_first_submitter_cancellation() {
+    let (app, id, queue) = queued(true);
+    let service = &app.worker_service;
+    let permit = QueueTest::reserve_slot(&queue).await.unwrap();
+    let mut first = Box::pin(service.delete_worker_with_drain(id.as_str()));
+    assert!(futures::poll!(&mut first).is_pending());
+    let receipt = service
+        .delete_worker_with_drain(id.as_str())
+        .await
+        .unwrap()
+        .drain
+        .unwrap();
+    assert_eq!(service.drain_receipts.metrics_snapshot().occupied, 1);
+    let lookup = || {
+        service
+            .get_worker_drain(receipt.gateway_instance_id, receipt.receipt_id)
+            .unwrap()
+    };
+    assert_eq!(lookup().state, "pending");
+    let mut events = app.worker_registry.subscribe_events();
+    drop(first);
+    drop(permit);
+    timeout(Duration::from_secs(5), async {
+        while !matches!(events.recv().await.unwrap(), WorkerEvent::Removed { worker_id, .. } if worker_id == id) {}
+    }).await.unwrap();
+    assert_eq!(lookup().state, "drained");
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue_9777_patch_rejects_a_fenced_registration_but_allows_an_ordinary_pause() {
+    let (app, paused, queue) = queued(true);
+    let registry = &app.worker_registry;
+    let service = &app.worker_service;
+    let url = "http://fenced:8000";
+    let id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("served"))
+                .health_config(HealthCheckConfig {
+                    drain_settle_secs: 30,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+    // Only workers that could have served traffic enter the settle window.
+    registry
+        .transition_status(&id, WorkerStatus::Ready)
+        .unwrap();
+    let mut events = registry.subscribe_events();
+    service.delete_worker_with_drain(id.as_str()).await.unwrap();
+    QueueTest::state(&queue).concurrency_limit.add_permits(1);
+    timeout(Duration::from_secs(5), async {
+        while !matches!(events.recv().await.unwrap(), WorkerEvent::StatusChanged { worker_id, new_status: WorkerStatus::Draining, .. } if worker_id == id) {}
+    }).await.unwrap();
+    let patch = || serde_json::from_value(json!({"labels":{"tier":"a"}})).unwrap();
+    let error = service
+        .update_worker(id.as_str(), patch())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error, WorkerServiceError::RemovalInProgress { worker_id, drain_secs: 30, .. } if worker_id == id
+    ));
+    registry.transition_status(&paused, WorkerStatus::Draining);
+    let accepted = service
+        .update_worker(paused.as_str(), patch())
+        .await
+        .unwrap();
+    assert_eq!(accepted.worker_id, paused);
 }
 
 #[tokio::test]
@@ -218,24 +345,31 @@ async fn issue_9777_drain_receipt_deferred_duplicates_follow_only_the_observed_g
         let handoff = registry
             .observe_http_drain(&id)
             .unwrap()
-            .gate
+            .gate()
+            .clone()
             .try_reserve()
             .unwrap();
         QueueTest::hold_url_for_tests(&queue, URL, "UpdateWorker");
-        let mut keys = Vec::new();
-        for _ in 0..2 {
-            let receipt = service
-                .delete_worker_with_drain(id.as_str())
-                .await
+        let first = service
+            .delete_worker_with_drain(id.as_str())
+            .await
+            .unwrap()
+            .drain
+            .unwrap();
+        let retry = service
+            .delete_worker_with_drain(id.as_str())
+            .await
+            .unwrap()
+            .drain
+            .unwrap();
+        assert_eq!(first.receipt_id, retry.receipt_id);
+        let lookup = || {
+            service
+                .get_worker_drain(first.gateway_instance_id, first.receipt_id)
                 .unwrap()
-                .drain
-                .unwrap();
-            keys.push((receipt.gateway_instance_id, receipt.receipt_id));
-        }
-        assert_ne!(keys[0].1, keys[1].1);
-        let lookup = |(instance, key)| service.get_worker_drain(instance, key).unwrap();
-        assert!(keys.iter().all(|&key| lookup(key).state == "pending"));
-        assert_eq!(service.drain_receipts.metrics_snapshot().occupied, 2);
+        };
+        assert_eq!(lookup().state, "pending");
+        assert_eq!(service.drain_receipts.metrics_snapshot().occupied, 1);
         let state = QueueTest::state(&queue);
         assert_eq!(state.kept.get(URL).unwrap().removals.len(), 1);
         if replace {
@@ -258,31 +392,28 @@ async fn issue_9777_drain_receipt_deferred_duplicates_follow_only_the_observed_g
         .await;
         assert!(!QueueTest::kept_for(&queue, URL));
         if replace {
-            for key in keys {
-                let status = lookup(key);
-                assert_eq!(
-                    (status.state, status.reason),
-                    ("not_proven", Some("registration_changed"))
-                );
-            }
+            let status = lookup();
+            assert_eq!(
+                (status.state, status.reason),
+                ("not_proven", Some("registration_changed"))
+            );
             assert!(registry
                 .observe_http_drain(&id)
                 .unwrap()
-                .gate
+                .gate()
+                .clone()
                 .try_reserve()
                 .is_some());
         } else {
             assert!(registry.get(&id).is_none());
-            assert!(keys.iter().all(|&key| lookup(key).state == "pending"));
+            assert_eq!(lookup().state, "pending");
             let active = handoff.first_polled();
-            assert!(keys.iter().all(|&key| lookup(key).state == "stopped"));
+            assert_eq!(lookup().state, "stopped");
             drop(active);
-            for key in keys {
-                let status = serde_json::to_value(lookup(key)).unwrap();
-                assert_eq!(status["state"], "drained");
-                assert_eq!(status["worker_id"], id.as_str());
-                assert!(status.get("reason").is_none());
-            }
+            let status = serde_json::to_value(lookup()).unwrap();
+            assert_eq!(status["state"], "drained");
+            assert_eq!(status["worker_id"], id.as_str());
+            assert!(status.get("reason").is_none());
         }
     }
 }
@@ -314,8 +445,13 @@ async fn issue_9777_drain_receipt_response_loss_and_job_failure_do_not_undo_acce
                     advance(Duration::from_millis(1)).await;
                 }
                 assert_eq!(queue.get_status(URL).unwrap().message.as_deref(), Some("Workflow engines not initialized"));
-                assert!(app.worker_registry.observe_http_drain(&id).unwrap().gate.try_reserve().is_some());
+                assert!(app.worker_registry.observe_http_drain(&id).unwrap().gate().clone().try_reserve().is_some());
                 assert_eq!(lookup().unwrap().state, "pending");
+                assert!(app.workflow_engines.set(WorkflowEngines::new(&app.router_config)).is_ok());
+                let retry = service.delete_worker_with_drain(id.as_str()).await.unwrap().drain.unwrap();
+                assert_eq!(retry.receipt_id, receipt.receipt_id);
+                while !matches!(events.recv().await.unwrap(), WorkerEvent::Removed { worker_id, .. } if worker_id == id) {}
+                assert_eq!(lookup().unwrap().state, "drained");
             }
         }).await.unwrap();
         assert_eq!(service.drain_receipts.metrics_snapshot().occupied, 1);

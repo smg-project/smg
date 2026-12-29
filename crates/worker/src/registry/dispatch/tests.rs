@@ -204,22 +204,31 @@ fn http_dispatch_strict_fence_upgrades_a_pause_without_another_event() {
         let worker = ready_worker("http://paused:8000", "m");
         let id = registry.register(worker.clone()).unwrap();
         let observed = registry.observe_http_drain(&id).unwrap();
-        let response = busy.then(|| observed.gate.clone().try_reserve().unwrap().first_polled());
+        let response = busy.then(|| {
+            observed
+                .gate()
+                .clone()
+                .try_reserve()
+                .unwrap()
+                .first_polled()
+        });
         worker.raise_revision_to(100);
         registry.register_or_replace(worker.clone());
         registry
             .transition_status(&id, WorkerStatus::Draining)
             .unwrap();
         let mut events = registry.subscribe_events();
-        let (_, prior) = registry.fence_http_registration(&observed.target).unwrap();
+        let (_, prior) = registry.fence_http_registration(observed.target()).unwrap();
         assert_eq!(prior, WorkerStatus::Draining);
         assert_eq!(registry.transition_status(&id, WorkerStatus::Ready), None);
         assert!(events.try_recv().is_err());
         registry.register_or_replace_clearing_drain(worker.clone());
-        assert!(observed.gate.clone().try_reserve().is_none());
-        registry.remove_http_registration(&observed.target).unwrap();
+        assert!(observed.gate().clone().try_reserve().is_none());
+        registry
+            .remove_http_registration(observed.target())
+            .unwrap();
         assert_eq!(
-            observed.gate.state(),
+            observed.gate().state(),
             if busy {
                 HttpDrainState::Stopped
             } else {
@@ -227,14 +236,42 @@ fn http_dispatch_strict_fence_upgrades_a_pause_without_another_event() {
             }
         );
         drop(response);
-        assert_eq!(observed.gate.state(), HttpDrainState::Drained);
+        assert_eq!(observed.gate().state(), HttpDrainState::Drained);
         let new_id = registry.register(worker).unwrap();
-        assert!(registry.fence_http_registration(&observed.target).is_none());
         assert!(registry
-            .remove_http_registration(&observed.target)
+            .fence_http_registration(observed.target())
+            .is_none());
+        assert!(registry
+            .remove_http_registration(observed.target())
             .is_none());
         assert_eq!(gate(&registry, &new_id).state(), HttpDrainState::Pending);
     }
+}
+
+#[cfg(feature = "workflow")]
+#[test]
+fn http_dispatch_metadata_rebuild_cannot_inherit_a_strict_fence_even_before_handoff() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let url = "http://carried:8000";
+    let worker = ready_worker(url, "m");
+    let id = registry.register(worker.clone()).unwrap();
+    let observed = registry.observe_http_drain(&id).unwrap();
+    let held = observed.gate().clone().try_reserve().unwrap();
+    let revision = worker.revision();
+    assert!(!registry.http_registration_fenced(&id));
+    // The update found this revision before the drain took the mutation lock.
+    registry.fence_http_registration(observed.target()).unwrap();
+    assert_eq!(observed.gate().state(), HttpDrainState::Pending);
+    assert!(registry.http_registration_fenced(&id));
+    assert!(!registry.replace_claiming_local(&id, ready_worker(url, "m"), revision));
+    assert!(Arc::ptr_eq(
+        &registry
+            .remove_http_registration(observed.target())
+            .unwrap(),
+        &worker
+    ));
+    drop(held);
+    assert_eq!(observed.gate().state(), HttpDrainState::Drained);
 }
 
 #[test]

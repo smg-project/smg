@@ -160,11 +160,11 @@ fn a_saved_removal_reads_back_with_its_asker() {
 fn http_dispatch_saved_removal_requires_the_complete_registration_identity() {
     type Removal = WorkerRemovalWorkflowData<RegistryHost>;
     let mut data: Removal = serde_json::from_str(SAVED_REMOVAL).unwrap();
-    let target = crate::http_dispatch::HttpDrainTarget {
-        worker_id: crate::registry::WorkerId::from_string("w-1".to_string()),
-        registration_revision: 42,
-        registry_instance_id: uuid::Uuid::now_v7(),
-    };
+    let registry = crate::registry::WorkerRegistry::<crate::registry::RoutingSnapshot>::new();
+    let id = registry
+        .register(crate::test_support::ready_worker(&data.config.url, "m"))
+        .unwrap();
+    let target = registry.observe_http_drain(&id).unwrap().into_parts().0;
     data.config.exact_http_registration = Some(target.clone());
     let mut saved = serde_json::to_value(data).unwrap();
     let restored: Removal = serde_json::from_value(saved.clone()).unwrap();

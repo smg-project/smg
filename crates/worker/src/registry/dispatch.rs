@@ -53,6 +53,10 @@ impl Dispatch {
         }
     }
 
+    pub(super) fn http_fenced(&self) -> bool {
+        matches!(self, Self::Http(gate) if gate.is_fenced())
+    }
+
     pub(super) fn fence(&self) {
         if let Self::Http(gate) = self {
             gate.fence();

@@ -2880,17 +2880,25 @@ async fn issue_9777_kept_removals_merge_only_identical_strict_jobs_in_place() {
     let (app, _, registry, _, id) = a_delete_setting(url);
     let (queue, _next) = QueueTest::recording(&app);
     QueueTest::hold_url_for_tests(&queue, url, "AddWorker");
-    let a = registry.observe_http_drain(&id).unwrap().target;
-    let mut b = a.clone();
-    b.registration_revision += 1;
+    let a = registry.observe_http_drain(&id).unwrap().into_parts().0;
+    let changed = |field: &str, value: serde_json::Value| -> HttpDrainTarget {
+        let mut saved = serde_json::to_value(&a).unwrap();
+        saved[field] = value;
+        serde_json::from_value(saved).unwrap()
+    };
+    let b = changed(
+        "registration_revision",
+        (a.registration_revision() + 1).into(),
+    );
     let strict = |url: &str, target: &HttpDrainTarget| Job::RemoveHttpRegistration {
         url: url.into(),
         target: target.clone(),
     };
-    let mut other_id = a.clone();
-    other_id.worker_id = WorkerId::new();
-    let mut other_registry = a.clone();
-    other_registry.registry_instance_id = WorkerRegistry::new().http_dispatch_instance_id();
+    let other_id = changed("worker_id", serde_json::json!(WorkerId::new()));
+    let other_registry = changed(
+        "registry_instance_id",
+        serde_json::json!(uuid::Uuid::now_v7()),
+    );
     for other in [
         strict("http://other:8000", &a),
         strict(url, &other_id),
@@ -2933,18 +2941,18 @@ async fn issue_9777_strict_job_ignores_same_url_rejoin_and_detaches_with_live_wo
         url: url.into(),
         target,
     };
-    execute_job(&job(old.target), &app, &DashSet::new(), None)
+    execute_job(&job(old.into_parts().0), &app, &DashSet::new(), None)
         .await
         .unwrap();
-    let observed = registry.observe_http_drain(&current).unwrap();
-    let active = observed.gate.clone().try_reserve().unwrap().first_polled();
-    execute_job(&job(observed.target), &app, &DashSet::new(), None)
+    let (target, _, gate) = registry.observe_http_drain(&current).unwrap().into_parts();
+    let active = gate.clone().try_reserve().unwrap().first_polled();
+    execute_job(&job(target), &app, &DashSet::new(), None)
         .await
         .unwrap();
     assert!(registry.get_by_url(url).is_none());
-    assert_eq!(observed.gate.state(), HttpDrainState::Stopped);
+    assert_eq!(gate.state(), HttpDrainState::Stopped);
     drop(active);
-    assert_eq!(observed.gate.state(), HttpDrainState::Drained);
+    assert_eq!(gate.state(), HttpDrainState::Drained);
 }
 
 #[tokio::test]
