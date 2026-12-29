@@ -53,7 +53,7 @@ async fn a_first_connect_that_fails_leaves_its_worker_in() {
         assert_eq!(refusal.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let code = &refusal.headers()[error::HEADER_X_SMG_ERROR_CODE];
         assert_eq!(code, "get_backend_client_failed", "{runtime}");
-        assert!(!state.in_transport_cooldown(), "{runtime}");
+        assert_eq!(state.stall_reason(), None, "{runtime}");
         assert!(worker.is_available(), "{runtime}");
     }
 }

@@ -59,8 +59,8 @@ use crate::{
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
-        routing_state_series, EngineActivity, AVAILABLE_CODE, BREAKER_OPEN_BIT, COOLDOWN_BIT,
-        OVERLOADED_CODE, ROUTING_STATE_SERIES, SERIES_MASK, STALE_BIT,
+        routing_state_series, EngineActivity, AVAILABLE_CODE, BREAKER_OPEN_BIT,
+        ROUTING_STATE_SERIES, SERIES_MASK, STALE_BIT,
     },
     worker::{
         EngineDial, ProviderType, TransportState, TransportStateHook, WorkerInfo,
@@ -1402,46 +1402,6 @@ impl BasicWorker {
         self.breaker_state(rt) != CircuitState::Open
     }
 
-    /// The clock ahead of a read whose answer is not the published one. A cooldown that ends later
-    /// than this ran during the read and vetoes it, also one that began and ended meanwhile.
-    #[cold]
-    fn read_began(&self, rt: &Arc<WorkerRuntime>) -> u64 {
-        let (now, code) = (liveness::now_ms(), rt.published_state());
-        let passed = code & COOLDOWN_BIT != 0 && !rt.cooled_since(now);
-        if (code & STALE_BIT != 0 || passed) && !self.superseded.load(Ordering::Acquire) {
-            self.publish_state_under(rt, false, None);
-        }
-        now
-    }
-
-    #[inline(always)]
-    fn eligible_now(rt: &WorkerRuntime) -> bool {
-        rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && rt.stall_reason().is_none()
-    }
-
-    #[inline(always)]
-    fn live_routing_state(&self, rt: &Arc<WorkerRuntime>) -> RoutingState {
-        let can_execute = self.breaker_allows(rt); // First: no fact is then held across the call.
-        let facts: &WorkerRuntime = rt;
-        RoutingState {
-            healthy: facts.status() == WorkerStatus::Ready,
-            can_execute,
-            stalled: facts.stall_reason().is_some(),
-            overloaded: facts.is_overloaded(),
-            load: facts.load(),
-            processed: facts.processed_requests(),
-        }
-    }
-
-    /// Returns `true` when this starts a cooldown, `false` when it extends one.
-    pub(crate) fn start_transport_cooldown(&self, rt: &Arc<WorkerRuntime>) -> bool {
-        let in_flight = rt.begin_routing_mutation();
-        let started = rt.extend_transport_cooldown();
-        self.publish_state_under(rt, false, Some(in_flight));
-        self.signal_liveness();
-        started
-    }
-
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
     /// every fact that moved.
     fn publish_state_under(
@@ -1467,15 +1427,11 @@ impl BasicWorker {
         if forget_previous {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
-        let cooling = rt.in_transport_cooldown();
-        let doubt = cooling.then_some(StallReason::Unreachable);
-        let (status, stall) = (rt.status(), rt.stall_reason().or(doubt));
+        let (status, stall) = (rt.status(), rt.stall_reason());
         let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
         let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
-        let code = series
-            | (u8::from(circuit_open) * BREAKER_OPEN_BIT)
-            | (u8::from(cooling) * COOLDOWN_BIT);
+        let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
         let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
         let (prev, notify) =
             rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
@@ -2217,22 +2173,18 @@ impl Worker for BasicWorker {
         if code == AVAILABLE_CODE {
             return true;
         }
-        if code & (STALE_BIT | COOLDOWN_BIT) == 0 && !Self::eligible_now(&rt) {
-            return false;
+        if code & STALE_BIT != 0 {
+            self.publish_state_under(&rt, false, None);
         }
-        let began = self.read_began(&rt);
-        Self::eligible_now(&rt) && self.breaker_allows(&rt) && !rt.cooled_since(began)
+        rt.status() == WorkerStatus::Ready
+            && !rt.is_overloaded()
+            && rt.stall_reason().is_none()
+            && self.breaker_allows(&rt)
     }
 
     fn is_healthy_and_eligible(&self) -> bool {
         let rt = self.runtime.load();
-        let code = rt.published_state();
-        let eligible = Self::eligible_now(&rt);
-        if code == AVAILABLE_CODE || (code & (STALE_BIT | COOLDOWN_BIT) == 0 && !eligible) {
-            return eligible;
-        }
-        let began = self.read_began(&rt);
-        Self::eligible_now(&rt) && !rt.cooled_since(began)
+        rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && rt.stall_reason().is_none()
     }
 
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
@@ -2264,17 +2216,17 @@ impl Worker for BasicWorker {
                 stalled: false,
             };
         }
-        if code == OVERLOADED_CODE {
-            let state = self.live_routing_state(&rt);
-            // Still overloaded: no better than what was published as the read began.
-            if state.overloaded {
-                return state;
-            }
+        if code & STALE_BIT != 0 {
+            self.publish_state_under(&rt, false, None);
         }
-        let began = self.read_began(&rt);
-        let mut state = self.live_routing_state(&rt);
-        state.stalled |= rt.cooled_since(began);
-        state
+        RoutingState {
+            healthy: rt.status() == WorkerStatus::Ready,
+            can_execute: self.breaker_allows(&rt),
+            load: rt.load(),
+            processed: rt.processed_requests(),
+            overloaded: rt.is_overloaded(),
+            stalled: rt.stall_reason().is_some(),
+        }
     }
 
     fn published_available(&self) -> bool {

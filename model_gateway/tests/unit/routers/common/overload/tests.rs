@@ -1158,8 +1158,8 @@ fn concurrent_registration_during_breaker_replacement_does_not_suppress_overload
     assert_eq!(take_selection_overloaded_scan_steps(), 0);
 }
 
-#[test]
-fn a_transport_cooldown_reads_as_a_liveness_doubt() {
+#[tokio::test]
+async fn a_transport_cooldown_reads_as_a_liveness_doubt() {
     use smg_worker::health::liveness::on_request_transport_failure;
 
     let steered = |pool: &[Arc<dyn Worker>], read| match evaluate_veto_miss(

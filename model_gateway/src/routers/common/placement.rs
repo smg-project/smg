@@ -1483,7 +1483,7 @@ fn select_pass(
             return Err(Miss::Declined);
         }
         // Recover by the read the policy judged by: the allowlisted policies and a lifted veto
-        // read `routing_state()`, the rest read live facts and cooldowns, so a lagging publish cannot hand
+        // read `routing_state()`, the rest read live facts, so a lagging publish cannot hand
         // recovery a worker the policy just rejected.
         let read = if !policy_filters_unavailable_workers(policy.as_ref()) && !info.overload_lifted
         {

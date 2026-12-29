@@ -2545,8 +2545,8 @@ fn classic_pd_matches_grand_central_selection_counts_under_decode_and_prefill_ov
     }
 }
 
-#[test]
-fn a_sole_worker_in_a_transport_cooldown_still_takes_requests() {
+#[tokio::test]
+async fn a_sole_worker_in_a_transport_cooldown_still_takes_requests() {
     use smg_worker::health::liveness::on_request_transport_failure;
 
     let document = PolicySpec::preset("round_robin").expect("a stock preset");

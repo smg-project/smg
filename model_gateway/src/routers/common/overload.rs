@@ -165,15 +165,13 @@ fn live_routing_state(worker: &dyn Worker) -> RoutingState {
             stalled: false,
         };
     }
-    let state = worker.runtime_state();
-    let cooling = state.is_some_and(|state| state.in_transport_cooldown());
     RoutingState {
         healthy: true,
         can_execute: true,
         load: worker.load(),
         processed: 0,
         overloaded: worker.is_overloaded(),
-        stalled: worker.stall_reason().is_some() || cooling,
+        stalled: worker.stall_reason().is_some(),
     }
 }
 

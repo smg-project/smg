@@ -218,6 +218,7 @@ async fn a_connection_lost_under_a_stream_takes_its_regular_worker_out_once_as_i
             }
             assert_eq!(worker.is_available(), !out, "{case}");
             tokio::time::advance(Duration::from_millis(2_500)).await;
+            tokio::task::yield_now().await;
             assert_eq!(stream.next().await.is_some(), ahead, "{case}");
             assert!(worker.is_available(), "{case}: held, then read again");
         }
