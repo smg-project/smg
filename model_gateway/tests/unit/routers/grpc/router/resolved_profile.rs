@@ -199,16 +199,18 @@ async fn a_worker_named_apart_from_its_checkpoint_keeps_the_vendors_fields() {
 async fn the_parser_judges_a_live_alias_as_the_route_does() {
     let user = json!([{"role": "user", "content": "hi"}]);
     let orphan = json!([{"role": "tool", "tool_call_id": "one", "content": "ok"}]);
-    for (model, alias, name, value, code) in [
+    for (model, path, alias, name, value, code) in [
         (
             "judged/Kimi-K3",
+            "Kimi-K3",
             "judged/kimi-k2-prod",
             "temperature",
             json!(0.3),
             Some("temperature_not_allowed"),
         ),
         (
-            "judged/Kimi-K2",
+            "judged/foo",
+            "Kimi-K2",
             "judged/kimi-k3",
             "temperature",
             json!(0.3),
@@ -216,13 +218,15 @@ async fn the_parser_judges_a_live_alias_as_the_route_does() {
         ),
         (
             "judged/glm-5.3",
+            "GLM-5.3",
             "judged/fast",
             "thinking",
             json!({"type": "disabled"}),
             Some("thinking_disabled_not_supported"),
         ),
         (
-            "judged/deepseek-v4-pro",
+            "judged/bar",
+            "deepseek-v4-pro",
             "judged/glm-5.3-prod",
             "messages",
             orphan,
@@ -235,18 +239,18 @@ async fn the_parser_judges_a_live_alias_as_the_route_does() {
         let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
         let mut body = json!({"model": alias, "messages": user});
         body[name] = value;
+        let told = ServedModel {
+            checkpoints: [ProviderProfile::checkpoint_release(Some(path), None)].into(),
+            aliases: [alias.to_owned()].into(),
+        };
+        ProviderProfile::set_served_model(model, &told);
+
         let chat: ChatCompletionRequest =
             serde_json::from_value(body.clone()).expect("a chat request");
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let routed = router
             .route_chat(None, &tenant, Arc::new(chat), alias)
             .await;
-
-        let told = ServedModel {
-            checkpoints: [ProviderProfile::checkpoint_release(Some(model), None)].into(),
-            aliases: [alias.to_owned()].into(),
-        };
-        ProviderProfile::set_served_model(model, &told);
         let request = http::Request::builder()
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))

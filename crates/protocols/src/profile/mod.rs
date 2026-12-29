@@ -176,16 +176,17 @@ fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&
     }
 }
 
-/// What a configured model alias or a serving worker records for a name. An alias
-/// is resolved into the request's model id before the response side reads it, so
-/// the served name has to select the profile its vendor-named alias does, or a
+/// What the configured model aliases record for a name. An alias is resolved
+/// into the request's model id before the response side reads it, so the
+/// served name has to select the profile its vendor-named alias does, or a
 /// request that entered under the vendor name loses the profile half-way; and
 /// a profile's reading of a version from the model name (Kimi K3, the Z.ai
 /// GLM-5.3 and GLM-5.4 series) goes through the same record ([`served_under`]), so a
 /// request under an opaque alias of a versioned model is read as that model.
 enum Registered {
-    /// An alias: the served model id it resolves to, that model's profile for a
-    /// one-step lookup and whether to use the alias itself for version checks.
+    /// A configured alias: the served model id it resolves to, that model's
+    /// profile for a one-step lookup and whether to use the alias itself for
+    /// version checks. Between two K3-family names the target sets the version.
     Alias {
         served: Arc<str>,
         profile: ProviderProfile,
@@ -194,11 +195,13 @@ enum Registered {
         contract: Option<ProviderProfile>,
         contract_names: Vec<Arc<str>>,
     },
-    /// A served model whose own name does not tell its contract: the profile of the
-    /// vendor-named aliases it is served under or of the checkpoints its workers
-    /// loaded, and those names. A version read from the name holds only when they
-    /// all agree, so the order they were recorded in does not matter, and one
-    /// checkpoint under the names of two versions is read as neither.
+    /// A served model whose own name selects no vendor contract and which
+    /// takes one from the vendor-named aliases it is served under: the
+    /// profile, and every alias of that vendor. A version read from the name
+    /// consults them all and holds only when they agree, so the reading does
+    /// not depend on the order the aliases were configured in, and an
+    /// ambiguous configuration (one checkpoint under the names of two
+    /// versions) leaves the opaque name the reading it had before any alias.
     Contract {
         profile: ProviderProfile,
         vendor_names: Vec<Arc<str>>,
@@ -222,29 +225,18 @@ impl Registered {
     }
 }
 
-/// The recorded names. What the workers tell of a name comes first: it is where a request for the
-/// name goes now, whatever the configuration means it to reach.
-#[derive(Default)]
-struct Names {
-    /// From [`ProviderProfile::register_model_aliases`], once at startup.
-    configured: HashMap<String, Registered>,
-    /// From [`ProviderProfile::set_served_model`], as workers come and go.
-    served: HashMap<String, Registered>,
-}
-
-impl Names {
-    fn get(&self, name: &str) -> Option<&Registered> {
-        self.served.get(name).or_else(|| self.configured.get(name))
-    }
-}
-
-/// Backed directly by [`OnceLock`]: `REGISTRY.get()` is a single `Acquire` load
-/// returning `None` until the first name is recorded, so empty-registry lookups
-/// skip the `RwLock` with zero extra atomic checks on non-empty registries.
-static REGISTRY: OnceLock<RwLock<Names>> = OnceLock::new();
+/// The registered names, recorded once at startup from the configured model
+/// aliases ([`ProviderProfile::register_model_aliases`]). Backed directly by
+/// [`OnceLock`]: `REGISTRY.get()` is a single `Acquire` load returning `None`
+/// until the first non-empty registration, so empty-registry lookups skip the
+/// `RwLock` with zero extra atomic checks on non-empty registries.
+static REGISTRY: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
 
 #[inline]
-fn for_model_in(entries: &OnceLock<RwLock<Names>>, model: &str) -> ProviderProfile {
+fn for_model_in(
+    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+    model: &str,
+) -> ProviderProfile {
     match entries.get() {
         None => ProviderProfile::from_model_segments(model),
         Some(lock) => for_model_registered(model, lock),
@@ -252,7 +244,10 @@ fn for_model_in(entries: &OnceLock<RwLock<Names>>, model: &str) -> ProviderProfi
 }
 
 #[inline(never)]
-fn for_model_registered(model: &str, lock: &RwLock<Names>) -> ProviderProfile {
+fn for_model_registered(
+    model: &str,
+    lock: &RwLock<HashMap<String, Registered>>,
+) -> ProviderProfile {
     let registered = lock
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -263,15 +258,21 @@ fn for_model_registered(model: &str, lock: &RwLock<Names>) -> ProviderProfile {
     registered.unwrap_or_else(|| ProviderProfile::from_model_segments(model))
 }
 
-/// Whether `model` is served under a name that satisfies `names`. An alias naming its
+/// Whether `model` is served under a name that satisfies `names`. A live alias is read as the
+/// route reads it, and a model as what its workers loaded. A configured alias naming its
 /// vendor keeps its own name unless both names are in the K3 family. Otherwise use
 /// the target's name, or its vendor aliases for an opaque name where they agree.
-fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
-    served_under_in(&REGISTRY, model, names)
+fn served_under(model: &str, names: impl Fn(&str) -> bool + Copy) -> bool {
+    if let Some(served) = served::behind(model) {
+        let profile = ProviderProfile::for_resolved_model(model, Some(&served));
+        return profile.is_resolved_series(model, Some(&served), names);
+    }
+    served::loaded(model, |_, releases| releases.iter().all(|name| names(name)))
+        .unwrap_or_else(|| served_under_in(&REGISTRY, model, names))
 }
 
 fn with_contract_names<R>(
-    entries: &OnceLock<RwLock<Names>>,
+    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
     model: &str,
     single: impl FnOnce(&str) -> R,
     all_vendor: impl FnOnce(&[Arc<str>]) -> R,
@@ -296,6 +297,9 @@ fn with_contract_names<R>(
 /// Evaluate `N` name predicates against the names that carry `model`'s contract under one
 /// registry read lock.
 fn served_under_each<const N: usize>(model: &str, predicates: [fn(&str) -> bool; N]) -> [bool; N] {
+    if served::behind(model).is_some() || served::loaded(model, |_, _| ()).is_some() {
+        return predicates.map(|names| served_under(model, names));
+    }
     with_contract_names(
         &REGISTRY,
         model,
@@ -305,7 +309,7 @@ fn served_under_each<const N: usize>(model: &str, predicates: [fn(&str) -> bool;
 }
 
 fn served_under_in(
-    entries: &OnceLock<RwLock<Names>>,
+    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
     model: &str,
     names: impl Fn(&str) -> bool,
 ) -> bool {
@@ -319,9 +323,21 @@ fn served_under_in(
 
 /// The live model's own registered names, never its outbound alias. They can decide a
 /// version only when all identify the same family; mixed names keep the request's reading.
-fn served_series(model: &str, family: fn(&str) -> bool, matches: fn(&str) -> bool) -> Option<bool> {
+/// The releases its workers loaded are no claims but facts: a rule needs all of them.
+fn served_series(
+    model: &str,
+    family: fn(&str) -> bool,
+    matches: impl Fn(&str) -> bool,
+) -> Option<bool> {
     if family(model) {
         return Some(matches(model));
+    }
+    let loaded = served::loaded(model, |_, releases| {
+        let known = releases.iter().all(|release| served::versioned(release));
+        known.then(|| releases.iter().all(|release| matches(release)))
+    });
+    if let Some(Some(holds)) = loaded {
+        return Some(holds);
     }
     let registry = REGISTRY.get()?.read().unwrap_or_else(|e| e.into_inner());
     let names = registry.get(model)?.served_contract_names();
@@ -411,10 +427,10 @@ impl ProviderProfile {
 
     /// Select the profile for a model id.
     ///
-    /// A registered alias or served model id takes the profile recorded for it
-    /// ([`Self::register_model_aliases`], [`Self::set_served_model`]): an alias
-    /// resolves to its served model's profile, so the profile is the same before
-    /// and after the alias is resolved into the served name. Otherwise the name
+    /// A name takes the profile recorded for it by the workers that serve it
+    /// ([`Self::set_served_model`]) or at startup ([`Self::register_model_aliases`]): an
+    /// alias resolves to its served model's profile, so the profile is the same before and
+    /// after the alias is resolved into the served name. Otherwise the name
     /// decides, the way the tool and reasoning parser factories match: any
     /// `/`-separated segment that starts with a vendor marker selects the
     /// profile, so `kimi-k3`, `/models/Kimi-K3`, `moonshotai/kimi-k2` and
@@ -431,13 +447,16 @@ impl ProviderProfile {
     pub fn for_model(model: &str) -> Self {
         #[cfg(all(test, feature = "axum"))]
         count_for_model_call();
-        for_model_in(&REGISTRY, model)
+        if let Some(served) = served::behind(model) {
+            return Self::for_resolved_model(model, Some(&served));
+        }
+        served::loaded(model, |vendor, _| vendor).unwrap_or_else(|| for_model_in(&REGISTRY, model))
     }
 
     /// With no alias, keep the requested profile. For a live alias, use the served model's
     /// contract without following an outbound mapping on that name. A literal vendor alias
-    /// can supply the contract only when the served model has none of its own and ingress
-    /// recognized that same vendor.
+    /// can supply the contract only when the served model has none of its own and no
+    /// configured alias gives the name to another vendor.
     pub fn for_resolved_model(requested: &str, canonical: Option<&str>) -> Self {
         let Some(served) = canonical else {
             return Self::for_model(requested);
@@ -447,7 +466,7 @@ impl ProviderProfile {
             return own;
         }
         let literal = Self::from_model_segments(requested);
-        if literal.is_vendor_contract() && Self::for_model(requested) == literal {
+        if literal.is_vendor_contract() && for_model_in(&REGISTRY, requested) == literal {
             literal
         } else {
             own
@@ -565,7 +584,7 @@ impl ProviderProfile {
         self,
         requested: &str,
         canonical: Option<&str>,
-        matches: fn(&str) -> bool,
+        matches: impl Fn(&str) -> bool + Copy,
     ) -> bool {
         // Only a live target can impose K3 rules on a K2 name or GLM-5.3 rules on a GLM-5.2
         // name. A K3.1 alias cannot give K3 a fourth effort level, nor can an alias grant Flash.
@@ -579,6 +598,7 @@ impl ProviderProfile {
             }
             Self::Kimi => kimi::is_k3_name,
             Self::Zai => zai::is_versioned_glm_name,
+            Self::Minimax => minimax::is_versioned_name,
             _ => return false,
         };
         let Some(served) = canonical else {
@@ -595,14 +615,11 @@ impl ProviderProfile {
     }
 
     fn for_served_model(model: &str) -> Self {
-        let Some(lock) = REGISTRY.get() else {
-            return Self::from_model_segments(model);
-        };
-        let contract = lock
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(model)
-            .and_then(Registered::served_contract);
+        let loaded = served::loaded(model, |vendor, _| vendor);
+        let contract = loaded.or_else(|| {
+            let registry = REGISTRY.get()?.read().unwrap_or_else(|e| e.into_inner());
+            registry.get(model)?.served_contract()
+        });
         contract.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
@@ -727,7 +744,7 @@ impl ProviderProfile {
     }
 
     fn register_aliases_in<'a>(
-        entries: &OnceLock<RwLock<Names>>,
+        entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
         aliases: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) {
         let aliases: Vec<(&str, &str)> = aliases.into_iter().collect();
@@ -735,23 +752,23 @@ impl ProviderProfile {
             return;
         }
         if let Some(lock) = entries.get() {
-            let mut names = lock.write().unwrap_or_else(|e| e.into_inner());
-            Self::insert_aliases(&mut names.configured, &aliases);
+            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
+            Self::insert_aliases(&mut map, &aliases);
             return;
         }
         // Populate the first batch inside `get_or_init` so readers never see an
         // empty `RwLock`; if another thread won the race, apply `first` under write.
         let mut first = Some(aliases);
         let lock = entries.get_or_init(|| {
-            let mut names = Names::default();
+            let mut map = HashMap::new();
             if let Some(batch) = first.take() {
-                Self::insert_aliases(&mut names.configured, &batch);
+                Self::insert_aliases(&mut map, &batch);
             }
-            RwLock::new(names)
+            RwLock::new(map)
         });
         if let Some(batch) = first {
-            let mut names = lock.write().unwrap_or_else(|e| e.into_inner());
-            Self::insert_aliases(&mut names.configured, &batch);
+            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
+            Self::insert_aliases(&mut map, &batch);
         }
     }
 
@@ -3395,7 +3412,7 @@ mod tests {
 
     #[test]
     fn empty_alias_registry_skips_rwlock_until_an_alias_is_registered() {
-        let local: OnceLock<RwLock<Names>> = OnceLock::new();
+        let local: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
         assert!(local.get().is_none());
 
         assert_eq!(for_model_in(&local, "m"), ProviderProfile::Generic);
