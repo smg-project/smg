@@ -9,6 +9,7 @@ use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
     common::{Tool, ToolChoice},
     profile::ProviderProfile,
+    worker::ConstrainedDecoding,
 };
 use smg_worker::identity::basic::Worker;
 use tracing::{debug, error};
@@ -346,7 +347,9 @@ pub(crate) fn decide(
     let replay = ctx.state.replay_turn.take();
     let processed_text = replay.as_deref().unwrap_or(processed_text);
     let mut decoding = utils::WorkerDecoding::of(ctx.state.workers.as_ref());
-    decoding.strict_tools = decoding.strict_tools && asks.may_call_a_strict_tool(declared);
+    decoding.strict_tools = decoding.strict_tools
+        && decoding.policy == ConstrainedDecoding::Requested
+        && asks.may_call_a_strict_tool(declared);
     let decided = symphony::worker_constraint(
         decoding,
         prepared,
@@ -421,10 +424,8 @@ pub(crate) fn decide(
 mod tests {
     use llm_tokenizer::TokenizerRegistry;
     use openai_protocol::{
-        chat::ChatCompletionRequest,
-        messages::CreateMessageRequest,
-        model_card::ModelCard,
-        worker::{ConstrainedDecoding, GrammarStart as WorkerGrammarStart},
+        chat::ChatCompletionRequest, messages::CreateMessageRequest, model_card::ModelCard,
+        worker::GrammarStart as WorkerGrammarStart,
     };
     use serde_json::json;
     use smg_worker::identity::basic::WorkerType;
@@ -476,16 +477,13 @@ mod tests {
                 },
             }})
         };
-        let worker = |vocabulary: Option<&str>| {
+        let on = |labels: &[(&str, &str)], asked: serde_json::Value| {
             let mut worker = BasicWorkerBuilder::new("grpc://engine:50051")
                 .worker_type(WorkerType::Regular)
                 .label("constrained_decoding_start", "after_reasoning");
-            if let Some(vocabulary) = vocabulary {
-                worker = worker.label("structural_tag_vocabulary", vocabulary);
+            for (label, value) in labels {
+                worker = worker.label(*label, *value);
             }
-            worker.build()
-        };
-        let constrained = |vocabulary: Option<&str>, asked: serde_json::Value| {
             let mut body = json!({"model": "deepseek-ai/DeepSeek-V4.1-Flash", "messages": []});
             body.as_object_mut()
                 .expect("an object")
@@ -499,7 +497,7 @@ mod tests {
                 components(),
             );
             ctx.state.workers = Some(WorkerSelection::Single {
-                worker: Arc::new(worker(vocabulary)).into(),
+                worker: Arc::new(worker.build()).into(),
             });
             let tools = chat.tools.clone().unwrap_or_default();
             let decided = decide(
@@ -519,14 +517,17 @@ mod tests {
             )
             .map_err(|response| response.status())
             .expect("nothing refused");
-            assert!(decided
+            let for_strict_tools = decided
                 .table_tag
-                .is_none_or(|tag| tag.only_where_compiled()));
-            assert!(
-                ctx.state.constraint_decided_on.is_none(),
-                "a retry may take any worker"
-            );
-            decided.tool_constraints
+                .is_none_or(|tag| tag.only_where_compiled());
+            let any_retry = ctx.state.constraint_decided_on.is_none();
+            (decided.tool_constraints, for_strict_tools, any_retry)
+        };
+        let constrained = |vocabulary: Option<&str>, asked| {
+            let label = vocabulary.map(|value| ("structural_tag_vocabulary", value));
+            let (constraint, for_strict_tools, any_retry) = on(label.as_slice(), asked);
+            assert!(for_strict_tools && any_retry, "a retry may take any worker");
+            constraint
         };
         let tools = json!([tool("a", true), tool("b", false)]);
         let (kind, tag) = constrained(Some("xgrammar-0.2.7"), json!({"tools": tools}))
@@ -539,6 +540,15 @@ mod tests {
             tag.matches(r#""required":["zip"]"#).count(),
             1,
             "`b` is not held: {tag}"
+        );
+        let always = [
+            (ConstrainedDecoding::LABEL, "always"),
+            ("structural_tag_vocabulary", "xgrammar-0.2.7"),
+        ];
+        let (held, for_strict_tools, any_retry) = on(&always, json!({"tools": tools}));
+        assert!(
+            held.is_some() && !for_strict_tools && !any_retry,
+            "that policy's own grammar"
         );
         let lfm = |tools| {
             let asked = json!({"model": "LiquidAI/LFM2.5-1.2B-Instruct", "tools": tools});

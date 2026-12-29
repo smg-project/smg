@@ -114,18 +114,16 @@ fn a_strict_tool_takes_a_grammar_under_auto_where_every_engine_sent_it_compiles_
         }
         Arc::new(engine.build())
     };
-    assert!(taken(&worker(&[compiles])));
-    for labels in [
-        &[][..],
-        &[("structural_tag_vocabulary", "older")],
-        &[always, compiles],
-    ] {
+    for labels in [&[compiles][..], &[always, compiles]] {
+        assert!(taken(&worker(labels)), "a retry keeps it: {labels:?}");
+    }
+    for labels in [&[][..], &[("structural_tag_vocabulary", "older")]] {
         assert!(!taken(&worker(labels)), "{labels:?}");
     }
     for (prefill, decode, both) in [
         (&[compiles][..], &[compiles][..], true),
         (&[always, compiles], &[compiles], true),
-        (&[compiles], &[always, compiles], false),
+        (&[compiles], &[always, compiles], true),
         (&[], &[compiles], false),
         (&[compiles], &[], false),
     ] {

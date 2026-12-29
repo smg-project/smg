@@ -482,6 +482,11 @@ fn a_retry_leaves_a_strict_tools_tag_out_where_the_engine_does_not_say_it_compil
     let start = ("constrained_decoding_start", "after_reasoning");
     let compiles = worker(&[start, ("structural_tag_vocabulary", "xgrammar-0.2.7")]);
     let silent = worker(&[start]);
+    let always = worker(&[
+        start,
+        ("structural_tag_vocabulary", "xgrammar-0.2.7"),
+        ("constrained_decoding", "always"),
+    ]);
     for (backend, request) in requests_with_tag(BARE_TABLE_TAG) {
         let stamp = AttemptStamp {
             id: IdStamp::Exact,
@@ -495,7 +500,11 @@ fn a_retry_leaves_a_strict_tools_tag_out_where_the_engine_does_not_say_it_compil
             ),
         };
         let mut plan = ExecutionPlan::generate(ExecutionPlanKind::Single, request);
-        for (retried_on, tag) in [(&silent, None), (&compiles, Some(BARE_TABLE_TAG))] {
+        for (retried_on, tag) in [
+            (&silent, None),
+            (&compiles, Some(BARE_TABLE_TAG)),
+            (&always, Some(BARE_TABLE_TAG)),
+        ] {
             restamp_plan_for_attempt(&mut plan, &stamp, retried_on).unwrap();
             let ExecutionPlan::Single(ProtoRequest::Generate(request)) = &plan else {
                 panic!("expected a single generate plan");

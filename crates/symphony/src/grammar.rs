@@ -541,9 +541,9 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
 }
 
 /// Whether xgrammar compiles `schema`, as far as its keywords tell. It may still refuse a malformed
-/// pattern, or bounds that contradict each other or their type.
+/// pattern, or bounds that contradict each other.
 pub fn compiles(schema: &Value) -> bool {
-    values::schema_compiles(schema, schema)
+    values::schema_compiles(schema, schema, &mut Vec::new())
 }
 
 /// What a structural tag is asked for: how many calls the request lets the model make, and where

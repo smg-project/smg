@@ -519,8 +519,8 @@ pub struct WorkerDecoding {
     pub policy: ConstrainedDecoding,
     pub start: GrammarStart,
     pub vocabulary: TagVocabulary,
-    /// A strict tool's calls take a grammar under `auto` too: the policy is `requested` and the
-    /// engine says it compiles one; under PD the prefill engine, which is sent it too, as well.
+    /// The engine says it compiles the grammar a strict tool's calls take under `auto`; under PD
+    /// the prefill engine, which is sent it too, as well.
     pub strict_tools: bool,
 }
 
@@ -552,7 +552,7 @@ impl WorkerDecoding {
             policy: labels.policy,
             start: labels.start,
             vocabulary: labels.vocabulary,
-            strict_tools: labels.policy == ConstrainedDecoding::Requested && labels.compiles_tags,
+            strict_tools: labels.compiles_tags,
         }
     }
 
