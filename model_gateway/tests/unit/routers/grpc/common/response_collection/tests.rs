@@ -998,3 +998,19 @@ fn the_merge_reads_every_shape_as_the_copying_merge() {
         "two prefill shapes give, each to the five decode shapes that take"
     );
 }
+
+#[tokio::test]
+async fn a_collected_streams_failure_is_logged_without_the_engines_text() {
+    use crate::observability::logging::test_support::every_line;
+
+    let logs = every_line();
+    let failed = tonic::Status::internal("bad value: my private prompt");
+
+    let mut stream = FailingStream(Some(failed));
+
+    let answer = collect_stream_responses(&mut stream, "Worker", None, None).await;
+
+    assert!(answer.is_err());
+    assert!(logs.contain("Worker stream error"));
+    logs.assert_only_debug_quotes("my private prompt");
+}

@@ -565,6 +565,26 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("llama-3.3-70b-instruct", GenerationPrompt::Plain),
     ("functiongemma-270m-it", GenerationPrompt::Plain),
     ("beam-1.0-501b-a23b", GenerationPrompt::ModelDecides),
+    ("ergo", GenerationPrompt::OpensTheThought),
+];
+
+const TABLES_WITHOUT_A_SLUG: &[(Table, &str)] = &[
+    (
+        Table::Steptml,
+        "bellwether has render fixtures for step3 and no parse sets",
+    ),
+    (
+        Table::GptOss,
+        "no group in the registry and no parse sets in bellwether",
+    ),
+    (
+        Table::Kimi,
+        "no group in the registry and no parse sets in bellwether",
+    ),
+    (
+        Table::Sarashina,
+        "no group in the registry and no parse sets in bellwether",
+    ),
 ];
 
 trait Recorded: Copy {
@@ -591,6 +611,7 @@ impl Recorded for Table {
             Self::Command => ("<|START_THINKING|>", "<|END_THINKING|>"),
             Self::MistralV13 => ("[THINK]", "[/THINK]"),
             Self::Beam => ("<|channel|>analysis<|message|>", "<|end|>"),
+            Self::Ergo => ("<ctrl1>", "<ctrl2>"),
             _ => ("<think>", "</think>"),
         }
     }
@@ -598,7 +619,7 @@ impl Recorded for Table {
     fn respells_arguments(self) -> bool {
         matches!(
             self,
-            Self::Inkling | Self::Inkling2 | Self::Gemma4 | Self::FunctionGemma
+            Self::Inkling | Self::Inkling2 | Self::Gemma4 | Self::FunctionGemma | Self::Ergo
         )
     }
 
@@ -779,6 +800,43 @@ fn every_recorded_model_is_in_the_registry() {
         let model = model_of(slug);
         assert!(for_model(&model).is_some(), "{slug}: not in the registry");
     }
+}
+
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "prints the reached-table count as test diagnostic output"
+)]
+fn every_table_has_a_slug_or_the_reason_it_has_none() {
+    let mut reached = [false; Table::ALL.len()];
+    for (slug, _) in MODELS {
+        if SKIPPED.iter().any(|(skipped, _)| skipped == slug) {
+            continue;
+        }
+        let table =
+            table_for(&model_of(slug)).unwrap_or_else(|| panic!("{slug}: not in the registry"));
+        reached[table as usize] = true;
+    }
+    let mut problems = Vec::new();
+    for table in Table::ALL {
+        let is_reached = reached[table as usize];
+        let is_listed = TABLES_WITHOUT_A_SLUG.iter().any(|(t, _)| *t == table);
+        if !is_reached && !is_listed {
+            problems.push(format!(
+                "{}: reached by no unskipped slug in MODELS and not listed in \
+                 TABLES_WITHOUT_A_SLUG",
+                table.name()
+            ));
+        } else if is_reached && is_listed {
+            problems.push(format!(
+                "{}: listed in TABLES_WITHOUT_A_SLUG but reached by MODELS; remove it",
+                table.name()
+            ));
+        }
+    }
+    let count = reached.iter().filter(|&&hit| hit).count();
+    println!("{count} of {} tables reached by a slug", Table::ALL.len());
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
 
 const MEASURED_OPENERS: &[(&str, &str)] = &[

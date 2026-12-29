@@ -6,7 +6,7 @@ use smg_grand_central::document::{AppliedSpec, PolicySpec};
 
 use super::{
     hold::limited_spec,
-    tests::{engine_on, http_registry, pd_registry, MODEL},
+    tests::{engine_on, engine_registry, http_registry, pd_registry, MODEL},
     *,
 };
 use crate::{
@@ -20,7 +20,7 @@ const URLS: [&str; 2] = ["http://w:1", "http://w:2"];
 
 fn drawing(limits: Option<serde_json::Value>) -> (WorkerRegistry, PolicyRegistry) {
     let registry = pd_registry(&URLS.map(|url| (url, WorkerType::Regular, None)));
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let document: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
