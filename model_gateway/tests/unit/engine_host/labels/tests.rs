@@ -1,4 +1,4 @@
-use std::{sync::Arc, thread};
+use std::{cell::RefCell, sync::Arc, thread};
 
 use smg_grand_central::document::PolicySpec;
 
@@ -10,6 +10,23 @@ use crate::{
 };
 
 const MODEL: &str = "llama";
+
+thread_local! {
+    static BEFORE_APPLY: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// Runs `step` on this thread right ahead of each apply of a label's spec.
+pub(crate) fn watch_before_apply(step: impl Fn() + 'static) {
+    BEFORE_APPLY.set(Some(Box::new(step)));
+}
+
+pub(super) fn run_before_apply() {
+    BEFORE_APPLY.with_borrow(|step| {
+        if let Some(step) = step {
+            step();
+        }
+    });
+}
 
 fn started(config: &RouterConfig) -> Arc<PolicyRegistry> {
     started_over(config).0
