@@ -44,7 +44,22 @@ use crate::{
 const DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 const DEFAULT_WEIGHT_VERSION: &str = "default";
 
-type Cut = Option<(u32, u16, Arc<AtomicU64>)>;
+#[derive(Clone, Copy)]
+enum CutEnd {
+    Status(u16),
+    EngineError,
+}
+
+impl CutEnd {
+    fn status(self) -> u16 {
+        match self {
+            Self::Status(status) => status,
+            Self::EngineError => 500,
+        }
+    }
+}
+
+type Cut = Option<(u32, CutEnd, Arc<AtomicU64>)>;
 
 struct AppState {
     cfg: Arc<Config>,
@@ -637,17 +652,18 @@ async fn submit_realistic(
             return Err(injected_error(fault.status));
         }
     }
-    // An HTTP worker has no engine-failure frame on its wire: an armed
-    // `finish=error` cuts with a 500 here.
+    // Streamed OpenAI routes report `finish=error` in band as vLLM's error frame;
+    // the other HTTP paths still answer or cut with 500.
     let cut = injected.and_then(|fault| {
-        let status = if fault.finish_error {
-            500
+        let end = if fault.finish_error {
+            CutEnd::EngineError
         } else {
-            fault.status
+            CutEnd::Status(fault.status)
         };
         fault
             .after_tokens
-            .map(|after| (after, status, engine.cut_counter()))
+            .or_else(|| fault.finish_error.then_some(0))
+            .map(|after| (after, end, engine.cut_counter()))
     });
     let prompt_tokens = u32::try_from(prompt_ids.len()).unwrap_or(u32::MAX);
     let max_new = extract_max_tokens(parsed).unwrap_or(request.state.cfg.output_tokens);
@@ -801,6 +817,7 @@ async fn completion_response(
                 endpoint,
                 include_usage,
                 cut,
+                Some(engine.clone()),
             ))
             .into_response()
         } else {
@@ -1091,8 +1108,8 @@ async fn messages_realistic_body(
     while let Some(ev) = rx.recv().await {
         match ev {
             engine::GenEvent::Token { .. } => {
-                if let Some(status) = cut_after(&cut, served) {
-                    return injected_error(status);
+                if let Some(end) = cut_after(&cut, served) {
+                    return injected_error(end.status());
                 }
                 served += 1;
             }
@@ -1167,8 +1184,8 @@ fn messages_realistic_frames(
                     served,
                 } => match rx.recv().await {
                     Some(engine::GenEvent::Token { .. }) => {
-                        if let Some(status) = cut_after(&cut, served) {
-                            let cut = io::Error::other(format!("injected {status}"));
+                        if let Some(end) = cut_after(&cut, served) {
+                            let cut = io::Error::other(format!("injected {}", end.status()));
                             return Some((Err(cut), (St::Ended, model)));
                         }
                         (
@@ -1769,8 +1786,8 @@ async fn realistic_completion(
     while let Some(ev) = rx.recv().await {
         match ev {
             engine::GenEvent::Token { .. } => {
-                if let Some(status) = cut_after(&cut, served) {
-                    return injected_error(status);
+                if let Some(end) = cut_after(&cut, served) {
+                    return injected_error(end.status());
                 }
                 served += 1;
             }
@@ -1818,6 +1835,17 @@ async fn realistic_completion(
     Json(body).into_response()
 }
 
+fn stream_error_frame() -> Value {
+    json!({
+        "error": {
+            "message": "Internal server error",
+            "type": "InternalServerError",
+            "param": Value::Null,
+            "code": 500,
+        }
+    })
+}
+
 fn realistic_frames(
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     request_id: String,
@@ -1825,6 +1853,7 @@ fn realistic_frames(
     endpoint: Endpoint,
     include_usage: bool,
     cut: Cut,
+    abort_engine: Option<Engine>,
 ) -> impl Stream<Item = Result<Event, io::Error>> {
     enum St {
         Active {
@@ -1844,8 +1873,9 @@ fn realistic_frames(
             request_id,
             model,
             token_frame,
+            abort_engine,
         ),
-        move |(st, request_id, model, token_frame)| async move {
+        move |(st, request_id, model, token_frame, abort_engine)| async move {
             let (item, next) = match st {
                 St::Active {
                     mut rx,
@@ -1853,9 +1883,25 @@ fn realistic_frames(
                     cut,
                 } => match rx.recv().await {
                     Some(engine::GenEvent::Token { .. }) => {
-                        if let Some(status) = cut_after(&cut, served) {
-                            let err = io::Error::other(format!("injected {status}"));
-                            return Some((Err(err), (St::Ended, request_id, model, token_frame)));
+                        if let Some(end) = cut_after(&cut, served) {
+                            match end {
+                                CutEnd::Status(status) => {
+                                    let err = io::Error::other(format!("injected {status}"));
+                                    return Some((
+                                        Err(err),
+                                        (St::Ended, request_id, model, token_frame, abort_engine),
+                                    ));
+                                }
+                                CutEnd::EngineError => {
+                                    if let Some(engine) = &abort_engine {
+                                        engine.abort(request_id.clone());
+                                    }
+                                    return Some((
+                                        Ok(Event::default().data(stream_error_frame().to_string())),
+                                        (St::Closing, request_id, model, token_frame, abort_engine),
+                                    ));
+                                }
+                            }
                         }
                         (
                             Event::default().data(token_frame.as_str()),
@@ -1886,7 +1932,7 @@ fn realistic_frames(
                     None => {
                         return Some((
                             Err(engine_closed_error()),
-                            (St::Ended, request_id, model, token_frame),
+                            (St::Ended, request_id, model, token_frame, abort_engine),
                         ));
                     }
                 },
@@ -1894,7 +1940,10 @@ fn realistic_frames(
                 St::Closing => (Event::default().data("[DONE]"), St::Ended),
                 St::Ended => return None,
             };
-            Some((Ok(item), (next, request_id, model, token_frame)))
+            Some((
+                Ok(item),
+                (next, request_id, model, token_frame, abort_engine),
+            ))
         },
     )
 }
@@ -1928,11 +1977,11 @@ fn generate_frame(
     json!({"text": text, "output_ids": ids, "meta_info": meta})
 }
 
-fn cut_after(cut: &Cut, seen: u32) -> Option<u16> {
-    let (after, status, cut_total) = cut.as_ref()?;
+fn cut_after(cut: &Cut, seen: u32) -> Option<CutEnd> {
+    let (after, end, cut_total) = cut.as_ref()?;
     (seen >= *after).then(|| {
         cut_total.fetch_add(1, Ordering::Relaxed);
-        *status
+        *end
     })
 }
 
@@ -1947,8 +1996,8 @@ async fn realistic_generate_completion(
     while let Some(ev) = rx.recv().await {
         match ev {
             Token { token_id, .. } => {
-                if let Some(s) = cut_after(&cut, u32::try_from(ids.len()).unwrap_or(u32::MAX)) {
-                    return injected_error(s);
+                if let Some(end) = cut_after(&cut, u32::try_from(ids.len()).unwrap_or(u32::MAX)) {
+                    return injected_error(end.status());
                 }
                 ids.push(token_id);
             }
@@ -1997,8 +2046,8 @@ fn realistic_generate_frames(
                     cached_tokens: h,
                     ..
                 }) => {
-                    if let Some(status) = cut_after(&cut, served) {
-                        let err = io::Error::other(format!("injected {status}"));
+                    if let Some(end) = cut_after(&cut, served) {
+                        let err = io::Error::other(format!("injected {}", end.status()));
                         return Some((Err(err), (Stage::Ended, id, cut)));
                     }
                     text.push('x');
@@ -2542,7 +2591,8 @@ mod tests {
             "m".to_string(),
             Endpoint::Chat,
             false,
-            Some((1, 502, Arc::clone(&cuts))),
+            Some((1, CutEnd::Status(502), Arc::clone(&cuts))),
+            None,
         )
         .collect()
         .await;
@@ -2554,6 +2604,328 @@ mod tests {
             "{:?}",
             frames[1]
         );
+    }
+
+    #[tokio::test]
+    async fn finish_error_reports_vllm_error_frame_in_band_on_streamed_openai_routes() {
+        let state = realistic_state("http:finish-error-in-band", 5);
+        let engine = state.engine.as_ref().expect("realistic engine").clone();
+        let expected_error = json!({
+            "error": {
+                "message": "Internal server error",
+                "type": "InternalServerError",
+                "param": Value::Null,
+                "code": 500,
+            }
+        });
+        let mut expected_cuts = 0u64;
+        for (label, route, content_ptr, endpoint_body) in [
+            (
+                "chat",
+                Route::Chat,
+                "/choices/0/delta/content",
+                json!({
+                    "model": "mock-model",
+                    "messages": [{"role": "user", "content": "hello world"}],
+                    "max_tokens": 5,
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                }),
+            ),
+            (
+                "completions",
+                Route::Completions,
+                "/choices/0/text",
+                json!({
+                    "model": "mock-model",
+                    "prompt": "hello world",
+                    "max_tokens": 5,
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                }),
+            ),
+        ] {
+            for (after_tokens, k) in [(None, 0usize), (Some(0), 0usize), (Some(2), 2usize)] {
+                let records_before = engine::records_since(0, usize::MAX)
+                    .iter()
+                    .filter(|r| r.worker == "http:finish-error-in-band")
+                    .count();
+                engine.fault_fail(Some(engine::RequestFault {
+                    status: 0,
+                    stall: Duration::ZERO,
+                    after_tokens,
+                    finish_error: true,
+                    scope: engine::FaultScope::Requests(1),
+                }));
+                let response = handle(
+                    route,
+                    Arc::clone(&state),
+                    Bytes::from(endpoint_body.to_string()),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(
+                    response
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.starts_with("text/event-stream")),
+                    "stream response must be text/event-stream"
+                );
+                let body = text_of(response).await;
+                let chunks = sse_chunks(&body);
+                assert_eq!(
+                    chunks.len(),
+                    k + 1,
+                    "route={label} after_tokens={after_tokens:?}: expected {k} token frames and 1 error frame: {body}"
+                );
+                for (idx, chunk) in chunks[..k].iter().enumerate() {
+                    assert!(chunk.get("error").is_none(), "frame {idx}: {chunk}");
+                    assert!(chunk.get("usage").is_none(), "frame {idx}: {chunk}");
+                    assert_eq!(
+                        chunk.pointer("/choices/0/finish_reason"),
+                        Some(&Value::Null),
+                        "frame {idx}: {chunk}"
+                    );
+                    assert_eq!(
+                        chunk.pointer(content_ptr),
+                        Some(&json!("x")),
+                        "frame {idx}: {chunk}"
+                    );
+                }
+                assert_eq!(
+                    chunks[k], expected_error,
+                    "route={label} after_tokens={after_tokens:?}: error frame must match vLLM ErrorResponse"
+                );
+                assert!(
+                    chunks.iter().all(|c| c.get("usage").is_none()),
+                    "no usage chunk may follow the error frame: {chunks:?}"
+                );
+
+                expected_cuts += 1;
+                engine.restart_publisher().await;
+                let status = engine.fault_status();
+                assert_eq!(status.cut_total, expected_cuts);
+                assert_eq!(status.failed_total, 0);
+                assert_eq!(engine.in_flight(), 0);
+                assert_eq!(state.concurrency.in_flight(), 0);
+                assert_eq!(state.ops.status()["aborts"]["count"], 0);
+                let records_after = engine::records_since(0, usize::MAX)
+                    .iter()
+                    .filter(|r| r.worker == "http:finish-error-in-band")
+                    .count();
+                assert_eq!(records_after, records_before + 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_error_frees_a_long_running_engine_request_at_once() {
+        let name = "http:finish-error-releases";
+        let cfg = Arc::new(Config {
+            realistic: true,
+            output_tokens: 4096,
+            engine: engine::EngineParams {
+                block_size: 16,
+                prefix_cache: true,
+                timing: engine::TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: 500.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..engine::EngineParams::default()
+            },
+            ..Config::default()
+        });
+        let mut state = AppState::new(Arc::clone(&cfg), name, None);
+        let engine = Engine::spawn_named(cfg.engine_for(name), name.to_string(), false);
+        state.engine = Some(engine.clone());
+        let state = Arc::new(state);
+        engine.fault_fail(Some(engine::RequestFault {
+            status: 0,
+            stall: Duration::ZERO,
+            after_tokens: Some(0),
+            finish_error: true,
+            scope: engine::FaultScope::Requests(1),
+        }));
+        let body = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "hello world"}],
+            "max_tokens": 4096,
+            "stream": true,
+        });
+        let response = handle(
+            Route::Chat,
+            Arc::clone(&state),
+            Bytes::from(body.to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let chunks = sse_chunks(&text_of(response).await);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0]["error"]["type"], "InternalServerError");
+        assert_eq!(chunks[0]["error"]["code"], 500);
+        engine.restart_publisher().await;
+        assert_eq!(engine.in_flight(), 0);
+        assert_eq!(engine.fault_status().cut_total, 1);
+        assert_eq!(state.ops.status()["aborts"]["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn status_after_tokens_without_finish_error_still_cuts_the_http_stream() {
+        let state = realistic_state("http:status-cut-still-cuts", 5);
+        let engine = state.engine.as_ref().expect("realistic engine").clone();
+        let mut expected_cuts = 0u64;
+        for (label, route, body) in [
+            (
+                "chat",
+                Route::Chat,
+                json!({
+                    "model": "mock-model",
+                    "messages": [{"role": "user", "content": "hello world"}],
+                    "max_tokens": 5,
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                }),
+            ),
+            (
+                "completions",
+                Route::Completions,
+                json!({
+                    "model": "mock-model",
+                    "prompt": "hello world",
+                    "max_tokens": 5,
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                }),
+            ),
+        ] {
+            engine.fault_fail(Some(engine::RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: Some(2),
+                finish_error: false,
+                scope: engine::FaultScope::Requests(1),
+            }));
+            let response = handle(route, Arc::clone(&state), Bytes::from(body.to_string())).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut stream = response.into_body().into_data_stream();
+            let mut raw = Vec::new();
+            let mut cut_err = None;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(chunk) => raw.extend_from_slice(&chunk),
+                    Err(err) => {
+                        cut_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            assert!(
+                cut_err.is_some(),
+                "route={label}: status+after_tokens must still cut the body"
+            );
+            let text = String::from_utf8(raw).expect("utf-8");
+            let frames: Vec<&str> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect();
+            assert_eq!(
+                frames.len(),
+                2,
+                "route={label}: two token frames before cut: {text}"
+            );
+            assert!(
+                !text.contains("[DONE]") && !text.contains("\"error\""),
+                "route={label}: transport cut must emit neither error frame nor [DONE]: {text}"
+            );
+            expected_cuts += 1;
+            engine.restart_publisher().await;
+            assert_eq!(engine.fault_status().cut_total, expected_cuts);
+            assert_eq!(engine.fault_status().failed_total, 0);
+            assert_eq!(engine.in_flight(), 0);
+            assert_eq!(state.ops.status()["aborts"]["count"], 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_error_keeps_http_500_on_non_streamed_http_routes() {
+        let state = realistic_state("http:finish-error-non-stream", 5);
+        let engine = state.engine.as_ref().expect("realistic engine").clone();
+        let mut expected_cuts = 0u64;
+        for (label, route, body) in [
+            (
+                "chat",
+                Some(Route::Chat),
+                json!({
+                    "model": "mock-model",
+                    "messages": [{"role": "user", "content": "hello world"}],
+                    "max_tokens": 5,
+                    "stream": false,
+                }),
+            ),
+            (
+                "completions",
+                Some(Route::Completions),
+                json!({
+                    "model": "mock-model",
+                    "prompt": "hello world",
+                    "max_tokens": 5,
+                    "stream": false,
+                }),
+            ),
+            (
+                "generate",
+                Some(Route::Generate),
+                json!({
+                    "text": "hello world",
+                    "sampling_params": {"max_new_tokens": 5},
+                    "stream": false,
+                }),
+            ),
+            (
+                "messages",
+                None,
+                json!({
+                    "model": "mock-model",
+                    "messages": [{"role": "user", "content": "hello world"}],
+                    "max_tokens": 5,
+                    "stream": false,
+                }),
+            ),
+        ] {
+            engine.fault_fail(Some(engine::RequestFault {
+                status: 0,
+                stall: Duration::ZERO,
+                after_tokens: Some(0),
+                finish_error: true,
+                scope: engine::FaultScope::Requests(1),
+            }));
+            let bytes = Bytes::from(body.to_string());
+            let response = match route {
+                Some(route) => handle(route, Arc::clone(&state), bytes).await,
+                None => handle_messages(Arc::clone(&state), bytes).await,
+            };
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "route={label}: non-streamed finish=error must stay HTTP 500"
+            );
+            let answer = json_of(response).await;
+            assert_eq!(answer["error"]["type"], "fault", "route={label}: {answer}");
+            assert_eq!(
+                answer["error"]["message"], "injected",
+                "route={label}: {answer}"
+            );
+            expected_cuts += 1;
+            engine.restart_publisher().await;
+            let status = engine.fault_status();
+            assert_eq!(status.cut_total, expected_cuts, "route={label}");
+            assert_eq!(status.failed_total, 0, "route={label}");
+            assert_eq!(engine.in_flight(), 0, "route={label}");
+            assert_eq!(state.concurrency.in_flight(), 0, "route={label}");
+            assert_eq!(state.ops.status()["aborts"]["count"], 0, "route={label}");
+        }
     }
 
     #[tokio::test]
@@ -2569,7 +2941,8 @@ mod tests {
             "m".to_string(),
             Endpoint::Chat,
             false,
-            Some((5, 502, Arc::clone(&cuts))),
+            Some((5, CutEnd::Status(502), Arc::clone(&cuts))),
+            None,
         )
         .collect()
         .await;
@@ -2591,6 +2964,7 @@ mod tests {
             "m".to_string(),
             Endpoint::Chat,
             true,
+            None,
             None,
         )
         .collect()
@@ -2657,7 +3031,7 @@ mod tests {
             "m".to_string(),
             3,
             Endpoint::Chat,
-            Some((1, 502, Arc::clone(&cuts))),
+            Some((1, CutEnd::Status(502), Arc::clone(&cuts))),
         )
         .await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
@@ -2667,7 +3041,7 @@ mod tests {
     #[tokio::test]
     async fn a_cut_messages_answer_stops_after_the_given_tokens() {
         let cuts = Arc::new(AtomicU64::new(0));
-        let cut = |n| Some((n, 502, Arc::clone(&cuts)));
+        let cut = |n| Some((n, CutEnd::Status(502), Arc::clone(&cuts)));
         let resp =
             messages_realistic_body(gen_events(&[1, 2, 3], Some("length")), "m", 4, cut(1)).await;
         assert_eq!(
@@ -3196,7 +3570,7 @@ mod tests {
             assert_generate_frame(&done, "r", want, (4, 2, 0), Some(2));
         }
         let cuts = Arc::new(AtomicU64::new(0));
-        let cut = Some((1, 502, Arc::clone(&cuts)));
+        let cut = Some((1, CutEnd::Status(502), Arc::clone(&cuts)));
         assert_eq!(
             run(&[1, 2], Some("length"), cut).await.status(),
             StatusCode::BAD_GATEWAY
@@ -3251,7 +3625,7 @@ mod tests {
             assert_generate_frame(&chunks[2], "r", want, (4, 2, 0), Some(0));
         }
         let cuts = Arc::new(AtomicU64::new(0));
-        let cut = Some((1, 502, Arc::clone(&cuts)));
+        let cut = Some((1, CutEnd::Status(502), Arc::clone(&cuts)));
         let fs: Vec<_> = run(&[1, 2], Some("length"), cut).collect().await;
         assert!(fs.len() == 2 && fs[0].is_ok());
         assert!(matches!(&fs[1], Err(e) if e.to_string() == "injected 502"));
@@ -4840,6 +5214,7 @@ mod tests {
                         "m".into(),
                         endpoint,
                         false,
+                        None,
                         None,
                     ))
                     .into_response(),
