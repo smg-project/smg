@@ -326,12 +326,36 @@ async def test_same_request_duplicate_image_misses_run_vit_once_and_fan_out(monk
         seen_res = []
         out_res = await _run(enc_g, [2, 3], [ka, ka], _feat(seen_res, {1: rb}))
         assert seen_res == [[1]] and out_res.rows() == ra + rb and not c_g._pinned_keys
-        # Native cache_hit pin rejects wrong-sized entry with cache_miss (evicted key).
-        pin_out = []
-        pinned, evicted = epd_encoder._pin_cached_embeddings(
-            enc_g, [ka.hex()], pin_keys=pin_out, expected_token_counts=[3]
-        )
-        assert pinned is None and ka.hex() in evicted and not pin_out and not c_g._pinned_keys
+        # Unpinned mismatch drops the stale 2-row entry on first probe so recompute replaces it.
+        get_calls = []
+        orig_get = c_g.get
+
+        def _count_get(k, **kw):
+            get_calls.append(k)
+            return orig_get(k, **kw)
+
+        monkeypatch.setattr(c_g, "get", _count_get)
+        seen_rep = []
+        out_rep = await _run(enc_g, [3], [ka], _feat(seen_rep, {0: rb}))
+        assert seen_rep == [[0]] and out_rep.rows() == rb and get_calls == [ka]
+        assert ka.hex() in c_g.drain_evictions()
+        _wait_until(lambda: c_g.contains(ka) and c_g.get(ka).shape == (3, 4))
+        monkeypatch.setattr(c_g, "get", orig_get)
+        # Oversized entry (3 rows cached, item needs 2) is also dropped and recomputed.
+        seen_big = []
+        out_big = await _run(enc_g, [2], [ka], _feat(seen_big, {0: ra}))
+        assert seen_big == [[0]] and out_big.rows() == ra and not c_g._pinned_keys
+        # Shapeless entries are rejected by both PerItemEmbeddingCache.get and custom caches.
+        ks = _key(4)
+        shapeless = NS(shape=None, numel=lambda: 4, element_size=lambda: 2)
+        c_g.put(ks, shapeless)
+        assert c_g.get(ks, expected_rows=1) is None and not c_g.contains(ks)
+        assert ks.hex() in c_g.drain_evictions()
+        unpinned = []
+        custom = NS(get=lambda _k, pin=False: shapeless, unpin_keys=unpinned.extend)
+        assert epd_encoder._get_validated_cache_entry(
+            custom, ks, can_pin=True, expected_rows=1
+        ) is None and unpinned == [ks]
         # In-flight 2-row kc satisfies slot 0 after D2H only; slot 1 rejects mismatch and runs ViT.
         kc = _key(3)
         rel_c = _block_d2h(c_g, rels, enc_g, kc, ra)
@@ -648,3 +672,152 @@ async def test_tp2_lockstep_dedup_inflight_d2h_and_rank0_wait_error(monkeypatch)
         _install_torch(monkeypatch, broadcast=ch.fn(1))
         with pytest.raises(ValueError, match="rank 0 item cache preparation failed"):
             await _run(e1, [1])
+
+
+@pytest.mark.asyncio
+async def test_native_encoder_execute_row_mismatch_and_shape_fault_return_safe_receipts(
+    monkeypatch,
+):
+    """NativeEncoder.execute rejects mismatched token_counts and returns released error on faults."""
+    dispatched, unlinked = [], []
+
+    async def _exec(_enc, _sub, native, **_kw):
+        dispatched.append(native)
+
+    async def _rel_none(_enc, _rid, *, after_abandon=None):
+        return None
+
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.disaggregation.encoder.runtime", NS(execute_encode_pipeline=_exec)
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.managers.req_types", NS(Modality=NS(from_str=lambda s: s))
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.server",
+        NS(meta_registry=NS(publish=lambda *_a, **_kw: asyncio.sleep(0))),
+    )
+    monkeypatch.setattr(epd_encoder, "_release_rank0_request", _rel_none)
+    monkeypatch.setattr(epd_encoder, "_unlink_shm_best_effort", unlinked.append)
+
+    class _FaultShape(_Tensor):
+        fail = False
+
+        def __init__(self, rows, err):
+            self._err = err
+            super().__init__(rows, dev="cpu")
+
+        @property
+        def shape(self):
+            if self.fail:
+                raise self._err
+            return self._shape
+
+        @shape.setter
+        def shape(self, val):
+            self._shape = val
+
+    k_ok, k1, k2, k_rt, k_oom = _key(49), _key(50), _key(51), _key(52), _key(53)
+    with _open_cache() as (cache, _):
+        cache.put(k_ok, _Tensor([[0.5] * 4], dev="cpu"))
+        cache.put(k1, _Tensor([[1.0] * 4], dev="cpu"))
+        cache.put(k2, _Tensor([[2.0] * 4] * 3, dev="cpu"))
+        t_rt = _FaultShape([[3.0] * 4], RuntimeError("corrupt shape"))
+        t_oom = _FaultShape([[4.0] * 4], MemoryError("shape oom"))
+        cache.put(k_rt, t_rt)
+        cache.put(k_oom, t_oom)
+        t_rt.fail = t_oom.fail = True
+
+        enc = _enc(cache, res=lambda _n: object())
+        enc.transfer_backend = "zmq"
+        enc._embedding_dims = {"image": 4}
+        enc._element_size = 2
+        owner = epd_encoder.NativeEncoder(
+            {"max_receivers": 2}, NS(encoder=enc, scheduler=NS()), reserve_cpu=lambda _n: object()
+        )
+
+        def _cmd(rid, items, tokens, art):
+            return {
+                "rid": rid,
+                "prefill_host": "10.0.0.1",
+                "remaining_ms": 5000,
+                "embedding_tokens": tokens,
+                "item_count": items,
+                "modality": "image",
+                "artifact_v2": art,
+            }
+
+        # 1. cache_hit with mismatched token_counts drops stale entry and returns cache_miss.
+        r1 = await owner.execute(
+            _cmd(
+                "r-hit-bad-rows",
+                1,
+                2,
+                {"kind": "cache_hit", "item_keys": [k1.hex()], "token_counts": [2]},
+            ),
+            None,
+        )
+        assert r1 == {"released": True, "cache_miss": True, "cache_evicted": [k1.hex()]}
+        assert not cache.contains(k1) and not cache._pinned_keys
+
+        # 2. partial_cache_hit with mismatched token_counts unlinks SHM and returns cache_miss.
+        r2 = await owner.execute(
+            _cmd(
+                "r-part-bad-rows",
+                2,
+                3,
+                {
+                    "kind": "partial_cache_hit",
+                    "hit_indices": [0],
+                    "miss_indices": [1],
+                    "item_keys": [k2.hex()],
+                    "token_counts": [2],
+                    "shm_name": "smg-epd-mismatch",
+                    "shm_nbytes": 16,
+                },
+            ),
+            b"",
+        )
+        assert r2 == {"released": True, "cache_miss": True, "cache_evicted": [k2.hex()]}
+        assert (
+            unlinked == ["smg-epd-mismatch"] and not cache.contains(k2) and not cache._pinned_keys
+        )
+
+        # 3. Non-OOM RuntimeError during shape validation releases prior pins, unlinks SHM,
+        # marks abandoned, and returns an explicit released error receipt (no fatal drain).
+        r3 = await owner.execute(
+            _cmd(
+                "r-shape-rt",
+                3,
+                3,
+                {
+                    "kind": "partial_cache_hit",
+                    "hit_indices": [0, 1],
+                    "miss_indices": [2],
+                    "item_keys": [k_ok.hex(), k_rt.hex()],
+                    "token_counts": [1, 1],
+                    "shm_name": "smg-epd-shape-rt",
+                    "shm_nbytes": 16,
+                },
+            ),
+            b"",
+        )
+        assert r3["released"] is True and "corrupt shape" in r3["error"]
+        assert "resource_exhausted" not in r3 and unlinked[-1] == "smg-epd-shape-rt"
+        assert "r-shape-rt" in owner.abandoned and "r-shape-rt" not in owner.entries
+        assert not cache._pinned_keys
+
+        # 4. MemoryError during shape validation preserves resource_exhausted released receipt.
+        r4 = await owner.execute(
+            _cmd(
+                "r-shape-oom",
+                1,
+                1,
+                {"kind": "cache_hit", "item_keys": [k_oom.hex()], "token_counts": [1]},
+            ),
+            None,
+        )
+        assert r4["released"] is True and r4.get("resource_exhausted") is True
+        assert "shape oom" in r4["error"] and "r-shape-oom" in owner.abandoned
+        assert not cache._pinned_keys and not dispatched

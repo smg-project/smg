@@ -250,7 +250,7 @@ def _evicted_with_cache(encoder, missing_keys):
 
 
 def _get_validated_cache_entry(cache, key, *, can_pin, expected_rows):
-    """Look up ``key`` in ``cache``, validating row count before promoting or leaking a pin."""
+    """Look up ``key`` in ``cache`` and validate row count without leaking an eviction pin."""
     if isinstance(cache, PerItemEmbeddingCache):
         return cache.get(key, pin=can_pin, expected_rows=expected_rows)
     val = cache.get(key, pin=True) if can_pin else cache.get(key)
@@ -258,7 +258,7 @@ def _get_validated_cache_entry(cache, key, *, can_pin, expected_rows):
         return val
     try:
         shape = getattr(val, "shape", None)
-        valid = shape is None or (bool(shape) and int(shape[0]) == expected_rows)
+        valid = bool(shape) and int(shape[0]) == expected_rows
     except BaseException:
         if can_pin:
             cache.unpin_keys((key,))
@@ -267,8 +267,9 @@ def _get_validated_cache_entry(cache, key, *, can_pin, expected_rows):
         if can_pin:
             cache.unpin_keys((key,))
         logger.warning(
-            "Item-cache entry has %s rows but the item needs %d; ignoring hit",
-            shape[0] if shape else 0,
+            "Item-cache entry %s has %s rows but the item needs %d; ignoring hit",
+            key.hex()[:16] if isinstance(key, (bytes, bytearray)) else key,
+            (shape[0] if shape else 0) if shape is not None else None,
             expected_rows,
         )
         return None
@@ -326,7 +327,7 @@ def _pin_cached_embeddings(encoder, item_keys_hex, *, pin_keys=None, expected_to
                 acquired.clear()
             evicted = [k for k in missing if isinstance(k, str)]
             evicted.extend(cache.drain_evictions())
-            return None, evicted
+            return None, list(dict.fromkeys(evicted))
         if acquired:
             pin_keys.extend(acquired)
             acquired.clear()
@@ -3126,20 +3127,23 @@ class NativeEncoder:
             )
             self.abandoned.pop(rid, None)
             self.entries[rid] = entry
-        except MemoryError as exc:
+        except BaseException as exc:
             _release_native_pins(clear_list=True)
             if shm_name is not None and rid not in self.entries:
                 _unlink_shm_best_effort(shm_name)
-            if rid not in self.entries:
+            if (
+                isinstance(exc, Exception)
+                and not isinstance(exc, Rejected)
+                and rid not in self.entries
+            ):
                 try:
                     self._mark_abandoned(rid)
                 except MemoryError:
                     self._wake_waiters(rid, "abandoned")
-            return {"released": True, "error": _err(exc), "resource_exhausted": True}
-        except BaseException:
-            _release_native_pins(clear_list=True)
-            if shm_name is not None and rid not in self.entries:
-                _unlink_shm_best_effort(shm_name)
+                receipt = {"released": True, "error": _err(exc)}
+                if isinstance(exc, MemoryError):
+                    receipt["resource_exhausted"] = True
+                return receipt
             raise
         error = None
         resource_exhausted = False

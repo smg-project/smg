@@ -249,8 +249,8 @@ class PerItemEmbeddingCache:
     def get(self, key, *, pin=False, expected_rows=None):
         """Look up a cached item embedding, mark MRU, and optionally pin against eviction.
 
-        When ``expected_rows`` is set, entries whose leading dimension differs are rejected
-        before updating LRU order or acquiring an eviction pin.
+        When ``expected_rows`` is set, entries without a matching leading dimension are dropped
+        (if unpinned) and rejected before updating LRU order or acquiring an eviction pin.
         """
         with self._lock:
             entry = self._entries.get(key)
@@ -259,12 +259,22 @@ class PerItemEmbeddingCache:
                 return None
             if expected_rows is not None:
                 shape = getattr(entry, "shape", None)
-                if shape is not None and (not shape or int(shape[0]) != expected_rows):
+                if not shape or int(shape[0]) != expected_rows:
+                    can_drop = key not in self._pinned_keys
                     logger.warning(
-                        "Item-cache entry has %s rows but the item needs %d; ignoring hit",
-                        shape[0] if shape else 0,
+                        "Item-cache entry %s has %s rows but the item needs %d; %s",
+                        key.hex()[:16] if isinstance(key, (bytes, bytearray)) else key,
+                        (shape[0] if shape else 0) if shape is not None else None,
                         expected_rows,
+                        "dropping hit" if can_drop else "ignoring pinned hit",
                     )
+                    if can_drop:
+                        nbytes = int(entry.numel()) * int(entry.element_size())
+                        new_bytes = max(0, self.current_bytes - nbytes)
+                        if isinstance(key, (bytes, bytearray)):
+                            self._pending_evictions.append(key.hex())
+                        self._entries.pop(key)
+                        self.current_bytes = new_bytes
                     self.misses += 1
                     return None
             self._entries.move_to_end(key)
