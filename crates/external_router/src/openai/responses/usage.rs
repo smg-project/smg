@@ -10,9 +10,14 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use openai_protocol::event_types::ResponseEvent;
 use serde_json::Value;
+use tokio::time::timeout;
+use tracing::warn;
 
 use super::common::{parse_sse_block, ChunkProcessor};
 use crate::usage::{CallUsage, UsageSink};
+
+/// Bytes of one event that a [`CountedStream`] keeps: past them the call's usage is unknown.
+const EVENT_BOUND: usize = 8 * 1024 * 1024;
 
 /// `None` unless both counts are stated, in the layout of Responses or in that of chat.
 fn usage_of(response: &Value) -> Option<CallUsage> {
@@ -28,9 +33,11 @@ fn usage_of(response: &Value) -> Option<CallUsage> {
     read("input_tokens", "output_tokens").or_else(|| read("prompt_tokens", "completion_tokens"))
 }
 
+/// A failed answer states no usage, whole or streamed.
 pub(crate) fn state_usage(sink: Option<&UsageSink>, response: &Value) {
     if let Some(sink) = sink {
-        (sink.0)(usage_of(response).unwrap_or_default());
+        let usage = usage_of(response).filter(|_| response["status"] != "failed");
+        (sink.0)(usage.unwrap_or_default());
     }
 }
 
@@ -62,14 +69,15 @@ impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static> CountedS
         }
     }
 
-    /// Reads the rest for its usage alone, in a task of its own and for `bound` at most.
-    pub(super) fn read_on(mut self, bound: Duration) {
-        let rest = async move { while self.sink.is_some() && self.next().await.is_some() {} };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "bounded; gateway shutdown need not wait for the usage of one call"
-        )]
-        tokio::spawn(tokio::time::timeout(bound, rest));
+    /// Reads the rest for its usage alone, for `bound` at most.
+    pub(super) async fn read_on(mut self, bound: Duration) {
+        let rest = async { while self.sink.is_some() && self.next().await.is_some() {} };
+        if timeout(bound, rest).await.is_err() {
+            warn!(
+                ?bound,
+                "A provider call that the tool call limit ended was still open at the bound: its usage is not counted"
+            );
+        }
     }
 }
 
@@ -88,7 +96,15 @@ impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> Stream for CountedStream<
             self.blocks.push_chunk(chunk);
             let mut blocks = std::iter::from_fn(|| self.blocks.next_block().map(usage_at_end));
             let call = blocks.find_map(|call| call);
-            if let Some(sink) = self.sink.take_if(|_| over || call.is_some()) {
+            let too_long = call.is_none() && self.blocks.held() > EVENT_BOUND;
+            if too_long {
+                warn!(
+                    bound_bytes = EVENT_BOUND,
+                    "An event of a provider call is over the bound: the call's usage is not counted"
+                );
+            }
+            if let Some(sink) = self.sink.take_if(|_| over || too_long || call.is_some()) {
+                self.blocks = ChunkProcessor::new();
                 (sink.0)(call.unwrap_or_default());
             }
         }

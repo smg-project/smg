@@ -83,8 +83,8 @@ impl InProcess {
     }
 
     /// Corrects `charge` by one finished call of its request: the first takes the place of the
-    /// estimate, and each further one is added. `cached` is a part of `input`. Behind a spec applied
-    /// since, the charge stands, as that of a worker's request does.
+    /// estimate, unless an earlier road charged that, and each further one is added. `cached` is a
+    /// part of `input`. Behind a spec applied since, the charge stands, as a worker's request's does.
     pub fn correct(&self, charge: &mut TokenCharge, input: u32, output: u32, cached: u32) {
         let document = self.in_force();
         let admitted = document.spec.engine().admitted();

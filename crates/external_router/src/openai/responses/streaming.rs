@@ -1302,7 +1302,11 @@ pub(super) fn handle_streaming_with_tool_interception(
                 }
 
                 if !skipped.is_empty() {
-                    upstream_stream.upstream.read_on(READ_ON_BOUND);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "bounded; gateway shutdown need not wait for the usage of one call"
+                    )]
+                    tokio::spawn(upstream_stream.upstream.read_on(READ_ON_BOUND));
                     // A limit stop also skips calls whose arguments are still streaming.
                     skipped.extend(handler.take_half_open_calls());
                     warn!(

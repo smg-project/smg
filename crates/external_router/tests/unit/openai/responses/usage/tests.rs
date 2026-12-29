@@ -2,7 +2,10 @@
 
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -200,7 +203,7 @@ impl Asked {
         let reached = self
             .stated
             .wait_for(|stated| stated.len() >= expected.len());
-        let stated = tokio::time::timeout(Duration::from_secs(20), reached).await;
+        let stated = timeout(Duration::from_secs(20), reached).await;
         let stated = stated.expect("the calls are stated").expect("the sink");
         assert_eq!(*stated, expected);
     }
@@ -208,7 +211,7 @@ impl Asked {
     /// What was stated once the last handle on the sink is gone: no more can be.
     async fn stated_at_the_end(&mut self) -> Vec<CallUsage> {
         let closed = async { while self.stated.changed().await.is_ok() {} };
-        let closed = tokio::time::timeout(Duration::from_secs(20), closed).await;
+        let closed = timeout(Duration::from_secs(20), closed).await;
         closed.expect("the router's work ends");
         self.stated.borrow().clone()
     }
@@ -627,26 +630,113 @@ async fn the_rest_of_a_turn_at_the_call_limit_is_read_behind_the_answer() {
     let mut more = form(true, true);
     more["max_tool_calls"] = json!(0);
     let (ctx, mut asked) = asks(memory(), more, vec![turn]).await;
-    let text = tokio::time::timeout(Duration::from_secs(20), text_of(answer(ctx).await)).await;
+    let text = timeout(Duration::from_secs(20), text_of(answer(ctx).await)).await;
     let text = text.expect("the answer does not wait for the provider");
     assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
     asked.let_go.send_replace(true);
     assert_eq!(asked.stated_at_the_end().await, [used(10, 5000, 0)]);
 }
 
-#[tokio::test]
-async fn an_answer_that_does_not_end_is_read_on_to_the_bound_alone() {
-    let (tell, mut told) = mpsc::unbounded_channel();
+fn told() -> (UsageSink, mpsc::UnboundedReceiver<CallUsage>) {
+    let (tell, told) = mpsc::unbounded_channel();
     let sink = UsageSink(Arc::new(move |call| {
         tell.send(call).expect("the test listens");
     }));
+    (sink, told)
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn an_answer_that_does_not_end_is_read_on_to_the_bound_alone() {
+    let (sink, mut told) = told();
     let open = stream::pending::<reqwest::Result<Bytes>>();
-    CountedStream::new(open, Some(sink)).read_on(Duration::from_millis(50));
-    let told = tokio::time::timeout(Duration::from_secs(20), told.recv()).await;
-    assert_eq!(
-        told.expect("the answer is left at the bound"),
-        Some(UNKNOWN)
-    );
+    let read = CountedStream::new(open, Some(sink)).read_on(Duration::from_millis(50));
+    let read = timeout(Duration::from_secs(20), read).await;
+    read.expect("the answer is left at the bound");
+    assert_eq!(told.recv().await, Some(UNKNOWN));
+    assert!(logs_contain("was still open at the bound"));
+}
+
+#[tokio::test]
+async fn an_event_that_does_not_end_is_kept_to_the_bound_alone() {
+    let (sink, mut told) = told();
+    let read = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&read);
+    let part = Bytes::from(vec![b'x'; 1024 * 1024]);
+    let parts = stream::repeat(part).take(64).map(move |part| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        reqwest::Result::Ok(part)
+    });
+    CountedStream::new(parts, Some(sink))
+        .read_on(Duration::from_secs(20))
+        .await;
+    assert_eq!(read.load(Ordering::Relaxed), 9, "the parts of 1 MiB");
+    assert_eq!(told.recv().await, Some(UNKNOWN));
+    assert_eq!(told.recv().await, None, "stated once");
+}
+
+#[tokio::test]
+async fn an_event_over_the_bound_changes_no_byte() {
+    for tool in [false, true] {
+        let turn = || {
+            Turn {
+            rest: "\"}\n\n".to_string() + &ends("response.completed", usage(10, 20, 0)),
+            end: End::Held,
+            ..streamed(&[
+                created(),
+                format!(
+                    "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"{}",
+                    "x".repeat(EVENT_BOUND)
+                ),
+            ])
+        }
+        };
+        let (ctx, mut asked) = asks(memory(), form(true, tool), vec![turn()]).await;
+        let counted = answer(ctx).await;
+        asked.states(&[UNKNOWN]).await;
+        asked.let_go.send_replace(true);
+        let counted = text_of(counted).await;
+        assert_eq!(asked.stated_at_the_end().await, [UNKNOWN], "a loop: {tool}");
+
+        let (mut ctx, asked) = asks(memory(), form(true, tool), vec![turn()]).await;
+        ctx.tenant_request_meta = Some(RouteRequestMeta::new(TenantKey::new("auth:a")));
+        asked.let_go.send_replace(true);
+        assert!(
+            text_of(answer(ctx).await).await == counted,
+            "a loop: {tool}"
+        );
+        assert!(counted.len() > EVENT_BOUND, "a loop: {tool}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_answer_states_no_usage_in_any_form() {
+    let counted = used(40, 50, 0);
+    for (stream, tool) in FORMS {
+        for (status, expected) in [("failed", UNKNOWN), ("incomplete", counted)] {
+            let mut turns = turns(stream, tool, usage(10, 20, 0), Value::Null);
+            let last = turns.last_mut().expect("the last call");
+            *last = if stream {
+                streamed(&[
+                    created(),
+                    ends(&format!("response.{status}"), usage(40, 50, 0)),
+                ])
+            } else {
+                whole(&response(status, json!([]), usage(40, 50, 0)))
+            };
+            let mut expected = vec![expected];
+            if tool {
+                expected.insert(0, used(10, 20, 0));
+            }
+            let (ctx, mut asked) = asks(memory(), form(stream, tool), turns).await;
+            drop(text_of(answer(ctx).await).await);
+            let stated = asked.stated_at_the_end().await;
+            assert_eq!(
+                stated, expected,
+                "{status}, streamed: {stream}, a loop: {tool}"
+            );
+        }
+    }
 }
 
 #[test]

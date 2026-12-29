@@ -143,6 +143,10 @@ impl ChunkProcessor {
         }
     }
 
+    pub fn held(&self) -> usize {
+        self.pending.len() - self.read
+    }
+
     pub fn has_remaining(&self) -> bool {
         !self.pending[self.read..].trim().is_empty() || !self.carry.is_empty()
     }
