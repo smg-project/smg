@@ -18,7 +18,8 @@ use arc_swap::ArcSwap;
 use kv_index::PLACEMENT_HOLDER_CAP;
 use kv_index::{
     compute_request_content_hashes, request_prefix_hashes, salt::request_content_hashes_with_seed,
-    ContentHash, GroupCap, ModelPlacements, ModelTrees, SequenceHash, TenantId, TokenTree, Tree,
+    ContentHash, GroupCap, ModelPlacements, ModelTrees, SequenceHash, StampKind, TenantId,
+    TokenTree, Tree,
 };
 use parking_lot::RwLock;
 use rand::RngExt;
@@ -47,7 +48,9 @@ use super::{
 };
 use crate::{
     config::CacheIndexKind,
-    mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
+    mesh::adapters::tree_sync::{
+        AgedRepairEntry, RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter,
+    },
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::{
         event_monitor::KvEventMonitor,
@@ -824,6 +827,15 @@ pub enum TreeKind {
     Token,
 }
 
+impl TreeKind {
+    fn stamp_kind(self) -> StampKind {
+        match self {
+            Self::String => StampKind::String,
+            Self::Token => StampKind::Token,
+        }
+    }
+}
+
 /// What the policy exposes to the mesh for applying remote tenant inserts to its local trees.
 pub trait TreeHandle: Send + Sync + std::fmt::Debug {
     /// Returns `false` when the path was evicted or never seen; the caller is expected to request
@@ -841,7 +853,7 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         &self,
         model_id: &str,
         tree_kind: TreeKind,
-    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>>;
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>>;
 
     /// Returns the number of entries applied (mismatched variants are skipped); idempotent for the
     /// same page.
@@ -874,31 +886,48 @@ impl TreeHandle for CacheAwarePolicy {
         &self,
         model_id: &str,
         tree_kind: TreeKind,
-    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> {
         let model_id = normalize_model_key(model_id);
+        let (clock, kind) = (self.trees.stamp_clock(), tree_kind.stamp_kind());
+        // An entry waits for its page to be built, so its age is as of when it is read.
+        let ages = move |tenants: &[(TenantId, u64)]| {
+            let now = Instant::now();
+            let age = |(_, stamp): &(_, u64)| clock.idle_secs(kind, *stamp, now);
+            tenants.iter().map(age).collect()
+        };
         match tree_kind {
             TreeKind::String => {
                 let tree = self.trees.string_tree(model_id)?;
-                Some(Box::new(tree.iter_entries().map(|(path, tenants)| {
-                    RepairEntry::String { path, tenants }
+                Some(Box::new(tree.iter_entries().map(move |(path, tenants)| {
+                    let idle = ages(&tenants);
+                    (RepairEntry::String { path, tenants }, idle)
                 })))
             }
             TreeKind::Token => {
                 let tree = self.trees.token_tree(model_id)?;
-                Some(Box::new(tree.iter_entries().map(|(tokens, tenants)| {
-                    RepairEntry::Token { tokens, tenants }
-                })))
+                Some(Box::new(tree.iter_entries().map(
+                    move |(tokens, tenants)| {
+                        let idle = ages(&tenants);
+                        (RepairEntry::Token { tokens, tenants }, idle)
+                    },
+                )))
             }
         }
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
         let model_id = normalize_model_key(&page.model_id);
+        let (clock, now) = (self.trees.stamp_clock(), Instant::now());
+        let kind = page.tree_kind.stamp_kind();
+        let stamp = |entry: usize, tenant: usize| {
+            let idle = page.idle_secs.get(entry)?.get(tenant)?;
+            Some(clock.stamp(kind, *idle, now))
+        };
         let mut applied: usize = 0;
         match page.tree_kind {
             TreeKind::String => {
                 let tree = self.trees.string_tree_or_new(model_id);
-                for entry in &page.entries {
+                for (i, entry) in page.entries.iter().enumerate() {
                     match entry {
                         RepairEntry::String { path, tenants } => {
                             // The path rides with its hash, so a later delta
@@ -906,8 +935,11 @@ impl TreeHandle for CacheAwarePolicy {
                             // gateway named from its own request keeps that hash
                             // (a repair fills, it never displaces).
                             let path_hash = kv_index::hash_node_path(path);
-                            for (tenant, _epoch) in tenants {
-                                tree.insert_text_with_hash_unless_named(path, tenant, path_hash);
+                            for (j, (tenant, _epoch)) in tenants.iter().enumerate() {
+                                let stamp = stamp(i, j);
+                                tree.insert_text_with_hash_unless_named(
+                                    path, tenant, path_hash, stamp,
+                                );
                             }
                             applied += 1;
                         }
@@ -924,7 +956,7 @@ impl TreeHandle for CacheAwarePolicy {
             }
             TreeKind::Token => {
                 let tree = self.trees.token_tree_or_new(model_id);
-                for entry in &page.entries {
+                for (i, entry) in page.entries.iter().enumerate() {
                     match entry {
                         RepairEntry::Token { tokens, tenants } => {
                             // A request names the sequence it routed, a repair
@@ -932,9 +964,10 @@ impl TreeHandle for CacheAwarePolicy {
                             // keeps the hash this gateway recorded itself and the
                             // repair fills the rest.
                             let path_hash = kv_index::hash_token_path(tokens);
-                            for (tenant, _epoch) in tenants {
+                            for (j, (tenant, _epoch)) in tenants.iter().enumerate() {
+                                let stamp = stamp(i, j);
                                 tree.insert_tokens_with_hash_unless_named(
-                                    tokens, tenant, path_hash,
+                                    tokens, tenant, path_hash, stamp,
                                 );
                             }
                             applied += 1;

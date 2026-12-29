@@ -1936,6 +1936,7 @@ fn test_apply_known_remote_insert_round_trip() {
         }],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(policy.apply_repair_page(&string_page), 1);
 
@@ -1950,6 +1951,7 @@ fn test_apply_known_remote_insert_round_trip() {
         }],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(policy.apply_repair_page(&token_page), 1);
 
@@ -1996,6 +1998,7 @@ fn a_repaired_path_resolves_until_the_tree_evicts_it() {
         }],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(policy.apply_repair_page(&string_page), 1);
     assert!(policy.apply_known_remote_insert(
@@ -2016,6 +2019,7 @@ fn a_repaired_path_resolves_until_the_tree_evicts_it() {
         }],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(policy.apply_repair_page(&token_page), 1);
     assert!(policy.apply_known_remote_insert(
@@ -2259,6 +2263,7 @@ fn a_routed_tailed_prompt_and_a_repair_page_name_the_node_by_its_aligned_hash() 
         ],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(policy.apply_repair_page(&page), 2);
 
@@ -2283,6 +2288,76 @@ fn a_routed_tailed_prompt_and_a_repair_page_name_the_node_by_its_aligned_hash() 
         "a repaired path the gateway never routed answers to its hash"
     );
     assert_eq!(policy.trees.token_tree(model).unwrap().hashed_paths(), 2);
+}
+
+#[test]
+fn a_repaired_prompt_counts_as_last_used_when_the_peer_last_used_it() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        block_size: 16,
+        ..Default::default()
+    });
+    let tenants = || vec![(Arc::from("http://w1"), 1), (Arc::from("http://w2"), 1)];
+    let prompt = |base: u32| (base..base + 16).collect::<Vec<u32>>();
+    let page = |tree_kind, entries| TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: "m".to_string(),
+        tree_kind,
+        page_index: 0,
+        entries,
+        next_cursor: None,
+        is_last: true,
+        idle_secs: vec![vec![3_600, 60]],
+    };
+    let text = |path: &str| RepairEntry::String {
+        path: path.to_string(),
+        tenants: tenants(),
+    };
+    let token = |base| RepairEntry::Token {
+        tokens: prompt(base),
+        tenants: tenants(),
+    };
+    // The page of an older gateway tells no age, and so does a second entry it does not cover.
+    policy.apply_repair_page(&page(TreeKind::String, vec![text("aged"), text("no age")]));
+    policy.apply_repair_page(&page(TreeKind::Token, vec![token(0), token(100)]));
+
+    let held = |kind| -> Vec<usize> {
+        let entries = policy.open_repair_stream("m", kind).unwrap();
+        entries
+            .filter_map(|(entry, idle)| {
+                let (path, aged, tenants) = match entry {
+                    RepairEntry::String { path, tenants } => (path.len(), path == "aged", tenants),
+                    RepairEntry::Token { tokens, tenants } => {
+                        (tokens.len(), tokens.first() == Some(&0), tenants)
+                    }
+                };
+                assert_eq!(idle.len(), tenants.len());
+                if path == 0 {
+                    return None;
+                }
+                for ((worker, _), idle) in tenants.iter().zip(idle) {
+                    let peer = match (aged, worker.ends_with("w1")) {
+                        (false, _) => 0,
+                        (true, true) => 3_600,
+                        (true, false) => 60,
+                    };
+                    assert!((peer..peer + 30).contains(&idle), "{worker}: {idle} s");
+                }
+                Some(tenants.len())
+            })
+            .collect()
+    };
+    assert_eq!(
+        (held(TreeKind::String), held(TreeKind::Token)),
+        (vec![2, 2], vec![2, 2])
+    );
+
+    let now = Instant::now() + Duration::from_secs(3_605);
+    policy.trees.evict_idle(Duration::from_secs(7_200), now);
+    assert_eq!(
+        (held(TreeKind::String), held(TreeKind::Token)),
+        (vec![1, 2], vec![1, 2])
+    );
 }
 
 #[test]
@@ -2328,10 +2403,10 @@ fn peers_resolve_every_tail_of_a_shared_prefix() {
         "every tail's delta resolves on the peer"
     );
 
-    let entries: Vec<RepairEntry> = a
+    let (entries, idle_secs) = a
         .open_repair_stream(model, TreeKind::Token)
         .expect("a has a token tree")
-        .collect();
+        .unzip();
     let page = TreeRepairPage {
         session_id: uuid::Uuid::now_v7(),
         model_id: model.to_string(),
@@ -2340,6 +2415,7 @@ fn peers_resolve_every_tail_of_a_shared_prefix() {
         entries,
         next_cursor: None,
         is_last: true,
+        idle_secs,
     };
     assert_eq!(page.entries.len(), 2);
     assert_eq!(b.apply_repair_page(&page), 2);

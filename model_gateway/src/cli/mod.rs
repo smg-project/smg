@@ -586,7 +586,7 @@ struct RoutingArgs {
     /// Seconds an unused cache-affinity placement, or prompt prefix in the
     /// routing trees, stays in memory. Default: 180 for --cache-index hash,
     /// near serving-engine cache retention, and 86400 for the trees. Applied
-    /// every --eviction-interval; a prefix a mesh peer resends counts as used
+    /// every --eviction-interval; a prefix a mesh peer sends keeps its idle time
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
     cache_ttl_secs: Option<u64>,
 

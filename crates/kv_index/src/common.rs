@@ -26,6 +26,10 @@ use rustc_hash::{FxBuildHasher, FxHasher};
 /// Interned tenant identifier: `Arc<str>` gives O(1) cloning and pointer-based equality checks.
 pub type TenantId = Arc<str>;
 
+/// Where the access counters start. A lower stamp is a peer's use before this gateway's start, by
+/// the seconds (any `u32`) before it, or, just below, one after it that no eviction pass dates.
+pub(super) const FIRST_STAMP: u64 = 1 << 33;
+
 /// Pool entry for a tenant name; `align(64)` isolates it on its own cache line.
 #[repr(align(64))]
 struct InternedTenant {
