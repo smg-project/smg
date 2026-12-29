@@ -402,7 +402,8 @@ impl EncodeLists<'_> {
                 (items.keys.len() < 2 || !self.prepared_input)
                     && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
-                    && self.encoders_stalled.is_empty()
+                    && (self.encoders_stalled.is_empty()
+                        || (!facts.tried.is_empty() && self.encoders_stalled == self.encoders_held))
                     && prefill_records.all_three_stand(decode_records, records)
             });
             let named;

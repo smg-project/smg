@@ -757,7 +757,13 @@ impl Engine {
         let steered;
         let mut key_cx = encode_cx;
         let mut held_off = false;
+        // A retry keeping its pair must skip refused encoders even without healthy.
+        let pinned_retry = !facts.tried.is_empty()
+            && matches!((cx.places, decode_cx.places), (Some([_]), Some([_])));
         let open = |cx: &Constraints<'_>, row: &Candidate| {
+            if pinned_retry && cx.held.binary_search(&row.position).is_ok() {
+                return false;
+            }
             let hard = profile.hard_filters();
             hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };

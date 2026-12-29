@@ -22032,6 +22032,11 @@ mod tests {
             "consistent_hashing",
         )
         .unwrap();
+        spec.profiles
+            .get_mut("encode")
+            .unwrap()
+            .filter
+            .retain(|f| f.name() != "healthy");
         let header = "x-smg-target-worker";
         spec.view.headers.push(header.into());
         let stages = crate::config::RouterConfig::hosted_stages(None);
@@ -22064,6 +22069,8 @@ mod tests {
         let plan = ExecutionPlan::EncodePrefillDecode {
             request: ProtoGenerateRequest::Sglang(Box::default()),
         };
+        // The load bound would otherwise keep only the idle, refused encoder.
+        let _busy = WorkerLoadGuard::with_key(Arc::clone(&encoders[1]), None);
         for selection in [&classic, &stage] {
             selection.reselect(&mut ctx, &plan).await.unwrap();
             let picked = ctx.workers.as_ref().unwrap();
