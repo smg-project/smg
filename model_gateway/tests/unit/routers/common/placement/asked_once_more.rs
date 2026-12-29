@@ -3,9 +3,12 @@ use std::{cell::Cell, time::Duration};
 use smg_grand_central::engine::{DecisionRefused, ADMISSION_LIMIT};
 
 use super::*;
-use crate::routers::common::{
-    placement::hold::limited_spec,
-    prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt},
+use crate::{
+    config::types::{PolicyConfig, RoutingKeyOverrideConfig},
+    routers::common::{
+        placement::hold::limited_spec,
+        prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt},
+    },
 };
 
 mod charged_once;
@@ -76,7 +79,7 @@ fn limited_under_keeps(
         document = limited_spec(document, limits);
     }
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     engine_on(&policies, spec.expect("the stages hold the filter"));
     (registry, policies)
 }
@@ -206,7 +209,10 @@ fn a_decline_is_asked_once() {
         ("grpc://p:2", WorkerType::Prefill, None),
         ("grpc://d:1", WorkerType::Decode, None),
     ]);
-    let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::ConsistentHashing,
+        RoutingKeyOverrideConfig::default(),
+    );
     let document = PolicySpec::pair_presets("consistent_hashing", "consistent_hashing");
     let spec = AppliedSpec::validate(&document.expect("the pair presets"));
     engine_on(&policies, spec.expect("a valid document"));

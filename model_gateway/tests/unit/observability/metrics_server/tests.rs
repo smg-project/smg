@@ -66,7 +66,7 @@ async fn a_scrape_publishes_the_shadow_counts_of_the_engine_it_was_started_with(
     for unshadowed in [None, Some(engine(plain))] {
         let scrape = scraped(unshadowed).await;
         assert!(
-            !scrape.contains("smg_policy_shadow_decisions_total"),
+            !scrape.contains("smg_policy_compare_decisions_total"),
             "{scrape}"
         );
     }

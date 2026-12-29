@@ -402,6 +402,10 @@ pub struct LoadRow {
     /// The engine's admission window (maximum running requests); `0` when
     /// unknown.
     pub max_running: u32,
+    /// How long after the row's sample an estimate of its only rank's queue was observed, in
+    /// milliseconds, if it holds waiting tokens and no count of requests; `0` for any other report
+    /// (host-only).
+    pub(crate) lone_estimate_lead_ms: u8,
 }
 
 impl LoadRow {
@@ -597,6 +601,9 @@ pub struct AffinityFacts {
     /// Blocks the index holds for the worker: what a warm-up stage reads
     /// thinness from, against the fleet's level.
     pub indexed_blocks: u32,
+    /// Whether the predicted match is of every block that the engine's record keys of a longer
+    /// prompt, so where it ends is unknown. A tree measures where its match ends: `false`.
+    pub(crate) cut: bool,
 }
 
 /// What a host that names rows feeds a decision in place of the affinity
@@ -647,6 +654,8 @@ pub struct AffinityRows<'a> {
     /// nothing for a naming that stands as made, which every naming of a
     /// host outside this crate is. The in-process engine alone says more.
     pub(crate) cap: Cap,
+    /// As [`AffinityFacts::cut`], for every holder with a prediction: one read of the record names them.
+    pub(crate) cut: bool,
 }
 
 /// What a host says of the cap on the holders it names
@@ -789,7 +798,10 @@ impl<'a> AffinityRows<'a> {
         let at = self.holders.partition_point(|holder| holder.row < index);
         let found = &self.holders[at.min(last)];
         let holder = if found.row == index { found } else { &NOBODY };
-        holder.facts()
+        AffinityFacts {
+            cut: self.cut & (holder.predicted_blocks > 0),
+            ..holder.facts()
+        }
     }
 
     /// Whether row `index` is named among the holders, whatever its whole

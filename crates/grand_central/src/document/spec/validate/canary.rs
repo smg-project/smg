@@ -156,23 +156,23 @@ pub(super) fn check_shadow(
     live_profiles: &BTreeSet<&str>,
     at: &At,
 ) -> Result<[Option<u16>; 2], SpecError> {
-    let shadow_at = at.sub("shadow");
+    let shadow_at = at.sub("compare");
     match shadow {
         ShadowSpec::Profile(name) if plan == PlanName::Single => {
             let single = resolve_shadow_profile(name, shadow_at, profiles, live_profiles)?;
             Ok([Some(single), None])
         }
         ShadowSpec::Profile(name) => {
-            Err(at.bad("shadow", name, "a map of shadow profiles by side"))
+            Err(at.bad("compare", name, "a map of compare profiles by side"))
         }
         // A map under the single plan, and an empty map, would each load as a spec that
         // shadows nothing, where its writer meant one.
         ShadowSpec::Sides(_) if plan == PlanName::Single => {
-            Err(at.bad("shadow", "a map", "one shadow profile's name"))
+            Err(at.bad("compare", "a map", "one compare profile's name"))
         }
         ShadowSpec::Sides(sides) if sides.is_empty() => {
             let sides = "a profile on the prefill or the decode side of a pair";
-            Err(at.bad("shadow", "{}", sides))
+            Err(at.bad("compare", "{}", sides))
         }
         ShadowSpec::Sides(sides) => {
             let mut by_side = [None; 2];

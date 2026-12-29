@@ -11,6 +11,7 @@ use crate::{
 
 mod accounted;
 mod decayed;
+mod kv_limits;
 mod prefix_affinity;
 mod tempered;
 mod warmup_slice;
@@ -509,6 +510,7 @@ fn named<'a>(holders: &'a [AffinityHolder], warming: &'a [u32], thin: bool) -> A
         drawn_idle_peer: false,
         tree: None,
         cap: Cap::Unsaid,
+        cut: false,
     }
 }
 

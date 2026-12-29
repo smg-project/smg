@@ -81,13 +81,13 @@ fn test_match_and_insert_with_populates_matched_tenants() {
 #[test]
 fn test_matched_tenants_across_cardinalities() {
     let tree = Tree::new();
-    let mut expected: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut expected: HashSet<String> = HashSet::new();
     for count in 1..=(MATCHED_TENANTS_CAP + 4) {
         let name = format!("card-str-{count}");
         tree.insert_text("shared prefix node", &name);
         expected.insert(name);
         let res = tree.match_prefix_with_counts("shared prefix node");
-        let got: std::collections::HashSet<String> = res
+        let got: HashSet<String> = res
             .matched_tenants
             .iter()
             .map(ToString::to_string)
@@ -323,6 +323,154 @@ fn test_prefix_match_tenant_never_stores_a_stale_epoch_over_a_newer_one() {
             });
         }
     });
+}
+
+/// Matches `text` until a sampled lookup reaches its touch and runs `hook` there.
+fn match_until_sampled(tree: &Tree, text: &str, hook: TestHook) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _clear = Clear;
+    AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+    for _ in 0..10_000 {
+        let _ = tree.match_prefix_with_counts(text);
+        if AFTER_TOUCH_DRAW_HOOK.with(|cell| cell.borrow().is_none()) {
+            return;
+        }
+    }
+    panic!("sampled hook never fired");
+}
+
+type HeldTouch = fn(&Tree, &str, TestHook);
+
+/// Every path that draws an epoch before it stamps `alpha`, with `hook` run between the two.
+const HELD_TOUCHES: [(&str, HeldTouch); 3] = [
+    ("sampled match", |tree, _, hook| {
+        match_until_sampled(tree, "alpha", hook);
+    }),
+    ("insert", |tree, tenant, hook| {
+        AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+        tree.insert_text("alpha", tenant);
+    }),
+    ("match_and_insert", |tree, tenant, hook| {
+        tree.match_and_insert_with("alpha", |_| {
+            AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+            Some(tenant)
+        });
+    }),
+];
+
+#[test]
+fn a_touch_held_after_its_draw_keeps_the_newer_stamp_of_another_thread() {
+    let one_leaf = 5 + NODE_WEIGHT;
+    for (path, touch) in HELD_TOUCHES {
+        for (multi_owner, foreign) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{path}, multi_owner={multi_owner}, foreign={foreign}");
+            let tree = Arc::new(Tree::new());
+            tree.insert_text("alpha", "t1");
+            if multi_owner {
+                tree.insert_text("alpha", "peer");
+            }
+            let owner = tree.match_prefix_with_counts("alpha").tenant;
+            tree.insert_text("bravo", &owner);
+            let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+            let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
+
+            let newer = Arc::new(AtomicU64::new(0));
+            let (tree2, owner2) = (Arc::clone(&tree), Arc::clone(&owner));
+            let (alpha2, newer2) = (Arc::clone(&alpha), Arc::clone(&newer));
+            let hook = move || {
+                if foreign {
+                    let key = intern_tenant(&owner2);
+                    alpha2.tenant_last_access_time.insert(key.clone(), u64::MAX);
+                    bravo.tenant_last_access_time.insert(key, u64::MAX - 1);
+                }
+                let other = thread::spawn(move || {
+                    assert_eq!(tree2.prefix_match_tenant("bravo", &owner2), "bravo");
+                    assert_eq!(tree2.prefix_match_tenant("alpha", &owner2), "alpha");
+                    let stamp = alpha2.tenant_last_access_time.get(&*owner2);
+                    newer2.store(stamp.expect("alpha ts"), Ordering::Relaxed);
+                });
+                other.join().expect("other thread panicked");
+            };
+            touch(&tree, &owner, Box::new(hook));
+
+            let newer = newer.load(Ordering::Relaxed);
+            assert!(newer > 0, "{case}: hook never ran");
+            let after = alpha.tenant_last_access_time.get(&*owner);
+            assert_eq!(after, Some(newer), "{case}: the held touch moved alpha");
+            tree.evict_by_tenant(&owner, one_leaf);
+            assert_eq!(tree.prefix_match_tenant("alpha", &owner), "alpha", "{case}");
+            assert_eq!(tree.prefix_match_tenant("bravo", &owner), "", "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_touch_held_before_its_write_lock_keeps_the_order_of_another_thread() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    tree.insert_text("bravo", "t1");
+    let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+    let stamps = &alpha.tenant_last_access_time;
+    let key = intern_tenant("t1");
+    stamps.insert(key.clone(), u64::MAX);
+
+    let (saw_foreign, hit_bravo) = (AtomicBool::new(false), AtomicBool::new(false));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(wait_until(|| saw_foreign.load(Ordering::Acquire)));
+            assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "alpha");
+            assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+            hit_bravo.store(true, Ordering::Release);
+        });
+        let mut draws = 0;
+        stamps.restamp(&key, || {
+            draws += 1;
+            if draws == 2 {
+                // Still under the read lock: the other thread queues first for the write lock.
+                saw_foreign.store(true, Ordering::Release);
+                assert!(wait_until(|| stamps.is_write_locked()));
+            } else if draws == 3 {
+                assert!(wait_until(|| hit_bravo.load(Ordering::Acquire)));
+            }
+            get_epoch()
+        });
+        assert_eq!(draws, 3);
+    });
+    tree.evict_tenant_by_size(5 + NODE_WEIGHT);
+    assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+}
+
+#[test]
+fn every_touch_lowers_a_stamp_ahead_of_the_local_clock() {
+    let one_leaf = 5 + NODE_WEIGHT;
+    for (path, touch) in HELD_TOUCHES {
+        let tree = Tree::new();
+        tree.insert_text("alpha", "t1");
+        tree.insert_text("bravo", "t1");
+        let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+        let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
+        // Set while the touch is held: `match_and_insert` may take a sampled touch before it.
+        let held = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&held);
+        let hook = move || {
+            let key = intern_tenant("t1");
+            alpha.tenant_last_access_time.insert(key.clone(), u64::MAX);
+            bravo.tenant_last_access_time.insert(key, u64::MAX - 1);
+            ran.store(true, Ordering::Relaxed);
+        };
+        touch(&tree, "t1", Box::new(hook));
+        assert!(held.load(Ordering::Relaxed), "{path}: hook never ran");
+        assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+        tree.evict_tenant_by_size(one_leaf);
+        assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "", "{path}");
+        assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo", "{path}");
+    }
 }
 
 #[test]
@@ -2715,7 +2863,7 @@ fn a_repaired_path_leaves_a_requests_hash_in_place_and_names_an_unnamed_node() {
     let request = crate::hash_node_path("hello world?");
     let repair = crate::hash_node_path("hello world");
     tree.insert_text_with_hash("hello world", "t1", request);
-    tree.insert_text_with_hash_unless_named("hello world", "t2", repair);
+    tree.insert_text_with_hash_unless_named("hello world", "t2", repair, None);
     assert_eq!(tree.hashed_paths(), 1);
     assert_eq!(tree.tenant_char_size(&tenant("t2")), 11 + NODE_WEIGHT);
     assert!(tree.insert_tenant_by_hash(request, "t3"));
@@ -2726,6 +2874,7 @@ fn a_repaired_path_leaves_a_requests_hash_in_place_and_names_an_unnamed_node() {
         "other text",
         "t2",
         crate::hash_node_path("other text"),
+        None,
     );
     assert_eq!(tree.hashed_paths(), 2);
     assert!(tree.insert_tenant_by_hash(crate::hash_node_path("other text"), "t3"));
@@ -2883,7 +3032,7 @@ fn the_empty_text_names_nothing() {
     let tree = Tree::new();
     let empty = crate::hash_node_path("");
     tree.insert_text_with_hash("", "t1", empty);
-    tree.insert_text_with_hash_unless_named("", "t1", empty);
+    tree.insert_text_with_hash_unless_named("", "t1", empty, None);
     tree.match_and_insert_with_hash("", Some(empty), |_| Some("t1"));
     assert_eq!(tree.hashed_paths(), 0);
     assert!(!tree.insert_tenant_by_hash(empty, "t2"));
@@ -5897,7 +6046,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         let ts_before = r_b.tenant_last_access_time.get("T").unwrap();
         let mut updated = false;
         for _ in 0..1_024 {
-            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2);
+            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
             if r_b.tenant_last_access_time.get("T").unwrap() > ts_before {
                 updated = true;
                 break;
@@ -5910,7 +6059,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         assert!(!r_b.tenant_last_access_time.contains_key("T"));
 
         for _ in 0..256 {
-            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2);
+            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
         }
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(
@@ -6086,6 +6235,7 @@ type Hook<T = TestHook> = RefCell<Option<T>>;
 
 thread_local! {
     static BEFORE_LEAF_TOUCH_HOOK: Hook = const { Hook::new(None) };
+    static AFTER_TOUCH_DRAW_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_SPLIT_PARENT_LINK_HOOK: Hook<SplitNodeHook> = const { Hook::new(None) };
     static AFTER_SPLIT_ATTACH_HOOK: Hook = const { Hook::new(None) };
     static AFTER_MERGE_ATTACH_HOOK: Hook = const { Hook::new(None) };
@@ -6138,6 +6288,10 @@ pub(super) fn on_split_attach() {
 
 pub(super) fn on_leaf_touch() {
     fire_hook(true, &BEFORE_LEAF_TOUCH_HOOK);
+}
+
+pub(super) fn on_touch_drawn() {
+    fire_hook(true, &AFTER_TOUCH_DRAW_HOOK);
 }
 
 pub(super) fn on_evict_leaf() {
@@ -6538,7 +6692,7 @@ fn leaf_touch_purge_still_registers_hash_for_surviving_owner() {
 
         match mode {
             Mode::RepairUnlessNamed => {
-                tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash);
+                tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash, None);
             }
             Mode::InsertWithHash => {
                 tree.insert_text_with_hash("hello", "tenant-a", hash);
@@ -6584,7 +6738,7 @@ fn leaf_touch_purge_still_registers_hash_for_surviving_owner() {
         if use_match_and_insert {
             solo_tree.match_and_insert_with_hash("hello", Some(hash), |_| Some("tenant-a"));
         } else {
-            solo_tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash);
+            solo_tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash, None);
         }
         assert_eq!(
             solo_tree.hashed_paths(),
@@ -7958,3 +8112,77 @@ fn a_restore_keeps_the_count_of_a_node_beside_a_replaced_child() {
 
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
+
+#[test]
+fn an_idle_eviction_takes_a_tenants_unused_branch_and_leaves_the_shared_prefix() {
+    let tree = Tree::new();
+    tree.insert_text("system prompt, first", "w1");
+    tree.insert_text("system prompt, first", "w2");
+    tree.insert_text("system prompt, other", "w1");
+    let cutoff = Tree::next_stamp();
+    tree.insert_text("system prompt, other", "w1");
+
+    tree.evict_idle(cutoff);
+
+    let sizes = tree.get_used_size_per_tenant();
+    assert_eq!(sizes.get("w1"), Some(&(20 + 2 * NODE_WEIGHT)));
+    assert_eq!(sizes.get("w2").copied().unwrap_or(0), 0);
+    let matched = |text| tree.match_prefix_with_counts(text).matched_char_count;
+    assert_eq!(matched("system prompt, other"), 20);
+    assert_eq!(matched("system prompt, first"), 15);
+}
+
+#[test]
+fn an_idle_eviction_drops_the_rest_of_an_edge_a_later_prompt_left() {
+    let tree = Tree::new();
+    tree.insert_text("system prompt, first", "w1");
+    let cutoff = Tree::next_stamp();
+    for _ in 0..16 {
+        tree.match_prefix_with_counts("system prompt, other");
+    }
+    for _ in 0..16 {
+        tree.match_and_insert_with("system prompt", |_| None);
+    }
+    tree.match_and_insert("system prompt, other", "w1");
+
+    tree.evict_idle(cutoff);
+
+    assert_eq!(tree.total_char_size(), 20 + 2 * NODE_WEIGHT);
+    let matched = |text| tree.match_prefix_with_counts(text).matched_char_count;
+    assert_eq!(matched("system prompt, first"), 15);
+}
+
+#[test]
+fn an_idle_eviction_detaches_a_node_that_no_tenant_stands_on() {
+    let tree = Tree::new();
+    tree.insert_text("a private prompt", "w1");
+    let leaf = Arc::clone(tree.root.children.iter().next().unwrap().value());
+    // As a split leaves it that links its prefix while an eviction detaches this node.
+    leaf.tenant_last_access_time.clear();
+
+    tree.evict_idle(0);
+
+    assert!(tree.root.children.is_empty());
+}
+
+#[test]
+fn an_idle_eviction_rules_out_the_tenants_of_a_shared_prefix_in_one_pass() {
+    const TENANTS: usize = 64;
+    let tree = Tree::new();
+    let insert_all = || {
+        for i in 0..TENANTS {
+            let own = char::from_u32(0x4e00 + i as u32).unwrap();
+            tree.insert_text(&format!("system prompt{own}"), &format!("w{i}"));
+        }
+    };
+    insert_all();
+    let cutoff = Tree::next_stamp();
+    insert_all();
+    let size = tree.total_char_size();
+    CHILD_TENANT_CHECKS.with(|n| n.set(0));
+
+    tree.evict_idle(cutoff);
+
+    assert_eq!(tree.total_char_size(), size);
+    assert_eq!(CHILD_TENANT_CHECKS.with(Cell::get), 0);
+}

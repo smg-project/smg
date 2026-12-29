@@ -208,7 +208,10 @@ impl SseDecoder {
     }
 
     /// Append bytes; `Err(BufferOverflow)` when the unconsumed bytes would pass the size limit.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<(), SseDecodeError> {
+    pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), SseDecodeError> {
+        if self.buffered_len() == 0 {
+            chunk = &chunk[blank_lines(chunk)..];
+        }
         if self.buf.len() + chunk.len() > self.max_size {
             self.compact();
             if self.buf.len() + chunk.len() > self.max_size {
@@ -219,34 +222,48 @@ impl SseDecoder {
         Ok(())
     }
 
+    /// Append what fits of `chunk` and leave the rest in it; drain `next_frame` between two calls.
+    pub fn push_part(&mut self, chunk: &mut &[u8]) -> Result<(), SseDecodeError> {
+        let room = self.max_size - self.buffered_len();
+        let (part, rest) = chunk.split_at(chunk.len().min(room.max(1)));
+        self.push(part)?;
+        *chunk = rest;
+        Ok(())
+    }
+
     /// Yield the next complete SSE frame, owned. Call in a loop until `None`, then `compact()`.
     pub fn next_frame(&mut self) -> Option<Result<SseFrame<'static>, SseDecodeError>> {
         loop {
-            let remaining = &self.buf[self.consumed..];
-            let (pos, delim_len) = match find_frame_boundary_from(remaining, self.searched) {
-                Ok(found) => found,
-                Err(resume) => {
-                    self.searched = resume;
-                    return None;
-                }
-            };
-            self.searched = 0;
-            let frame_bytes = &remaining[..pos];
-
-            let frame_str = match std::str::from_utf8(frame_bytes) {
+            let frame_str = match std::str::from_utf8(self.next_block()?) {
                 Ok(s) => s,
-                Err(e) => {
-                    self.consumed += pos + delim_len;
-                    return Some(Err(SseDecodeError::InvalidUtf8(e)));
-                }
+                Err(e) => return Some(Err(SseDecodeError::InvalidUtf8(e))),
             };
-
-            let owned = parse_frame(frame_str).map(SseFrame::into_owned);
-            self.consumed += pos + delim_len;
-            if let Some(frame) = owned {
-                return Some(Ok(frame));
+            if let Some(frame) = parse_frame(frame_str) {
+                return Some(Ok(frame.into_owned()));
             }
         }
+    }
+
+    /// The bytes of the next complete frame, unread; for the rest as [`Self::next_frame`].
+    pub(crate) fn next_block(&mut self) -> Option<&[u8]> {
+        let start = self.consumed;
+        match find_frame_boundary_from(&self.buf[start..], self.searched) {
+            Ok((len, delim_len)) => {
+                self.searched = 0;
+                self.consumed += len + delim_len;
+                self.consumed += blank_lines(&self.buf[self.consumed..]);
+                Some(&self.buf[start..start + len])
+            }
+            Err(resume) => {
+                self.searched = resume;
+                None
+            }
+        }
+    }
+
+    /// The bytes behind the last complete frame.
+    pub(crate) fn rest(&self) -> &[u8] {
+        &self.buf[self.consumed..]
     }
 
     /// Drop the consumed bytes from the buffer; call it once after `next_frame` returns `None`.
@@ -260,12 +277,12 @@ impl SseDecoder {
     /// Callers must drain `next_frame()` to `None` first, or this returns
     /// `Err(SseDecodeError::IncompleteFlush)`.
     pub fn flush(&mut self) -> Option<Result<SseFrame<'static>, SseDecodeError>> {
-        if find_frame_boundary(&self.buf[self.consumed..]).is_some() {
+        if find_frame_boundary(self.rest()).is_some() {
             return Some(Err(SseDecodeError::IncompleteFlush));
         }
 
         self.searched = 0;
-        let remaining = &self.buf[self.consumed..];
+        let remaining = self.rest();
         if remaining.is_empty() {
             return None;
         }
@@ -308,6 +325,13 @@ pub fn parse_block(block: &str) -> Option<SseFrame<'_>> {
 #[inline]
 fn find_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
     find_frame_boundary_from(buf, 0).ok()
+}
+
+/// The line ends at the head of `bytes`. Ahead of a frame, they say nothing and would take its room:
+/// each is a blank line or the rest of a CRLF that a cut parted.
+fn blank_lines(bytes: &[u8]) -> usize {
+    let blank = |byte: &&u8| matches!(byte, b'\r' | b'\n');
+    bytes.iter().take_while(blank).count()
 }
 
 /// An EOL sequence that reaches the end of `buf` is read again by the next search; `Err` holds

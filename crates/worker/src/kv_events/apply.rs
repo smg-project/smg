@@ -1,5 +1,6 @@
 use std::{
     collections::{hash_map::Entry, HashMap},
+    slice,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -8,7 +9,7 @@ use kv_index::{
     salt::{content_hash_with_seed, namespace_seed},
     ApplyError, ContentHash, GroupKind, SequenceHash, StoredBlock, WorkerGroups,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::warn;
 
 use crate::{
@@ -87,31 +88,8 @@ pub fn apply_event<I: BlockIndex>(
             }
         }
         kv_cache_event::Data::Removed(removed) => {
-            match worker_blocks.admit(
-                None,
-                removed.group_idx,
-                false,
-                removed.locality,
-                removed.ownership.as_deref(),
-            ) {
-                Placement::Main => {
-                    if removed
-                        .group_idx
-                        .is_some_and(|group| worker_blocks.shown.is_main_signal(group))
-                    {
-                        worker_blocks.counters.window_only_removals += 1;
-                    }
-                    apply_removed(removed, worker_id, indexer, worker_blocks);
-                }
-                Placement::MainAndGroup(mask) => {
-                    worker_blocks.counters.window_only_removals += 1;
-                    apply_removed(removed, worker_id, indexer, worker_blocks);
-                    apply_group_removed(removed, mask, worker_blocks);
-                }
-                Placement::Group(mask) => {
-                    apply_group_removed(removed, mask, worker_blocks);
-                }
-                Placement::Skip => {}
+            if let Some(mask) = remove_indexed(removed, worker_id, indexer, worker_blocks) {
+                apply_group_removed(removed, mask, worker_blocks);
             }
         }
         kv_cache_event::Data::Cleared(cleared) => {
@@ -124,34 +102,117 @@ pub fn apply_event<I: BlockIndex>(
     }
 }
 
+/// Applies a removal to the index, and returns the group whose view has yet to take it.
+fn remove_indexed<I: BlockIndex>(
+    removed: &KvBlocksRemoved,
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) -> Option<u16> {
+    match worker_blocks.admit(
+        None,
+        removed.group_idx,
+        false,
+        removed.locality,
+        removed.ownership.as_deref(),
+    ) {
+        Placement::Main => {
+            if removed
+                .group_idx
+                .is_some_and(|group| worker_blocks.shown.is_main_signal(group))
+            {
+                worker_blocks.counters.window_only_removals += 1;
+            }
+            apply_removed(removed, worker_id, indexer, worker_blocks);
+            None
+        }
+        Placement::MainAndGroup(mask) => {
+            worker_blocks.counters.window_only_removals += 1;
+            apply_removed(removed, worker_id, indexer, worker_blocks);
+            Some(mask)
+        }
+        Placement::Group(mask) => Some(mask),
+        Placement::Skip => None,
+    }
+}
+
+/// What a batch puts off to its end, in order: a removal may name the copy of a store ahead of it.
+enum PutOff<'a> {
+    Store(&'a KvCacheEvent),
+    Removal(&'a KvBlocksRemoved, u16),
+}
+
+fn apply_put_off<'a, I: BlockIndex>(
+    put_off: impl IntoIterator<Item = PutOff<'a>>,
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) {
+    for event in put_off {
+        match event {
+            PutOff::Store(event) => apply_event(event, worker_id, indexer, worker_blocks),
+            PutOff::Removal(removed, mask) => apply_group_removed(removed, mask, worker_blocks),
+        }
+    }
+}
+
+/// Applies a batch's events. Those over the blocks a replaced publisher left are applied one by one:
+/// its groups end right behind the last of these blocks, and the rest is read without them.
+pub fn apply_events<I: BlockIndex>(
+    mut events: &[KvCacheEvent],
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) {
+    while worker_blocks.publisher_replaced() {
+        let Some((event, rest)) = events.split_first() else {
+            return;
+        };
+        apply_together(slice::from_ref(event), worker_id, indexer, worker_blocks);
+        worker_blocks.settle();
+        events = rest;
+    }
+    apply_together(events, worker_id, indexer, worker_blocks);
+}
+
 /// Stores of cache groups other than main attention come last: the engines publish them ahead of
 /// the main group's store of the same blocks.
-pub fn apply_events<I: BlockIndex>(
+fn apply_together<I: BlockIndex>(
     events: &[KvCacheEvent],
     worker_id: u32,
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    let (restarted, hybrid) = worker_blocks.shown.show_batch(events);
+    let (restarted, hybrid) = worker_blocks.show_batch(events);
     if let Some((group, group_count)) = restarted {
         main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
     }
     if hybrid && worker_blocks.groups.is_none() {
         worker_blocks.view(indexer, worker_id);
     }
-    let mut deferred = Vec::new();
+    let mut put_off = Vec::new();
     for event in events {
-        if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-            if worker_blocks.shown.is_group_store(stored) {
-                deferred.push(event);
-                continue;
+        match &event.data {
+            Some(kv_cache_event::Data::Stored(stored))
+                if worker_blocks.shown.is_group_store(stored) =>
+            {
+                put_off.push(PutOff::Store(event));
             }
+            Some(kv_cache_event::Data::Removed(removed)) if !put_off.is_empty() => {
+                let mask = remove_indexed(removed, worker_id, indexer, worker_blocks);
+                put_off.extend(mask.map(|mask| PutOff::Removal(removed, mask)));
+            }
+            // Applied ahead of the clear, not dropped: a store also names its group's kind.
+            Some(kv_cache_event::Data::Cleared(cleared))
+                if !foreign_owner(cleared.ownership.as_deref()) =>
+            {
+                apply_put_off(put_off.drain(..), worker_id, indexer, worker_blocks);
+                apply_event(event, worker_id, indexer, worker_blocks);
+            }
+            _ => apply_event(event, worker_id, indexer, worker_blocks),
         }
-        apply_event(event, worker_id, indexer, worker_blocks);
     }
-    for event in deferred {
-        apply_event(event, worker_id, indexer, worker_blocks);
-    }
+    apply_put_off(put_off, worker_id, indexer, worker_blocks);
 }
 /// The time, stored and removed block counts, and age of one batch from [`apply_batch_measured`].
 #[derive(Debug, Clone, Copy)]
@@ -183,9 +244,8 @@ pub fn apply_batch_measured<I: BlockIndex>(
             _ => {}
         }
     }
-    worker_blocks.note_publisher(batch.publisher_incarnation);
+    worker_blocks.note_publisher(batch.dp_rank, batch.publisher_incarnation);
     apply_events(&batch.events, worker_id, indexer, worker_blocks);
-    worker_blocks.note_taken(batch.publisher_incarnation, &counters_before);
     let took = started.elapsed();
     record_not_indexed(worker_url, &worker_blocks.counters, &counters_before);
     let lag = if batch.snapshot.is_some() || batch.replayed {
@@ -421,6 +481,7 @@ fn apply_group_stored<I: BlockIndex>(
         .map(|block| SequenceHash::from(block.block_hash))
         .collect();
     let (placed, unplaced) = view.stored(mask, &hashes);
+    worker_blocks.hold_unviewed(stored.group_idx, &hashes, unplaced > 0);
     worker_blocks.counters.group_stores += 1;
     worker_blocks.counters.group_blocks += placed as u64;
     worker_blocks.counters.group_unplaced += unplaced as u64;
@@ -444,6 +505,7 @@ fn apply_group_removed<H: HeldBlocks>(
             .map(|&hash| SequenceHash::from(hash))
             .collect();
         view.removed(mask, &hashes);
+        worker_blocks.release_unviewed(removed.group_idx, &hashes);
     }
 }
 
@@ -488,6 +550,7 @@ fn main_group_shown<I: BlockIndex>(
     group_count: usize,
 ) {
     let signal = worker_blocks.blocks.hashes();
+    worker_blocks.hold_signal(group, group_count, &signal);
     indexer.apply_cleared(worker_id, &mut worker_blocks.blocks);
     worker_blocks.copies.clear();
     worker_blocks.counters.main_signal_dropped += signal.len() as u64;
@@ -748,8 +811,6 @@ pub struct GroupsShown {
     non_main_groups: u64,
     /// Kept across clears, like the groups, so a snapshot replay reads as the stream did.
     main_shown: bool,
-    /// An emptied index ended a signal, and no main group was shown since.
-    ended_signal: bool,
     main_signal_groups: u64,
     main_signal_first: u32,
     overflow: Option<Box<OverflowGroups>>,
@@ -776,7 +837,6 @@ impl GroupsShown {
         match (kind, group_idx) {
             (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) => {
                 self.main_shown = true;
-                self.ended_signal = false;
                 if let Some(group) = group {
                     self.unshow_group(group);
                 }
@@ -791,17 +851,11 @@ impl GroupsShown {
                 Admission::Group(group)
             }
             (Some(_), None) => Admission::GroupNameless,
-            (None, Some(group)) => {
-                let known = self.knows_group(group);
-                if known && tokenful && self.ended_signal {
-                    self.main_signal(group);
-                }
-                match (self.is_main_signal(group), known) {
-                    (true, true) => Admission::MainAndGroup(group),
-                    (false, true) => Admission::Group(group),
-                    _ => Admission::Main,
-                }
-            }
+            (None, Some(group)) => match (self.is_main_signal(group), self.knows_group(group)) {
+                (true, true) => Admission::MainAndGroup(group),
+                (false, true) => Admission::Group(group),
+                _ => Admission::Main,
+            },
             (None, None) => Admission::Main,
         }
     }
@@ -865,6 +919,13 @@ impl GroupsShown {
                 .is_some_and(|ov| !ov.main_signal.is_empty())
     }
 
+    /// The main signal's groups: those below 64 as a mask, and the others.
+    fn main_signals(&self) -> (u64, impl Iterator<Item = u32> + '_) {
+        let overflow = self.overflow.iter();
+        let overflow = overflow.flat_map(|ov| ov.main_signal.iter().copied());
+        (self.main_signal_groups, overflow)
+    }
+
     fn main_signal(&mut self, group: u32) {
         if !self.has_main_signal() {
             self.main_signal_first = group;
@@ -903,13 +964,10 @@ impl GroupsShown {
             return None;
         }
         self.main_shown = true;
-        let signal = self.end_main_signal();
-        self.ended_signal = false;
-        signal
+        self.end_main_signal()
     }
 
-    /// The signal's groups stay known as window groups: a removal in one no longer reaches the
-    /// index, and until a main group is shown a store with tokens makes it the signal again.
+    /// The signal's groups stay known: a removal in one no longer reaches the index.
     fn end_main_signal(&mut self) -> Option<(u32, usize)> {
         let overflow_count = self
             .overflow
@@ -919,7 +977,6 @@ impl GroupsShown {
         if count == 0 {
             return None;
         }
-        self.ended_signal = true;
         self.non_main_groups |= std::mem::take(&mut self.main_signal_groups);
         if let Some(ov) = self.overflow.as_deref_mut() {
             ov.non_main.extend(ov.main_signal.drain());
@@ -977,25 +1034,30 @@ impl GroupsShown {
     }
 }
 
-/// Whose batches a state took, by their nonzero publisher incarnations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Publishers {
-    #[default]
-    Unknown,
-    One(u64),
-    /// Ranks with publishers of their own: one's restart leaves the others' groups true.
-    Several,
+/// The groups whose main signal an emptied index ended: until a main group is shown, a store with
+/// tokens makes one of them the signal again.
+#[derive(Default)]
+struct EndedSignals {
+    inline: u64,
+    overflow: FxHashSet<u32>,
 }
 
-/// The most that a batch taken since the index was last emptied says of its publisher.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum TakenSince {
-    #[default]
-    Nothing,
-    /// Only where it left a block or a window group's copy, which rest on the groups.
-    Unstamped,
-    Stamped,
+impl EndedSignals {
+    fn note(&mut self, (inline, overflow): (u64, impl Iterator<Item = u32>)) {
+        self.inline |= inline;
+        self.overflow.extend(overflow);
+    }
+
+    fn contains(&self, group: u32) -> bool {
+        self.inline & shown_bit(group) != 0 || self.overflow.contains(&group)
+    }
 }
+
+/// Ranks whose stamps a state keeps; past them one may be missing, so no groups are forgotten.
+const STAMPED_RANKS: usize = 64;
+
+/// At most this many window blocks are counted beside the group view, in 3.3 MB a worker.
+const UNVIEWED_CAP: usize = 1 << 16;
 
 /// The engines do not deduplicate physical blocks, so copies are counted per tier and a removal
 /// evicts a block only when none remains; an indexed block without a `copies` entry is a single
@@ -1006,8 +1068,16 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     copies: HashMap<SequenceHash, Copies>,
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
-    publishers: Publishers,
-    taken: TakenSince,
+    ended_signals: EndedSignals,
+    /// The last nonzero publisher incarnation of each rank.
+    stamps: Vec<(i32, u64)>,
+    /// What was shown since a publisher was replaced: `shown`, once none of its blocks is left.
+    successor: Option<GroupsShown>,
+    /// The copies a window group holds of a block, from the first one on that the group view found
+    /// no place for: it does not count those.
+    unviewed: FxHashMap<(u32, SequenceHash), u32>,
+    /// Copies are left that `unviewed` does not count.
+    uncounted: bool,
     /// 0 until a store names a width.
     block_of_record: i32,
     /// A narrower width after a clear is logged, since the model-level size that chunks requests
@@ -1029,44 +1099,122 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             view.clear();
         }
         self.copies.clear();
-        self.shown.end_main_signal();
-        self.taken = TakenSince::Nothing;
+        self.unviewed.clear();
+        self.uncounted = false;
+        self.forget_groups();
+        self.end_signals();
         self.record_before_clear = self.block_of_record;
         self.block_of_record = 0;
     }
 
-    /// A new publisher may give a group index another kind, so its first batch on an emptied index
-    /// forgets the groups; over blocks already taken they stay, since those blocks rest on them.
-    fn note_publisher(&mut self, incarnation: u64) {
-        if incarnation == 0 || self.publishers == Publishers::One(incarnation) {
+    /// A new publisher may give a group index another kind. Only a rank's own change of stamp says
+    /// that its publisher was replaced: a rank first heard may have another one beside it.
+    fn note_publisher(&mut self, dp_rank: Option<i32>, incarnation: u64) {
+        if incarnation == 0 || self.stamps.len() > STAMPED_RANKS {
             return;
         }
-        let before = std::mem::replace(&mut self.publishers, Publishers::One(incarnation));
-        match (before, self.taken) {
-            (Publishers::One(_), TakenSince::Nothing) => {
-                self.shown = GroupsShown::default();
-                if let Some(view) = &self.groups {
-                    for group in view.groups() {
-                        view.learn(group.index, Some(GroupKind::Main), 0);
-                    }
-                }
+        let rank = dp_rank.unwrap_or(0);
+        let known = self.stamps.iter().find(|&&(known, _)| known == rank);
+        if let Some(&(_, old)) = known {
+            if old == incarnation {
+                return;
             }
-            (Publishers::One(_), TakenSince::Stamped) | (Publishers::Several, _) => {
-                self.publishers = Publishers::Several;
+            // Ranks share a stamp where one relay serves them, so the old one is gone for them all.
+            self.stamps.retain(|&(_, stamp)| stamp != old);
+            if self.stamps.is_empty() {
+                self.successor = Some(GroupsShown::default());
+                self.settle();
             }
-            _ => {}
+        }
+        self.stamps.push((rank, incarnation));
+    }
+
+    fn publisher_replaced(&self) -> bool {
+        self.successor.is_some()
+    }
+
+    /// Ends a replaced publisher's groups once nothing is left that rests on them.
+    fn settle(&mut self) {
+        if self.publisher_replaced() && !self.rests_on_groups() {
+            self.forget_groups();
+            self.end_signals();
         }
     }
 
-    fn note_taken(&mut self, incarnation: u64, before: &WorkerIndexCounters) {
-        let taken = if incarnation != 0 {
-            TakenSince::Stamped
-        } else if self.blocks.len() > 0 || self.counters.group_stores > before.group_stores {
-            TakenSince::Unstamped
-        } else {
-            TakenSince::Nothing
+    fn end_signals(&mut self) {
+        self.ended_signals.note(self.shown.main_signals());
+        self.shown.end_main_signal();
+    }
+
+    /// The main signal's blocks turn into window copies, counted where one group holds one of each
+    /// and the view has placed none: its restart keeps one mark for all copies of a block.
+    fn hold_signal(&mut self, group: u32, group_count: usize, signal: &[SequenceHash]) {
+        let view = self.groups.as_deref();
+        let placed = view.is_some_and(|view| view.retained_blocks() > 0);
+        if !placed && group_count == 1 && self.copies.is_empty() {
+            self.hold_unviewed(Some(group), signal, true);
+        } else if placed || !signal.is_empty() {
+            self.uncounted = true;
+        }
+    }
+
+    /// A counted block's next copies count even where placed: the view places several that waited
+    /// as one.
+    fn hold_unviewed(&mut self, group: Option<u32>, hashes: &[SequenceHash], unplaced: bool) {
+        let Some(group) = group.filter(|_| !self.uncounted) else {
+            return;
         };
-        self.taken = self.taken.max(taken);
+        for &hash in hashes {
+            if let Some(copies) = self.unviewed.get_mut(&(group, hash)) {
+                *copies = copies.saturating_add(1);
+            } else if unplaced {
+                if self.unviewed.len() == UNVIEWED_CAP {
+                    self.unviewed = FxHashMap::default();
+                    self.uncounted = true;
+                    return;
+                }
+                self.unviewed.insert((group, hash), 1);
+            }
+        }
+    }
+
+    fn release_unviewed(&mut self, group: Option<u32>, hashes: &[SequenceHash]) {
+        let Some(group) = group.filter(|_| !self.unviewed.is_empty()) else {
+            return;
+        };
+        for &hash in hashes {
+            if let Entry::Occupied(mut copies) = self.unviewed.entry((group, hash)) {
+                *copies.get_mut() -= 1;
+                if *copies.get() == 0 {
+                    copies.remove();
+                }
+            }
+        }
+    }
+
+    /// Whether a block or a window group's copy is left, whose removal the groups must place.
+    fn rests_on_groups(&self) -> bool {
+        let viewed = |view: &WorkerGroups| view.retained_blocks() > 0 || view.pending_blocks() > 0;
+        self.blocks.len() > 0
+            || self.uncounted
+            || !self.unviewed.is_empty()
+            || self.groups.as_deref().is_some_and(viewed)
+    }
+
+    /// Keeps only what was shown since the publisher was replaced, where one was.
+    fn forget_groups(&mut self) {
+        let Some(shown) = self.successor.take() else {
+            return;
+        };
+        self.ended_signals = EndedSignals::default();
+        if let Some(view) = &self.groups {
+            for group in view.groups() {
+                if !shown.knows_group(group.index) {
+                    view.learn(group.index, Some(GroupKind::Main), 0);
+                }
+            }
+        }
+        self.shown = shown;
     }
 
     /// Runs [`Self::index_emptied`] and takes the worker's group view anew from `indexer`, which
@@ -1107,6 +1255,13 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             .filter(|&width| width > 0)
     }
 
+    fn show_batch(&mut self, events: &[KvCacheEvent]) -> (Option<(u32, usize)>, bool) {
+        if let Some(successor) = &mut self.successor {
+            successor.show_batch(events);
+        }
+        self.shown.show_batch(events)
+    }
+
     fn admit(
         &mut self,
         kind: Option<&str>,
@@ -1115,6 +1270,9 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         locality: Option<i32>,
         ownership: Option<&str>,
     ) -> Placement {
+        if let Some(successor) = &mut self.successor {
+            successor.admit(kind, group_idx, tokenful, locality, ownership);
+        }
         match self
             .shown
             .admit(kind, group_idx, tokenful, locality, ownership)
@@ -1123,6 +1281,12 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             Admission::MainSignal => {
                 self.counters.window_only_stores += 1;
                 Placement::Main
+            }
+            Admission::Group(group)
+                if tokenful && !self.shown.main_shown && self.ended_signals.contains(group) =>
+            {
+                self.shown.main_signal(group);
+                Placement::MainAndGroup(group_mask(group))
             }
             Admission::Group(group) => Placement::Group(group_mask(group)),
             Admission::MainAndGroup(group) => Placement::MainAndGroup(group_mask(group)),
@@ -1266,8 +1430,5 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
     }
 }
 
-#[cfg(test)]
-#[path = "apply/tests/groups_shown_resync.rs"]
-mod groups_shown_resync;
 #[cfg(test)]
 mod tests;

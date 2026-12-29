@@ -39,7 +39,7 @@ fn profile_of(name: &str) -> ProfileSpec {
 fn shadowed_by(live: &str, twin: &str) -> PolicySpec {
     let mut document = preset(live);
     document.profiles.insert("twin".into(), profile_of(twin));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     document
 }
 
@@ -57,7 +57,7 @@ fn a_place_whose_binding_names_a_shadow_is_not_one_picks() {
     let mut document = shadowed_by("round_robin", "random");
     let mut plain = document.bindings[0].clone();
     plain.matcher.model = "alpha-*".to_owned();
-    plain.shadow = None;
+    plain.compare = None;
     let pattern = document.bindings[0].matcher.model.clone();
     document.bindings.insert(0, plain);
     let engine = engine_of(&document);
@@ -78,7 +78,7 @@ fn a_place_whose_binding_names_a_shadow_is_not_one_picks() {
         in_the_way,
     };
     assert_eq!(engine.not_alone(), Some(named));
-    assert_eq!(in_the_way.to_string(), "the binding's shadow");
+    assert_eq!(in_the_way.to_string(), "the binding's compare profile");
 
     let unshadowed = engine.place_for("alpha-1", Phase::Single);
     assert!(matches!(unshadowed, Place::Alone(_)), "{unshadowed:?}");
@@ -187,7 +187,7 @@ fn a_pairs_place_is_not_one_picks_on_the_side_that_names_a_shadow() {
     let twin = document.profiles["decode"].clone();
     document.profiles.insert("twin".into(), twin);
     let sides = [("decode".to_owned(), "twin".to_owned())];
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into()));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(sides.into()));
     let (plain, engine) = (engine_of(&pair), engine_of(&document));
 
     let before = plain.place_for(MODEL, Phase::Decode);
@@ -421,7 +421,7 @@ fn no_ruled_place_that_asks_more_is_one_picks() {
     shadowed
         .profiles
         .insert("twin".into(), profile_of("random"));
-    shadowed.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    shadowed.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let mut canaried = ruled_by("round_robin", delegate);
     canaried
         .profiles
@@ -898,7 +898,7 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
         let mut shadowed = document.clone();
         let twin = profile_of("random");
         shadowed.profiles.insert("twin".into(), twin);
-        shadowed.bindings[at].shadow = Some(ShadowSpec::Profile("twin".into()));
+        shadowed.bindings[at].compare = Some(ShadowSpec::Profile("twin".into()));
         turned.push((format!("a shadow on binding {at}"), shadowed));
         let mut canaried = document.clone();
         let next = profile_of("random");

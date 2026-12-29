@@ -594,7 +594,9 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
     assert!(loads.progress.load(Ordering::Relaxed) >= 9);
 
     let (seqs, seq8_stamped) = timed("read refilled burst", async {
-        let mut seqs = Vec::new();
+        const MAX_LOAD_ONLY_SKIPPED: usize = 64;
+        let mut seqs = Vec::with_capacity(8);
+        let mut load_only_skipped = 0usize;
         let mut seq8_stamped = false;
         while seqs.len() < 8 {
             let batch = stream.message().await.expect("ok").expect("burst batch");
@@ -602,6 +604,11 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
                 assert_eq!(load.running_requests, 5);
                 if load.load_only {
                     assert!(!batch.replayed);
+                    load_only_skipped += 1;
+                    assert!(
+                        load_only_skipped <= MAX_LOAD_ONLY_SKIPPED,
+                        "too many load_only frames while draining refilled burst"
+                    );
                     continue;
                 }
                 if batch.sequence_number == 8 {
@@ -611,6 +618,15 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
             assert!(
                 !batch.replayed,
                 "a lag refill carries no mark: its age is the subscriber's own delay"
+            );
+            assert_eq!(batch.events.len(), 1, "expected 1 event in {batch:?}");
+            let Some(common::kv_cache_event::Data::Stored(stored)) = &batch.events[0].data else {
+                panic!("expected Stored event, got {:?}", batch.events[0].data);
+            };
+            let hashes: Vec<i64> = stored.blocks.iter().map(|b| b.block_hash).collect();
+            assert_eq!(
+                hashes,
+                vec![i64::try_from(batch.sequence_number + 1).expect("hash fits i64")]
             );
             seqs.push(batch.sequence_number);
         }

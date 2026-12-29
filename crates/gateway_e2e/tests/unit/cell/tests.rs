@@ -1463,17 +1463,25 @@ fn in_turn_of_a_send_at_once_is_refused() {
 }
 
 #[test]
-fn answers_param_written_as_null_is_refused() {
-    for value in ["null", "~", ""] {
-        let null = edited(
-            "      code: rate_limited\n",
-            &format!("      code: rate_limited\n      param: {value}\n"),
-        );
-        let got = refusal(&null);
-        assert!(
-            got.contains("`answers.param` is null: name a parameter, or leave the key out"),
-            "{value:?}: {got}"
-        );
+fn answers_param_and_message_written_as_null_are_refused() {
+    for (key, expected) in [
+        (
+            "param",
+            "`answers.param` is null: name a parameter, or leave the key out",
+        ),
+        (
+            "message",
+            "`answers.message` is null: write a message, or leave the key out",
+        ),
+    ] {
+        for value in ["null", "~", ""] {
+            let null = edited(
+                "      code: rate_limited\n",
+                &format!("      code: rate_limited\n      {key}: {value}\n"),
+            );
+            let got = refusal(&null);
+            assert!(got.contains(expected), "{key}={value:?}: {got}");
+        }
     }
 }
 
@@ -1960,7 +1968,23 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (worker("ranks: 2"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: openai"),
-            "the worker `idle`: `workers[].provider`",
+            "the worker `idle`: `workers[].provider` without `joins: later`",
+        ),
+        (
+            worker("provider: openai\n    joins: later\n    wire: grpc"),
+            "the worker `idle`: `workers[].provider` with `wire: grpc` or a `role`",
+        ),
+        (
+            worker("provider: openai\n    joins: later\n    role: decode"),
+            "the worker `idle`: `workers[].provider` with `wire: grpc` or a `role`",
+        ),
+        (
+            worker("provider: openai").replacen(
+                "workers:",
+                "controller: { replicas: [lead] }\nworkers:",
+                1,
+            ),
+            "`workers[].provider` under `controller`",
         ),
         (
             step("pause: idle"),
@@ -2050,10 +2074,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 2 of the expected answers: `received.fleet`",
         ),
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
-        (
-            worker("provider: ~"),
-            "the worker `idle`: `workers[].provider`",
-        ),
         (
             step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
             "step 3 of the script: `state_load.rank`",
@@ -2691,6 +2711,10 @@ expect:
         (
             "shows: Null joins.\nworkers: [{ name: a, joins: ~ }]\nscript: [{ send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
             "the worker `a`: `joins` is null",
+        ),
+        (
+            "shows: Null provider.\nworkers: [{ name: a, provider: ~ }]\nscript: [{ send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "the worker `a`: `provider` is null",
         ),
         (
             "shows: No start worker.\nworkers: [{ name: a, joins: later }]\nscript: [{ join: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
