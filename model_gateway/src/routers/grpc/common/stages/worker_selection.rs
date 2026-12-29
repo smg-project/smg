@@ -58,7 +58,7 @@ use crate::{
             pd_admission::{self, PdAdmissionGuard, Tried},
             place_request::seeds,
             placement::{
-                self, CandidateFilter, EngineMiss, PairFailure, PipelinePin, Placed,
+                self, CandidateFilter, EngineMiss, OneDecodeRoom, PairFailure, PipelinePin, Placed,
                 PlacementFailure, PlacementInputs, RefusalSite, WorkerRole,
             },
             prefill_admission::{
@@ -563,7 +563,7 @@ struct SelectionInputs<'a> {
     model_id: &'a str,
     paid_admission: Option<Arc<str>>,
     compiled_reading: bool,
-    one_decode_room: bool,
+    one_decode_room: OneDecodeRoom,
 }
 
 fn one_decode_room(
@@ -572,12 +572,13 @@ fn one_decode_room(
     has_media: bool,
     compiled_reading: bool,
     sampling_n: u32,
-) -> bool {
-    mode == WorkerSelectionMode::PrefillDecode
-        && one_text_prompt
-        && !has_media
-        && !compiled_reading
-        && sampling_n <= 1
+) -> OneDecodeRoom {
+    let text = mode == WorkerSelectionMode::PrefillDecode && one_text_prompt && !has_media;
+    match sampling_n {
+        _ if !text || compiled_reading => OneDecodeRoom::Never,
+        0 | 1 => OneDecodeRoom::Always,
+        _ => OneDecodeRoom::Sequential,
+    }
 }
 
 fn first_one_decode_room(
@@ -586,7 +587,7 @@ fn first_one_decode_room(
     prep: &PreparationOutput,
     has_media: bool,
     compiled_reading: bool,
-) -> bool {
+) -> OneDecodeRoom {
     let one_text_prompt = match prep {
         PreparationOutput::Chat { .. }
         | PreparationOutput::Messages { .. }
@@ -609,7 +610,7 @@ fn plan_one_decode_room(
     mode: WorkerSelectionMode,
     plan: &ExecutionPlan,
     compiled_reading: bool,
-) -> bool {
+) -> OneDecodeRoom {
     match plan {
         ExecutionPlan::PrefillDecode(req) => one_decode_room(
             mode,
@@ -621,7 +622,7 @@ fn plan_one_decode_room(
         ExecutionPlan::EncodePrefillDecode { .. }
         | ExecutionPlan::Single(_)
         | ExecutionPlan::Batch { .. }
-        | ExecutionPlan::EmbedBatch { .. } => false,
+        | ExecutionPlan::EmbedBatch { .. } => OneDecodeRoom::Never,
     }
 }
 
@@ -3169,7 +3170,7 @@ impl WorkerSelectionStage {
                 missed: None,
                 paid_admission,
                 paid_admission_kept: None,
-                one_decode_room: false,
+                one_decode_room: OneDecodeRoom::Never,
             },
             stated,
             answer,
@@ -8382,7 +8383,8 @@ mod tests {
         }
 
         #[test]
-        fn a_sequential_pd_pair_with_two_samples_gives_up_full_target_on_first_attempt_and_retry() {
+        fn a_sequential_pd_pair_with_two_samples_keeps_its_full_target_on_first_attempt_and_retry()
+        {
             counted_alone(|counted| async move {
                 const PAIR: [&str; 2] = ["grpc://127.0.0.1:8496", "grpc://127.0.0.1:8497"];
                 let _on = pd_admission::disable_for_thread(false);
@@ -8473,11 +8475,12 @@ mod tests {
                         assert_eq!(ctx.input.request_type.sampling_n(), 2);
                         let (asked, own) = execute_recorded(&stage, &mut ctx)
                             .await
-                            .expect("local fallback places vllm n=2");
+                            .expect("vllm n=2 first attempt kept on full decode");
                         assert!(
-                            asked == 0 && own > 0,
-                            "vllm n=2 first attempt must give up full target: ({asked}, {own})"
+                            asked > 0 && own == 0,
+                            "vllm n=2 first attempt keeps the controller's pick: ({asked}, {own})"
                         );
+                        assert_eq!(store.live(gw), 1);
                         let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
                         let (prefill_guard, count) = ahead.sent();
                         count.count();
@@ -8485,11 +8488,6 @@ mod tests {
                     }
                     released_before_ttl("first attempt lease released", &store, gw, first_started)
                         .await;
-                    assert_eq!(
-                        placed_without_controller(&app, &["reason=\"no-target-held\""])
-                            - before_no_target,
-                        1
-                    );
 
                     let retry_started = Instant::now();
                     {
@@ -8505,11 +8503,12 @@ mod tests {
                         let mut retry_ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Vllm));
                         let (asked, own) = reselect_recorded(&stage, &mut retry_ctx, &plan)
                             .await
-                            .expect("local fallback places vllm n=2 retry");
+                            .expect("vllm n=2 retry kept on full decode");
                         assert!(
-                            asked == 0 && own > 0,
-                            "vllm n=2 retry must give up full target: ({asked}, {own})"
+                            asked > 0 && own == 0,
+                            "vllm n=2 retry keeps the controller's pick: ({asked}, {own})"
                         );
+                        assert_eq!(store.live(gw), 1);
                         let ahead = retry_ctx.pd_prefill_guard.take().expect("prefill guard");
                         let (prefill_guard, count) = ahead.sent();
                         count.count();
@@ -8519,7 +8518,7 @@ mod tests {
                     assert_eq!(
                         placed_without_controller(&app, &["reason=\"no-target-held\""])
                             - before_no_target,
-                        2
+                        0
                     );
 
                     stop.send(()).expect("the controller still serves");
@@ -9732,7 +9731,7 @@ mod tests {
                     false,
                     false,
                     ExecutionPlan::PrefillDecode(vllm_proto(1, false, false)),
-                    true,
+                    OneDecodeRoom::Always,
                 ),
                 (
                     "pd n=1 sglang text",
@@ -9741,7 +9740,7 @@ mod tests {
                     false,
                     false,
                     ExecutionPlan::PrefillDecode(sglang_proto(1, false)),
-                    true,
+                    OneDecodeRoom::Always,
                 ),
                 (
                     "pd n=1 tokenspeed text",
@@ -9750,7 +9749,7 @@ mod tests {
                     false,
                     false,
                     ExecutionPlan::PrefillDecode(ts_proto(1, false)),
-                    true,
+                    OneDecodeRoom::Always,
                 ),
                 (
                     "pd n=1 compiled template",
@@ -9759,7 +9758,7 @@ mod tests {
                     false,
                     true,
                     ExecutionPlan::PrefillDecode(sglang_proto(1, false)),
-                    false,
+                    OneDecodeRoom::Never,
                 ),
                 (
                     "pd n=1 tokenspeed mm",
@@ -9768,7 +9767,7 @@ mod tests {
                     true,
                     false,
                     ExecutionPlan::PrefillDecode(ts_proto(1, true)),
-                    false,
+                    OneDecodeRoom::Never,
                 ),
                 (
                     "pd n=1 vllm media refs",
@@ -9777,7 +9776,7 @@ mod tests {
                     true,
                     false,
                     ExecutionPlan::PrefillDecode(vllm_proto(1, false, true)),
-                    false,
+                    OneDecodeRoom::Never,
                 ),
                 (
                     "pd n=2 vllm text",
@@ -9786,7 +9785,16 @@ mod tests {
                     false,
                     false,
                     ExecutionPlan::PrefillDecode(vllm_proto(2, false, false)),
+                    OneDecodeRoom::Sequential,
+                ),
+                (
+                    "pd n=2 vllm compiled template",
+                    pd,
+                    2,
                     false,
+                    true,
+                    ExecutionPlan::PrefillDecode(vllm_proto(2, false, false)),
+                    OneDecodeRoom::Never,
                 ),
                 (
                     "pd n=2 sglang text",
@@ -9795,7 +9803,7 @@ mod tests {
                     false,
                     false,
                     ExecutionPlan::PrefillDecode(sglang_proto(2, false)),
-                    false,
+                    OneDecodeRoom::Sequential,
                 ),
                 (
                     "pd n=2 tokenspeed mm",
@@ -9804,7 +9812,7 @@ mod tests {
                     true,
                     false,
                     ExecutionPlan::PrefillDecode(ts_proto(2, true)),
-                    false,
+                    OneDecodeRoom::Never,
                 ),
                 (
                     "epd n=1 text",
@@ -9813,7 +9821,7 @@ mod tests {
                     false,
                     false,
                     ExecutionPlan::PrefillDecode(sglang_proto(1, false)),
-                    false,
+                    OneDecodeRoom::Never,
                 ),
                 (
                     "epd n=1 vllm push mm",
@@ -9824,7 +9832,7 @@ mod tests {
                     ExecutionPlan::EncodePrefillDecode {
                         request: vllm_proto(1, true, false),
                     },
-                    false,
+                    OneDecodeRoom::Never,
                 ),
                 (
                     "epd n=2 sglang prepared",
@@ -9835,7 +9843,7 @@ mod tests {
                     ExecutionPlan::EncodePrefillDecode {
                         request: sglang_proto(2, false),
                     },
-                    false,
+                    OneDecodeRoom::Never,
                 ),
                 (
                     "single n=1",
@@ -9844,7 +9852,7 @@ mod tests {
                     false,
                     false,
                     ExecutionPlan::Single(ProtoRequest::Generate(vllm_proto(1, false, false))),
-                    false,
+                    OneDecodeRoom::Never,
                 ),
             ];
             for (name, mode, n, has_media, compiled, plan, expected) in cases {
@@ -9898,48 +9906,72 @@ mod tests {
                 format: TranscriptionResponseFormat::Json,
                 family: FAMILIES[0],
             };
-            assert!(first_one_decode_room(
-                pd,
-                &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                &single_cmpl,
-                false,
-                false
-            ));
-            assert!(!first_one_decode_room(
-                pd,
-                &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                &batch_cmpl,
-                false,
-                false
-            ));
-            assert!(!plan_one_decode_room(pd, &batch_plan, false));
-            assert!(!first_one_decode_room(
-                pd,
-                &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                &empty_cmpl,
-                false,
-                false
-            ));
-            assert!(!first_one_decode_room(
-                pd,
-                &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                &transcription,
-                false,
-                false
-            ));
+            assert_eq!(
+                first_one_decode_room(
+                    pd,
+                    &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                    &single_cmpl,
+                    false,
+                    false
+                ),
+                OneDecodeRoom::Always
+            );
+            let cmpl_two = CompletionRequest {
+                n: Some(2),
+                ..cmpl_one.clone()
+            };
+            for request in [cmpl_one.clone(), cmpl_two] {
+                assert_eq!(
+                    first_one_decode_room(
+                        pd,
+                        &RequestType::Completion(Arc::new(request)),
+                        &batch_cmpl,
+                        false,
+                        false
+                    ),
+                    OneDecodeRoom::Never
+                );
+            }
+            assert_eq!(
+                plan_one_decode_room(pd, &batch_plan, false),
+                OneDecodeRoom::Never
+            );
+            assert_eq!(
+                first_one_decode_room(
+                    pd,
+                    &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                    &empty_cmpl,
+                    false,
+                    false
+                ),
+                OneDecodeRoom::Never
+            );
+            assert_eq!(
+                first_one_decode_room(
+                    pd,
+                    &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                    &transcription,
+                    false,
+                    false
+                ),
+                OneDecodeRoom::Never
+            );
             let embed = PreparationOutput::Embedding {
                 inputs: vec![EmbeddingInput {
                     text: Some("Hi".to_owned()),
                     token_ids: vec![1],
                 }],
             };
-            assert!(!first_one_decode_room(
-                pd,
-                &RequestType::Completion(Arc::new(cmpl_one)),
-                &embed,
-                false,
-                false
-            ));
+            assert_eq!(
+                first_one_decode_room(
+                    pd,
+                    &RequestType::Completion(Arc::new(cmpl_one)),
+                    &embed,
+                    false,
+                    false
+                ),
+                OneDecodeRoom::Never
+            );
         }
     }
 
