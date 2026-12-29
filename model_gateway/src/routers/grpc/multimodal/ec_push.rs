@@ -18,7 +18,7 @@ use crate::routers::{
         backend_client::get_backend_client,
         context::EncodeWorkerAssignment,
         proto_wrapper::{ProtoGenerateRequest, ProtoGenerateResponse},
-        utils::tonic_ext::TonicStatusExt,
+        utils::tonic_ext::{LogStatus, TonicStatusExt},
     },
 };
 
@@ -137,7 +137,8 @@ impl PushEncodePlan {
 
 /// A failed dial's status names the encoder's address for the log; the client's answer omits it.
 fn encode_start_failure(status: &tonic::Status) -> Response {
-    tracing::warn!(error = %status, "The encoder did not start the encode call");
+    tracing::warn!(error = %LogStatus(status), "The encoder did not start the encode call");
+    tracing::debug!(error = %status, "Worker failure text");
     status.to_http_error("ec_encode_failed", status.client_message().to_string())
 }
 
