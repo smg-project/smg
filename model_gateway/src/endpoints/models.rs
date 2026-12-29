@@ -25,7 +25,7 @@ use smg_worker::{
         basic::{RuntimeType, Worker},
         endpoint::Endpoint,
     },
-    registry::PublishedModelAlias,
+    registry::{ExternalReadinessScope, PublishedModelAlias},
 };
 use tracing::{debug, warn};
 
@@ -498,13 +498,19 @@ async fn fetch_upstream_models(
     router: ExternalRouterSpec,
     page: Option<&messages::ListModelsQuery>,
 ) -> Option<UpstreamModels> {
-    let urls = registry.healthy_external_urls(|provider| router.takes(provider));
+    let custom = router.may_take_custom_provider();
+    let scope = ExternalReadinessScope::new(None, None, false, |p| router.takes(p), custom);
+    let lists = registry.healthy_external_urls(scope);
+    let unique_urls: Vec<_> = lists.flat_map(|urls| urls.to_vec()).collect();
 
-    if urls.is_empty() {
+    if unique_urls.is_empty() {
         return None;
     }
 
-    debug!("Trying {} upstream(s) for model discovery", urls.len());
+    debug!(
+        "Trying {} upstream(s) for model discovery",
+        unique_urls.len()
+    );
 
     let auth = match HeaderValue::from_str(&format!("Bearer {bearer_token}")) {
         Ok(v) => Some(v),
@@ -514,7 +520,7 @@ async fn fetch_upstream_models(
         }
     };
 
-    let mut pending: Vec<_> = urls
+    let mut pending: Vec<_> = unique_urls
         .into_iter()
         .map(|url| {
             Box::pin(fetch_models_from(

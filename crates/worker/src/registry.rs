@@ -741,7 +741,7 @@ pub(crate) struct ProbeSnapshot {
     pub(crate) origin: Option<WorkerOrigin>,
 }
 
-type ExternalUrls = FxHashMap<Option<ProviderType>, Vec<Arc<str>>>;
+type ExternalUrls = [Arc<Vec<Arc<str>>>; ANY_PROV];
 
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
@@ -1239,33 +1239,39 @@ impl<G: Generation> WorkerRegistry<G> {
             .try_fold(0u64, |sum, p| Some(sum.wrapping_add(load(p)?)))
     }
 
-    /// URLs of the healthy external workers whose
-    /// [provider](crate::worker::WorkerSpec::reached_provider) `takes` accepts; reads no worker.
+    /// URLs of the healthy external workers that reach a provider of `scope`: one shared list for
+    /// each kind of provider in it. Reads no worker.
     pub fn healthy_external_urls(
         &self,
-        takes: impl Fn(Option<&ProviderType>) -> bool,
-    ) -> Vec<Arc<str>> {
-        let urls = self.healthy_external_urls.load();
-        let taken = urls.iter().filter(|(p, _)| takes(p.as_ref()));
-        taken.flat_map(|(_, urls)| urls).cloned().collect()
+        scope: ExternalReadinessScope,
+    ) -> impl Iterator<Item = Arc<Vec<Arc<str>>>> {
+        let urls = self.healthy_external_urls.load_full();
+        (0..ANY_PROV)
+            .filter(move |p| scope.1 & (1 << p) != 0)
+            .map(move |p| Arc::clone(&urls[p]))
     }
 
-    /// Each writer of the fleet or of an external worker's readiness calls this behind its write, so
-    /// the last call has seen every write. Takes no lock under `external_urls_update`.
-    fn keep_healthy_external_urls(&self) {
-        // Dropped behind the lock: it can be the last reference to a fleet.
-        let fleet;
+    /// Lists `workers` as their status is now, `anew` for the members of a published fleet. Called
+    /// behind each write of either, so the last call has seen every write.
+    fn list_external_urls<'w>(&self, workers: impl Iterator<Item = &'w dyn Worker>, anew: bool) {
         let _one_at_a_time = self.external_urls_update.lock();
-        fleet = self.global_generation();
-        let mut by_provider = ExternalUrls::default();
-        for worker in fleet.members().iter() {
+        let mut urls = ExternalUrls::default();
+        if !anew {
+            urls.clone_from(&self.healthy_external_urls.load());
+        }
+        for worker in workers {
             let spec = &worker.metadata().spec;
-            if spec.runtime_type == RuntimeType::External && worker.is_healthy() {
-                let urls = by_provider.entry(spec.reached_provider()).or_default();
-                urls.push(worker.url().into());
+            if spec.runtime_type == RuntimeType::External {
+                let listed = Arc::make_mut(&mut urls[prov_slot(spec.reached_provider().as_ref())]);
+                if !anew {
+                    listed.retain(|url| **url != *worker.url());
+                }
+                if worker.is_healthy() {
+                    listed.push(worker.url().into());
+                }
             }
         }
-        self.healthy_external_urls.store(Arc::new(by_provider));
+        self.healthy_external_urls.store(Arc::new(urls));
     }
 
     /// Every status write to a registered worker goes through here, or the external readiness
@@ -1309,7 +1315,7 @@ impl<G: Generation> WorkerRegistry<G> {
             });
         worker.set_status(new_status);
         if guard.is_some_and(|guard| guard.2 > 0) {
-            self.keep_healthy_external_urls();
+            self.list_external_urls([worker].into_iter().chain(predecessor), false);
         }
     }
 
@@ -3897,14 +3903,17 @@ impl<G: Generation> WorkerRegistry<G> {
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
-        update.changed = false;
+        let members_changed = std::mem::take(&mut update.changed);
         update.cards_changed = false;
         self.sync_pending_promotions_flag(update);
         #[cfg(any(test, feature = "test-util"))]
         {
             update.builds += 1;
         }
-        self.keep_healthy_external_urls();
+        if members_changed {
+            let fleet = self.global_generation();
+            self.list_external_urls(fleet.members().iter().map(|worker| &**worker), true);
+        }
         previous
     }
 
