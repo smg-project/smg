@@ -1616,7 +1616,8 @@ fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
     let next = list(2, 2);
     drop(std::mem::replace(&mut room.workers, Arc::clone(&next)));
     room.admitted.swept(&room.clock, start);
-    assert_eq!(room.first(), (0.0, 0.0, 0), "the load limits count nobody");
+    room.admitted
+        .uses(|row| panic!("no row between two lists: {row:?}"));
     assert!(!room.load_limits.unstaffed(), "no pool with no worker");
     assert!(room.load_limits.unlisted(), "no list stands");
     assert!(!room.load_limits.unlisted(), "said once");
@@ -5753,36 +5754,12 @@ fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reap
     });
     assert!(healthy_text.is_empty(), "{healthy_text}");
 
-    // Dropping a healthy room emits the final last-worker warning and closes it with retirement.
     drop((list2, lim2));
     let healthy_retire = super::edges::tests::logged(|| {
         admitted.swept(&clock, now + Duration::from_secs(3));
     });
     assert_eq!(admitted.retained_rooms(), (0, 0, 0));
-    let lines: Vec<_> = healthy_retire.lines().collect();
-    assert_eq!(lines.len(), 2, "{healthy_retire}");
-    for word in [
-        "WARN",
-        "counts no worker",
-        "admission=batch",
-        "model=model-a",
-        room2.as_str(),
-        "role=single",
-        "load_limit=0",
-    ] {
-        assert!(lines[0].contains(word), "{word}: {}", lines[0]);
-    }
-    for word in [
-        "INFO",
-        "an admission's load limit is retired: no list names the model",
-        "admission=batch",
-        "model=model-a",
-        room2.as_str(),
-        "role=single",
-        "load_limit=0",
-    ] {
-        assert!(lines[1].contains(word), "{word}: {}", lines[1]);
-    }
+    assert!(healthy_retire.is_empty(), "{healthy_retire}");
 
     // Reappearing healthy again stays quiet; reappearing uncounted warns cleanly.
     let worker3 = ready_worker(url, MODEL);

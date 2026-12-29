@@ -907,6 +907,15 @@ impl LoadLimits {
         members < 2 || members & UNLISTED != 0
     }
 
+    /// The pool was listed and no list of it lives: the next request brings the next list, so a
+    /// count of no worker says nothing of the workers that stay. A request can leave out the
+    /// encoders' list, so their pool is never between two.
+    fn between_lists(&self, pool: usize, lists: &[Listed]) -> bool {
+        pool != Self::ENCODERS
+            && self.members[pool].load(Relaxed) & !UNLISTED != 0
+            && !lists.iter().any(listed_live)
+    }
+
     /// Read the latch before the counts. A concurrent close invalidates that read
     /// before an arrival can see an obsolete open level.
     fn latched(&self) {
@@ -4479,7 +4488,8 @@ impl Admitted {
         for known in known {
             if let Some(admission) = self.admissions.get(known.admission) {
                 let (load_limits, said) = (&known.load_limits, &mut known.said);
-                load_limits.say(said, &admission.name, &known.model, payloads);
+                let between = |pool: usize| load_limits.between_lists(pool, &known.lists[pool]);
+                load_limits.say(said, between, &admission.name, &known.model, payloads);
             }
         }
     }
@@ -4915,7 +4925,8 @@ impl Admitted {
             };
             let load_limits = &known.load_limits;
             for (load_limit, (rule, counted)) in load_limits.limits().enumerate() {
-                if load_limits.counts_nothing(rule) {
+                let between = || load_limits.between_lists(rule.pool, &known.lists[rule.pool]);
+                if load_limits.counts_nothing(rule) || (counted.load(Relaxed) == 0 && between()) {
                     continue;
                 }
                 let (used, ceiling, without_window) = kept.held(load_limits, load_limit, rule);
