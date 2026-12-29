@@ -126,6 +126,10 @@ REQUEST_TIMEOUT_SECS = 600.0
 #: clamps it: the engine gets a second to answer the shape before the request
 #: counts as failed and the pass ends on the budget.
 REQUEST_TIMEOUT_FLOOR_SECS = 1.0
+#: An engine refuses a flush while it retires the last requests or copies their
+#: blocks to a host cache: a refused flush is asked again this often, this long.
+FLUSH_RETRY_SECS = 0.25
+FLUSH_WAIT_SECS = 5.0
 #: The running window the staircase assumes when the engine's configuration
 #: does not state one (the engines' common default).
 DEFAULT_WINDOW = 128
@@ -729,6 +733,11 @@ class WarmupWire(Protocol):
     def close(self) -> Any: ...
 
 
+class FlushRefused(RuntimeError):
+    """An engine's answer that it does not flush now: worth asking again,
+    unlike an error."""
+
+
 #: The finishes with which an engine ends a request it did not run to its
 #: end: refused at admission (a prompt past its input bound, a parameter its
 #: scheduler rejects) or cut short (a pause, a failure). Whatever the reason,
@@ -1018,12 +1027,20 @@ def _one_line(text: str) -> str:
 def _flush(wire: WarmupWire, log: logging.Logger) -> tuple[bool, str | None]:
     """The engine's cache flushed, best effort; the outcome is logged, never
     raised. Returns whether it was, and the refusal's words when it was not."""
-    try:
-        return bool(wire.flush_cache()), None
-    except Exception as error:  # noqa: BLE001 -- the flush is a courtesy to the next requests
-        refusal = _refusal(error)
-        log.info("The warm-up's cache flush was not accepted: %s", refusal)
-        return False, refusal
+    started = time.monotonic()
+    while True:
+        again, refusal = True, None
+        try:
+            if wire.flush_cache():
+                return True, None
+        except Exception as error:  # noqa: BLE001 -- the flush is a courtesy to the next requests
+            again, refusal = isinstance(error, FlushRefused), _refusal(error)
+        secs = time.monotonic() - started
+        if not again or secs >= FLUSH_WAIT_SECS:
+            words = refusal or "no reason given"
+            log.info("The warm-up's cache flush was not accepted: %s (in %.1f s)", words, secs)
+            return False, refusal
+        time.sleep(FLUSH_RETRY_SECS)
 
 
 def run_warmup(

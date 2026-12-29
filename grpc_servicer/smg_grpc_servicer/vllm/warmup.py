@@ -41,6 +41,9 @@ from typing import Any
 
 from smg_grpc_servicer.vllm.config_view import EngineConfigView
 from smg_grpc_servicer.warmup import (
+    FLUSH_RETRY_SECS,
+    FLUSH_WAIT_SECS,
+    FlushRefused,
     WarmupInputs,
     WarmupPlan,
     WarmupReport,
@@ -145,7 +148,7 @@ class GrpcWire:
         if not success and (message := str(getattr(response, "message", "") or "")):
             # The servicer answered the refusal with its reason: raised, the
             # warm-up's end line carries the words as it does for a raised status.
-            raise RuntimeError(message)
+            raise FlushRefused(message)
         return success
 
     def close(self) -> None:
@@ -202,7 +205,15 @@ class EngineWire:
     async def flush_cache(self) -> bool:
         from smg_grpc_servicer.vllm.admin import _reset_prefix_cache
 
-        return bool(await _reset_prefix_cache(self._engine))
+        async def reset() -> None:
+            while not await _reset_prefix_cache(self._engine):
+                await asyncio.sleep(FLUSH_RETRY_SECS)
+
+        try:
+            await asyncio.wait_for(reset(), FLUSH_WAIT_SECS)
+        except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041 -- two classes on 3.10
+            raise FlushRefused(f"not reset within {FLUSH_WAIT_SECS:g} s") from None
+        return True
 
     async def close(self) -> None:
         return None

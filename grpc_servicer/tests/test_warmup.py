@@ -698,10 +698,11 @@ def test_a_flush_the_engine_refuses_is_a_line_not_a_failure(caplog):
 
 
 @pytest.mark.parametrize("module", [vllm_warmup, sglang_warmup, tokenspeed_warmup])
-def test_a_flush_the_servicer_answers_as_refused_raises_its_message(module):
+def test_a_flush_the_servicer_answers_as_refused_raises_its_message(module, monkeypatch):
     """A refusal the servicer answers (success false, with its reason) reaches
     the warm-up's end line like a raised status: the wire raises the message.
     An answer with no words stays a plain False; success stays True."""
+    monkeypatch.setattr(warmup, "FLUSH_WAIT_SECS", 0)
     wire = module.GrpcWire.__new__(module.GrpcWire)
     refused = common_pb2.FlushCacheResponse(
         success=False, message="KV prefix cache reset refused; requests may be in flight"
@@ -719,6 +720,98 @@ def test_a_flush_the_servicer_answers_as_refused_raises_its_message(module):
         FlushCache=lambda request, timeout=None: common_pb2.FlushCacheResponse(success=True)
     )
     assert wire.flush_cache() is True
+
+
+class _BusyEngine(sgl_grpc.SglangSchedulerServicer):
+    """A stand-in that refuses its first ``refusals`` flushes in the words a
+    busy SGLang's refusal reaches the wire; with a ``code`` every flush errors."""
+
+    def __init__(self, refusals=0, code=None):
+        self.refusals, self.code, self.asks = refusals, code, 0
+
+    def Generate(self, request, context):
+        yield sgl_pb.GenerateResponse(complete=sgl_pb.GenerateComplete())
+
+    def FlushCache(self, request, context):
+        self.asks += 1
+        if self.code is not None:
+            context.abort(self.code, "the scheduler is gone")
+        if self.asks <= self.refusals:
+            return common_pb2.FlushCacheResponse(success=False, message="failed")
+        return common_pb2.FlushCacheResponse(success=True)
+
+
+def _warm_up_busy(engine):
+    server, target = _serve(sgl_grpc.add_SglangSchedulerServicer_to_server, engine)
+    wire = sglang_warmup.warmup_wire(target)
+    try:
+        started = time.monotonic()
+        report = run_warmup(plan_warmup(SMALL, "fast"), wire, budget_secs=30)
+        return report, time.monotonic() - started
+    finally:
+        wire.close()
+        server.stop(0)
+
+
+def test_a_flush_a_busy_engine_refuses_is_asked_again_until_it_is_accepted(monkeypatch, caplog):
+    """An engine with a host cache refuses a flush while the last blocks are
+    still being copied out: a moment later it accepts the same call."""
+    monkeypatch.setattr(warmup, "FLUSH_RETRY_SECS", 0.01, raising=False)
+    caplog.set_level(logging.INFO, logger="smg_grpc_servicer.warmup")
+    engine = _BusyEngine(refusals=3)
+    report, _ = _warm_up_busy(engine)
+    assert (report.flushed, report.flush_refusal, engine.asks) == (True, None, 4)
+    assert "not flushed" not in report.summary() and "not accepted" not in caplog.text
+
+
+def test_a_flush_refused_for_ever_ends_after_the_wait_with_one_line(monkeypatch, caplog):
+    monkeypatch.setattr(warmup, "FLUSH_WAIT_SECS", 0.3, raising=False)
+    monkeypatch.setattr(warmup, "FLUSH_RETRY_SECS", 0.02, raising=False)
+    caplog.set_level(logging.INFO, logger="smg_grpc_servicer.warmup")
+    engine = _BusyEngine(refusals=10**6)
+    report, secs = _warm_up_busy(engine)
+    assert report.covered == len(report.plan.steps) and report.flushed is False
+    assert engine.asks > 2 and 0.3 <= secs < 5
+    assert report.summary().endswith("(the warm-up's blocks stay cached): failed")
+    lines = [m for r in caplog.records if "not accepted" in (m := r.getMessage())]
+    assert len(lines) == 1 and "not accepted: failed (in 0.3 s)" in lines[0]
+
+
+def test_a_flush_that_errors_is_not_asked_again():
+    engine = _BusyEngine(code=grpc.StatusCode.INTERNAL)
+    report, _ = _warm_up_busy(engine)
+    assert (report.flushed, report.flush_refusal) == (False, "the scheduler is gone")
+    assert engine.asks == 1
+
+
+@pytest.mark.parametrize("answers", ["later", "never", "silence"])
+def test_the_in_process_vllm_wire_asks_again_within_the_wait(monkeypatch, answers):
+    """The engine accepts its third reset, refuses every one, or answers none."""
+    monkeypatch.setattr(vllm_warmup, "FLUSH_WAIT_SECS", 0.1, raising=False)
+    monkeypatch.setattr(vllm_warmup, "FLUSH_RETRY_SECS", 0.01, raising=False)
+    asks = []
+
+    async def reset_prefix_cache(**kwargs):
+        asks.append(kwargs)
+        if answers == "silence":
+            await asyncio.Event().wait()
+        return answers == "later" and len(asks) == 3
+
+    async def generate(request, timeout):
+        return None
+
+    wire = vllm_warmup.EngineWire(SimpleNamespace(reset_prefix_cache=reset_prefix_cache))
+    monkeypatch.setattr(wire, "generate", generate)
+
+    async def bounded():
+        pass_ = warmup.run_warmup_async(plan_warmup(SMALL, "fast"), wire, budget_secs=30)
+        return await asyncio.wait_for(pass_, 2)
+
+    report = asyncio.run(bounded())
+    assert report.covered == len(report.plan.steps)
+    accepted = answers == "later"
+    assert report.flushed is accepted and (len(asks) > 2 or answers == "silence")
+    assert report.flush_refusal == (None if accepted else "not reset within 0.1 s")
 
 
 def test_a_status_with_empty_details_is_worded_by_its_code():

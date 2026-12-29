@@ -61,6 +61,7 @@ from typing import Any
 from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
 from smg_grpc_servicer.warmup import (
     OFF_VALUES,
+    FlushRefused,
     WarmupInputs,
     WarmupRequest,
     refused,
@@ -259,7 +260,7 @@ class GrpcWire:
         if not success and (message := str(getattr(response, "message", "") or "")):
             # The servicer answered the refusal with its reason: raised, the
             # warm-up's end line carries the words as it does for a raised status.
-            raise RuntimeError(message)
+            raise FlushRefused(message)
         return success
 
     def close(self) -> None:
