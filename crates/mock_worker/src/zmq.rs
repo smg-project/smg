@@ -10294,12 +10294,20 @@ mod tests {
         let _ = within(held_in.recv(), "held reg").await.expect("held reg");
         let (mut held_in_send, _held_in_recv) = held_in.split();
         send_raw_wave(&mut held_in_send, &held_id, 0).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(120), held_out.recv())
-                .await
-                .is_err(),
-            "running sibling must stay blocked at sync while the unpolled cohort future holds a seat"
-        );
+        within(
+            async {
+                while !rank_output_counts("zmq:4677").is_some_and(|c| c.waves().1 >= 1) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            },
+            "held rank wakes on wave 0",
+        )
+        .await;
+        if let Ok(other) = tokio::time::timeout(Duration::from_millis(120), held_out.recv()).await {
+            panic!(
+                "running sibling must stay blocked at sync while the unpolled cohort future holds a seat, got {other:?}"
+            );
+        }
         {
             use std::sync::mpsc as sync_mpsc;
             let guard = lockstep_groups()
@@ -10312,7 +10320,7 @@ mod tests {
             });
             let dropped = done_rx.recv_timeout(Duration::from_secs(1));
             drop(guard);
-            let _ = dropper.join();
+            dropper.join().expect("dropper thread");
             assert!(
                 dropped.is_ok(),
                 "dropping a private cohort rank must not lock LOCKSTEP_GROUPS"
