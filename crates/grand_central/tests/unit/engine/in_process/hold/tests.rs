@@ -1923,7 +1923,7 @@ async fn unsent_booking_survives_publication_expiry_sweep_and_rejoin() {
         engine2.place(&req).expect("first of two").kept()
     };
     engine2.upkeep(Instant::now());
-    assert_eq!(held(engine2), (vec![0.0], 1));
+    assert_eq!(held(engine2), (vec![], 1), "no row between two lists");
 
     let p_a2 = PublishedList::new(Arc::clone(&w_a));
     let req_a2 = request(-100, 0, None, WorkerLists::Single(p_a2.lent()));

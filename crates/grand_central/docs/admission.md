@@ -795,6 +795,7 @@ This section is a host's own process.
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
   The pool then counts no worker.
+  Its load limits write no warning and show no row of their gauges until a request brings the next list.
   One ticket's turn comes with no worker counted, each time the engine finds no list there.
   Its request has the next list asked, and the others wait.
 
@@ -1944,7 +1945,7 @@ Log lines come at an edge, and none at a request:
 - WARN where a load limit's pool counts no worker, and INFO where it counts one again.
   An encoders' load limit with no list that holds a worker gets a WARN of its own: it closes nothing.
 
-- No WARN is written for a non-encoder pool that never counted a worker and lists none.
+- No WARN is written for a pool between two worker lists, nor for a non-encoder pool that never counted a worker and lists none.
   Where a warned load limit retires with no list naming its model, an INFO line (`is retired`) closes the warning.
 
 - INFO at the close, with the count of requests refused.

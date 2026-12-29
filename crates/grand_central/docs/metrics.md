@@ -686,6 +686,10 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
   Zero means no worker qualified: none is ready, a needed report field or fresh signal is missing, or a `limit` signal reads 0 or less.
   An `encode` limit also reads 0 with no encode worker.
 
+- A load limit has no row between two worker lists.
+  A worker that joins or leaves ends the pool's list, and the rows go within about a second.
+  The next request on the new list brings them back, and no alert on their values fires in between.
+
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
   `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under a queue that ages.
 
@@ -866,6 +870,9 @@ No worker of its pool has capacity from the warning until that line.
 No line says that a worker turns overloaded or has capacity again.
 A gateway under a controller writes none of these lines for a load limit that reads a load report.
 
+Between two worker lists the engine warns of no load limit: the workers that stay can all be ready.
+So a model whose last worker leaves at once gets no warning, and `smg_worker_pool_size` reads 0 for it.
+
 It warns once for each worker that states no running window under a limit of `load.max_running`, by the worker's name.
 
 It warns once a spec for each fallback cause on a limit by tenant.
@@ -879,7 +886,7 @@ Each line carries `room`, a number that changes whenever a model's load limit is
 Where a warned load limit retires with no list naming its model, an INFO line (`is retired`) closes the warning.
 
 A new spec's engine starts each load limit anew, and a load limit is also made anew when a retired model comes back.
-It says again a load limit that it finds with no counted worker, unless a non-encoder pool lists none and never counted one.
+It says again a load limit that it finds with no counted worker, unless the pool is between two lists, or a non-encoder pool lists none and never counted one.
 
 A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
 It writes the line under a spec whose bindings name an admission, and wherever the close ended a ticket.

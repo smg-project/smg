@@ -1035,7 +1035,7 @@ impl InProcess {
     }
 
     /// It takes the lock the load limits are restated under: `each` must not ask the engine a
-    /// decision.
+    /// decision. Between two lists of its pool, a load limit that counts no worker is left out.
     pub fn admission_load_limits(&self, each: impl FnMut(AdmissionLoadLimitUse<'_>)) {
         if let Some(admitted) = self.in_force().spec.engine().admitted() {
             admitted.uses(each);
