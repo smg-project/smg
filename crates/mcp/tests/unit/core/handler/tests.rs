@@ -91,6 +91,11 @@ fn a_servers_log_message_shows_its_text_at_debug_only() {
             Err(format!("{counts:?} in {lines:?}"))
         }
     });
+    assert!(logs_contain(" server_level=Error"));
+    assert!(
+        !logs_contain(" level="),
+        "a JSON log has the line's own level under that key"
+    );
 }
 
 #[tracing_test::traced_test]
@@ -98,7 +103,7 @@ fn a_servers_log_message_shows_its_text_at_debug_only() {
 fn a_servers_reason_and_resource_show_at_debug_only() {
     let handler = test_handler();
     handler.log_cancellation(&CancelledNotificationParam::new(
-        Some(rmcp::model::RequestId::String(
+        Some(RequestId::String(
             format!("call of my private argument{}the end", "x".repeat(8 * 1024)).into(),
         )),
         Some(format!(

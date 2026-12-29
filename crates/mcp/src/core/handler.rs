@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use parking_lot::RwLock;
 #[expect(
@@ -9,7 +9,7 @@ use rmcp::model::{LoggingLevel, LoggingMessageNotificationParam};
 use rmcp::{
     model::{
         CancelledNotificationParam, ClientConfig, ElicitRequestParams, ElicitResult,
-        ElicitationAction, ProgressNotificationParam, ResourceUpdatedNotificationParam,
+        ElicitationAction, ProgressNotificationParam, RequestId, ResourceUpdatedNotificationParam,
     },
     service::{NotificationContext, RequestContext},
     ClientHandler, RoleClient,
@@ -138,7 +138,7 @@ impl SmgClientHandler {
                 error!(
                     server_key = %self.server_key,
                     data_bytes,
-                    level = ?params.level,
+                    server_level = ?params.level,
                     "MCP server log message"
                 );
             }
@@ -168,7 +168,7 @@ impl SmgClientHandler {
         debug!(
             server_key = %self.server_key,
             logger = shown(params.logger.as_deref().unwrap_or("mcp")),
-            level = ?params.level,
+            server_level = ?params.level,
             data_bytes,
             data = shown(&data),
             "MCP server log text"
@@ -177,9 +177,13 @@ impl SmgClientHandler {
 
     fn log_cancellation(&self, params: &CancelledNotificationParam) {
         info!(server_key = %self.server_key, "MCP server cancelled request");
+        let request_id = params.request_id.as_ref().map(|id| match id {
+            RequestId::String(id) => Cow::Borrowed(shown(id)),
+            RequestId::Number(id) => Cow::Owned(id.to_string()),
+        });
         debug!(
             server_key = %self.server_key,
-            request_id = shown(&format!("{:?}", params.request_id)),
+            request_id = request_id.as_deref(),
             reason = params.reason.as_deref().map(shown),
             "MCP cancellation reason"
         );
@@ -205,8 +209,8 @@ impl ClientHandler for SmgClientHandler {
         use crate::annotations::ToolAnnotations;
 
         let elicitation_id = match &context.id {
-            rmcp::model::RequestId::String(s) => s.to_string(),
-            rmcp::model::RequestId::Number(n) => n.to_string(),
+            RequestId::String(s) => s.to_string(),
+            RequestId::Number(n) => n.to_string(),
         };
 
         let req_ctx = self.request_ctx.read().clone().ok_or_else(|| {
