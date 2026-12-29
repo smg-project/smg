@@ -94,9 +94,16 @@ impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> Stream for CountedStream<
                 None => (&b"\n\n"[..], true),
             };
             self.blocks.push_chunk(chunk);
-            let mut blocks = std::iter::from_fn(|| self.blocks.next_block().map(usage_at_end));
-            let call = blocks.find_map(|call| call);
-            let too_long = call.is_none() && self.blocks.held() > EVENT_BOUND;
+            let mut too_long = false;
+            let mut call = None;
+            while !too_long && call.is_none() {
+                let Some(block) = self.blocks.next_block() else {
+                    too_long = self.blocks.held() > EVENT_BOUND;
+                    break;
+                };
+                too_long = block.len() > EVENT_BOUND;
+                call = usage_at_end(block).filter(|_| !too_long);
+            }
             if too_long {
                 warn!(
                     bound_bytes = EVENT_BOUND,

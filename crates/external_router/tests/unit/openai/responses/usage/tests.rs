@@ -675,6 +675,43 @@ async fn an_event_that_does_not_end_is_kept_to_the_bound_alone() {
     assert_eq!(told.recv().await, None, "stated once");
 }
 
+/// An end behind the event tells what became of it: that end counts only behind one that passes.
+#[tokio::test]
+async fn an_event_is_over_the_bound_by_its_length_in_every_cut() {
+    let own = json!({ "usage": usage(10, 20, 0) });
+    for (kind, passes) in [
+        ("response.completed", used(10, 20, 0)),
+        ("response.output_text.delta", used(1, 2, 0)),
+    ] {
+        for (over, newline) in [(0, "\n"), (0, "\r\n"), (1, "\n"), (1, "\r\n")] {
+            let sized = |pad: usize| {
+                let data = json!({ "type": kind, "response": own, "pad": "x".repeat(pad) });
+                format!("event: {kind}\ndata: {data}")
+            };
+            let block = sized(EVENT_BOUND + over - sized(0).len());
+            assert_eq!(block.len(), EVENT_BOUND + over);
+            let sent = Bytes::from(block.replace('\n', newline) + newline + newline);
+            let behind = Bytes::from(ends("response.completed", usage(1, 2, 0)));
+            for cut in 0..=5 {
+                let at = sent.len() - cut;
+                let parts = [sent.slice(..at), sent.slice(at..), behind.clone()];
+                let (sink, mut told) = told();
+                let parts = stream::iter(parts.map(reqwest::Result::Ok));
+                let read: Vec<_> = CountedStream::new(parts, Some(sink)).collect().await;
+                let read: Vec<_> = read.into_iter().map(|part| part.expect("a part")).collect();
+                assert!(
+                    read.concat() == [&sent[..], &behind].concat(),
+                    "the same bytes"
+                );
+                let expected = if over == 0 { passes } else { UNKNOWN };
+                let why = format!("{kind}, {over} over, {newline:?}, cut {cut} ahead of its end");
+                assert_eq!(told.recv().await, Some(expected), "{why}");
+                assert_eq!(told.recv().await, None, "{why}: stated once");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_event_over_the_bound_changes_no_byte() {
     for tool in [false, true] {
