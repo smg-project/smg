@@ -3,5 +3,5 @@ command: smg --check-policy-spec
 spec: spec.yaml
 exit: 1
 contains:
-  - "bindings[0].shadow"
-  - "is not a map of shadow profiles by side"
+  - "bindings[0].compare"
+  - "is not a map of compare profiles by side"

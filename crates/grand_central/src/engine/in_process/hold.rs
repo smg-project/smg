@@ -1040,14 +1040,12 @@ fn charge_inside(
     }
 }
 
-#[cold]
-#[inline(never)]
-fn ticket_keeps(own: Loaded<'_, '_>, step: &Step<'_>, word: Charged) {
-    if let Step::Answer(Decision::Queue(queue)) = step {
-        let cached = word.cached();
-        if cached != 0 {
-            own.tickets.charged_cached(queue.ticket, cached);
-        }
+/// Call with the charge of each request that `answer` can newly hold. An answer for a ticket that
+/// is on file already needs no call: its record stands.
+#[inline]
+pub(super) fn ticket_keeps(own: Loaded<'_, '_>, answer: &Decision, word: Charged) {
+    if let Decision::Queue(queue) = answer {
+        own.tickets.charged(queue.ticket, word);
     }
 }
 
@@ -1121,7 +1119,9 @@ fn owing_step<'m>(
         keeps,
         left,
     );
-    ticket_keeps(own, &step, owing.word.get());
+    if let Step::Answer(answer) = &step {
+        ticket_keeps(own, answer, owing.word.get());
+    }
     step
 }
 
@@ -1575,7 +1575,10 @@ pub(super) fn sized_unleased(
     let mut d = run(own, request, &mut step_fn);
     let whole = || take(&request.facts, limits.left(request.facts.prompt_size(), 0));
     let booking = match taken.unwrap_or_else(whole) {
-        Step::Answer(answer) => return answer,
+        Step::Answer(answer) => {
+            ticket_keeps(own, &answer, word.unwrap_or_default());
+            return answer;
+        }
         Step::Go => None,
         Step::Booked(booked) => holds.then_some(booked),
     };

@@ -61,7 +61,7 @@ pub(super) fn shadowing(
         sides.insert(side.to_owned(), name);
     }
     if !sides.is_empty() {
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
+        document.bindings[0].compare = Some(ShadowSpec::Sides(sides));
     }
     edit(&mut document, &mut catalog);
     let digest = document.digest().expect("a digest");
@@ -257,7 +257,7 @@ fn twins(shadowed: bool, more: &[&str], catalog: &StageRegistry) -> AppliedSpec 
             document.profiles.insert(name.clone(), twin);
             sides.insert(side.to_owned(), name);
         }
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
+        document.bindings[0].compare = Some(ShadowSpec::Sides(sides));
     }
     let digest = document.digest().expect("a digest");
     let spec = AppliedSpec::validate_digested(&document, digest, catalog, &[]);

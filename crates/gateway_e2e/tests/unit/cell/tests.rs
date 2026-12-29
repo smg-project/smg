@@ -1463,6 +1463,29 @@ fn in_turn_of_a_send_at_once_is_refused() {
 }
 
 #[test]
+fn answers_param_and_message_written_as_null_are_refused() {
+    for (key, expected) in [
+        (
+            "param",
+            "`answers.param` is null: name a parameter, or leave the key out",
+        ),
+        (
+            "message",
+            "`answers.message` is null: write a message, or leave the key out",
+        ),
+    ] {
+        for value in ["null", "~", ""] {
+            let null = edited(
+                "      code: rate_limited\n",
+                &format!("      code: rate_limited\n      {key}: {value}\n"),
+            );
+            let got = refusal(&null);
+            assert!(got.contains(expected), "{key}={value:?}: {got}");
+        }
+    }
+}
+
+#[test]
 fn in_turn_false_where_turns_cannot_break_is_refused() {
     let cell = |workers: &str, send: &str, rule: &str| {
         format!(

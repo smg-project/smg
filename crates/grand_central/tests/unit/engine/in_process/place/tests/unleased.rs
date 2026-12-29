@@ -578,7 +578,7 @@ fn a_request_the_call_made_keeps_its_lease_under_every_other_document() {
         let twin = document.profiles.values().next().cloned();
         let twin = twin.expect("the preset's profile");
         document.profiles.insert("twin".into(), twin);
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     });
     let kept = [
         (heard().0, false),
@@ -1120,7 +1120,7 @@ fn a_pick_inside_a_lent_placement_map_states_the_head_for_any_count_that_credits
             document.bindings[0].canary = Some(share);
             "next"
         } else {
-            document.bindings[0].shadow = Some(ShadowSpec::Profile("next".into()));
+            document.bindings[0].compare = Some(ShadowSpec::Profile("next".into()));
             "cache_aware"
         };
         let engine = hosted(lending_under(&document).0);

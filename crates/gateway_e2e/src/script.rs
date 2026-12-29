@@ -148,6 +148,14 @@ impl Answer {
         error_code(&self.body)
     }
 
+    pub fn param(&self) -> Option<String> {
+        error_param(&self.body)
+    }
+
+    pub fn message(&self) -> Option<String> {
+        error_message(&self.body)
+    }
+
     pub fn in_short(&self) -> String {
         const WIDTH: usize = 160;
         let body: String = self.body.chars().take(WIDTH).collect();
@@ -162,6 +170,16 @@ impl Answer {
 pub(crate) fn error_code(body: &str) -> Option<String> {
     let body: Value = serde_json::from_str(body).ok()?;
     body["error"]["code"].as_str().map(str::to_string)
+}
+
+pub(crate) fn error_param(body: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    body["error"]["param"].as_str().map(str::to_string)
+}
+
+pub(crate) fn error_message(body: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    body["error"]["message"].as_str().map(str::to_string)
 }
 
 #[derive(Debug, Clone)]

@@ -156,7 +156,7 @@ pub const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
 
 /// The help text of [`POLICY_FAULTS_TOTAL`]: what each fault kind counts.
 pub const POLICY_FAULTS_HELP: &str = "Panics Grand Central held under its own catches, by kind: \
-    decision (a decision that panicked, a shadow's beside a live decision among them), event (a \
+    decision (a decision that panicked, a compare profile's beside a live decision among them), event (a \
     stage at a word Grand Central told it), upkeep (a step of Grand Central's upkeep)";
 
 /// Must match the order of [`DecisionEngine::faults`], [`InProcess::unheard`] and
@@ -796,7 +796,7 @@ impl InProcess {
     }
 
     /// At a reused address call this before [`Self::joined`] or the serving worker will appear
-    /// gone.
+    /// gone. Mark the worker not ready first: a request can still hold an older list that names it.
     pub fn forget(&self, address: &str) {
         self.left(WorkerId::from_address(address));
     }
@@ -2073,7 +2073,10 @@ impl Loaded<'_, '_> {
                 });
                 match hold::pair(self, facts, sides, None, Some(asker), loads, now) {
                     hold::Step::Go => None,
-                    hold::Step::Answer(decision) => return Err(decision),
+                    hold::Step::Answer(decision) => {
+                        hold::ticket_keeps(self, &decision, word.unwrap_or_default());
+                        return Err(decision);
+                    }
                     hold::Step::Booked(booking) => Some(booking),
                 }
             }

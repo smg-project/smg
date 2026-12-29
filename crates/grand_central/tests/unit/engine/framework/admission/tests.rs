@@ -33,6 +33,7 @@ use crate::{
         view::{Candidate, RequestFacts, Role, WorkerId},
     },
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
+    tests::logs::subscribe,
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
         lease::{Lease, LeaseId, Membership, Side},
@@ -6153,12 +6154,10 @@ fn panicking_subscriber_during_retirement_logging_preserves_surviving_room_index
             buf: String::new(),
         })
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        tracing::subscriber::with_default(subscriber, || {
-            let _ = admitted.swept(&clock, now + Duration::from_secs(1));
-        });
+        let _kept = subscribe(subscriber);
+        let _ = admitted.swept(&clock, now + Duration::from_secs(1));
     }));
     assert!(
         unwound.is_err(),
@@ -6324,28 +6323,26 @@ fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_
             buf: String::new(),
         })
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let woke_tickets = Arc::new(AtomicBool::new(false));
 
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        tracing::subscriber::with_default(subscriber, || {
-            let mut guard = WakeGuard {
-                deferred: super::DeferredDrops::default(),
-                woke: Arc::clone(&woke_tickets),
-            };
-            let pools = [
-                Some((0, (&list1b, None, &[id1b][..], None, 0))),
-                Some((1, (&list_panic, None, &[id_panic][..], None, 0))),
-            ];
-            let _ = admitted.staffed_into_pools(
-                &lim1,
-                &pools,
-                Some(&loads_open),
-                (&clock, at1),
-                &mut guard.deferred,
-                (|_| true, |_| {}),
-            );
-        });
+        let _kept = subscribe(subscriber);
+        let mut guard = WakeGuard {
+            deferred: super::DeferredDrops::default(),
+            woke: Arc::clone(&woke_tickets),
+        };
+        let pools = [
+            Some((0, (&list1b, None, &[id1b][..], None, 0))),
+            Some((1, (&list_panic, None, &[id_panic][..], None, 0))),
+        ];
+        let _ = admitted.staffed_into_pools(
+            &lim1,
+            &pools,
+            Some(&loads_open),
+            (&clock, at1),
+            &mut guard.deferred,
+            (|_| true, |_| {}),
+        );
     }));
     assert!(
         unwound.is_err(),
@@ -6423,21 +6420,20 @@ fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_
         .finish();
     let woke2 = Arc::new(AtomicBool::new(false));
     let unwound2 = catch_unwind(AssertUnwindSafe(|| {
-        tracing::subscriber::with_default(subscriber2, || {
-            let mut guard = WakeGuard {
-                deferred: super::DeferredDrops::default(),
-                woke: Arc::clone(&woke2),
-            };
-            let pools = [Some((0, (&list1c, None, &[id1c][..], None, 0)))];
-            let _ = admitted.staffed_into_pools(
-                &lim1,
-                &pools,
-                Some(&loads_open3),
-                (&clock, at3),
-                &mut guard.deferred,
-                (|_| true, |_| {}),
-            );
-        });
+        let _kept = subscribe(subscriber2);
+        let mut guard = WakeGuard {
+            deferred: super::DeferredDrops::default(),
+            woke: Arc::clone(&woke2),
+        };
+        let pools = [Some((0, (&list1c, None, &[id1c][..], None, 0)))];
+        let _ = admitted.staffed_into_pools(
+            &lim1,
+            &pools,
+            Some(&loads_open3),
+            (&clock, at3),
+            &mut guard.deferred,
+            (|_| true, |_| {}),
+        );
     }));
     assert!(
         unwound2.is_err(),
@@ -6605,36 +6601,34 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
             reentered: Arc::clone(&writer_reentered),
         })
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
     let woke_tickets = Arc::new(AtomicBool::new(false));
     let committed = Arc::new(AtomicBool::new(false));
     let commit_flag = Arc::clone(&committed);
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        tracing::subscriber::with_default(subscriber, || {
-            let mut guard = WakeGuard {
-                deferred: super::DeferredDrops::default(),
-                woke: Arc::clone(&woke_tickets),
-            };
-            let pools = [Some((0, (&empty0, None, &[][..], None, 0)))];
-            let (woke, faults) = admitted.staffed_into_pools(
-                &lim0,
-                &pools,
-                Some(&loads_open1),
-                (&clock, at1),
-                &mut guard.deferred,
-                (
-                    |_| true,
-                    |_| {
-                        commit_flag.store(true, SeqCst);
-                    },
-                ),
-            );
-            lim1.waits(false);
-            let reopened_before_drop = lim1.open_at(0);
-            let deferred_faults = guard.deferred.faults();
-            (woke, faults, deferred_faults, reopened_before_drop)
-        })
+        let _kept = subscribe(subscriber);
+        let mut guard = WakeGuard {
+            deferred: super::DeferredDrops::default(),
+            woke: Arc::clone(&woke_tickets),
+        };
+        let pools = [Some((0, (&empty0, None, &[][..], None, 0)))];
+        let (woke, faults) = admitted.staffed_into_pools(
+            &lim0,
+            &pools,
+            Some(&loads_open1),
+            (&clock, at1),
+            &mut guard.deferred,
+            (
+                |_| true,
+                |_| {
+                    commit_flag.store(true, SeqCst);
+                },
+            ),
+        );
+        lim1.waits(false);
+        let reopened_before_drop = lim1.open_at(0);
+        let deferred_faults = guard.deferred.faults();
+        (woke, faults, deferred_faults, reopened_before_drop)
     }));
 
     let (woke, faults, deferred_faults, reopened_before_drop) =

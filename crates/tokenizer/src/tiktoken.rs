@@ -1347,27 +1347,27 @@ impl TiktokenTokenizer {
             }
             let mut pieces = Vec::with_capacity(segments.len());
             for (idx, seg) in segments.into_iter().enumerate() {
-                if !seg.allow_special {
-                    pieces.push((None, seg.text));
+                if !seg.allow_special() {
+                    pieces.push((None, seg.into_text()));
                     continue;
                 }
                 let id = text_id(
                     &self.vocab,
                     self.text_index.as_ref(),
                     self.byte_level.as_deref(),
-                    &seg.text,
+                    seg.text_ref(),
                 );
                 let is_added = id.is_some_and(|id| {
                     self.added_texts
                         .get(&id)
-                        .is_some_and(|added| added == seg.text.as_str())
+                        .is_some_and(|added| added == seg.text_ref().as_str())
                 });
-                if let Some(id) = id.filter(|_| is_added || specials.contains(&seg.text)) {
-                    pieces.push((Some(id), seg.text));
+                if let Some(id) = id.filter(|_| is_added || specials.contains(seg.text_ref())) {
+                    pieces.push((Some(id), seg.into_text()));
                 } else {
                     return Err(Error::msg(format!(
                         "marked control segment {idx} ({} bytes) does not match a control token",
-                        seg.text.len()
+                        seg.text_ref().len()
                     )));
                 }
             }
@@ -1869,7 +1869,7 @@ fn encode_segments(
 fn ids_capacity(segments: &[PromptSegment]) -> usize {
     segments
         .iter()
-        .map(|segment| segment.text.len())
+        .map(|segment| segment.text_ref().len())
         .sum::<usize>()
         / 3
         + 8
@@ -1887,20 +1887,32 @@ fn encode_segments_into(
 ) -> Result<()> {
     for segment in segments {
         if segment.has_seams() {
-            let text = segment.text.as_str();
+            let text = segment.text_ref().as_str();
             let mut pos = 0usize;
             for &end in segment.seam_offsets() {
                 let end = usize::from(end);
-                encode_piece(allowed, native, &text[pos..end], segment.allow_special, ids)?;
+                encode_piece(
+                    allowed,
+                    native,
+                    &text[pos..end],
+                    segment.allow_special(),
+                    ids,
+                )?;
                 pos = end;
             }
-            encode_piece(allowed, native, &text[pos..], segment.allow_special, ids)?;
-        } else if checkpoint_pieces && may_cut(&segment.text) {
-            for piece in self::checkpoint_pieces(&segment.text) {
-                encode_piece(allowed, native, piece, segment.allow_special, ids)?;
+            encode_piece(allowed, native, &text[pos..], segment.allow_special(), ids)?;
+        } else if checkpoint_pieces && may_cut(segment.text_ref()) {
+            for piece in self::checkpoint_pieces(segment.text_ref()) {
+                encode_piece(allowed, native, piece, segment.allow_special(), ids)?;
             }
         } else {
-            encode_piece(allowed, native, &segment.text, segment.allow_special, ids)?;
+            encode_piece(
+                allowed,
+                native,
+                segment.text_ref(),
+                segment.allow_special(),
+                ids,
+            )?;
         }
     }
     Ok(())
@@ -6552,7 +6564,7 @@ mod tests {
                         if expect_unseamed_diff {
                             // Verify every coalesced tag merges across seams when unseamed.
                             for seg in coal.iter().filter(|s| s.has_seams()) {
-                                let unseamed = [PromptSegment::text(seg.text.as_str())];
+                                let unseamed = [PromptSegment::text(seg.text_ref().as_str())];
                                 let seamed_one = encode_segments(
                                     &tok.tokenizer,
                                     native,
@@ -6570,7 +6582,7 @@ mod tests {
                                 assert_ne!(
                                     unseamed_one, seamed_one,
                                     "{label}/{enc_label}: stripping seams from {:?} must change IDs",
-                                    seg.text.as_str()
+                                    seg.text_ref().as_str()
                                 );
                             }
                         }

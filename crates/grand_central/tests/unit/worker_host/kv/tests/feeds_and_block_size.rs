@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::logs::subscribe;
 
 #[test]
 fn a_batch_the_store_takes_names_the_models_block_size() {
@@ -806,14 +807,13 @@ fn a_learning_says_its_log_line_behind_its_hold() {
         sink: Arc::clone(&sink),
         free: Arc::clone(&free),
     };
-    // A second subscriber stays registered beside the case's own: with one alone a line is on or
-    // off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let stored = || {
         let first = sink.admit(f.row, 0, facts(1), &wide(1, 16));
         (first, sink.admit(f.row, 0, facts(2), &wide(2, 16)))
     };
-    let outcomes = tracing::subscriber::with_default(heard, stored);
+    let kept = subscribe(heard);
+    let outcomes = stored();
+    drop(kept);
     assert_eq!(outcomes, (BatchOutcome::Applied, BatchOutcome::Applied));
     assert_eq!(*free.lock(), [true], "one line, said with the lock free");
     assert_eq!(f.tables.block_size(MODEL), Some(16));

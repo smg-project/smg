@@ -279,7 +279,7 @@ fn a_later_document_puts_the_canarys_holders_in_force_and_takes_them_out() {
 fn a_canary_that_alone_reads_the_holders_stands_beside_no_shadow() {
     let beside = Some((
         "bindings[0].canary.profile".to_owned(),
-        "a canary profile that reads affinity rows of its own beside a shadow",
+        "a canary profile that reads affinity rows of its own beside a compare profile",
     ));
     let mut own = holding("least_load", 5);
     assert_eq!(refused(&own), None);
@@ -287,7 +287,7 @@ fn a_canary_that_alone_reads_the_holders_stands_beside_no_shadow() {
     let turns = turns.profiles.into_values().next();
     own.profiles
         .insert("turns".into(), turns.expect("the preset's profile"));
-    own.bindings[0].shadow = Some(ShadowSpec::Profile("turns".into()));
+    own.bindings[0].compare = Some(ShadowSpec::Profile("turns".into()));
     assert_eq!(refused(&own), beside);
 
     // A shadow with its own rows can't share the model's one bounded record with live canary sends.
@@ -297,7 +297,7 @@ fn a_canary_that_alone_reads_the_holders_stands_beside_no_shadow() {
     let mut shadowed = other.bindings[0].clone();
     shadowed.canary = None;
     shadowed.matcher.model = "m*".into();
-    shadowed.shadow = Some(ShadowSpec::Profile("zz-shadow".into()));
+    shadowed.compare = Some(ShadowSpec::Profile("zz-shadow".into()));
     other.bindings[0].matcher.model = "*x".into();
     other.bindings.push(shadowed);
     assert_eq!(refused(&other), beside);

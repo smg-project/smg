@@ -69,6 +69,11 @@ pub trait PairAdmission: fmt::Debug {
     /// or the request already holds room there.
     fn has_room(&self, decode: usize) -> bool;
 
+    /// Whether this pair can wait in local decode admission when `has_room` is false.
+    fn waits_for_room(&self, _prefill: usize, _decode: usize) -> bool {
+        false
+    }
+
     /// A true answer must agree with every per-place answer on that side; report true for an
     /// ungated side.
     fn open_sides(&self) -> (bool, bool) {
@@ -2148,6 +2153,7 @@ fn decided_sizing<'p, 'h>(
     });
     let booking = match step {
         Step::Answer(decision) => {
+            hold::ticket_keeps(own, &decision, word.unwrap_or_default());
             answer.decision = decision;
             issued(own, request, answer, None, now, false);
             return;
@@ -2202,6 +2208,7 @@ fn decided_settling<'p, 'h>(
     let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
         Step::Go => None,
         Step::Answer(decision) => {
+            hold::ticket_keeps(own, &decision, word);
             answer.decision = decision;
             issued(own, request, answer, None, now, false);
             return;

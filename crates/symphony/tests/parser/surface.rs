@@ -1,6 +1,6 @@
 use symphony::{
     declared::Declared,
-    engine::Engine,
+    engine::{Engine, StopStrings},
     event::{CallEnd, DropReason, Event, Events, FinishReason, MalformedReason, Text},
     format::{CallId, CallSyntax, Emits, Format, Whitespace},
     grammar::{
@@ -21,7 +21,7 @@ const MODULES: [&str; 13] = [
 
 const RE_EXPORTS: [(&str, &[&str]); 9] = [
     ("declared", &["Declared"]),
-    ("engine", &["Engine"]),
+    ("engine", &["Engine", "StopStrings"]),
     (
         "event",
         &[
@@ -145,6 +145,7 @@ fn every_pinned_name_resolves_under_its_module() {
     named::<Inferred>();
     reads::<Inferred>();
     parses::<Engine>();
+    named::<StopStrings>();
 }
 
 mod at_the_root {
@@ -186,6 +187,7 @@ mod at_the_root {
         named::<(symphony::ParseError, symphony::Inferred)>();
         fn parses<P: symphony::Parser>() {}
         parses::<symphony::Engine>();
+        named::<symphony::StopStrings>();
         fn reads<R: symphony::ValueRead>() {}
         reads::<symphony::Inferred>();
         named::<symphony::CallIds>();

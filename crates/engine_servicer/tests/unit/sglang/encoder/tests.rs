@@ -3759,7 +3759,9 @@ async fn writer_dispatch_order_handles_inverted_sequence_allocation() {
 async fn dropped_ping_followed_by_reconnected_execute_still_times_out() {
     let hb = HeartbeatConfig {
         interval: Duration::from_millis(30),
-        timeout: Duration::from_millis(600),
+        // Must outlast the real-clock steps before the pause below: the connect to a new socket file
+        // can wait hundreds of milliseconds for the filesystem.
+        timeout: Duration::from_secs(60),
     };
     let mut h =
         EncoderHarness::start_with_heartbeat(test_config(), false, CANCEL_RECEIPT_GRACE, None, hb)
@@ -3883,12 +3885,8 @@ async fn dropped_ping_followed_by_reconnected_execute_still_times_out() {
         "execute dispatched after a dropped ping must not count as preceding it"
     );
 
-    for _ in 0..150 {
-        if !h.runtime.ready() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::pause();
+    tokio::time::sleep(hb.timeout).await;
     assert!(
         !h.runtime.ready(),
         "reconnected execute must not mask the dropped heartbeat timeout"
