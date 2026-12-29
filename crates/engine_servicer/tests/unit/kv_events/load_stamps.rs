@@ -582,6 +582,8 @@ async fn a_request_that_ends_is_reported_ahead_of_the_load_tick() {
     let (_live, rx) = broadcast::channel(4);
     let start = tokio::time::Instant::now();
     let mut sub = engine.subscriber(rx);
+    // A rank with no load, read at each tick: `next` must not wait on its read, or it spins,
+    // which hangs the test on the paused clock.
     sub.ranks.push(-1);
     sub.clocks.push(RankClock::new());
     let mut heard = Vec::new();
