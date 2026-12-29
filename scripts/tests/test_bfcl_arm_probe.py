@@ -617,7 +617,7 @@ def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending, cleanup)
     def restore_subreaper():
         assert libc.prctl(36, previous.value, 0, 0, 0) == 0
 
-    started = {}  # PID -> start time of the owner's child and of the process that wrote the marker.
+    started = {}  # PID -> start time: the owner's child, the marker's writer, leaders the sweep finds.
 
     @cleanup.callback
     def end_leftovers():
@@ -636,7 +636,12 @@ def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending, cleanup)
                         environ = Path(f"/proc/{pid}/environ").read_bytes()
                 except (ChildProcessError, FileNotFoundError, PermissionError):
                     done = True  # Gone, or closed to this user, as an ssh-agent around pytest is.
-                if mine or os.fsencode(f"BFCL_FIXTURE_RUN={tmp_path}") in environ.split(b"\0"):
+                marked = os.fsencode(f"BFCL_FIXTURE_RUN={tmp_path}") in environ.split(b"\0")
+                if marked and (leader := probe.pid_identity(int(stat[3]))):
+                    # Its session's leader, maybe a zombie by now. This process, unreaped, reserves the PID.
+                    started[leader["pid"]] = leader["start_ticks"]
+                    others.discard(stat[3])
+                if mine or marked:
                     with contextlib.suppress(ChildProcessError, ProcessLookupError):
                         os.kill(pid, signal.SIGKILL)
                         os.waitpid(pid, 0)  # Its own children are now children of this process.
