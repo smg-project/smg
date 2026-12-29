@@ -138,7 +138,6 @@ async fn tools_within<S: rmcp::service::Service<RoleClient>>(
     log_label: &str,
     category: ToolCategory,
 ) -> Result<Vec<ToolEntry>, String> {
-    let log_label = printable_label(log_label);
     let listing = Box::pin(tools_of(client, server_key, log_label, category));
     match tokio::time::timeout(bound, listing).await {
         Ok(listed) => listed,
@@ -171,7 +170,6 @@ async fn tools_of<S: rmcp::service::Service<RoleClient>>(
     log_label: &str,
     category: ToolCategory,
 ) -> Result<Vec<ToolEntry>, String> {
-    let log_label = printable_label(log_label);
     let listing = walk_pages(|cursor| async move {
         let page = client.peer().list_tools(Some(page_at(cursor))).await?;
         Ok::<_, ServiceError>((page.tools, page.next_cursor))
@@ -459,6 +457,12 @@ fn streamable_connect_failed(context: &str, error: &ClientInitializeError) -> Mc
                 Some(Failure::HttpStatus(error)) => format!("HTTP {}", error.status),
                 Some(Failure::AuthRequired(_)) => "HTTP 401".to_string(),
                 Some(Failure::InsufficientScope(_)) => "HTTP 403".to_string(),
+                Some(Failure::UnexpectedServerResponse(text)) => text
+                    // The library's `HTTP 404`; the server's words follow it.
+                    .get(..8)
+                    .filter(|head| head.starts_with("HTTP ") && head[5..].parse::<u16>().is_ok())
+                    .unwrap_or("an unexpected answer")
+                    .to_string(),
                 _ => "an unexpected answer".to_string(),
             }
         }
@@ -472,16 +476,24 @@ fn client_failure(error: &reqwest::Error) -> String {
     use std::error::Error;
 
     let mut causes = std::iter::successors(error.source(), |cause| (*cause).source());
-    if error.is_timeout() {
-        "timed out".to_string()
-    } else if error.is_redirect() {
+    if error.is_redirect() {
         // The redirect policy's own reason.
-        causes.next().map_or_else(String::new, ToString::to_string)
-    } else {
-        match causes.find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
-            Some(io) => format!("no answer: {}", io.kind()),
-            None => "the request failed".to_string(),
+        return causes.next().map_or_else(String::new, ToString::to_string);
+    }
+    let io = causes.find_map(|cause| cause.downcast_ref::<std::io::Error>());
+    // The HTTPS connector wraps the TLS client's I/O error in another.
+    let io = std::iter::successors(io, |io| io.get_ref()?.downcast_ref()).last();
+    let tls = io.and_then(|io| io.get_ref()?.downcast_ref::<rustls::Error>());
+    match (tls, io.map(|io| io.kind().to_string())) {
+        _ if error.is_timeout() => "timed out".to_string(),
+        (Some(rustls::Error::InvalidCertificate(_)), _) => {
+            "its certificate was refused".to_string()
         }
+        (Some(_), _) => "the TLS handshake failed".to_string(),
+        // The kind of the resolver's error has no stable name, only this word.
+        (_, Some(kind)) if kind == "uncategorized error" => "the host was not found".to_string(),
+        (_, Some(kind)) => format!("no answer: {kind}"),
+        _ => "the request failed".to_string(),
     }
 }
 
@@ -510,17 +522,19 @@ fn build_http_client(
 
 fn sse_unsupported(server_name: &str) -> McpError {
     McpError::Transport(format!(
-        "server '{}': the SSE client transport was removed in rmcp 1.7; \
-         use 'protocol: streamable' instead",
-        printable_label(server_name)
+        "server '{server_name}': the SSE client transport was removed in rmcp 1.7; \
+         use 'protocol: streamable' instead"
     ))
 }
 
-pub(super) fn printable_label(label: &str) -> &str {
-    if label.is_empty() || label.contains("://") || label.contains(char::is_control) {
-        "unnamed"
-    } else {
+/// The name a caller gave a server, if it is a plain identifier as the Responses API asks of a
+/// `server_label`. Anything else may hold a credential and reads `unnamed`.
+pub fn printable_label(label: &str) -> &str {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if label.starts_with(|c: char| c.is_ascii_alphabetic()) && label.chars().all(plain) {
         label
+    } else {
+        "unnamed"
     }
 }
 
@@ -1969,7 +1983,9 @@ impl McpOrchestrator {
                                     .await
                                     .map_err(|e| streamable_connect_failed("streamable", &e))
                             }
-                            McpTransport::Sse { .. } => Err(sse_unsupported(&cfg.name)),
+                            McpTransport::Sse { .. } => {
+                                Err(sse_unsupported(printable_label(&cfg.name)))
+                            }
                             McpTransport::Stdio { .. } => Err(McpError::Transport(
                                 "Stdio not supported for dynamic connections".to_string(),
                             )),
@@ -1983,7 +1999,7 @@ impl McpOrchestrator {
             self.reconnect_attempt_bound,
             client.as_ref(),
             &server_key,
-            &config.name,
+            printable_label(&config.name),
             ToolCategory::Dynamic,
         )
         .await
@@ -2247,7 +2263,7 @@ impl<'a> McpRequestContext<'a> {
             self.orchestrator.reconnect_attempt_bound,
             &client,
             &config.name,
-            &config.name,
+            printable_label(&config.name),
             ToolCategory::Dynamic,
         )
         .await

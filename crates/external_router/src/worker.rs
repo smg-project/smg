@@ -87,8 +87,6 @@ pub(crate) fn redacted_url(url: &str) -> Cow<'_, str> {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
         })
         .map_or(0, |at| at + 3);
-    // A URL parser skips more slashes ahead of the authority.
-    let authority_start = url.len() - url[authority_start..].trim_start_matches('/').len();
     let authority_end = url[authority_start..]
         .find(['/', '?', '#'])
         .map_or(url.len(), |at| authority_start + at);

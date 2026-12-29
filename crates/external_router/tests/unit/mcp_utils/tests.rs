@@ -1400,7 +1400,7 @@ async fn sse_classification_checks_url_path_not_hostname_or_query() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
-async fn a_refused_server_url_is_named_masked() {
+async fn a_server_url_of_another_scheme_is_ignored_and_not_shown() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
     let inputs = [McpServerInput {
         label: "tools".to_string(),
@@ -1415,7 +1415,7 @@ async fn a_refused_server_url_is_named_masked() {
     assert!(!logs_contain("secret"));
     assert!(bindings.is_empty());
     assert!(logs_contain(
-        "Ignoring MCP server_url with unsupported scheme: wss://***@127.0.0.1:1/sse"
+        "Ignoring an MCP server_url that does not start with http:// or https://"
     ));
 }
 
@@ -1425,12 +1425,13 @@ async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words
     const DENIED: &str = "denied for /mcp?api_key=s3cret";
     const RPC_ERROR: &str =
         r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32600,"message":"no key s3cret"}}"#;
-    let refused = RefusedAddress::reserve();
-    let port = refused.port();
+    let (refused, refused_too) = (RefusedAddress::reserve(), RefusedAddress::reserve());
+    let (port, other_port) = (refused.port(), refused_too.port());
     let denies = answering(401, DENIED, false).await;
     let errs = answering(200, RPC_ERROR, false).await;
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
 
+    let mut missing = Vec::new();
     for (label, url, warning) in [
         (
             "tools",
@@ -1442,7 +1443,18 @@ async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words
         (
             "tools",
             Some(format!("http://user:s3cret@{denies}/mcp")),
-            format!("http://{denies}: Connection failed: streamable: an unexpected answer"),
+            format!("http://{denies}: Connection failed: streamable: HTTP 401"),
+        ),
+        (
+            "tools",
+            Some(format!("https://user:s3cret@{denies}/mcp")),
+            format!("https://{denies}: Connection failed: streamable: the TLS handshake failed"),
+        ),
+        (
+            "tools",
+            Some("http://user:s3cret@no-such-host.invalid/mcp".to_string()),
+            "http://no-such-host.invalid: Connection failed: streamable: the host was not found"
+                .to_string(),
         ),
         (
             "tools",
@@ -1452,11 +1464,11 @@ async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words
         // The backslash ends the authority: the password stands in the path.
         (
             "tools",
-            Some(format!("http://127.0.0.1:{port}\\alice:s3cret@host/mcp")),
-            format!("http://127.0.0.1:{port}: Connection failed: streamable: no answer: connection refused"),
+            Some(format!("http://127.0.0.1:{other_port}\\alice:s3cret@host/mcp")),
+            format!("http://127.0.0.1:{other_port}: Connection failed: streamable: no answer"),
         ),
         (
-            "https://user:s3cret@mcp.example.com/sse",
+            "user:s3cret@h",
             Some("https:///user:s3cret@mcp.example.com/sse?q={s3cret}".to_string()),
             "https://mcp.example.com: Transport error: server 'unnamed'".to_string(),
         ),
@@ -1466,9 +1478,14 @@ async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words
             "Ignoring malformed MCP server_url: invalid port number".to_string(),
         ),
         (
-            "https:///user:s3cret@mcp.example.com/mcp?api_key=s3cret",
+            "https://h/s3cret/mcp",
             None,
-            "Ignoring MCP tool 'https:///***@mcp.example.com/mcp'".to_string(),
+            "Ignoring MCP tool 'unnamed'".to_string(),
+        ),
+        (
+            "tools",
+            Some("https:/user:s3cret@mcp.example.com/s3cret/mcp".to_string()),
+            "Ignoring an MCP server_url that does not start with http:// or https://".to_string(),
         ),
     ] {
         let input = McpServerInput {
@@ -1480,8 +1497,11 @@ async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words
         };
         let bindings = connect_mcp_servers(&orchestrator, &format_registry, &[input]).await;
         assert!(bindings.is_empty());
-        assert!(logs_contain(&warning), "{warning}");
+        if !logs_contain(&warning) {
+            missing.push(warning);
+        }
     }
+    assert!(missing.is_empty(), "not logged: {missing:#?}");
     assert!(!logs_contain("s3cret"));
 }
 

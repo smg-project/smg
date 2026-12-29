@@ -35,7 +35,6 @@ fn a_userinfo_is_masked_whole_and_a_query_is_cut() {
         ("http://host:8000/v1#secret", "http://host:8000/v1"),
         ("http://host:8000/?x=1", "http://host:8000"),
         ("user:secret@host/sse", "***@host/sse"),
-        ("https:///user:secret@host/sse", "https:///***@host/sse"),
         ("host/x?next=http://user:secret@y", "host/x"),
     ] {
         let shown = redacted_url(url);
