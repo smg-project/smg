@@ -111,9 +111,10 @@ impl Room for LoadLimits {
         Self::ended(self, band, end, waited);
     }
 
-    fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut {
-        let arrival = self.entries().sizes(band).then_some((part, pools));
-        Self::put_out_checked(self, band, arrival, scan_open)
+    fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan_open: bool) -> PutOut {
+        // A starved ticket's turn is not sized, but `request.` terms still judge its pick.
+        let sizes = self.entries().sizes(band.0) && (!band.1 || self.reads_request());
+        Self::put_out_checked(self, band, sizes.then_some((part, pools)), scan_open)
     }
 
     fn sought(&self, band: i32) -> (bool, bool) {

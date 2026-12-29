@@ -342,7 +342,7 @@ impl Room for Pool {
         self.ended.borrow_mut().push((band, end, waited));
     }
 
-    fn put_out_checked(&self, _: Part, _: u8, band: i32, _: bool) -> PutOut {
+    fn put_out_checked(&self, _: Part, _: u8, (band, _): (i32, bool), _: bool) -> PutOut {
         if self.unbooking.get() {
             return PutOut::Deferred;
         }

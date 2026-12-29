@@ -30,12 +30,11 @@ pub(super) fn granting(
 }
 
 pub(super) fn granting_at(
-    mut document: PolicySpec,
+    document: PolicySpec,
     load_limits: serde_json::Value,
     right: bool,
     generation: u64,
 ) -> AppliedSpec {
-    document.generation = generation;
     let queues = if right {
         serde_json::json!([
             {
@@ -49,6 +48,16 @@ pub(super) fn granting_at(
     } else {
         serde_json::json!([{ "priority": -1, "size": 8, "timeout_ms": 1000 }])
     };
+    queued_at(document, load_limits, queues, generation)
+}
+
+fn queued_at(
+    mut document: PolicySpec,
+    load_limits: serde_json::Value,
+    queues: serde_json::Value,
+    generation: u64,
+) -> AppliedSpec {
+    document.generation = generation;
     let written = serde_json::json!({
         "load_limits": load_limits,
         "scheduler": {
@@ -954,7 +963,26 @@ fn a_remembered_offer_pins_its_room_across_republication_and_sweep_so_late_dispa
 
 #[test]
 fn a_burst_of_arrivals_names_the_next_victim_as_each_promoted_head_takes_a_handed_room() {
-    let bed = bed_of(crossed_at_two(true));
+    burst_names_each_victim(crossed_at_two(true));
+}
+
+#[test]
+fn a_burst_names_the_next_victim_for_a_promoted_head_past_its_starvation_threshold() {
+    let queues = serde_json::json!([
+        {
+            "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true,
+            "starvation_threshold_ms": 1,
+        },
+        { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+    ]);
+    let limit = serde_json::json!({ "limit": 1, "metrics": [{ "name": "sent.requests" }] });
+    let document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    let limits = serde_json::json!({ "single": [limit] });
+    burst_names_each_victim(queued_at(document, limits, queues, 1));
+}
+
+fn burst_names_each_victim(document: AppliedSpec) {
+    let bed = bed_of(document);
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);
@@ -967,6 +995,7 @@ fn a_burst_of_arrivals_names_the_next_victim_as_each_promoted_head_takes_a_hande
         [sent[1].id.0],
         "only the first arrival names a lease while the second waits behind it"
     );
+    std::thread::sleep(Duration::from_millis(5));
 
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(
