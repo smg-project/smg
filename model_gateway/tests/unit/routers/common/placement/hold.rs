@@ -2,7 +2,7 @@
 
 use axum::http::StatusCode;
 use smg_grand_central::{
-    document::{DecodePick, PolicySpec},
+    document::{AppliedSpec, DecodePick, PolicySpec},
     engine::{fingerprint, CacheIndexes, Members, WorkerData, ADMISSION, ADMISSION_CLOSED},
 };
 
@@ -99,14 +99,19 @@ pub(crate) fn lending_engine_under(
     started(registry, document, Some(policies))
 }
 
+/// `document`, checked over the gateway's own stages.
+pub(crate) fn hosted(document: &PolicySpec) -> AppliedSpec {
+    let config = RouterConfig::default();
+    let spec = config.hosted_policy(document, &config.stage_table(None));
+    spec.expect("the gateway's table takes the case's spec")
+}
+
 fn started(
     registry: &Arc<WorkerRegistry>,
     document: &PolicySpec,
     lender: Option<&PolicyRegistry>,
 ) -> &'static InProcess {
-    let config = RouterConfig::default();
-    let spec = config.hosted_policy(document, &config.stage_table(None));
-    let spec = spec.expect("the gateway's table takes the case's spec");
+    let spec = hosted(document);
     let caches = lender.map(|policies| {
         if spec.needs().sent_prefixes {
             policies.lend_trees(document, spec.block_size(), registry);
