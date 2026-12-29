@@ -850,18 +850,19 @@ impl DerefMut for Told {
 }
 
 #[derive(Debug, Default)]
-struct FileMutex(Mutex<File>);
+struct FileMutex(Mutex<File>, AtomicBool);
 
 impl FileMutex {
     #[inline(always)]
     fn lock(&self) -> FileLock<'_> {
-        FileLock(self.0.lock(), Wakes::default())
+        FileLock(self.0.lock(), Wakes::default(), &self.1)
     }
 }
 
 /// Releases `File` before dropping `Wakes` so wakers never execute under `Tickets::file`.
+/// Its drop says in the flag whether a ticket waits; `unlocked` leaves the flag to that drop.
 #[derive(Debug)]
-struct FileLock<'a>(MutexGuard<'a, File>, Wakes);
+struct FileLock<'a>(MutexGuard<'a, File>, Wakes, &'a AtomicBool);
 
 impl FileLock<'_> {
     fn into_wakes(mut self) -> Wakes {
@@ -898,6 +899,7 @@ impl Drop for FileLock<'_> {
         if !self.0.turned.wakes.is_empty() {
             self.1.append(std::mem::take(&mut self.0.turned.wakes));
         }
+        self.2.store(!self.0.held.is_empty(), Ordering::Relaxed);
     }
 }
 
@@ -961,6 +963,10 @@ enum Seek {
     /// Armed to attempt one eviction at the head (after an unbook hold or a handed victim room).
     Deferred,
 }
+
+/// What a ticket at its turn says of its request's charge: the spec that charged it, the part
+/// charged as cached, `false` if it states [`UNCHARGED`], and the first charge.
+pub(crate) type TurnCharge = (u64, u32, bool, Charged);
 
 /// A candidate deferred preemption check collected under [`File`] without
 /// consuming [`Seek::Deferred`]; each entry is revalidated and claimed under
@@ -2642,6 +2648,10 @@ impl Tickets {
         self.file.lock().first.clone()
     }
 
+    pub(super) fn any_waits(&self) -> bool {
+        self.file.1.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn orders_wake(&self) -> Arc<Notify> {
         Arc::clone(&self.file.lock().turned.orders)
     }
@@ -2653,7 +2663,7 @@ impl Tickets {
             ..File::default()
         };
         Self {
-            file: FileMutex(Mutex::new(file)),
+            file: FileMutex(Mutex::new(file), AtomicBool::default()),
             #[cfg(feature = "follower")]
             asked: asked::AskedTickets::default(),
             #[cfg(feature = "controller")]
@@ -2715,11 +2725,12 @@ impl Tickets {
         rooms: &impl Rooms,
         now: Instant,
     ) -> Admitted {
-        self.admit_with_aged(asked, room, rooms, now, false).0
+        self.admit_with_aged(asked, room, rooms, now, None).0
     }
 
     /// [`Self::admit`], also returning the removed ticket's booked-turn `(model, aged)` (if any),
     /// ID, and `Paid` record (`Counts::Nothing`) to restore into [`ChargedHere`] on unwind.
+    /// `charge` is that of a request which this ask did not charge, for a ticket filed here.
     #[inline(never)]
     pub(crate) fn admit_with_aged(
         &self,
@@ -2727,12 +2738,12 @@ impl Tickets {
         room: &dyn Room,
         rooms: &impl Rooms,
         now: Instant,
-        uncharged: bool,
+        charge: Option<TurnCharge>,
     ) -> (Admitted, Option<TakenTicket>) {
         if rooms.reads_in_flight() {
-            return self.admit_with_aged_deferred(asked, room, rooms, now, uncharged);
+            return self.admit_with_aged_deferred(asked, room, rooms, now, charge);
         }
-        self.admit_with_aged_inner(asked, room, rooms, now, uncharged)
+        self.admit_with_aged_inner(asked, room, rooms, now, charge)
     }
 
     #[cold]
@@ -2743,11 +2754,11 @@ impl Tickets {
         room: &dyn Room,
         rooms: &impl Rooms,
         now: Instant,
-        uncharged: bool,
+        charge: Option<TurnCharge>,
     ) -> (Admitted, Option<TakenTicket>) {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
-        self.admit_with_aged_inner(asked, room, rooms, now, uncharged)
+        self.admit_with_aged_inner(asked, room, rooms, now, charge)
     }
 
     #[inline(never)]
@@ -2757,7 +2768,7 @@ impl Tickets {
         room: &dyn Room,
         rooms: &impl Rooms,
         now: Instant,
-        uncharged: bool,
+        charge: Option<TurnCharge>,
     ) -> (Admitted, Option<TakenTicket>) {
         #[cfg(test)]
         tests::run_at_the_file();
@@ -3028,12 +3039,19 @@ impl Tickets {
                     || {
                         let under = rooms.number();
                         let (gateway, stated) = (asked.gateway, asked.ticket);
-                        let (word, charged) = if uncharged {
-                            (UNCHARGED, Charged::NONE)
-                        } else {
-                            found::filed_under(gateway, stated, under, asked.minted_under)
+                        let minted = asked.minted_under;
+                        let (under, word, cached, charged) = match charge {
+                            Some((under, cached, true, first)) => (under, minted, cached, first),
+                            Some((under, cached, false, _)) => {
+                                (under, UNCHARGED, cached, Charged::NONE)
+                            }
+                            None => {
+                                let (word, charged) =
+                                    found::filed_under(gateway, stated, under, minted);
+                                (under, word, 0, charged)
+                            }
                         };
-                        (under, word, 0, charged, asked.held_tokens, false)
+                        (under, word, cached, charged, asked.held_tokens, false)
                     },
                     |paid| {
                         (
@@ -3582,7 +3600,7 @@ impl Tickets {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<(u64, u32, bool, Charged)> {
+    ) -> Option<TurnCharge> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
             return file
@@ -3912,7 +3930,7 @@ impl Tickets {
     /// still queues its stated band for its model; the new load limits then decide its turn.
     /// If the spec gives the band another queue, a waiting ticket is refiled there by its
     /// arrival ([`Order::refiled`]). The new load limits count no worker until a request asks
-    /// for the model's list, so one such ticket per pass gets its turn with nothing booked, and
+    /// for the model's list, so one such ticket per upkeep gets its turn with nothing booked, and
     /// its request asks for the list ([`Room::unlisted`]). Any other waiting ticket gets its
     /// turn at once, with nothing booked: the new spec decides its request without holding it.
     /// A turn booked under the old spec keeps naming the old room, so its booking is never

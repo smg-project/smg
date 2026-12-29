@@ -17,8 +17,8 @@ use super::super::{build_app_context, Extensions, ServerConfig};
 use crate::{
     app_context::AppContext,
     config::RouterConfig,
+    kv_events::{event_monitor::bench_support::IndexFeed, index_backend::KvIndex},
     middleware::scheduler::PRIORITY_HEADER,
-    policies::kv_index::{event_monitor::bench_support::IndexFeed, index_backend::KvIndex},
     routers::{
         common::{
             place_request::PROFILE_HEADER,

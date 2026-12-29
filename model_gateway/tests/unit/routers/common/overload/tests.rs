@@ -515,12 +515,12 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
 
     use crate::{
         config::PolicyConfig,
-        policies::{PolicyRegistry, WorkerRole},
+        policies::PolicyRegistry,
         routers::common::{
             pair_index::PdWire,
             placement::{
                 miss_failure, select_pair, single_failure, PipelinePin, PlacementFailure,
-                PlacementInputs, SingleMiss, Stated, WireConstraint,
+                PlacementInputs, SingleMiss, Stated, WireConstraint, WorkerRole,
             },
             snapshot::{WorkerRegistry, WorkerRegistryExt},
         },

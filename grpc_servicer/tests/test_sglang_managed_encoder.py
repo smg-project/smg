@@ -4975,6 +4975,7 @@ async def test_native_encoder_partial_cache_hit_pins_and_unlinks_shm_on_eviction
     class _FakeTensor:
         def __init__(self, nbytes):
             self.nbytes = nbytes
+            self.shape = (4, nbytes // 4)
             self.is_cuda = False
             self.device = SimpleNamespace(type="cpu")
 

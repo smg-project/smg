@@ -17,8 +17,8 @@ use crate::{
         types::{PolicyConfig, RoutingKeyOverrideConfig, RoutingMode},
         RouterConfig,
     },
+    kv_events::index_backend::KvIndex,
     middleware::TenantRequestMeta,
-    policies::kv_index::index_backend::KvIndex,
     routers::{
         common::{
             place_request::{

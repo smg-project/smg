@@ -313,6 +313,7 @@ A document a later one replaced is let go by a thread that writes the store, the
 That engine runs no task of its own.
 The store tells it each word of its membership, so the record forgets a worker that leaves, is replaced, serves a model no more or takes another role.
 The engine's upkeep runs at each pass of the presence sweep, a tenth of the grace period: once a second, the period of the engine's own task in a gateway's process.
+While a request waits in the engine's queue, the same loop checks the workers every 100 ms, whatever the grace period.
 A sessions rule's cap reads a key's requests on the worker object too: the store steps that count for the lease of each keyed request on file, a single's on its worker and a pair's on each side's worker, with a sessions rule or with none, under the session's number written as text.
 The object's count of keys with a request in flight follows the same leases.
 A registration, a drain or a deregistration is on the worker objects when its call answers: a decision behind the acknowledgment reads the fleet the call left.

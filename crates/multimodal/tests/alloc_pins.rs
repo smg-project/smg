@@ -1888,7 +1888,12 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
         }))
     };
     let small = pixels(640, 480);
-    for (sent_images, width, height, crops) in [(2, 1024, 768, 4), (4, 1920, 1080, 8)] {
+    // `pool_bytes` is the cut's class (4 and 8 MiB) plus one band's 1 MiB class. The bands ask
+    // 532,224 and 538,272 bytes, under 3% over 512 KiB, so a smaller band budget moves the pin.
+    for (sent_images, width, height, crops, pool_calls, pool_bytes) in [
+        (2, 1024, 768, 4, 2, 5 << 20),
+        (4, 1920, 1080, 8, 2, 9 << 20),
+    ] {
         let next = pixels(width, height);
         for _ in 0..2 {
             drop(step3.preprocess(&[&next]).expect("preprocess"));
@@ -1908,9 +1913,13 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
         );
         assert_eq!(
             (without.calls, without.bytes),
-            (with.calls + 1, with.bytes + crops_bytes),
-            "{width}x{height} behind {sent_images} sent views: the call allocates its crops of \
-             {crops_bytes} bytes beside the returned storage, not its views of {views_bytes}"
+            (
+                with.calls + 1 - pool_calls,
+                with.bytes + crops_bytes - pool_bytes
+            ),
+            "{width}x{height} behind {sent_images} sent views: the second call allocates \
+             {crops_bytes} crop bytes beside the returned storage (not {views_bytes} view bytes) \
+             while reusing the {pool_calls} pooled buffers ({pool_bytes} bytes) filled by the first"
         );
     }
 }
@@ -2313,6 +2322,60 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
         "a byte batch does not take the storage a sent tensor returned:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn deepseek_v41_bf16_wire_pools_resize_and_skips_padded_canvas() {
+    use image::{DynamicImage, Rgb, RgbImage};
+    use llm_multimodal::{
+        buffer_pool,
+        encoder_inputs::EncoderDtype,
+        vision::{DeepseekV41Processor, VisionPreProcessor},
+    };
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = DeepseekV41Processor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1920, 1080, |x, y| {
+        Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+    }));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let run_once = || -> usize {
+        let out = processor
+            .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        let bytes = out
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .unwrap();
+        let len = bytes.len();
+        buffer_pool::recycle(bytes);
+        len
+    };
+    let wire_bytes = run_once();
+    let (warm_wire_bytes, count) = counted(run_once);
+    assert_eq!(warm_wire_bytes, wire_bytes);
+    let _ = &count;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        assert_eq!(count.large, 0, "warm 1080p bf16 large allocs: {count:?}");
+        assert!(count.bytes < 512 * 1024, "warm 1080p bf16 bytes: {count:?}");
+    }
+    let reclaimed = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    assert!(
+        reclaimed >= wire_bytes,
+        "idle trims must reclaim warm buffers ({reclaimed} < {wire_bytes})"
+    );
+    assert!(
+        reclaimed <= buffer_pool::BOUND,
+        "warm pool retention above bound: {reclaimed}"
+    );
+    assert_eq!(buffer_pool::trim_if_quiet(), 0);
 }
 
 /// One image's byte tensor holds exactly its length, whatever the byte pool holds: a
@@ -4644,20 +4707,38 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
             Ok(()),
         );
         let _ = trim_pool();
-        let big_raw: Vec<u8> = (0..650_usize * 500 * 3).map(|i| (i % 251) as u8).collect();
+        let big_raw: Vec<u8> = (0..1030_usize * 780 * 3).map(|i| (i % 251) as u8).collect();
         let big_f = RgbFrameRef {
-            width: 650,
-            height: 500,
+            width: 1030,
+            height: 780,
             data: &big_raw,
         };
-        let out = qwen
-            .preprocess_video_rgb(&[big_f, big_f], &VideoClipOptions::sampled_at(2.0))
-            .expect("pool2");
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let warm = qwen
+            .preprocess_video_rgb(&[big_f, big_f], &clip)
+            .expect("pool2 warm");
+        drop(warm);
+        let _ = trim_pool();
+        let (out, count) = counted(|| {
+            qwen.preprocess_video_rgb(&[big_f, big_f], &clip)
+                .expect("pool2")
+        });
         let leaked = trim_pool();
         assert_eq!(
             leaked, 0,
             "split ClipResizeScratch left {leaked} B in buffer_pool"
         );
+        if cfg!(target_arch = "x86_64") {
+            let frame_bytes = 1024 * 768 * 3;
+            let slots_and_out = 2 * frame_bytes + buffer_pool::allocation_capacity(2 * frame_bytes);
+            assert_eq!(out.item_sizes, vec![(1030, 780)]);
+            assert!(
+                count.bytes < slots_and_out + 256 * 1024,
+                "expected split Pool(2) resize to keep ClipResizeScratch::mid off the calling \
+                 thread, got {} B (slots+out={slots_and_out})",
+                count.bytes
+            );
+        }
         drop(out);
         let _ = trim_pool();
         std::fs::write(&completed, b"ok").expect("record child completion");

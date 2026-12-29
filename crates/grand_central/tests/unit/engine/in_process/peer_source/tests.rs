@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     slice::from_ref,
     sync::atomic::{AtomicU64, Ordering},
+    thread,
 };
 
 use kv_index::{
@@ -20,6 +21,7 @@ use crate::{
     document::spec::{AppliedSpec, IndexSpec, PeerReadSpec, PolicySpec},
     engine::{overlap::deepest_within_groups, CacheIndex, CacheIndexes, PeerGroup, PeerGroups},
     stages::StageRegistry,
+    tests::label_reads,
 };
 
 const MODEL: &str = "model-a";
@@ -118,6 +120,15 @@ impl Bed {
     fn over(index: Index, peer_reads: Option<PeerReadSpec>, holds: &[Holds]) -> Self {
         let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
         document.generation = 1;
+        Self::under(document, index, peer_reads, holds)
+    }
+
+    fn under(
+        mut document: PolicySpec,
+        index: Index,
+        peer_reads: Option<PeerReadSpec>,
+        holds: &[Holds],
+    ) -> Self {
         let settings = IndexSpec {
             peer_reads,
             ..IndexSpec::default()
@@ -132,13 +143,8 @@ impl Bed {
             ..IndexSpec::default()
         };
         document.index.insert(SECOND.into(), settings);
-        let catalog = StageRegistry::builtin().naming_peers();
-        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("it validates");
-        let engine = InProcess::new(spec);
         let index = Arc::new(index);
-        engine
-            .affinity
-            .set_indexes(Arc::new(Lends(Arc::clone(&index))));
+        let engine = Self::engine(&document, &index);
         let spec = &engine.in_force().spec;
         let workers = holds.iter().map(|held| {
             let worker = Self::worker(&index, spec, held);
@@ -149,6 +155,39 @@ impl Bed {
             engine,
             index,
             workers,
+        }
+    }
+
+    fn applied(document: &PolicySpec) -> AppliedSpec {
+        let catalog = StageRegistry::builtin()
+            .naming_peers()
+            .holding_labels()
+            .sending_copies();
+        AppliedSpec::validate_in(document, &catalog, &[]).expect("it validates")
+    }
+
+    /// Puts `document` in force as the next spec, and joins no worker again.
+    fn push(&self, document: &PolicySpec) {
+        let mut document = document.clone();
+        document.generation = self.engine.in_force().spec.generation() + 1;
+        let pushed = self.engine.apply(Self::applied(&document));
+        pushed.expect("a newer generation");
+    }
+
+    fn engine(document: &PolicySpec, index: &Arc<Index>) -> InProcess {
+        let engine = InProcess::new(Self::applied(document));
+        engine
+            .affinity
+            .set_indexes(Arc::new(Lends(Arc::clone(index))));
+        engine
+    }
+
+    /// An engine under `document` over this bed's own index and workers, joined as they are.
+    fn beside(&self, document: &PolicySpec) -> Self {
+        Self {
+            engine: Self::engine(document, &self.index),
+            index: Arc::clone(&self.index),
+            workers: self.workers.clone(),
         }
     }
 
@@ -202,8 +241,18 @@ impl Bed {
     }
 
     fn stands(&self, name: &str, status: WorkerStatus) {
+        self.workers[&address(name)].set_status(status);
+        self.join(name);
+    }
+
+    fn join_each(&self) {
+        ["reader", "holder"]
+            .into_iter()
+            .for_each(|name| self.join(name));
+    }
+
+    fn join(&self, name: &str) {
         let worker = &*self.workers[&address(name)];
-        worker.set_status(status);
         let number = self.index.worker_number(worker.url()).expect("a number");
         let spec = &self.engine.in_force().spec;
         self.index
@@ -310,6 +359,213 @@ fn a_domain_label_keeps_a_read_among_workers_of_one_value() {
         .is_some_and(|peer| peer.1 == 60 * BLOCK));
 }
 
+/// A document over the workers with the label `live`, with a `shadow` over those with `copies`.
+fn sided(live: &str, copies: &str) -> PolicySpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{{"labels":["lane=live","lane=trial","zone=a","zone=b"]}},
+        "profiles":{{"live":{{"pick":"random"}}}},
+        "bindings":[{{"labels":["{live}"],"profile":"live","shadow":{{"labels":["{copies}"]}}}}]}}"#
+    );
+    serde_json::from_str(&text).expect("a policy document")
+}
+
+#[test]
+fn no_worker_reads_across_the_sides_of_a_shadow() {
+    let shadowed = sided("lane=live", "lane=trial");
+    let copies = shadowed.for_copies().expect("a binding has a shadow");
+    let holds = |live: u32, trial: u32| {
+        [
+            Holds("reader", 0, &[("lane", "live")]),
+            Holds("live", live, &[("lane", "live")]),
+            Holds("trial", trial, &[("lane", "trial")]),
+            Holds("trial-reader", 0, &[("lane", "trial")]),
+        ]
+    };
+    // Whichever side holds more, whichever engine is asked, and whichever joined the workers.
+    for (live, trial) in [(40, 60), (60, 40)] {
+        let holds = holds(live, trial);
+        let own = Bed::under(shadowed.clone(), Index::default(), None, &holds);
+        let second = Bed::under(copies.clone(), Index::default(), None, &holds);
+        let beds = [
+            ("the live engine", &own),
+            ("the copies' over the same index", &own.beside(&copies)),
+            ("the copies' alone", &second),
+            ("the live over the copies' index", &second.beside(&shadowed)),
+        ];
+        for (engine, bed) in beds {
+            let read = bed.peer_for("reader", &prompt());
+            assert_eq!(
+                read,
+                named("live:7100", live),
+                "{engine}, {live} and {trial}"
+            );
+            let read = bed.peer_for("trial-reader", &prompt());
+            assert_eq!(
+                read,
+                named("trial:7100", trial),
+                "{engine}, {live} and {trial}"
+            );
+        }
+    }
+
+    // The labels of a document with no `shadow` part no peers.
+    let mut plain = shadowed;
+    plain.bindings[0].shadow = None;
+    let bed = Bed::under(plain, Index::default(), None, &holds(40, 60));
+    assert_eq!(bed.peer_for("reader", &prompt()), named("trial:7100", 60));
+}
+
+/// Two workers that are of one side under [`by_lane`] and of two under [`by_zone`].
+const MOVED: [Holds; 2] = [
+    Holds("reader", 0, &[("lane", "live"), ("zone", "a")]),
+    Holds("holder", 40, &[("lane", "live"), ("zone", "b")]),
+];
+
+fn by_lane() -> PolicySpec {
+    sided("lane=live", "lane=trial")
+}
+
+fn by_zone() -> PolicySpec {
+    sided("zone=a", "zone=b")
+}
+
+#[test]
+fn a_send_reads_no_label_of_a_shadow_however_many_a_spec_has() {
+    let reads = [1, 200].map(|shadows| {
+        let mut document = by_lane();
+        let first = (0..20).map(|at| format!("a{at}"));
+        let second = (0..10).map(|at| format!("b{at}"));
+        document.view.labels.extend(first.chain(second));
+        let own = document.bindings[0].clone();
+        let each = (0..shadows).map(|at| {
+            let mut binding = own.clone();
+            // The last one takes the request.
+            binding.matcher.model = if at + 1 == shadows {
+                MODEL.to_owned()
+            } else {
+                format!("model-{at}")
+            };
+            let copies = binding.shadow.as_mut().expect("a shadow");
+            let apart = [format!("a{}", at % 20), format!("b{}", at / 20)];
+            copies.labels.extend(apart);
+            binding
+        });
+        document.bindings = each.collect();
+        let bed = Bed::under(document, Index::default(), None, &MOVED);
+        let before = label_reads();
+        assert_eq!(bed.peer(), named("holder:7100", 40));
+        label_reads() - before
+    });
+    assert_eq!(reads, [0, 0], "with 1 and with 200 shadows");
+}
+
+#[test]
+fn a_side_told_under_one_spec_says_nothing_under_the_next() {
+    let one_side = named("holder:7100", 40);
+    for (old, new, before, after) in [
+        (by_lane(), by_zone(), &one_side, &None),
+        (by_zone(), by_lane(), &None, &one_side),
+    ] {
+        for [first, second] in [["reader", "holder"], ["holder", "reader"]] {
+            let bed = Bed::under(old.clone(), Index::default(), None, &MOVED);
+            assert_eq!(&bed.peer(), before);
+            bed.push(&new);
+            assert_eq!(bed.peer(), None, "nobody joined under the pushed spec");
+            bed.join(first);
+            assert_eq!(bed.peer(), None, "{first} alone joined under it");
+            bed.join(second);
+            assert_eq!(&bed.peer(), after);
+        }
+    }
+
+    // An edit that leaves each `shadow`'s workers as they are moves nobody.
+    let bed = Bed::under(by_lane(), Index::default(), None, &MOVED);
+    let mut share = by_lane();
+    share.bindings[0].shadow.as_mut().expect("a shadow").percent = 5;
+    bed.push(&share);
+    assert_eq!(bed.peer(), one_side);
+}
+
+#[test]
+fn a_spec_pushed_during_a_send_gives_it_no_side_of_its_own() {
+    // Ahead of the send's read of the groups: each worker joined under a spec it does not have.
+    for (its_own, pushed) in [(by_zone(), by_lane()), (by_lane(), by_zone())] {
+        let joined = Bed::under(pushed, Index::default(), None, &MOVED);
+        assert_eq!(joined.beside(&its_own).peer(), None);
+    }
+
+    // Behind that read the send ends as if it had run ahead of the push.
+    let bed = Bed::under(by_lane(), Index::default(), None, &MOVED);
+    let pushed_meanwhile = |address: &str| {
+        bed.push(&by_zone());
+        bed.join_each();
+        bed.workers.get(address).cloned()
+    };
+    let reader = &*bed.workers[&address("reader")];
+    let seeds = HashSeeds::PLAIN;
+    let (engine, prompt) = (&bed.engine, prompt());
+    let peer = engine.peer_source(reader, MODEL, &prompt, seeds, pushed_meanwhile);
+    assert_eq!(
+        peer,
+        Some(PeerSource::new("holder:7100".into(), 40 * BLOCK))
+    );
+    assert_eq!(bed.peer(), None, "the next send");
+}
+
+#[test]
+fn joins_under_two_specs_at_once_name_no_peer_across_the_sides() {
+    let one_side = Bed::under(by_lane(), Index::default(), None, &MOVED);
+    let apart = one_side.beside(&by_zone());
+    let holder = named("holder:7100", 40);
+    thread::scope(|scope| {
+        for bed in [&one_side, &apart] {
+            scope.spawn(|| (0..500).for_each(|_| bed.join_each()));
+        }
+        for _ in 0..500 {
+            assert_eq!(apart.peer(), None);
+            let peer = one_side.peer();
+            assert!(peer.is_none() || peer == holder, "{peer:?}");
+        }
+    });
+    one_side.join_each();
+    assert_eq!((one_side.peer(), apart.peer()), (holder, None));
+}
+
+#[test]
+fn a_worker_whose_labels_changed_is_on_no_side_until_it_joins_again() {
+    let (live, copies) = ([("zone", "a")], [("zone", "b")]);
+    for changed in ["reader", "holder"] {
+        let holds = [Holds("reader", 0, &live), Holds("holder", 40, &live)];
+        let mut bed = Bed::under(by_zone(), Index::default(), None, &holds);
+        let one_side = named("holder:7100", 40);
+        assert_eq!(bed.peer(), one_side);
+
+        let at = address(changed);
+        bed.workers.insert(at.clone(), Bed::built(changed, &copies));
+        assert_eq!(bed.peer(), None, "{changed} changed in place");
+        bed.join(changed);
+        assert_eq!(bed.peer(), None, "{changed} joined the other side");
+
+        let number = bed.index.worker_number(&at).expect("a number");
+        bed.index.peers.leave(number, || ());
+        assert_eq!(bed.peer(), None, "{changed} left");
+        bed.workers.insert(at, Bed::built(changed, &live));
+        assert_eq!(bed.peer(), None, "{changed} came back and joined nothing");
+        bed.join(changed);
+        assert_eq!(bed.peer(), one_side, "{changed} joined its side again");
+    }
+}
+
+#[test]
+fn a_reader_that_the_index_does_not_number_is_on_no_side() {
+    let index = Index {
+        answers: Some(("grpc://reader:9000", None)),
+        ..Index::default()
+    };
+    assert_eq!(Bed::under(by_lane(), index, None, &MOVED).peer(), None);
+}
+
 #[test]
 fn deeper_holders_of_another_group_hide_no_peer() {
     let reads = PeerReadSpec {
@@ -353,6 +609,7 @@ fn a_worker_reads_in_a_group_for_each_way_its_models_tell_peers_apart() {
             identity,
             inference_pool,
             domain,
+            side: None,
         }
     });
     assert_eq!(spec.peer_groups(&*in_rack), [plain.clone(), racked.clone()]);

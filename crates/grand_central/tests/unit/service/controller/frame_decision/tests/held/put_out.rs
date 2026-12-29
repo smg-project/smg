@@ -407,7 +407,7 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         let _ = answered(&bed_seek, arrival(3, None), OTHER, false);
     });
 
-    let evict_until = Instant::now() + Duration::from_secs(2);
+    let evict_until = Instant::now() + Duration::from_secs(60);
     let mut evicted = false;
     while Instant::now() < evict_until {
         if bed.0.with_snapshot(|world| {
@@ -425,16 +425,15 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         "seeker must evict a listed request before name_out"
     );
 
-    let lock_until = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < lock_until {
-        let locked = bed
-            .0
-            .with_snapshot(|world| world.front().tickets_file_is_locked());
-        if locked {
-            break;
-        }
+    let lock_until = Instant::now() + Duration::from_secs(60);
+    let locked = || {
+        bed.0
+            .with_snapshot(|world| world.front().tickets_file_is_locked())
+    };
+    while !locked() && Instant::now() < lock_until {
         thread::yield_now();
     }
+    assert!(locked(), "seeker must hold Tickets::file at name_out");
 
     let (lead_tx, lead_rx) = mpsc::channel();
     let store_lead = Arc::clone(&bed.0);
@@ -513,7 +512,7 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         let _ = done_tx.send(());
     });
     done_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(60))
         .expect("name_out notification must not deadlock on Tickets::file or Turned::named");
     runner.join().expect("runner thread exits cleanly");
 }

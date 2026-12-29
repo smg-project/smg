@@ -83,8 +83,8 @@ use smg_worker::{
 };
 
 use crate::{
+    kv_events::index_backend::WorkerBlocks,
     observability::metrics::CACHE_AWARE_MATCH_RATIO_BUCKETS,
-    policies::kv_index::index_backend::WorkerBlocks,
     routers::{
         common::snapshot::test_support::worker_of, grpc::backend_client::BasicWorkerBuilder,
     },

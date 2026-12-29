@@ -167,8 +167,8 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `prefix-affinity` | `spill.prefix_margin_tokens` | integer | 0 or above | `0` | Raises a holder's margin to one request for every N tokens of its match, N being this setting; 0 does not count the match. |
 | `prefix-affinity` | `spill.uncached_credit` | boolean | | `false` | Whether a request sent to a holder adds only the part of its prompt outside the match to the sent tokens. |
 | `prefix-affinity` | `proportional` | boolean | | `false` | Scores non-leading holders by `0.5 + 0.5 * matched / best`, or `0.5 + 0.5 * stands / lead` under `decay`. Refused when `temperature > 0`. |
-| `kv-pressure` | `spread` | number | Above 0; 1 or above is off | `1` | The KV-use spread above which load wins over affinity. |
-| `kv-pressure` | `ceiling` | number | Above 0; 1 or above is off | `1` | The KV use of the hottest worker at which load wins over affinity. |
+| `kv-pressure` | `spread` | number | Above 0; 1 or above is off | `1` | A worker's KV use above the coldest worker's. Load decides a request whose preferred holder is past it. |
+| `kv-pressure` | `ceiling` | number | Above 0; 1 or above is off | `1` | A worker's KV use. Load decides a request whose preferred holder is past it. |
 | `warmup-slice` | `secs` | integer | 0 or above; 0 is off | `60` | How long after it joins a worker counts as young, in seconds, unless its index grows by `blocks` blocks first. |
 | `warmup-slice` | `share` | number | 0 to 1 | `0.25` | The share of misses offered to young or thin workers. |
 | `warmup-slice` | `blocks` | integer | 0 or above | `1024` | The index growth that ends a worker's youth, and the median index size from which the thin-cache rule applies, in blocks. |
@@ -421,6 +421,7 @@ A request may always ask for less.
 | `overload` | map | See below | Unset | The binding's settings for the overload check. |
 | `sessions` | string | The name of a rule under `sessions` | Unset | The sticky rule the binding follows. |
 | `compare` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
+| `shadow` | map | See below | Unset | The workers that get a copy of the binding's requests, on a host that sends copies. |
 | `canary` | map | See below | Unset | A second profile that decides a share of the requests. |
 | `override` | string | `allowed` or `locked` | `locked` | Whether a request may name the profile that decides it. |
 | `admission` | string | A name in `admissions` | Unset | The admission the binding's requests are under. |
@@ -447,6 +448,15 @@ A request may always ask for less.
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |
 
 A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile that can decide the binding's requests does not list `not-overloaded`.
+
+### `bindings[].shadow`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `labels` | list of strings | One or more; unique, listed in `view.labels`, one value of a key | Required | The workers that get the copies carry every label. |
+| `percent` | integer | 1 to 100 | `100` | The percent of routing keys, and of requests with no key, that are copied. |
+
+[A shadow](policy-spec.md#a-shadow) says what it is refused beside.
 
 ### `bindings[].canary`
 
