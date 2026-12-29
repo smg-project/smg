@@ -315,9 +315,17 @@ async fn patch_rejects_a_fenced_registration_but_allows_an_ordinary_pause() {
         .update_worker(id.as_str(), patch())
         .await
         .unwrap_err();
-    assert!(matches!(
-        error, WorkerServiceError::RemovalInProgress { worker_id, drain_secs: 30, .. } if worker_id == id
-    ));
+    let (status, body, retry_after) = answer(error).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(retry_after.as_deref(), Some("30"));
+    assert_eq!(body["code"], "WORKER_ALREADY_EXISTS");
+    let message = body["error"].as_str().unwrap();
+    assert!(message.contains("PATCH remains blocked even if removal fails"));
+    assert!(message.contains("only if removal failed and this registration is still current"));
+    assert!(message.contains(&format!(
+        "Retry DELETE /workers/{}?drain_mode=strict",
+        id.as_str()
+    )));
     registry.transition_status(&paused, WorkerStatus::Draining);
     let accepted = service
         .update_worker(paused.as_str(), patch())

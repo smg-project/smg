@@ -370,7 +370,11 @@ async fn patch_cannot_replace_a_fenced_worker_during_settle() {
     assert_eq!(error["code"], "WORKER_ALREADY_EXISTS");
     let message = error["error"].as_str().unwrap();
     assert!(
-        message.contains(id.as_str()) && message.contains("being removed"),
+        message.contains("permanently fenced")
+            && message.contains(&format!(
+                "DELETE /workers/{}?drain_mode=strict",
+                id.as_str()
+            )),
         "{error}"
     );
     assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &original));

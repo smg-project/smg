@@ -355,6 +355,10 @@ pub enum WorkerServiceError {
         worker_id: WorkerId,
         drain_secs: u64,
     },
+    StrictRemovalFenced {
+        worker_id: WorkerId,
+        drain_secs: u64,
+    },
     /// `worker_id` is `None` when the registration in flight has no id to poll: a startup or
     /// discovery one, or a POST's before its reservation or after its release.
     CreateInProgress {
@@ -391,7 +395,9 @@ impl WorkerServiceError {
             Self::Conflict { .. } => "WORKER_ALREADY_EXISTS",
             // The worker is still registered at the URL while it drains: the
             // code the window answered before; the message says what holds.
-            Self::RemovalInProgress { .. } => "WORKER_ALREADY_EXISTS",
+            Self::RemovalInProgress { .. } | Self::StrictRemovalFenced { .. } => {
+                "WORKER_ALREADY_EXISTS"
+            }
             Self::CreateInProgress { .. } => "WORKER_CREATE_IN_PROGRESS",
             Self::DiscoveryOwned { .. } => "WORKER_DISCOVERY_OWNED",
             Self::ProviderNotCompiled { .. } => "PROVIDER_NOT_COMPILED",
@@ -408,7 +414,9 @@ impl WorkerServiceError {
             Self::InvalidId { .. } => StatusCode::BAD_REQUEST,
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Self::Conflict { .. } => StatusCode::CONFLICT,
-            Self::RemovalInProgress { .. } => StatusCode::CONFLICT,
+            Self::RemovalInProgress { .. } | Self::StrictRemovalFenced { .. } => {
+                StatusCode::CONFLICT
+            }
             Self::CreateInProgress { .. } => StatusCode::CONFLICT,
             Self::DiscoveryOwned { .. } => StatusCode::CONFLICT,
             Self::ProviderNotCompiled { .. } => StatusCode::BAD_REQUEST,
@@ -442,6 +450,13 @@ impl std::fmt::Display for WorkerServiceError {
                     Use PUT /workers/{id} to replace or PATCH /workers/{id} to update."
                 )
             }
+            Self::StrictRemovalFenced { worker_id, .. } => write!(
+                f,
+                "Worker registration {0} is permanently fenced for removal. PATCH remains blocked \
+                 even if removal fails. Retry DELETE /workers/{0}?drain_mode=strict only if \
+                 removal failed and this registration is still current.",
+                worker_id.as_str()
+            ),
             Self::RemovalInProgress {
                 url,
                 worker_id,
@@ -500,10 +515,12 @@ impl std::error::Error for WorkerServiceError {}
 
 impl IntoResponse for WorkerServiceError {
     fn into_response(self) -> Response {
-        let retry_after = if let Self::RemovalInProgress { drain_secs, .. } = &self {
-            Some(http::HeaderValue::from((*drain_secs).max(1)))
-        } else {
-            None
+        let retry_after = match &self {
+            Self::RemovalInProgress { drain_secs, .. }
+            | Self::StrictRemovalFenced { drain_secs, .. } => {
+                Some(http::HeaderValue::from((*drain_secs).max(1)))
+            }
+            _ => None,
         };
         let error = WorkerErrorResponse {
             error: self.to_string(),
@@ -1120,8 +1137,7 @@ impl WorkerService {
             // An ordinary Draining pause remains patchable. Only a permanent
             // removal fence prevents replacing this registration.
             if self.worker_registry.http_registration_fenced(&worker_id) {
-                return Err(WorkerServiceError::RemovalInProgress {
-                    url: worker.redacted_url().to_string(),
+                return Err(WorkerServiceError::StrictRemovalFenced {
                     worker_id,
                     drain_secs: worker.metadata().health_config.drain_settle_secs,
                 });

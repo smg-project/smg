@@ -1104,7 +1104,7 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                     responses.extend(status_response(
                         "409",
                         &worker_error_name,
-                        "Worker update conflict. WORKER_ALREADY_EXISTS with Retry-After means the HTTP registration is fenced for removal and cannot be updated.",
+                        "Worker update conflict. WORKER_ALREADY_EXISTS with Retry-After means this registration is permanently fenced. Do not retry PATCH. Retry DELETE with drain_mode=strict after the indicated delay only if removal failed and the same registration is still current.",
                     ));
                     responses
                 },

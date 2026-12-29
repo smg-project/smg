@@ -19,7 +19,7 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use http_body_util::Full;
+use http_body_util::{Empty, Full};
 use reqwest::{multipart::Form, RequestBuilder};
 use smg_worker::{
     http_dispatch::{HttpDispatchHandoff, HttpDispatchPermit},
@@ -616,10 +616,23 @@ fn execute_reserved(
     on_start: impl FnOnce(),
 ) -> impl Future<Output = Result<RegularUpstream, reqwest::Error>> {
     let Reserved {
-        request,
+        mut request,
         client,
         handoff,
     } = reserved;
+    // One admission authorizes one wire attempt. Reqwest's HTTP/2 NACK policy
+    // can replay even an absent body. Give it only one-shot bodies, including
+    // on the retry; only execute_retryable may use the saved replay source.
+    // This also covers injected clients without changing policy for PD or providers.
+    if handoff.is_some() {
+        match request.body_mut() {
+            slot @ None => *slot = Some(reqwest::Body::wrap(Empty::<Bytes>::new())),
+            Some(body) if body.as_bytes().is_some() => {
+                *body = reqwest::Body::wrap(std::mem::take(body));
+            }
+            Some(_) => {}
+        }
+    }
     // execute enters the service synchronously. Defer even that call to the untraced poll.
     poll_regular(
         async move { client.execute(request).await },

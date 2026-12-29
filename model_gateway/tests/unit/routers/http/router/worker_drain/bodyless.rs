@@ -314,7 +314,7 @@ async fn bodyless_retry_reserves_again() {
                         router.worker_registry.remove_by_url(&peer.url).unwrap();
                         assert_eq!(gate.state(), Stopped);
                     }
-                    first.send_reset(h2::Reason::INTERNAL_ERROR);
+                    first.send_reset(h2::Reason::REFUSED_STREAM);
                     if !fence_first {
                         let (retry_headers, mut retry) =
                             bodyless_head(&mut peer, &mut send, method, path).await;
@@ -324,7 +324,7 @@ async fn bodyless_retry_reserves_again() {
                         if succeed {
                             reply(retry, StatusCode::OK, b"ok");
                         } else {
-                            retry.send_reset(h2::Reason::INTERNAL_ERROR);
+                            retry.send_reset(h2::Reason::REFUSED_STREAM);
                         }
                     }
                     tokio::select! {

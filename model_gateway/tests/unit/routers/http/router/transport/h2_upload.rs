@@ -19,11 +19,9 @@ async fn drive<T>(conn: &mut Connection<TcpStream, Bytes>, work: impl Future<Out
 async fn connected() -> (reqwest::Client, String, Connection<TcpStream, Bytes>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let client = http_client_builder()
+    let client = crate::server::worker_client_builder()
         .no_proxy()
         .http2_prior_knowledge()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
         .build()
         .unwrap();
     // SETTINGS must precede the measured POST. The GET completes on this connection first.
@@ -253,6 +251,90 @@ async fn exchange(input: Input, end: End) {
     assert_eq!(gate.state(), Drained);
 }
 
+/// The H2 server normally acknowledges every accepted stream in GOAWAY.
+/// Send last-stream-id zero instead: the peer read the upload but did not
+/// process it, so Reqwest would replay a cloneable request on a new connection.
+async fn goaway_before_headers(fenced: bool) {
+    let wire = Wire::bind().await;
+    let client = crate::server::worker_client_builder()
+        .no_proxy()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
+    let router = router_with_client(&wire.url, client);
+    let winner = typed_selection(&router);
+    let gate = gate(&winner);
+    let post = winner
+        .admit()
+        .unwrap()
+        .bind(&router, "/generate", None, None)
+        .unwrap();
+    let starts = Cell::new(0);
+    let mut send = pin!(with_rows(
+        RESENDS,
+        post.send(b"abc".to_vec(), || starts.set(starts.get() + 1))
+    ));
+    let first = async {
+        let (socket, _) = wire.listener.accept().await.unwrap();
+        let socket = socket.into_std().unwrap();
+        let control = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
+        let mut conn = h2::server::handshake(TcpStream::from_std(socket).unwrap())
+            .await
+            .unwrap();
+        let (request, reply) = conn.accept().await.unwrap().unwrap();
+        let mut body = request.into_body();
+        assert_eq!(drive(&mut conn, body.data()).await.unwrap().unwrap(), "abc");
+        assert!(drive(&mut conn, body.data()).await.is_none());
+        (conn, reply, control)
+    };
+    let (_conn, _reply, mut control) = tokio::select! {
+        result = &mut send => panic!("send ended before GOAWAY: {result:?}"),
+        peer = first => peer,
+    };
+    if fenced {
+        router.worker_registry.remove_by_url(&wire.url).unwrap();
+        assert_eq!(gate.state(), Stopped);
+    }
+    // GOAWAY (type 7), last stream 0, NO_ERROR. Keep the socket open so
+    // an ordinary connection close cannot masquerade as a protocol NACK.
+    control
+        .write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let (result, rows) = tokio::select! {
+        result = &mut send => result,
+        incoming = wire.listener.accept() => {
+            assert!(!fenced, "a fenced attempt dialed again after GOAWAY");
+            let mut conn = h2::server::handshake(incoming.unwrap().0).await.unwrap();
+            let (request, mut reply) = accept_post(&mut conn, &mut send).await;
+            let mut body = request.into_body();
+            assert_eq!(drive(&mut conn, body.data()).await.unwrap().unwrap(), "abc");
+            router.worker_registry.remove_by_url(&wire.url).unwrap();
+            assert_eq!(gate.state(), Stopped);
+            reply.send_response(http::Response::new(()), true).unwrap();
+            drive(&mut conn, send).await
+        }
+    };
+    assert_eq!(starts.get(), 1);
+    assert_resends(&rows, usize::from(!fenced));
+    if fenced {
+        assert!(is_pre_response_transport_error(&result.unwrap_err()));
+    } else {
+        let head = result.unwrap();
+        assert_eq!(head.response.status(), 200);
+        assert_eq!(gate.state(), Stopped);
+        drop(head);
+    }
+    assert_eq!(gate.state(), Drained);
+}
+
+#[tokio::test]
+async fn transport_goaway_retry_requires_fresh_admission() {
+    for fenced in [false, true] {
+        timeout(LIMIT, goaway_before_headers(fenced)).await.unwrap();
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum TypedEnd {
     ReadFirst,
@@ -386,7 +468,7 @@ async fn early_post(kind: Post) {
     conn.set_initial_window_size(1).unwrap();
     if retry {
         // Fail before headers, after DATA. The next stream inherits the one-byte
-        // window; reqwest retries are disabled, so only the gateway can rebuild.
+        // window; only the gateway can rebuild the body on a fresh reservation.
         assert_eq!(blocked_byte(&mut conn, request.body_mut()).await, first);
         reply.send_reset(h2::Reason::INTERNAL_ERROR);
         (request, reply) = accept_post(&mut conn, &mut send).await;

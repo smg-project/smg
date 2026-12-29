@@ -24,7 +24,7 @@ use crate::{
     middleware::{request_id::OWN_REQUEST_ID, HttpMetricsLayer},
     observability::inflight_tracker::InFlightRequestTracker,
     routers::common::placement::tests::{hearing_engine_on, hearing_session_engine},
-    server::http_client_builder,
+    server::worker_client_builder,
     tenant::TenantKey,
 };
 
@@ -85,11 +85,10 @@ impl Peer {
     }
 
     fn builder(&self) -> BasicWorkerBuilder {
-        let client = http_client_builder()
+        let client = worker_client_builder()
             .no_proxy()
             .http2_prior_knowledge()
             .http2_initial_stream_window_size(WINDOW as u32)
-            .retry(reqwest::retry::never())
             .build()
             .unwrap();
         BasicWorkerBuilder::new(&self.url)
@@ -652,6 +651,47 @@ async fn last_attempt_stops_after_one_local_reselection() {
         for hits in arrivals {
             assert_eq!(hits.load(Ordering::SeqCst), 0, "{route}");
         }
+    }
+}
+
+#[tokio::test]
+async fn typed_refused_stream_cannot_bypass_a_fence_on_either_attempt() {
+    for fence_at in [1, 2] {
+        timeout(LIMIT, async {
+            let mut peer = Peer::listen("m").await;
+            let mut router =
+                streaming_router(PolicyConfig::RoundRobin, 1 << 20, vec![peer.worker()]);
+            router.retry_config.max_retries = 1;
+            let router = Arc::new(router);
+            let gate = peer.gate(&router);
+            let app = edge(&router, &InFlightRequestTracker::new());
+            let (answer, rows) = holds::with_rows("smg_", async {
+                let (mut reply, mut response) = peer.begin(&app, false).await;
+                if fence_at == 2 {
+                    reply.send_reset(h2::Reason::REFUSED_STREAM);
+                    reply = peer.receive(&mut response, false).await;
+                }
+                router.worker_registry.remove_by_url(&peer.url).unwrap();
+                assert_eq!(gate.state(), Stopped);
+                reply.send_reset(h2::Reason::REFUSED_STREAM);
+                tokio::select! {
+                    biased;
+                    _ = peer.requests.recv() => panic!("fenced POST was replayed"),
+                    answer = response => answer,
+                }
+            })
+            .await;
+            assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(peer.arrivals.load(Ordering::SeqCst), fence_at);
+            if fence_at == 1 {
+                assert!(holds::rows_of(&rows, RESENDS).is_empty());
+            } else {
+                assert_one(&rows, RESENDS, "http");
+            }
+            assert_eq!(gate.state(), Drained);
+        })
+        .await
+        .unwrap();
     }
 }
 
