@@ -2843,7 +2843,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         self.consecutive_decode_errors += 1;
         if self.consecutive_decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
             warn!(
-                %error,
+                error = %error.logged(),
                 consecutive_decode_errors = self.consecutive_decode_errors,
                 "engine output undecodable repeatedly; failing all in-flight requests"
             );
@@ -2856,7 +2856,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
             });
             return ControlFlow::Break(());
         }
-        warn!(%error, "ignoring undecodable engine output");
+        warn!(error = %error.logged(), "ignoring undecodable engine output");
         ControlFlow::Continue(())
     }
 

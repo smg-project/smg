@@ -68,8 +68,9 @@ use crate::{
             sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
             utils::{
                 account_pd_side_failure,
+                isolation::unfinished,
                 stream_failure::UpstreamClass,
-                tonic_ext::{is_receive_bound_refusal, TonicResultExt, TonicStatusExt},
+                tonic_ext::{is_receive_bound_refusal, LogStatus, TonicResultExt, TonicStatusExt},
             },
             zmq_client::CacheSessionHeaders,
         },
@@ -1250,14 +1251,18 @@ pub(super) fn launch_encode_dispatch(
     );
 
     let outcomes = sends.map(|join_res| match join_res {
-        Ok(outcome) => outcome.map_err(EncodeDispatchFailure::Transport),
+        Ok(outcome) => outcome,
         Err(join_err) => {
+            let logged = unfinished(&join_err);
             error!(
                 function = "execute_epd_dispatch",
-                error = %join_err,
-                "Encode dispatch task panicked after EPD dispatch"
+                error = logged,
+                "Encode dispatch task did not finish after EPD dispatch"
             );
-            Err(EncodeDispatchFailure::Transport(join_err.to_string()))
+            Err(EncodeDispatchFailure::Quoting {
+                message: join_err.to_string(),
+                logged: logged.to_string(),
+            })
         }
     });
     let (failed_tx, failed_rx) = watch::channel(None);
@@ -1305,9 +1310,10 @@ async fn supervise_encode_sends(
         };
         error!(
             function = "execute_epd_dispatch",
-            error = %failure,
+            error = %failure.logged(),
             "Backend encode dispatch failed after EPD dispatch; the prefill side's wait ends on it"
         );
+        debug!(error = %failure, "Encode dispatch failure text");
         failed.send_if_modified(|failed| {
             if failed.is_none() {
                 *failed = Some(failure);
@@ -1626,10 +1632,12 @@ pub(crate) fn start_failure_response(
     description: &str,
     code: &str,
 ) -> Response {
+    debug!(function = function, error = %e, "Worker failure text");
+    let logged = LogStatus(e);
     // The media failed, not the worker: another worker fetching the same URL would meet the same
     // host, so the request is not replayed.
     if let Some(fault) = e.media_fault() {
-        warn!(function = function, error = %e, ?fault, "{}: the request's media failed", description);
+        warn!(function = function, error = %logged, ?fault, "{}: the request's media failed", description);
         let mut response = e.to_http_error(e.media_code().as_str(), e.media_message(fault));
         mark_non_retryable(&mut response);
         return response;
@@ -1637,7 +1645,7 @@ pub(crate) fn start_failure_response(
     if let Some(response) = e.constraint_failure_response() {
         warn!(
             function = function,
-            error = %e,
+            error = %logged,
             "{}: the engine could not continue the request under its constraint",
             description
         );
@@ -1646,16 +1654,16 @@ pub(crate) fn start_failure_response(
     if let Some(response) = e.constraint_refusal_response() {
         warn!(
             function = function,
-            error = %e,
+            error = %logged,
             "{}: the worker refused the request's constraint",
             description
         );
         return response;
     }
     if e.http_status().is_client_error() {
-        warn!(function = function, error = %e, "{}: engine rejected the request", description);
+        warn!(function = function, error = %logged, "{}: engine rejected the request", description);
     } else {
-        error!(function = function, error = %e, "{}", description);
+        error!(function = function, error = %logged, "{}", description);
     }
     let detail = e.client_message();
     let mut response = e.to_http_error(code, format!("{description}: {detail}"));
@@ -2560,9 +2568,10 @@ pub(crate) fn retire_pd_side(
                     side = side.name(),
                     worker = worker.redacted_url(),
                     cause,
-                    error = %error,
+                    error = %LogStatus(&error),
                     "Abandoned PD side failed after its request had given up on it"
                 );
+                debug!(side = side.name(), error = %error, "Worker failure text");
             }
             Err(error) => {
                 debug!(
@@ -2753,7 +2762,7 @@ fn encode_failure_verdict(
         worker = worker.redacted_url(),
         worker_type = metrics_labels::WORKER_PREFILL,
         phase,
-        error = %failure,
+        error = %failure.logged(),
         "PD prefill side given up on: the request's encode dispatch failed, so its embedding is not coming"
     );
     if let EncodeDispatchFailure::Status(status) = failure {
