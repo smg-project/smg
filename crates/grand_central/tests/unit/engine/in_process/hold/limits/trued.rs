@@ -286,7 +286,8 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
     let played = hosts
         .into_iter()
         .flat_map(|host| [(host, (5, 5)), (host, (30, 10))])
-        .flat_map(|(host, end)| [(host, end, false), (host, end, true)]);
+        .flat_map(|(host, end)| [(host, end, false), (host, end, true)])
+        .filter(|&(host, _, swept)| !swept || host != Host::Keeps);
     for (host, (tokens_in, tokens_out), swept) in played {
         // The two other requests cost ten tokens. The 30-token charge tests refunds and overruns.
         let once = 10.0 + f64::from(tokens_in + tokens_out);
@@ -311,7 +312,7 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
         let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
             panic!("the load limit is full: the arrival takes a ticket");
         };
-        spent(engine, 40.0);
+        spent_at(engine, 0, 0, 40.0);
 
         let asked = (host == Host::AsksFirst).then(|| put_out(&out_wait));
         let stated = if host == Host::EndsUncounted {
@@ -323,10 +324,10 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
         assert!(!out_wait.first_byte(), "an arrival put it out first");
         let trued = matches!(host, Host::EndsFirst | Host::Keeps);
         let stands = if trued { once } else { 40.0 };
-        spent(engine, stands);
+        spent_at(engine, 0, 0, stands);
         if host == Host::Keeps {
             drop(out_wait);
-            spent(engine, once);
+            spent_at(engine, 0, 0, once);
             continue;
         }
         let back = asked.unwrap_or_else(|| put_out(&out_wait));
@@ -361,7 +362,7 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
                 panic!("the workers took other sends since its turn came: {host:?}");
             };
             assert_ne!(next.id, back.id, "the sweep took its ticket: {host:?}");
-            spent(engine, stands);
+            spent_at(engine, 0, 0, stands);
             drop(sends);
             engine.sweep(Instant::now());
             assert_eq!(engine.turn(next).await, Turn::Now);
@@ -373,7 +374,7 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
         let mut again = again.expect("its turn came");
         again.sent(Side::Single);
         again.ended(Side::Single, good(tokens_in, tokens_out));
-        spent(engine, once);
+        spent_at(engine, 0, 0, once);
         drop((stays, stays_wait, out));
     }
 }
