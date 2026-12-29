@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     thread::JoinHandle,
@@ -19,7 +19,7 @@ use zeromq::{
 };
 
 use super::*;
-use crate::engine::{Engine, EngineParams, GenEvent, NewRequest, TimingModel};
+use crate::engine::{Engine, EngineParams, FaultStatus, GenEvent, NewRequest, TimingModel};
 
 fn sample_batch() -> common::KvEventBatch {
     common::KvEventBatch {
@@ -466,10 +466,8 @@ fn restart_at_sets_counter_clears_ahead_and_buffer_and_sync_generation() {
     let next = publisher.released(&published_item(3.0, Place::InTurn, false, false, 1));
     assert_eq!(sent(&next), [50]);
 
-    let controls = PublisherControls::default();
-    assert_eq!(locked(&controls).generation, (0, 0));
     let mut gen = 0;
-    sync_generation(&controls, &mut publisher, &mut gen);
+    sync_generation((0, 0), &mut publisher, &mut gen);
     assert_eq!(gen, 0);
     assert_eq!(publisher.next_seq(), 51);
     assert_eq!(replayed(&publisher, 0, None), (vec![50], true));
@@ -572,39 +570,35 @@ async fn dropped_total_is_the_sum_of_replayable_and_unreplayable_drops() {
     }
 }
 
-/// Reads the drop counters on its own thread until it is stopped or, where the test panics, dropped.
-struct DropReader {
+/// Reads the fault status on its own thread until it is stopped or, where the test panics, dropped.
+struct StatusReader {
     stop: Arc<AtomicBool>,
-    /// The newest `dropped_total` read.
+    /// The newest count read.
     seen: Arc<AtomicU64>,
-    thread: Option<JoinHandle<ReadDrops>>,
+    thread: Option<JoinHandle<Reads>>,
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct ReadDrops {
+struct Reads {
     increases: u64,
-    /// Reads whose counters do not add up.
+    /// Reads whose values do not belong to one moment.
     torn: u64,
 }
 
-impl DropReader {
-    /// Every drop `engine` takes is unreplayable, and `armed` counts the pending and taken ones.
-    fn start(engine: Engine, armed: u32) -> Self {
+impl StatusReader {
+    /// `check` gives a status's count and whether its values belong to one moment.
+    fn start(engine: Engine, check: impl Fn(&FaultStatus) -> (u64, bool) + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(AtomicU64::new(0));
         let (stopped, newest) = (Arc::clone(&stop), Arc::clone(&seen));
         let thread = std::thread::spawn(move || {
-            let (mut read, mut last) = (ReadDrops::default(), 0);
+            let (mut read, mut last) = (Reads::default(), 0);
             while !stopped.load(Ordering::Relaxed) {
-                let status = engine.fault_status();
-                let all = status.dropped_total;
-                let pending = u64::from(status.drop_unreplayable_pending);
-                let adds_up =
-                    all == status.dropped_unreplayable_total && all + pending == u64::from(armed);
-                read.torn += u64::from(!adds_up);
-                read.increases += u64::from(all > last);
-                last = all;
-                newest.store(all, Ordering::Relaxed);
+                let (count, whole) = check(&engine.fault_status());
+                read.torn += u64::from(!whole);
+                read.increases += u64::from(count > last);
+                last = count;
+                newest.store(count, Ordering::Relaxed);
             }
             read
         });
@@ -615,13 +609,23 @@ impl DropReader {
         }
     }
 
-    fn stop(&mut self) -> Option<std::thread::Result<ReadDrops>> {
+    async fn until_seen(&self, count: u64) {
+        timeout(Duration::from_secs(5), async {
+            while self.seen.load(Ordering::Relaxed) < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{count} is read within 5 s"));
+    }
+
+    fn stop(&mut self) -> Option<std::thread::Result<Reads>> {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.take().map(JoinHandle::join)
     }
 }
 
-impl Drop for DropReader {
+impl Drop for StatusReader {
     fn drop(&mut self) {
         let _ = self.stop();
     }
@@ -632,24 +636,84 @@ async fn every_read_beside_the_engine_sees_drop_counters_that_add_up() {
     const DROPS: u32 = 2_000;
     let engine = fast_engine();
     engine.fault_drop_unreplayable(DROPS);
-    let mut reader = DropReader::start(engine.clone(), DROPS);
+    let mut reader = StatusReader::start(engine.clone(), |status| {
+        let all = status.dropped_total;
+        let pending = u64::from(status.drop_unreplayable_pending);
+        let adds_up = all + pending == u64::from(DROPS);
+        (all, adds_up && all == status.dropped_unreplayable_total)
+    });
     for i in 0..DROPS {
         run_request(&engine, &format!("drop-{i}"), i * 64).await;
-        let taken = u64::from(i) + 1;
-        timeout(Duration::from_secs(5), async {
-            while reader.seen.load(Ordering::Relaxed) < taken {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("drop {taken} is read within 5 s"));
+        reader.until_seen(u64::from(i) + 1).await;
     }
     let read = reader.stop().expect("not yet stopped").expect("no panic");
-    let every_drop = ReadDrops {
+    let every_drop = Reads {
         increases: u64::from(DROPS),
         torn: 0,
     };
     assert_eq!(read, every_drop);
+}
+
+#[tokio::test]
+async fn every_read_beside_restarts_sees_one_generation_a_restart() {
+    const RESTARTS: u64 = 2_000;
+    let engine = fast_engine();
+    let mut reader = StatusReader::start(engine.clone(), |status| {
+        (status.restarts, status.restarts == status.generation)
+    });
+    for restart in 1..=RESTARTS {
+        engine.restart_publisher().await.expect("applied");
+        reader.until_seen(restart).await;
+    }
+    let read = reader.stop().expect("not yet stopped").expect("no panic");
+    let every_restart = Reads {
+        increases: RESTARTS,
+        torn: 0,
+    };
+    assert_eq!(read, every_restart);
+}
+
+#[tokio::test]
+async fn a_replay_request_reads_the_controls_of_one_moment() {
+    const ROUNDS: usize = 10_000;
+    let engine = fast_engine();
+    let controls = engine.publisher_controls();
+    let (written, met) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let torn = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 1..=ROUNDS {
+                locked(&controls).generation = (round as u64, 0);
+                engine.fault_replay_drop(1);
+                engine.fault_replay_page_cap(Some(round));
+                written.store(round, Ordering::Release);
+                while met.load(Ordering::Acquire) < round {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        // The cap is set last: a request that reads it has the generation, and one before it took
+        // the drop.
+        let mut torn = 0;
+        for round in 1..=ROUNDS {
+            let (mut dropped, mut generation, mut tries) = (false, None, 0);
+            // Once the round is written, one request takes the drop and the next reads the cap.
+            while generation.is_none() && tries < 2 {
+                tries += usize::from(written.load(Ordering::Acquire) == round);
+                match take_replay_action(&controls) {
+                    None => dropped = true,
+                    Some(now) if now.replay_page_cap == Some(round) => {
+                        generation = Some(now.generation.0);
+                    }
+                    Some(_) => std::thread::yield_now(),
+                }
+            }
+            torn += usize::from(!dropped || generation != Some(round as u64));
+            met.store(round, Ordering::Release);
+        }
+        torn
+    });
+    assert_eq!(torn, 0, "of {ROUNDS} rounds");
+    assert_eq!(engine.fault_status().replay_dropped_total, ROUNDS as u64);
 }
 
 #[tokio::test]
@@ -1014,10 +1078,12 @@ async fn live_zmq_replay_page_cap_and_replay_drop_controls() {
         let mut req = ZmqMessage::from(Vec::new());
         req.push_back(0u64.to_be_bytes().to_vec().into());
         dealer.send(req).await.expect("send dropped req");
-        assert!(timeout(Duration::from_millis(80), dealer.recv())
-            .await
-            .is_err());
     }
+    assert_eq!(
+        dealer_replay(&mut dealer, 3).await,
+        vec![3, 4],
+        "the ROUTER, which answers in order, dropped both requests from 0"
+    );
     let after_drop = engine.fault_status();
     assert_eq!(after_drop.replay_drop_pending, 0);
     assert_eq!(after_drop.replay_dropped_total, 2);
@@ -1052,11 +1118,11 @@ async fn live_zmq_replay_page_cap_and_replay_drop_controls() {
         .expect("p1_b")
         .expect("ok");
     assert_eq!((seq_of(&p1_a, 2), seq_of(&p1_b, 2)), (0, 1));
-    assert!(timeout(Duration::from_millis(80), dealer.recv())
-        .await
-        .is_err());
-
-    assert_eq!(dealer_replay(&mut dealer, 3).await, vec![3, 4]);
+    assert_eq!(
+        dealer_replay(&mut dealer, 3).await,
+        vec![3, 4],
+        "the capped page ended without a third batch or the marker"
+    );
 
     engine.fault_replay_page_cap(None);
     assert_eq!(engine.fault_status().replay_page_cap, None);

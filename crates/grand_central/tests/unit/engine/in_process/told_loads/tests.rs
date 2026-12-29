@@ -222,7 +222,7 @@ fn keeping_spec(
         let mut twin = profile.clone();
         twin.pick = "keeps".into();
         document.profiles.insert("twin".into(), twin);
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     } else {
         profile.pick = "keeps".into();
     }

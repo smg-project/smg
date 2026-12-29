@@ -386,7 +386,7 @@ fn fallback_paths_reach_full_scan_with_identical_results() {
         );
         let twin = doc.profiles["p"].clone();
         doc.profiles.insert("shadow_p".into(), twin);
-        doc.bindings[0].shadow = Some(ShadowSpec::Profile("shadow_p".into()));
+        doc.bindings[0].compare = Some(ShadowSpec::Profile("shadow_p".into()));
         let engine = hosted(engine_of(&doc));
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));

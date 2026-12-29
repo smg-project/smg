@@ -35,6 +35,7 @@ fn candidate_row() -> Candidate {
             report_age_ms: 15,
             source: SignalSource::Relay,
             max_running: 16,
+            lone_estimate_lead_ms: 0,
         }),
         load_sampled_at_micros: 99,
         decode_slot: std::num::NonZeroU32::new(28),
@@ -63,6 +64,7 @@ fn candidate_held() -> AffinityFacts {
         admitted_age_ms: 21,
         indexed_growth: 22,
         indexed_blocks: 26,
+        ..AffinityFacts::default()
     }
 }
 

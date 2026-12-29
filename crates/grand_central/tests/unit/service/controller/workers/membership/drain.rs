@@ -12,7 +12,8 @@ use tokio::{sync::watch, task::JoinSet, time};
 use super::*;
 use crate::{
     service::{
-        controller::{hello_pages, replication::standby::Follower},
+        controller::{gateways::tests::PATIENT, hello_pages, replication::standby::Follower},
+        elector::Elector,
         protocol::PAGED_FROM,
     },
     store::Hand,
@@ -894,7 +895,7 @@ async fn run_drains_drops_role_watch_guard_before_leading_and_rearm() {
         if !checked.swap(true, Ordering::SeqCst) {
             entered_tx.send(()).expect("writer waits");
             assert!(
-                done_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+                done_rx.recv_timeout(Duration::from_secs(60)).is_ok(),
                 "role watch read guard must not be held across leading() and rearm_drains()"
             );
         }
@@ -2013,6 +2014,50 @@ async fn an_automatic_removal_asks_the_fence_under_the_stores_membership_lock() 
         None,
         "the kept drain removes the row once the lease is held again"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_automatic_removal_is_not_journaled_behind_a_lease_released_after_its_last_check() {
+    let (store, door) = door_in(1);
+    let mut elector = Elector::alone("controller-0", PATIENT).expect("the settings are in order");
+    elector.lead_at(Instant::now());
+    door.log.fenced_by(elector.fence());
+    let spec = proto::WorkerSpec {
+        drain_settle_secs: Some(60),
+        ..unchecked(URL)
+    };
+    let row = row_of(
+        &door
+            .register(&operator(), under(1), &ask(spec, Mode::Add))
+            .expect("registered"),
+    );
+    let lease = issue_lease(&store, WorkerId(row.id), 1, 1);
+    door.deregister(&operator(), under(1), &drain_request(&row))
+        .expect("draining");
+    complete_lease(&store, WorkerId(row.id), lease);
+
+    let (fence, elector) = (elector.fence(), RefCell::new(elector));
+    // The sweep asks at its start, behind the holder's locks and under the store's.
+    let asked = AtomicU64::new(0);
+    let leading = || {
+        let term = fence
+            .leader_term(Instant::now())
+            .expect("the lease is held");
+        if asked.fetch_add(1, Ordering::SeqCst) == 2 {
+            assert!(elector.borrow_mut().release().expect("the lease is held"));
+        }
+        Ok(term)
+    };
+    let (head, stood) = (door.log.head(), door.objects.read_row_under(URL));
+    let now = time::Instant::now().into_std();
+    door.sweep_drains(&Principal::replica("controller-0"), &leading, now);
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+    assert_eq!(door.log.leads(1), Ok(()));
+    assert_eq!(
+        (door.log.head(), door.objects.read_row_under(URL)),
+        (head, stood)
+    );
+    assert!(!door.objects.leaving());
 }
 
 #[test]

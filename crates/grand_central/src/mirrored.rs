@@ -163,6 +163,7 @@ pub fn affinity_facts() -> &'static [&'static str] {
             admitted_age_ms,
             indexed_growth,
             indexed_blocks,
+            cut,
         }
     )
 }
@@ -226,6 +227,7 @@ pub fn load_row() -> &'static [&'static str] {
             source,
             max_running,
             queue_complete,
+            lone_estimate_lead_ms,
         }
     )
 }

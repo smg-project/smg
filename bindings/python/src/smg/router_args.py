@@ -427,8 +427,9 @@ class RouterArgs:
     # cache_aware index under-layer: "tree" or "hash"
     cache_index: str = "tree"
     cache_threshold: float = 0.3
-    # Seconds a cache-affinity placement stays routable
-    cache_ttl_secs: int = 180
+    # Seconds an unused cache-affinity placement or prompt prefix stays routable; None is
+    # 180 for the hash index and 86400 for the trees
+    cache_ttl_secs: int | None = None
     # Circuit breaker configuration (disable_circuit_breaker switches it off)
     cb_failure_threshold: int = 10
     cb_success_threshold: int = 3
@@ -547,6 +548,7 @@ class RouterArgs:
     history_memory_max_items: int = 100000
     history_memory_max_responses: int = 10000
     history_memory_retention_secs: int = 86400
+    http2_connection_window_bytes: int | None = None
     # HTTP edge: seconds a keep-alive connection may sit with no request in flight
     # (0 disables)
     idle_connection_timeout_secs: int = 90
@@ -1400,12 +1402,15 @@ class RouterArgs:
             type=float,
             default=RouterArgs.balance_token_usage_threshold,
             help=(
-                "Cache-aware KV-usage SPREAD threshold (0.0-1.0): the hottest minus"
-                " coldest backend KV utilization above which cache affinity is"
-                " abandoned for expected-wait routing. Catches long-context KV"
-                " imbalance that in-flight request counts miss, and is invariant to"
-                " gateway replica count. Backend must report token_usage. Finite and"
-                " > 0.0; >= 1.0 disables it. Defaults to 1.0 (disabled)."
+                "Cache-aware KV-usage SPREAD threshold (0.0-1.0). Classic routing"
+                " abandons cache affinity for every request, for expected-wait"
+                " routing, when the hottest backend is more than this above the"
+                f" coldest. Under --{prefix}grand-central on only a request whose"
+                " preferred prefix holder is more than this above the coldest goes by"
+                " load, and worker warm-up passes over such a backend. Catches"
+                " long-context KV imbalance that in-flight request counts miss, and is"
+                " invariant to gateway replica count. Backend must report token_usage."
+                " Finite and > 0.0; >= 1.0 disables it. Defaults to 1.0 (disabled)."
             ),
         )
         routing_group.add_argument(
@@ -1413,9 +1418,12 @@ class RouterArgs:
             type=float,
             default=RouterArgs.overload_token_usage_threshold,
             help=(
-                "Cache-aware KV-utilization CEILING (0.0-1.0): when the hottest backend"
-                " exceeds it, shed load off that engine regardless of spread. A safety"
-                " valve for critically-saturated engines, best set high (e.g. 0.9)."
+                "Cache-aware KV-utilization CEILING (0.0-1.0), a safety valve for"
+                " critically-saturated engines. Classic routing abandons cache affinity"
+                " for every request, for expected-wait routing, when the hottest backend"
+                f" exceeds it, regardless of spread. Under --{prefix}grand-central on"
+                " only a request whose preferred prefix holder exceeds it goes by load,"
+                " and worker warm-up passes over such a backend. Best set high (e.g. 0.9)."
                 " Backend must report token_usage. Finite and > 0.0; >= 1.0 disables"
                 " it. Defaults to 1.0 (disabled)."
             ),
@@ -1685,8 +1693,12 @@ class RouterArgs:
             type=int,
             default=RouterArgs.cache_ttl_secs,
             help=(
-                "Seconds a cache-affinity placement stays routable; should"
-                " approximate serving-engine cache retention. Defaults to 180."
+                "Seconds a cache-affinity placement (--cache-index hash), or a prompt"
+                " prefix in the routing trees, stays routable and in memory after its"
+                " last use. Defaults to 180 for hash, which should approximate"
+                " serving-engine cache retention, and to 86400 (24 hours) for the trees."
+                " Applied every --eviction-interval; a prefix a mesh peer sends"
+                " keeps its idle time."
             ),
         )
         routing_group.add_argument(
@@ -2560,6 +2572,16 @@ class RouterArgs:
             ),
         )
         request_group.add_argument(
+            f"--{prefix}http2-connection-window-bytes",
+            type=int,
+            default=RouterArgs.http2_connection_window_bytes,
+            help=(
+                "Initial HTTP/2 receive window in bytes shared by all streams on each"
+                " data connection (65535..=2147483647). Hyper currently defaults to 1 MiB"
+                " per connection and per stream. Larger windows can buffer more request data"
+            ),
+        )
+        request_group.add_argument(
             f"--{prefix}idle-connection-timeout-secs",
             type=int,
             default=RouterArgs.idle_connection_timeout_secs,
@@ -3134,7 +3156,10 @@ class RouterArgs:
             type=str,
             default=RouterArgs.history_backend,
             choices=["memory", "none", "oracle", "postgres", "redis"],
-            help="History storage backend for conversations and responses (default: memory)",
+            help=(
+                "History storage backend for conversations and responses. With none, the"
+                " Messages route keeps no message threads either (default: memory)"
+            ),
         )
         backend_group.add_argument(
             f"--{prefix}history-memory-max-responses",
@@ -3144,7 +3169,7 @@ class RouterArgs:
                 "Most stored responses the memory history backend keeps; the oldest go"
                 " first, on every write (a stored response takes about 12 KB). The"
                 " Messages thread store keeps that many turns under every history"
-                " backend, the oldest evicted first."
+                " backend but `none`, the oldest evicted first."
             ),
         )
         backend_group.add_argument(
@@ -3167,7 +3192,7 @@ class RouterArgs:
                 " conversation is kept that long after its last use (created, read or"
                 " updated); a background response still running is not dropped by a"
                 " count bound. The Messages thread store keeps a turn that long after it"
-                " was written, under every history backend."
+                " was written, under every history backend but `none`."
             ),
         )
 

@@ -1077,7 +1077,9 @@ impl Rounds {
                         "KV event replay cursor expired; clearing worker state and requesting a current snapshot"
                     );
                     if let Role::Index { sink, id } = sub.role {
-                        sink.resync(id, None, ResyncReason::OutOfRange);
+                        in_blocking_section(|| {
+                            sink.resync(id, None, ResyncReason::OutOfRange);
+                        });
                         sub.incarnation.store(0, Ordering::Relaxed);
                         if let Some(state) = sub.worker.runtime_state() {
                             state.record_kv_event_resync(ResyncReason::OutOfRange);
@@ -1120,7 +1122,9 @@ impl Rounds {
         }
         if snapshot.is_some() && !matches!(&result, StreamResult::ResyncRequested) {
             if let Role::Index { sink, id } = sub.role {
-                sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                in_blocking_section(|| {
+                    sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                });
                 if let Some(state) = sub.worker.runtime_state() {
                     state.record_kv_event_resync(ResyncReason::SnapshotAbandoned);
                 }
@@ -1159,7 +1163,7 @@ impl Rounds {
                         "KV event subscriber fell behind; clearing worker state and requesting a current snapshot"
                     );
                     if let Role::Index { sink, id } = sub.role {
-                        sink.resync(id, None, ResyncReason::DataLoss);
+                        in_blocking_section(|| sink.resync(id, None, ResyncReason::DataLoss));
                         sub.incarnation.store(0, Ordering::Relaxed);
                         if let Some(state) = sub.worker.runtime_state() {
                             state.record_kv_event_resync(ResyncReason::DataLoss);
@@ -1220,7 +1224,9 @@ impl Rounds {
                     }
                 }
                 if let Role::Index { sink, id } = sub.role {
-                    sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                    in_blocking_section(|| {
+                        sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                    });
                     if let Some(state) = sub.worker.runtime_state() {
                         state.record_kv_event_resync(ResyncReason::SnapshotAbandoned);
                     }
@@ -1516,7 +1522,19 @@ fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
 }
 
 /// `block_in_place` is used only on a multi-thread runtime, where this loop runs as a spawned task;
-/// a single-thread runtime admits in place.
+/// a single-thread runtime runs `call` in place.
+fn in_blocking_section<T>(call: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    let multi_thread = Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if multi_thread {
+        tokio::task::block_in_place(call)
+    } else {
+        call()
+    }
+}
+
 /// A batch that opens a snapshot resyncs the sink first: either call may drop the stream's blocks.
 fn admit_batch<S: KvEventSink<Batch = KvEventBatch>>(
     sink: &S,
@@ -1525,8 +1543,6 @@ fn admit_batch<S: KvEventSink<Batch = KvEventBatch>>(
     batch: &KvEventBatch,
     opens_snapshot: bool,
 ) -> BatchOutcome {
-    use tokio::runtime::{Handle, RuntimeFlavor};
-
     let facts = batch_facts(batch);
     let admit = || {
         if opens_snapshot {
@@ -1534,11 +1550,8 @@ fn admit_batch<S: KvEventSink<Batch = KvEventBatch>>(
         }
         sink.admit(id, rank, facts, batch)
     };
-    let hands_on = (opens_snapshot || takes_more_steps_than(batch, BLOCKING_ADMIT_STEPS))
-        && Handle::try_current()
-            .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
-    if hands_on {
-        tokio::task::block_in_place(admit)
+    if opens_snapshot || takes_more_steps_than(batch, BLOCKING_ADMIT_STEPS) {
+        in_blocking_section(admit)
     } else {
         admit()
     }
@@ -2314,11 +2327,11 @@ mod tests {
         );
     }
 
-    fn said_subscription<'a>(
+    fn said_subscription<'a, S: KvEventSink<Id = u8>>(
         worker: &'a Arc<dyn Worker>,
-        sink: &'a Arc<Said>,
+        sink: &'a Arc<S>,
         avail: &'a parking_lot::Mutex<()>,
-    ) -> WorkerSubscription<'a, Said> {
+    ) -> WorkerSubscription<'a, S> {
         WorkerSubscription {
             worker,
             worker_url: worker.url(),
@@ -3199,62 +3212,6 @@ mod tests {
         })
     }
 
-    /// Returns whether a task ran while `sink.admit` held the call for `batch`.
-    async fn admit_ran_meanwhile(batch: KvEventBatch, wait: Duration, label: &str) -> bool {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        };
-
-        let mut open = open_before(&batch);
-        let (_worker, client) = connected(Script::Stream(vec![Ok(batch)]));
-        let stream = event_stream(&client).await;
-        // Inside `admit` the sink spawns a task and waits for its answer.
-        // The one worker thread is the sink's, so the task answers only
-        // from a thread the runtime handed the tasks to.
-        let ran_meanwhile = Arc::new(AtomicBool::new(false));
-        let sink = Said {
-            in_admit: Some(Box::new({
-                let ran_meanwhile = Arc::clone(&ran_meanwhile);
-                move || {
-                    let (answer, answered) = mpsc::channel();
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "the task answers the sink, which waits for it"
-                    )]
-                    tokio::spawn(async move { answer.send(()).ok() });
-                    let ran = answered.recv_timeout(wait).is_ok();
-                    ran_meanwhile.store(ran, Ordering::SeqCst);
-                }
-            })),
-            ..Said::default()
-        };
-        // The drain is a task of the worker thread, as in a host.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the case awaits the task to its end"
-        )]
-        let drain = tokio::spawn(async move {
-            Rounds::process_stream(
-                TrackedStream::new(stream, true, Instant::now()),
-                None,
-                URL,
-                &sink,
-                7,
-                &mut open,
-                Some(STREAM_SILENCE_TIMEOUT),
-                |_, _| {},
-                |_, _, _, _| {},
-            )
-            .await
-        });
-        assert!(
-            matches!(drain.await, Ok(StreamResult::Ended)),
-            "{label}: the stream ends"
-        );
-        ran_meanwhile.load(Ordering::SeqCst)
-    }
-
     /// Steps of a tokenless batch: its events and stored or removed blocks.
     #[test]
     fn the_steps_of_a_batch_are_its_events_and_the_blocks_they_name() {
@@ -3362,12 +3319,8 @@ mod tests {
             (BLOCKING_ADMIT_STEPS - 1, Duration::from_millis(100), false),
             (BLOCKING_ADMIT_STEPS, Duration::from_secs(10), true),
         ] {
-            let label = format!("{blocks} blocks");
-            let ran = admit_ran_meanwhile(one_event_batch(blocks), wait, &label).await;
-            assert_eq!(
-                ran, meanwhile,
-                "{label}: whether a task ran while the sink held the call"
-            );
+            let calls = offload_tests::probed_calls(one_event_batch(blocks), wait).await;
+            assert_eq!(calls, [("admit", meanwhile)], "{blocks} blocks");
         }
     }
 
@@ -3407,11 +3360,8 @@ mod tests {
         ];
 
         for (label, batch, wait, expected_off_thread) in cases {
-            let ran = admit_ran_meanwhile(batch, wait, label).await;
-            assert_eq!(
-                ran, expected_off_thread,
-                "{label}: whether a task ran while the sink held the call"
-            );
+            let calls = offload_tests::probed_calls(batch, wait).await;
+            assert_eq!(calls, [("admit", expected_off_thread)], "{label}");
         }
     }
 
@@ -6549,6 +6499,11 @@ mod tests {
             .await
             .expect("subscriber resynced to new incarnation after sparse stream");
 
+        let rt = worker.runtime_state().expect("runtime");
+        assert!(
+            rt.contact_age().is_zero(),
+            "unstamped incarnation-99 batch must refresh contact after reconnect backoff"
+        );
         monitor.flush_pushed_for_test();
         let admitted = sink
             .admitted
@@ -6582,7 +6537,6 @@ mod tests {
             .collect();
         assert_eq!(calls, vec![(0, 0), (15, 77), (0, 0)]);
 
-        let rt = worker.runtime_state().expect("runtime");
         assert_eq!(rt.load_record_seq(), 5);
         assert!(rt.pushes_load_records());
         let snap = monitor.load_snapshot();

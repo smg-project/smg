@@ -25,9 +25,9 @@ use crate::{
         },
         elector::{ElectionSettings, Elector, TickOutcome},
     },
-    store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
+    store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord, WorkerStatus},
     tracking::lease::{Lease, LeaseId},
-    worker_host::{KvTables, Members, Objects, SentTrees},
+    worker_host::{tests::stand, KvTables, Members, Objects, SentTrees},
 };
 
 mod block_sizes;
@@ -1559,7 +1559,17 @@ fn decide_held(
     ticket: Option<u64>,
     now: Instant,
 ) -> Decision {
-    let mut frame = slot_tests::frame_for("m", id, u64::from(id));
+    decide_held_for("m", (store, objects), (gateway, term), (id, ticket), now)
+}
+
+fn decide_held_for(
+    model: &str,
+    (store, objects): (&Arc<MemoryStore>, &Objects<Members>),
+    (gateway, term): (GatewayId, u64),
+    (id, ticket): (u8, Option<u64>),
+    now: Instant,
+) -> Decision {
+    let mut frame = slot_tests::frame_for(model, id, u64::from(id));
     frame.facts.as_mut().expect("facts").priority = -1;
     frame.holds_requests = true;
     frame.ticket = ticket;
@@ -1865,6 +1875,92 @@ async fn a_controller_wake_grants_a_first_fit_follower_after_starved_promotion_b
         [follower_2.ticket],
         "controller task must wake runnable 2-token follower off-request before the 1 s sweep"
     );
+
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), task.join_next())
+        .await
+        .expect("task ends")
+        .expect("one task")
+        .expect("clean stop");
+}
+
+/// The table's own tick is a tenth of the grace period: four seconds here.
+#[tokio::test(start_paused = true)]
+async fn a_held_request_gets_its_turn_within_100_ms_of_a_workers_recovery() {
+    let (_elector, store, gateways, _) = leading(4 * GRACE);
+    let objects = slot_tests::holder(&store);
+    let worker = slot_tests::ready(&store, &objects, "w0", "m", Role::Single, WireModes::HTTP);
+    let status = |to| stand(&objects, &store, worker, to);
+    store
+        .apply(slot_tests::holding_requests(1))
+        .expect("apply holding spec");
+    assert!(taken(&store, TERM, true));
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let sweeper = Arc::clone(&gateways);
+    task.spawn(async move { sweeper.run(stopped).await });
+    tokio::time::sleep(MS).await;
+
+    status(WorkerStatus::NotReady);
+    let now = tokio::time::Instant::now().into_std();
+    let Decision::Queue(waits) = decide_held(&store, &objects, A, TERM, 1, None, now) else {
+        panic!("no worker is ready");
+    };
+    let turns = store.with_snapshot(|world| world.front().turned_of(A));
+    tokio::time::sleep(250 * MS).await;
+    assert!(turns.take().is_empty(), "no worker is ready yet");
+    status(WorkerStatus::Ready);
+    tokio::time::sleep(100 * MS).await;
+    assert_eq!(turns.take(), [waits.ticket]);
+
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), task.join_next())
+        .await
+        .expect("task ends")
+        .expect("one task")
+        .expect("clean stop");
+}
+
+/// The table's own tick is due each second here, with the tenth early check.
+#[tokio::test(start_paused = true)]
+async fn an_early_check_and_a_sweep_due_together_behind_a_reload_give_one_turn() {
+    let (_elector, store, gateways, _) = leading(GRACE);
+    let objects = slot_tests::holder(&store);
+    let ready = |name, model| {
+        slot_tests::ready(&store, &objects, name, model, Role::Single, WireModes::HTTP)
+    };
+    let (worker, idle) = (ready("w0", "m"), ready("w1", "other"));
+    let holding = |generation| {
+        let spec = slot_tests::holding_requests(generation);
+        store.apply(spec).expect("apply holding spec");
+    };
+    holding(1);
+    assert!(taken(&store, TERM, true));
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let sweeper = Arc::clone(&gateways);
+    task.spawn(async move { sweeper.run(stopped).await });
+    tokio::time::sleep(MS).await;
+
+    stand(&objects, &store, worker, WorkerStatus::NotReady);
+    tokio::time::sleep(950 * MS).await;
+    let now = tokio::time::Instant::now().into_std();
+    for id in [1, 2] {
+        let held = decide_held(&store, &objects, A, TERM, id, None, now);
+        assert!(matches!(held, Decision::Queue(_)), "no worker is ready");
+    }
+    let turns = store.with_snapshot(|world| world.front().turned_of(A));
+    holding(2);
+    tokio::time::sleep(60 * MS).await;
+    assert_eq!(turns.take().len(), 1, "no request has asked the list");
+    let now = tokio::time::Instant::now().into_std();
+    let other = decide_held_for("other", (&store, &objects), (A, TERM), (3, None), now);
+    let picked = other
+        .pick()
+        .and_then(|pick| pick.targets.first().map(|target| target.id));
+    assert_eq!(picked, Some(idle), "over the list that joined");
+    tokio::time::sleep(900 * MS).await;
+    assert_eq!(turns.take().len(), 0, "another model's list gives none");
 
     stop.send_replace(true);
     timeout(Duration::from_secs(5), task.join_next())

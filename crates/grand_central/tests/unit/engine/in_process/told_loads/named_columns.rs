@@ -398,7 +398,7 @@ fn a_keeping_reader_states(second: bool, behind: bool) -> bool {
     keeper.score.push("reads-named".into());
     if second {
         document.profiles.insert("twin".into(), keeper);
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     } else {
         document.profiles.insert("random".into(), keeper);
     }

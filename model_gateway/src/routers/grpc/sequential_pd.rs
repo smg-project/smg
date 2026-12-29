@@ -21,7 +21,7 @@ use crate::{
             },
             pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{self, CountAtSend, Placed},
-            prefill_admission::PrefillLoadGuard,
+            prefill_load::PrefillLoadGuard,
             retry::mark_non_retryable,
             snapshot::WorkerRegistry,
         },
@@ -50,7 +50,9 @@ use crate::{
             utils::{
                 account_pd_side_failure, mark_error_reason,
                 stream_failure::UpstreamClass,
-                tonic_ext::{is_receive_bound_refusal, is_the_engines_own_report, TonicStatusExt},
+                tonic_ext::{
+                    is_receive_bound_refusal, is_the_engines_own_report, LogStatus, TonicStatusExt,
+                },
             },
         },
     },
@@ -933,15 +935,16 @@ pub(crate) async fn sequential_prefill_side(
                     &e,
                 );
                 account_pd_side_failure(metrics_labels::WORKER_PREFILL, &e);
+                debug!(function = "execute_sequential_pd", error = %e, "Worker failure text");
                 if let Some(response) = e.constraint_refusal_response() {
                     warn!(
                         function = "execute_sequential_pd",
-                        error = %e,
+                        error = %LogStatus(&e),
                         "Prefill stream: the worker refused the request's constraint"
                     );
                     return Err(response);
                 }
-                error!(function = "execute_sequential_pd", error = %e, "Prefill stream error");
+                error!(function = "execute_sequential_pd", error = %LogStatus(&e), "Prefill stream error");
                 let mut response =
                     PdSide::Prefill.answer(SidePhase::Stream, e.http_status(), e.message());
                 // An answer above the receive bound is as large from any

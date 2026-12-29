@@ -230,6 +230,62 @@ fn a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
     assert_eq!(whole(text), (64, 200));
 }
 
+/// 64 blocks of a prompt of 312, each way a host states them, with the request's hashes and without.
+#[test]
+fn a_match_cut_short_counts_as_the_whole_prompt_and_a_measured_one_by_its_share() {
+    let pool = rows(&[candidate(0, 0, 0), candidate(1, 0, 0)]);
+    let follows = |cut, threshold| {
+        let params = PrefixAffinityParams {
+            threshold: Some(threshold),
+            source: Some(AffinitySource::Predictor),
+            ..PrefixAffinityParams::default()
+        };
+        let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)));
+        let held = AffinityFacts {
+            predicted_blocks: 64,
+            cut,
+            ..AffinityFacts::default()
+        };
+        let column = [held, AffinityFacts::default()];
+        let holders = [AffinityHolder {
+            predicted_blocks: 64,
+            ..AffinityHolder::default()
+        }];
+        let walked = AffinityRows {
+            cut,
+            ..named(&holders, &[], false)
+        };
+        let drawn = AffinityRows {
+            mean_in_flight: Some(0.0),
+            ..walked
+        };
+        let mut seen = Vec::new();
+        for hashed in [0, 64] {
+            for (affinity, named) in [(&column[..], None), (&[], Some(walked)), (&[], Some(drawn))]
+            {
+                let long = RequestFacts {
+                    prompt_tokens: 5_000,
+                    affinity,
+                    named,
+                    ..facts(hashed)
+                };
+                let mut out = [0.0; 2];
+                stage.score(&long, &pool, &kept(2), &mut out);
+                let said = stage.said(&long, &pool, 0);
+                assert_eq!(said.of, 312);
+                seen.push((out == [1.0, 0.5], said.blocks));
+            }
+        }
+        assert_eq!(seen, [seen[0]; 6], "cut {cut}, threshold {threshold}");
+        seen[0]
+    };
+    let (followed, missed) = ((true, 64), (false, 0));
+    assert_eq!(follows(true, 0.99), followed, "the part known is stated");
+    assert_eq!(follows(true, 1.0), missed, "as a short prompt's");
+    assert_eq!(follows(false, 0.3), missed, "1,024 tokens of 5,000");
+    assert_eq!(follows(false, 0.2), followed);
+}
+
 fn built_in() -> Engine {
     PolicySpec::preset("cache_aware")
         .expect("a preset")

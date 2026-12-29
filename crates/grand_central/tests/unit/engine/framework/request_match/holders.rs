@@ -540,7 +540,7 @@ fn a_sample_parts_a_canary_and_a_shadow_that_score_by_fewest_sessions() {
         bound(own, &word).map(|_| ())
     };
     let shadow = |own: &str, second: &str| {
-        let engine = bound(own, &format!(r#""shadow":"{second}""#));
+        let engine = bound(own, &format!(r#""compare":"{second}""#));
         let engine = engine.expect("a binding with a shadow");
         engine.shadow_for("m", Phase::Single).map(|(_, rows)| rows)
     };

@@ -3,6 +3,6 @@ command: smg --check-policy-spec
 spec: spec.yaml
 exit: 1
 contains:
-  - "bindings[0].shadow"
+  - "bindings[0].compare"
   - "unknown profile"
   - "absent"

@@ -5,6 +5,12 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    test_support::ready_worker,
+    worker::WorkerStatus,
+};
 
 use super::{
     super::{
@@ -14,8 +20,9 @@ use super::{
     Edge, Said,
 };
 use crate::{
-    engine::records::DecisionClock,
+    engine::records::{worker_id, DecisionClock},
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
+    tests::logs::subscribe,
 };
 
 const MODEL: &str = "model-a";
@@ -68,7 +75,7 @@ fn counted(load_limits: &LoadLimits, pool: usize, counts: bool) {
 
 fn told(load_limits: &LoadLimits, said: &mut [Said]) -> Vec<(usize, Edge)> {
     let mut told = Vec::new();
-    load_limits.edges(said, |rule, edge| told.push((rule.index, edge)));
+    load_limits.edges(said, |_| false, |rule, edge| told.push((rule.index, edge)));
     told
 }
 
@@ -158,10 +165,9 @@ pub(crate) fn logged(run: impl FnOnce()) -> String {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // load limit is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    tracing::subscriber::with_default(subscriber, run);
+    let kept = subscribe(subscriber);
+    run();
+    drop(kept);
     let text = lines.0.lock().clone();
     String::from_utf8(text).expect("the lines are text")
 }
@@ -169,11 +175,17 @@ pub(crate) fn logged(run: impl FnOnce()) -> String {
 #[test]
 fn the_upkeeps_pass_writes_one_line_for_a_turn_by_its_names() {
     let (admitted, lines) = admitted();
-    lines.members[0].store(2, Relaxed);
+    let (clock, now) = (DecisionClock::new(), Instant::now());
+    let worker = ready_worker("http://edge-w0:8000", MODEL);
+    let id = worker_id(&*worker);
+    let list = Arc::from([Arc::clone(&worker)]);
+    let idle = one_rank_load_reqs_only(0, 0.0, 0.0);
+    let loads = LoadSnapshot::from_loads_for_test(vec![(worker.url().to_owned(), idle)]);
+    admitted.staffed(&lines, 0, (&list, &[id], None), Some(&loads), &clock, now);
+    worker.set_status(WorkerStatus::NotReady);
     let text = logged(|| {
-        let clock = DecisionClock::new();
-        admitted.swept(&clock, Instant::now());
-        admitted.swept(&clock, Instant::now());
+        admitted.swept(&clock, now);
+        admitted.swept(&clock, now);
     });
     assert_eq!(text.matches("counts no worker").count(), 1, "{text}");
     assert_eq!(text.lines().count(), 1, "{text}");
@@ -198,9 +210,9 @@ fn each_turn_is_written_at_its_level_in_its_own_words() {
     let text = logged(|| {
         let mut payloads = DeferredPayloads::default();
         lines.latched();
-        lines.say(&mut said, "batch", MODEL, &mut payloads);
+        lines.say(&mut said, |_| false, "batch", MODEL, &mut payloads);
         counted(&lines, 0, true);
-        lines.say(&mut said, "batch", MODEL, &mut payloads);
+        lines.say(&mut said, |_| false, "batch", MODEL, &mut payloads);
     });
     let wants = [
         (
@@ -232,7 +244,7 @@ fn an_encoders_line_that_closes_nothing_is_written_in_its_own_words() {
         let mut payloads = DeferredPayloads::default();
         for _ in 0..2 {
             lines.latched();
-            lines.say(&mut said, "batch", MODEL, &mut payloads);
+            lines.say(&mut said, |_| false, "batch", MODEL, &mut payloads);
         }
     });
     assert_eq!(text.lines().count(), 1, "{text}");
@@ -273,12 +285,96 @@ fn a_pool_with_no_listed_worker_skips_stale_without_clearing_prior_warning() {
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), []);
     assert!(said[0].is_stale());
+}
 
-    // A previously staffed pool losing its list retains `2` under `UNLISTED` and still warns.
-    let mut fresh = [Said::default()];
+#[test]
+fn between_two_lists_no_loss_is_told_and_what_was_told_stands() {
+    let (_, load_limits) = admitted();
     load_limits.members[0].store(2 | UNLISTED, Relaxed);
-    load_limits.latched();
-    assert_eq!(told(&load_limits, &mut fresh), [(0, Edge::Stale)]);
+    let between = |said: &mut [Said]| {
+        let mut told = Vec::new();
+        load_limits.edges(said, |of| of == 0, |_, edge| told.push(edge));
+        told
+    };
+    let mut said = [Said::default()];
+    assert_eq!(between(&mut said), []);
+    assert_eq!(said, [Said::default()]);
+
+    load_limits.members[0].store(2, Relaxed);
+    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
+    assert_eq!(between(&mut said), []);
+    assert!(said[0].is_stale());
+    counted(&load_limits, 0, true);
+    assert_eq!(between(&mut said), [Edge::Fresh], "a worker still counts");
+}
+
+#[test]
+fn a_pool_is_between_lists_once_it_was_listed_and_no_list_of_it_lives() {
+    let (_, load_limits) = admitted();
+    let listed = |workers: &Arc<[_]>| (Arc::downgrade(workers), None, 0, Box::default());
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://edge-w0:8000", MODEL)]);
+    let (live, went) = (listed(&workers), listed(&Arc::from([])));
+    // The tickets clear `UNLISTED` as they read it: it does not tell a pool between two lists.
+    for (members, between) in [
+        (0, false),
+        (UNLISTED, false),
+        (1, true),
+        (2, true),
+        (2 | UNLISTED, true),
+    ] {
+        load_limits.members[0].store(members, Relaxed);
+        assert_eq!(load_limits.between_lists(0, &[]), between, "{members:#x}");
+    }
+    assert!(load_limits.between_lists(0, std::slice::from_ref(&went)));
+    assert!(!load_limits.between_lists(0, &[went, live]), "one stands");
+}
+
+#[test]
+fn an_early_sweep_tells_a_lost_list_of_the_encoders_alone() {
+    for (pool, early) in [(0, false), (LoadLimits::ENCODERS, true)] {
+        let (admitted, load_limits) = admitted_over(pool);
+        load_limits.members[pool].store(2, Relaxed);
+        for (by, told) in [(true, early), (false, true)] {
+            drop(admitted.swept_as(by, &DecisionClock::new(), Instant::now()));
+            let members = load_limits.members[pool].load(Relaxed);
+            assert_eq!(members & UNLISTED != 0, told, "pool {pool}, early: {by}");
+        }
+    }
+}
+
+/// Per row, what stands behind an upkeep and behind any other pass, where the pool had no word
+/// before and where it had one.
+#[test]
+fn the_upkeep_alone_says_that_a_queued_pool_has_no_list() {
+    let (_, load_limits) = admitted();
+    let queued = [[true, true], [false, true]];
+    for (what, pool, members, unasked, told) in [
+        ("asked before", 1, 2, false, queued),
+        ("no pool asked", 1, 0, true, queued),
+        ("another asked", 1, 0, false, [[false; 2]; 2]),
+        ("encoders", LoadLimits::ENCODERS, 2, false, [[true; 2]; 2]),
+    ] {
+        for (upkeep, told) in [true, false].into_iter().zip(told) {
+            for (before, told) in [members, members | UNLISTED].into_iter().zip(told) {
+                load_limits.members[pool].store(before, Relaxed);
+                load_limits.staff(pool, None, unasked, upkeep);
+                let behind = members | if told { UNLISTED } else { 0 };
+                let stands = load_limits.members[pool].load(Relaxed);
+                assert_eq!(stands, behind, "{what}, upkeep: {upkeep}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_sweep_takes_the_word_off_a_pool_never_asked_beside_one_that_was() {
+    for early in [true, false] {
+        let (admitted, load_limits) = admitted();
+        load_limits.members[0].store(2, Relaxed);
+        load_limits.members[1].store(UNLISTED, Relaxed);
+        drop(admitted.swept_as(early, &DecisionClock::new(), Instant::now()));
+        assert_eq!(load_limits.members[1].load(Relaxed), 0, "early: {early}");
+    }
 }
 
 #[test]

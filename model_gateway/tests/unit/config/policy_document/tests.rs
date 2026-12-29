@@ -594,7 +594,7 @@ fn the_gateways_defaults_are_the_grand_central_crates_fixtures_of_them() {
             overlap_decay: 0.0,
             selection_temperature: 0.0,
             cache_index: IndexKind::Tree,
-            cache_ttl_secs: 180,
+            cache_ttl_secs: None,
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,
@@ -618,7 +618,7 @@ fn every_policy_reaches_the_grand_central_crate_with_its_settings() {
         overlap_decay: 0.125,
         selection_temperature: 0.0625,
         cache_index: CacheIndexKind::Hash,
-        cache_ttl_secs: 8,
+        cache_ttl_secs: Some(8),
         cache_boundaries: vec![9, 10],
         selection_policy: Some("another".to_owned()),
         selection_accounting_ttl_ms: 11,
@@ -639,7 +639,7 @@ fn every_policy_reaches_the_grand_central_crate_with_its_settings() {
             overlap_decay: 0.125,
             selection_temperature: 0.0625,
             cache_index: IndexKind::Hash,
-            cache_ttl_secs: 8,
+            cache_ttl_secs: Some(8),
             cache_boundaries: vec![9, 10],
             selection_policy: Some("another".to_owned()),
             selection_accounting_ttl_ms: 11,
@@ -1330,7 +1330,7 @@ fn a_pair_bindings_shadows_load_beside_a_single_bindings() {
     document.profiles.append(&mut single.profiles);
     let mut ahead = single.bindings.pop().expect("the single binding");
     ahead.matcher.model = "one-model".to_owned();
-    ahead.shadow = Some(ShadowSpec::Profile("random".to_owned()));
+    ahead.compare = Some(ShadowSpec::Profile("random".to_owned()));
     document.bindings.insert(0, ahead);
 
     let config = RouterConfig::default();
@@ -1343,7 +1343,7 @@ fn a_pair_bindings_shadows_load_beside_a_single_bindings() {
 
     let by_side = ["prefill", "decode"].map(|side| (side.to_owned(), "random".to_owned()));
     let pair = document.bindings.last_mut().expect("the pair's binding");
-    pair.shadow = Some(ShadowSpec::Sides(by_side.into()));
+    pair.compare = Some(ShadowSpec::Sides(by_side.into()));
     assert_eq!(refused(&document), None);
 }
 

@@ -25,6 +25,7 @@ impl PolicySpec {
             api_version,
             generation: _,
             kind: _,
+            for_copies,
             view,
             index,
             signals,
@@ -51,6 +52,7 @@ impl PolicySpec {
             plans,
             bindings,
             explain,
+            for_copies: *for_copies,
         }
     }
 }
@@ -82,6 +84,8 @@ struct Lineless<'a> {
     bindings: &'a [BindingSpec],
     #[serde(skip_serializing_if = "is_default::<ExplainSpec>")]
     explain: &'a ExplainSpec,
+    #[serde(skip_serializing_if = "is_default")]
+    for_copies: bool,
 }
 
 /// Match [`ViewSpec`] field order and serde attributes except for the runtime key (see [`Digest`]).
@@ -145,7 +149,7 @@ impl<'a> ViewHashed<'a> {
 }
 
 /// SHA-256 of [`PolicySpec`] JSON in field order with sorted maps, `generation` zero, `kind`
-/// omitted and `runtimes` hashed as `engines`.
+/// omitted, `runtimes` hashed as `engines`, and a last field on a [`PolicySpec::for_copies`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digest([u8; 32]);
 
@@ -163,7 +167,7 @@ impl fmt::Debug for Digest {
 }
 
 impl Digest {
-    #[cfg(all(feature = "controller", any(test, feature = "wasm")))]
+    #[cfg(feature = "in-process")]
     pub(crate) fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
     }

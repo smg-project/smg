@@ -6,18 +6,20 @@ use rustc_hash::FxHashMap;
 use super::Stands;
 use super::{
     Asked, Carried, Counts, GatewayId, Room, Rooms, SpareWaiters, Ticket, TicketEnd, Tickets,
-    DISPATCH_TTL,
+    TurnCharge, DISPATCH_TTL,
 };
+use crate::engine::framework::limits::Charged;
 
 #[derive(Debug)]
 pub(crate) struct Paid {
     pub(super) under: u64,
     pub(super) filed_under: u64,
     pub(super) cached: u32,
+    pub(super) charged: Charged,
     pub(super) held_tokens: u32,
     issued: Instant,
     gateway: GatewayId,
-    admission: Arc<str>,
+    pub(super) admission: Arc<str>,
     band: i32,
     model: Arc<str>,
     pools: u8,
@@ -39,6 +41,7 @@ impl Paid {
             under: ticket.under,
             filed_under: ticket.filed_under,
             cached: ticket.charged_cached,
+            charged: ticket.charged,
             held_tokens: ticket.held_tokens,
             issued: ticket.issued,
             gateway: ticket.gateway,
@@ -130,6 +133,7 @@ impl ChargedHere {
                 under: ticket.under,
                 filed_under: ticket.filed_under,
                 cached: ticket.charged_cached,
+                charged: ticket.charged,
                 held_tokens: ticket.held_tokens,
                 issued: ticket.issued,
                 gateway: ticket.gateway,
@@ -218,10 +222,11 @@ impl ChargedHere {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<(u64, u64, Charged)> {
         let paid = self.0.get(&id)?;
-        paid.is_of(gateway, admission, model, pools)
-            .then_some((paid.under, paid.filed_under))
+        let first = paid.charged.only(*paid.admission == *admission);
+        let owns = paid.is_of(gateway, admission, model, pools);
+        owns.then_some((paid.under, paid.filed_under, first))
     }
 
     pub(super) fn held_tokens(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u32> {
@@ -250,13 +255,15 @@ impl ChargedHere {
     pub(super) fn turned_charged(
         &self,
         id: u64,
+        admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<(u64, u32, bool)> {
+    ) -> Option<TurnCharge> {
         let p = self.0.get(&id)?;
         let charged = p.filed_under != super::UNCHARGED;
+        let first = p.charged.only(*p.admission == *admission);
         (p.turned.is_some() && p.is_of(GatewayId::LOCAL, "", model, pools))
-            .then_some((p.under, p.cached, charged))
+            .then_some((p.under, p.cached, charged, first))
     }
 
     pub(super) fn take_cached(&mut self, id: u64) -> Option<u32> {

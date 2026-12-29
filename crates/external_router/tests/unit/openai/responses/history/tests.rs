@@ -8,7 +8,10 @@ use smg_data_connector::{
 use smg_mcp::{McpConfig, McpOrchestrator};
 
 use super::*;
-use crate::openai::context::ResponsesComponents;
+use crate::{
+    openai::context::ResponsesComponents,
+    test_support::{a_line_holds, only_debug_quotes},
+};
 
 async fn components() -> ResponsesComponents {
     let conversations = Arc::new(MemoryConversationStorage::new());
@@ -304,9 +307,8 @@ async fn a_cut_window_that_begins_inside_a_turn_starts_at_the_next_turn_boundary
     assert_eq!(kinds.last().map(String::as_str), Some("user:item 151"));
 }
 
-#[test]
-fn a_stored_row_replays_as_its_item_or_not_at_all() {
-    let row = |item_type: &str, content: Value| ConversationItem {
+fn row(item_type: &str, content: Value) -> ConversationItem {
+    ConversationItem {
         id: ConversationItemId::from("item_1"),
         response_id: None,
         item_type: item_type.to_string(),
@@ -315,7 +317,11 @@ fn a_stored_row_replays_as_its_item_or_not_at_all() {
         status: Some("completed".to_string()),
         created_at: chrono::Utc::now(),
         tenant: None,
-    };
+    }
+}
+
+#[test]
+fn a_stored_row_replays_as_its_item_or_not_at_all() {
     let message = stored_item_as_input(row(
         "message",
         json!([{"type": "output_text", "text": "item 1", "annotations": []}]),
@@ -331,4 +337,45 @@ fn a_stored_row_replays_as_its_item_or_not_at_all() {
     assert!(stored_item_as_input(row("reasoning", json!({}))).is_none());
     assert!(stored_item_as_input(row("mystery", json!({}))).is_none());
     assert!(stored_item_as_input(row("message", json!({"text": "no content array"}))).is_none());
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn an_unreadable_stored_item_is_logged_without_its_content() {
+    let id = format!("msg_1{}the end", "x".repeat(200));
+    let items = json!([{"type": "message", "id": id, "role": "user", "content": {"text": "my private prompt"}}]);
+
+    assert!(deserialize_items_from_array(&items).is_empty());
+    logs_assert(a_line_holds(
+        "WARN",
+        &["Failed to deserialize item", "msg_1xxx"],
+    ));
+    logs_assert(only_debug_quotes("the end"));
+    logs_assert(only_debug_quotes("my private prompt"));
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn a_stored_content_of_the_wrong_type_is_logged_without_its_text() {
+    let mut stored = row("message", json!("my private prompt"));
+    stored.id.0 = format!("msg_{}the end", "x".repeat(200));
+
+    assert!(stored_item_as_input(stored).is_none());
+    logs_assert(a_line_holds(
+        "ERROR",
+        &["Failed to deserialize message content", "msg_xxx"],
+    ));
+    assert!(!logs_contain("the end"));
+    logs_assert(only_debug_quotes("my private prompt"));
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn an_unknown_item_type_is_cut_in_its_line() {
+    let kind = format!("strange_{}the end", "x".repeat(200));
+
+    assert!(stored_item_as_input(row(&kind, json!({}))).is_none());
+
+    assert!(logs_contain("Unknown item type in conversation: strange_"));
+    assert!(!logs_contain("the end"));
 }

@@ -300,7 +300,7 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     }
     // An unsupported estimate field does not enable request matching, so its error precedes
     // the earlier binding's match-specific shadow error.
-    let shadowed = r#"{"match":{"model":"other"},"profile":"second","shadow":"held"}"#;
+    let shadowed = r#"{"match":{"model":"other"},"profile":"second","compare":"held"}"#;
     let mut behind = document(&format!("{shadowed},{estimated}"));
     behind.profiles.insert("held".to_owned(), aware());
     assert_eq!(
@@ -310,8 +310,8 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     assert_eq!(
         lacks_in(&behind, &estimating()),
         Some((
-            "bindings[0].shadow".to_owned(),
-            "a shadow that reads who holds a prompt in a document that matches by a fact of the request"
+            "bindings[0].compare".to_owned(),
+            "a compare profile that reads who holds a prompt in a document that matches by a fact of the request"
         ))
     );
     // Check for crossed token bounds before checking host support for estimates.

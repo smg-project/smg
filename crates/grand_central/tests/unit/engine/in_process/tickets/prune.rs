@@ -1016,7 +1016,7 @@ fn unserved_model_churn_with_shared_empty_list_retires_quiescent_rooms() {
 }
 
 #[test]
-fn unserved_wildcard_model_retires_quietly_while_served_model_loss_warns_and_closes() {
+fn a_wildcard_model_retires_quietly_whether_or_not_a_worker_served_it() {
     let engine = leaked_engine(adm_spec(1, "wildcard_edges"));
     let admitted = Arc::clone(
         engine
@@ -1070,28 +1070,10 @@ fn unserved_wildcard_model_retires_quietly_while_served_model_loss_warns_and_clo
         engine.sweep(now + Duration::from_secs(10));
     });
     assert_eq!(admitted.retained_rooms(), (0, 0, 0));
-    let lines: Vec<_> = served_loss_logs.lines().collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "served model losing its last worker must emit WARN and closing INFO:\n{served_loss_logs}"
+    assert!(
+        served_loss_logs.is_empty(),
+        "a list that went says nothing of the workers of the next:\n{served_loss_logs}"
     );
-    for word in [
-        "WARN",
-        "counts no worker",
-        "admission=wildcard_edges",
-        "model=served_model",
-    ] {
-        assert!(lines[0].contains(word), "{word}: {}", lines[0]);
-    }
-    for word in [
-        "INFO",
-        "an admission's load limit is retired: no list names the model",
-        "admission=wildcard_edges",
-        "model=served_model",
-    ] {
-        assert!(lines[1].contains(word), "{word}: {}", lines[1]);
-    }
 }
 
 #[test]

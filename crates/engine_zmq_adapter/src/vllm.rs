@@ -1165,7 +1165,7 @@ impl StopIdCaps {
     }
 }
 
-fn release_of(version: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn release_of(version: &str) -> Option<(u32, u32, u32)> {
     let mut parts = version.splitn(3, '.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;

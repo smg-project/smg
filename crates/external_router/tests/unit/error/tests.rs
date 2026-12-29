@@ -230,3 +230,74 @@ fn test_sanitize_json_without_error_field() {
     let parsed: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(parsed["status"].as_str().unwrap(), "ok");
 }
+
+#[test]
+fn an_errors_type_and_code_are_read_nested_or_flat() {
+    for payload in [
+        serde_json::json!({"type": "response.error", "error": {"type": "server_error", "code": "overloaded"}}),
+        serde_json::json!({"type": "server_error", "code": "overloaded", "message": "m"}),
+    ] {
+        assert_eq!(
+            error_type_and_code(&payload),
+            (Some("server_error".into()), Some("overloaded".into()))
+        );
+    }
+    let odd = serde_json::json!({"error": {"type": "x".repeat(1000), "code": 400}});
+    assert_eq!(
+        error_type_and_code(&odd),
+        (Some("x".repeat(64)), Some("400".into()))
+    );
+    assert_eq!(error_type_and_code(&Value::Null), (None, None));
+}
+
+#[test]
+fn an_errors_param_is_shown_as_its_request_field_alone() {
+    for (param, shown) in [
+        ("max_tokens", Some("max_tokens")),
+        ("messages[0].content", Some("messages")),
+        ("tools.0.parameters.my_private_name", Some("tools")),
+        ("my private prompt", None),
+        ("", None),
+    ] {
+        let payload = serde_json::json!({"error": {"param": param}});
+        assert_eq!(error_param(&payload), shown, "{param}");
+    }
+}
+
+#[test]
+fn the_providers_request_id_is_read_from_the_first_header_that_holds_one() {
+    let long = "x".repeat(SHOWN_BYTES + 1);
+    for (openai, anthropic, shown) in [
+        (Some("req_openai"), None, Some("req_openai")),
+        (None, Some("req_anthropic"), Some("req_anthropic")),
+        (
+            Some("req_openai"),
+            Some("req_anthropic"),
+            Some("req_openai"),
+        ),
+        (Some(""), Some("req_anthropic"), Some("req_anthropic")),
+        (
+            Some(long.as_str()),
+            Some("req_anthropic"),
+            Some("req_anthropic"),
+        ),
+        (Some(long.as_str()), None, None),
+    ] {
+        let mut headers = HeaderMap::new();
+        for (name, id) in [("x-request-id", openai), ("request-id", anthropic)] {
+            if let Some(id) = id {
+                headers.insert(name, HeaderValue::from_str(id).expect("a header value"));
+            }
+        }
+        assert_eq!(upstream_request_id(&headers), shown, "{headers:?}");
+    }
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn a_long_upstream_error_body_is_cut_on_its_debug_line() {
+    let body = format!("{}é the end", "x".repeat(DEBUG_BODY_BYTES - 1));
+    warn_upstream_error("m", StatusCode::BAD_REQUEST, &HeaderMap::new(), &body);
+    assert!(logs_contain("Upstream error body"));
+    assert!(!logs_contain("the end"));
+}

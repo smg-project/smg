@@ -42,7 +42,7 @@
 //! with an `AllBlocksCleared` batch, as the scheduler does; replay replies
 //! are `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
-use std::{cmp::Ordering, collections::VecDeque, future::Future, io, sync::Arc};
+use std::{cmp::Ordering, collections::VecDeque, future::Future, io};
 
 use futures::StreamExt;
 use smg_grpc_client::common_proto as common;
@@ -60,7 +60,7 @@ pub use bind::{bind, bind_ephemeral, BoundPublisher};
 pub(crate) use bind::{close_all, is_loopback_handshake, KvPublisherGuard};
 
 use crate::engine::{
-    locked, take_armed, unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published,
+    locked, take_replay_action, unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published,
     PublisherControls,
 };
 
@@ -165,7 +165,7 @@ pub(crate) fn check_compat(
 
 pub(crate) type Sub = (
     std::pin::Pin<Box<dyn futures::Stream<Item = Published> + Send>>,
-    Arc<PublisherControls>,
+    PublisherControls,
 );
 
 pub(crate) fn subscribe(e: &Engine) -> Sub {
@@ -267,12 +267,9 @@ async fn run(
                 let Ok(request) = request else { continue };
                 let Some(router) = replay.as_mut() else { continue };
                 let Some((routing, start)) = parse_replay(&request) else { continue };
-                sync_generation(&controls, &mut state, &mut generation);
-                if take_armed(&mut locked(&controls).replay_drops) {
-                    continue;
-                }
-                let page_cap = locked(&controls).replay_page_cap;
-                'replies: for reply in state.replay(&routing, start, page_cap) {
+                let Some(now) = take_replay_action(&controls) else { continue };
+                sync_generation(now.generation, &mut state, &mut generation);
+                'replies: for reply in state.replay(&routing, start, now.replay_page_cap) {
                     let mut send = std::pin::pin!(router.send(reply));
                     #[cfg(test)]
                     let mut send = std::pin::pin!(bind::replay_stall::watch(cfg.port, send.as_mut()));
@@ -296,8 +293,7 @@ async fn run(
     }
 }
 
-fn sync_generation(controls: &PublisherControls, state: &mut Publisher, generation: &mut u64) {
-    let (current, start_seq) = locked(controls).generation;
+fn sync_generation((current, start_seq): (u64, u64), state: &mut Publisher, generation: &mut u64) {
     if current > *generation {
         *generation = current;
         state.restart_at(start_seq);
@@ -311,7 +307,7 @@ async fn forward(
     publisher: &mut PubSocket,
     item: &Published,
 ) {
-    sync_generation(controls, state, generation);
+    sync_generation(locked(controls).generation, state, generation);
     if item.generation < *generation {
         return;
     }
@@ -335,9 +331,8 @@ type Held = (Vec<u8>, bool, bool);
 struct Publisher {
     topic: Vec<u8>,
     seq: u64,
-    /// What the engine's batch `last_batch` was numbered here since the restart, if it was.
-    last_seq: Option<u64>,
-    last_batch: u64,
+    /// The engine's last batch, and what it was numbered here since the restart, if it was.
+    last: (u64, Option<u64>),
     /// The second of a swapped pair takes no sequence and no buffer place until the first follows,
     /// so no replay holds the second without the first.
     ahead: Option<Held>,
@@ -352,8 +347,7 @@ impl Publisher {
         Self {
             topic,
             seq: 0,
-            last_seq: None,
-            last_batch: 0,
+            last: (0, None),
             ahead: None,
             buffer: VecDeque::new(),
             buffer_steps: buffer_steps.max(1),
@@ -379,7 +373,7 @@ impl Publisher {
     fn keep(&mut self, payload: Vec<u8>, unreplayable: bool) -> Option<ZmqMessage> {
         let seq = self.seq;
         self.seq = seq.checked_add(1)?;
-        self.last_seq = Some(seq);
+        self.last.1 = Some(seq);
         if unreplayable {
             return Some(frame(&self.topic, seq, payload));
         }
@@ -413,8 +407,8 @@ impl Publisher {
         let mut live = Vec::with_capacity(2);
         // Read before a stray second of a pair takes a sequence of its own.
         let batch = item.batch.sequence_number;
-        let original = self.last_seq.filter(|_| self.last_batch == batch);
-        (self.last_batch, self.last_seq) = (batch, original);
+        let original = self.last.1.filter(|_| self.last.0 == batch);
+        self.last = (batch, original);
         match (item.place, self.ahead.take()) {
             (Place::Behind, Some(second)) => {
                 let first = self.keep(payload, item.unreplayable);
@@ -440,7 +434,7 @@ impl Publisher {
 
     fn restart_at(&mut self, start_seq: u64) {
         self.seq = start_seq;
-        self.last_seq = None;
+        self.last.1 = None;
         self.ahead = None;
         self.buffer.clear();
     }
@@ -448,10 +442,9 @@ impl Publisher {
     /// Replies to a replay request as vLLM frames them (see the module doc).
     fn replay(&self, routing: &[Vec<u8>], start: u64, page_cap: Option<usize>) -> Vec<ZmqMessage> {
         let first = self.buffer.partition_point(|(seq, _)| *seq < start);
-        let available = self.buffer.len() - first;
-        let take = page_cap.map_or(available, |cap| cap.min(available));
+        let cap = page_cap.unwrap_or(usize::MAX);
         let mut replies = Vec::new();
-        for (seq, payload) in self.buffer.range(first..).take(take) {
+        for (seq, payload) in self.buffer.range(first..).take(cap) {
             let mut message = routed(routing);
             if self.wire == Wire::Vllm {
                 message.push_back(self.topic.clone().into());
@@ -460,7 +453,7 @@ impl Publisher {
             message.push_back(payload.clone().into());
             replies.push(message);
         }
-        if take < available {
+        if first + replies.len() < self.buffer.len() {
             return replies;
         }
         let mut end = routed(routing);
@@ -2417,6 +2410,143 @@ mod tests {
             assert_eq!(blocks[0].0, wh, "store {i} hash");
             assert_eq!(blocks[0].1.as_slice(), wt, "store {i} tokens");
         }
+    }
+
+    #[test]
+    fn vllm_mamba_on_free_decode_store_encodes_dense_block_and_relays_on_group_lane() {
+        let out: Vec<u32> = (201..=209).collect();
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                KvCacheGroup {
+                    kind: "mamba".to_string(),
+                    sliding_window: 0,
+                },
+            ],
+            output_prefix: out.clone(),
+            ..EngineParams::default()
+        };
+        let full_seq: Vec<u32> = (1..=8).chain(out.iter().copied()).collect();
+        let keys = Engine::block_keys(&full_seq, 4);
+        let decode_events = |mut bytes: &[u8]| -> Vec<Value> {
+            let Value::Array(root) = rmpv::decode::read_value(&mut bytes).expect("msgpack") else {
+                panic!("batch array");
+            };
+            root[1].as_array().expect("events").clone()
+        };
+        let batches = crate::engine::step_batches_for_test(&p, (1..=8).collect(), 9, None);
+        let (mut relay, mut eid) = (Normalizer::new(), 0u64);
+        let mut raw_mamba_fin = None;
+        let mut relayed_mamba_fin = None;
+        for (seq, (batch, spans)) in batches.iter().enumerate() {
+            let bytes = encode_batch(batch, Some(0), Wire::Vllm, spans);
+            if seq + 1 == batches.len() {
+                assert!(spans.is_empty(), "finish batch with mamba store is dense");
+                raw_mamba_fin = decode_events(&bytes)
+                    .into_iter()
+                    .find(|ev| field(ev, "group_idx").as_u64() == Some(1));
+            }
+            let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+            let norm = relay.normalize_batch(wire, seq as u64 + 1, &mut eid);
+            assert_eq!(relay.counts().dropped, [0; 9]);
+            if seq + 1 == batches.len() {
+                relayed_mamba_fin = norm.events.into_iter().find_map(|ev| match ev.data {
+                    Some(common::kv_cache_event::Data::Stored(s)) if s.group_idx == Some(1) => {
+                        Some(s)
+                    }
+                    _ => None,
+                });
+            }
+        }
+        let raw_ev = raw_mamba_fin.expect("raw finish mamba store");
+        let raw_keys: Vec<&str> = raw_ev
+            .as_map()
+            .expect("map")
+            .iter()
+            .filter_map(|(k, _)| k.as_str())
+            .collect();
+        assert!(!raw_keys.contains(&"kv_cache_spec_sliding_window"));
+        assert!(!raw_keys.contains(&"extra_keys"));
+        assert_eq!(field(&raw_ev, "kv_cache_spec_kind").as_str(), Some("mamba"));
+        assert_eq!(field(&raw_ev, "block_size").as_u64(), Some(4));
+        assert_eq!(field(&raw_ev, "parent_block_hash").as_u64(), Some(keys[2]));
+        assert_eq!(
+            field(&raw_ev, "block_hashes")
+                .as_array()
+                .expect("hashes")
+                .iter()
+                .map(|v| v.as_u64().expect("u64"))
+                .collect::<Vec<_>>(),
+            vec![keys[3]]
+        );
+        assert_eq!(
+            field(&raw_ev, "token_ids")
+                .as_array()
+                .expect("tokens")
+                .iter()
+                .map(|v| v.as_u64().expect("u64"))
+                .collect::<Vec<_>>(),
+            vec![205, 206, 207, 208]
+        );
+        let rel = relayed_mamba_fin.expect("relayed mamba store");
+        assert_eq!(rel.kv_cache_spec_kind.as_deref(), Some("mamba"));
+        assert_eq!(rel.kv_cache_spec_sliding_window, None);
+        assert_eq!(rel.parent_block_hash, Some(keys[2] as i64));
+        assert_eq!(rel.blocks.len(), 1);
+        assert_eq!(rel.blocks[0].block_hash, keys[3] as i64);
+        assert!(
+            rel.blocks[0].token_ids.is_empty(),
+            "Lane::Group hashes only"
+        );
+
+        let short_batches =
+            crate::engine::step_batches_for_test(&p, vec![1, 2], 3, Some("tenant-m".to_string()));
+        assert_eq!(short_batches.len(), 1);
+        let bytes_s = encode_batch(
+            &short_batches[0].0,
+            Some(0),
+            Wire::Vllm,
+            &short_batches[0].1,
+        );
+        let mamba_s = decode_events(&bytes_s)
+            .into_iter()
+            .find(|ev| field(ev, "group_idx").as_u64() == Some(1))
+            .expect("short mamba store");
+        assert!(field(&mamba_s, "parent_block_hash").is_nil());
+        assert_eq!(
+            field(&mamba_s, "extra_keys"),
+            &Value::Array(vec![Value::Array(vec![Value::from("tenant-m")])])
+        );
+        let mut relay_s = Normalizer::new();
+        let norm_s = relay_s.normalize_batch(
+            rmp_serde::from_slice::<WireBatch>(&bytes_s).expect("decodes"),
+            1,
+            &mut 0,
+        );
+        assert_eq!(relay_s.counts().dropped, [0; 9]);
+        let rel_main = norm_s
+            .events
+            .iter()
+            .find_map(|ev| match &ev.data {
+                Some(common::kv_cache_event::Data::Stored(s)) if s.group_idx == Some(0) => Some(s),
+                _ => None,
+            })
+            .expect("relayed short main");
+        assert_eq!(rel_main.cache_salt.as_deref(), Some("tenant-m"));
+        let rel_s = norm_s
+            .events
+            .iter()
+            .find_map(|ev| match &ev.data {
+                Some(common::kv_cache_event::Data::Stored(s)) if s.group_idx == Some(1) => Some(s),
+                _ => None,
+            })
+            .expect("relayed short mamba");
+        assert_eq!(rel_s.kv_cache_spec_kind.as_deref(), Some("mamba"));
+        assert_eq!(rel_s.parent_block_hash, None);
+        assert_eq!(rel_s.blocks.len(), 1);
+        assert_eq!(rel_s.blocks[0].block_hash, rel_main.blocks[0].block_hash);
+        assert!(rel_s.blocks[0].token_ids.is_empty());
     }
 
     #[test]

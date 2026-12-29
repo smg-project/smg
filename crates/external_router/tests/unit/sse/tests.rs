@@ -274,6 +274,84 @@ fn test_decode_buffer_overflow_auto_compacts() {
 }
 
 #[test]
+fn a_chunk_over_the_limit_passes_in_parts_and_a_frame_over_it_does_not() {
+    let mut dec = SseDecoder::with_max_size(16);
+    let mut chunk: &[u8] = b"data: first\n\ndata: second\n\ndata: third\n\ndata: a frame too long";
+    let mut data = Vec::new();
+    let end = loop {
+        if let Err(end) = dec.push_part(&mut chunk) {
+            break end;
+        }
+        while let Some(frame) = dec.next_frame() {
+            data.push(frame.unwrap().data.into_owned());
+        }
+    };
+    assert!(matches!(end, SseDecodeError::BufferOverflow));
+    assert_eq!(data, ["first", "second", "third"]);
+    assert_eq!(dec.buffered_len(), 16);
+}
+
+#[test]
+fn blank_lines_between_frames_take_no_room_wherever_the_chunks_part() {
+    let last = "data: {\"text\":\"ab\"}\n\n";
+    let gaps = [
+        "\n\n",
+        "\r\n\r\n",
+        "\r\r",
+        "\n\n\n",
+        "\r\n\r\n\r\n",
+        "\n\n\r\n\n",
+    ];
+    let heads = ["", "\n", "\r", "\r\n", "\n\n"];
+    for (head, one, other) in heads
+        .into_iter()
+        .flat_map(|head| gaps.map(|one| (head, one)))
+        .flat_map(|(head, one)| gaps.map(|other| (head, one, other)))
+    {
+        let stream = format!("{head}data: a{one}data: b{other}{last}");
+        for cut in 0..=stream.len() {
+            let mut dec = SseDecoder::with_max_size(last.len());
+            let mut data = Vec::new();
+            for mut chunk in [&stream.as_bytes()[..cut], &stream.as_bytes()[cut..]] {
+                while !chunk.is_empty() {
+                    let pushed = dec.push_part(&mut chunk);
+                    assert!(pushed.is_ok(), "{stream:?} cut at {cut}");
+                    while let Some(frame) = dec.next_frame() {
+                        data.push(frame.unwrap().data.into_owned());
+                    }
+                }
+            }
+            assert_eq!(
+                data,
+                ["a", "b", "{\"text\":\"ab\"}"],
+                "{stream:?} cut at {cut}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_whole_push_drops_the_blank_lines_ahead_of_a_frame() {
+    let mut dec = SseDecoder::with_max_size(10);
+    let mut data = Vec::new();
+    for chunk in [
+        "data:{}\n\n\n",
+        "\ndata: {}",
+        "\n\n",
+        "\r",
+        "\n",
+        "data: {}\n\n",
+    ] {
+        assert!(dec.push(chunk.as_bytes()).is_ok(), "{chunk:?}");
+        while let Some(frame) = dec.next_frame() {
+            data.push(frame.unwrap().data.into_owned());
+        }
+        dec.compact();
+    }
+    assert_eq!(data, ["{}", "{}", "{}"]);
+}
+
+#[test]
 fn test_decode_compact() {
     let mut dec = SseDecoder::new();
     dec.push(b"data: first\n\ndata: second\n\npartial").unwrap();

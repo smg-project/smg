@@ -2,6 +2,7 @@
 
 pub(crate) mod attempt_ledger;
 pub mod body_policy;
+pub mod cache_namespace;
 pub(crate) mod decisions;
 pub use smg_external_router::header_utils;
 pub(crate) mod kv_transfer;
@@ -16,6 +17,7 @@ pub use smg_external_router::persistence_utils;
 pub(crate) mod place_request;
 pub(crate) mod placement;
 pub mod prefill_admission;
+pub(crate) mod prefill_load;
 pub(crate) mod rate_limit_cell;
 pub use smg_external_router::realtime;
 pub mod request_lease;
@@ -151,7 +153,7 @@ pub mod bench_support {
             select_pair, select_single, turn, AskedPair, Decider, OwnPlacer, PipelinePin, Placed,
             PlacedPair, PlacementInputs, RequestEnd, RequestHold, Stated, WireConstraint,
         },
-        prefill_admission::hold_unbounded,
+        prefill_load::hold_unbounded,
         sse::sse_channel,
     };
     use crate::{
