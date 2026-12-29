@@ -158,6 +158,15 @@ pub(super) fn tries(store: &MemoryStore) -> [u64; 3] {
     store.with_snapshot(|world| world.front().tries())
 }
 
+/// The controller's page, by `result`: sent, put out, lost and untold.
+fn tries_shown(store: &MemoryStore) -> Vec<String> {
+    let mut page = String::new();
+    store.deciding(|world| world.applied().render_series(&mut page));
+    let rows = page.lines();
+    let rows = rows.filter_map(|row| row.strip_prefix("smg_policy_admission_preempt_tries_total"));
+    rows.map(str::to_owned).collect()
+}
+
 fn untold(store: &MemoryStore) -> u64 {
     store.with_snapshot(|world| world.front().untold())
 }
@@ -186,6 +195,7 @@ fn the_room_of_a_lease_put_out_goes_to_the_arrivals_ticket_over_a_crossed_load_l
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(counted_out(store), Some(1), "counted at the lease's end");
     assert_eq!(tries(store), [0, 1, 0], "the try put a request out");
+    assert_eq!(tries_shown(store)[1], r#"{result="put-out"} 1"#);
     assert_eq!(
         turned(store, OTHER),
         [ticket],
@@ -210,6 +220,13 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let ended = a_completed(sent[1].id.0, sent[1].booked);
     completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
+    let lost = [
+        r#"{result="sent"} 0"#,
+        r#"{result="put-out"} 0"#,
+        r#"{result="lost"} 1"#,
+        r#"{result="untold"} 0"#,
+    ];
+    assert_eq!(tries_shown(store), lost);
     assert_eq!(counted_out(store), None, "its first byte went");
     assert_eq!(turns.take(), [ticket], "one worker has room again");
     pass(store);
@@ -340,6 +357,7 @@ fn a_gateway_whose_session_took_no_list_is_told_no_lease() {
     assert_eq!(untold(store), 0, "nobody is named yet");
     let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert_eq!(untold(store), 1, "the name that no list took");
+    assert_eq!(tries_shown(store)[3], r#"{result="untold"} 1"#);
     assert!(session_of(store, GATEWAY).take_named().is_empty());
 }
 
@@ -933,4 +951,48 @@ fn a_remembered_offer_pins_its_room_across_republication_and_sweep_so_late_dispa
         (0, 0, 0),
         "forgetting the remembered offer unpins the room for retirement"
     );
+}
+
+#[test]
+fn a_burst_of_arrivals_names_the_next_victim_as_each_promoted_head_takes_a_handed_room() {
+    let bed = bed_of(crossed_at_two(true));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let sent = two_sent(&bed, &hand);
+
+    let first = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    let second = ticket_of(&answered(&bed, arrival(4, None), OTHER, false));
+    assert_eq!(
+        session.take_named(),
+        [sent[1].id.0],
+        "only the first arrival names a lease while the second waits behind it"
+    );
+
+    completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
+    assert_eq!(
+        turned(store, OTHER),
+        [first],
+        "first arrival gets its turn when the first victim ends"
+    );
+    assert_eq!(
+        session.take_named(),
+        [sent[0].id.0],
+        "promoted second arrival names the remaining preemptible lease"
+    );
+
+    let placed_first = answered(&bed, arrival(3, Some(first)), OTHER, false);
+    assert!(placed_first.pick().is_some(), "first turn taken up");
+
+    completed(store, &hand, &ended_with_no_byte(&sent[0])).expect("the frame reads");
+    assert_eq!(counted_out(store), Some(2));
+    assert_eq!(tries(store), [0, 2, 0]);
+    assert_eq!(
+        turned(store, OTHER),
+        [second],
+        "second arrival gets its turn when the second victim ends"
+    );
+    let placed_second = answered(&bed, arrival(4, Some(second)), OTHER, false);
+    assert!(placed_second.pick().is_some(), "second turn taken up");
+    assert!(session.take_named().is_empty());
 }

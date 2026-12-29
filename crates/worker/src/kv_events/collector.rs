@@ -1806,7 +1806,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         // Before the respawn: `Self::roster` retains any unheld filed member still alive.
         drop((held._retained, held.pending_upgrade));
         Self::spawn_slot_task(handles, start, key);
-        Self::notify_model_left(handles, start, key, &held.model_id, held.kind);
+        Self::notify_model_left(handles, start, &held.model_id, held.kind);
         Self::complete_retiring(handles, start, held.retiring);
     }
 
@@ -1966,12 +1966,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
-    /// Tell the host when the model's last events subscription went with `key`,
-    /// after any replacement task for `key` has already spawned under the slot lock.
+    /// Tell the host when the model's last events subscription went, after any replacement task for
+    /// its slot has already spawned under the slot lock.
     fn notify_model_left(
         handles: &Slots<Slot>,
         start: &Start<'_, H>,
-        key: &str,
         model_id: &str,
         kind: SubscriptionKind,
     ) {
@@ -1979,16 +1978,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
             return;
         }
         // `on_worker_added` holds the slot lock from `enroll` to insert: a racing add is either
-        // counted below or enrolls after the host hears the model left. A reservation counts
-        // until it is lifted: its task may still feed the sink.
+        // counted below or enrolls after the host hears the model left. A reservation counts until
+        // it is lifted: its task may feed the sink. An upgrade from `Loads` counts at its enroll.
         let last_of_model = !handles.values().any(|slot| {
             let (other_kind, other_model) = match slot {
                 Slot::Active(other) => (other.kind, &other.model_id),
                 Slot::Removing(other) => (other.kind, &other.model_id),
             };
             other_kind == SubscriptionKind::Events && other_model == model_id
-        }) && !handles
-            .has_events_member_except(key, model_id, &|w| Self::still_held(start, w));
+        });
         if last_of_model {
             start.host.model_left(model_id);
         }
@@ -2160,7 +2158,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         &sub.unavailable,
                     );
                     Self::spawn_slot_task(handles, start, key);
-                    Self::notify_model_left(handles, start, key, &sub.model_id, sub.kind);
+                    Self::notify_model_left(handles, start, &sub.model_id, sub.kind);
                     return Some(sub);
                 }
                 handles.insert(
@@ -11425,65 +11423,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_engine_loads_to_events_upgrade_defers_model_left_when_other_engine_lifts() {
-        let host = Arc::new(RecordingHost::default());
-        let collector = KvEventCollector::new(Arc::clone(&host));
+    async fn an_upgrade_to_events_on_another_engine_does_not_hold_model_left_back() {
         let engine1 = "grpc://upgrade-e1.invalid:9009";
         let engine2 = "grpc://upgrade-e2.invalid:9010";
-        let w2 = unconnected_grpc_worker_at(engine2);
-        let (tx1, done1) = watch::channel(());
-        let (tx2, done2) = watch::channel(());
-        let id1 = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
-        let id2 = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        for cancelled in [true, false] {
+            let host = Arc::new(RecordingHost::default());
+            let collector = KvEventCollector::new(Arc::clone(&host));
+            let w2 = unconnected_grpc_worker_at(engine2);
+            let (_running, done) = watch::channel(());
+            let removing = |engine: &str, kind| {
+                let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+                let slot = Slot::Removing(Reservation {
+                    id,
+                    done: done.clone(),
+                    model_id: "m".to_string(),
+                    kind,
+                    runtime: None,
+                    worker_url: engine.to_string(),
+                    unavailable: metrics::Gauge::noop(),
+                    departing: Vec::new(),
+                    retiring: Vec::new(),
+                    _retained: None,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
+                });
+                (id, slot)
+            };
+            let (id1, slot1) = removing(engine1, SubscriptionKind::Events);
+            let (id2, slot2) = removing(engine2, SubscriptionKind::Loads);
+            {
+                let mut handles = collector.worker_handles.lock().await;
+                let lift = KvEventCollector::<RecordingHost>::lift_reservation;
+                let start = collector.start();
+                handles.insert(engine1.to_string(), slot1);
+                handles.join(engine2, &w2, "m".to_string(), SubscriptionKind::Events);
+                handles.insert(engine2.to_string(), slot2);
 
-        {
-            let mut handles = collector.worker_handles.lock().await;
-            handles.insert(
-                engine1.to_string(),
-                Slot::Removing(Reservation {
-                    id: id1,
-                    done: done1,
-                    model_id: "m".to_string(),
-                    kind: SubscriptionKind::Events,
-                    runtime: None,
-                    worker_url: engine1.to_string(),
-                    unavailable: metrics::Gauge::noop(),
-                    departing: Vec::new(),
-                    retiring: Vec::new(),
-                    _retained: None,
-                    pending_upgrade: None,
-                    drained_members: Vec::new(),
-                }),
-            );
-            handles.join(engine2, &w2, "m".to_string(), SubscriptionKind::Events);
-            handles.insert(
-                engine2.to_string(),
-                Slot::Removing(Reservation {
-                    id: id2,
-                    done: done2,
-                    model_id: "m".to_string(),
-                    kind: SubscriptionKind::Loads,
-                    runtime: None,
-                    worker_url: engine2.to_string(),
-                    unavailable: metrics::Gauge::noop(),
-                    departing: Vec::new(),
-                    retiring: Vec::new(),
-                    _retained: None,
-                    pending_upgrade: None,
-                    drained_members: Vec::new(),
-                }),
-            );
-            let start = collector.start();
-            KvEventCollector::<RecordingHost>::lift_reservation(&mut handles, &start, engine1, id1);
+                lift(&mut handles, &start, engine1, id1);
+                assert_eq!(host.calls(), ["model_left m"], "cancelled: {cancelled}");
+                if cancelled {
+                    handles.leave(engine2, w2.url());
+                }
+                lift(&mut handles, &start, engine2, id2);
+            }
+            let enrolled = format!("enroll m {engine2}");
+            let expected: &[&str] = if cancelled {
+                &["model_left m"]
+            } else {
+                &["model_left m", &enrolled]
+            };
+            assert_eq!(host.calls(), expected, "cancelled: {cancelled}");
+            collector.stop().await;
         }
-
-        assert!(
-            !host.calls().iter().any(|c| c.starts_with("model_left")),
-            "lifting engine1 must not fire model_left while engine2 upgrades Loads -> Events: {:?}",
-            host.calls()
-        );
-        drop((tx1, tx2));
-        collector.stop().await;
     }
 
     #[tokio::test]

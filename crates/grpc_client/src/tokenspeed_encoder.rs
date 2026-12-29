@@ -14,7 +14,7 @@ use tonic::Request;
 use tracing::{debug, warn};
 
 use crate::{
-    channel::{checked_key, Channel, Shared, DEFAULT_CONNECT_TIMEOUT},
+    channel::{checked_key, Channel, Shared, DEFAULT_CONNECT_TIMEOUT, ENCODE_CONNS_PER_ENDPOINT},
     BoxedTraceInjector, NoopTraceInjector,
 };
 
@@ -42,8 +42,6 @@ struct KeyedPool {
     api_key: Option<Arc<str>>,
     channels: Vec<Arc<Shared>>,
 }
-
-const ENCODE_CONNS_PER_ENDPOINT: usize = 4;
 
 static ENCODE_CONN_CURSOR: AtomicUsize = AtomicUsize::new(0);
 

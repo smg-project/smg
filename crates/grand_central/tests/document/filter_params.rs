@@ -205,3 +205,277 @@ fn capacity_accepts_a_refusal_block_and_validates_its_fields() {
         plain.digest().expect("digest")
     );
 }
+
+#[test]
+fn has_capacity_limits_validates_valid_metrics_and_rejects_invalid_rules() {
+    let valid_yaml = format!(
+        "apiVersion: {API_VERSION}
+signals:
+  kv_used: {{ unit: tokens }}
+  kv_cap: {{ unit: tokens }}
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 4
+              headroom_percent: 25
+              metrics:
+                - name: candidate.in_flight
+                - name: load.queued
+                  multiplier: 0.5
+            - limit: 1000
+              headroom_percent: 10
+              metrics:
+                - name: load.running
+                  multiplier: 100
+                - name: request.prompt_tokens
+                - name: request.max_output_tokens
+            - limit: load.max_running
+              headroom_percent: 20
+              metrics:
+                - name: candidate.in_flight
+            - limit: signal.kv_cap
+              headroom_percent: 10
+              metrics:
+                - name: signal.kv_used
+          refuse_when_all_overloaded: true
+          refusal:
+            status: 529
+            headers:
+              x-busy: profile-limits
+    pick: round-robin
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: default
+"
+    );
+    let doc: PolicySpec = serde_yaml::from_str(&valid_yaml).expect("valid limits spec parses");
+    assert_eq!(
+        doc.validate()
+            .expect_err("stock catalog rejects refusal block")
+            .field_path(),
+        "profiles.default.filter[1].has-capacity.refusal"
+    );
+    #[cfg(feature = "in-process")]
+    {
+        let catalog = StageRegistry::builtin().answering_refusal_blocks();
+        let engine = doc
+            .validate_in(&catalog, &[])
+            .expect("host answering refusal blocks accepts limits + refusal");
+        assert!(engine.needs().loads);
+        assert!(engine.needs().prompt_size);
+        assert!(engine.needs().signal_cells);
+    }
+
+    let empty = capacity_document("{has-capacity: {limits: []}}", "").expect("empty limits parses");
+    let plain = capacity_document("{has-capacity: {}}", "").expect("plain parses");
+    assert_eq!(
+        serde_json::to_string(&empty).expect("json"),
+        serde_json::to_string(&plain).expect("json")
+    );
+    assert_eq!(
+        empty.digest().expect("digest"),
+        plain.digest().expect("digest")
+    );
+
+    let invalid_cases = [
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: load.queued}], reopen_at_percent: 90}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].reopen_at_percent",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: sent.requests}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics[0].name",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: sent.tokens}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics[0].name",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: sent.uncached_tokens}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics[0].name",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: sent.in_flight}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics[0].name",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: request.unknown}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics[0].name",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: candidate.unknown}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics[0].name",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: signal.missing}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics[0].name",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: load.queued}, {name: load.queued}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics[1].name",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: []}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 1000, metrics: [{name: request.prompt_tokens}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics",
+        ),
+        (
+            "{has-capacity: {limits: [{metrics: [{name: load.queued}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].limit",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 0, metrics: [{name: load.queued}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].limit",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 1e13, metrics: [{name: load.queued}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].limit",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: load.queued, multiplier: 0}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics[0].multiplier",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, metrics: [{name: load.queued, multiplier: -1}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].metrics[0].multiplier",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, headroom_percent: -1, metrics: [{name: load.queued}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].headroom_percent",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, headroom_percent: 100, metrics: [{name: load.queued}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].headroom_percent",
+        ),
+        (
+            "{has-capacity: {limits: [{limit: 4, headroom_percent: 10.5, metrics: [{name: load.queued}]}]}}",
+            "profiles.default.filter[1].has-capacity.limits[0].headroom_percent",
+        ),
+        (
+            "{has-capacity: {limits: [\
+                {limit: 1, metrics: [{name: load.queued}]},\
+                {limit: 2, metrics: [{name: load.queued}]},\
+                {limit: 3, metrics: [{name: load.queued}]},\
+                {limit: 4, metrics: [{name: load.queued}]},\
+                {limit: 5, metrics: [{name: load.queued}]},\
+                {limit: 6, metrics: [{name: load.queued}]},\
+                {limit: 7, metrics: [{name: load.queued}]}\
+            ]}}",
+            "profiles.default.filter[1].has-capacity.limits",
+        ),
+    ];
+    for (entry, expected_path) in invalid_cases {
+        let doc = capacity_document(entry, "").unwrap_or_else(|e| panic!("parse {entry}: {e}"));
+        let err = match doc.validate() {
+            Err(err) => err,
+            Ok(_) => panic!("expected validation error for {entry}"),
+        };
+        assert_eq!(err.field_path(), expected_path, "{entry}: {err}");
+    }
+}
+
+#[test]
+fn has_capacity_limits_filters_steers_refuses_and_keeps_empty_limits_inert() {
+    use smg_grand_central::engine::{LiftedVeto, LoadRow, ShedReason};
+
+    let build = |filter: &str| {
+        let yaml = format!(
+            "apiVersion: {API_VERSION}
+profiles:
+  default:
+    filter: [healthy, {filter}]
+    score: [least-requests]
+    pick: best
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: default
+"
+        );
+        let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("spec parses");
+        doc.validate().expect("spec validates")
+    };
+    let row = |pos: u32, in_flight: u32, load: Option<LoadRow>, overloaded: bool| {
+        let mut c = Candidate::default();
+        c.position = pos;
+        c.id = WorkerId(100 + u64::from(pos));
+        c.in_flight = in_flight;
+        c.health.healthy = true;
+        c.health.overloaded = overloaded;
+        c.has_capacity = true;
+        c.load = load;
+        c
+    };
+    let decide = |engine: &smg_grand_central::engine::Engine,
+                  facts: &RequestFacts<'_>,
+                  rows: &[Candidate]| {
+        let mut pool = PoolFacts::default();
+        pool.pool_size = rows.len() as u32;
+        engine.decide(
+            facts,
+            &pool,
+            rows,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )
+    };
+
+    // candidate.in_flight + request.prompt_tokens + headroom_percent (1000 * 0.9 = 900).
+    let filter_steer = "{has-capacity: {limits: [{limit: 1000, headroom_percent: 10, metrics: [\
+        {name: candidate.in_flight, multiplier: 100}, \
+        {name: request.prompt_tokens}, \
+        {name: request.max_output_tokens}]}]}}";
+    let filter_shed = "{has-capacity: {refuse_when_all_overloaded: true, limits: [{limit: 1000, headroom_percent: 10, metrics: [\
+        {name: candidate.in_flight, multiplier: 100}, \
+        {name: request.prompt_tokens}, \
+        {name: request.max_output_tokens}]}]}}";
+    let steer_engine = build(filter_steer);
+    let shed_engine = build(filter_shed);
+
+    // Worker 0 has in_flight 5 (500), worker 1 has in_flight 1 (100) and health.overloaded = true.
+    // Profile's own limits govern alone (ignoring health.overloaded).
+    let rows = [row(0, 5, None, false), row(1, 1, None, true)];
+    let mut facts = RequestFacts::default();
+    facts.prompt_tokens = 399;
+    // Worker 0: 500 + 399 = 899 < 900 (kept); worker 1: 100 + 399 = 499 < 900 (kept, fewer requests -> picked).
+    let decision = decide(&steer_engine, &facts, &rows);
+    let pick = decision.pick().expect("pick");
+    assert_eq!(pick.targets.first().expect("t").id, WorkerId(101));
+    assert_eq!(pick.trace.lifted, LiftedVeto::None);
+
+    // Prompt 400 -> worker 0 hits exact ceiling 900 (dropped); only worker 1 stays.
+    let rows_prefer_0 = [row(0, 5, None, false), row(1, 4, None, false)];
+    facts.prompt_tokens = 400;
+    // Worker 0: 500 + 400 = 900 (dropped); worker 1: 400 + 400 = 800 < 900 (kept).
+    let decision = decide(&shed_engine, &facts, &rows_prefer_0);
+    let pick = decision.pick().expect("worker 1 kept");
+    assert_eq!(pick.targets.first().expect("t").id, WorkerId(101));
+
+    // Prompt 500 -> both at/over ceiling 900.
+    facts.prompt_tokens = 500;
+    // Steer falls back via profile scorer (least-requests -> worker 1) with LiftedVeto::Overload.
+    let decision = decide(&steer_engine, &facts, &rows_prefer_0);
+    let steered = decision.pick().expect("steered fallback");
+    assert_eq!(steered.targets.first().expect("t").id, WorkerId(101));
+    assert_eq!(steered.trace.lifted, LiftedVeto::Overload);
+    // Shed refuses as Saturated ("not-overloaded").
+    let Decision::Shed(shed) = decide(&shed_engine, &facts, &rows_prefer_0) else {
+        panic!("expected shed when all workers at limit");
+    };
+    assert_eq!(shed.reason, ShedReason::Saturated);
+    assert_eq!(shed.emptied_by, "not-overloaded");
+
+    // Empty limits behaves identically to bare has-capacity (honors health.overloaded).
+    let empty_engine = build("{has-capacity: {limits: [], refuse_when_all_overloaded: true}}");
+    let overloaded_rows = [row(0, 0, None, true)];
+    let Decision::Shed(shed) = decide(&empty_engine, &RequestFacts::default(), &overloaded_rows)
+    else {
+        panic!("empty limits should keep bare has-capacity overload check");
+    };
+    assert_eq!(shed.reason, ShedReason::Saturated);
+}

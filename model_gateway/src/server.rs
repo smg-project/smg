@@ -1600,19 +1600,19 @@ pub fn build_apps(
 
     // No WASM middleware: its OnRequest phase buffers the whole body up to `max_body_size` (10MB
     // default), and audio uploads exceed that.
+    let upload_body =
+        middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config).stall_only();
     let multipart_upload_routes = Router::new()
         .route("/v1/audio/transcriptions", post(v1_audio_transcriptions))
         .route_layer(
             tower::ServiceBuilder::new()
                 .layer(InertLayer(serving_auth_layer.clone()))
                 .layer(tenant_resolution_state.layer())
+                // A refusal reads the rest of an upload under this route's bounds.
+                .layer(Extension(upload_body))
                 .layer(InertLayer(priority_admission))
                 .layer(InertLayer(legacy_limit))
-                .layer(
-                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
-                        .stall_only()
-                        .layer(),
-                ),
+                .layer(upload_body.layer()),
         );
 
     // Each route names its builder at its own call: the control plane's route list is checked

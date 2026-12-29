@@ -481,3 +481,45 @@ async fn enforce_audit_and_rollback_are_refused_unimplemented_while_read_and_dry
         .expect_err("dry-run redirects off standby");
     assert_eq!(dry_on_follower.code(), Code::FailedPrecondition);
 }
+
+#[test]
+fn shared_wires_membership_door_into_generations_reload() {
+    use std::sync::mpsc as sync_mpsc;
+
+    use crate::store::memory::seam;
+
+    let (_elector, _standing, control) = service(&[Scope::Control]);
+    let shared = Arc::clone(&control.shared);
+    let door_probe = Arc::clone(&shared.door);
+    let spawned = Arc::new(parking_lot::Mutex::new(None));
+    let spawned_hook = Arc::clone(&spawned);
+    seam::on_turn(move || {
+        let (entered_tx, entered_rx) = sync_mpsc::channel();
+        let (acquired_tx, acquired_rx) = sync_mpsc::channel();
+        let door = Arc::clone(&door_probe);
+        let handle = thread::spawn(move || {
+            let _ = entered_tx.send(());
+            door.in_turn(|| {
+                let _ = acquired_tx.send(());
+            });
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("door thread started");
+        assert!(
+            acquired_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "Shared::new must wire MembershipCalls into Generations::stating"
+        );
+        *spawned_hook.lock() = Some((handle, acquired_rx));
+    });
+
+    shared
+        .generations
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("spec applies");
+    let (handle, acquired_rx) = spawned.lock().take().expect("seam ran during commit");
+    acquired_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("door turn releases after apply");
+    handle.join().expect("door thread finishes");
+}

@@ -6,7 +6,11 @@ use std::{sync::Arc, time::Instant};
 
 use serde_json::{json, Value};
 use smg_worker::{
-    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    identity::{
+        basic::{Worker, WorkerLoadGuard},
+        builder::BasicWorkerBuilder,
+    },
+    load::state::LoadSnapshot,
     test_support::{no_health_check, ready_worker},
     worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
@@ -1771,6 +1775,219 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
 }
 
 #[tokio::test]
+async fn retired_empty_published_list_over_shared_slice_keeps_one_turn_limit() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let weak_empty = Arc::weak_count(&empty);
+    {
+        let retired = PublishedList::new(Arc::clone(&empty));
+        let req = request(-100, 0, None, WorkerLists::Single(retired.lent()));
+        let res = engine.place(&req).map(|_| ());
+        assert!(
+            matches!(
+                res,
+                Err(Unplaced::Shed {
+                    reason: ShedReason::NoEndpoints,
+                    ..
+                })
+            ),
+            "empty list should shed with NoEndpoints: {res:?}"
+        );
+        assert_eq!(Arc::weak_count(&empty), weak_empty + 1);
+    }
+
+    let (kept_first, t1, t2) = {
+        let workers: Arc<[Arc<dyn Worker>]> =
+            Arc::from([ready_worker("http://empty-one-turn:8000", MODEL)]);
+        let full = PublishedList::new(workers);
+        let req = request(-100, 0, None, WorkerLists::Single(full.lent()));
+        let first = engine.place(&req).expect("first pick").kept();
+        let Err(Unplaced::Held(t1)) = engine.place(&req) else {
+            panic!("second request must wait");
+        };
+        let Err(Unplaced::Held(t2)) = engine.place(&req) else {
+            panic!("third request must wait");
+        };
+        (first, t1, t2)
+    };
+
+    engine.upkeep(Instant::now());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let first_poll = pin!(engine.turn(t1)).poll(&mut cx);
+    let second_poll = pin!(engine.turn(t2)).poll(&mut cx);
+    assert_eq!(
+        first_poll,
+        Poll::Ready(Turn::Now),
+        "first queued ticket gets the single unlisted turn"
+    );
+    assert_eq!(
+        second_poll,
+        Poll::Pending,
+        "retired empty publication must not make the pool unstaffed and bypass the one-turn limit"
+    );
+    assert_eq!(
+        Arc::weak_count(&empty),
+        weak_empty,
+        "retired empty publication must prune even while its shared empty slice stays alive"
+    );
+    engine.give_up(t2, ReleaseReason::ClientGone);
+    drop(kept_first);
+}
+
+#[tokio::test]
+async fn unsent_booking_survives_publication_expiry_sweep_and_rejoin() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::Ordering::SeqCst,
+        task::{Context, Poll, Waker},
+    };
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let workers: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://rejoin-booking:8000", MODEL)]);
+
+    let kept_first = {
+        let first_pub = PublishedList::new(Arc::clone(&workers));
+        let req = request(-100, 0, None, WorkerLists::Single(first_pub.lent()));
+        engine.place(&req).expect("first pick").kept()
+    };
+    engine.upkeep(Instant::now());
+
+    let second_pub = PublishedList::new(Arc::clone(&workers));
+    let req2 = request(-100, 0, None, WorkerLists::Single(second_pub.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req2) else {
+        panic!("second pick must wait while first unsent booking is still held across rejoin");
+    };
+
+    let (woke, waker) = in_flight::recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut turn = pin!(engine.turn(ticket));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(!woke.0.load(SeqCst));
+
+    drop(kept_first);
+    assert!(
+        woke.0.load(SeqCst),
+        "releasing the revived booking must wake the waiting ticket"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let mut second_placed = engine
+        .place(&request(
+            -100,
+            0,
+            Some(ticket),
+            WorkerLists::Single(second_pub.lent()),
+        ))
+        .expect("second pick succeeds after first releases")
+        .kept();
+    drop(second_pub);
+
+    engine.upkeep(Instant::now());
+    let third_pub = PublishedList::new(Arc::clone(&workers));
+    let req3 = request(-100, 0, None, WorkerLists::Single(third_pub.lent()));
+    let Err(Unplaced::Held(ticket3)) = engine.place(&req3) else {
+        panic!("third pick must wait while second unsent booking is held across rejoin");
+    };
+    second_placed.sent(Side::Single);
+    assert_eq!(held(engine), (vec![1.0], 0), "one send and no booking");
+    engine.upkeep(Instant::now());
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        pin!(engine.turn(ticket3)).poll(&mut noop_cx),
+        Poll::Pending,
+        "converting the revived booking to a send keeps the worker at limit"
+    );
+    engine.give_up(ticket3, ReleaseReason::ClientGone);
+    drop((second_placed, third_pub));
+
+    // Limit 2: 1 unsent booking survives rejoin without leaking into a distinct registration.
+    let two_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine2 = hosted(&holding(stock("round_robin"), 1, two_limits, 8));
+    let w_a: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://rejoin-two:8000", MODEL)]);
+    let kept_a = {
+        let p = PublishedList::new(Arc::clone(&w_a));
+        let req = request(-100, 0, None, WorkerLists::Single(p.lent()));
+        engine2.place(&req).expect("first of two").kept()
+    };
+    engine2.upkeep(Instant::now());
+    assert_eq!(held(engine2), (vec![0.0], 1));
+
+    let p_a2 = PublishedList::new(Arc::clone(&w_a));
+    let req_a2 = request(-100, 0, None, WorkerLists::Single(p_a2.lent()));
+    let kept_a2 = engine2.place(&req_a2).expect("second of two fits").kept();
+    let Err(Unplaced::Held(t_a3)) = engine2.place(&req_a2) else {
+        panic!("third pick must wait: preserved booking plus new pick fills limit 2");
+    };
+    engine2.give_up(t_a3, ReleaseReason::ClientGone);
+    drop((kept_a2, p_a2));
+    engine2.upkeep(Instant::now());
+
+    // Distinct worker registration at the same URL must not inherit `w_a`'s unsent booking.
+    let w_b: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://rejoin-two:8000", MODEL)]);
+    let p_b = PublishedList::new(Arc::clone(&w_b));
+    let req_b = request(-100, 0, None, WorkerLists::Single(p_b.lent()));
+    let b1 = engine2.place(&req_b).expect("fresh registration slot 1");
+    let b2 = engine2.place(&req_b).expect("fresh registration slot 2");
+    assert!(matches!(engine2.place(&req_b), Err(Unplaced::Held(_))));
+    drop((b1, b2));
+    drop((p_b, kept_a));
+
+    // `candidate.in_flight = 1`: unsent unit and live load observer reattach on rejoin.
+    let in_flight_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
+    let engine_if =
+        in_flight::counting_hosted(&holding(stock("round_robin"), 1, in_flight_limits, 8));
+    let w_if: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://rejoin-if:8000", MODEL)]);
+    let mut kept_if = {
+        let p = PublishedList::new(Arc::clone(&w_if));
+        let req = request(-100, 0, None, WorkerLists::Single(p.lent()));
+        engine_if.place(&req).expect("first in_flight pick").kept()
+    };
+    engine_if.upkeep(Instant::now());
+
+    let p_if2 = PublishedList::new(Arc::clone(&w_if));
+    let req_if2 = request(-100, 0, None, WorkerLists::Single(p_if2.lent()));
+    let Err(Unplaced::Held(t_if)) = engine_if.place(&req_if2) else {
+        panic!("second in_flight pick must wait while unsent booking is held across rejoin");
+    };
+    let raw_guard = WorkerLoadGuard::with_key(Arc::clone(&w_if[0]), None);
+    let guard = kept_if.guard(None);
+    kept_if.sent(Side::Single);
+    let (woke_if, waker_if) = in_flight::recording_waker();
+    let mut cx_if = Context::from_waker(&waker_if);
+    let mut turn_if = pin!(engine_if.turn(t_if));
+    assert_eq!(turn_if.as_mut().poll(&mut cx_if), Poll::Pending);
+    assert!(!woke_if.0.load(SeqCst));
+    drop(guard);
+    assert_eq!(turn_if.as_mut().poll(&mut cx_if), Poll::Pending);
+    assert!(!woke_if.0.load(SeqCst));
+    drop(raw_guard);
+    assert!(
+        woke_if.0.load(SeqCst),
+        "observer reattached on rejoin must wake waiting ticket when raw load guard drops"
+    );
+    assert_eq!(
+        turn_if.as_mut().poll(&mut cx_if),
+        Poll::Ready(Turn::Now),
+        "observer reattached on rejoin must wake waiting ticket when guard drops"
+    );
+    drop((kept_if, p_if2));
+}
+
+#[tokio::test]
 async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_runs_tickets_sweep()
 {
     use std::{
@@ -2158,4 +2375,321 @@ async fn a_lone_mixed_limit_enforces_local_sends_and_in_flight_before_reports() 
     assert_eq!(in_flight_engine.turn(if_wait).await, Turn::Now);
     let after = place_if(Some(if_wait)).expect("turned request places once guard drops");
     drop(after);
+}
+
+fn churn_spec(limit: u32) -> PolicySpec {
+    let mut doc = stock("least_load");
+    doc.bindings[0].overload = Some(
+        serde_json::from_value(json!({ "enabled": true, "shed_when_all_vetoed": false }))
+            .expect("overload"),
+    );
+    let load_limits = json!({
+        "single": [{
+            "limit": limit,
+            "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+        }],
+    });
+    holding(doc, 1, load_limits, 16)
+}
+
+fn running_snapshot(rows: &[(&Arc<dyn Worker>, i32)], at: Instant) -> Arc<LoadSnapshot> {
+    use smg_worker::load::state::one_rank_load;
+
+    let entries = rows
+        .iter()
+        .map(|(w, running)| {
+            let mut load = one_rank_load(0, 0.0, 0.0);
+            load.loads[0].num_running_reqs = *running;
+            load.sampled_at = Some(at);
+            (w.url().to_owned(), load)
+        })
+        .collect();
+    LoadSnapshot::from_loads_for_test(entries)
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_turned_ticket_does_not_overadmit_when_a_worker_leaves_before_its_return() {
+    use std::time::Duration;
+
+    let engine = hosted(&churn_spec(4));
+    let w0 = ready_worker("http://churn-w0:8000", MODEL);
+    let w1 = ready_worker("http://churn-w1:8000", MODEL);
+    let start = Instant::now();
+    engine.admitted_loads(&running_snapshot(&[(&w0, 4), (&w1, 4)], start), start);
+
+    let list_both = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let req_both = request(-100, 0, None, WorkerLists::Single(list_both.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req_both) else {
+        panic!("must hold when both workers are at limit 4");
+    };
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+
+    let t1 = start + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 4), (&w1, 3)], t1), t1);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    drop(list_both);
+    let list_one = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let retry = request(-100, 0, Some(ticket), WorkerLists::Single(list_one.lent()));
+    let Err(Unplaced::Held(again)) = engine.place(&retry) else {
+        panic!("over-admitted 5th pick onto full surviving worker");
+    };
+    assert_eq!(again.id, ticket.id, "must keep original ticket id");
+    assert_eq!(
+        counted(engine, AdmissionResult::Held),
+        1,
+        "no double hold count"
+    );
+
+    let t2 = t1 + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 3)], t2), t2);
+    assert_eq!(engine.turn(again).await, Turn::Now);
+    let retry_ok = request(-100, 0, Some(again), WorkerLists::Single(list_one.lent()));
+    let placed = engine
+        .place(&retry_ok)
+        .expect("now fits once w0 frees a slot");
+    assert_eq!(placed.worker.url(), w0.url());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_turned_ticket_stands_on_unreported_worker_and_two_returns_do_not_stall() {
+    use std::time::Duration;
+
+    let engine = hosted(&churn_spec(1));
+    let w0 = ready_worker("http://unrep-w0:8000", MODEL);
+    let w1 = ready_worker("http://unrep-w1:8000", MODEL);
+    let w2 = ready_worker("http://unrep-w2:8000", MODEL);
+    let start = Instant::now();
+    engine.admitted_loads(
+        &running_snapshot(&[(&w0, 1), (&w1, 1), (&w2, 1)], start),
+        start,
+    );
+
+    let list_all = PublishedList::new(Arc::from([
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+        Arc::clone(&w2),
+    ]));
+    let req = request(-100, 0, None, WorkerLists::Single(list_all.lent()));
+    let Err(Unplaced::Held(t1)) = engine.place(&req) else {
+        panic!("first request must hold");
+    };
+    let Err(Unplaced::Held(t2)) = engine.place(&req) else {
+        panic!("second request must hold");
+    };
+
+    let at = start + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 0), (&w1, 0), (&w2, 1)], at), at);
+    assert_eq!(engine.turn(t1).await, Turn::Now);
+    assert_eq!(engine.turn(t2).await, Turn::Now);
+
+    let w_unrep = ready_worker("http://unrep-new:8000", MODEL);
+    let at2 = at + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 1), (&w1, 1)], at2), at2);
+    drop(list_all);
+    let list_mixed = PublishedList::new(Arc::from([
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+        Arc::clone(&w_unrep),
+    ]));
+
+    let r1 = request(-100, 0, Some(t1), WorkerLists::Single(list_mixed.lent()));
+    let Err(Unplaced::Held(t1_again)) = engine.place(&r1) else {
+        panic!("first of two turns against one open worker must wait again");
+    };
+    assert_eq!(t1_again.id, t1.id);
+
+    let r2 = request(-100, 0, Some(t2), WorkerLists::Single(list_mixed.lent()));
+    let placed = engine
+        .place(&r2)
+        .expect("second turn must proceed onto the open unreported worker without stalling");
+    assert_eq!(placed.worker.url(), w_unrep.url());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_turned_ticket_waits_again_on_fresh_zero_capacity_signal() {
+    use std::time::Duration;
+
+    use smg_worker::{
+        load::state::one_rank_load_reqs_only,
+        worker::{NamedValue, WorkerLoadResponse},
+    };
+
+    let mut doc = stock("round_robin");
+    doc.bindings[0].overload = Some(
+        serde_json::from_value(json!({ "enabled": true, "shed_when_all_vetoed": false }))
+            .expect("overload"),
+    );
+    let sig = json!({ "unit": "requests", "max_age_ms": 60_000 });
+    doc.signals.insert(
+        "slots".to_owned(),
+        serde_json::from_value(sig).expect("signal"),
+    );
+    let load_limits = json!({
+        "single": [{
+            "limit": "signal.slots",
+            "metrics": [{ "name": "sent.requests" }],
+        }],
+    });
+    let engine = hosted(&holding(doc, 1, load_limits, 8));
+    let w0 = ready_worker("http://zero-cap-w0:8000", MODEL);
+    let snap = |slots: f64, at: Instant| {
+        let mut load = WorkerLoadResponse {
+            sampled_at: Some(at),
+            ..one_rank_load_reqs_only(0, 0.0, 0.0)
+        };
+        load.loads[0].values = vec![NamedValue {
+            name: "slots".into(),
+            unit: "requests".into(),
+            value: slots,
+            age_ms: None,
+        }];
+        LoadSnapshot::from_loads_for_test(vec![(w0.url().to_owned(), load)])
+    };
+
+    let start = Instant::now();
+    engine.admitted_loads(&snap(1.0, start), start);
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+    let _first = engine.place(&req).expect("first fills capacity 1");
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("second must hold");
+    };
+
+    let t1 = start + Duration::from_millis(50);
+    engine.admitted_loads(&snap(2.0, t1), t1);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let t2 = t1 + Duration::from_millis(50);
+    engine.admitted_loads(&snap(0.0, t2), t2);
+    let retry = request(-100, 0, Some(ticket), WorkerLists::Single(list.lent()));
+    let Err(Unplaced::Held(again)) = engine.place(&retry) else {
+        panic!("returning turn must not place onto fresh zero-capacity worker");
+    };
+    assert_eq!(again.id, ticket.id);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn stale_banded_returning_turn_rechecks_band_level_and_wakes_higher_band() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 4,
+            "metrics": [{ "name": "sent.requests" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let queues = json!([
+        { "priority": -100, "size": 4, "timeout_ms": 10_000, "limit_percent": 50 },
+        { "priority": -10, "size": 4, "timeout_ms": 10_000, "limit_percent": 100 },
+    ]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 8),
+        queues,
+    ));
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let mut b1 = place(0, None).expect("1/4");
+    b1.sent(Side::Single);
+    let mut b2 = place(0, None).expect("2/4 closes 50% band level");
+    b2.sent(Side::Single);
+    let Err(Unplaced::Held(low)) = place(-100, None) else {
+        panic!("low band must hold at 2/4");
+    };
+    drop(b2);
+    assert_eq!(engine.turn(low).await, Turn::Now);
+
+    // Unheld pick restores 2/4: level 1 (50%) is closed while level 0 (100%) stays open.
+    let mut b3 = place(0, None).expect("2/4 closes level 1 again");
+    b3.sent(Side::Single);
+    let Err(Unplaced::Held(high)) = place(-10, None) else {
+        panic!("high band waits behind low's outstanding booked turn");
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut high_wait = pin!(engine.turn(high));
+    assert!(high_wait.as_mut().poll(&mut cx).is_pending());
+
+    let Err(Unplaced::Held(low_again)) = place(-100, Some(low)) else {
+        panic!("low-band returning turn must requeue when its 50% band level is closed");
+    };
+    assert_eq!(low_again.id, low.id);
+    assert_eq!(
+        high_wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "releasing low-band turn must wake waiting high-band ticket"
+    );
+    let placed_high = place(-10, Some(high)).expect("high band places at 2/4");
+    drop((placed_high, b1, b3));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn aged_returning_turn_passes_while_its_lowered_band_level_is_closed() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 4,
+            "metrics": [{ "name": "sent.requests" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let queues = json!([
+        {
+            "priority": -100,
+            "size": 4,
+            "timeout_ms": 60_000,
+            "starvation_threshold_ms": 1_000,
+            "limit_percent": 50,
+        },
+        { "priority": -10, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
+    ]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 8),
+        queues,
+    ));
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let mut b1 = place(0, None).expect("1/4");
+    b1.sent(Side::Single);
+    let mut b2 = place(0, None).expect("2/4 closes 50% band level");
+    b2.sent(Side::Single);
+    let Err(Unplaced::Held(low)) = place(-100, None) else {
+        panic!("low band must hold at 2/4");
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut low_wait = pin!(engine.turn(low));
+    assert!(low_wait.as_mut().poll(&mut cx).is_pending());
+
+    engine.sweep(Instant::now() + Duration::from_secs(2));
+    assert_eq!(low_wait.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+
+    let placed = place(-100, Some(low))
+        .expect("aged returning turn must pass while its lowered 50% band level is closed");
+    drop((placed, b1, b2));
 }

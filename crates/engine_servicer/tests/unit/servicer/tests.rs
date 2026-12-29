@@ -16,6 +16,7 @@ fn shared() -> Shared {
             matches_string_stops: false,
             processes_media: false,
             reports_cache_hits: false,
+            serves_realtime: false,
         },
         false,
     )
@@ -331,6 +332,7 @@ fn shared_with_relay(relay: Option<Arc<KvEventRelay>>) -> Shared {
             matches_string_stops: false,
             processes_media: false,
             reports_cache_hits: false,
+            serves_realtime: false,
         },
         false,
     )
@@ -772,4 +774,26 @@ async fn await_handshake_release_waits_for_endpoint_removal_up_to_bound() {
     assert!(!released);
     assert!(started.elapsed() >= Duration::from_millis(15));
     assert!(std::fs::metadata(&path).is_ok());
+}
+
+#[tokio::test]
+async fn nodelay_incoming_enables_tcp_nodelay_on_accepted_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener local addr");
+    let mut incoming = std::pin::pin!(nodelay_incoming(listener));
+
+    let _client = TcpStream::connect(addr)
+        .await
+        .expect("connect loopback client");
+    let server_stream = tokio::time::timeout(Duration::from_secs(2), incoming.next())
+        .await
+        .expect("accept loopback client within timeout")
+        .expect("incoming yields accepted stream")
+        .expect("accept succeeds");
+    assert!(
+        server_stream.nodelay().expect("read TCP_NODELAY"),
+        "accepted servicer connections must enable TCP_NODELAY"
+    );
 }

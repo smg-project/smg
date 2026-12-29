@@ -1,0 +1,93 @@
+shows: Validation refusals without an explicit message return plain sentences across routes rather than validator debug renderings, and the chat sends reach no worker.
+
+workers:
+  - name: a
+
+script:
+  - send:
+      as: stop-empty
+      path: /v1/chat/completions
+      body:
+        model: mock-model
+        stop: ""
+        messages: [{ role: user, content: hello }]
+  - send:
+      as: top-k-zero
+      path: /v1/chat/completions
+      body:
+        model: mock-model
+        top_k: 0
+        messages: [{ role: user, content: hello }]
+  - send:
+      as: rerank-empty-query
+      path: /rerank
+      body:
+        model: mock-model
+        query: "   "
+        documents: ["doc"]
+  - send:
+      as: realtime-missing-model
+      path: /v1/realtime/sessions
+      body:
+        type: realtime
+  - send:
+      as: interactions-missing-model
+      path: /v1/interactions
+      body:
+        input: hello
+  - send:
+      as: interactions-file-search
+      path: /v1/interactions
+      body:
+        model: mock-model
+        input: hello
+        tools: [{ type: file_search }]
+  - send:
+      as: interactions-missing-mime
+      path: /v1/interactions
+      body:
+        model: mock-model
+        input: hello
+        response_format: { type: object }
+
+expect:
+  - answers:
+      of: stop-empty
+      status: 400
+      code: invalid_value
+      param: stop
+      message: "Invalid 'stop': stop sequences cannot be empty."
+  - answers:
+      of: top-k-zero
+      status: 400
+      code: invalid_value
+      param: top_k
+      message: "Invalid 'top_k': top_k must be -1 (disabled) or at least 1."
+  - answers:
+      of: rerank-empty-query
+      status: 400
+      code: invalid_value
+      param: query
+      message: "Invalid 'query': query cannot be empty."
+  - answers:
+      of: realtime-missing-model
+      status: 400
+      code: invalid_value
+      message: "Invalid request: model is required."
+  - answers:
+      of: interactions-missing-model
+      status: 400
+      code: model_or_agent_required
+      message: "Invalid request: model or agent required."
+  - answers:
+      of: interactions-file-search
+      status: 400
+      code: file_search_tool_not_supported
+      param: tools
+      message: "Invalid 'tools': file search tool not supported."
+  - answers:
+      of: interactions-missing-mime
+      status: 400
+      code: response_mime_type_required
+      message: "Invalid 'response_mime_type': required when 'response_format' is set."
+  - received: { a: 0 }

@@ -32,7 +32,7 @@ use crate::{
         join_segments,
         kimi_k25_tools::apply_kimi_k25_tools,
         kimi_k3_xtml::{
-            apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt, KimiXtml,
+            apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt_cow, KimiXtml,
             PendingStubCache, RenderedXtml, SYSTEM_REWRITES,
         },
         marks, mistral_v15, PromptSegment, RendererProfile, TemplateAnswers,
@@ -1347,27 +1347,27 @@ impl TiktokenTokenizer {
             }
             let mut pieces = Vec::with_capacity(segments.len());
             for (idx, seg) in segments.into_iter().enumerate() {
-                if !seg.allow_special {
-                    pieces.push((None, seg.text));
+                if !seg.allow_special() {
+                    pieces.push((None, seg.into_text()));
                     continue;
                 }
                 let id = text_id(
                     &self.vocab,
                     self.text_index.as_ref(),
                     self.byte_level.as_deref(),
-                    &seg.text,
+                    seg.text_ref(),
                 );
                 let is_added = id.is_some_and(|id| {
                     self.added_texts
                         .get(&id)
-                        .is_some_and(|added| added == seg.text.as_str())
+                        .is_some_and(|added| added == seg.text_ref().as_str())
                 });
-                if let Some(id) = id.filter(|_| is_added || specials.contains(&seg.text)) {
-                    pieces.push((Some(id), seg.text));
+                if let Some(id) = id.filter(|_| is_added || specials.contains(seg.text_ref())) {
+                    pieces.push((Some(id), seg.into_text()));
                 } else {
                     return Err(Error::msg(format!(
                         "marked control segment {idx} ({} bytes) does not match a control token",
-                        seg.text.len()
+                        seg.text_ref().len()
                     )));
                 }
             }
@@ -1474,7 +1474,7 @@ impl TiktokenTokenizer {
         // a piecewise encode job. The renderer reads none of `params.special_tokens`, so
         // `apply_chat_template`'s injection is a no-op here.
         let RenderedXtml { segments, pending } =
-            render_kimi_k3_xtml_prompt(model, &messages, &params, assistant_prefix)?;
+            render_kimi_k3_xtml_prompt_cow(model, messages, &params, assistant_prefix)?;
         let text = join_segments(&segments);
         // Piecewise encoding makes the stub's own count its share of the full
         // encode: its ids, resolved once here (cached per tokenizer on the two
@@ -1869,7 +1869,7 @@ fn encode_segments(
 fn ids_capacity(segments: &[PromptSegment]) -> usize {
     segments
         .iter()
-        .map(|segment| segment.text.len())
+        .map(|segment| segment.text_ref().len())
         .sum::<usize>()
         / 3
         + 8
@@ -1886,12 +1886,33 @@ fn encode_segments_into(
     ids: &mut Vec<TokenIdType>,
 ) -> Result<()> {
     for segment in segments {
-        if checkpoint_pieces && may_cut(&segment.text) {
-            for piece in self::checkpoint_pieces(&segment.text) {
-                encode_piece(allowed, native, piece, segment.allow_special, ids)?;
+        if segment.has_seams() {
+            let text = segment.text_ref().as_str();
+            let mut pos = 0usize;
+            for &end in segment.seam_offsets() {
+                let end = usize::from(end);
+                encode_piece(
+                    allowed,
+                    native,
+                    &text[pos..end],
+                    segment.allow_special(),
+                    ids,
+                )?;
+                pos = end;
+            }
+            encode_piece(allowed, native, &text[pos..], segment.allow_special(), ids)?;
+        } else if checkpoint_pieces && may_cut(segment.text_ref()) {
+            for piece in self::checkpoint_pieces(segment.text_ref()) {
+                encode_piece(allowed, native, piece, segment.allow_special(), ids)?;
             }
         } else {
-            encode_piece(allowed, native, &segment.text, segment.allow_special, ids)?;
+            encode_piece(
+                allowed,
+                native,
+                segment.text_ref(),
+                segment.allow_special(),
+                ids,
+            )?;
         }
     }
     Ok(())
@@ -2354,8 +2375,10 @@ impl TokenizerTrait for TiktokenTokenizer {
     /// The profile's, or the Jinja template's; this tokenizer resolves no
     /// media handling of its own.
     fn renderer_capabilities(&self) -> RendererCapabilities {
-        self.template_answers()
-            .renderer_capabilities(RendererProfile::TEMPLATE_CAPABILITIES.media_handling)
+        self.template_answers().renderer_capabilities(
+            RendererProfile::TEMPLATE_CAPABILITIES.media_handling,
+            RendererProfile::TEMPLATE_CAPABILITIES.tool_call_arguments_policies,
+        )
     }
 
     fn native_thinking_mode(
@@ -2460,6 +2483,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        encoders::kimi_k3_xtml::render_kimi_k3_xtml_prompt,
         sequence::Sequence,
         traits::{Decoder, Encoder, Tokenizer},
     };
@@ -6460,5 +6484,111 @@ mod tests {
             PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
         };
         assert_eq!(ids, [301, 304, 303, 302]);
+    }
+    #[test]
+    fn kimi_k3_coalesced_message_tags_match_uncoalesced_token_ids() {
+        use crate::encoders::kimi_k3_xtml::tests::push_coalesced_and_piecewise_message_tags;
+        let make_dir = |custom_pattern: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut model = full_byte_tiktoken_model();
+            // Two-byte merges built directly from single bytes (0..=255) spanning every
+            // seam of all 10 coalesced message-open and internal-system tags so NativeEncoder
+            // accepts the vocabulary and unseamed encoding produces different token IDs.
+            let merges: &[&[u8]] = &[
+                b"e ", b"e=", b"\"u", b"r\"", b"\"s", b"m\"", b"\"a", b"t\"", b"\" ", b"\"t",
+                b"e\"", b"\"r",
+            ];
+            for (i, m) in merges.iter().enumerate() {
+                model.push_str(&format!("{} {}\n", STANDARD.encode(m), 256 + i));
+            }
+            std::fs::write(dir.path().join("tiktoken.model"), model).unwrap();
+            let mut cfg = serde_json::json!({
+                "added_tokens_decoder": {
+                    "400": {"content": "<|open|>", "special": false},
+                    "401": {"content": "<|close|>", "special": false},
+                    "402": {"content": "<|sep|>", "special": false},
+                    "403": {"content": "<|end_of_msg|>", "special": true},
+                }
+            });
+            if let Some(pat) = custom_pattern {
+                cfg["pretokenize_regex"] = serde_json::json!(pat);
+                std::fs::write(
+                    dir.path().join("config.json"),
+                    r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+                )
+                .unwrap();
+            } else {
+                std::fs::write(
+                    dir.path().join("config.json"),
+                    r#"{"model_type": "kimi_k3", "architectures": ["KimiK3ForConditionalGeneration"]}"#,
+                )
+                .unwrap();
+            }
+            std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+            dir
+        };
+
+        for (label, pat, expect_unseamed_diff) in [
+            ("adversarial_no_split", Some(r"[^\n]+"), true),
+            ("kimi_k2_pattern", None, false),
+        ] {
+            let dir = make_dir(pat);
+            let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+            assert!(
+                tok.uses_native_encoder(),
+                "{label}: test vocabulary must exercise NativeEncoder"
+            );
+            for (enc_label, native) in [("native", tok.native.as_deref()), ("fallback", None)] {
+                if enc_label == "native" {
+                    assert!(
+                        native.is_some(),
+                        "{label}: native arm must hold NativeEncoder"
+                    );
+                }
+                for role in ["user", "system", "assistant"] {
+                    for name in [None, Some(""), Some("alice"), Some("a&\"b")] {
+                        let (mut coal, mut piece) = (Vec::new(), Vec::new());
+                        push_coalesced_and_piecewise_message_tags(
+                            role, name, &mut coal, &mut piece,
+                        );
+                        let c_ids =
+                            encode_segments(&tok.tokenizer, native, &coal, tok.checkpoint_pieces)
+                                .unwrap();
+                        let u_ids =
+                            encode_segments(&tok.tokenizer, native, &piece, tok.checkpoint_pieces)
+                                .unwrap();
+                        assert_eq!(
+                            c_ids, u_ids,
+                            "{label}/{enc_label} role={role} name={name:?}"
+                        );
+                        if expect_unseamed_diff {
+                            // Verify every coalesced tag merges across seams when unseamed.
+                            for seg in coal.iter().filter(|s| s.has_seams()) {
+                                let unseamed = [PromptSegment::text(seg.text_ref().as_str())];
+                                let seamed_one = encode_segments(
+                                    &tok.tokenizer,
+                                    native,
+                                    std::slice::from_ref(seg),
+                                    tok.checkpoint_pieces,
+                                )
+                                .unwrap();
+                                let unseamed_one = encode_segments(
+                                    &tok.tokenizer,
+                                    native,
+                                    &unseamed,
+                                    tok.checkpoint_pieces,
+                                )
+                                .unwrap();
+                                assert_ne!(
+                                    unseamed_one, seamed_one,
+                                    "{label}/{enc_label}: stripping seams from {:?} must change IDs",
+                                    seg.text_ref().as_str()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

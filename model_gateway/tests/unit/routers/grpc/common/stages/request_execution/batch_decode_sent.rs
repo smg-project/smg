@@ -219,6 +219,7 @@ fn routing_snapshot(reads_grids: bool) -> RoutingSnapshot {
         language_model_reads_grids: reads_grids,
         cache_partition: CachePartitionDemand::default(),
         runtime_pin: None,
+        compiled_reading: false,
     }
 }
 

@@ -1,7 +1,7 @@
 # Grand Central: the target design of the policy spec
 
 **Main reads this target spec but for the keys and names below; [What changes against main](#what-changes-against-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits` and `candidate.in_flight` in a `decode` load limit.**
+**Unread on main: `candidate.in_flight` in a `decode` load limit.**
 
 Section 17 of [the design](design.md), on a page of its own.
 [The full spec in one file](full-spec.md) shows every key of the target spec at once.
@@ -927,7 +927,7 @@ It is taken once a call, ahead of the binding.
 | `sessions` | One rule of the block `sessions`, by its name. |
 | `labels` | The labels that a worker must carry to serve the binding's requests. |
 | `override` | Whether a request may name the profile that decides it: `locked` or `allowed`. |
-| `shadow` | A second profile that decides beside the live one. Its choice is only counted, and no request is sent twice. |
+| `compare` | A second profile that decides beside the live one. Its choice is only counted, and no request is sent twice. |
 | `canary` | A second profile that decides a share of the requests. Exactly one of `percent`, `tenants` and `header` chooses the share. |
 
 The rules:

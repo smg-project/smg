@@ -11,12 +11,15 @@ use std::{
 
 use parking_lot::Mutex;
 use tokio::{sync::watch, task::JoinError};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::super::{
     replication::standby::Lag,
     warm_lists, wire,
-    workers::worker_wire::{self, Refused as Unfollowed},
+    workers::{
+        membership::MembershipCalls,
+        worker_wire::{self, Refused as Unfollowed},
+    },
 };
 pub(crate) use crate::document::operator::{
     spec_file::Leading, ApplyOutcome, Format, SpecRejected,
@@ -100,6 +103,7 @@ pub(crate) struct Generations {
     deferred: Mutex<Option<(Vec<u8>, Format)>>,
     handing: Mutex<()>,
     file_sourced: AtomicBool,
+    file_restless: AtomicBool,
     fence: Option<Arc<Fence>>,
     takes: watch::Sender<u64>,
     /// A replica that follows writes it under the lock of the door's `held`, which entries also
@@ -178,28 +182,64 @@ fn tell_sessions(entered: &watch::Sender<u64>, generation: u64) {
 }
 
 impl Generations {
-    /// The hook runs under the door's lock, which comes ahead of the holder's turn (the order of
-    /// the locks is said at [`Objects`]).
+    /// The hook runs under the document door's `applying` lock, ahead of the membership door's
+    /// turn and the holder's turn (the order of the locks is said at [`Objects`]).
     pub(crate) fn stating(
         store: Arc<MemoryStore>,
         catalog: Arc<StageRegistry>,
         holder: Arc<Objects<Members>>,
         fence: Option<Arc<Fence>>,
         lag: Arc<Lag>,
+        membership: Option<Arc<MembershipCalls>>,
     ) -> Self {
+        let warm_store = Arc::clone(&store);
         let door = DocumentManager::validating(store, catalog, Vec::new(), one_switch);
         let warm_holder = Arc::clone(&holder);
-        let warm: Preparing = Box::new(move |needs, commit| {
-            if !needs.ring {
-                return commit();
-            }
-            warm_holder.warm_rings();
-            #[cfg(test)]
-            tests::after_outside_warm();
-            warm_holder.turn(|| {
+        let warm_fence = fence.clone();
+        let warm: Preparing = Box::new(move |needs, leading, commit| {
+            if needs.ring {
                 warm_holder.warm_rings();
-                commit()
-            })
+                #[cfg(test)]
+                tests::after_outside_warm();
+            }
+            let mut run = || {
+                warm_holder.turn(|| {
+                    if needs.ring {
+                        warm_holder.warm_rings();
+                    }
+                    let published = commit()?;
+                    let moved = if published && leading {
+                        match lead_under(warm_fence.as_deref()) {
+                            Some(Leading::Alone) => {
+                                warm_holder
+                                    .restate_event_signals_locked(&warm_store, None, &|| true)
+                            }
+                            Some(Leading::Term(term)) => warm_holder.restate_event_signals_locked(
+                                &warm_store,
+                                Some(term),
+                                &|| lead_under(warm_fence.as_deref()) == Some(Leading::Term(term)),
+                            ),
+                            None => 0,
+                        }
+                    } else {
+                        0
+                    };
+                    Ok((published, moved))
+                })
+            };
+            let (published, moved) = match &membership {
+                Some(membership) => membership.in_turn(run)?,
+                None => run()?,
+            };
+            if moved > 0 {
+                let generation = warm_store.with_snapshot(|world| world.spec().generation());
+                info!(
+                    generation,
+                    moved,
+                    "found workers' rows state their cache-event signal again under the spec in force"
+                );
+            }
+            Ok(published)
         });
         let states = states_on(holder, fence.clone());
         let entered = watch::Sender::new(0);
@@ -224,6 +264,7 @@ impl Generations {
             deferred: Mutex::new(None),
             handing: Mutex::new(()),
             file_sourced: AtomicBool::new(false),
+            file_restless: AtomicBool::new(false),
             fence,
             takes: watch::Sender::new(0),
             handed: Mutex::new(Handed::Stood),
@@ -280,7 +321,11 @@ impl Generations {
             |checked| {
                 if news {
                     match checked {
-                        Ok(passed) => self.sourced(passed.digest, passed.line),
+                        // It rested and passed, also where the lead is lost before it runs.
+                        Ok(passed) => {
+                            self.sourced(passed.digest, passed.line);
+                            self.restless(false);
+                        }
                         Err(_) => {
                             *self.handed.lock() = Handed::Undigested;
                             *self.file.lock() = file_of(checked);
@@ -444,7 +489,10 @@ impl Generations {
         let checked = document.map(|document| {
             self.look(self.standing(), document, format, Line::Claim)
                 .inspect_err(|rejected| {
-                    debug!(%rejected, "policy spec file does not run on a standby: its take tells it");
+                    // A file refused for its line alone differs, and is told as that.
+                    if file_of(Err(rejected)).is_none() {
+                        warn!(%rejected, "policy spec file does not run on a standby: a takeover will refuse it");
+                    }
                 })
         });
         let file = checked
@@ -496,6 +544,14 @@ impl Generations {
             differs = self.differing_file(number, standing, base, led).is_some();
         });
         differs
+    }
+
+    /// Whether the last reading of the spec file failed or did not pass, or no look finds the file at
+    /// rest: it passed at the start, and only such a reading leaves none behind. A file refused for
+    /// its `generation` line differs.
+    pub(crate) fn file_faulted(&self) -> bool {
+        self.file_restless.load(Ordering::Relaxed)
+            || (self.file_sourced.load(Ordering::Relaxed) && self.file.lock().is_none())
     }
 
     fn differing_file(
@@ -564,7 +620,7 @@ impl Generations {
             .lag
             .read(Instant::now())
             .is_some_and(|(_, lapse)| lapse.synced());
-        if self.lead().is_some() || !synced {
+        if self.lead().is_some() || !synced || self.file_restless.load(Ordering::Relaxed) {
             return;
         }
         let differing = self
@@ -787,6 +843,13 @@ impl Door for Generations {
 
     fn shown(&self, document: Option<&[u8]>, format: Format) {
         Self::shown(self, document, format);
+    }
+
+    fn restless(&self, moves: bool) {
+        // The comparison that a moving file put off.
+        if self.file_restless.swap(moves, Ordering::Relaxed) && !moves {
+            self.compare_now();
+        }
     }
 
     fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected> {

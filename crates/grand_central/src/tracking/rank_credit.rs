@@ -107,7 +107,6 @@ impl SendSize {
         }
     }
 
-    #[cfg(feature = "in-process")]
     pub(crate) const fn read(self) -> u32 {
         self.0 & Self::MOST
     }
@@ -342,7 +341,6 @@ impl RankCredit {
         self.record_with(at_micros, size, |_| {});
     }
 
-    #[cfg(feature = "controller")]
     #[inline(always)]
     pub(crate) fn record_ahead(
         &self,
@@ -593,6 +591,67 @@ impl RankCredit {
         self.counts_behind(&held)
     }
 
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn counts_reconciling_single(
+        &self,
+        rel: u64,
+        hi: u64,
+        cap: u64,
+    ) -> (DispatchCounts, u64) {
+        if self.reaches(rel) {
+            self.release_through(rel);
+        }
+        let held = self.held_word();
+        if held.0 == 0 {
+            return (DispatchCounts::default(), 0);
+        }
+        let mut held_lanes = self.lock_lanes();
+        if self.release_from.load(Ordering::Acquire) <= rel {
+            self.released_through().fetch_max(rel, Ordering::SeqCst);
+            self.release_held(&mut held_lanes, rel);
+        }
+        let counts = self.counts_behind(&self.held_word());
+        if counts.tokens == 0 {
+            return (counts, 0);
+        }
+        let (mut eligible, mut all_folds_eligible) = (0u64, true);
+        if !self.folds_idle() {
+            let folds = self.folds.lock();
+            for fold in [folds.first, folds.second] {
+                if fold.stands() {
+                    if fold.newest_micros <= hi {
+                        eligible =
+                            eligible.saturating_add(fold.tokens.saturating_add(fold.estimates));
+                    } else {
+                        all_folds_eligible = false;
+                    }
+                }
+            }
+        }
+        let all_lanes_eligible = held_lanes
+            .iter()
+            .all(|lane| lane.newest().is_none_or(|at| at <= hi));
+        if all_folds_eligible && all_lanes_eligible {
+            return (counts, counts.tokens.min(cap));
+        }
+        if eligible < cap {
+            'lanes: for lane in &held_lanes {
+                for &(at_micros, size) in &lane.0 {
+                    if at_micros > hi {
+                        break;
+                    }
+                    eligible = eligible.saturating_add(u64::from(size.read()));
+                    if eligible >= cap {
+                        break 'lanes;
+                    }
+                }
+            }
+        }
+        (counts, eligible.min(cap).min(counts.tokens))
+    }
+
     #[inline(always)]
     pub(crate) fn sent_through(&self, through_micros: u64) -> SentCredit {
         if self.reaches(through_micros) {
@@ -729,7 +788,7 @@ impl RankCredit {
     /// before taking any lane lock and re-checking under all lane locks. A reload changing
     /// `delay_micros` refreshes the cutoff for the same publication (shrinking it resets count).
     /// An older generation keeps `told_delay` and `told_gen`, advancing only newer publications.
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     pub(crate) fn count_behind(
         &self,
         publication: u64,

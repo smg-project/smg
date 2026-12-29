@@ -73,6 +73,7 @@ Over any other it refuses the field as not in this build.
 | Call | What the host owes | The field it opens |
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, or asks its controller with `InProcess::place_asked_overriding`, and hands that call the name. | `override: allowed` on a binding. |
+| `naming_peers` | It asks `InProcess::peer_source` as it sends a request to its worker, and sends the peer's name with it. It keeps an index of its workers' cache events. | `peer_reads` in an `index` entry. |
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, a canary by `tenants`, and a named tenant's `priority` or `max_priority`. |
 | `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` follows the count. Before the first count, load limits allow one request and rate limits stay shut. Without `stating_hosts` the host takes the whole. |
@@ -87,11 +88,11 @@ Over any other it refuses the field as not in this build.
 | `asking_controller` | It forwards decisions to a standalone controller over the wire. | No field. A load-limited spec keeps its priority table for frames sent before a push. |
 
 Each call takes the catalog by value, and a catalog can say more than one, as in `StageRegistry::builtin().stating_tenants().lending_rings()`.
-`naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks`, `counting_worker_load`, `asking_controller` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
+`naming_profiles`, `naming_peers`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks`, `counting_worker_load`, `asking_controller` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
-When deciding in its own process, it says `counting_worker_load`; under a controller address it clears that and says `asking_controller`.
+When deciding in its own process, it says `counting_worker_load` and `naming_peers`; under a controller address it says `asking_controller` instead.
 
 The standalone service declares `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests` and `answering_refusal_blocks` over every catalog.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
@@ -145,8 +146,13 @@ This holds there in this build:
   It knows so at a later decision of the request's first call.
   So it is at the first decision of a ticket's turn, under the spec that issued its ticket.
 
+- Behind a pushed spec, it knows so for each limit that charged the ticket and that the push carried over.
+
 - A retry is given no tokens back, and pays what it used beyond the size it states.
-  So do a ticket's turn behind a pushed spec and an ask that states `PlaceRequest::asked_again`.
+  So does an ask that states `PlaceRequest::asked_again`.
+
+- So does a ticket's turn behind a pushed spec where an ask of it was charged with a cached part.
+  So does the turn of a request that was put out and queued again.
 
 - A request that no limit of tokens charges is placed and leased as under a spec that states none.
   Its binding names no admission, or one whose limits count no token.
@@ -209,9 +215,9 @@ It decides a later decode off a file of leases, which keeps whether the canary t
 The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions).
 It has those of [a pair's canary](policy-spec.md#a-canary-profile) and of [an issued id](policy-spec.md#a-session-id-the-engine-issues) too.
 
-A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a shadow.
+A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a compare profile.
 Any other profile keys by its own blocks, and its depths are held to them.
-A shadow is held by its name alone, at its live profile's own depth too.
+A compare profile is held by its name alone, at its live profile's own depth too.
 
 ### What a host says a spec cannot hold
 

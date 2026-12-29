@@ -1567,3 +1567,212 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
         "the refusal of a PUT with another address names neither: {put}"
     );
 }
+
+fn register_ranks(registry: &WorkerRegistry, url: &str, ranks: usize) {
+    for rank in 0..ranks {
+        let worker = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("served"))
+            .dp_config(rank, ranks)
+            .build();
+        registry
+            .register(Arc::new(worker))
+            .expect("a rank registers");
+    }
+}
+
+#[tokio::test]
+async fn a_late_patch_over_a_queued_post_still_blocks_a_duplicate_and_get_shows_pending() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    use crate::workflow::WorkflowEngines;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let router_config = RouterConfig::default();
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    assert!(context
+        .workflow_engines
+        .set(WorkflowEngines::new(&router_config))
+        .is_ok());
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 2,
+            max_concurrent_jobs: 0,
+        },
+        Arc::downgrade(&context),
+    );
+    assert!(context.worker_job_queue.set(Arc::clone(&queue)).is_ok());
+
+    // Occupy the dispatcher's semaphore wait so rx stops draining and reserve_slot fills capacity.
+    queue
+        .submit(registration("http://dispatcher-blocker:8000"))
+        .await
+        .expect("blocker submits");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while queue.get_load_info().0 > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dispatcher did not pull blocker from channel"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let held = Arc::new(std::sync::OnceLock::new());
+    assert!(held.set(Arc::clone(&queue)).is_ok());
+    let service = WorkerService::new(Arc::clone(&registry), held, router_config);
+
+    let url = "grpc://user:secret@10.0.0.52:8000";
+    register_worker(&registry, url, Some("m"));
+    let old_id = registry.get_id_by_url(url).expect("live worker id");
+
+    let slot1 = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("slot 1 reserved");
+    let slot2 = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("slot 2 reserved");
+
+    let patch_body: WorkerUpdateRequest =
+        serde_json::from_value(json!({"priority": 2})).expect("valid patch");
+    let mut patch = Box::pin(service.update_worker(old_id.as_str(), patch_body));
+    assert!(
+        poll_fn(|cx| Poll::Ready(patch.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "PATCH parks while queue is full"
+    );
+
+    assert!(registry.remove(&old_id).is_some());
+
+    let mut first_post = Box::pin(service.create_worker(worker_spec(url)));
+    assert!(
+        poll_fn(|cx| Poll::Ready(first_post.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "first POST parks while queue is full"
+    );
+    let first_id = registry
+        .get_id_by_url_or_reservation(url)
+        .expect("first POST reserved an id");
+
+    drop(slot1);
+    patch.await.expect("late PATCH admits once slot 1 opens");
+    drop(slot2);
+    let created = first_post
+        .await
+        .expect("first POST succeeds once slot 2 opens");
+    assert_eq!(created.worker_id, first_id);
+
+    // The second round finds two ranks of the registration in the registry already.
+    for ranks in [0, 2] {
+        register_ranks(&registry, url, ranks);
+        // Polled once: the queue is full, so a POST that is let in would wait here for good.
+        let mut second_post = Box::pin(service.create_worker(worker_spec(url)));
+        let answer = poll_fn(|cx| Poll::Ready(second_post.as_mut().poll(cx))).await;
+        let Poll::Ready(Err(refusal)) = answer else {
+            panic!("with {ranks} ranks, a second POST is let in over the queued one");
+        };
+        assert!(
+            matches!(
+                &refusal,
+                WorkerServiceError::CreateInProgress {
+                    worker_id: Some(id),
+                    ..
+                } if *id == first_id
+            ),
+            "with {ranks} ranks, a second POST meets the queued one: {refusal:?}"
+        );
+        let said = refusal.to_string();
+        assert!(
+            said.contains("grpc://***@10.0.0.52:8000") && !said.contains("secret"),
+            "the refusal masks the address: {said}"
+        );
+    }
+
+    // GET shows the registration that the 409 points to, whatever stands at the URL.
+    let patch_entry = queue.get_status(url).expect("the PATCH's entry");
+    assert_eq!(patch_entry.job_type, "UpdateWorker");
+    let failed = |job_type| JobStatus::failed(job_type, url, "the worker left".to_string());
+    for (entry, status) in [
+        ("the PATCH's entry", Some(patch_entry)),
+        ("a failed PATCH", Some(failed("UpdateWorker"))),
+        ("a failed late PUT", Some(failed(Job::REGISTRATION_TYPE))),
+        ("no entry", None),
+    ] {
+        let statuses = QueueTest::state(&queue).status_map;
+        statuses.remove(url);
+        if let Some(status) = status {
+            statuses.insert(url.to_string(), status);
+        }
+        let shown = service
+            .get_worker(first_id.as_str())
+            .unwrap_or_else(|err| panic!("GET under {entry}: {err:?}"))
+            .0
+            .job_status
+            .expect("a pending worker carries its job's status");
+        assert_eq!(
+            (shown.job_type.as_str(), shown.status.as_str()),
+            (Job::REGISTRATION_TYPE, "pending"),
+            "GET under {entry}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_delete_after_a_late_patch_sets_no_mark_and_keeps_its_removal_behind_the_registration() {
+    use crate::workflow::WorkflowEngines;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let router_config = RouterConfig::default();
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    assert!(context
+        .workflow_engines
+        .set(WorkflowEngines::new(&router_config))
+        .is_ok());
+    // A queue that accepts jobs and never runs one: no slot to run one in.
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            max_concurrent_jobs: 0,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&context),
+    );
+    let held = Arc::new(std::sync::OnceLock::new());
+    assert!(held.set(Arc::clone(&queue)).is_ok());
+    let service = WorkerService::new(Arc::clone(&registry), held, router_config);
+
+    // A registration that has no worker yet, and a data-parallel one whose ranks stand already.
+    for (url, ranks) in [("http://10.0.0.8:8000", 0), ("http://10.0.0.9:8000", 2)] {
+        let id = registry.reserve_id_for_url(url);
+        queue.submit(registration(url)).await.expect("it is queued");
+        register_ranks(&registry, url, ranks);
+        // A late PATCH took the URL's entry and has ended.
+        let state = QueueTest::state(&queue);
+        state.status_map.remove(url);
+
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("the DELETE is admitted");
+        assert!(
+            !state.cancelled_before_start.contains(&id),
+            "{url}: a mark here outlives a dropped POST, and hides the ranks' removal"
+        );
+        let kept = state.kept.get(url).expect("the removal is kept");
+        let Some(Job::RemoveWorker {
+            expected_revisions: Some(pins),
+            ..
+        }) = kept.removals.front()
+        else {
+            panic!("{url}: the kept job is no pinned removal");
+        };
+        assert_eq!(
+            pins.len(),
+            ranks + 1,
+            "{url}: the id and its ranks: {pins:?}"
+        );
+    }
+}

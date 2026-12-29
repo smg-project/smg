@@ -41,9 +41,20 @@ pub(crate) fn on_next_insert_unlock_pause(hook: impl FnOnce() + 'static) {
     AFTER_INSERT_UNLOCK.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "controller", feature = "in-process"))]
 pub(super) fn on_next_lock_lanes_pause(hook: impl FnOnce() + 'static) {
     BEFORE_LOCK_LANES.with(|slot| slot.set(Some(Box::new(hook))));
+}
+
+#[cfg(feature = "in-process")]
+impl RankCredit {
+    pub(crate) fn told_behind(&self) -> (u64, u64, u64) {
+        (
+            self.done.load(Ordering::Acquire) >> DONE_BITS,
+            self.told().since.load(Ordering::Acquire),
+            self.told_delay().load(Ordering::Acquire),
+        )
+    }
 }
 
 /// Pins this thread's lane, so a test owns one lane per thread. A lane
@@ -1343,4 +1354,112 @@ fn dispatches_past_the_folds_most_from_many_threads_leave_the_lanes_their_share(
         let counted = FOLDED + RANK_CREDIT_KEPT;
         assert_eq!(row.words_for_test(), (counted, counted, 0, 0));
     }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_release() {
+    let empty = RankCredit::default();
+    assert_eq!(
+        empty.counts_reconciling_single(80, 100, 4_000),
+        (DispatchCounts::default(), 0)
+    );
+
+    let o1 = RankCredit::default();
+    o1.record(90, SendSize::stated(2_000));
+    o1.record(95, SendSize::estimated(2_000));
+    assert_eq!(
+        o1.counts_reconciling_single(80, 100, 5_000),
+        (
+            DispatchCounts {
+                requests: 2,
+                tokens: 4_000
+            },
+            4_000
+        )
+    );
+    assert_eq!(
+        o1.counts_reconciling_single(80, 100, 3_000),
+        (
+            DispatchCounts {
+                requests: 2,
+                tokens: 4_000
+            },
+            3_000
+        )
+    );
+
+    // Post-cutoff send forces O(n) prefix sum and is never absorbed.
+    o1.record(105, SendSize::stated(1_500));
+    assert_eq!(
+        o1.counts_reconciling_single(80, 100, 5_000),
+        (
+            DispatchCounts {
+                requests: 3,
+                tokens: 5_500
+            },
+            4_000
+        )
+    );
+
+    // Folded token mass past RANK_CREDIT_KEPT reconciles without a 256-entry clip.
+    let folded = RankCredit::default();
+    for _ in 0..9_000 {
+        folded.record(95, SendSize::stated(1));
+    }
+    assert_eq!(
+        folded.counts_reconciling_single(80, 100, 9_000),
+        (
+            DispatchCounts {
+                requests: 9_000,
+                tokens: 9_000
+            },
+            9_000
+        )
+    );
+    folded.record(105, SendSize::stated(500));
+    assert_eq!(
+        folded.counts_reconciling_single(80, 100, 9_000),
+        (
+            DispatchCounts {
+                requests: 9_001,
+                tokens: 9_500
+            },
+            9_000
+        )
+    );
+
+    // A fold whose newest send lies past hi contributes zero eligible tokens.
+    let post_fold = RankCredit::default();
+    for _ in 0..9_000 {
+        post_fold.record(105, SendSize::stated(1));
+    }
+    assert_eq!(
+        post_fold.counts_reconciling_single(80, 100, 9_000),
+        (
+            DispatchCounts {
+                requests: 9_000,
+                tokens: 9_000
+            },
+            0
+        )
+    );
+
+    // A send dated at or before rel that lands before lock_lanes is released under the locks.
+    let raced = Arc::new(RankCredit::default());
+    raced.record(95, SendSize::stated(4_000));
+    let raced_hook = Arc::clone(&raced);
+    on_next_lock_lanes_pause(move || {
+        raced_hook.record(70, SendSize::stated(1_000));
+    });
+    assert_eq!(
+        raced.counts_reconciling_single(80, 100, 4_000),
+        (
+            DispatchCounts {
+                requests: 1,
+                tokens: 4_000
+            },
+            4_000
+        )
+    );
 }

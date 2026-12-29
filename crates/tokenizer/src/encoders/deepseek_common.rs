@@ -25,7 +25,10 @@ use super::{
     marks::{self, control, PromptSink},
     truthy,
 };
-use crate::json_dumps;
+use crate::{
+    chat_template::{NativeToolsFormat, PreparedTools},
+    json_dumps,
+};
 
 // ---------------------------------------------------------------------------
 // The family's special tokens, shared by the V3.2, V4 and V4.1 renderers (each
@@ -837,6 +840,22 @@ pub(crate) fn render_request_tools_schemas(tools: &[Value]) -> String {
     }
 }
 
+/// Resolves mark-free request tool schema lines from `prepared_tools`'s shared
+/// [`NativeToolsFormat::DeepseekSchemas`] slot (shared by DeepSeek V3.2 and
+/// V4.1: any schema divergence between them requires a separate format variant).
+#[inline]
+pub(super) fn resolve_request_tools_schemas<'a>(
+    request_tools: &[Value],
+    prepared_tools: Option<&'a PreparedTools>,
+) -> Cow<'a, str> {
+    match prepared_tools {
+        Some(prepared) => prepared
+            .native_tools_text(request_tools, NativeToolsFormat::DeepseekSchemas)
+            .unwrap_or_else(|_| Cow::Owned(render_request_tools_schemas(request_tools))),
+        None => Cow::Owned(render_request_tools_schemas(request_tools)),
+    }
+}
+
 /// Python's `if msg.get("tools"):` — absent, null and `[]` are all falsy.
 #[inline]
 pub(crate) fn has_tools(msg: &Value) -> bool {
@@ -845,17 +864,19 @@ pub(crate) fn has_tools(msg: &Value) -> bool {
         .is_some_and(|tools| !tools.is_empty())
 }
 
-/// The V4 family's `TOOLS_TEMPLATE`, one text for both dialects: `block` is
-/// the tool-calls block name (`tool_calls` for V4, ` calls` for V4.1) and
-/// `tags` the invoke and parameter tags, around the `tool_schemas` lines.
-pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tool_schemas: &str) -> String {
+/// Fixed trailer emitted after the schema lines in the V4 family's tools template.
+pub(super) const V4_TOOLS_TAIL: &str =
+    "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+
+/// Renders the V4 family's `TOOLS_TEMPLATE` header ending right before `{tool_schemas}`.
+pub(super) fn render_v4_tools_head(block: &str, tags: &DsmlTags) -> String {
     let dsml = DSML;
     let invoke = tags.invoke;
     let parameter = tags.parameter;
     let tstart = THINKING_START;
     let tend = THINKING_END;
     format!(
-"## Tools
+        "## Tools
 
 You have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<{dsml}{block}>\" block like the following:
 
@@ -877,11 +898,18 @@ Otherwise, output directly after {tend} with tool calls or final response.
 
 ### Available Tool Schemas
 
-{tool_schemas}
-
-You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
 "
     )
+}
+
+/// The V4 family's `TOOLS_TEMPLATE`, one text for both dialects: `block` is
+/// the tool-calls block name (`tool_calls` for V4, ` calls` for V4.1) and
+/// `tags` the invoke and parameter tags, around the `tool_schemas` lines.
+pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tool_schemas: &str) -> String {
+    let mut out = render_v4_tools_head(block, tags);
+    out.push_str(tool_schemas);
+    out.push_str(V4_TOOLS_TAIL);
+    out
 }
 
 /// The response-format block shared by all DeepSeek dialects.

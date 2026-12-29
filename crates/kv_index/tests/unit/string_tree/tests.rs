@@ -79,6 +79,401 @@ fn test_match_and_insert_with_populates_matched_tenants() {
 }
 
 #[test]
+fn test_matched_tenants_across_cardinalities() {
+    let tree = Tree::new();
+    let mut expected: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for count in 1..=(MATCHED_TENANTS_CAP + 4) {
+        let name = format!("card-str-{count}");
+        tree.insert_text("shared prefix node", &name);
+        expected.insert(name);
+        let res = tree.match_prefix_with_counts("shared prefix node");
+        let got: std::collections::HashSet<String> = res
+            .matched_tenants
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(got.len(), res.matched_tenants.len());
+        assert_eq!(got.len(), count.min(MATCHED_TENANTS_CAP));
+        assert!(got.is_subset(&expected));
+    }
+    let mut printed = String::new();
+    Tree::append_subtree(&tree.root, true, &mut printed);
+    assert!(printed.contains("shared prefix node") && printed.contains("card-str-1"));
+}
+
+#[test]
+fn test_from_snapshot_preserves_epochs_and_local_writes_overwrite_them() {
+    let empty_tenants = TreeSnapshot {
+        nodes: vec![SnapshotNode {
+            edge: String::new(),
+            tenants: Vec::new(),
+            child_count: 0,
+        }],
+    };
+    assert_eq!(Tree::from_snapshot(&empty_tenants).total_char_size(), 0);
+
+    let snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t1".into(), 1)],
+                child_count: 2,
+            },
+            SnapshotNode {
+                edge: "alpha".into(),
+                tenants: vec![("t1".into(), u64::MAX)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "bravo".into(),
+                tenants: vec![("t1".into(), u64::MAX - 1)],
+                child_count: 0,
+            },
+        ],
+    };
+    let tree = Tree::from_snapshot(&snap);
+    assert_eq!(tree.snapshot(), snap);
+    let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+    let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
+    assert_eq!(alpha.tenant_last_access_time.get("t1"), Some(u64::MAX));
+    assert_eq!(bravo.tenant_last_access_time.get("t1"), Some(u64::MAX - 1));
+
+    assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "alpha");
+    let ts_a = alpha.tenant_last_access_time.get("t1").expect("alpha ts");
+    assert!(ts_a < u64::MAX - 1);
+    assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+    let ts_b = bravo.tenant_last_access_time.get("t1").expect("bravo ts");
+    assert!(ts_b > ts_a && ts_b < u64::MAX - 1);
+    tree.evict_tenant_by_size(5 + NODE_WEIGHT);
+    assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+
+    let live = Tree::new();
+    live.insert_text("live-hit", "t1");
+    let live_node = Arc::clone(live.root.children.get(&'l').expect("l").value());
+    let high = u64::MAX - 10;
+    live_node
+        .tenant_last_access_time
+        .insert(intern_tenant("t1"), high);
+    live.insert_text("live-hit", "t1");
+    let after_insert = live_node.tenant_last_access_time.get("t1").expect("insert");
+    assert!(after_insert < high);
+
+    live_node
+        .tenant_last_access_time
+        .insert(intern_tenant("t1"), high);
+    let _ = live.match_and_insert("live-hit", "t1");
+    let after_fused = live_node.tenant_last_access_time.get("t1").expect("fused");
+    assert!(after_fused < high);
+
+    live_node
+        .tenant_last_access_time
+        .insert(intern_tenant("t1"), high);
+    let older_remote = Tree::new();
+    older_remote.insert_text("live-hit", "t1");
+    live.merge_tree(&older_remote);
+    assert_eq!(live_node.tenant_last_access_time.get("t1"), Some(high));
+
+    let newer_remote = Tree::new();
+    newer_remote.insert_text("live-hit", "t1");
+    let newer_node = Arc::clone(newer_remote.root.children.get(&'l').expect("l").value());
+    newer_node
+        .tenant_last_access_time
+        .insert(intern_tenant("t1"), high + 5);
+    live.merge_tree(&newer_remote);
+    assert_eq!(live_node.tenant_last_access_time.get("t1"), Some(high + 5));
+}
+
+#[test]
+fn test_merge_snapshot_compares_raw_oversized_and_ordinary_epochs() {
+    let local_snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t1".into(), 1)],
+                child_count: 2,
+            },
+            SnapshotNode {
+                edge: "alpha".into(),
+                tenants: vec![("t1".into(), 10)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "bravo".into(),
+                tenants: vec![("t1".into(), 11)],
+                child_count: 0,
+            },
+        ],
+    };
+    let local = Tree::from_snapshot(&local_snap);
+
+    let remote_snap = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t1".into(), u64::MAX)],
+                child_count: 1,
+            },
+            SnapshotNode {
+                edge: "alpha".into(),
+                tenants: vec![("t1".into(), 1)],
+                child_count: 0,
+            },
+        ],
+    };
+    local.merge_snapshot(&remote_snap);
+
+    let alpha = Arc::clone(local.root.children.get(&'a').expect("a").value());
+    let bravo = Arc::clone(local.root.children.get(&'b').expect("b").value());
+    assert_eq!(alpha.tenant_last_access_time.get("t1"), Some(10));
+    assert_eq!(bravo.tenant_last_access_time.get("t1"), Some(11));
+    assert_eq!(local.root.tenant_last_access_time.get("t1"), Some(u64::MAX));
+    local.evict_tenant_by_size(5 + NODE_WEIGHT);
+    assert_eq!(local.prefix_match_tenant("alpha", "t1"), "");
+    assert_eq!(local.prefix_match_tenant("bravo", "t1"), "bravo");
+
+    let oversized = Tree::from_snapshot(&TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t1".into(), 1)],
+                child_count: 2,
+            },
+            SnapshotNode {
+                edge: "a".into(),
+                tenants: vec![("t1".into(), u64::MAX)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "b".into(),
+                tenants: vec![("t1".into(), u64::MAX - 1)],
+                child_count: 0,
+            },
+        ],
+    });
+    oversized.merge_snapshot(&TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t1".into(), 1)],
+                child_count: 1,
+            },
+            SnapshotNode {
+                edge: "b".into(),
+                tenants: vec![("t1".into(), u64::MAX - 2)],
+                child_count: 0,
+            },
+        ],
+    });
+    let oa = Arc::clone(oversized.root.children.get(&'a').expect("a").value());
+    let ob = Arc::clone(oversized.root.children.get(&'b').expect("b").value());
+    assert_eq!(oa.tenant_last_access_time.get("t1"), Some(u64::MAX));
+    assert_eq!(ob.tenant_last_access_time.get("t1"), Some(u64::MAX - 1));
+    oversized.evict_tenant_by_size(1 + NODE_WEIGHT);
+    assert_eq!(oversized.prefix_match_tenant("a", "t1"), "a");
+    assert_eq!(oversized.prefix_match_tenant("b", "t1"), "");
+}
+
+#[test]
+fn test_prefix_match_tenant_never_stores_a_stale_epoch_over_a_newer_one() {
+    // A lookup on `alpha` stalls after its draw while lookups on `bravo`, then `alpha`, complete.
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    tree.insert_text("bravo", "t1");
+    let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+    let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
+    let mut stale = None;
+    alpha
+        .tenant_last_access_time
+        .restamp(&intern_tenant("t1"), || {
+            let epoch = get_epoch();
+            if stale.is_none() {
+                stale = Some(epoch);
+                assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+                assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "alpha");
+            }
+            epoch
+        });
+    let ts_a = alpha.tenant_last_access_time.get("t1").expect("alpha ts");
+    let ts_b = bravo.tenant_last_access_time.get("t1").expect("bravo ts");
+    assert!(stale.expect("drew") < ts_b && ts_b < ts_a);
+    tree.evict_tenant_by_size(5 + NODE_WEIGHT);
+    assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "alpha");
+
+    // Through `prefix_match_tenant` alone: once a lookup returns, the stamp is no older than the
+    // clock that lookup started from.
+    let hot = Tree::new();
+    hot.insert_text("alpha", "t1");
+    let node = Arc::clone(hot.root.children.get(&'a').expect("alpha").value());
+    let start = Barrier::new(4);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..20_000 {
+                    let before = EPOCH_COUNTER.load(Ordering::Relaxed);
+                    assert_eq!(hot.prefix_match_tenant("alpha", "t1"), "alpha");
+                    let now = node.tenant_last_access_time.get("t1").expect("alpha ts");
+                    assert!(
+                        now >= before,
+                        "stamp {now} predates a lookup begun at {before}"
+                    );
+                }
+            });
+        }
+    });
+}
+
+/// Matches `text` until a sampled lookup reaches its touch and runs `hook` there.
+fn match_until_sampled(tree: &Tree, text: &str, hook: TestHook) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _clear = Clear;
+    AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+    for _ in 0..10_000 {
+        let _ = tree.match_prefix_with_counts(text);
+        if AFTER_TOUCH_DRAW_HOOK.with(|cell| cell.borrow().is_none()) {
+            return;
+        }
+    }
+    panic!("sampled hook never fired");
+}
+
+type HeldTouch = fn(&Tree, &str, TestHook);
+
+/// Every path that draws an epoch before it stamps `alpha`, with `hook` run between the two.
+const HELD_TOUCHES: [(&str, HeldTouch); 3] = [
+    ("sampled match", |tree, _, hook| {
+        match_until_sampled(tree, "alpha", hook);
+    }),
+    ("insert", |tree, tenant, hook| {
+        AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+        tree.insert_text("alpha", tenant);
+    }),
+    ("match_and_insert", |tree, tenant, hook| {
+        tree.match_and_insert_with("alpha", |_| {
+            AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+            Some(tenant)
+        });
+    }),
+];
+
+#[test]
+fn a_touch_held_after_its_draw_keeps_the_newer_stamp_of_another_thread() {
+    let one_leaf = 5 + NODE_WEIGHT;
+    for (path, touch) in HELD_TOUCHES {
+        for (multi_owner, foreign) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{path}, multi_owner={multi_owner}, foreign={foreign}");
+            let tree = Arc::new(Tree::new());
+            tree.insert_text("alpha", "t1");
+            if multi_owner {
+                tree.insert_text("alpha", "peer");
+            }
+            let owner = tree.match_prefix_with_counts("alpha").tenant;
+            tree.insert_text("bravo", &owner);
+            let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+            let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
+
+            let newer = Arc::new(AtomicU64::new(0));
+            let (tree2, owner2) = (Arc::clone(&tree), Arc::clone(&owner));
+            let (alpha2, newer2) = (Arc::clone(&alpha), Arc::clone(&newer));
+            let hook = move || {
+                if foreign {
+                    let key = intern_tenant(&owner2);
+                    alpha2.tenant_last_access_time.insert(key.clone(), u64::MAX);
+                    bravo.tenant_last_access_time.insert(key, u64::MAX - 1);
+                }
+                let other = thread::spawn(move || {
+                    assert_eq!(tree2.prefix_match_tenant("bravo", &owner2), "bravo");
+                    assert_eq!(tree2.prefix_match_tenant("alpha", &owner2), "alpha");
+                    let stamp = alpha2.tenant_last_access_time.get(&*owner2);
+                    newer2.store(stamp.expect("alpha ts"), Ordering::Relaxed);
+                });
+                other.join().expect("other thread panicked");
+            };
+            touch(&tree, &owner, Box::new(hook));
+
+            let newer = newer.load(Ordering::Relaxed);
+            assert!(newer > 0, "{case}: hook never ran");
+            let after = alpha.tenant_last_access_time.get(&*owner);
+            assert_eq!(after, Some(newer), "{case}: the held touch moved alpha");
+            tree.evict_by_tenant(&owner, one_leaf);
+            assert_eq!(tree.prefix_match_tenant("alpha", &owner), "alpha", "{case}");
+            assert_eq!(tree.prefix_match_tenant("bravo", &owner), "", "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_touch_held_before_its_write_lock_keeps_the_order_of_another_thread() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    tree.insert_text("bravo", "t1");
+    let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+    let stamps = &alpha.tenant_last_access_time;
+    let key = intern_tenant("t1");
+    stamps.insert(key.clone(), u64::MAX);
+
+    let (saw_foreign, hit_bravo) = (AtomicBool::new(false), AtomicBool::new(false));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(wait_until(|| saw_foreign.load(Ordering::Acquire)));
+            assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "alpha");
+            assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+            hit_bravo.store(true, Ordering::Release);
+        });
+        let mut draws = 0;
+        stamps.restamp(&key, || {
+            draws += 1;
+            if draws == 2 {
+                // Still under the read lock: the other thread queues first for the write lock.
+                saw_foreign.store(true, Ordering::Release);
+                assert!(wait_until(|| stamps.is_write_locked()));
+            } else if draws == 3 {
+                assert!(wait_until(|| hit_bravo.load(Ordering::Acquire)));
+            }
+            get_epoch()
+        });
+        assert_eq!(draws, 3);
+    });
+    tree.evict_tenant_by_size(5 + NODE_WEIGHT);
+    assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+}
+
+#[test]
+fn every_touch_lowers_a_stamp_ahead_of_the_local_clock() {
+    let one_leaf = 5 + NODE_WEIGHT;
+    for (path, touch) in HELD_TOUCHES {
+        let tree = Tree::new();
+        tree.insert_text("alpha", "t1");
+        tree.insert_text("bravo", "t1");
+        let alpha = Arc::clone(tree.root.children.get(&'a').expect("alpha").value());
+        let bravo = Arc::clone(tree.root.children.get(&'b').expect("bravo").value());
+        // Set while the touch is held: `match_and_insert` may take a sampled touch before it.
+        let held = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&held);
+        let hook = move || {
+            let key = intern_tenant("t1");
+            alpha.tenant_last_access_time.insert(key.clone(), u64::MAX);
+            bravo.tenant_last_access_time.insert(key, u64::MAX - 1);
+            ran.store(true, Ordering::Relaxed);
+        };
+        touch(&tree, "t1", Box::new(hook));
+        assert!(held.load(Ordering::Relaxed), "{path}: hook never ran");
+        assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+        tree.evict_tenant_by_size(one_leaf);
+        assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "", "{path}");
+        assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo", "{path}");
+    }
+}
+
+#[test]
 fn test_tenant_char_count() {
     let tree = Tree::new();
 
@@ -4876,10 +5271,8 @@ fn merge_tree_drops_mid_clone_insert_when_purge_strips_ancestors_first() {
         };
 
         let (purge_tx, purge_rx) = mpsc::channel();
-        let hold_leaf = leaf
-            .tenant_last_access_time
-            .get("T")
-            .expect("leaf must hold T");
+        let hold_leaf = leaf.tenant_last_access_time.read_lock();
+        assert!(hold_leaf.get("T").is_some(), "leaf must hold T");
         let purge_handle = {
             let (remote, t) = (Arc::clone(&remote), Arc::clone(&t));
             thread::spawn(move || {
@@ -4898,14 +5291,19 @@ fn merge_tree_drops_mid_clone_insert_when_purge_strips_ancestors_first() {
             drop(hold_leaf);
             panic!("remove_tenant_all never stripped ancestors before pausing on leaf");
         }
-        assert!(leaf.tenant_last_access_time.contains_key("T"));
+        assert!(hold_leaf.get("T").is_some());
+        let hold_count = remote
+            .tenant_char_count
+            .get_mut("T")
+            .expect("T must have a char count row");
         drop(hold_z);
+        drop(hold_leaf);
 
         if !wait_until(|| remote.quiesce.quiesce_waiters.load(Ordering::Acquire) > 0) {
-            drop(hold_leaf);
+            drop(hold_count);
             panic!("clone never waited on active purge");
         }
-        drop(hold_leaf);
+        drop(hold_count);
 
         purge_rx
             .recv_timeout(Duration::from_secs(10))
@@ -5266,10 +5664,8 @@ fn merge_tree_drops_depth3_mid_clone_insert_when_purge_strips_root_and_ancestor(
             panic!("clone never parked on gate `4`");
         }
         let (purge_tx, purge_rx) = mpsc::channel();
-        let hold_leaf = leaf
-            .tenant_last_access_time
-            .get("T")
-            .expect("leaf must hold T");
+        let hold_leaf = leaf.tenant_last_access_time.read_lock();
+        assert!(hold_leaf.get("T").is_some(), "leaf must hold T");
         let purge_handle = {
             let (remote, t) = (Arc::clone(&remote), Arc::clone(&t));
             thread::spawn(move || {
@@ -5288,7 +5684,7 @@ fn merge_tree_drops_depth3_mid_clone_insert_when_purge_strips_root_and_ancestor(
             drop(hold_leaf);
             panic!("remove_tenant_all never stripped root and ancestors before pausing on leaf");
         }
-        assert!(leaf.tenant_last_access_time.contains_key("T"));
+        assert!(hold_leaf.get("T").is_some());
         drop(hold_4);
         if !wait_until(|| {
             !r_3.children.try_get_mut(&'4').is_locked()
@@ -5463,7 +5859,8 @@ fn merge_tree_waits_for_in_flight_remove_tenant_all_without_orphans() {
 
     let (purge_tx, purge_rx) = mpsc::channel();
     let (merge_tx, merge_rx) = mpsc::channel();
-    let hold_b = r_b.tenant_last_access_time.get("T").expect("b must hold T");
+    let hold_b = r_b.tenant_last_access_time.read_lock();
+    assert!(hold_b.get("T").is_some(), "b must hold T");
     let purge_handle = {
         let (remote, t) = (Arc::clone(&remote), Arc::clone(&t));
         thread::spawn(move || {
@@ -5480,7 +5877,7 @@ fn merge_tree_waits_for_in_flight_remove_tenant_all_without_orphans() {
         drop(hold_b);
         panic!("remove_tenant_all never stripped root and `a` before pausing on `b`");
     }
-    assert!(r_b.tenant_last_access_time.contains_key("T"));
+    assert!(hold_b.get("T").is_some());
 
     let merge_handle = {
         let (local, remote) = (Arc::clone(&local), Arc::clone(&remote));
@@ -5645,11 +6042,11 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
 
         let (resolved, slow) = remote.resolve_tenant_readonly(&r_b);
         assert_eq!(resolved.as_ref(), "T");
-        let ts_before = *r_b.tenant_last_access_time.get("T").unwrap();
+        let ts_before = r_b.tenant_last_access_time.get("T").unwrap();
         let mut updated = false;
         for _ in 0..1_024 {
             let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2);
-            if *r_b.tenant_last_access_time.get("T").unwrap() > ts_before {
+            if r_b.tenant_last_access_time.get("T").unwrap() > ts_before {
                 updated = true;
                 break;
             }
@@ -5688,9 +6085,9 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         let r_a = Arc::clone(remote.root.children.get(&'a').unwrap().value());
         let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
 
-        let ts_before = *r_b.tenant_last_access_time.get("T").unwrap();
+        let ts_before = r_b.tenant_last_access_time.get("T").unwrap();
         assert_eq!(remote.prefix_match_tenant("ab", "T"), "ab");
-        assert!(*r_b.tenant_last_access_time.get("T").unwrap() > ts_before);
+        assert!(r_b.tenant_last_access_time.get("T").unwrap() > ts_before);
 
         {
             let remote = Arc::clone(&remote);
@@ -5837,6 +6234,7 @@ type Hook<T = TestHook> = RefCell<Option<T>>;
 
 thread_local! {
     static BEFORE_LEAF_TOUCH_HOOK: Hook = const { Hook::new(None) };
+    static AFTER_TOUCH_DRAW_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_SPLIT_PARENT_LINK_HOOK: Hook<SplitNodeHook> = const { Hook::new(None) };
     static AFTER_SPLIT_ATTACH_HOOK: Hook = const { Hook::new(None) };
     static AFTER_MERGE_ATTACH_HOOK: Hook = const { Hook::new(None) };
@@ -5889,6 +6287,10 @@ pub(super) fn on_split_attach() {
 
 pub(super) fn on_leaf_touch() {
     fire_hook(true, &BEFORE_LEAF_TOUCH_HOOK);
+}
+
+pub(super) fn on_touch_drawn() {
+    fire_hook(true, &AFTER_TOUCH_DRAW_HOOK);
 }
 
 pub(super) fn on_evict_leaf() {

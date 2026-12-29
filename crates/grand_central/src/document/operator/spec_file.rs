@@ -22,7 +22,9 @@ use tokio::{
     task::JoinError,
     time::{sleep, sleep_until, Instant},
 };
-use tracing::{debug, error, info, warn};
+#[cfg(feature = "fs-watch")]
+use tracing::debug;
+use tracing::{error, info, warn};
 
 use super::{spec_store::NOT_A_FILE, ApplyOutcome, Format, SpecRejected, MAX_DOCUMENT_BYTES};
 use crate::{
@@ -58,6 +60,9 @@ pub(crate) trait Door: Send + Sync {
     /// A follower neither applies nor keeps the bytes; `None` reports a file that could not be
     /// read, including on a leader.
     fn shown(&self, document: Option<&[u8]>, format: Format);
+
+    /// Whether the file moved at each of the last looks, too many to call it settling.
+    fn restless(&self, _moves: bool) {}
 
     #[cfg(feature = "controller")]
     fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected>;
@@ -346,6 +351,7 @@ pub(crate) struct SpecFile {
     recorded: Recorded,
     pending: Option<Pending>,
     unsettled: u32,
+    restless_told: bool,
 }
 
 #[cfg(feature = "controller")]
@@ -381,6 +387,7 @@ impl Staged {
             },
             pending: None,
             unsettled: 0,
+            restless_told: false,
         })
     }
 }
@@ -417,6 +424,7 @@ impl SpecFile {
             recorded: Recorded::None,
             pending: None,
             unsettled: 0,
+            restless_told: false,
         }
     }
 
@@ -501,7 +509,7 @@ impl SpecFile {
         let state = FileState::of(now, digest);
         if !failed && self.recorded.state() == Some(&state) && !again {
             self.pending = None;
-            self.unsettled = 0;
+            self.rests();
             return Look::Same;
         }
         if self.pending.as_ref().is_none_or(|p| !p.matches(&state)) {
@@ -522,17 +530,18 @@ impl SpecFile {
             Some(Pending::File { unread, .. }),
         ) = (state.identity(), &document, &mut self.pending)
         {
-            self.unsettled = 0;
             // Keep the last state and the door's verdict only at the same identity.
             // Otherwise a return to the old file must count as a change.
             if self.recorded.state().and_then(FileState::identity) != Some(identity) {
                 self.recorded = Recorded::None;
                 self.door.shown(None, self.format);
             }
+            (self.unsettled, self.restless_told) = (0, false);
+            self.door.restless(false);
             let failed = SpecRejected::Unreadable(error.clone());
             let Some(leading) = lead else {
                 if unread.standby.as_ref() != Some(error) {
-                    debug!(%failed, "policy spec file not read on a standby: its take tells it");
+                    warn!(%failed, "policy spec file not read on a standby: a takeover will refuse it");
                     unread.standby = Some(error.clone());
                 }
                 return Look::Unread(failed);
@@ -546,12 +555,14 @@ impl SpecFile {
             return Look::Unread(self.door.reject(failed));
         }
         self.pending = None;
-        self.unsettled = 0;
+        // This run of moves is over, whatever the door says: the next one warns again.
+        (self.unsettled, self.restless_told) = (0, false);
         let Some(leading) = lead else {
             if let Err(unread) = &document {
-                debug!(%unread, "policy spec file not read on a standby: its take tells it");
+                warn!(%unread, "policy spec file not read on a standby: a takeover will refuse it");
             }
             self.door.shown(document.as_deref().ok(), self.format);
+            self.rests();
             self.recorded = Recorded::Shown(state);
             return Look::Shown;
         };
@@ -565,6 +576,7 @@ impl SpecFile {
         if let Ok(ApplyOutcome::Waits(standing)) = outcome {
             return Look::Waits(standing);
         }
+        self.rests();
         self.recorded = Recorded::Read {
             state,
             took: takes,
@@ -581,8 +593,23 @@ impl SpecFile {
         matches!(self.poll_looking(look), Look::Same | Look::Read(_))
     }
 
-    /// Followers stop incrementing one short of [`RESTLESS_LOOKS`] so only a leader can report it.
+    /// Call where the door has its word on what the look found, or had it before.
+    fn rests(&mut self) {
+        (self.unsettled, self.restless_told) = (0, false);
+        self.door.restless(false);
+    }
+
+    /// Followers stop incrementing one short of [`RESTLESS_LOOKS`] so only a leader can reject the
+    /// file. From there on it is a fault under either role; what was last read of it stands.
     fn settling(&mut self, leads: bool) -> Look {
+        if self.unsettled >= RESTLESS_LOOKS - 2 {
+            self.door.restless(true);
+            if !leads && !std::mem::replace(&mut self.restless_told, true) {
+                warn!(
+                    "policy spec file moves at each look of a standby: a takeover will refuse it"
+                );
+            }
+        }
         if !leads {
             if self.unsettled < RESTLESS_LOOKS - 1 {
                 self.unsettled += 1;

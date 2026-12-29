@@ -145,7 +145,7 @@ impl fmt::Display for InTheWay {
             Self::Scorer(name) => write!(f, "the scorer `{name}`"),
             Self::Picker(name) => write!(f, "the picker `{name}`"),
             Self::Sessions => f.write_str("the binding's sessions rule"),
-            Self::Shadow => f.write_str("the binding's shadow"),
+            Self::Shadow => f.write_str("the binding's compare profile"),
             Self::RequestMatch => f.write_str("the binding's match on a fact of the request"),
             Self::Canary => f.write_str("the binding's canary"),
             Self::Labels => f.write_str("the binding's match on labels"),

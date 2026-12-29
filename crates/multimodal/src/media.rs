@@ -525,6 +525,34 @@ impl MediaConnector {
         self.reserve_bytes.as_deref().filter(|_| media != "audio")
     }
 
+    /// Fetch a remote image or video within the caller's remaining byte budget.
+    /// Enforce the smaller limit while streaming, before buffering the response.
+    pub async fn fetch_url_bytes(
+        &self,
+        source: &str,
+        modality: crate::Modality,
+        remaining: usize,
+    ) -> Result<Bytes, MediaConnectorError> {
+        let url =
+            Url::parse(source).map_err(|err| MediaConnectorError::InvalidUrl(err.to_string()))?;
+        if has_url_credentials(&url) {
+            return Err(MediaConnectorError::InvalidUrl(
+                "unexpected URL credentials".into(),
+            ));
+        }
+        let (timeout, limit, media) = match modality {
+            crate::Modality::Image => (self.fetch_timeout, image_max_input_bytes(), "image"),
+            crate::Modality::Video => (self.video_fetch_timeout, video_max_input_bytes(), "video"),
+            _ => {
+                return Err(MediaConnectorError::InvalidUrl(
+                    "expected image or video".into(),
+                ))
+            }
+        };
+        self.fetch_http_bytes_inner(&url, timeout, limit.min(remaining), media, true)
+            .await
+    }
+
     /// Fetch encoded image bytes without parsing the image header or pixels.
     pub async fn fetch_image_bytes(
         &self,
@@ -878,6 +906,18 @@ impl MediaConnector {
         limit: usize,
         media: &'static str,
     ) -> Result<Bytes, MediaConnectorError> {
+        self.fetch_http_bytes_inner(url, budget, limit, media, false)
+            .await
+    }
+
+    async fn fetch_http_bytes_inner(
+        &self,
+        url: &Url,
+        budget: Duration,
+        limit: usize,
+        media: &'static str,
+        reject_credentials: bool,
+    ) -> Result<Bytes, MediaConnectorError> {
         if !fetched_scheme(url.scheme()) {
             return Err(MediaConnectorError::UnsupportedScheme(
                 url.scheme().to_string(),
@@ -889,7 +929,14 @@ impl MediaConnector {
         let mut attempt = 0u32;
         loop {
             match self
-                .fetch_http_bytes_once(url, budget, limit, media, &mut reserved_peak)
+                .fetch_http_bytes_once(
+                    url,
+                    budget,
+                    limit,
+                    media,
+                    reject_credentials,
+                    &mut reserved_peak,
+                )
                 .await
             {
                 Ok(bytes) => return Ok(bytes),
@@ -920,11 +967,12 @@ impl MediaConnector {
         budget: Duration,
         limit: usize,
         media: &'static str,
+        reject_credentials: bool,
         reserved_peak: &mut usize,
     ) -> Result<Bytes, MediaConnectorError> {
         let started = Instant::now();
         let timed_out = || MediaConnectorError::Timeout {
-            url: url.to_string(),
+            url: redact_url_credentials(url),
             budget,
         };
         let remaining = || -> Result<Option<Duration>, MediaConnectorError> {
@@ -940,6 +988,18 @@ impl MediaConnector {
         let mut current = url.clone();
         let mut redirects = 0;
         loop {
+            if reject_credentials && has_url_credentials(&current) {
+                let reason = MediaConnectorError::InvalidUrl("unexpected URL credentials".into());
+                return Err(if redirects == 0 {
+                    reason
+                } else {
+                    MediaConnectorError::DisallowedRedirect {
+                        url: redact_url_credentials(url),
+                        target: redact_url_credentials(&current),
+                        reason: reason.to_string(),
+                    }
+                });
+            }
             let _hop = within_budget(remaining()?, self.resolver.admit(&self.policy, &current))
                 .await
                 .ok_or_else(timed_out)?
@@ -948,8 +1008,8 @@ impl MediaConnector {
                         reason
                     } else {
                         MediaConnectorError::DisallowedRedirect {
-                            url: url.to_string(),
-                            target: current.to_string(),
+                            url: redact_url_credentials(url),
+                            target: redact_url_credentials(&current),
                             reason: reason.to_string(),
                         }
                     }
@@ -971,12 +1031,12 @@ impl MediaConnector {
                 redirects += 1;
                 if redirects > MAX_REDIRECTS {
                     return Err(MediaConnectorError::TooManyRedirects {
-                        url: url.to_string(),
+                        url: redact_url_credentials(url),
                         limit: MAX_REDIRECTS,
                     });
                 }
                 current = target.map_err(|reason| MediaConnectorError::DisallowedRedirect {
-                    url: url.to_string(),
+                    url: redact_url_credentials(url),
                     target: reason.target,
                     reason: reason.reason,
                 })?;
@@ -1164,20 +1224,20 @@ fn redirect_target(response: &reqwest::Response) -> Option<Result<Url, RefusedRe
     let location = response.headers().get(LOCATION)?;
     let Ok(location) = location.to_str() else {
         return Some(Err(RefusedRedirect {
-            target: String::from_utf8_lossy(location.as_bytes()).into_owned(),
+            target: "<invalid redirect location>".to_string(),
             reason: "the redirect location is not text".to_string(),
         }));
     };
     let Ok(target) = response.url().join(location) else {
         return Some(Err(RefusedRedirect {
-            target: location.to_string(),
+            target: "<invalid redirect location>".to_string(),
             reason: "the redirect location is not a URL".to_string(),
         }));
     };
     if !fetched_scheme(target.scheme()) {
         return Some(Err(RefusedRedirect {
             reason: MediaConnectorError::UnsupportedScheme(target.scheme().to_string()).to_string(),
-            target: target.to_string(),
+            target: redact_url_credentials(&target),
         }));
     }
     Some(Ok(target))
@@ -1298,6 +1358,17 @@ fn is_retryable_fetch_status(status: StatusCode) -> bool {
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
     )
+}
+
+fn has_url_credentials(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+fn redact_url_credentials(url: &Url) -> String {
+    let mut sanitized = url.clone();
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    sanitized.into()
 }
 
 fn redact_url_for_log(url: &Url) -> String {
@@ -5875,7 +5946,7 @@ fn gif_by_palette_indices(
         if channels == 4 {
             spread_indices_in_place::<4>(table, frame_rows, [above, below]);
         } else {
-            spread_indices_in_place::<3>(table, frame_rows, [above, below]);
+            spread_indices_in_place_rgb(table, frame_rows, [above, below]);
         }
     } else {
         let mut indices = buffer_pool::take(place.width * place.rows);
@@ -5887,7 +5958,7 @@ fn gif_by_palette_indices(
         if channels == 4 {
             compose_indices::<4>(table, &indices, &mut pixels, width as usize, place);
         } else {
-            compose_indices::<3>(table, &indices, &mut pixels, width as usize, place);
+            compose_indices_rgb(table, &indices, &mut pixels, width as usize, place);
         }
         buffer_pool::recycle(indices);
     }
@@ -5953,17 +6024,77 @@ impl std::error::Error for SharedGifError {
     }
 }
 
-fn spread_indices_in_place<const N: usize>(
-    table: &[u8],
-    frame_rows: &mut [u8],
-    outside: [&mut [u8]; 2],
-) {
-    const LAST: usize = 128;
+/// Fewest frame pixels that take `PackedRgbPalette`: a smaller frame does not repay
+/// filling its 1 KiB table, so it expands through the scalar `::<3>` walkers.
+const RGB_PACK_MIN_PIXELS: usize = 512;
+
+#[cfg(test)]
+thread_local! {
+    static RGB_4PX_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RGB_PACK_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn palette_colors<const N: usize>(table: &[u8]) -> &[[u8; N]; 257] {
     #[expect(
         clippy::expect_used,
         reason = "the table holds a colour for each of the 256 indices and one behind them"
     )]
-    let colors: &[[u8; N]; 257] = table.as_chunks::<N>().0.first_chunk().expect("257 colours");
+    table.as_chunks::<N>().0.first_chunk().expect("257 colours")
+}
+
+struct PackedRgbPalette {
+    packed: [u32; 256],
+}
+
+impl PackedRgbPalette {
+    fn new(colors: &[[u8; 3]; 257]) -> Self {
+        #[cfg(test)]
+        RGB_PACK_TABLES.with(|c| c.set(c.get() + 1));
+        let packed = std::array::from_fn(|i| {
+            let [r, g, b] = colors[i];
+            u32::from_le_bytes([r, g, b, 0])
+        });
+        Self { packed }
+    }
+
+    /// Expand `indices` into `dst`. Panics unless `dst.len() == 3 * indices.len()`.
+    fn write_run(&self, dst: &mut [u8], indices: &[u8]) {
+        assert_eq!(
+            indices.len().checked_mul(3),
+            Some(dst.len()),
+            "RGB output buffer length {} must equal 3 * {} indices",
+            dst.len(),
+            indices.len()
+        );
+        let (dst12, dst_tail) = dst.as_chunks_mut::<12>();
+        let (idx4, idx_tail) = indices.as_chunks::<4>();
+        #[cfg(test)]
+        RGB_4PX_CHUNKS.with(|c| c.set(c.get() + idx4.len()));
+        for (out, &[i0, i1, i2, i3]) in dst12.iter_mut().zip(idx4) {
+            let p0 = self.packed[usize::from(i0)];
+            let p1 = self.packed[usize::from(i1)];
+            let p2 = self.packed[usize::from(i2)];
+            let p3 = self.packed[usize::from(i3)];
+            let w0 = p0 | (p1 << 24);
+            let w1 = (p1 >> 8) | (p2 << 16);
+            let w2 = (p2 >> 16) | (p3 << 8);
+            *out = bytemuck::cast([w0.to_le(), w1.to_le(), w2.to_le()]);
+        }
+        for (pixel, &index) in dst_tail.as_chunks_mut::<3>().0.iter_mut().zip(idx_tail) {
+            let [r, g, b, _] = self.packed[usize::from(index)].to_le_bytes();
+            *pixel = [r, g, b];
+        }
+    }
+}
+
+#[inline(always)]
+fn spread_indices_in_place_with<const N: usize>(
+    colors: &[[u8; N]; 257],
+    frame_rows: &mut [u8],
+    outside: [&mut [u8]; 2],
+    mut write_run: impl FnMut(&mut [u8], &[u8]),
+) {
+    const LAST: usize = 128;
     let count = frame_rows.len() / N;
     let tail = frame_rows.len() - count;
     debug_assert_eq!(frame_rows.len(), N * count, "whole pixels of N bytes");
@@ -5974,22 +6105,41 @@ fn spread_indices_in_place<const N: usize>(
             break;
         }
         let (written, unread) = frame_rows.split_at_mut(tail + next);
-        let pixels = written[N * next..N * (next + run)].as_chunks_mut::<N>().0;
-        for (pixel, &index) in pixels.iter_mut().zip(&unread[..run]) {
-            *pixel = colors[usize::from(index)];
-        }
+        write_run(&mut written[N * next..N * (next + run)], &unread[..run]);
         next += run;
     }
     let mut last = [0_u8; 2 * LAST];
     let left = count - next;
     last[..left].copy_from_slice(&frame_rows[tail + next..]);
-    let pixels = frame_rows[N * next..].as_chunks_mut::<N>().0;
-    for (pixel, &index) in pixels.iter_mut().zip(&last[..left]) {
-        *pixel = colors[usize::from(index)];
-    }
+    write_run(&mut frame_rows[N * next..], &last[..left]);
     for part in outside {
         part.as_chunks_mut::<N>().0.fill(colors[256]);
     }
+}
+
+fn spread_indices_in_place_rgb(table: &[u8], frame_rows: &mut [u8], outside: [&mut [u8]; 2]) {
+    if frame_rows.len() / 3 < RGB_PACK_MIN_PIXELS {
+        spread_indices_in_place::<3>(table, frame_rows, outside);
+        return;
+    }
+    let colors = palette_colors::<3>(table);
+    let palette = PackedRgbPalette::new(colors);
+    spread_indices_in_place_with::<3>(colors, frame_rows, outside, |dst, idxs| {
+        palette.write_run(dst, idxs);
+    });
+}
+
+fn spread_indices_in_place<const N: usize>(
+    table: &[u8],
+    frame_rows: &mut [u8],
+    outside: [&mut [u8]; 2],
+) {
+    let colors = palette_colors::<N>(table);
+    spread_indices_in_place_with::<N>(colors, frame_rows, outside, |dst, idxs| {
+        for (pixel, &index) in dst.as_chunks_mut::<N>().0.iter_mut().zip(idxs) {
+            *pixel = colors[usize::from(index)];
+        }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -6000,18 +6150,15 @@ struct FramePlace {
     rows: usize,
 }
 
-fn compose_indices<const N: usize>(
-    table: &[u8],
+#[inline(always)]
+fn compose_indices_with<const N: usize>(
+    colors: &[[u8; N]; 257],
     indices: &[u8],
     pixels: &mut [u8],
     screen_width: usize,
     place: FramePlace,
+    mut write_run: impl FnMut(&mut [[u8; N]], &[u8]),
 ) {
-    #[expect(
-        clippy::expect_used,
-        reason = "the table holds a colour for each of the 256 indices and one behind them"
-    )]
-    let colors: &[[u8; N]; 257] = table.as_chunks::<N>().0.first_chunk().expect("257 colours");
     let blank = colors[256];
     debug_assert_eq!(
         indices.len(),
@@ -6043,11 +6190,58 @@ fn compose_indices<const N: usize>(
         let (before, rest) = row.split_at_mut(start);
         let (inside, after) = rest.split_at_mut(end - start);
         before.fill(blank);
-        for (pixel, &index) in inside.iter_mut().zip(frame_row) {
-            *pixel = colors[usize::from(index)];
-        }
+        write_run(inside, &frame_row[..end - start]);
         after.fill(blank);
     }
+}
+
+fn compose_indices_rgb(
+    table: &[u8],
+    indices: &[u8],
+    pixels: &mut [u8],
+    screen_width: usize,
+    place: FramePlace,
+) {
+    if place.width.saturating_mul(place.rows) < RGB_PACK_MIN_PIXELS
+        || place.width.min(screen_width.saturating_sub(place.left)) < 4
+    {
+        compose_indices::<3>(table, indices, pixels, screen_width, place);
+        return;
+    }
+    let colors = palette_colors::<3>(table);
+    let palette = PackedRgbPalette::new(colors);
+    compose_indices_with::<3>(
+        colors,
+        indices,
+        pixels,
+        screen_width,
+        place,
+        |inside, idxs| {
+            palette.write_run(inside.as_flattened_mut(), idxs);
+        },
+    );
+}
+
+fn compose_indices<const N: usize>(
+    table: &[u8],
+    indices: &[u8],
+    pixels: &mut [u8],
+    screen_width: usize,
+    place: FramePlace,
+) {
+    let colors = palette_colors::<N>(table);
+    compose_indices_with::<N>(
+        colors,
+        indices,
+        pixels,
+        screen_width,
+        place,
+        |inside, idxs| {
+            for (pixel, &index) in inside.iter_mut().zip(idxs) {
+                *pixel = colors[usize::from(index)];
+            }
+        },
+    );
 }
 
 fn gif_error(error: gif::DecodingError) -> image::ImageError {

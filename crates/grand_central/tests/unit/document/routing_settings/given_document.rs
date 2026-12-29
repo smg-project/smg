@@ -103,7 +103,7 @@ fn a_side_policy_that_says_something_else_is_refused_with_both_values() {
 #[test]
 fn a_part_one_side_lacks_reads_nothing() {
     let document = edited(preset("round_robin"), |form| {
-        form["bindings"][0]["shadow"] = json!("round_robin");
+        form["bindings"][0]["compare"] = json!("round_robin");
     });
     let mut config = RoutingSettings {
         policy_spec: Some(document),
@@ -112,7 +112,7 @@ fn a_part_one_side_lacks_reads_nothing() {
     assert_eq!(
         config.policy_document_in_force(&defaults()),
         Err(RoutingSettingsError::Disagreement {
-            at: "bindings[0].shadow".to_owned(),
+            at: "bindings[0].compare".to_owned(),
             flags: "nothing".to_owned(),
             document: r#""round_robin""#.to_owned(),
         }),

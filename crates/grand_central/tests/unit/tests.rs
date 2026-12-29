@@ -3,7 +3,10 @@ use std::{env, process::Command, thread};
 use super::{fresh_seed, same_seeds_each_run, Draw};
 use crate::engine::fingerprint;
 
-#[cfg(feature = "operator")]
+#[cfg(any(feature = "controller", feature = "follower"))]
+pub(crate) mod h2_windows;
+
+#[cfg(any(feature = "operator", feature = "in-process", feature = "worker-host"))]
 pub(crate) mod logs;
 
 #[cfg(feature = "controller")]

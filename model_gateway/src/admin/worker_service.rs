@@ -23,6 +23,7 @@ use smg_worker::{
     jobs::{queue::QueueJob, WorkerJobAsker},
     labels::has_control_character,
     registry::WorkerId,
+    worker::JobStatus,
     workflow::find_workers_by_url,
 };
 use tracing::warn;
@@ -706,9 +707,11 @@ impl WorkerService {
         {
             Some(id) => match self.worker_registry.get(&id) {
                 Some(worker) => Some((id, worker)),
-                None if add_worker_in_flight(queue, &worker_url) => {
+                None if add_worker_in_flight(queue, &worker_url)
+                    || queue.has_registration_in_flight(&worker_url) =>
+                {
                     return Err(WorkerServiceError::CreateInProgress {
-                        url: worker_url,
+                        url: config.redacted_url(),
                         worker_id: Some(id),
                     });
                 }
@@ -921,9 +924,19 @@ impl WorkerService {
         // A failed registration has released its id; the queue keeps its failed status under the id
         // until finished statuses age out.
         let url = self.worker_registry.get_url_by_id(&worker_id);
-        let in_flight = url
-            .as_deref()
-            .and_then(|worker_url| job_queue.get_status(worker_url));
+        let in_flight = url.as_deref().and_then(|worker_url| {
+            let status = job_queue.get_status(worker_url);
+            let own = status.as_ref().is_some_and(|status| {
+                status.job_type == Job::REGISTRATION_TYPE
+                    && matches!(status.status.as_str(), "pending" | "processing")
+            });
+            // Another job's entry, or none, can stand there while the registration is counted. The
+            // count is read last: read first, it can miss one that takes its slot meanwhile.
+            if !own && job_queue.has_registration_in_flight(worker_url) {
+                return Some(JobStatus::pending(Job::REGISTRATION_TYPE, worker_url));
+            }
+            status
+        });
         let failed = || {
             job_queue
                 .get_status(worker_id.as_str())
@@ -1037,7 +1050,8 @@ impl WorkerService {
             if self.worker_registry.get(&worker_id).is_none() {
                 let cancelled = cancel_registration(job_queue, &url, &worker_id)
                     .await
-                    .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
+                    .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?
+                    .ok_or_else(missing)?;
                 if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
                     return Ok(DeleteWorkerResult {
                         worker_id,

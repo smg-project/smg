@@ -1,6 +1,8 @@
 //! Audio decode helpers: an in-process decoder first, then an external FFmpeg binary for difficult
 //! containers or codecs.
 
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use core::arch::x86_64::{__m256, __m256i};
 use std::{
     io::{Cursor, Write},
     mem::size_of,
@@ -440,6 +442,7 @@ thread_local! {
     static DIRECT_WAV_DEADLINE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_WAV_EXPIRE_ON_CHECK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_WAV_RESERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PCM16_STEREO_AVX2_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn check_direct_wav_deadline(started: Instant, timeout: Duration) -> Result<(), TransformError> {
@@ -638,18 +641,100 @@ fn decode_pcm16_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
     );
 }
 
+// Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
+const PCM16_STEREO_SCALE: f32 = 1.0 / 65536.0;
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const PCM16_STEREO_STAGE_VECS: usize = 4;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const _: () = assert!(PCM16_STEREO_STAGE_VECS > 0);
+
+#[inline(always)]
+fn decode_pcm16_stereo_frame(quad: &[u8; 4]) -> f32 {
+    let l = i16::from_le_bytes([quad[0], quad[1]]);
+    let r = i16::from_le_bytes([quad[2], quad[3]]);
+    (i32::from(l) + i32::from(r)) as f32 * PCM16_STEREO_SCALE
+}
+
+#[inline(always)]
+fn decode_pcm16_stereo_chunk_scalar(data: &[u8], out: &mut Vec<f32>) {
+    out.extend(
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(decode_pcm16_stereo_frame),
+    );
+}
+
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
 fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
-    // Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
-    const STEREO_SCALE: f32 = 1.0 / 65536.0;
-    out.extend(data.as_chunks::<4>().0.iter().map(|quad| {
-        let l = i16::from_le_bytes([quad[0], quad[1]]);
-        let r = i16::from_le_bytes([quad[2], quad[3]]);
-        (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE
-    }));
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => decode_pcm16_stereo_chunk_avx2(data, out),
+            _ => decode_pcm16_stereo_chunk_scalar(data, out),
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    {
+        // Static +avx2 builds route to scalar; calling #[target_feature] here fails rustc E0133.
+        decode_pcm16_stereo_chunk_scalar(data, out);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn decode_pcm16_stereo_vec_avx2(chunk: &[u8; 32], ones: __m256i, scale: __m256) -> [f32; 8] {
+    use core::arch::x86_64::{_mm256_cvtepi32_ps, _mm256_madd_epi16, _mm256_mul_ps};
+    let v: __m256i = bytemuck::must_cast(*chunk);
+    let sums = _mm256_madd_epi16(v, ones);
+    bytemuck::must_cast(_mm256_mul_ps(_mm256_cvtepi32_ps(sums), scale))
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+fn decode_pcm16_stereo_chunk_avx2(data: &[u8], out: &mut Vec<f32>) {
+    use core::arch::x86_64::{_mm256_set1_epi16, _mm256_set1_ps};
+
+    #[cfg(test)]
+    PCM16_STEREO_AVX2_CALLS.with(|c| c.set(c.get() + 1));
+
+    out.reserve(data.len() / 4);
+    let ones = _mm256_set1_epi16(1);
+    let scale = _mm256_set1_ps(PCM16_STEREO_SCALE);
+
+    // Stage 32-frame blocks (`4 x 8` f32) on the stack so `extend_from_slice` stores directly
+    // into `out` without zero-filling output memory.
+    let (vecs, tail) = data.as_chunks::<32>();
+    let (full, rem) = vecs.as_chunks::<PCM16_STEREO_STAGE_VECS>();
+    for quad in full {
+        let mut stage = [[0.0_f32; 8]; PCM16_STEREO_STAGE_VECS];
+        for (slot, chunk) in stage.iter_mut().zip(quad) {
+            *slot = decode_pcm16_stereo_vec_avx2(chunk, ones, scale);
+        }
+        out.extend_from_slice(stage.as_flattened());
+    }
+    if !rem.is_empty() {
+        let mut stage = [[0.0_f32; 8]; PCM16_STEREO_STAGE_VECS];
+        for (slot, chunk) in stage.iter_mut().zip(rem) {
+            *slot = decode_pcm16_stereo_vec_avx2(chunk, ones, scale);
+        }
+        out.extend_from_slice(stage[..rem.len()].as_flattened());
+    }
+
+    let (tail_frames, _) = tail.as_chunks::<4>();
+    if !tail_frames.is_empty() {
+        let mut stage = [0.0_f32; 8];
+        let tail_buf = &mut stage[..tail_frames.len()];
+        for (slot, quad) in tail_buf.iter_mut().zip(tail_frames) {
+            *slot = decode_pcm16_stereo_frame(quad);
+        }
+        out.extend_from_slice(tail_buf);
+    }
 }
 
 fn decode_f32_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
@@ -3122,5 +3207,210 @@ mod tests {
         let mut stereo_half_out = Vec::with_capacity(1200);
         decode_pcm16_stereo_chunk(&stereo_half, &mut stereo_half_out);
         assert_slice_bits(&stereo_half_out, &stereo_all, "stereo half frame");
+    }
+
+    fn assert_f32_bits_eq(got: &[f32], want: &[f32], label: &str) {
+        assert_eq!(got.len(), want.len(), "{label}: sample count mismatch");
+        for (idx, (g, w)) in got.iter().zip(want).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{label}: sample {idx} got {g:?} vs want {w:?}"
+            );
+        }
+    }
+
+    fn pcm16_stereo_scalar_ref(data: &[u8]) -> Vec<f32> {
+        const STEREO_SCALE: f32 = 1.0 / 65536.0;
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|quad| {
+                let l = i16::from_le_bytes([quad[0], quad[1]]);
+                let r = i16::from_le_bytes([quad[2], quad[3]]);
+                (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pcm16_stereo_chunk_matches_scalar_across_boundaries_extremes_and_truncation() {
+        let mut state = 0x51a9_c3e7_u32;
+        let mut next_i16 = || -> i16 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as i16
+        };
+        let pack_pairs = |pairs: &[(i16, i16)]| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(pairs.len() * 4);
+            for &(l, r) in pairs {
+                raw.extend_from_slice(&l.to_le_bytes());
+                raw.extend_from_slice(&r.to_le_bytes());
+            }
+            raw
+        };
+
+        let extremes = [
+            (i16::MIN, i16::MIN),
+            (i16::MAX, i16::MAX),
+            (i16::MIN, i16::MAX),
+            (i16::MAX, i16::MIN),
+            (0, 0),
+            (-1, 0),
+            (1, 0),
+            (-1, 1),
+            (i16::MIN, 0),
+            (0, i16::MAX),
+            (12_345, -23_456),
+        ];
+        let ext_raw = pack_pairs(&extremes);
+        let mut ext_out = Vec::with_capacity(extremes.len());
+        decode_pcm16_stereo_chunk(&ext_raw, &mut ext_out);
+        assert_f32_bits_eq(&ext_out, &pcm16_stereo_scalar_ref(&ext_raw), "extremes");
+
+        let mut lengths = Vec::new();
+        for full_blocks in 0_usize..=2 {
+            for rem_vecs in 0_usize..=3 {
+                for tail in [0_usize, 1, 7] {
+                    lengths.push(full_blocks * 32 + rem_vecs * 8 + tail);
+                }
+            }
+        }
+        lengths.extend_from_slice(&[255, 256, 257, 264, 511, 512, 513]);
+        for frames in lengths {
+            let pairs: Vec<(i16, i16)> = (0..frames)
+                .map(|i| {
+                    if i < extremes.len() {
+                        extremes[(i + frames) % extremes.len()]
+                    } else {
+                        (next_i16(), next_i16())
+                    }
+                })
+                .collect();
+            let base_raw = pack_pairs(&pairs);
+            let expected = pcm16_stereo_scalar_ref(&base_raw);
+            for extra_bytes in 0..=3_usize {
+                let mut raw = base_raw.clone();
+                raw.extend_from_slice(&[0xab, 0xcd, 0xef][..extra_bytes]);
+                let mut out = Vec::with_capacity(frames);
+                decode_pcm16_stereo_chunk(&raw, &mut out);
+                assert_f32_bits_eq(
+                    &out,
+                    &expected,
+                    &format!("frames={frames} extra={extra_bytes}"),
+                );
+            }
+        }
+    }
+
+    fn capacity_after_reserve(mut v: Vec<f32>, n: usize) -> usize {
+        v.reserve(n);
+        v.capacity()
+    }
+
+    #[test]
+    fn pcm16_stereo_chunk_reuses_output_vec_and_dispatches_expected_road() {
+        let make_raw = |frames: usize, seed: i16| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(frames * 4);
+            for i in 0..frames {
+                let l = seed.wrapping_add((i as i16).wrapping_mul(113));
+                let r = (!seed).wrapping_sub((i as i16).wrapping_mul(71));
+                raw.extend_from_slice(&l.to_le_bytes());
+                raw.extend_from_slice(&r.to_le_bytes());
+            }
+            raw
+        };
+
+        let expect_avx2 = {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+            {
+                false
+            }
+        };
+
+        let long_raw = make_raw(513, 1_234);
+        let mut reused_out = Vec::with_capacity(513);
+        let ptr_before = reused_out.as_ptr();
+        let cap_before = reused_out.capacity();
+
+        let c0 = PCM16_STEREO_AVX2_CALLS.with(std::cell::Cell::get);
+        decode_pcm16_stereo_chunk(&long_raw, &mut reused_out);
+        assert_f32_bits_eq(
+            &reused_out,
+            &pcm16_stereo_scalar_ref(&long_raw),
+            "reused long 513",
+        );
+
+        let mut calls = 1_usize;
+        for (frames, seed) in [(259_usize, -4_321_i16), (264, 9_876), (7, -11), (1, 30_000)] {
+            reused_out.clear();
+            let raw = make_raw(frames, seed);
+            decode_pcm16_stereo_chunk(&raw, &mut reused_out);
+            calls += 1;
+            assert_eq!(reused_out.len(), frames, "reused len frames={frames}");
+            assert_eq!(
+                reused_out.as_ptr(),
+                ptr_before,
+                "reused Vec must not reallocate for frames={frames}"
+            );
+            assert_eq!(
+                reused_out.capacity(),
+                cap_before,
+                "reused cap frames={frames}"
+            );
+            assert_f32_bits_eq(
+                &reused_out,
+                &pcm16_stereo_scalar_ref(&raw),
+                &format!("reused short {frames}"),
+            );
+        }
+
+        // Appending to a non-empty output preserves earlier samples with and without spare capacity.
+        let append_raw = make_raw(53, -7_777);
+        let append_expected = pcm16_stereo_scalar_ref(&append_raw);
+        let prefix = [-0.75_f32, 0.25, 0.5];
+        for (cap, label) in [
+            (prefix.len(), "append_grow_no_spare"),
+            (prefix.len() + 32, "append_grow_short_spare"),
+            (prefix.len() + 64, "append_spare"),
+        ] {
+            let mut out = Vec::with_capacity(cap);
+            out.extend_from_slice(&prefix);
+            let p0 = out.as_ptr();
+            decode_pcm16_stereo_chunk(&append_raw, &mut out);
+            calls += 1;
+            if cap >= prefix.len() + 53 {
+                assert_eq!(out.as_ptr(), p0, "{label}: spare capacity must not realloc");
+            }
+            assert_f32_bits_eq(&out[..prefix.len()], &prefix, &format!("{label} prefix"));
+            assert_f32_bits_eq(&out[prefix.len()..], &append_expected, label);
+        }
+
+        let unres_raw = make_raw(1_000, 77);
+        let mut unres_out = Vec::new();
+        decode_pcm16_stereo_chunk(&unres_raw, &mut unres_out);
+        calls += 1;
+        assert_eq!(
+            unres_out.capacity(),
+            capacity_after_reserve(Vec::new(), 1_000),
+            "upfront reserve capacity"
+        );
+        assert_f32_bits_eq(
+            &unres_out,
+            &pcm16_stereo_scalar_ref(&unres_raw),
+            "unreserved 1000",
+        );
+
+        let c1 = PCM16_STEREO_AVX2_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            c1 - c0,
+            if expect_avx2 { calls } else { 0 },
+            "AVX2 road dispatch count mismatch"
+        );
     }
 }
