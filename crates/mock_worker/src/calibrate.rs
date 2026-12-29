@@ -2593,14 +2593,19 @@ mod tests {
         (res, log)
     }
 
-    fn wall_floor(repeats: usize, intervals: usize) -> f64 {
-        ((repeats / 2 + 1) * intervals) as f64
+    fn wall_floor(repeats: usize, min_steps_per_repeat: usize) -> f64 {
+        ((repeats / 2 + 1) * min_steps_per_repeat) as f64
     }
 
-    fn assert_decode_batch_walls(label: &str, rows: &[(f64, f64)], log: &TimedLog) {
+    fn assert_decode_batch_walls(
+        label: &str,
+        rows: &[(f64, f64)],
+        log: &TimedLog,
+        min_steps_per_repeat: usize,
+    ) {
         for &(b, ms) in rows {
             let (valid, wall_ms) = log.decode_wall(b as usize);
-            let min_ms = wall_floor(valid, 1) * ms;
+            let min_ms = wall_floor(valid, min_steps_per_repeat) * ms;
             assert!(
                 min_ms <= wall_ms + 1e-3,
                 "{label} batch={b} step median implies >= {min_ms:.2}ms across {valid} valid repeats, exceeding batch wall {wall_ms:.2}ms: {rows:?}"
@@ -2660,7 +2665,7 @@ mod tests {
                     "{dir_label} batch={wb}: got {gms:.2}ms, expected >= {lo}ms"
                 );
             }
-            assert_decode_batch_walls(dir_label, rows, log);
+            assert_decode_batch_walls(dir_label, rows, log, 1);
         }
         for (&(b1, ms1), &(b2, ms2)) in rows1.iter().zip(&rows2) {
             assert_eq!(b1, b2);
@@ -2711,7 +2716,7 @@ mod tests {
             rows[0].1 >= CAP2_MIN_BATCH1_MS && rows[1].1 >= CAP2_MIN_BATCH2_MS,
             "{rows:?}"
         );
-        assert_decode_batch_walls("cap=2", &rows, &log_two);
+        assert_decode_batch_walls("cap=2", &rows, &log_two, 1);
 
         let (fit_one, log_one) = run_against_realistic_worker(&source, 1, 0.0, |port| async move {
             let mut log = Vec::new();
@@ -3106,7 +3111,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
         assert!(rows[0].1 >= 12.0 && rows[1].1 >= 48.0, "{rows:?}");
-        assert_decode_batch_walls("scripted", &rows, &scripted_log);
+        assert_decode_batch_walls("scripted", &rows, &scripted_log, 1);
 
         let (ratio_fit, ratio_log) = run_with_concurrent_sse_stub(
             |body, _| {
@@ -3169,7 +3174,8 @@ mod tests {
                 "16-token chunks at 60ms should be >= 3ms/token at batch={b}, got {ms:.2}ms"
             );
         }
-        assert_decode_batch_walls("16-token chunks", &multi_rows, &multi_log);
+        // Each valid repeat has >= 1 later event carrying tok_per_event tokens regardless of coalescing.
+        assert_decode_batch_walls("16-token chunks", &multi_rows, &multi_log, tok_per_event);
 
         let (no_usage_tokens, no_usage_repeats) = (6, 3);
         let (no_usage, no_usage_log) = run_with_concurrent_sse_stub(
@@ -3209,11 +3215,11 @@ mod tests {
             no_usage_rows[0].1 >= 16.0 && no_usage_rows[1].1 >= 52.0,
             "{no_usage_rows:?}"
         );
-        assert_decode_batch_walls("no-usage", &no_usage_rows, &no_usage_log);
+        assert_decode_batch_walls("no-usage", &no_usage_rows, &no_usage_log, 1);
     }
 
     #[tokio::test]
-    async fn decode_sweep_stub_handles_coalesced_reads_slow_repeat_and_mid_stream_stall() {
+    async fn decode_sweep_stub_handles_coalesced_reads_and_mid_stream_stall() {
         let (coalesced_tokens, coalesced_repeats, events_per_write) = (15, 3, 3);
         for (label, chunked_encoding) in [("chunked", true), ("content-length", false)] {
             let (direct_samples, coalesced, sweep_log) = run_with_concurrent_sse_stub(
@@ -3324,7 +3330,7 @@ mod tests {
                     "{label}: 3 events per 30ms write below lower bound at batch={b}, got {ms:.2}ms"
                 );
             }
-            assert_decode_batch_walls(label, &coalesced_rows, &sweep_log);
+            assert_decode_batch_walls(label, &coalesced_rows, &sweep_log, 1);
         }
 
         let (stalled_tokens, stalled_repeats) = (10, 3);
@@ -3368,7 +3374,7 @@ mod tests {
                 "70ms mid-stream stall at 20ms/step below lower bound at batch={b}, got {ms:.2}ms"
             );
         }
-        assert_decode_batch_walls("stalled", &stalled_rows, &stalled_log);
+        assert_decode_batch_walls("stalled", &stalled_rows, &stalled_log, 1);
     }
 
     #[tokio::test]
@@ -3419,7 +3425,7 @@ mod tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
         assert!(rows[0].1 >= 12.0 && rows[1].1 >= 48.0, "{rows:?}");
-        assert_decode_batch_walls("surviving", &rows, &fit_log);
+        assert_decode_batch_walls("surviving", &rows, &fit_log, 1);
 
         let (all_err, all_err_log) = run_with_concurrent_sse_stub(
             |body, _| {
@@ -3518,7 +3524,7 @@ mod tests {
             eos_rows[0].1 >= 12.0 && eos_rows[1].1 >= 48.0,
             "{eos_rows:?}"
         );
-        assert_decode_batch_walls("EOS-repeat", &eos_rows, &eos_log);
+        assert_decode_batch_walls("EOS-repeat", &eos_rows, &eos_log, 1);
 
         let no_usage_eos_seq = Arc::new(AtomicUsize::new(0));
         let no_usage_eos_srv = Arc::clone(&no_usage_eos_seq);
