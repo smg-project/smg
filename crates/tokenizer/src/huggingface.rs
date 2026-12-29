@@ -4333,7 +4333,8 @@ impl HuggingFaceTokenizer {
             encoding,
             unbilled_prompt_tokens: 0,
             continued_final_message,
-            generation_prompt,
+            // An empty message left open ends on the header that opens it.
+            generation_prompt: generation_prompt && !continued_final_message,
         })
     }
 
@@ -5157,10 +5158,10 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
 /// `renderer_capabilities().native_assistant_continuation` is declared, and
 /// does not arm the reasoning parser for that shape: the message is rendered
 /// past its `</think>`, so the completion starts in content mode.
-/// `add_generation_prompt` is not read: the engine's own encoder reads neither
-/// flag and writes the generation header whatever the request asked, so the
-/// render reports the header it wrote (`ChatTemplateOutput::generation_prompt`)
-/// and the gateway's reasoning decisions follow that rather than the request.
+/// `add_generation_prompt` reaches the encoder, `false` keeping the engine
+/// encoder's ending (see `deepseek_v41::render_messages`). The render reports
+/// the header it wrote (`ChatTemplateOutput::generation_prompt`) and the
+/// gateway's reasoning decisions follow that rather than the request.
 ///
 /// The shim reads the merged template kwargs, so an explicit
 /// `chat_template_kwargs.reasoning_effort` wins over the projected top-level
@@ -5265,6 +5266,7 @@ fn apply_deepseek_v41_rendered(
         thinking_mode,
         encode_params,
         params.continue_final_message,
+        params.add_generation_prompt,
         prefix_reserve,
     )
     .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))

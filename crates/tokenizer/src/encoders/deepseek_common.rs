@@ -1849,6 +1849,7 @@ mod tests {
                 deepseek_v41::ThinkingMode::Chat,
                 p41,
                 false,
+                true,
             )
             .unwrap()
             .0
@@ -1867,6 +1868,7 @@ mod tests {
                 deepseek_v41::ThinkingMode::Chat,
                 p41,
                 false,
+                true,
             )
             .is_err());
             assert!(
@@ -1881,6 +1883,7 @@ mod tests {
                     deepseek_v41::ThinkingMode::Chat,
                     p41,
                     false,
+                    true,
                 )
                 .unwrap()
                 .0
@@ -1895,6 +1898,7 @@ mod tests {
                 deepseek_v41::ThinkingMode::Chat,
                 p41,
                 false,
+                true,
             )
             .unwrap()
             .0
@@ -2416,6 +2420,7 @@ mod tests {
                     mode,
                     params,
                     false,
+                    true,
                 )
                 .map(|(h, _)| h.to_owned());
                 // Save warm buffer, run on a fresh empty TLS cell, then restore warm buffer.
@@ -2427,6 +2432,7 @@ mod tests {
                     mode,
                     params,
                     false,
+                    true,
                 )
                 .map(|(h, _)| h.to_owned());
                 PROMPT_SCRATCH.with(|c| c.set(saved));
