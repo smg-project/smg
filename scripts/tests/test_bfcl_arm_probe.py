@@ -599,48 +599,61 @@ def cleanup():
 
 
 @pytest.mark.skipif(
-    sys.platform != "linux" or not hasattr(os, "pidfd_open"), reason="needs Linux process handles"
+    sys.platform != "linux" or not hasattr(os, "waitid"), reason="needs Linux and os.waitid"
 )
 @pytest.mark.parametrize(
     "ending", ["eof", "malformed", "failed-start", "foreign-handle", "exited-leader"]
 )
 def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending, cleanup):
+    listed = Path(f"/proc/self/task/{os.getpid()}/children")
+    if not listed.exists():
+        pytest.skip("needs the list of children in /proc (CONFIG_PROC_CHILDREN)")
     libc = ctypes.CDLL(None, use_errno=True)
     previous = ctypes.c_int()
     assert libc.prctl(37, ctypes.byref(previous), 0, 0, 0) == 0
     assert libc.prctl(36, 1, 0, 0, 0) == 0
-    cleanup.callback(libc.prctl, 36, previous.value, 0, 0, 0)
+
+    @cleanup.callback
+    def restore_subreaper():
+        assert libc.prctl(36, previous.value, 0, 0, 0) == 0
+
+    started = {}  # PID -> start time of the owner's child and of the process that wrote the marker.
 
     @cleanup.callback
     def end_leftovers():
-        # What outlives the owner is now a child of this process, the subreaper. Only a child with the
-        # owner's mark gets a signal, and nobody else reaps it, so its PID cannot be reused before.
+        # What outlives the owner is now a child of this process, the subreaper. Only a child in `started`
+        # or with the owner's mark is ended. Nobody else reaps it, so its PID cannot be reused before.
         others, deadline = set(), time.monotonic() + 5
-        listed = Path(f"/proc/self/task/{os.getpid()}/children")
         while (left := set(listed.read_text().split()) - others) and time.monotonic() < deadline:
             for pid in map(int, left):
-                environ = b""  # A process in exec or at its end has none, or an error, to read.
+                mine, environ = False, b""
                 try:
                     done = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                    with contextlib.suppress(ProcessLookupError):
+                    with contextlib.suppress(ProcessLookupError):  # At its end.
+                        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                        mine = int(stat[19]) == started.get(pid)
+                        done = done or "0" != stat[47] == stat[48]  # env_start == env_end: empty.
                         environ = Path(f"/proc/{pid}/environ").read_bytes()
                 except (ChildProcessError, FileNotFoundError, PermissionError):
                     done = True  # Gone, or closed to this user, as an ssh-agent around pytest is.
-                if os.fsencode(f"BFCL_FIXTURE_RUN={tmp_path}") in environ.split(b"\0"):
+                if mine or os.fsencode(f"BFCL_FIXTURE_RUN={tmp_path}") in environ.split(b"\0"):
                     with contextlib.suppress(ChildProcessError, ProcessLookupError):
                         os.kill(pid, signal.SIGKILL)
                         os.waitpid(pid, 0)  # Its own children are now children of this process.
                 elif environ or done:
-                    others.add(str(pid))  # A stranger or a zombie. Any other is looked at again.
+                    others.add(str(pid))  # A stranger or a zombie. One in exec is looked at again.
+            time.sleep(0.01)
 
     owner = subprocess.Popen(
         [sys.executable, str(SOURCE.with_name("startup_owner.py"))],
         env={**os.environ, "BFCL_FIXTURE_RUN": str(tmp_path)},
+        bufsize=0,  # A failed send leaves nothing for the cleanup to flush.
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    cleanup.push(owner)  # Closes its pipes.
+    cleanup.push(owner)  # Closes its pipes and waits.
+    cleanup.callback(owner.kill)  # An "abort" would leave zombies, which show no mark.
     sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     cleanup.callback(sentinel.wait)
     cleanup.callback(sentinel.kill)
@@ -664,10 +677,12 @@ def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending, cleanup)
         send("start", tmp_path / "child.log", 3, sys.executable, "-c", code)
         assert select.select([owner.stdout], [], [], 5)[0]
         handle, pid = owner.stdout.readline().split()
+        started[int(pid)] = probe.pid_identity(int(pid))["start_ticks"]
         deadline = time.monotonic() + 5
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         child_identity = json.loads(marker.read_text())
+        started[child_identity["pid"]] = child_identity["start_ticks"]
         if ending != "exited-leader":
             assert child_identity["pid"] == int(pid)
         if ending == "exited-leader":
@@ -700,18 +715,6 @@ def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending, cleanup)
         assert probe.pid_identity(child_identity["pid"]) is None
         assert sentinel.poll() is None
 
-    def end_owner():
-        if owner.poll() is None:
-            with contextlib.suppress(BrokenPipeError, ValueError):
-                send("abort")
-                owner.stdin.close()
-            try:
-                owner.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                owner.kill()
-                owner.wait()
-
-    cleanup.callback(end_owner)
     check()
 
 

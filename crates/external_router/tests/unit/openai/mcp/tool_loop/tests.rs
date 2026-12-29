@@ -1432,6 +1432,7 @@ async fn a_round_nothing_answers_goes_without_the_clients_url() {
         &ApiProvider::Generic,
         None,
         &json!({}),
+        None,
     )
     .await
     else {
@@ -1453,6 +1454,7 @@ async fn a_round_answered_with_no_json_goes_without_the_clients_url() {
         &ApiProvider::Generic,
         None,
         &json!({}),
+        None,
     )
     .await
     else {
@@ -1538,6 +1540,7 @@ async fn rounds_and_items_of_a_loop_with_request_functions(
             existing_mcp_list_tools_labels: &[],
             session: &session,
             format_registry: &registry,
+            usage: None,
         },
     )
     .await
