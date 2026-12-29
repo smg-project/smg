@@ -62,7 +62,7 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
-- `ProviderProfile::set_served_model`, `ProviderProfile::checkpoint_release` and
+- `ProviderProfile::set_served_models`, `ProviderProfile::checkpoint_release` and
   `profile::ServedModel`. A host records what the workers of a model tell of it, and a model whose
   name does not tell its checkpoint (`foo`, `kimi-prod`) follows the rules of the checkpoint they
   loaded, as an alias of a model card follows those of the model it names, version included. A

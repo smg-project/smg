@@ -179,7 +179,7 @@ async fn a_worker_named_apart_from_its_checkpoint_keeps_the_vendors_fields() {
         checkpoints: ["kimi-k3"].into(),
         aliases: [ALIAS.to_owned()].into(),
     };
-    ProviderProfile::set_served_model(FOO, &told);
+    ProviderProfile::set_served_models([(FOO, &told)]);
 
     let ctx = grpc_ctx(regular_routing_mode()).await;
     let seen = Seen::default();
@@ -199,7 +199,16 @@ async fn a_worker_named_apart_from_its_checkpoint_keeps_the_vendors_fields() {
 async fn the_parser_judges_a_live_alias_as_the_route_does() {
     let user = json!([{"role": "user", "content": "hi"}]);
     let orphan = json!([{"role": "tool", "tool_call_id": "one", "content": "ok"}]);
+    ProviderProfile::register_model_aliases([("judged/kimi-k2-fast", "judged/baz")]);
     for (model, path, alias, name, value, code) in [
+        (
+            "judged/baz",
+            "Kimi-K2",
+            "judged/kimi-k3-fast",
+            "temperature",
+            json!(0.3),
+            None,
+        ),
         (
             "judged/Kimi-K3",
             "Kimi-K3",
@@ -243,7 +252,7 @@ async fn the_parser_judges_a_live_alias_as_the_route_does() {
             checkpoints: [ProviderProfile::checkpoint_release(Some(path), None)].into(),
             aliases: [alias.to_owned()].into(),
         };
-        ProviderProfile::set_served_model(model, &told);
+        ProviderProfile::set_served_models([(model, &told)]);
 
         let chat: ChatCompletionRequest =
             serde_json::from_value(body.clone()).expect("a chat request");

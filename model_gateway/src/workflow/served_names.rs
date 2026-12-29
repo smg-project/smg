@@ -33,18 +33,17 @@ impl ServedNames {
         }
         self.stale = false;
         let served = served_models(&registry.global_generation());
-        for model in self
+        let nothing = ServedModel::default();
+        let left = self
             .told
             .keys()
-            .filter(|&model| !served.contains_key(model))
-        {
-            ProviderProfile::set_served_model(model, &ServedModel::default());
-        }
-        for (model, now) in &served {
-            if self.told.get(model) != Some(now) {
-                ProviderProfile::set_served_model(model, now);
-            }
-        }
+            .filter(|model| !served.contains_key(*model));
+        let left = left.map(|model| (model.as_str(), &nothing));
+        let changed = served
+            .iter()
+            .filter(|(model, now)| self.told.get(*model) != Some(*now))
+            .map(|(model, now)| (model.as_str(), now));
+        ProviderProfile::set_served_models(left.chain(changed));
         self.told = served;
     }
 }

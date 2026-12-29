@@ -258,17 +258,15 @@ fn for_model_registered(
     registered.unwrap_or_else(|| ProviderProfile::from_model_segments(model))
 }
 
-/// Whether `model` is served under a name that satisfies `names`. A live alias is read as the
-/// route reads it, and a model as what its workers loaded. A configured alias naming its
+/// Whether `model` is served under a name that satisfies `names`, as the route reads a live
+/// name. A configured alias naming its
 /// vendor keeps its own name unless both names are in the K3 family. Otherwise use
 /// the target's name, or its vendor aliases for an opaque name where they agree.
-fn served_under(model: &str, names: impl Fn(&str) -> bool + Copy) -> bool {
-    if let Some(served) = served::behind(model) {
-        let profile = ProviderProfile::for_resolved_model(model, Some(&served));
-        return profile.is_resolved_series(model, Some(&served), names);
+fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
+    match served::live(model) {
+        Some(live) => live.holds(model, names),
+        None => served_under_in(&REGISTRY, model, names),
     }
-    served::loaded(model, |_, releases| releases.iter().all(|name| names(name)))
-        .unwrap_or_else(|| served_under_in(&REGISTRY, model, names))
 }
 
 fn with_contract_names<R>(
@@ -295,10 +293,10 @@ fn with_contract_names<R>(
 }
 
 /// Evaluate `N` name predicates against the names that carry `model`'s contract under one
-/// registry read lock.
+/// read lock.
 fn served_under_each<const N: usize>(model: &str, predicates: [fn(&str) -> bool; N]) -> [bool; N] {
-    if served::behind(model).is_some() || served::loaded(model, |_, _| ()).is_some() {
-        return predicates.map(|names| served_under(model, names));
+    if let Some(live) = served::live(model) {
+        return predicates.map(|p| live.holds(model, p));
     }
     with_contract_names(
         &REGISTRY,
@@ -323,21 +321,18 @@ fn served_under_in(
 
 /// The live model's own registered names, never its outbound alias. They can decide a
 /// version only when all identify the same family; mixed names keep the request's reading.
-/// The releases its workers loaded are no claims but facts: a rule needs all of them.
+/// The release its workers `loaded` comes before them.
 fn served_series(
     model: &str,
-    family: fn(&str) -> bool,
+    loaded: Option<&str>,
+    family: impl Fn(&str) -> bool,
     matches: impl Fn(&str) -> bool,
 ) -> Option<bool> {
     if family(model) {
         return Some(matches(model));
     }
-    let loaded = served::loaded(model, |_, releases| {
-        let known = releases.iter().all(|release| served::versioned(release));
-        known.then(|| releases.iter().all(|release| matches(release)))
-    });
-    if let Some(Some(holds)) = loaded {
-        return Some(holds);
+    if let Some(release) = loaded.filter(|release| served::versioned(release)) {
+        return Some(matches(release));
     }
     let registry = REGISTRY.get()?.read().unwrap_or_else(|e| e.into_inner());
     let names = registry.get(model)?.served_contract_names();
@@ -428,7 +423,7 @@ impl ProviderProfile {
     /// Select the profile for a model id.
     ///
     /// A name takes the profile recorded for it by the workers that serve it
-    /// ([`Self::set_served_model`]) or at startup ([`Self::register_model_aliases`]): an
+    /// ([`Self::set_served_models`]) or at startup ([`Self::register_model_aliases`]): an
     /// alias resolves to its served model's profile, so the profile is the same before and
     /// after the alias is resolved into the served name. Otherwise the name
     /// decides, the way the tool and reasoning parser factories match: any
@@ -447,10 +442,10 @@ impl ProviderProfile {
     pub fn for_model(model: &str) -> Self {
         #[cfg(all(test, feature = "axum"))]
         count_for_model_call();
-        if let Some(served) = served::behind(model) {
-            return Self::for_resolved_model(model, Some(&served));
+        match served::live(model) {
+            Some(live) => live.profile,
+            None => for_model_in(&REGISTRY, model),
         }
-        served::loaded(model, |vendor, _| vendor).unwrap_or_else(|| for_model_in(&REGISTRY, model))
     }
 
     /// With no alias, keep the requested profile. For a live alias, use the served model's
@@ -461,7 +456,11 @@ impl ProviderProfile {
         let Some(served) = canonical else {
             return Self::for_model(requested);
         };
-        let own = Self::for_served_model(served);
+        Self::for_live_alias(requested, served, served::loaded(served))
+    }
+
+    fn for_live_alias(requested: &str, served: &str, loaded: Option<&str>) -> Self {
+        let own = Self::for_served_model(served, loaded);
         if own.is_vendor_contract() {
             return own;
         }
@@ -520,10 +519,11 @@ impl ProviderProfile {
         if let Some(tool_choice) = &req.tool_choice {
             crate::chat::validate_tool_choice(req, self, tool_choice)?;
         }
-        let flash =
-            self == Self::Zai && self.is_resolved_series(requested, canonical, zai::is_flash_name);
-        let k3 =
-            self == Self::Kimi && self.is_resolved_series(requested, canonical, kimi::is_k3_name);
+        // One reading of the live target for every version rule.
+        let loaded = served::loaded(canonical.unwrap_or(requested));
+        let is = |rule: fn(&str) -> bool| self.is_live_series(requested, canonical, loaded, rule);
+        let flash = self == Self::Zai && is(zai::is_flash_name);
+        let k3 = self == Self::Kimi && is(kimi::is_k3_name);
         let routed = canonical.is_some();
         if let Some(original) = req.profile_rewrites.take() {
             if !flash {
@@ -543,15 +543,9 @@ impl ProviderProfile {
             }
             Self::Minimax if routed => validate_minimax_chat(req),
             Self::Zai => {
-                let forced_thinking = flash
-                    || self.is_resolved_series(requested, canonical, zai::is_forced_thinking_name);
+                let forced_thinking = flash || is(zai::is_forced_thinking_name);
                 if (req.temperature.is_none() || req.top_p.is_none())
-                    && (forced_thinking
-                        || self.is_resolved_series(
-                            requested,
-                            canonical,
-                            zai::uses_sampling_defaults,
-                        ))
+                    && (forced_thinking || is(zai::uses_sampling_defaults))
                 {
                     zai::apply_sampling_defaults(req);
                 }
@@ -572,9 +566,7 @@ impl ProviderProfile {
             }
             Self::Kimi if k3 => {
                 kimi::apply_k3_defaults(req);
-                kimi::validate_k3(req, || {
-                    self.is_resolved_series(requested, canonical, kimi::is_k31_name)
-                })
+                kimi::validate_k3(req, || is(kimi::is_k31_name))
             }
             _ => Ok(()),
         }
@@ -584,7 +576,18 @@ impl ProviderProfile {
         self,
         requested: &str,
         canonical: Option<&str>,
-        matches: impl Fn(&str) -> bool + Copy,
+        matches: fn(&str) -> bool,
+    ) -> bool {
+        let loaded = served::loaded(canonical.unwrap_or(requested));
+        self.is_live_series(requested, canonical, loaded, matches)
+    }
+
+    fn is_live_series(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        loaded: Option<&str>,
+        matches: impl Fn(&str) -> bool,
     ) -> bool {
         // Only a live target can impose K3 rules on a K2 name or GLM-5.3 rules on a GLM-5.2
         // name. A K3.1 alias cannot give K3 a fourth effort level, nor can an alias grant Flash.
@@ -592,7 +595,10 @@ impl ProviderProfile {
             // A K2 directory cannot cancel a K3 checkpoint. On opaque targets only
             // unanimous K3 names can decide the minor version.
             Self::Kimi
-                if canonical.is_some_and(|id| kimi::is_k2_name(id) && !kimi::is_k3_name(id)) =>
+                if canonical.is_some_and(|id| {
+                    let is_k2 = |name: &str| kimi::is_k2_name(name) && !kimi::is_k3_name(name);
+                    served_series(id, loaded, is_k2, is_k2) == Some(true)
+                }) =>
             {
                 return false
             }
@@ -606,17 +612,18 @@ impl ProviderProfile {
             // accepted but cannot undo an earlier refusal. Opaque ids retain alias inference.
             return if family(requested) {
                 matches(requested)
+            } else if let Some(release) = loaded {
+                matches(release)
             } else {
-                served_under(requested, matches)
+                served_under_in(&REGISTRY, requested, matches)
             };
         };
-        served_series(served, family, matches)
+        served_series(served, loaded, family, &matches)
             .unwrap_or_else(|| Self::from_model_segments(requested) == self && matches(requested))
     }
 
-    fn for_served_model(model: &str) -> Self {
-        let loaded = served::loaded(model, |vendor, _| vendor);
-        let contract = loaded.or_else(|| {
+    fn for_served_model(model: &str, loaded: Option<&str>) -> Self {
+        let contract = loaded.map(Self::from_model_segments).or_else(|| {
             let registry = REGISTRY.get()?.read().unwrap_or_else(|e| e.into_inner());
             registry.get(model)?.served_contract()
         });
@@ -2187,7 +2194,7 @@ mod tests {
             // The served name keeps the contract beside its own alias, which
             // a request that names it still follows.
             assert_eq!(
-                ProviderProfile::for_served_model(served),
+                ProviderProfile::for_served_model(served, None),
                 ProviderProfile::DeepSeek,
                 "{served}"
             );
@@ -2208,7 +2215,7 @@ mod tests {
             ProviderProfile::DeepSeek
         );
         assert_eq!(
-            ProviderProfile::for_served_model(SERVED),
+            ProviderProfile::for_served_model(SERVED, None),
             ProviderProfile::DeepSeek
         );
     }
@@ -2305,11 +2312,11 @@ mod tests {
             ProviderProfile::DeepSeek
         );
         assert_eq!(
-            ProviderProfile::for_served_model(SERVED),
+            ProviderProfile::for_served_model(SERVED, None),
             ProviderProfile::OpenAi
         );
         assert_eq!(
-            ProviderProfile::for_served_model(OPAQUE),
+            ProviderProfile::for_served_model(OPAQUE, None),
             ProviderProfile::DeepSeek
         );
         assert_eq!(
@@ -2325,7 +2332,7 @@ mod tests {
             ProviderProfile::DeepSeek
         );
         assert_eq!(
-            ProviderProfile::for_served_model("/models/unregistered-checkpoint"),
+            ProviderProfile::for_served_model("/models/unregistered-checkpoint", None),
             ProviderProfile::Generic
         );
     }
