@@ -125,6 +125,8 @@ fn zeroed(len: usize) -> Result<Vec<u8>, TryReserveError> {
 /// 8-thread decode+wire burst in one class while keeping the lock-held scan O(1).
 const MATCH_SCAN: usize = 16;
 
+/// Cleared takes pass `prefer_len == 0`: any idle buffer costs them the same, so an empty one
+/// goes to them first and the initialized ones stay for sized takes.
 fn pop_best(slot: &mut Vec<Vec<u8>>, prefer_len: usize) -> Option<Vec<u8>> {
     let floor = slot.len().saturating_sub(MATCH_SCAN);
     for index in (floor..slot.len()).rev() {
@@ -1249,6 +1251,63 @@ mod tests {
     }
 
     #[test]
+    fn cleared_takes_prefer_empty_buffer_over_newer_exact_length() {
+        static CLEARED_POOL: BufferPool = BufferPool::new();
+        let len = SMALLEST + 37;
+        let cap = 2 * SMALLEST;
+        with_pool(&CLEARED_POOL, || {
+            let _ = CLEARED_POOL.trim_if_quiet() + CLEARED_POOL.trim_if_quiet();
+            let empty = take_empty(len).unwrap();
+            let mut warm = take_kept(len);
+            warm.fill(0x3C);
+            let (empty_ptr, warm_ptr) = (empty.as_ptr(), warm.as_ptr());
+            assert_ne!(empty_ptr, warm_ptr);
+            assert_eq!((empty.len(), empty.capacity()), (0, cap));
+            assert_eq!((warm.len(), warm.capacity()), (len, cap));
+
+            recycle(empty);
+            recycle(warm);
+            let mut z = take_zeroed(len);
+            assert_eq!(
+                (z.as_ptr(), z.len(), z.capacity()),
+                (empty_ptr, len, cap),
+                "take_zeroed must pick the empty buffer and spare the exact-length one"
+            );
+            assert!(z.iter().all(|&b| b == 0));
+            let s1 = try_take(len).unwrap();
+            assert_eq!(
+                (s1.as_ptr(), s1.len(), s1.capacity()),
+                (warm_ptr, len, cap),
+                "following sized take must receive the spared exact-length buffer"
+            );
+            #[cfg(not(debug_assertions))]
+            assert_eq!((s1[0], s1[len - 1]), (0x3C, 0x3C));
+
+            z.clear();
+            recycle(z);
+            recycle(s1);
+            let e = take_empty(len).unwrap();
+            assert_eq!(
+                (e.as_ptr(), e.len(), e.capacity()),
+                (empty_ptr, 0, cap),
+                "take_empty must pick the empty buffer and spare the exact-length one"
+            );
+            let s2 = try_take(len).unwrap();
+            assert_eq!(
+                (s2.as_ptr(), s2.len(), s2.capacity()),
+                (warm_ptr, len, cap),
+                "following sized take must receive the spared exact-length buffer"
+            );
+            #[cfg(not(debug_assertions))]
+            assert_eq!((s2[0], s2[len - 1]), (0x3C, 0x3C));
+            recycle(e);
+            recycle(s2);
+            let _ = CLEARED_POOL.trim_if_quiet() + CLEARED_POOL.trim_if_quiet();
+            assert_eq!(CLEARED_POOL.held(), 0);
+        });
+    }
+
+    #[test]
     fn poisoned_pool_keeps_wire_and_decode_buffers_paired_and_exact_len() {
         use crate::{
             encoder_inputs::{EncoderDtype, EncoderInput},
@@ -1278,7 +1337,15 @@ mod tests {
         static POISONED: BufferPool = BufferPool::new();
 
         for processor in processors {
-            let (clean_bytes, clean_cap, clean_internal) = on_caller(|| {
+            let want_bytes = on_caller(|| {
+                processor
+                    .preprocess(&[&image])
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap()
+            });
+            let (wire_len, clean_cap, clean_internal) = on_caller(|| {
                 with_pool(&CLEAN, || {
                     let _ = CLEAN.trim_if_quiet() + CLEAN.trim_if_quiet();
                     let out = processor
@@ -1289,14 +1356,14 @@ mod tests {
                     let _ = CLEAN.trim_if_quiet() + CLEAN.trim_if_quiet();
                     match out.encoder_input {
                         EncoderInput::Wire { bytes, .. } => {
-                            let cap = bytes.capacity();
-                            (bytes, cap, internal)
+                            let (len, cap) = (bytes.len(), bytes.capacity());
+                            (len, cap, internal)
                         }
                         other => panic!("expected Wire, got {other:?}"),
                     }
                 })
             });
-            let wire_len = clean_bytes.len();
+            assert_eq!(wire_len, want_bytes.len());
             assert_eq!(class_capacity(decode_len), class_capacity(wire_len));
 
             on_caller(|| {
@@ -1326,8 +1393,8 @@ mod tests {
                         assert_eq!(bytes.as_ptr(), w_ptr);
                         assert_eq!((bytes.len(), bytes.capacity()), (wire_len, clean_cap));
                         assert_eq!(
-                            bytes, clean_bytes,
-                            "poisoned buffer must be overwritten on round {round}"
+                            bytes, want_bytes,
+                            "poisoned buffer must match independent preprocess on round {round}"
                         );
                         dec.fill(0x5A);
                         bytes.fill(0x5A);
