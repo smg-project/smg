@@ -68,8 +68,9 @@ pub struct TokenizerConfigRequest {
     /// the step succeeds on a duplicate and uses the existing ID.
     #[serde(default)]
     pub fail_on_duplicate: bool,
-    /// Worker registration sets this so a new entry is released with the model's last worker.
-    /// Startup and operator requests leave it false.
+    /// Worker registration sets this: a new entry is released with the model's last worker, and a
+    /// source that does not load falls back to a gRPC worker's bundle. Startup and operator
+    /// requests leave it false.
     #[serde(skip)]
     pub for_worker: bool,
 }
@@ -1199,13 +1200,10 @@ async fn load_tokenizer(
             return Err(error.to_string())
         }
         Err(local_err) => {
+            debug!("Local tokenizer load failed for source '{source}': {local_err:?}");
             let Some(attempt) = worker_attempt else {
                 return Err(local_err.to_string());
             };
-            debug!(
-                    "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
-                    source, local_err
-                );
 
             fetch_tokenizer_from_worker(
                 app_context,

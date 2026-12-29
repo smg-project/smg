@@ -90,6 +90,15 @@ fn names_a_local_path(source: &str) -> bool {
         || Path::new(source).exists()
 }
 
+/// The startup tokenizer source, when it is a local path that this host does not have: validation
+/// leaves such a path to the gRPC workers.
+pub(crate) fn tokenizer_source_on_workers_alone(config: &RouterConfig) -> Option<&str> {
+    let source = config.tokenizer_path.as_deref();
+    let source = source.or(config.model_path.as_deref())?;
+    let missing = Path::new(source).try_exists().is_ok_and(|found| !found);
+    (missing && names_a_local_path(source)).then_some(source)
+}
+
 /// The connection mode reflects startup URLs alone; IGW may accept a `grpc://` URL via `POST
 /// /workers`, and discovery addresses have their mode probed at registration.
 fn a_grpc_worker_may_register(config: &RouterConfig) -> bool {
