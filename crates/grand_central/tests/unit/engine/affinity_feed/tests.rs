@@ -34,7 +34,7 @@ fn a_read_behind_a_draw_searches_the_rows_named_and_keeps_no_cursor() {
     let holders = [(1, 4), (4, 9), (9, 3)].map(|(row, overlap_blocks)| AffinityHolder {
         row,
         overlap_blocks,
-        predicted_blocks: 0,
+        predicted_blocks: u32::from(row == 4),
     });
     let whole = AffinityRows {
         holders: &holders,
