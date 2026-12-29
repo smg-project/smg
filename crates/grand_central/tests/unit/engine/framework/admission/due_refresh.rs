@@ -2,9 +2,10 @@
 
 use std::{
     cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Write as _,
-    panic::{catch_unwind, panic_any, AssertUnwindSafe},
+    ops::Range,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             AtomicU8,
@@ -121,9 +122,9 @@ impl Fleet {
         self.monitor.flush_pushed_for_test();
     }
 
-    fn publish(&self, at: Instant) {
+    fn publish(&self, at: Instant) -> u64 {
         self.admitted
-            .reported(&self.monitor.load_snapshot(), &self.clock, at);
+            .reported(&self.monitor.load_snapshot(), &self.clock, at)
     }
 
     fn refresh(&self, at: Instant) -> bool {
@@ -134,29 +135,92 @@ impl Fleet {
         self.admitted.valid_through.load(Relaxed)
     }
 
-    fn held(&self) -> usize {
-        self.admitted.kept.lock().workers.len()
+    fn sweep(&self, early: bool, at: Instant) -> u64 {
+        self.admitted.swept_as(early, &self.clock, at).1
     }
 
-    /// The slow recount: each held worker's own bound against the published first and the index,
-    /// which may hold an entry early once a refresh has `walked`.
-    fn assert_index_holds(&self, walked: bool, behind: &str) {
+    fn bound_of(&self, worker: &Arc<dyn Worker>) -> u64 {
+        self.admitted.kept.lock().workers[&(worker_id(&**worker), 0)].valid_through
+    }
+
+    /// What a refresh at `at` is to visit: nobody, the due workers, or past a quarter of them all.
+    fn to_visit(&self, at: Instant) -> (usize, bool) {
+        let over = |bound| bound == 0 || bound < self.clock.micros(at);
         let kept = self.admitted.kept.lock();
-        let bounds = kept
+        let due = kept.expiries.iter().filter(|entry| over(entry.0)).count();
+        let held = kept.workers.len();
+        let walks = over(self.through()) && due > held / 4;
+        let few = if over(self.through()) { due } else { 0 };
+        (if walks { held } else { few }, walks)
+    }
+
+    /// The slow recount behind any pass, ended or not: the index has each worker where that worker
+    /// says and nobody else. That is at its bound or ahead of it, at a bound among the `over`.
+    fn assert_index_holds(&self, over: Range<u64>, behind: &str) {
+        let kept = self.admitted.kept.lock();
+        let said = kept
             .workers
             .iter()
-            .map(|(&key, held)| (held.valid_through, key));
-        let finite: BTreeSet<_> = bounds.filter(|&(at, _)| at != u64::MAX).collect();
-        let first = finite.first().map_or(u64::MAX, |&(at, _)| at);
-        assert_eq!(self.through(), first, "the published bound {behind}");
-        if walked {
-            let in_time = |&(at, key): &_| kept.expiries.iter().any(|e| e.1 == key && e.0 <= at);
-            assert!(finite.iter().all(in_time), "a bound is late {behind}");
-        } else {
-            assert_eq!(kept.expiries, finite, "the index {behind}");
+            .map(|(key, held)| (held.indexed_at, *key));
+        let said: BTreeSet<_> = said.filter(|entry| entry.0 != u64::MAX).collect();
+        assert_eq!(kept.expiries, said, "the index {behind}");
+        for (key, held) in &kept.workers {
+            let (entry, bound) = (held.indexed_at, held.valid_through);
+            assert!(
+                entry == bound || (entry < bound && over.contains(&entry)),
+                "{key:?} stands at {entry}, its bound is {bound} {behind}"
+            );
         }
     }
+
+    /// No later than the first bound, and ahead of it only where the index is.
+    fn assert_first_bound_is_published(&self, behind: &str) {
+        let kept = self.admitted.kept.lock();
+        let bounds = kept.workers.values().map(|held| held.valid_through);
+        let entries = kept.expiries.iter().map(|entry| entry.0);
+        let [entry, bound] = [entries.min(), bounds.min()].map(|at| at.unwrap_or(u64::MAX));
+        let through = self.through();
+        assert!(
+            entry <= through && through <= bound,
+            "{entry} {through} {bound} {behind}"
+        );
+    }
 }
+
+/// What a pass runs into: a worker whose reads panic, and a panic of its own at a later look.
+struct Trouble<'a> {
+    faulty: Option<&'a AtomicU8>,
+    unwinds: Option<usize>,
+}
+
+impl Trouble<'_> {
+    /// `None` where the pass unwound.
+    fn meets<T>(&self, pass: impl FnOnce() -> T) -> Option<T> {
+        fn unwind_behind(looks: usize) {
+            look::at_the_look(move || match looks.checked_sub(1) {
+                Some(looks) => unwind_behind(looks),
+                None => resume_unwind(Box::new("a pass that unwinds")),
+            });
+        }
+        if let Some(mask) = self.faulty {
+            mask.store(PANIC_ROUTING_STATE, SeqCst);
+        }
+        if let Some(looks) = self.unwinds {
+            unwind_behind(looks);
+        }
+        let ended = catch_unwind(AssertUnwindSafe(pass)).ok();
+        look::at_the_look(|| {});
+        if let Some(mask) = self.faulty {
+            mask.store(0, SeqCst);
+        }
+        ended
+    }
+}
+
+const UNWINDS: Trouble<'static> = Trouble {
+    faulty: None,
+    unwinds: Some(0),
+};
 
 const SHORT: Duration = Duration::from_secs(2);
 const LONG: Duration = Duration::from_secs(9);
@@ -204,7 +268,8 @@ async fn a_refresh_visits_only_the_due_worker_and_latches_only_its_rooms() {
 
     assert_eq!(visits(|| assert!(!fleet.refresh(past + TICK))), 1);
     assert!(!next.open() && other.open());
-    fleet.assert_index_holds(false, "behind the second worker's bound");
+    fleet.assert_index_holds(0..0, "behind the second worker's bound");
+    fleet.assert_first_bound_is_published("behind the second worker's bound");
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -223,10 +288,15 @@ async fn a_refresh_walks_the_fleet_where_more_than_a_quarter_is_due() {
         let past = start + SHORT + TICK;
         assert_eq!(visits(|| assert!(!fleet.refresh(past))), visited, "{due}");
         assert!(!limits.open() && other.open(), "{due}");
-        fleet.assert_index_holds(due == 3, "behind the first refresh");
+        let over = if due == 3 {
+            fleet.clock.micros(past)
+        } else {
+            0
+        };
+        fleet.assert_index_holds(0..over, "behind the first refresh");
 
         fleet.publish(past);
-        fleet.assert_index_holds(false, "behind a publication");
+        fleet.assert_index_holds(0..0, "behind a publication");
         let last = past + Duration::from_millis(1);
         assert_eq!(visits(|| assert!(!fleet.refresh(last))), 1, "{due}");
     }
@@ -252,17 +322,20 @@ async fn a_refresh_that_finds_its_due_worker_ready_again_reopens_the_room() {
     assert!(limits.open());
 }
 
-/// Every pass that writes a bound runs in a random order, two objects to an address.
+/// Every pass that writes a bound runs in a random order, two objects to an address. Some passes
+/// meet a worker whose reads panic, some unwind part of the way through, and some read the clock
+/// before the pass ahead of them did.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn the_index_of_bounds_equals_a_recount_behind_every_pass() {
+async fn the_index_of_bounds_holds_behind_every_pass() {
     const WORKERS: usize = 12;
-    let mask = Arc::new(AtomicU8::new(0));
-    let first = ready("held", WORKERS);
-    let second = ready("held", WORKERS);
-    let second: Vec<_> = second
-        .into_iter()
-        .map(|worker| panicking_reads(worker, Arc::clone(&mask)))
-        .collect();
+    let masks = [(); 3].map(|()| Arc::new(AtomicU8::new(0)));
+    let wrapped = || -> Vec<_> {
+        let workers = ready("held", WORKERS).into_iter().enumerate();
+        workers
+            .map(|(at, worker)| panicking_reads(worker, Arc::clone(&masks[at % 3])))
+            .collect()
+    };
+    let (first, second) = (wrapped(), wrapped());
     let fleet = Fleet::of(&first, [SHORT, LONG], ENFORCE);
     let mut seed = 0x9e37_79b9_u64;
     let mut roll = |below: usize| {
@@ -272,68 +345,104 @@ async fn the_index_of_bounds_equals_a_recount_behind_every_pass() {
         usize::try_from(seed >> 40).expect("24 bits") % below
     };
     let mut lists: [Option<Workers>; 3] = [None, None, None];
-    let mut now = fleet.start;
-    let (mut walked, mut walks, mut sparse) = (false, 0, 0);
-    for step in 0..8_000 {
-        now += Duration::from_millis(u64::try_from(roll(500)).expect("small"));
-        if step == 7_000 {
+    let (mut latest, mut over) = (fleet.start, 0..0);
+    let mut met: BTreeMap<String, usize> = BTreeMap::new();
+    for step in 0..10_000 {
+        let mut millis = |below| Duration::from_millis(u64::try_from(roll(below)).expect("small"));
+        latest += millis(700);
+        let behind_by = millis(4_000).saturating_sub(Duration::from_secs(3));
+        let now = (latest - behind_by).max(fleet.start);
+        if step == 9_500 {
             fleet.admitted.hear_no_report();
+            over = 0..0;
+            fleet.assert_index_holds(over.clone(), "behind the end of the reports");
         }
-        let pass = match roll(16) {
-            0..=4 => {
-                fleet.report([&first[roll(WORKERS)], &first[roll(WORKERS)]], now);
-                fleet.publish(now);
-                "behind a report"
+        let mask = &*masks[roll(3)];
+        let trouble = Trouble {
+            faulty: (roll(4) == 0).then_some(mask),
+            unwinds: (roll(4) == 0).then(|| roll(3)),
+        };
+        let (pass, faults) = match roll(16) {
+            0 | 1 => {
+                fleet.report([(); 3].map(|()| &first[roll(WORKERS)]), now);
+                ("a report", trouble.meets(|| fleet.publish(now)))
             }
-            5 => {
-                for worker in &first {
-                    fleet.report([worker], now);
-                }
-                fleet.publish(now);
-                "behind a gap in the reports"
+            2 => {
+                fleet.report(&first, now);
+                ("a report", trouble.meets(|| fleet.publish(now)))
             }
-            6..=12 => {
-                let seen = visits(|| _ = fleet.refresh(now));
-                let walk = seen > fleet.held() / 4;
-                walked |= walk;
-                walks += usize::from(walk);
-                sparse += usize::from(seen != 0 && !walk);
-                "behind a refresh"
+            3..=12 => {
+                let (visited, walks) = fleet.to_visit(now);
+                let pass = match (visited, walks) {
+                    (0, _) => continue,
+                    (_, true) => "a walk",
+                    (_, false) => "an indexed refresh",
+                };
+                let mut faults = 0;
+                let refresh = || visits(|| faults = fleet.admitted.refresh(&fleet.clock, now).1);
+                let seen = trouble.meets(refresh);
+                assert!(seen.is_none_or(|seen| seen == visited), "{pass}: {seen:?}");
+                (pass, seen.map(|_| faults))
             }
             13 => {
-                drop(fleet.admitted.swept_as(roll(2) == 0, &fleet.clock, now));
-                walked = false;
-                "behind a sweep"
-            }
-            14 => {
-                mask.store(PANIC_ROUTING_STATE, SeqCst);
-                if roll(2) == 0 {
-                    walked |= visits(|| _ = fleet.refresh(now)) > fleet.held() / 4;
-                } else {
-                    fleet.publish(now);
-                }
-                mask.store(0, SeqCst);
-                "behind a read that panicked"
+                let status = [WorkerStatus::Ready, WorkerStatus::NotReady][roll(2)];
+                first[roll(WORKERS)].set_status(status);
+                let early = roll(2) == 0;
+                ("a sweep", trouble.meets(|| fleet.sweep(early, now)))
             }
             _ => {
                 let pool = roll(lists.len());
                 lists[pool] = None;
                 let some = (0..WORKERS).filter_map(|at| match roll(4) {
-                    0 | 1 => None,
-                    2 => Some(Arc::clone(&first[at])),
-                    _ => Some(Arc::clone(&second[at])),
+                    0 => None,
+                    1 => Some(Arc::clone(&second[at])),
+                    _ => Some(Arc::clone(&first[at])),
                 });
                 let some: Vec<_> = some.collect();
-                lists[pool] = Some(fleet.list(&format!("room-{pool}"), &some, now).1);
-                "behind a join"
+                let room = format!("room-{pool}");
+                lists[pool] = trouble.meets(|| fleet.list(&room, &some, now).1);
+                ("a join", lists[pool].as_ref().map(|_| 0))
             }
         };
-        fleet.assert_index_holds(walked, &format!("{pass}, step {step}"));
+        let how = match faults {
+            None => ", unwound",
+            Some(0) => "",
+            Some(_) => ", with a fault",
+        };
+        *met.entry(format!("{pass}{how}")).or_default() += 1;
+        let at = fleet.clock.micros(now);
+        match (pass, faults) {
+            ("a walk", _) => over = 0..at.max(over.end),
+            (_, None) => {}
+            ("a sweep" | "a join", _) => over = 0..0,
+            _ => over.start = at.max(over.start),
+        }
+        let behind = format!("behind {pass}{how}, step {step}");
+        fleet.assert_index_holds(over.clone(), &behind);
+        if faults.is_some() {
+            fleet.assert_first_bound_is_published(&behind);
+        }
     }
-    assert!(
-        walks > 100 && sparse > 100,
-        "{walks} walks, {sparse} by index"
-    );
+    for pass in [
+        "a walk",
+        "an indexed refresh",
+        "a report",
+        "a sweep",
+        "a join",
+    ] {
+        let unwound = format!("{pass}, unwound");
+        assert!(
+            met.get(&unwound).is_some_and(|&n| n > 10),
+            "{unwound}: {met:?}"
+        );
+    }
+    for pass in ["a walk", "an indexed refresh"] {
+        let faulty = format!("{pass}, with a fault");
+        assert!(
+            met.get(&faulty).is_some_and(|&n| n > 10),
+            "{faulty}: {met:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -348,16 +457,68 @@ async fn a_refresh_that_unwinds_leaves_its_worker_to_the_next_one() {
     fleet.publish(start);
 
     let past = start + SHORT + TICK;
-    look::at_the_look(|| panic_any("a refresh that unwinds"));
-    let unwound = catch_unwind(AssertUnwindSafe(|| fleet.refresh(past)));
-    assert!(unwound.is_err());
+    assert!(UNWINDS.meets(|| fleet.refresh(past)).is_none());
     assert!(due.open(), "the pass ended ahead of its latch");
     let latch = other.latch.load(Relaxed);
 
     let _ = fleet.refresh(past);
     assert!(!due.open(), "the next request closes the room");
     assert_ne!(other.latch.load(Relaxed), latch, "and latches every room");
-    fleet.assert_index_holds(false, "behind the second refresh");
+    fleet.assert_index_holds(0..0, "behind the second refresh");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_sweep_that_unwinds_behind_a_walk_leaves_every_worker_to_the_next_refresh() {
+    let workers = ready("swept", 4);
+    let fleet = Fleet::of(&workers, [SHORT, LONG], ENFORCE);
+    let (start, second) = (fleet.start, Duration::from_secs(1));
+    fleet.report([&workers[0]], start);
+    fleet.report(&workers[1..], start + second);
+    let (_, _list) = fleet.list("swept", &workers[..1], start);
+    let (_, _others) = fleet.list("others", &workers[1..], start);
+    fleet.publish(start);
+    let walk = start + second + SHORT + TICK;
+    assert_eq!(visits(|| assert!(!fleet.refresh(walk))), 4);
+
+    // The sweep restates the one worker whose readiness moved, and ends there.
+    workers[0].set_status(WorkerStatus::NotReady);
+    assert!(UNWINDS.meets(|| fleet.sweep(false, walk)).is_none());
+    let second_ends = fleet.clock.micros(start + LONG);
+    assert_eq!(fleet.bound_of(&workers[0]), second_ends);
+
+    let past = start + LONG + TICK;
+    let _ = fleet.refresh(past);
+    let bound = fleet.bound_of(&workers[0]);
+    assert_eq!(
+        bound,
+        u64::MAX,
+        "the refresh found it: no signal of it stands"
+    );
+    fleet.assert_index_holds(
+        0..fleet.clock.micros(past),
+        "behind the refresh after the sweep",
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_worker_that_leaves_behind_a_walk_is_not_due_at_the_next_refresh() {
+    let workers = ready("left", 8);
+    let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
+    let start = fleet.start;
+    fleet.report(&workers[..3], start);
+    fleet.report([&workers[3]], start + TICK);
+    fleet.report(&workers[4..], start + Duration::from_secs(1));
+    let (_, leaves) = fleet.list("leaves", &workers[..3], start);
+    let (_, _stays) = fleet.list("stays", &workers[3..], start);
+    fleet.publish(start);
+    let past = start + SHORT + TICK;
+    assert_eq!(visits(|| assert!(!fleet.refresh(past))), 8);
+
+    drop(leaves);
+    let (_, _nobody) = fleet.list("leaves", &[], past);
+    let next = visits(|| assert!(!fleet.refresh(past + TICK)));
+    assert_eq!(next, 1, "one worker of the five that stay is due");
+    fleet.assert_index_holds(0..0, "behind the second refresh");
 }
 
 /// `SMG_REFRESH_CELL` picks one cell, as `2048 half next`, for an instruction count.

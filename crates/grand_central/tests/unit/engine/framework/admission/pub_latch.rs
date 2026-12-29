@@ -20,6 +20,7 @@ use smg_worker::{
 };
 
 use super::{
+    super::{update_expiry, Kept},
     index, interleaved, load_limit, look, room_holding, worker_id, Admitted, DecisionClock, Hold,
     IncrementalSink, Key, LoadLimitRule, OwnLimit, Part, QueuedSample, SignalSample, Target,
     COUNT_ONLY, FIRST, MAX_AGE, MODEL, QUEUED,
@@ -313,11 +314,19 @@ async fn incremental_publication_expiry_and_no_report_latch_only_due_rooms() {
     admitted.staffed(&lim_d, 0, (&list_d, &ids_d, None), Some(&s0), &clock, t0);
     admitted.reported(&s0, &clock, t0);
 
-    // 1. A publication that mends an entry left early by an unwound pass must not latch adm-a.
+    // 1. A publication that moves an entry left early by a refresh's walk must not latch adm-a.
     let t_brief = t0 + Duration::from_secs(2) + Duration::from_millis(10);
     admitted.refresh(&clock, t_brief);
     assert!(lim_a.open(), "brief expiry alone must leave adm-a open");
-    admitted.kept.lock().expiries.insert((1, (id_a, 0)));
+    {
+        let Kept {
+            workers, expiries, ..
+        } = &mut *admitted.kept.lock();
+        let held = workers.get_mut(&(id_a, 0)).expect("a held");
+        let until = std::mem::replace(&mut held.valid_through, 1);
+        update_expiry(expiries, (id_a, 0), held);
+        held.valid_through = until;
+    }
     let latch_a_before = lim_a.latch.load(Relaxed);
     let latch_c_before = lim_c.latch.load(Relaxed);
     let t_promo = t_brief + Duration::from_millis(50);
@@ -721,10 +730,12 @@ async fn publication_after_interrupted_sweep_and_join_latches_every_room() {
 
     // Interrupted refresh (forced via zero worker bound).
     {
-        let mut kept = admitted.kept.lock();
-        let held = kept.workers.get_mut(&(id_c, 0)).expect("c held");
+        let Kept {
+            workers, expiries, ..
+        } = &mut *admitted.kept.lock();
+        let held = workers.get_mut(&(id_c, 0)).expect("c held");
         held.valid_through = 0;
-        kept.expiries.insert((0, (id_c, 0)));
+        update_expiry(expiries, (id_c, 0), held);
     }
     admitted.valid_through.store(0, Relaxed);
     let ref_unwound = catch_unwind(AssertUnwindSafe(|| {

@@ -1882,6 +1882,8 @@ struct Held {
     samples: Vec<ReportSample>,
     cells: SignalCells,
     valid_through: u64,
+    /// Where `Kept::expiries` has this worker, `u64::MAX` for nowhere.
+    indexed_at: u64,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
     of: Vec<Member>,
@@ -1902,6 +1904,7 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
+            indexed_at: u64::MAX,
             usage_panic_state: AtomicU8::new(0),
             of: Vec::new(),
         }
@@ -2644,8 +2647,8 @@ struct Kept {
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
     unobservable: Unobservable,
-    /// Each finite `Held::valid_through`, for a request to find its due workers by. A refresh's walk
-    /// or an unwind can leave an entry early; none may be late or missing.
+    /// Each worker's finite `indexed_at`: its `valid_through` or, behind a refresh's walk, an earlier
+    /// bound that is over. A bound that moved goes here before any code that can unwind.
     expiries: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
     /// Keys whose last read or restate failed, or that a sweep rebound, with any unread request
@@ -2660,7 +2663,10 @@ struct Kept {
     share_changed: bool,
 }
 
-fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u64) {
+/// Moves the worker's entry to its bound.
+fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, held: &mut Held) {
+    let new = held.valid_through;
+    let old = std::mem::replace(&mut held.indexed_at, new);
     if old == new {
         return;
     }
@@ -2674,14 +2680,10 @@ fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u
 
 fn next_live_expiry(workers: &FxHashMap<Key, Held>, expiries: &mut BTreeSet<(u64, Key)>) -> u64 {
     while let Some(&(at, key)) = expiries.first() {
-        let current = workers.get(&key).map(|h| h.valid_through);
-        if current == Some(at) {
+        if workers.contains_key(&key) {
             return at;
         }
         expiries.pop_first();
-        if let Some(until) = current.filter(|&u| u != u64::MAX) {
-            expiries.insert((until, key));
-        }
     }
     u64::MAX
 }
@@ -2824,17 +2826,17 @@ fn rebind_held(
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
 ) -> (Arc<dyn Worker>, bool) {
-    let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
     #[cfg(test)]
     tests::run_the_rebind_step(worker);
     let mut incoming = Held::of(worker);
     incoming.valid_through = 0;
+    incoming.indexed_at = held.indexed_at;
     if held.filed != incoming.filed {
         unindex_url(by_url, &held.filed, key);
         index_url(by_url, &incoming.filed, key);
     }
-    update_expiry(expiries, key, old_valid, 0);
+    update_expiry(expiries, key, &mut incoming);
     held.stand_as(incoming, key, wake)
 }
 
@@ -3499,6 +3501,7 @@ impl Admitted {
         for (&key, held) in workers.iter_mut() {
             held.forget_report();
             held.valid_through = 0;
+            held.indexed_at = 0;
             expiries.insert((0, key));
         }
         *last_cursor = LoadCursor::default();
@@ -4116,13 +4119,9 @@ impl Admitted {
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
                 mark_dirty(dirty, key, held.ranks);
                 unindex_url(by_url, &held.filed, key);
-                update_expiry(expiries, key, held.valid_through, u64::MAX);
+                expiries.remove(&(held.indexed_at, key));
                 retry.remove(&key);
                 deferred_workers.push(held.worker);
-            }
-            if is_sweep {
-                expiries
-                    .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
             }
             // Publish before reading credit: a send writes credit before reading this table, and
             // sequential consistency lets a send missed by the first restate see the joining
@@ -4163,15 +4162,9 @@ impl Admitted {
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
         let mut scoped_latch = false;
-        // Past a quarter of the workers, walking them all costs a request less than the index does.
-        // The walk leaves their entries early, for a publication or the sweep to put right.
-        let walks = refresh && {
-            let quarter = workers.len() / 4;
-            let due = expiries
-                .iter()
-                .take_while(|&&(at, _)| at == 0 || now_micros > at);
-            due.take(quarter + 1).count() > quarter
-        };
+        // Past a quarter due, a walk over all workers costs less. It leaves their entries early.
+        let due = expiries.iter().take_while(|entry| entry.0 < now_micros);
+        let walks = refresh && due.take(workers.len() / 4 + 1).count() > workers.len() / 4;
         let through = if let Some(changed_urls) = incremental {
             scoped_latch = true;
             let mut pending = if retry.is_empty() {
@@ -4183,11 +4176,10 @@ impl Admitted {
                 let Some(held) = workers.get_mut(&key) else {
                     return;
                 };
-                let old = held.valid_through;
                 let was_pending = pend.is_some();
                 let retained = pend.flatten().filter(|_| !no_report);
                 let out = (&mut *retry, &mut cleared, &mut *payloads);
-                let (until, woke, _) = held.step_update(
+                let (_, woke, _) = held.step_update(
                     key,
                     (None, published, retained.as_deref()),
                     ctx,
@@ -4199,7 +4191,7 @@ impl Admitted {
                         pending_latches.push(m.load_limits.number());
                     }
                 }
-                update_expiry(expiries, key, old, until);
+                update_expiry(expiries, key, held);
                 reopened |= woke;
             };
             for url in changed_urls {
@@ -4281,10 +4273,7 @@ impl Admitted {
                     keep_stale(&mut stale_gens, known, held);
                 }
                 if whole || published.is_some() || !ok {
-                    update_expiry(expiries, key, old, until);
-                    if is_sweep && old == until && until != u64::MAX {
-                        expiries.insert((until, key));
-                    }
+                    update_expiry(expiries, key, held);
                 }
                 through = through.min(until);
                 reopened |= woke;
@@ -4449,7 +4438,6 @@ impl Admitted {
         payloads: &mut DeferredPayloads,
     ) -> bool {
         let mut reopened = false;
-        let mut reinsert_zero = Vec::new();
         while let Some(&(at, key)) = expiries.first() {
             if at != 0 && now_micros <= at {
                 break;
@@ -4460,6 +4448,7 @@ impl Admitted {
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads);
                 // Only now: an unwind above leaves the worker to the next pass.
                 expiries.pop_first();
+                held.indexed_at = u64::MAX;
                 if let Some(pending) = pending_latches.as_mut().filter(|_| due) {
                     for m in &held.of {
                         pending.push(m.load_limits.number());
@@ -4470,18 +4459,12 @@ impl Admitted {
                     retry.entry(key).or_insert(None);
                     continue;
                 };
-                if until == 0 {
-                    reinsert_zero.push(key);
-                } else if until != u64::MAX {
-                    expiries.insert((until, key));
-                }
+                debug_assert!(until >= now_micros.max(1), "this loop ends");
+                update_expiry(expiries, key, held);
                 reopened |= woke;
             } else {
                 expiries.pop_first();
             }
-        }
-        for key in reinsert_zero {
-            expiries.insert((0, key));
         }
         reopened
     }
