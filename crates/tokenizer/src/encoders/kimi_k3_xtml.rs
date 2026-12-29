@@ -125,12 +125,12 @@ impl KimiXtml {
     }
 }
 
-const OPEN_TOKEN: &str = "<|open|>";
-const CLOSE_TOKEN: &str = "<|close|>";
-const SEP_TOKEN: &str = "<|sep|>";
-const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
+pub(super) const OPEN_TOKEN: &str = "<|open|>";
+pub(super) const CLOSE_TOKEN: &str = "<|close|>";
+pub(super) const SEP_TOKEN: &str = "<|sep|>";
+pub(super) const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 /// The gateway's per-image anchor (`KimiK3VisionSpec::placeholder_token`).
-const MEDIA_ANCHOR: &str = "<|media_pad|>";
+pub(super) const MEDIA_ANCHOR: &str = "<|media_pad|>";
 
 mod static_attr {
     /// A `'static` XTML attribute value with no `&` or `"`: `static_attr!` checks
@@ -239,6 +239,94 @@ impl std::ops::Deref for PendingIds {
     }
 }
 
+/// Cold-path fallible initializer (`OnceLock::get_or_try_init` is unstable on
+/// `1.100.0`): one `Mutex<()>` serializes slot fills and stores on `Ok` only;
+/// `PoisonError::into_inner` is safe since the lock guards only ordering.
+#[cold]
+#[inline(never)]
+fn fill_once_slot<'a>(
+    lock: &Mutex<()>,
+    slot: &'a OnceLock<Box<[u32]>>,
+    encode: impl FnOnce() -> Result<Vec<u32>>,
+) -> Result<(&'a [u32], bool)> {
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ids) = slot.get() {
+        return Ok((ids, false));
+    }
+    let encoded = encode()?.into_boxed_slice();
+    Ok((slot.get_or_init(|| encoded), true))
+}
+
+/// Per-tokenizer cache of encoded IDs for Kimi K3's constant static segments
+/// (`STATIC_TAG_COUNT` fixed slots). Hits read lock-free via [`Self::get`];
+/// misses serialize in [`Self::fill`] and leave the slot empty on error.
+#[derive(Default)]
+pub(crate) struct StaticTagIdCache {
+    slots: [OnceLock<Box<[u32]>>; super::STATIC_TAG_COUNT],
+    #[cfg(debug_assertions)]
+    slot_tags: [OnceLock<(String, bool)>; super::STATIC_TAG_COUNT],
+    fill_lock: Mutex<()>,
+}
+
+impl StaticTagIdCache {
+    #[cfg(debug_assertions)]
+    fn check_debug_key(&self, slot_idx: usize, seg: &PromptSegment) {
+        if let Some((ct, cs)) = self.slot_tags[slot_idx].get() {
+            debug_assert_eq!(
+                (seg.text_ref().as_str(), seg.allow_special()),
+                (ct.as_str(), *cs),
+                "slot {slot_idx}"
+            );
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, seg: &PromptSegment) -> Option<&[u32]> {
+        let slot_idx = seg.tag_index()?;
+        let ids = self.slots.get(slot_idx)?.get()?;
+        #[cfg(debug_assertions)]
+        self.check_debug_key(slot_idx, seg);
+        #[cfg(test)]
+        tests::STATIC_TAG_CACHE_HITS.with(|c| c.set(c.get() + 1));
+        Some(ids)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fill(
+        &self,
+        seg: &PromptSegment,
+        encode: impl FnOnce(&PromptSegment) -> Result<Vec<u32>>,
+    ) -> Result<&[u32]> {
+        let slot_idx = seg
+            .tag_index()
+            .ok_or_else(|| anyhow!("static tag cache fill called for untagged segment"))?;
+        let slot = self
+            .slots
+            .get(slot_idx)
+            .ok_or_else(|| anyhow!("static tag slot {slot_idx} out of range"))?;
+        let (ids, filled) = fill_once_slot(&self.fill_lock, slot, || {
+            #[cfg(test)]
+            tests::STATIC_TAG_CACHE_FILLS.with(|c| c.set(c.get() + 1));
+            let out = encode(seg)?;
+            #[cfg(debug_assertions)]
+            let _ = self.slot_tags[slot_idx]
+                .set((seg.text_ref().as_str().to_owned(), seg.allow_special()));
+            Ok(out)
+        })?;
+        #[cfg(debug_assertions)]
+        if !filled {
+            self.check_debug_key(slot_idx, seg);
+        }
+        #[cfg(test)]
+        if !filled {
+            tests::STATIC_TAG_CACHE_HITS.with(|c| c.set(c.get() + 1));
+        }
+        let _ = filled;
+        Ok(ids)
+    }
+}
+
 /// Per-tokenizer cache of encoded IDs for Kimi K3's two constant 3-segment
 /// generation-prompt stubs. One cache per tokenizer isolates distinct
 /// vocabularies and immutable `native`/`checkpoint_pieces` (`may_cut` never
@@ -288,9 +376,6 @@ impl PendingStubCache {
         self.fill_slot(slot, pending, encode)
     }
 
-    /// Cold-path fallible initializer (`OnceLock::get_or_try_init` is unstable on
-    /// `1.100.0`): one `Mutex<()>` intentionally serializes both slots and writes on
-    /// `Ok` only; `PoisonError::into_inner` is safe since the lock guards only order.
     #[cold]
     #[inline(never)]
     fn fill_slot(
@@ -299,17 +384,11 @@ impl PendingStubCache {
         pending: &[PromptSegment],
         encode: impl FnOnce(&[PromptSegment]) -> Result<Vec<u32>>,
     ) -> Result<PendingIds> {
-        let _guard = self
-            .fill_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(ids) = slot.get() {
-            return Ok(PendingIds::from_cached(ids));
-        }
-        #[cfg(test)]
-        PENDING_STUB_ENCODES.with(|c| c.set(c.get() + 1));
-        let encoded: Box<[u32]> = encode(pending)?.into_boxed_slice();
-        let ids: &[u32] = slot.get_or_init(|| encoded);
+        let (ids, _) = fill_once_slot(&self.fill_lock, slot, || {
+            #[cfg(test)]
+            PENDING_STUB_ENCODES.with(|c| c.set(c.get() + 1));
+            encode(pending)
+        })?;
         Ok(PendingIds::from_cached(ids))
     }
 }
@@ -883,22 +962,22 @@ fn emit_messages_owned(
                 cursor.start_turn(idx);
                 push_open_message(out, ROLE_ASSISTANT, name);
                 if let Some(reasoning) = think {
-                    push_open_tag(out, "think", &[]);
+                    push_static_open_tag(out, k3_tags::THINK);
                     if let Some(rc) = reasoning {
                         push_plain_ref(out, rc);
                     }
-                    push_close_tag(out, "think");
+                    push_close_tag(out, k3_tags::THINK);
                 }
-                push_open_tag(out, "response", &[]);
+                push_static_open_tag(out, k3_tags::RESPONSE);
                 push_content_ref(out, content);
-                push_close_tag(out, "response");
+                push_close_tag(out, k3_tags::RESPONSE);
                 if let Some(calls) = tool_calls.filter(|a| !a.is_empty()) {
                     push_assistant_tool_calls(out, calls)?;
                 }
             }
             OwnedFields::Other => continue,
         }
-        push_close_tag(out, "message");
+        push_close_tag(out, k3_tags::MESSAGE);
         push_end_of_msg(out);
     }
     Ok(())
@@ -923,7 +1002,7 @@ fn push_role_message(
 ) {
     push_open_message(out, role, name);
     push_content(out, content);
-    push_close_tag(out, "message");
+    push_close_tag(out, k3_tags::MESSAGE);
     push_end_of_msg(out);
 }
 
@@ -1037,7 +1116,7 @@ fn push_tool_message(
 ) -> Result<()> {
     push_tool_open(out, prev, name, cursor)?;
     push_content(out, content);
-    push_close_tag(out, "message");
+    push_close_tag(out, k3_tags::MESSAGE);
     push_end_of_msg(out);
     Ok(())
 }
@@ -1053,7 +1132,7 @@ fn push_assistant_message(
 ) -> Result<()> {
     push_open_message(out, ROLE_ASSISTANT, name);
     render_assistant_segments(out, content, tool_calls, think)?;
-    push_close_tag(out, "message");
+    push_close_tag(out, k3_tags::MESSAGE);
     push_end_of_msg(out);
     Ok(())
 }
@@ -1094,7 +1173,14 @@ fn push_tool_choice(
 fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::ops::Range<usize> {
     push_static_open_tag(out, ROLE_ASSISTANT.0);
     let start = out.len();
-    push_open_tag(out, if thinking { "think" } else { "response" }, &[]);
+    push_static_open_tag(
+        out,
+        if thinking {
+            k3_tags::THINK
+        } else {
+            k3_tags::RESPONSE
+        },
+    );
     start..out.len()
 }
 
@@ -1113,12 +1199,6 @@ enum AttrVal<'a> {
 fn push_control(out: &mut Vec<PromptSegment>, text: &str) {
     if !text.is_empty() {
         out.push(PromptSegment::control(text));
-    }
-}
-
-fn push_static_control(out: &mut Vec<PromptSegment>, text: &'static str) {
-    if !text.is_empty() {
-        out.push(PromptSegment::static_control(text));
     }
 }
 
@@ -1202,9 +1282,9 @@ fn push_attr(out: &mut Vec<PromptSegment>, key: &str, value: &str) {
 #[inline(always)]
 fn push_static_open_tag(out: &mut Vec<PromptSegment>, body: StaticTag) {
     out.extend([
-        PromptSegment::static_control(OPEN_TOKEN),
+        PromptSegment::from_static_tag(k3_tags::OPEN),
         PromptSegment::from_static_tag(body),
-        PromptSegment::static_control(SEP_TOKEN),
+        PromptSegment::from_static_tag(k3_tags::SEP),
     ]);
 }
 
@@ -1212,32 +1292,35 @@ fn push_static_open_tag(out: &mut Vec<PromptSegment>, body: StaticTag) {
 /// Empty values omit the value segment so `head` and `tail` stay separate across BPE seams.
 fn push_open_tag_dyn(out: &mut Vec<PromptSegment>, head: StaticTag, value: &str, tail: StaticTag) {
     out.reserve(4 + usize::from(!value.is_empty()));
-    out.push(PromptSegment::static_control(OPEN_TOKEN));
+    out.push(PromptSegment::from_static_tag(k3_tags::OPEN));
     out.push(PromptSegment::from_static_tag(head));
     if !value.is_empty() {
         out.push(PromptSegment::text(escape_attr_value(value).into_owned()));
     }
     out.push(PromptSegment::from_static_tag(tail));
-    out.push(PromptSegment::static_control(SEP_TOKEN));
+    out.push(PromptSegment::from_static_tag(k3_tags::SEP));
 }
 
 fn push_open_tag(out: &mut Vec<PromptSegment>, tag: &'static str, attrs: &[(&str, AttrVal<'_>)]) {
-    push_static_control(out, OPEN_TOKEN);
+    out.push(PromptSegment::from_static_tag(k3_tags::OPEN));
     push_static_text(out, tag);
     for &(key, value) in attrs {
         push_attr_val(out, key, value);
     }
-    push_static_control(out, SEP_TOKEN);
+    out.push(PromptSegment::from_static_tag(k3_tags::SEP));
 }
 
-fn push_close_tag(out: &mut Vec<PromptSegment>, tag: &'static str) {
-    push_static_control(out, CLOSE_TOKEN);
-    push_static_text(out, tag);
-    push_static_control(out, SEP_TOKEN);
+#[inline(always)]
+fn push_close_tag(out: &mut Vec<PromptSegment>, tag: StaticTag) {
+    out.reserve(3);
+    out.push(PromptSegment::from_static_tag(k3_tags::CLOSE));
+    out.push(PromptSegment::from_static_tag(tag));
+    out.push(PromptSegment::from_static_tag(k3_tags::SEP));
 }
 
+#[inline(always)]
 fn push_end_of_msg(out: &mut Vec<PromptSegment>) {
-    push_static_control(out, END_OF_MSG_TOKEN);
+    out.push(PromptSegment::from_static_tag(k3_tags::END_OF_MSG));
 }
 
 /// Emit an internal `role="system"` message with the given `type` and a
@@ -1245,7 +1328,7 @@ fn push_end_of_msg(out: &mut Vec<PromptSegment>) {
 fn push_internal_system_message(out: &mut Vec<PromptSegment>, tag: StaticTag, body: &'static str) {
     push_static_open_tag(out, tag);
     push_static_text(out, body.trim());
-    push_close_tag(out, "message");
+    push_close_tag(out, k3_tags::MESSAGE);
     push_end_of_msg(out);
 }
 
@@ -1254,7 +1337,7 @@ fn push_internal_system_owned(out: &mut Vec<PromptSegment>, tag: StaticTag, body
     debug_assert_eq!(body, body.trim(), "owned system body must be pre-trimmed");
     push_static_open_tag(out, tag);
     push_text_owned(out, body);
-    push_close_tag(out, "message");
+    push_close_tag(out, k3_tags::MESSAGE);
     push_end_of_msg(out);
 }
 
@@ -1293,12 +1376,12 @@ fn push_content_owned(out: &mut Vec<PromptSegment>, content: Option<&mut Value>)
                         }
                     }
                     if is_image {
-                        push_static_control(out, MEDIA_ANCHOR);
+                        out.push(PromptSegment::from_static_tag(k3_tags::MEDIA_ANCHOR));
                     } else if let Some(Value::String(s)) = text {
                         push_message_text_owned(out, std::mem::take(s));
                     }
                 } else if is_image_part_type(obj.get("type")) {
-                    push_static_control(out, MEDIA_ANCHOR);
+                    out.push(PromptSegment::from_static_tag(k3_tags::MEDIA_ANCHOR));
                 } else if let Some(Value::String(s)) = obj.get_mut("text") {
                     push_message_text_owned(out, std::mem::take(s));
                 }
@@ -1324,7 +1407,7 @@ fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
                     !is_image_part_type(ty)
                 });
                 if is_image_part_type(ty) {
-                    push_static_control(out, MEDIA_ANCHOR);
+                    out.push(PromptSegment::from_static_tag(k3_tags::MEDIA_ANCHOR));
                 } else if let Some(text) = text.and_then(Value::as_str) {
                     push_message_text(out, text);
                 }
@@ -1487,16 +1570,16 @@ fn render_assistant_segments(
     // to fill in. In non-thinking mode the channel is dropped entirely. Mirrors
     // the Python `_render_assistant_segments(..., thinking)`.
     if let Some(reasoning) = think {
-        push_open_tag(out, "think", &[]);
+        push_static_open_tag(out, k3_tags::THINK);
         if let Some(rc) = reasoning {
             push_text_cow(out, plain_string(rc));
         }
-        push_close_tag(out, "think");
+        push_close_tag(out, k3_tags::THINK);
     }
 
-    push_open_tag(out, "response", &[]);
+    push_static_open_tag(out, k3_tags::RESPONSE);
     push_content(out, content);
-    push_close_tag(out, "response");
+    push_close_tag(out, k3_tags::RESPONSE);
 
     if let Some(tool_calls) = tool_calls.filter(|a| !a.is_empty()) {
         push_assistant_tool_calls(out, tool_calls)?;
@@ -1506,7 +1589,7 @@ fn render_assistant_segments(
 }
 
 fn push_assistant_tool_calls(out: &mut Vec<PromptSegment>, tool_calls: &[Value]) -> Result<()> {
-    push_open_tag(out, "tools", &[]);
+    push_static_open_tag(out, k3_tags::TOOLS);
     for (idx, tool_call) in tool_calls.iter().enumerate() {
         let fnobj = function_or_self(tool_call);
         let (name, arguments) = match fnobj.as_object() {
@@ -1533,7 +1616,7 @@ fn push_assistant_tool_calls(out: &mut Vec<PromptSegment>, tool_calls: &[Value])
                 &[("type", AttrVal::Static(static_attr!("object")))],
             );
             push_message_text(out, block);
-            push_close_tag(out, "json");
+            push_close_tag(out, k3_tags::JSON);
         } else if let NormalizedArgs::Args(mut args) = resolved {
             match &mut args {
                 Cow::Owned(map) => {
@@ -1548,9 +1631,9 @@ fn push_assistant_tool_calls(out: &mut Vec<PromptSegment>, tool_calls: &[Value])
                 }
             }
         }
-        push_close_tag(out, "call");
+        push_close_tag(out, k3_tags::CALL);
     }
-    push_close_tag(out, "tools");
+    push_close_tag(out, k3_tags::TOOLS);
     Ok(())
 }
 
@@ -1597,7 +1680,7 @@ fn push_tool_argument(out: &mut Vec<PromptSegment>, key: &str, value: ContentRef
         ],
     );
     push_xtml_value_ref(out, value);
-    push_close_tag(out, "argument");
+    push_close_tag(out, k3_tags::ARGUMENT);
 }
 
 #[inline(always)]
@@ -2104,6 +2187,111 @@ pub(crate) mod tests {
         pub(super) static OWNED_HELPER_CALLS: Cell<usize> = const { Cell::new(0) };
         pub(super) static RAW_SEGMENT_ESTIMATE: Cell<usize> = const { Cell::new(0) };
         pub(super) static INITIAL_SEGMENT_CAP: Cell<usize> = const { Cell::new(0) };
+        pub(super) static STATIC_TAG_CACHE_HITS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static STATIC_TAG_CACHE_FILLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn static_tag_cache_counts() -> (usize, usize) {
+        (
+            STATIC_TAG_CACHE_HITS.with(Cell::get),
+            STATIC_TAG_CACHE_FILLS.with(Cell::get),
+        )
+    }
+
+    #[test]
+    fn static_tag_id_cache_gates_error_retry_and_64_thread_race() {
+        use std::sync::{Arc, Barrier};
+
+        let all_tags: [PromptSegment; super::super::STATIC_TAG_COUNT] = [
+            PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN),
+            PromptSegment::from_static_tag(k3_tags::ROLE_SYSTEM_PLAIN),
+            PromptSegment::from_static_tag(k3_tags::ROLE_ASSISTANT_PLAIN),
+            PromptSegment::from_static_tag(k3_tags::ROLE_USER_NAME),
+            PromptSegment::from_static_tag(k3_tags::ROLE_SYSTEM_NAME),
+            PromptSegment::from_static_tag(k3_tags::ROLE_ASSISTANT_NAME),
+            PromptSegment::from_static_tag(k3_tags::SYS_TOOL_DECLARE),
+            PromptSegment::from_static_tag(k3_tags::SYS_THINKING_EFFORT),
+            PromptSegment::from_static_tag(k3_tags::SYS_TOOL_CHOICE),
+            PromptSegment::from_static_tag(k3_tags::SYS_RESPONSE_FORMAT),
+            PromptSegment::from_static_tag(k3_tags::THINK),
+            PromptSegment::from_static_tag(k3_tags::RESPONSE),
+            PromptSegment::from_static_tag(k3_tags::TOOLS),
+            PromptSegment::from_static_tag(k3_tags::MESSAGE),
+            PromptSegment::from_static_tag(k3_tags::QUOTE),
+            PromptSegment::from_static_tag(k3_tags::JSON),
+            PromptSegment::from_static_tag(k3_tags::CALL),
+            PromptSegment::from_static_tag(k3_tags::ARGUMENT),
+            PromptSegment::from_static_tag(k3_tags::OPEN),
+            PromptSegment::from_static_tag(k3_tags::CLOSE),
+            PromptSegment::from_static_tag(k3_tags::SEP),
+            PromptSegment::from_static_tag(k3_tags::END_OF_MSG),
+            PromptSegment::from_static_tag(k3_tags::MEDIA_ANCHOR),
+        ];
+
+        let cache = StaticTagIdCache::default();
+        let plain = PromptSegment::text("plain");
+        assert!(cache.get(&plain).is_none());
+        assert!(cache.fill(&plain, |_| Ok(vec![1])).is_err());
+
+        for (idx, seg) in all_tags.iter().enumerate() {
+            assert!(cache.get(seg).is_none(), "fresh slot {idx} must be empty");
+        }
+        let err = cache
+            .fill(&all_tags[1], |_| Err(anyhow!("fill boom")))
+            .unwrap_err();
+        assert!(err.to_string().contains("fill boom"));
+        assert!(cache.get(&all_tags[1]).is_none());
+        let ok = cache.fill(&all_tags[1], |_| Ok(vec![91, 92])).unwrap();
+        assert_eq!(ok, &[91, 92]);
+        assert_eq!(cache.get(&all_tags[1]), Some(&[91, 92][..]));
+
+        for (idx, seg) in all_tags.iter().enumerate() {
+            if idx == 1 || idx == 2 {
+                continue;
+            }
+            let want = vec![1000 + idx as u32, 2000 + idx as u32];
+            let got = cache.fill(seg, |_| Ok(want.clone())).unwrap();
+            assert_eq!(got, want.as_slice(), "fill {idx}");
+        }
+        for (idx, seg) in all_tags.iter().enumerate() {
+            if idx == 1 || idx == 2 {
+                continue;
+            }
+            assert_eq!(
+                cache.get(seg),
+                Some(&[1000 + idx as u32, 2000 + idx as u32][..]),
+                "slot {idx} served wrong ids"
+            );
+        }
+
+        let shared = Arc::new(cache);
+        let barrier = Arc::new(Barrier::new(64));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let race_seg = all_tags[2].clone();
+        let handles: Vec<_> = (0..64u32)
+            .map(|tid| {
+                let c = Arc::clone(&shared);
+                let b = Arc::clone(&barrier);
+                let n = Arc::clone(&calls);
+                let seg = race_seg.clone();
+                thread::spawn(move || {
+                    b.wait();
+                    c.fill(&seg, |_| {
+                        let seq = n.fetch_add(1, Ordering::SeqCst) as u32;
+                        Ok(vec![500 + seq, 600 + tid])
+                    })
+                    .unwrap()
+                    .to_vec()
+                })
+            })
+            .collect();
+        let results: Vec<Vec<u32>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let canonical = shared.get(&race_seg).unwrap();
+        assert_eq!(canonical[0], 500);
+        for (tid, got) in results.iter().enumerate() {
+            assert_eq!(got.as_slice(), canonical, "race worker {tid}");
+        }
     }
 
     #[test]
@@ -8879,11 +9067,16 @@ pub(crate) mod tests {
             "message role=\"user\" name=\""
         );
         assert_eq!(empty_val[2].text_ref().as_str(), "\"");
-        assert!(!PromptSegment::from_static_tag(k3_tags::QUOTE).has_seams());
-        assert_eq!(
-            PromptSegment::from_static_tag(k3_tags::QUOTE).seam_offsets(),
-            &[] as &[u8]
-        );
+        for tag in [
+            k3_tags::QUOTE,
+            k3_tags::THINK,
+            k3_tags::RESPONSE,
+            k3_tags::TOOLS,
+        ] {
+            let seg = PromptSegment::from_static_tag(tag);
+            assert!(!seg.has_seams());
+            assert_eq!(seg.seam_offsets(), &[] as &[u8]);
+        }
     }
 
     #[test]
