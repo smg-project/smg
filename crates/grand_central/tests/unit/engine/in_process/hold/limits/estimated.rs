@@ -734,6 +734,63 @@ async fn a_ticket_swept_inside_its_turns_decision_hands_its_charge_to_the_next_o
 }
 
 #[tokio::test]
+async fn a_ticket_swept_under_a_limit_of_requests_hands_its_charge_to_the_next_one() {
+    use crate::engine::in_process::tickets::tests::at_the_file;
+
+    let whole = f64::from(PROMPT);
+    for (swept, paid) in [(false, false), (true, false), (true, true)] {
+        let case = format!("swept {swept}, paid ahead {paid}");
+        let members = PublishedList::new(pool(2));
+        let tokens = prompt(0);
+        let entry = Entry::of(&tokens);
+        let (engine, mut ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+        drop(fitted);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        let push = |generation, limits: &Value| {
+            let load_limits =
+                json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+            let mut next = limited_by(holding(stock("cache_aware"), 1, load_limits, 8), limits);
+            next.generation = generation;
+            engine.apply(validated(&next)).expect("a later generation");
+        };
+
+        push(
+            2,
+            &json!([{ "by": "admission", "requests_per_minute": 600, "mode": "enforce" }]),
+        );
+        if swept {
+            let sends = refilled(engine, &members);
+            let requests = charged(engine);
+            at_the_file(move || engine.sweep(Instant::now() + DISPATCH_TTL));
+            let named = Cell::new(paid.then(|| Arc::from("batch")));
+            let ask = PlaceRequest {
+                paid_admission: Some(&named),
+                ..stating(-100, Some(ticket), &members, &entry)
+            };
+            let Err(Unplaced::Held(next)) = engine.place(&ask).map(|_| ()) else {
+                panic!("the workers took other sends since its turn came: {case}");
+            };
+            assert_ne!(next.id, ticket.id, "the sweep took its ticket: {case}");
+            assert_eq!(charged(engine), requests, "it is charged once: {case}");
+            ticket = next;
+            drop(sends);
+            engine.sweep(Instant::now());
+            assert_eq!(engine.turn(ticket).await, Turn::Now);
+        }
+
+        push(3, &by_kind(12_000));
+        freeze_refill(engine);
+        let [uncached, cached] = inputs(engine);
+        let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
+        let mut placed = placed.expect("its turn came");
+        placed.sent(Side::Single);
+        placed.ended(Side::Single, good(0));
+        assert_eq!(inputs(engine), [uncached + whole, cached], "{case}");
+    }
+}
+
+#[tokio::test]
 async fn a_ticket_swept_ahead_of_its_turns_decision_hands_nothing_to_the_next_one() {
     let members = PublishedList::new(pool(2));
     let tokens = prompt(0);
