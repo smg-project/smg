@@ -1828,7 +1828,6 @@ mod tests {
         registry.set_dp_rank_policy(Arc::new(crate::policies::MinimumTokensPolicy::new(None)));
     }
 
-    /// A client can name each method by the registry's path, as it could before the host held them.
     #[test]
     fn the_hosts_public_methods_answer_under_the_registrys_path() {
         type Reads = fn(&PolicyRegistry, Option<&HeaderMap>) -> bool;
