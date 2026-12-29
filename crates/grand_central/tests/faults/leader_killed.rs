@@ -50,7 +50,7 @@ const OVER_RATE: u32 = 60;
 const STEADY: usize = 2 * STEADY_RATE as usize;
 const ANSWERS_PER_BATCH: usize = 40;
 
-const CASE: Duration = Duration::from_secs(240);
+pub const CASE: Duration = Duration::from_secs(240);
 
 #[test]
 fn the_fault_policy_picks_a_worker_with_capacity_even_when_lease_counts_tie() {
@@ -265,6 +265,12 @@ pub async fn lost_under_load(replication: Replication, loss: Loss) {
             time::sleep(PACE).await;
         }
         load.until_answered(STEADY).await.expect("the steady load");
+        let mut kept = None;
+        if matches!(loss, Loss::Paused) {
+            let id = workers.keep_next().await;
+            let lease = controllers.lease_of(id).await;
+            kept = Some((id, lease.expect("the leader lists its lease")));
+        }
         let over_from = Instant::now();
         load.set_rate(OVER_RATE);
         load.until_answered(ANSWERS_PER_BATCH)
@@ -309,6 +315,12 @@ pub async fn lost_under_load(replication: Replication, loss: Loss) {
         }
         .transpose()
         .expect("the old leader wakes and does not lead");
+        if let Some((id, lease)) = kept {
+            controllers.rejoined().await.expect("one new leader");
+            let restored = controllers.lease_of(id).await;
+            assert_eq!(restored, Ok(lease), "the open request {id} keeps its lease");
+            workers.release();
+        }
         let (registered_after, ids) = if copies {
             (None, ids)
         } else {
@@ -338,6 +350,7 @@ pub async fn lost_under_load(replication: Replication, loss: Loss) {
         if let Some(woken) = woken {
             let explained = workers.explained_since(woken);
             explained.expect("the old leader picks nothing once awake");
+            controllers.rejoined().await.expect("the same after drain");
         }
         let answered = first[0].max(first[1]);
         let ended = Instant::now();
@@ -463,6 +476,11 @@ pub async fn lost_under_load(replication: Replication, loss: Loss) {
         dir.disable_cleanup(false);
         takeover
     };
+    until_confirmed(run).await;
+}
+
+/// Runs a case again while its standby takes over out of sync.
+pub async fn until_confirmed(run: impl AsyncFn(u32) -> Takeover) {
     let case = async {
         let mut attempt = 1;
         while Box::pin(run(attempt)).await == Takeover::Retry {

@@ -200,6 +200,8 @@ struct Worker {
 struct Receipts {
     rows: Mutex<Vec<Receipt>>,
     arrived: Notify,
+    /// The row of the request that stays open until `release`.
+    kept: Mutex<Option<usize>>,
 }
 
 impl Receipts {
@@ -377,6 +379,9 @@ impl Worker {
         };
         worker.requests.arrived.notify_one();
         time::sleep(worker.hold).await;
+        while *worker.requests.kept.lock() == Some(slot) {
+            time::sleep(PACE).await;
+        }
         let response = Json(json!({
             "id": format!("chatcmpl-{id}"), "object": "chat.completion", "created": 0,
             "model": MODEL, "choices": [{"index": 0, "finish_reason": "stop",
@@ -446,6 +451,18 @@ impl Fleet {
             .await
             .expect("a wait for a request that has not arrived ends on its receipt");
         (receipt.worker, receipt.entered)
+    }
+
+    pub async fn keep_next(&self) -> usize {
+        let slot = {
+            let rows = self.requests.rows.lock();
+            *self.requests.kept.lock().insert(rows.len())
+        };
+        self.requests.next(slot, false).await.expect("a row").id
+    }
+
+    pub fn release(&self) {
+        *self.requests.kept.lock() = None;
     }
 
     /// Waits until a request entered less than `age` ago is still held; callers must bound the wait.
@@ -1084,13 +1101,13 @@ impl LeaseRead {
 
     /// A renewal can land as the previous read starts, so the kill budget starts there.
     /// Ends at `kill`: dying leader threads can delay its return past the budget.
-    async fn try_kill(
+    async fn try_kill<G>(
         &mut self,
         delay: Duration,
         deadline: time::Instant,
         mut read: impl FnMut() -> Result<Self, String>,
         (overload, in_flight): (
-            impl Future<Output = Result<(), String>>,
+            impl Future<Output = Result<G, String>>,
             impl Future<Output = ()>,
         ),
         wall: impl Future<Output = SystemTime>,
@@ -1126,7 +1143,7 @@ impl LeaseRead {
         let Some(checked) = by_deadline(latest_signal, overload).await else {
             return Ok(KillAttempt::Skipped(KillSkip::OverloadUnread));
         };
-        checked?;
+        let _held_past_the_signal = checked?;
         // The next tick dates from the start of the last tick. A slow
         // write can leave less than a period between visible renewals.
         if self.advance(read()?)? {
@@ -1164,25 +1181,43 @@ fn check_exit(
     Ok(())
 }
 
-/// Stops the process while it is outside the lease file's lock: a stopped holder of that lock
-/// would keep the standby from the lease.
-fn stop(pid: u32, lock: &Path) -> Result<(), String> {
-    let pid = pid_of(pid)?;
-    let held = File::options().write(true).open(lock);
-    let held = held.map_err(|error| format!("{}: {error}", lock.display()))?;
-    held.lock().map_err(|error| error.to_string())?;
+/// A leader stopped with the lease file's lock would keep the standby from the lease.
+async fn lease_lock(path: &Path) -> Result<File, String> {
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    loop {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => time::sleep(LEASE_LOOK).await,
+            locked => return locked.map(|()| file).map_err(|error| error.to_string()),
+        }
+    }
+}
+
+fn stop(leader: &mut Replica) -> Result<(), String> {
+    let pid = pid_of(leader.pid())?;
     kill_process(pid, Signal::STOP).map_err(|error| format!("SIGSTOP: {error}"))?;
+    let sent = Instant::now();
     // A parent hears of the stop once every thread has stopped.
     let either = WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
-    match waitid(WaitId::Pid(pid), either) {
-        Ok(Some(status)) if status.stopped() => Ok(()),
-        other => Err(format!("the leader did not stop: {other:?}")),
+    loop {
+        match waitid(WaitId::Pid(pid), either | WaitIdOptions::NOHANG) {
+            Ok(Some(status)) if status.stopped() => return Ok(()),
+            Ok(None) if sent.elapsed() < ROOM => std::thread::sleep(LEASE_LOOK),
+            other => return Err(format!("the leader did not stop: {other:?}")),
+        }
     }
 }
 
 fn pid_of(pid: u32) -> Result<Pid, String> {
     let pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
     pid.ok_or_else(|| "no process id".to_owned())
+}
+
+async fn leases(door: &mut GrandCentralClient<Channel>) -> Result<Vec<proto::LeaseRow>, String> {
+    let mut ask = proto::SnapshotRequest::default();
+    ask.slices = vec![Slice::Leases.into()];
+    let page = door.get_snapshot(stating(ask)).await;
+    let page = page.map_err(|status| status.to_string())?.into_inner();
+    leased_once(&page.leases).map(|()| page.leases)
 }
 
 /// A request that holds two leases counts twice against its worker.
@@ -1405,18 +1440,41 @@ impl Controllers {
     /// Stops the leader just after a renewal. Its drop kills it, stopped or not.
     pub async fn pause_leader(
         &mut self,
-        overload: impl AsyncFnMut(SocketAddr) -> Result<(), String>,
+        mut overload: impl AsyncFnMut(SocketAddr) -> Result<(), String>,
         in_flight: impl AsyncFnMut(),
     ) -> Result<(Signaled, [u32; 4]), String> {
         let lock = self.lease_file.path().with_added_extension("lock");
-        let pause = |leader: &mut Replica| stop(leader.pid(), &lock);
-        let sent = self
-            .signal_leader(KillAt::AfterRenewal, overload, in_flight, pause)
-            .await?;
-        if LeaseRead::read(&mut self.lease_file)?.record != self.latest.record {
-            return Err("the lease changed between the final read and the stop".to_owned());
+        let locked = async |admin| {
+            overload(admin).await?;
+            lease_lock(&lock).await
+        };
+        self.signal_leader(KillAt::AfterRenewal, locked, in_flight, stop)
+            .await
+    }
+
+    /// Both replicas must name the leader and the term of the last takeover.
+    pub async fn rejoined(&mut self) -> Result<(), String> {
+        let agreed = self.record.agreed(&mut self.processes.replicas).await?;
+        let led = (self.leads, self.latest.record.term);
+        let same = (agreed == led).then_some(());
+        same.ok_or_else(|| format!("the replicas name {agreed:?}, not {led:?}"))
+    }
+
+    /// The lease and the worker of a request, once the leader lists it as dispatched.
+    pub async fn lease_of(&self, id: usize) -> Result<(u64, u64), String> {
+        let mut door = self.control().await?;
+        let request =
+            smg_grand_central::engine::fingerprint(id.to_string().as_bytes()).to_be_bytes();
+        let asked = Instant::now();
+        while asked.elapsed() < ROOM {
+            let mut rows = leases(&mut door).await?.into_iter();
+            let row = rows.find(|row| row.dispatched && row.request_id == request);
+            if let Some(lease) = row.and_then(|row| Some((row.lease?.id, row.worker_id))) {
+                return Ok(lease);
+            }
+            time::sleep(PACE).await;
         }
-        Ok(sent)
+        Err(format!("no lease of request {id} in {ROOM:?}"))
     }
 
     /// Wakes the paused leader. It must answer a Leader call, and not as the leader.
@@ -1437,10 +1495,10 @@ impl Controllers {
         Err(format!("the old leader answered no call in {ROOM:?}"))
     }
 
-    async fn signal_leader(
+    async fn signal_leader<G>(
         &mut self,
         at: KillAt,
-        mut overload: impl AsyncFnMut(SocketAddr) -> Result<(), String>,
+        mut overload: impl AsyncFnMut(SocketAddr) -> Result<G, String>,
         mut in_flight: impl AsyncFnMut(),
         mut signal: impl FnMut(&mut Replica) -> Result<(), String>,
     ) -> Result<(Signaled, [u32; 4]), String> {
@@ -1478,7 +1536,7 @@ impl Controllers {
         let [read_late, idle, overload_unread, sampled_late] = unused;
         Err(format!(
             "no renewal in {ROOM:?} allowed a kill within {:?} of {at:?}: {read_late} were read late, \
-             {idle} with no worker request in flight, {overload_unread} passed with the leader's overload unread \
+             {idle} with no worker request in flight, {overload_unread} passed with the leader's overload unread or the lease locked \
              and {sampled_late} at the clock sample or a new renewal",
             KILL_TOLERANCE + IN_FLIGHT_WAIT + SIGNAL_TOLERANCE
         ))
@@ -1490,26 +1548,16 @@ impl Controllers {
         work: impl Future<Output = Result<T, String>>,
     ) -> Result<T, String> {
         let mut door = self.control().await?;
-        let mut leases = async || {
-            let mut ask = proto::SnapshotRequest::default();
-            ask.slices = vec![Slice::Leases.into()];
-            let page = door.get_snapshot(stating(ask)).await;
-            let rows = page
-                .map_err(|status| status.to_string())?
-                .into_inner()
-                .leases;
-            leased_once(&rows).map(|()| rows)
-        };
         let mut work = pin!(work);
         let done = loop {
-            leases().await?;
+            leases(&mut door).await?;
             if let Ok(done) = time::timeout(PACE, &mut work).await {
                 break done?;
             }
         };
         let ended = Instant::now();
         loop {
-            let left = leases().await?;
+            let left = leases(&mut door).await?;
             if left.is_empty() {
                 return Ok(done);
             }

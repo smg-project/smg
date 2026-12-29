@@ -193,7 +193,7 @@ pub(super) fn received(url: &str, arrivals: impl IntoIterator<Item = (usize, Ins
         urls: vec![url.to_owned()],
         requests: Arc::new(Receipts {
             rows: Mutex::new(requests),
-            arrived: Notify::new(),
+            ..Receipts::default()
         }),
         servers: JoinSet::new(),
     }

@@ -10,9 +10,11 @@ use tokio::{sync::mpsc, time};
 use tonic::{codegen::tokio_stream::wrappers::ReceiverStream, transport::Channel, Code, Streaming};
 
 use crate::{
-    bed::{check_takeover, spec_text, stating, Controllers, Fleet, Replication, OPERATOR},
+    bed::{
+        check_takeover, spec_text, stating, Controllers, Fleet, Replication, Takeover, OPERATOR,
+    },
     by_deadline,
-    leader_killed::{lost_under_load, Loss},
+    leader_killed::{lost_under_load, until_confirmed, Loss, CASE},
     load::MODEL,
     replicas::ROOM,
 };
@@ -142,6 +144,10 @@ async fn started() -> (tempfile::TempDir, Controllers, Fleet) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_paused_past_its_renew_deadline_answers_nothing_under_its_old_term() {
+    time::timeout(CASE, fenced()).await.expect("ends in time");
+}
+
+async fn fenced() {
     let (mut dir, mut controllers, _workers) = started().await;
     let mut probe = Probe::start(controllers.leader_address()).await;
     let paused = controllers
@@ -164,6 +170,10 @@ async fn a_leader_paused_past_its_renew_deadline_answers_nothing_under_its_old_t
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_standby_takes_over_a_paused_leader_that_refuses_each_buffered_request_once_awake() {
+    until_confirmed(taken_over).await;
+}
+
+async fn taken_over(attempt: u32) -> Takeover {
     let (mut dir, mut controllers, _workers) = started().await;
     let mut probe = Probe::start(controllers.leader_address()).await;
     let paused = controllers
@@ -175,19 +185,21 @@ async fn a_standby_takes_over_a_paused_leader_that_refuses_each_buffered_request
     let acquired = acquired.expect("the standby leads");
     let logged = controllers.promotion_after(wall).await;
     let (led, unsynced) = logged.expect("the promotion log");
-    check_takeover(
+    let (_, takeover) = check_takeover(
         controllers.election(),
         Replication::Copying,
         unsynced,
         renewal_age,
         acquired..=led,
-        1,
+        attempt,
     )
     .expect("the takeover time");
     let woken = controllers.resume_leader().await;
     woken.expect("the old leader wakes and does not lead");
     probe.refused().await;
+    controllers.rejoined().await.expect("one new leader");
     dir.disable_cleanup(false);
+    takeover
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
