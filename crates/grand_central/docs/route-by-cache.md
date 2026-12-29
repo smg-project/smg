@@ -133,11 +133,12 @@ Load then decides where the request goes.
 A holder also stops being preferred where too much unread text waits: prompt text that its queue holds and its cache does not.
 Both of these must be true:
 
-- Over 1,024 more unread tokens wait there than at the compared worker with the least.
+- Over 1,024 more unread tokens wait there than at the worker with the least, of those within the spill bounds.
 - Waiting there costs the workers more than reading the match again at that other worker.
 
 For the second, the request counts at its holder with its new text alone, and at the other worker with its whole prompt.
-What this gateway sent a worker since its last report counts as unread too.
+What this gateway sent the other worker since its last report counts as unread there too, as [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report) has it.
+The holder counts by its report alone, since it has most of what it was sent.
 For example:
 
 - A new agent task of 3,100 tokens, 1,100 of them shared instructions, leaves its holder once about 1,300 tokens wait there and none at another worker.
@@ -145,9 +146,10 @@ For example:
 
 Each time such a session moves, a worker reads a long text again, its queue grows, and its own sessions would leave in turn.
 This rule reads load reports that cover a whole worker and state its waiting tokens, and it has no setting.
-A profile has it with these four scorers alone, in this order.
+A profile has it with the scorers `warmup-slice`, `prefix-affinity`, `kv-pressure` and `least-load` alone, in this order.
 
 `spill.uncached_credit` changes no spill bound: it changes what a sent request adds to [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report).
+The rule on unread text above reads that count too.
 The part that it counts is never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.
 So a prompt of 5,000 tokens with 4,500 of them matched counts as 1,024 tokens, not 500.
 

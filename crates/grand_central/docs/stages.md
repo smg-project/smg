@@ -241,19 +241,21 @@ Excess active KV already allocated for pre-enqueue transfers is absorbed before 
 The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also leaves a holder for its queue.
 The holder then scores 0, where both of these are true:
 
-- Its backlog is above the least one of the rows compared by more than 1,024 tokens.
+- Its backlog is above the least one by more than 1,024 tokens.
 
 - `(new + 1024) * (2 * here + new + 1024)` is above `(whole + 1024) * (2 * least + whole + 1024)`.
   `whole` is the request's tokens, `new` those the holder lacks, `here` its backlog and `least` the least one.
   The difference is then above the held tokens too.
   A decode pick counts no text as held: `new` is `whole` there, and the first test alone decides.
 
-A row's backlog is the waiting uncached tokens of its complete report, plus the prompts [this host sent it since that report](route-by-load.md#requests-sent-since-the-last-report).
-They count whole in `least`, since a worker that lacks a prompt reads all of it.
-In `here` each one counts 1,024 at most, since a holder has most of what it was sent.
-A row where this host has no request open adds none.
+`least` is over the rows the stage can give the request to: those within the spill bounds with no match counted.
 
-A row whose report is missing or partial, or lists a queue without its tokens, has none: it is not left, and no holder is compared with it.
+A row's backlog is the waiting uncached tokens of its complete report.
+`least` counts [the sent tokens](route-by-load.md#requests-sent-since-the-last-report) of this host's profile on top: whole, or under `spill.uncached_credit` the part left to prefill.
+It counts none for a row where this host has no request open, and none on a decode pick, which reads no prompt.
+`here` is the report's alone, since a holder has most of what it was sent: a holder whose report has no queue is not left.
+
+A row whose report is missing or partial, or lists a queue without its tokens, has no backlog: it is not left, and no holder is compared with it.
 Other scorer sequences do not opt into this rule by reading load reports for another purpose.
 
 Under a `decay` above zero a holder's backlog takes from its match:
@@ -339,6 +341,7 @@ Under `spill.uncached_credit: true` a send to a worker that holds the request's 
 - A decode's send, a send that states no size and a send whose decision states no holding count whole.
 
 - Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost` and of `has-room`, and a stage that a host [registers](extending.md#register-a-rust-stage).
+  So does this stage's rule on a holder's queue.
   `resident-work` keeps a tally of its own, which counts each send whole.
 
 - Two profiles that differ in the word, or in that mean prefill, keep two tallies.

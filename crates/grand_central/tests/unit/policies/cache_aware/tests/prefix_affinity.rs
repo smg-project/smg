@@ -141,42 +141,67 @@ fn reported(
     (row, held)
 }
 
-/// `stage` over the rows by each feed: a column, the rows named, those of a draw.
-fn scores_by_each_feed(
-    stage: &dyn Scorer,
-    size: u32,
-    pool: &[Held],
-    holders: &[AffinityHolder],
-) -> [Vec<f32>; 3] {
-    let facts = RequestFacts {
-        prompt_tokens: size,
-        seed: 7,
-        ..RequestFacts::default()
-    };
-    let whole = named(holders, &[], false);
-    let drawn = AffinityRows {
-        mean_in_flight: Some(2.0),
-        ..whole
-    };
-    [
-        scores(stage, &facts, pool),
-        scores_named(stage, &facts, &rows(pool), whole),
-        scores_named(stage, &facts, &rows(pool), drawn),
-    ]
-}
-
-#[test]
-fn every_pass_leaves_a_holder_only_where_the_move_costs_less_than_its_queue() {
+/// The stage by its longest match, in proportion, and with a decay.
+fn queue_stages(count: &Arc<DispatchCredit>) -> [Box<dyn Scorer>; 3] {
     let params = |proportional, decay| PrefixAffinityParams {
         proportional: Some(proportional),
         decay,
         ..PrefixAffinityParams::default()
     };
-    let plain = |params: PrefixAffinityParams, sent: &Arc<DispatchCredit>| {
-        PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
-            .with_backend_queue(Some(Arc::clone(sent)))
+    let gates = |params: &PrefixAffinityParams| Gates::of(Some(params), None, Some(16));
+    let plain = |proportional| {
+        let params = params(proportional, None);
+        let stage = PrefixAffinity::new(&params, gates(&params));
+        stage.with_backend_queue(Some(Arc::clone(count)))
     };
-    let decaying = params(false, Some(0.5));
+    let params = params(false, Some(0.5));
+    let decayed = PrefixAffinity::tempered(&params, gates(&params));
+    [
+        Box::new(plain(false)),
+        Box::new(plain(true)),
+        Box::new(decayed.with_backend_queue(Some(Arc::clone(count)))),
+    ]
+}
+
+/// `stage` over the rows by each feed: a column, the rows named, those of a draw, and both of these
+/// by a tree where it can name the holders.
+fn scores_by_each_feed(
+    stage: &dyn Scorer,
+    (size, phase): (u32, Phase),
+    pool: &[Held],
+    holders: &[AffinityHolder],
+) -> Vec<Vec<f32>> {
+    let facts = RequestFacts {
+        prompt_tokens: size,
+        phase,
+        seed: 7,
+        ..RequestFacts::default()
+    };
+    let whole = named(holders, &[], false);
+    let held = 16 * holders[0].overlap_blocks;
+    let alike = holders
+        .iter()
+        .all(|holder| 16 * holder.overlap_blocks == held);
+    let mut trees = vec![None];
+    if alike && 10 * held > 3 * size {
+        trees.push(Some(TreeMatch::new(held, size)));
+    }
+    let mut scored = vec![scores(stage, &facts, pool)];
+    for tree in trees {
+        for mean_in_flight in [None, Some(2.0)] {
+            let named = AffinityRows {
+                mean_in_flight,
+                tree,
+                ..whole
+            };
+            scored.push(scores_named(stage, &facts, &rows(pool), named));
+        }
+    }
+    scored
+}
+
+#[test]
+fn every_pass_leaves_a_holder_only_where_the_move_costs_less_than_its_queue() {
     let none = (0, 0, true);
     let (busy, running) = ([8, 6, 20_000], [8, 0, 0]);
     let (agent, own) = (3_104, |requests| (requests, 3_104, true));
@@ -238,46 +263,32 @@ fn every_pass_leaves_a_holder_only_where_the_move_costs_less_than_its_queue() {
             false,
         ),
         (
-            "sends listed",
+            "own sends to a holder with no queue",
             agent,
-            (5, 70, (5, agent, false), [5, 0, 900]),
+            (5, 70, own(5), [14, 0, 0]),
             (0, none, running),
             false,
         ),
         (
-            "sends unlisted",
+            "own sends to a holder with a short queue",
             agent,
-            (5, 70, own(5), [0, 0, 900]),
+            (5, 70, own(5), [8, 1, 900]),
             (0, none, running),
+            false,
+        ),
+        (
+            "sends to the other that its report lists",
+            agent,
+            (2, 70, none, busy),
+            (5, (5, agent, false), running),
             true,
         ),
         (
-            "beside other hosts",
+            "sends to the other that ended",
             agent,
-            (5, 70, own(5), [14, 1, 900]),
-            (0, none, running),
+            (2, 70, none, busy),
+            (0, own(5), running),
             true,
-        ),
-        (
-            "short sends",
-            agent,
-            (5, 70, (5, 40, true), [1, 0, 900]),
-            (0, none, running),
-            false,
-        ),
-        (
-            "held prompts sent to the holder",
-            16_256,
-            (5, 1_000, (5, 30_000, true), running),
-            (2, none, running),
-            false,
-        ),
-        (
-            "sends that ended",
-            agent,
-            (0, 70, own(5), [1, 0, 900]),
-            (0, none, running),
-            false,
         ),
         (
             "whole prompts to the other",
@@ -288,43 +299,82 @@ fn every_pass_leaves_a_holder_only_where_the_move_costs_less_than_its_queue() {
         ),
     ] {
         let count = sent([sends, peer_sends]);
-        let decayed =
-            PrefixAffinity::tempered(&decaying, Gates::of(Some(&decaying), None, Some(16)))
-                .with_backend_queue(Some(Arc::clone(&count)));
-        let stages: [&dyn Scorer; 3] = [
-            &plain(params(false, None), &count),
-            &plain(params(true, None), &count),
-            &decayed,
-        ];
         let pool = [
             reported((0, open, blocks), load),
             reported((1, peer_open, 0), peer),
         ];
         let holders = [holder(0, blocks)];
         let expected = if leaves { [0.0, 0.5] } else { [1.0, 0.5] };
-        for (at, stage) in stages.into_iter().enumerate() {
-            for (feed, scored) in (0..).zip(scores_by_each_feed(stage, size, &pool, &holders)) {
-                assert_eq!(scored, expected, "{case}: stage {at}, feed {feed}");
+        for (at, stage) in queue_stages(&count).iter().enumerate() {
+            let by_feed =
+                scores_by_each_feed(stage.as_ref(), (size, Phase::Single), &pool, &holders);
+            for (feed, scored) in by_feed.iter().enumerate() {
+                assert_eq!(scored, &expected, "{case}: stage {at}, feed {feed}");
             }
-            if 10 * 16 * blocks <= 3 * size {
-                continue;
+        }
+    }
+}
+
+#[test]
+fn a_holder_leaves_only_for_a_row_that_can_take_the_request() {
+    let count = sent([]);
+    for (free, expected) in [
+        ([8, 6, 20_000], [1.0, 0.0, 0.5]),
+        ([8, 1, 100], [0.0, 0.0, 0.5]),
+    ] {
+        let pool = [
+            reported((0, 0, 70), [8, 2, 2_048]),
+            reported((1, 30, 0), [30, 0, 0]),
+            reported((2, 0, 0), free),
+        ];
+        for (at, stage) in queue_stages(&count).iter().enumerate() {
+            let by_feed = scores_by_each_feed(
+                stage.as_ref(),
+                (3_104, Phase::Single),
+                &pool,
+                &[holder(0, 70)],
+            );
+            for (feed, scored) in by_feed.iter().enumerate() {
+                assert_eq!(scored, &expected, "{free:?}: stage {at}, feed {feed}");
             }
-            for mean_in_flight in [None, Some(2.0)] {
-                let tree = AffinityRows {
-                    tree: Some(TreeMatch::new(16 * blocks, size)),
-                    mean_in_flight,
-                    ..named(&holders, &[], false)
-                };
-                let facts = RequestFacts {
-                    prompt_tokens: size,
-                    seed: 7,
-                    ..RequestFacts::default()
-                };
-                let scored = scores_named(stage, &facts, &rows(&pool), tree);
-                assert_eq!(
-                    scored, expected,
-                    "{case}: stage {at}, tree {mean_in_flight:?}"
-                );
+        }
+    }
+}
+
+#[test]
+fn two_holders_alike_stay_alike_whichever_row_comes_first() {
+    let count = sent([(4, 3_104, true), (4, 3_104, true)]);
+    let pool = [
+        reported((0, 1, 70), [1, 1, 900]),
+        reported((1, 1, 70), [1, 1, 900]),
+        reported((2, 0, 0), [8, 1, 1_000]),
+    ];
+    let holders = [holder(0, 70), holder(1, 70)];
+    for (at, stage) in queue_stages(&count).iter().enumerate() {
+        let request = (3_104, Phase::Single);
+        let by_feed = scores_by_each_feed(stage.as_ref(), request, &pool, &holders);
+        for (feed, scored) in by_feed.iter().enumerate() {
+            assert_eq!(scored, &[1.0, 1.0, 0.5], "stage {at}, feed {feed}");
+        }
+    }
+}
+
+/// A decode reads no prompt, so the prompts sent beside it wait at no decode worker.
+#[test]
+fn a_decode_pick_counts_no_send_as_unread_text() {
+    let (free, busy, some) = ([2, 0, 0], [8, 6, 16_000], (5, 3_104, true));
+    for (phase, holder_load, sends, expected) in [
+        (Phase::Decode, free, [some, (0, 0, true)], [1.0, 0.5]),
+        (Phase::Decode, busy, [(0, 0, true), some], [0.0, 0.5]),
+        (Phase::Prefill, busy, [(0, 0, true), some], [1.0, 0.5]),
+    ] {
+        let count = sent(sends);
+        let pool = [reported((0, 5, 70), holder_load), reported((1, 5, 0), free)];
+        for (at, stage) in queue_stages(&count).iter().enumerate() {
+            let request = (3_104, phase);
+            let by_feed = scores_by_each_feed(stage.as_ref(), request, &pool, &[holder(0, 70)]);
+            for (feed, scored) in by_feed.iter().enumerate() {
+                assert_eq!(scored, &expected, "{phase:?}: stage {at}, feed {feed}");
             }
         }
     }
@@ -345,7 +395,7 @@ fn a_runner_up_leaves_behind_a_queue_that_the_deepest_holder_waits_in() {
         reported((2, 2, 0), [8, 0, 0]),
     ];
     let holders = [holder(0, 1_000), holder(1, 100)];
-    for scored in scores_by_each_feed(&stage, 16_256, &pool, &holders) {
+    for scored in scores_by_each_feed(&stage, (16_256, Phase::Single), &pool, &holders) {
         assert_eq!(scored, [1.0, 0.0, 0.5]);
     }
 }
