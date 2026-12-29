@@ -670,9 +670,7 @@ impl WorkerService {
         {
             Some(id) => match self.worker_registry.get(&id) {
                 Some(worker) => Some((id, worker)),
-                None if add_worker_in_flight(queue, &worker_url)
-                    || queue.has_registration_in_flight(&worker_url) =>
-                {
+                None if add_worker_in_flight(queue, &worker_url) => {
                     return Err(WorkerServiceError::CreateInProgress {
                         url: config.redacted_url(),
                         worker_id: Some(id),

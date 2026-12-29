@@ -257,10 +257,10 @@ enum CleanupRemoval {
 }
 
 /// Returns how many registrations the `DELETE` ended. Two cases count as one: a mark left for a
-/// job that has not saved its state yet, and a mark that is gone when the second listing finds
-/// that the id no longer names the URL. `None` when a listing finds that and no job took this
-/// `DELETE`'s mark: the id was released while the `DELETE` waited, and the registrations at the
-/// URL now are another id's.
+/// job that is still to start or to read its run's end, and a mark that is gone when the second
+/// listing finds that the id no longer names the URL. `None` when a listing finds that and no job
+/// took this `DELETE`'s mark: the id was released while the `DELETE` waited, and the registrations
+/// at the URL now are another id's.
 pub(crate) async fn cancel_registration(
     queue: &JobQueue,
     worker_url: &str,
@@ -294,7 +294,8 @@ async fn cancel_registration_marked(
     worker_id: &WorkerId,
 ) -> Result<Option<usize>, String> {
     let found = cancel_registration_states(context, worker_url, worker_id).await;
-    // The mark stays for the job when this listing ended nothing and the job is still to start.
+    // The mark stays for the job when this listing ended nothing and the job is still to start, or
+    // to read that its run has ended.
     if matches!(found, Ok(Some((0, false)))) && add_worker_in_flight(queue, worker_url) {
         return Ok(Some(1));
     }
@@ -307,11 +308,13 @@ async fn cancel_registration_marked(
     })
 }
 
+/// A registration counts from its claim to its end. After a panic its entry alone is left.
 pub(crate) fn add_worker_in_flight(queue: &JobQueue, url: &str) -> bool {
-    queue.get_status(url).is_some_and(|status| {
-        status.job_type == Job::REGISTRATION_TYPE
-            && matches!(status.status.as_str(), "pending" | "processing")
-    })
+    queue.has_registration_in_flight(url)
+        || queue.get_status(url).is_some_and(|status| {
+            status.job_type == Job::REGISTRATION_TYPE
+                && matches!(status.status.as_str(), "pending" | "processing")
+        })
 }
 
 fn workflow_engines(context: &AppContext) -> Result<&WorkflowEngines, String> {
@@ -430,7 +433,7 @@ async fn queue_removal(
     })
 }
 
-/// Returns true when a `DELETE` ended this registration before its job had saved a workflow state.
+/// Returns true when a `DELETE` ended this registration and found no active run to cancel.
 fn take_mark(marks: &DashSet<WorkerId>, own_id: Option<&WorkerId>) -> bool {
     own_id.is_some_and(|id| marks.remove(id).is_some())
 }
@@ -633,7 +636,7 @@ impl JobHost for AppContext {
                         .wait_for_terminal_state(instance_id, &label, timeout_duration)
                         .await)
                 };
-                let (state, outcome) = match waited {
+                let (mut state, mut outcome) = match waited {
                     Ok(Ok(state)) => {
                         let outcome = wfaas::completion_outcome(&state, &label);
                         (state, outcome)
@@ -674,6 +677,19 @@ impl JobHost for AppContext {
                         }
                     }
                 };
+                // A worker registered or replaced since is not this job's to remove, and
+                // the step record alone can be read before the step's end.
+                let entries = registered_entries(&context.worker_registry, &state);
+                let registered = state.context.data.actual_workers.as_ref();
+                // A `DELETE` since the run's end left its mark. It ends the group only when all of
+                // it leaves: a rank rebuilt since would serve on under a released id.
+                if outcome.is_ok()
+                    && take_mark(run.cancelled_before_start, run.own_id)
+                    && registered.is_some_and(|workers| workers.len() == entries.len())
+                {
+                    state.status = WorkflowStatus::Cancelled;
+                    outcome = wfaas::completion_outcome(&state, &label);
+                }
                 // A POST's registration that put its worker in the registry
                 // and did not finish (a DELETE's cancel landing after the
                 // registry step, a later step's failure) leaves no worker
@@ -685,9 +701,6 @@ impl JobHost for AppContext {
                         if state.status == WorkflowStatus::Cancelled {
                             run.ended_by_delete.store(true, Ordering::Relaxed);
                         }
-                        // A worker registered or replaced since is not this job's to remove, and
-                        // the step record alone can be read before the step's end.
-                        let entries = registered_entries(&context.worker_registry, &state);
                         Err(if entries.is_empty() {
                             if registered_in(&state) {
                                 format!(
