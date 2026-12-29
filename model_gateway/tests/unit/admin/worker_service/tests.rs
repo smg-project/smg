@@ -1772,36 +1772,43 @@ fn service_that_runs_no_job(
 }
 
 #[tokio::test]
-async fn a_delete_marks_a_registration_in_flight_and_leaves_the_workers_that_stand() {
+async fn a_delete_after_a_late_patch_sets_no_mark_and_keeps_its_removal_behind_the_registration() {
     let (_context, queue, registry, service) = service_that_runs_no_job(10);
-    let cases = [(0, false), (0, true), (2, false), (2, true)];
-    for (port, (ranks, entry_gone)) in (8000..).zip(cases) {
-        let case = format!("{ranks} ranks, entry gone: {entry_gone}");
-        let url = format!("http://10.0.0.8:{port}");
-        let id = registry.reserve_id_for_url(&url);
-        let queued = queue.submit(registration(&url)).await;
-        queued.expect("the registration is queued");
-        register_ranks(&registry, &url, ranks);
+    // A registration that has no worker yet, and a data-parallel one whose ranks stand already.
+    for (url, ranks) in [("http://10.0.0.8:8000", 0), ("http://10.0.0.9:8000", 2)] {
+        let id = registry.reserve_id_for_url(url);
+        queue.submit(registration(url)).await.expect("it is queued");
+        register_ranks(&registry, url, ranks);
+        // A late PATCH took the URL's entry and has ended.
         let state = QueueTest::state(&queue);
-        if entry_gone {
-            state.status_map.remove(&url);
-        }
+        state.status_map.remove(url);
 
-        let deleted = service.delete_worker(id.as_str()).await;
-        deleted.expect("the DELETE is admitted");
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("the DELETE is admitted");
         assert!(
-            state.cancelled_before_start.contains(&id),
-            "{case}: the mark ends a job that is still to start"
+            !state.cancelled_before_start.contains(&id),
+            "{url}: a mark here outlives a dropped POST, and hides the ranks' removal"
         );
-        assert!(
-            !QueueTest::kept_for(&queue, &url),
-            "{case}: the workers can be another registration's"
+        let kept = state.kept.get(url).expect("the removal is kept");
+        let Some(Job::RemoveWorker {
+            expected_revisions: Some(pins),
+            ..
+        }) = kept.removals.front()
+        else {
+            panic!("{url}: the kept job is no pinned removal");
+        };
+        assert_eq!(
+            pins.len(),
+            ranks + 1,
+            "{url}: the id and its ranks: {pins:?}"
         );
     }
 }
 
 #[tokio::test]
-async fn a_post_dropped_in_its_wait_gives_back_its_id_and_a_deletes_mark() {
+async fn a_post_dropped_in_its_wait_leaves_no_id_to_a_delete_or_a_retry() {
     use std::{future::Future, time::Duration};
 
     for entry_gone in [false, true] {
@@ -1835,7 +1842,14 @@ async fn a_post_dropped_in_its_wait_gives_back_its_id_and_a_deletes_mark() {
             matches!(deleted, Ok(Ok(_))),
             "entry gone: {entry_gone}: the DELETE waits for no slot: {deleted:?}"
         );
-        assert!(state.cancelled_before_start.contains(&id));
+        assert_eq!(
+            (
+                state.cancelled_before_start.contains(&id),
+                QueueTest::kept_for(&queue, url)
+            ),
+            (!entry_gone, entry_gone),
+            "the DELETE marks the POST, or its removal waits behind it"
+        );
 
         drop(post);
         assert_eq!(

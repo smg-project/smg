@@ -1709,35 +1709,93 @@ async fn a_claimed_registration_that_the_queue_refuses_gives_back_its_id() {
 }
 
 #[tokio::test]
+async fn a_dropped_registration_gives_back_the_id_it_had_and_not_a_later_one() {
+    let (host, queue, _started) = id_queue();
+    let url = Work::Other("post").key();
+    let _slot = queue.tx.reserve().await.unwrap();
+    assert!(queue.claim_if_idle(&Work::Other("post")));
+    let id = host.registry.reserve_id_for_url(url);
+    let mut post = Box::pin(queue.submit_claimed(Work::Other("post")));
+    assert!(polled_once(&mut post).await, "it waits for its slot");
+    queue.set_cancel_mark(&id);
+
+    // The URL is bound to another id during the wait.
+    host.registry.release_reservation_if_id(url, &id);
+    let later = host.registry.reserve_id_for_url(url);
+    drop(post);
+    assert_eq!(*host.failed.lock().unwrap(), [(Some(id), true)]);
+    assert_eq!(
+        host.registry.get_id_by_url_or_reservation(url),
+        Some(later),
+        "the later id is another registration's"
+    );
+    assert!(
+        queue.cancelled_before_start.is_empty(),
+        "its own mark is gone"
+    );
+}
+
+#[tokio::test]
 async fn a_mark_cancels_the_registration_it_was_set_for_and_no_later_one() {
     let (host, queue, mut started) = id_queue();
     let url = Work::Other("post").key();
     let id = host.registry.reserve_id_for_url(url);
-    for (during_the_wait, name) in [(false, "after the mark"), (true, "before the mark")] {
-        if !during_the_wait {
+    for (name, marks_it) in [
+        ("marked before its claim", false),
+        ("marked after its claim", true),
+        ("marked in its wait", true),
+    ] {
+        if name == "marked before its claim" {
             queue.set_cancel_mark(&id);
         }
         let slot = queue.tx.reserve().await.unwrap();
         assert!(queue.claim_if_idle(&Work::Other(name)));
-        let mut post = Box::pin(queue.submit_claimed(Work::Other(name)));
-        assert!(polled_once(&mut post).await, "it waits for its slot");
-        if during_the_wait {
+        if name == "marked after its claim" {
             queue.set_cancel_mark(&id);
         }
+        let mut post = Box::pin(queue.submit_claimed(Work::Other(name)));
+        assert!(polled_once(&mut post).await, "it waits for its slot");
+        if name == "marked in its wait" {
+            queue.set_cancel_mark(&id);
+        }
+        assert!(!queue.claim_if_idle(&Work::Other("refused")));
         drop(slot);
         post.await.unwrap();
-        assert_eq!(
-            next(&mut started).await,
-            (name, Some(id.clone()), during_the_wait)
-        );
+        assert_eq!(next(&mut started).await, (name, Some(id.clone()), marks_it));
         tokio::time::timeout(Duration::from_secs(5), async {
-            while queue.any_in_flight(url) {
+            while queue.any_in_flight(url) || !queue.cancelled_before_start.is_empty() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("the job ends");
     }
+}
+
+#[tokio::test]
+async fn an_old_mark_goes_before_the_claim_can_be_seen() {
+    let (host, queue, _started) = id_queue();
+    let url = Work::Other("post").key();
+    let id = host.registry.reserve_id_for_url(url);
+    queue.set_cancel_mark(&id);
+    let ended = JobStatus::failed("Other", url, "ended".to_string());
+    queue.status_map.insert(url.to_string(), ended);
+
+    // The mark cannot go while the test reads it, and a `DELETE` cannot read the entry meanwhile.
+    let mark = queue.cancelled_before_start.get(&id).expect("the mark");
+    let (locked, claimed) = std::thread::scope(|scope| {
+        let claim = scope.spawn(|| queue.claim_if_idle(&Work::Other("post")));
+        let locked = wait_for_locked_status(&queue.status_map, url, &["failed"]);
+        drop(mark);
+        (locked, claim.join().unwrap())
+    });
+    assert!(claimed);
+    assert_eq!(
+        locked,
+        Ok(()),
+        "the claim shows before the old mark is gone"
+    );
+    assert!(queue.cancelled_before_start.is_empty());
 }
 
 #[tokio::test]
