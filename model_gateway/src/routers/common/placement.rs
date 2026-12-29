@@ -25,21 +25,21 @@ pub(crate) use smg_external_router::error::{
 };
 #[cfg(test)]
 use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
+pub(crate) use smg_grand_central::{
+    engine::Preemptible,
+    tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
+};
 use smg_grand_central::{
     engine::{
-        Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
-        IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
-        PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
-        RefusalBlock, RequestHold as EngineHold, SelectionClass, ShedReason, Ticket, Turn,
-        Unplaced, WorkerLists,
+        fingerprint, Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists,
+        Filter, InProcess, IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource,
+        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, Prompt, References,
+        Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, SelectionClass,
+        ShedReason, Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
     tracking::{KeyRead, Placement, PlacementSide},
-};
-pub(crate) use smg_grand_central::{
-    engine::{Preemptible, TokenCharge},
-    tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
 };
 use smg_worker::{
     health::overload::{
@@ -82,9 +82,7 @@ use crate::{
             overload,
             pair_index::PdPairIndex,
             pd_admission,
-            place_request::{
-                named_profile, place_request, tried_ids, Callers, TriedIds, PROFILE_HEADER,
-            },
+            place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
             snapshot::{
@@ -972,43 +970,47 @@ pub(crate) fn select_single(
 }
 
 /// Charges a request that goes to a provider's router in the rate limits of its admission, in this
-/// gateway's own engine. No profile, hold or load limit is asked.
-pub(crate) fn charge_provider(
-    engine: &'static InProcess,
-    callers: &Callers,
-    (headers, caller): (Option<&HeaderMap>, &TenantRequestMeta),
+/// gateway's own engine, and answers the refusal. No profile, hold or load limit is asked.
+pub(crate) fn provider_refusal(
+    engine: Option<&InProcess>,
+    headers: Option<&HeaderMap>,
+    caller: &TenantRequestMeta,
     request: &impl TenantCharge,
     model: &str,
-) -> Result<Option<TokenCharge>, Response> {
-    use std::cell::Cell;
+) -> Option<Response> {
+    use std::cell::{Cell, OnceCell};
 
-    let sized = engine.spec().engine().needs_for_phase(Phase::Single);
-    let hinted = || header_utils::parse_routing_tokens_hint(headers);
-    let tokens = sized.prompt_size.then(hinted).flatten();
-    let text = (sized.prompt_size && tokens.is_none()).then(|| request.routing_text());
-    let stated = callers.states(Stated::nothing(), Some(caller));
+    let engine = engine.filter(|engine| engine.limits_rates())?;
+    let (hint, text) = (OnceCell::new(), OnceCell::new());
     let paid = Cell::new(take_paid_admission(caller));
     let (amount, block) = (Cell::new(None), Cell::new(None));
     let mut asked = PlaceRequest::of(model, WorkerLists::None);
     if let Some(headers) = headers {
         asked.headers = headers;
     }
-    asked.prompt.tokens = tokens.as_deref();
-    asked.prompt.text = text.as_deref();
-    asked.tenant_hash = stated.tenant;
+    // Stated under every spec: the charge alone reads the spec, once.
+    asked.tenant_hash = fingerprint(caller.tenant_key().as_str().as_bytes());
     asked.paid_admission = Some(&paid);
     asked.refusal_amount_kept = Some(&amount);
     asked.refusal_block_kept = Some(&block);
-    let size = || request.estimated_input_tokens(text.as_deref());
-    engine.charge(&asked, size).map_err(|refused| {
-        let details = RefusalDetails {
-            amount: asked.refusal_amount(),
-            block: asked.refusal_block(),
-        };
-        let answer = refused.refusal();
-        let answer = answer.and_then(|refusal| refusal_answer(refusal, Some(&details)));
-        answer.unwrap_or_else(|| decision_failed(model))
-    })
+    let prompt = || {
+        let hinted = || header_utils::parse_routing_tokens_hint(headers);
+        let mut prompt = Prompt::NONE;
+        prompt.tokens = hint.get_or_init(hinted).as_deref();
+        if prompt.tokens.is_none() {
+            prompt.text = Some(text.get_or_init(|| request.routing_text()));
+        }
+        prompt
+    };
+    let size = || request.estimated_input_tokens(text.get().map(AsRef::as_ref));
+    let refused = engine.charge(&mut asked, prompt, size).err()?;
+    let details = RefusalDetails {
+        amount: asked.refusal_amount(),
+        block: asked.refusal_block(),
+    };
+    let answer = refused.refusal();
+    let answer = answer.and_then(|refusal| refusal_answer(refusal, Some(&details)));
+    Some(answer.unwrap_or_else(|| decision_failed(model)))
 }
 
 #[derive(Clone, Copy)]

@@ -63,27 +63,9 @@ pub(crate) trait TenantCharge: GenerationRequest {
     fn samples_per_prompt(&self) -> u32 {
         1
     }
-
-    /// Asks for the stream's usage frame. Answers whether the caller had not, so that the frame is
-    /// the gateway's alone.
-    fn ask_usage_frame(&mut self) -> bool {
-        false
-    }
 }
 
 impl TenantCharge for ChatCompletionRequest {
-    /// `continuous_usage_stats` goes, as in `RequestBody::ask_usage_frame`.
-    fn ask_usage_frame(&mut self) -> bool {
-        let options = self.stream_options.as_ref();
-        if !self.stream || options.and_then(|options| options.include_usage) == Some(true) {
-            return false;
-        }
-        let options = self.stream_options.get_or_insert_default();
-        options.include_usage = Some(true);
-        options.continuous_usage_stats = None;
-        true
-    }
-
     /// The routing text of a part that is no text carries a marker, which is no word of the prompt,
     /// so such a request is counted from its body.
     fn estimated_input_tokens(&self, routing_text: Option<&str>) -> u32 {

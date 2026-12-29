@@ -7,8 +7,9 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::{LimitAmount, ShedReason, ADMISSION_LIMIT},
-        in_process::WorkerLists,
-        view::fingerprint,
+        decision_engine::DecisionRefused,
+        in_process::{request::HeaderRead, WorkerLists},
+        view::{fingerprint, WorkerId},
     },
     stages::StageRegistry,
 };
@@ -16,8 +17,8 @@ use crate::{
 const MODEL: &str = "gpt-4o";
 
 /// The first binding takes `batch-` models, the second every other one.
-fn applied(generation: u64, limits: Value) -> AppliedSpec {
-    let spec = json!({
+fn spec_of(generation: u64, limits: Value) -> Value {
+    json!({
         "apiVersion": "smg.policy/v1",
         "generation": generation,
         "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
@@ -26,7 +27,10 @@ fn applied(generation: u64, limits: Value) -> AppliedSpec {
             { "match": { "model": "batch-*" }, "profile": "p" },
             { "match": { "model": "*" }, "profile": "p", "admission": "limited" },
         ],
-    });
+    })
+}
+
+fn applied(spec: Value) -> AppliedSpec {
     let spec: PolicySpec = serde_json::from_value(spec).expect("a well-formed spec");
     let stages = StageRegistry::builtin()
         .stating_tenants()
@@ -34,32 +38,26 @@ fn applied(generation: u64, limits: Value) -> AppliedSpec {
     AppliedSpec::validate_in(&spec, &stages, &[]).expect("a valid spec")
 }
 
-fn engine(limits: Value) -> &'static InProcess {
-    Box::leak(Box::new(InProcess::new(applied(1, limits))))
+fn engine(limits: Value) -> InProcess {
+    InProcess::new(applied(spec_of(1, limits)))
 }
 
-fn request_of(tenant: &str) -> PlaceRequest<'static> {
+fn request_of<'a>(tenant: &str) -> PlaceRequest<'a> {
     let mut request = PlaceRequest::of(MODEL, WorkerLists::None);
     request.tenant_hash = fingerprint(tenant.as_bytes());
     request
 }
 
-fn charged(engine: &'static InProcess, body_tokens: u32) -> TokenCharge {
-    let charge = engine.charge(&request_of("alice"), || body_tokens);
-    let charge = charge.expect("room");
-    charge.expect("a limit of tokens keeps what it charged")
+fn unread<'a>() -> Prompt<'a> {
+    panic!("nothing reads the prompt's size")
 }
 
-fn lacks(engine: &'static InProcess, body_tokens: u32) -> Option<LimitAmount> {
-    let amount = Cell::new(None);
-    let mut request = request_of("alice");
-    request.refusal_amount_kept = Some(&amount);
-    let _answer = engine.charge(&request, || body_tokens);
-    amount.get()
+fn charge(engine: &InProcess, tenant: &str, body_tokens: u32) -> Result<(), Unplaced> {
+    engine.charge(&mut request_of(tenant), || Prompt::NONE, || body_tokens)
 }
 
 #[test]
-fn request_and_token_rate_limits_refuse_and_true_up_without_workers() {
+fn a_limit_refuses_the_request_that_is_over_its_budget() {
     let engine = engine(json!([{
         "requests_per_minute": 3,
         "tokens_per_minute": 100,
@@ -67,13 +65,14 @@ fn request_and_token_rate_limits_refuse_and_true_up_without_workers() {
         "refusal": { "status": 503, "headers": { "x-rule": "limited" } },
     }]));
     assert!(engine.limits_rates());
-    charged(engine, 20).correct(20, 120, 0);
+    assert_eq!(charge(&engine, "alice", 60), Ok(()));
 
     let (amount, block) = (Cell::new(None), Cell::new(None));
     let mut over = request_of("alice");
     over.refusal_amount_kept = Some(&amount);
     over.refusal_block_kept = Some(&block);
-    let refused = engine.charge(&over, || 1).expect_err("40 tokens in debt");
+    let refused = engine.charge(&mut over, || Prompt::NONE, || 60);
+    let refused = refused.expect_err("40 of 100 tokens are left");
     assert!(
         matches!(
             refused,
@@ -90,54 +89,48 @@ fn request_and_token_rate_limits_refuse_and_true_up_without_workers() {
     let shed = r#"smg_policy_sheds_total{reason="flow-limit",name="admission-limit"} 1"#;
     assert!(series.contains(shed), "{series}");
 
-    let bob = request_of("bob");
     for _ in 0..3 {
-        let charge = engine.charge(&bob, || 1);
-        assert!(charge.is_ok(), "another tenant's budget");
+        assert_eq!(charge(&engine, "bob", 1), Ok(()), "a budget of his own");
     }
-    assert!(engine.charge(&bob, || 1).is_err(), "the fourth of three");
-}
-
-/// An end gives back what the estimate took too much; a charge that is dropped gives back nothing.
-#[test]
-fn a_charge_is_corrected_by_its_end_alone() {
-    let limits = json!([{ "tokens_per_minute": 100, "mode": "enforce" }]);
-    let ended = engine(limits.clone());
-    charged(ended, 90).correct(10, 5, 0);
-    assert_eq!(lacks(ended, 80), None, "15 of 100 stand spent");
-
-    let dropped = engine(limits);
-    let _uncorrected = charged(dropped, 90);
-    assert_eq!(lacks(dropped, 20), Some(LimitAmount::Tokens));
+    assert!(charge(&engine, "bob", 1).is_err(), "the fourth of three");
 }
 
 #[test]
-fn a_cached_part_is_charged_to_its_own_budget() {
-    let limits = json!([{
-        "uncached_tokens_per_minute": 100,
-        "cached_tokens_per_minute": 100,
-        "mode": "enforce",
-    }]);
-    let engine = engine(limits);
-    charged(engine, 90).correct(90, 0, 80);
-    assert_eq!(lacks(engine, 80), None, "10 of 100 uncached stand spent");
+fn a_prompt_and_a_body_are_sized_only_where_the_spec_reads_it() {
+    let engine = engine(json!([{ "requests_per_minute": 1, "mode": "enforce" }]));
+    let unsized_body = || panic!("no limit counts tokens");
+    let passed = engine.charge(&mut request_of("alice"), unread, unsized_body);
+    assert_eq!(passed, Ok(()));
+    let mut unlimited = PlaceRequest::of("batch-1", WorkerLists::None);
+    for _ in 0..2 {
+        let passed = engine.charge(&mut unlimited, unread, unsized_body);
+        assert_eq!(passed, Ok(()), "its binding names no admission");
+    }
 }
 
+/// The output is unknown ahead of the call, and the whole input counts as uncached.
 #[test]
-fn a_body_is_sized_only_where_a_limit_counts_its_tokens() {
-    let engine = engine(json!([{ "tokens_per_minute": 100, "mode": "enforce" }]));
-    let unlimited = PlaceRequest::of("batch-1", WorkerLists::None);
-    let passed = engine.charge(&unlimited, || panic!("nothing reads this size"));
-    assert!(passed.expect("no admission").is_none());
+fn a_budget_of_output_or_cached_tokens_is_charged_nothing() {
+    for (kind, charged) in [
+        ("tokens", true),
+        ("input_tokens", true),
+        ("uncached_tokens", true),
+        ("cached_tokens", false),
+        ("output_tokens", false),
+    ] {
+        let mut limit = json!({ "mode": "enforce" });
+        limit[format!("{kind}_per_minute")] = json!(100);
+        let engine = engine(json!([limit]));
+        assert_eq!(charge(&engine, "alice", 60), Ok(()), "{kind}");
+        assert_eq!(charge(&engine, "alice", 60).is_err(), charged, "{kind}");
+    }
 }
 
 #[test]
 fn a_count_only_limit_refuses_nothing() {
     let engine = engine(json!([{ "requests_per_minute": 1 }]));
     for _ in 0..3 {
-        let charge = engine.charge(&request_of("alice"), || panic!("a limit of requests alone"));
-        let charge = charge.expect("nothing is refused");
-        assert!(charge.is_none(), "a limit of requests has no correction");
+        assert_eq!(charge(&engine, "alice", 0), Ok(()));
     }
     let mut series = String::new();
     engine.render_series(&mut series);
@@ -147,26 +140,77 @@ fn a_count_only_limit_refuses_nothing() {
 
 #[test]
 fn a_request_that_paid_its_admission_already_is_not_charged_again() {
-    let limits = json!([{ "requests_per_minute": 1, "mode": "enforce" }]);
-    let engine = engine(limits);
-    let mut handed = request_of("alice");
-    assert!(engine.charge(&handed, || 1).is_ok());
-    let paid = Cell::new(Some(Arc::from("limited")));
-    handed.paid_admission = Some(&paid);
-    assert!(engine.charge(&handed, || 1).is_ok());
-    let elsewhere = Cell::new(Some(Arc::from("another")));
-    handed.paid_admission = Some(&elsewhere);
-    assert!(engine.charge(&handed, || 1).is_err());
+    let engine = engine(json!([{ "requests_per_minute": 1, "mode": "enforce" }]));
+    assert_eq!(charge(&engine, "alice", 1), Ok(()));
+    for (named, passes) in [("limited", true), ("another", false)] {
+        let paid = Cell::new(Some(Arc::from(named)));
+        let mut handed = request_of("alice");
+        handed.paid_admission = Some(&paid);
+        let charged = engine.charge(&mut handed, unread, || 1);
+        assert_eq!(charged.is_ok(), passes, "it paid `{named}`");
+    }
 }
 
-/// As for a worker's request sent under an earlier spec.
 #[test]
-fn a_charge_under_an_earlier_spec_stands_as_it_was_made() {
-    let limits = json!([{ "tokens_per_minute": 100, "mode": "enforce" }]);
-    let engine = engine(limits.clone());
-    let short = charged(engine, 50);
-    engine.apply(applied(2, limits)).expect("a later spec");
-    short.correct(1, 0, 0);
-    assert_eq!(lacks(engine, 60), Some(LimitAmount::Tokens));
-    assert_eq!(lacks(engine, 40), None, "the 50 tokens stand, and no more");
+fn a_declared_retry_is_not_charged_again() {
+    let engine = engine(json!([{ "requests_per_minute": 2, "mode": "enforce" }]));
+    assert_eq!(charge(&engine, "alice", 1), Ok(()));
+    let tried = [WorkerId::default()];
+    for tried in [&[], &tried[..]] {
+        let mut retry = request_of("alice");
+        (retry.attempt, retry.tried) = (1, tried);
+        for _ in 0..3 {
+            let charged = engine.charge(&mut retry, unread, || 1);
+            assert_eq!(charged, Ok(()), "tried {}", tried.len());
+        }
+    }
+    let second = charge(&engine, "alice", 1);
+    assert_eq!(second, Ok(()), "the retries left the second request's room");
+    assert!(charge(&engine, "alice", 1).is_err(), "the third of two");
+}
+
+/// The spec that asks for the prompt binds and charges the request too, though a later spec that
+/// limits nobody is applied in between.
+#[test]
+fn one_spec_answers_a_whole_charge() {
+    let limits = json!([{ "requests_per_minute": 1, "mode": "enforce" }]);
+    let mut sized = spec_of(1, limits.clone());
+    sized["bindings"] = json!([
+        { "match": { "model": "*", "prompt_tokens": { "min": 4 } }, "profile": "p", "admission": "limited" },
+        { "match": { "model": "*" }, "profile": "p" },
+    ]);
+    let engine = InProcess::new(applied(sized));
+    let mut long = Prompt::NONE;
+    long.tokens = Some(&[7; 8]);
+    let first = engine.charge(&mut request_of("alice"), || long, || 8);
+    assert_eq!(first, Ok(()));
+    let reloading = || {
+        let mut open = spec_of(2, limits);
+        open["bindings"] = json!([{ "match": { "model": "*" }, "profile": "p" }]);
+        engine.apply(applied(open)).expect("a later spec");
+        long
+    };
+    let over = engine.charge(&mut request_of("alice"), reloading, || 8);
+    assert!(over.is_err(), "the first spec's budget is spent");
+    assert_eq!(charge(&engine, "alice", 8), Ok(()), "the later spec's word");
+}
+
+#[test]
+fn a_fault_in_the_engine_is_answered_and_not_raised() {
+    struct Faulty;
+    impl HeaderRead for Faulty {
+        fn header(&self, _: &str) -> Option<&[u8]> {
+            panic!("a fault inside the decision")
+        }
+    }
+    let mut spec = spec_of(1, json!([{ "requests_per_minute": 1, "mode": "enforce" }]));
+    spec["view"] = json!({ "headers": ["x-tier"] });
+    spec["bindings"][0]["match"]["header"] = json!({ "name": "x-tier" });
+    spec["bindings"][0]["match"]["model"] = json!("*");
+    let engine = InProcess::new(applied(spec));
+    let mut request = request_of("alice");
+    request.headers = &Faulty;
+    let faulted = engine.charge(&mut request, unread, || 1);
+    assert_eq!(faulted, Err(Unplaced::Refused(DecisionRefused::Faulted)));
+    assert_eq!(charge(&engine, "alice", 1), Ok(()), "nothing was charged");
 }

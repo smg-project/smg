@@ -3,15 +3,8 @@
 
 use std::{fmt, marker::PhantomData, sync::Arc};
 
-use axum::{
-    body::{to_bytes, Body},
-    response::Response,
-};
+use axum::response::Response;
 use bytes::Bytes;
-use futures_util::{
-    stream::{iter, unfold},
-    StreamExt,
-};
 use openai_protocol::event_types::ResponseEvent;
 use serde::{
     de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor},
@@ -21,13 +14,7 @@ use serde::{
 use super::tenant_rate_limit::usage_from_body;
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
-    routers::{
-        common::{
-            place_request::Callers,
-            placement::{RequestEnd, TokenCharge},
-        },
-        error::internal_error,
-    },
+    routers::common::{place_request::Callers, placement::RequestEnd},
 };
 
 #[derive(Deserialize)]
@@ -102,71 +89,6 @@ impl ReportedUsage {
             end.add_cached_tokens(count(part));
         }
     }
-
-    fn correct(&self, charge: TokenCharge) {
-        let count = |tokens: u64| u32::try_from(tokens).unwrap_or(u32::MAX);
-        let cached = count(self.cached_tokens.unwrap_or(0));
-        charge.correct(count(self.input_tokens), count(self.output_tokens), cached);
-    }
-}
-
-/// Corrects `charge` by the usage that a provider's good answer states; with none stated, or an
-/// answer cut short, the charge stands. `asked`: the caller did not ask for the usage frame.
-pub(crate) async fn correct_by_answer(
-    charge: TokenCharge,
-    route: &'static str,
-    is_stream: bool,
-    asked: bool,
-    response: Response,
-) -> Response {
-    if !response.status().is_success() {
-        return response;
-    }
-    let (parts, body) = response.into_parts();
-    if is_stream {
-        let mut usage = StreamUsageObserver::reading(None, route, None);
-        usage.held = asked.then(Vec::new);
-        let read = (body.into_data_stream(), usage, Some(charge));
-        let read = unfold(read, |(mut body, mut usage, mut charge)| async move {
-            let read = loop {
-                match body.next().await {
-                    Some(Ok(chunk)) => {
-                        if let Some(read) = usage.read(chunk) {
-                            break Some(Ok(read));
-                        }
-                    }
-                    // What was held goes on ahead of the end or the cut.
-                    end => {
-                        let charge = charge.take().filter(|_| end.is_none());
-                        if let Some((used, charge)) = usage.tracker.reported().zip(charge) {
-                            used.correct(charge);
-                        }
-                        let tail = usage.behind(Bytes::new());
-                        if tail.is_empty() {
-                            break end;
-                        }
-                        body = Body::from_stream(iter(end)).into_data_stream();
-                        break Some(Ok(tail));
-                    }
-                }
-            };
-            read.map(|read| (read, (body, usage, charge)))
-        });
-        return Response::from_parts(parts, Body::from_stream(read));
-    }
-    // The provider's router holds a whole answer already, so the bytes are taken back unbounded.
-    let bytes = match to_bytes(body, usize::MAX).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let message = format!("Failed to get response body: {error}");
-            return internal_error("read_response_body_failed", message);
-        }
-    };
-    let used = extract_buffered_usage(route, &bytes);
-    if let Some(used) = used.or_else(|| settled_usage(route, Some(1), &bytes)) {
-        used.correct(charge);
-    }
-    Response::from_parts(parts, Body::from(bytes))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,7 +196,7 @@ fn read_for(
     let reported = match target {
         // A target reads by its own route.
         Some(target) => extract_buffered_usage(target.route, body),
-        None if route == GENERATE_ROUTE => settled_usage(route, samples, body),
+        None if route == GENERATE_ROUTE => generate_usage(samples, body),
         None => extract_buffered_usage(route, body),
     };
     if let (Some(cached), Some(usage)) = (stated, reported) {
@@ -287,8 +209,8 @@ fn read_for(
 
 /// Every entry of a prompt repeats its count and the reader counts each prompt once; `samples` is
 /// `None` where nobody read the request.
-fn settled_usage(route: &str, samples: Option<u32>, body: &[u8]) -> Option<ReportedUsage> {
-    let usage = usage_from_body(route, samples?, body)?;
+fn generate_usage(samples: Option<u32>, body: &[u8]) -> Option<ReportedUsage> {
+    let usage = usage_from_body(GENERATE_ROUTE, samples?, body)?;
     Some(ReportedUsage {
         input_tokens: u64::from(usage.actual_input_tokens),
         output_tokens: u64::from(usage.completion_tokens),

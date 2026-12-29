@@ -1,9 +1,9 @@
 //! A policy spec's rate limits on models that a provider's router serves.
 
-use std::io::Write as _;
+use std::{convert::Infallible, io::Write as _};
 
 use axum::{
-    body::{to_bytes, Bytes},
+    body::Bytes,
     http::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
     Json,
 };
@@ -30,32 +30,10 @@ const REFUSED: &str = "policy_rate_limit_exceeded";
 #[derive(Debug)]
 struct Scripted;
 
-fn whole(prompt: &str, usage: Value) -> Response {
-    match prompt {
-        "failing" => (StatusCode::BAD_GATEWAY, Json(json!({ "usage": usage }))).into_response(),
-        "silent" => Json(json!({ "id": "a" })).into_response(),
-        _ => Json(json!({ "id": "a", "usage": usage })).into_response(),
-    }
-}
-
-fn events(events: Vec<Value>, prompt: &str) -> Response {
-    let events = events
-        .into_iter()
-        .map(|event| Ok(Bytes::from(format!("data: {event}\n\n"))));
-    let events = stream::iter(events.collect::<Vec<Result<Bytes, std::io::Error>>>());
-    let body = match prompt {
-        "endless" => Body::from_stream(events.chain(stream::pending())),
-        "cut" => {
-            let open = Ok(Bytes::from("data: {\"open"));
-            let cut = Err(std::io::Error::other("cut"));
-            Body::from_stream(events.chain(stream::iter([open, cut])))
-        }
-        _ => Body::from_stream(events),
-    };
-    let mut response = Response::new(body);
-    let kind = "text/event-stream".parse().expect("a header value");
-    response.headers_mut().insert(CONTENT_TYPE, kind);
-    response
+/// States more tokens than any budget of these tests has.
+fn whole() -> Response {
+    let usage = json!({ "prompt_tokens": 10, "completion_tokens": 200 });
+    Json(json!({ "id": "a", "usage": usage })).into_response()
 }
 
 #[async_trait]
@@ -76,51 +54,39 @@ impl ExternalRouter for Scripted {
         _: &str,
     ) -> Response {
         let prompt = body.extract_text_for_routing();
-        let usage = json!({ "prompt_tokens": 10, "completion_tokens": 200 });
+        if prompt == "failing" {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
         if !body.stream {
-            return whole(&prompt, usage);
+            return whole();
         }
-        let options = body.stream_options.as_ref();
-        let asked = options.and_then(|options| options.include_usage) == Some(true);
-        let mut sent = vec![json!({
-            "choices": [{ "index": 0, "delta": { "content": "hi" } }],
-            "posted": options,
-        })];
-        if asked && prompt != "silent" {
-            sent.push(json!({ "choices": [], "usage": usage }));
+        let event = json!({ "choices": [], "posted": body.stream_options });
+        let event = Ok::<_, Infallible>(Bytes::from(format!("data: {event}\n\n")));
+        let sent = stream::iter([event]);
+        match prompt.as_str() {
+            "endless" => Body::from_stream(sent.chain(stream::pending())).into_response(),
+            _ => Body::from_stream(sent).into_response(),
         }
-        events(sent, &prompt)
     }
 
     async fn route_responses(
         &self,
         _: Option<&HeaderMap>,
         _: &TenantRequestMeta,
-        body: ResponsesRequest,
+        _: ResponsesRequest,
         _: &str,
     ) -> Response {
-        let usage = json!({ "input_tokens": 10, "output_tokens": 200 });
-        if !body.stream.unwrap_or_default() {
-            return whole("", usage);
-        }
-        let end = json!({ "type": "response.completed", "response": { "usage": usage } });
-        events(vec![end], "")
+        whole()
     }
 
     async fn route_messages(
         &self,
         _: Option<&HeaderMap>,
         _: &TenantRequestMeta,
-        body: CreateMessageRequest,
+        _: CreateMessageRequest,
         _: &str,
     ) -> Response {
-        let usage = json!({ "input_tokens": 10, "output_tokens": 200 });
-        if !body.stream.unwrap_or_default() {
-            return whole("", usage);
-        }
-        let start = json!({ "type": "message_start", "message": { "usage": usage } });
-        let delta = json!({ "type": "message_delta", "usage": { "output_tokens": 200 } });
-        events(vec![start, delta, json!({ "type": "message_stop" })], "")
+        whole()
     }
 
     async fn route_interactions(
@@ -130,8 +96,7 @@ impl ExternalRouter for Scripted {
         _: InteractionsRequest,
         _: Option<&str>,
     ) -> Response {
-        let usage = json!({ "total_input_tokens": 10, "total_output_tokens": 200 });
-        whole("", usage)
+        whole()
     }
 }
 
@@ -243,12 +208,6 @@ fn caller(tenant: &str) -> TenantRequestMeta {
     RouteRequestMeta::new(TenantKey::from(tenant))
 }
 
-async fn text_of(response: Response) -> String {
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await;
-    String::from_utf8(body.expect("a whole body").to_vec()).expect("UTF-8")
-}
-
 fn assert_refused(response: &Response, why: &str) {
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{why}");
     assert_eq!(extract_error_code_from_response(response), REFUSED, "{why}");
@@ -270,104 +229,46 @@ async fn provider_chat_request_is_refused_by_spec_request_rate_limit() {
     assert_eq!(other.status(), StatusCode::OK, "another tenant's budget");
 }
 
+/// One word is charged as 2 tokens, so a budget of 5 passes two such requests and no third.
 #[tokio::test]
-async fn provider_chat_token_rate_limit_trues_up_on_completion_usage() {
-    let limit = json!({ "tokens_per_minute": 100 });
-    let served = Served::scripted(under(limited(MODEL, limit))).await;
-    let text = text_of(served.chat("alice", "hi", json!({})).await).await;
-    assert!(text.contains(r#""completion_tokens":200"#), "{text}");
-    let next = served.chat("alice", "hi", json!({})).await;
-    assert_refused(&next, "the first answer's 210 tokens are over the budget");
-}
-
-#[tokio::test]
-async fn provider_chat_streaming_token_limit_injects_strips_usage_frame_and_trues_up() {
-    let limit = json!({ "tokens_per_minute": 100 });
-    let served = Served::scripted(under(limited("*", limit))).await;
-    let asks = json!({ "include_usage": true });
-    let declines = json!({ "include_usage": false, "continuous_usage_stats": true });
-    for (tenant, options, reads) in [
-        ("none", Value::Null, false),
-        ("declines", declines, false),
-        ("asks", asks.clone(), true),
-    ] {
-        let stream = json!({ "stream": true, "stream_options": options });
-        let text = text_of(served.chat(tenant, "hi", stream.clone()).await).await;
-        assert!(text.contains(r#""content":"hi""#), "{tenant}: {text}");
-        let posted = format!(r#""posted":{asks}"#);
-        assert!(text.contains(&posted), "{tenant}: {text}");
-        assert_eq!(text.contains(r#""usage""#), reads, "{tenant}: {text}");
-        let next = served.chat(tenant, "hi", stream).await;
-        assert_refused(&next, tenant);
-    }
-}
-
-/// One word is charged as 2 tokens. A budget of 5 passes two such charges and no third: one given
-/// back would pass the third, and one corrected by a count of 210 would refuse the second.
-#[tokio::test]
-async fn a_charge_stands_where_the_provider_states_no_usage() {
+async fn a_request_counts_by_its_estimated_input_whatever_its_answer_is() {
     let limit = json!({ "tokens_per_minute": 5 });
     let served = Served::scripted(under(limited("*", limit))).await;
     for (prompt, stream) in [
+        ("answered", false),
+        ("streamed", true),
         ("failing", false),
-        ("silent", false),
-        ("silent", true),
         ("endless", true),
-        // Its usage stands ahead of the cut.
-        ("cut", true),
     ] {
-        let tenant = format!("{prompt}-{stream}");
-        let more = json!({ "stream": stream });
-        let response = served.chat(&tenant, prompt, more.clone()).await;
-        let mut body = response.into_body().into_data_stream();
-        let first = body.next().await.expect("a chunk").expect("no error");
-        assert!(!first.is_empty(), "{tenant}");
-        if prompt != "endless" {
-            while body.next().await.is_some() {}
+        let send = || served.chat(prompt, prompt, json!({ "stream": stream }));
+        for _ in 0..2 {
+            let response = send().await;
+            assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{prompt}");
+            let mut body = response.into_body().into_data_stream();
+            let first = body.next().await;
+            if stream {
+                let first = first.expect("a chunk").expect("no error");
+                let first = String::from_utf8_lossy(&first);
+                assert!(
+                    first.contains(r#""posted":null"#),
+                    "no usage is asked: {first}"
+                );
+            }
+            // The client of the endless stream leaves here.
         }
-        // The client of the endless stream leaves here.
-        drop(body);
-        let second = served.chat(&tenant, prompt, more.clone()).await;
-        assert_ne!(second.status(), StatusCode::TOO_MANY_REQUESTS, "{tenant}");
-        let third = served.chat(&tenant, prompt, more).await;
-        assert_refused(&third, &tenant);
+        assert_refused(&send().await, prompt);
     }
 }
 
-/// As on a worker's stream: the open event's bytes go on ahead of the error.
 #[tokio::test]
-async fn a_cut_provider_stream_passes_on_what_it_held() {
-    let limit = json!({ "tokens_per_minute": 100 });
-    let served = Served::scripted(under(limited("*", limit))).await;
-    let stream = json!({ "stream": true });
-    let response = served.chat("alice", "cut", stream).await;
-    let read: Vec<_> = response.into_body().into_data_stream().collect().await;
-    let (last, sent) = read.split_last().expect("a stream");
-    let cut = last.as_ref().expect_err("the cut ends the stream");
-    assert_eq!(cut.to_string(), "cut");
-    let sent = sent
-        .iter()
-        .flat_map(|chunk| chunk.as_ref().expect("a chunk"));
-    let sent = String::from_utf8(sent.copied().collect()).expect("UTF-8");
-    assert!(sent.ends_with("\n\ndata: {\"open"), "{sent}");
-    assert!(!sent.contains(r#""usage""#), "{sent}");
-}
-
-#[tokio::test]
-async fn every_provider_route_is_charged_what_its_answer_states() {
-    let limit = json!({ "tokens_per_minute": 100 });
+async fn every_provider_route_is_charged() {
+    let limit = json!({ "tokens_per_minute": 3 });
     let served = Served::scripted(under(limited("*", limit))).await;
     let router = &served.router;
-    for (route, stream) in [
-        ("responses", false),
-        ("responses", true),
-        ("messages", false),
-        ("messages", true),
-        ("interactions", false),
-    ] {
-        let caller = caller(&format!("{route}-{stream}"));
+    for route in ["responses", "messages", "interactions"] {
+        let caller = caller(route);
         let send = || async {
-            let mut body = json!({ "model": MODEL, "stream": stream, "input": "hi" });
+            let mut body = json!({ "model": MODEL, "input": "hi" });
             match route {
                 "responses" => {
                     let body = serde_json::from_value(body).expect("a responses request");
@@ -387,28 +288,40 @@ async fn every_provider_route_is_charged_what_its_answer_states() {
                 }
             }
         };
-        text_of(send().await).await;
-        assert_refused(&send().await, &format!("{route}, streamed: {stream}"));
+        assert_eq!(send().await.status(), StatusCode::OK, "{route}");
+        assert_refused(&send().await, route);
     }
 }
 
-/// A router that starts to stream interactions fails this test: they are to be charged then.
 #[cfg(feature = "provider-gemini")]
 #[tokio::test]
-async fn a_streamed_interaction_is_not_served_and_not_charged() {
+async fn a_request_that_the_providers_router_declines_is_charged() {
     let limit = json!({ "requests_per_minute": 1 });
     let gemini = spec_for_provider(Some(&ProviderType::Gemini)).expect("the Gemini spec");
     let config = under(limited("*", limit));
     let served = Box::pin(Served::by(gemini, config, "https://provider.example")).await;
-    for _ in 0..2 {
-        let body = json!({ "model": MODEL, "stream": true, "input": "hi" });
-        let body = serde_json::from_value(body).expect("an interactions request");
-        let caller = caller("alice");
-        let answer = served
-            .router
-            .route_interactions(None, &caller, body, Some(MODEL));
-        assert_eq!(answer.await.status(), StatusCode::NOT_IMPLEMENTED);
-    }
+    let streamed = || {
+        // A stored interaction is declined ahead of the stream.
+        let body = json!({ "model": MODEL, "stream": true, "store": false, "input": "hi" });
+        serde_json::from_value(body).expect("an interactions request")
+    };
+    let caller = caller("alice");
+    let send = || {
+        let router = &served.router;
+        router.route_interactions(None, &caller, streamed(), Some(MODEL))
+    };
+    let declined = send().await;
+    assert_eq!(declined.status(), StatusCode::NOT_IMPLEMENTED);
+    let why = axum::body::to_bytes(declined.into_body(), usize::MAX).await;
+    let why = why.expect("a whole body");
+    let why = String::from_utf8_lossy(&why);
+    assert!(why.contains("streaming request execution"), "{why}");
+    assert_refused(&send().await, "a declined stream");
+
+    let declined = served.chat("bob", "hi", json!({})).await;
+    assert_eq!(declined.status(), StatusCode::NOT_IMPLEMENTED);
+    let next = served.chat("bob", "hi", json!({})).await;
+    assert_refused(&next, "a route that this router does not serve");
 }
 
 #[tokio::test]
@@ -490,7 +403,7 @@ async fn a_providers_retry_is_charged_once() {
     let answer = post(move || async move {
         match counted.fetch_add(1, Ordering::SeqCst) {
             0 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            _ => whole("", json!({ "prompt_tokens": 1, "completion_tokens": 1 })),
+            _ => whole(),
         }
     });
     let app = axum::Router::new().route("/v1/chat/completions", answer);
@@ -573,7 +486,7 @@ async fn an_admissions_hold_and_load_limits_are_not_asked_of_a_provider() {
 }
 
 #[tokio::test]
-async fn a_provider_request_that_no_rate_limit_takes_is_untouched() {
+async fn a_provider_request_that_no_rate_limit_takes_is_not_charged() {
     let limit = || json!({ "requests_per_minute": 1, "tokens_per_minute": 1 });
     let off = RouterConfig::default();
     assert!(!off.grand_central);
@@ -583,9 +496,8 @@ async fn a_provider_request_that_no_rate_limit_takes_is_untouched() {
     ] {
         let served = Served::scripted(config).await;
         for _ in 0..3 {
-            let stream = json!({ "stream": true });
-            let text = text_of(served.chat("alice", "hi", stream).await).await;
-            assert!(text.contains(r#""posted":null"#), "{why}: {text}");
+            let response = served.chat("alice", "hi", json!({})).await;
+            assert_eq!(response.status(), StatusCode::OK, "{why}");
         }
     }
 }

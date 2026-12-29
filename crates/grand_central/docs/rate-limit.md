@@ -707,38 +707,36 @@ A request for such a model goes to the provider's router, which picks the worker
 The gateway charges it first, in the rate limits of the admission that its binding names.
 Over a limit in `enforce` it is refused as any request is, and the provider is not called.
 
-- **They spend the budget that local models spend** where one admission takes both.
+- **It counts by its estimated input alone.**
+  A limit of tokens charges such a request the gateway's estimate of its input, and nothing corrects that charge yet.
+  Its output is not counted, whatever usage the answer states.
+  So `tokens_per_minute` bounds less than the provider bills.
+
+- **What each budget of tokens takes.**
+  `tokens_per_minute`, `input_tokens_per_minute` and `uncached_tokens_per_minute` take the estimate.
+  `cached_tokens_per_minute` and `output_tokens_per_minute` take nothing.
+  They still refuse such a request while a local model's answers have them in debt.
+
+- **It is charged once, ahead of the call.**
+  The provider router's retries are inside that charge.
+  The charge stands whatever the answer is, an error too.
+
+- **A request that the provider's router declines with 501 is charged as well.**
+  That is one on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/v1/interactions` which that router does not serve.
+  On any other route the gateway answers 501 itself, and charges nothing.
+
+- **Without a controller it spends the budget that local models spend**, where one admission takes both.
   To keep the two apart, bind the provider's models to an admission of their own.
 
-- **Each gateway counts these requests for itself**, by the limit's `share`.
-  Under a controller too, no such request reaches the controller's count.
+- **Under a controller there are two budgets.**
+  A local model's request spends the controller's count.
+  A provider's request spends its own gateway's part, by the limit's `share`, and the controller is not asked.
+  Together they can pass more than one budget a minute.
 
 - **Only the rate limits apply.**
   The admission's hold and load limits are not asked, so such a request never waits.
 
-- **It is charged once**: the provider router's retries are inside that charge.
-
-- **The answer corrects the charge** where it is good and states its usage.
-  With no usage, after an error, on a cut stream, or when the caller leaves its stream, the charge stands.
-
-- **A tool loop is corrected to its last call alone.**
-  With MCP tools the provider's router can call the provider about ten times for one request.
-  A Responses answer, and a whole messages answer, state the usage of the last of those calls: the tokens of the earlier ones are not counted.
-  A messages stream states the sum.
-
-- **A stored Responses stream goes on without its caller.**
-  When the caller of a stream with `store` on, the default, and with no MCP tools leaves, the provider's router still reads the whole answer and stores it.
-  The charge stays at the estimate, so the output of that answer is not counted.
-  A worker's stream is cut there instead.
-
-- **A chat stream states its usage by the usage frame.**
-  Where a limit of tokens charged the request, one in `count-only` too, the gateway asks the provider for that frame by `stream_options`.
-  A provider that refuses `stream_options` then fails such a stream.
-  The gateway keeps the frame from a caller that did not ask.
-  That caller can still read `"usage": null` on each chunk, or the usage that a provider writes into a chunk with choices.
-  Responses and messages streams state theirs unasked.
-
-- **Two kinds of request are not limited**: a realtime session that a provider serves, and a streamed `/v1/interactions`, which every provider's router answers with 501.
+- **A realtime session that a provider serves is not limited.**
 
 ## What a gateway states
 

@@ -19,19 +19,15 @@ use smg_external_router::{
     worker::{ExternalWorker, LoadHold, SelectWorkerRequest, WorkerSource, WorkerStats},
     ExternalContext, ExternalRouter, ExternalRouterSpec, RetryConfig,
 };
-use smg_grand_central::engine::InProcess;
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{
     common::{
-        placement::{self, CountAtSend, Placed},
+        placement::{provider_refusal, CountAtSend, Placed},
         worker_selection::WorkerSelector,
     },
     grpc::utils::{error_reason_for_response, error_type_for_response, route_to_endpoint},
-    http::{
-        tenant_rate_limit::{self, TenantCharge},
-        usage,
-    },
+    http::tenant_rate_limit::{self, TenantCharge},
     inference_pool::{pool_unavailable, scope_of_extensions, scope_of_meta},
     RouterTrait,
 };
@@ -313,58 +309,19 @@ impl ExternalRouterAdapter {
             model_id,
         )
         .await;
-        // Every provider's router answers a streamed interaction with 501 and calls no provider.
-        let unserved = is_stream && route == "/v1/interactions";
         let engine = self.policy_registry.engine();
-        let limiting = engine.filter(|engine| engine.limits_rates() && !unserved);
-        let response = match (denial, limiting) {
-            (Some(denied), _) => {
+        let limited = || provider_refusal(engine, headers, tenant_meta, &request, model_id);
+        let response = match denial.or_else(limited) {
+            Some(denied) => {
                 self.record_denied(requested_model, route, is_stream, &denied);
                 denied
             }
-            (None, Some(engine)) => {
-                let models = (requested_model, model_id);
-                let caller = (headers, tenant_meta);
-                Box::pin(self.route_charged(engine, caller, request, route, models, dispatch)).await
-            }
-            (None, None) => dispatch(request).await,
+            None => dispatch(request).await,
         };
         // A buffered answer is the provider's body, held whole already (the
         // router read it without a bound), so the re-read is unbounded.
         tenant_rate_limit::resolve(reservation.as_ref(), route, is_stream, response, usize::MAX)
             .await
-    }
-
-    /// The road under a spec that states a rate limit, apart from every other request's: a request
-    /// that no spec limits pays one check.
-    async fn route_charged<T, F, Fut>(
-        &self,
-        engine: &'static InProcess,
-        caller: (Option<&HeaderMap>, &TenantRequestMeta),
-        mut request: T,
-        route: &'static str,
-        (requested_model, model_id): (&str, &str),
-        dispatch: F,
-    ) -> Response
-    where
-        T: TenantCharge + Send,
-        F: FnOnce(T) -> Fut + Send,
-        Fut: Future<Output = Response> + Send,
-    {
-        let is_stream = request.is_stream();
-        let callers = self.policy_registry.callers();
-        match placement::charge_provider(engine, callers, caller, &request, model_id) {
-            Ok(Some(charge)) => {
-                let asked = request.ask_usage_frame();
-                let response = dispatch(request).await;
-                usage::correct_by_answer(charge, route, is_stream, asked, response).await
-            }
-            Ok(None) => dispatch(request).await,
-            Err(denied) => {
-                self.record_denied(requested_model, route, is_stream, &denied);
-                denied
-            }
-        }
     }
 
     /// A denied request never reaches the provider router, so its request and refusal are counted
