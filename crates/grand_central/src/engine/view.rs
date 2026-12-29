@@ -406,6 +406,9 @@ pub struct LoadRow {
     /// milliseconds, if it holds waiting tokens and no count of requests; `0` for any other report
     /// (host-only).
     pub(crate) lone_estimate_lead_ms: u8,
+    /// One more than the tokens a `single` worker still has to read for all its clients: whole
+    /// prompts, their cached part too (host-only). `None` where no report states them.
+    pub(crate) prefill_pending_plus_one: Option<std::num::NonZeroU32>,
 }
 
 impl LoadRow {
@@ -881,7 +884,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 123 bytes, and the row is
+/// what every decision reads. Its fields take 127 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///

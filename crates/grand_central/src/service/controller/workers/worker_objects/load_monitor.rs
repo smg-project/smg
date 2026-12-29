@@ -100,6 +100,13 @@ impl PushedLoadSink for PushedRecords {
         }
     }
 
+    fn stream_ended(&self, worker: &Arc<dyn Worker>) {
+        let runs = self.runs.read();
+        if *runs {
+            self.monitor.end_pushed_stream(worker);
+        }
+    }
+
     fn stream_retired(&self, worker: &Arc<dyn Worker>) {
         let runs = self.runs.read();
         if *runs {

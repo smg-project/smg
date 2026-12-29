@@ -36,6 +36,7 @@ fn candidate_row() -> Candidate {
             source: SignalSource::Relay,
             max_running: 16,
             lone_estimate_lead_ms: 0,
+            prefill_pending_plus_one: None,
         }),
         load_sampled_at_micros: 99,
         decode_slot: std::num::NonZeroU32::new(28),

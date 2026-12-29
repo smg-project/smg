@@ -160,6 +160,9 @@ pub struct ScoredSummary {
     /// How long after the sample instant a placeholder of a worker's only rank was observed, in
     /// milliseconds, if it holds waiting tokens and no count of requests; 0 for any other report.
     pub lone_estimate_lead_ms: u8,
+    /// One more than the prompt tokens of every request at a regular worker that has no output yet,
+    /// from all its clients. `None` where its one rank's servicer does not state that rank alone.
+    pub prefill_pending_plus_one: Option<NonZeroU32>,
 }
 
 impl ScoredSummary {
@@ -263,6 +266,7 @@ impl ScoredSummary {
             resident_counted: resident.is_some(),
             source: report.source,
             lone_estimate_lead_ms: 0,
+            prefill_pending_plus_one: None,
         };
         (summary, oldest.unwrap_or(sampled_at))
     }
@@ -302,15 +306,17 @@ pub struct ScoredRow {
 }
 
 #[derive(Clone, Copy)]
-#[repr(align(64))]
+#[repr(align(128))]
 pub(super) struct ScoredRowCell {
     pub(super) source_addr: usize,
     pub(super) row: ScoredRow,
 }
 
-// Keep every cell in one 64-byte cache line so page indexing shifts by 6 instead of multiplying.
-const _: () =
-    assert!(size_of::<Option<ScoredRowCell>>() == 64 && align_of::<Option<ScoredRowCell>>() == 64);
+// Keep every cell in one aligned pair of cache lines, which a core fetches together, so page
+// indexing shifts by 7 instead of multiplying.
+const _: () = assert!(
+    size_of::<Option<ScoredRowCell>>() == 128 && align_of::<Option<ScoredRowCell>>() == 128
+);
 
 impl ScoredRowCell {
     #[inline(always)]

@@ -228,6 +228,7 @@ pub fn load_row() -> &'static [&'static str] {
             max_running,
             queue_complete,
             lone_estimate_lead_ms,
+            prefill_pending_plus_one,
         }
     )
 }

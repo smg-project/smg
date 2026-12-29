@@ -35,6 +35,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "resident_counted",
                 "queue_complete",
                 "lone_estimate_lead_ms",
+                "prefill_pending_plus_one",
             ],
             wire_only: &[],
             wire: &[

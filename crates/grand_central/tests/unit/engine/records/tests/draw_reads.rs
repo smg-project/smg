@@ -302,3 +302,50 @@ async fn every_writer_of_a_row_hands_on_the_lead_of_a_lone_ranks_estimate() {
     let converted = [0, 1].map(|at: usize| rows[at].load.map(|load| load.lone_estimate_lead_ms));
     assert_eq!(converted, [Some(20), Some(0)]);
 }
+
+#[tokio::test]
+async fn least_load_goes_past_a_worker_that_still_reads_another_gateways_prompt() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let workers = fleet(3);
+    let (spec, clock) = (applied("least_load"), DecisionClock::new());
+    for (round, reads) in [0, 1, 2].into_iter().enumerate() {
+        let received = Instant::now() + Duration::from_millis(round as u64);
+        for (at, worker) in workers.iter().enumerate() {
+            if round == 0 {
+                registry.register(Arc::clone(worker)).expect("register");
+            }
+            // The engine runs three answers and has begun on every prompt, so none waits.
+            let record = EngineLoad {
+                running_requests: 3,
+                waiting_uncached_tokens: Some(0),
+                dp_rank_count: Some(1),
+                dp_rank_mask: Some(0b1),
+                prefill_pending_tokens: Some(if at == reads { 0 } else { 20_000 }),
+                ..EngineLoad::default()
+            };
+            monitor.apply_pushed_load(worker, 0, &record, received);
+        }
+        monitor.flush_pushed_for_test();
+        let loads = monitor.load_snapshot();
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        for seed in 1..=16_u64 {
+            let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+            let mut facts = RequestFacts { seed, ..single() };
+            let cx = Constraints::default();
+            let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+            assert_eq!(picked(&decision).0 as usize, reads, "seed {seed}");
+        }
+    }
+}

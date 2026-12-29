@@ -22,6 +22,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "resident_counted",
                 "queue_complete",
                 "lone_estimate_lead_ms",
+                "prefill_pending_plus_one",
             ],
             before: &[],
             beside: &[],

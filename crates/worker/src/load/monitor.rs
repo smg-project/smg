@@ -117,7 +117,7 @@ use crate::{
     connection::engine::LoadSource,
     health::liveness,
     identity::{
-        basic::{try_http_client, ConnectionMode, Worker},
+        basic::{try_http_client, ConnectionMode, Worker, WorkerType},
         endpoint::Endpoint,
         metadata::http_route_url,
         running_window::{StatedWindow, WindowAccumulator},
@@ -640,6 +640,7 @@ struct PollMerge {
     transient_window: bool,
     has_pushed: bool,
     placeholder_observe: Vec<PlaceholderObserve>,
+    prefill_pending_tokens: Option<u32>,
 }
 
 struct PolledWidth {
@@ -947,6 +948,13 @@ impl PushedFile {
                 .all(|filed| load.loads.iter().any(|row| row.dp_rank == filed.dp_rank))
     }
 
+    fn prefill_pending_tokens(&self, load: &WorkerLoadResponse) -> Option<u32> {
+        match (load.loads.as_slice(), self.samples.as_slice()) {
+            ([_], [sample]) if !sample.is_excluded() => sample.prefill_pending_tokens,
+            _ => None,
+        }
+    }
+
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
         self.queued = false;
         if self.report.loads.is_empty() {
@@ -988,11 +996,10 @@ impl PushedFile {
                 );
             }
         }
-        let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe).with_push_report(
-            self.revision,
-            freshness,
-            report_fresh,
-        );
+        let pending = self.prefill_pending_tokens(&load);
+        let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe)
+            .with_push_report(self.revision, freshness, report_fresh)
+            .with_prefill_pending(pending);
         Some(if transient {
             outcome.transient_window()
         } else {
@@ -1217,6 +1224,8 @@ struct RankSample {
     observe_at: Option<Instant>,
     /// Its record states a servicer of this rank alone.
     alone: bool,
+    /// Kept for a rank stated alone: the servicer counts over all its ranks.
+    prefill_pending_tokens: Option<u32>,
     excluded: Option<PollStamp>,
     pushed_width: usize,
     verification: RankVerification,
@@ -1271,6 +1280,7 @@ impl RankSample {
             total: Some(at),
             observe_at: None,
             alone: false,
+            prefill_pending_tokens: None,
             excluded: None,
             pushed_width,
             verification,
@@ -1631,6 +1641,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 .then_some(observe_at)
                 .filter(|&obs| obs != sampled_at);
             stated.alone = alone;
+            stated.prefill_pending_tokens = record
+                .prefill_pending()
+                .filter(|_| alone && *worker.worker_type() == WorkerType::Regular)
+                .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
@@ -1701,6 +1715,17 @@ impl<G: Generation> WorkerMonitor<G> {
                 .iter_mut()
                 .for_each(|s| s.verification = RankVerification::Unattested);
             file.sync_rank_count();
+        }
+    }
+
+    /// Forgets what `worker` states in its pushes alone, for the next poll's report.
+    pub fn end_pushed_stream(&self, worker: &Arc<dyn Worker>) {
+        let mut reports = self.pushed_reports.lock();
+        let file = reports
+            .get_mut(worker.url())
+            .filter(|file| file.pushed_by(worker));
+        for sample in file.into_iter().flat_map(|file| &mut file.samples) {
+            sample.prefill_pending_tokens = None;
         }
     }
 
@@ -2013,7 +2038,10 @@ impl<G: Generation> WorkerMonitor<G> {
                         };
                     let verification = sample.verification.on_poll(polled_verified_width);
                     let asked = sample.same_version_poll(version, asked);
+                    // Pushed at each change and in no answer: it stands while its stream is up.
+                    let pending = sample.prefill_pending_tokens;
                     *sample = RankSample::polled((at, asked), version, pushed_width, verification);
+                    sample.prefill_pending_tokens = pending;
                     return true;
                 }
                 if !newer && !leaving {
@@ -2288,7 +2316,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 let load = Arc::new(load);
                 let mut report =
                     LoadOutcome::report_with_observe(Arc::clone(&load), &merge.placeholder_observe)
-                        .with_push_report(merge.revision, merge.freshness, merge.report_fresh);
+                        .with_push_report(merge.revision, merge.freshness, merge.report_fresh)
+                        .with_prefill_pending(merge.prefill_pending_tokens);
                 if merge.has_pushed {
                     report = report.with_pushed();
                 }
@@ -2529,6 +2558,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 transient_window,
                 has_pushed,
                 placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
+                prefill_pending_tokens: file
+                    .as_deref()
+                    .zip(response.as_ref())
+                    .and_then(|(file, load)| file.prefill_pending_tokens(load)),
             });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {

@@ -1,9 +1,18 @@
 use super::*;
-use crate::{load::state::LoadUpdate, test_support::no_health_check};
+use crate::{kv_events::PushedLoadSink, load::state::LoadUpdate, test_support::no_health_check};
 
 fn worker_with_mode(url: &str, model: &str, mode: ConnectionMode) -> Arc<dyn Worker> {
+    worker_of_type(WorkerType::Regular, url, model, mode)
+}
+
+fn worker_of_type(
+    worker_type: WorkerType,
+    url: &str,
+    model: &str,
+    mode: ConnectionMode,
+) -> Arc<dyn Worker> {
     let worker = BasicWorkerBuilder::new(url)
-        .worker_type(WorkerType::Regular)
+        .worker_type(worker_type)
         .connection_mode(mode)
         .model(ModelCard::new(model))
         .health_config(no_health_check())
@@ -1734,4 +1743,79 @@ async fn an_estimate_of_no_waiting_tokens_does_not_say_when_it_was_observed() {
     });
     let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
     assert_eq!(leads, [margin, 0, margin, 0]);
+}
+
+#[tokio::test]
+async fn a_row_states_the_prefill_pending_of_a_rank_stated_alone() {
+    let (registry, monitor) = build_monitor();
+    let record = |ranks, tokens| common::EngineLoad {
+        running_requests: 3,
+        dp_rank_count: Some(1),
+        dp_rank_mask: ranks,
+        prefill_pending_tokens: tokens,
+        ..Default::default()
+    };
+    let (one, two) = (Some(0b1), Some(0b11));
+    type Case = (Vec<(i32, common::EngineLoad)>, Option<u32>);
+    let cases: [Case; 9] = [
+        (vec![(0, record(one, Some(9_000)))], Some(9_000)),
+        (vec![(0, record(one, Some(0)))], Some(0)),
+        (vec![(0, record(one, Some(u32::MAX)))], Some(u32::MAX - 1)),
+        (vec![(0, record(one, None))], None),
+        // The servicer counts over all its ranks.
+        (vec![(0, record(two, Some(9_000)))], None),
+        (vec![(0, record(None, Some(9_000)))], None),
+        (
+            vec![
+                (0, record(one, Some(9_000))),
+                (1, record(Some(0b10), Some(9_000))),
+            ],
+            Some(9_000),
+        ),
+        (
+            vec![(0, record(one, Some(9_000))), (0, record(one, None))],
+            None,
+        ),
+        // Of a prefill worker.
+        (vec![(0, record(one, Some(9_000)))], None),
+    ];
+    let t0 = Instant::now();
+    for (i, (pushes, stated)) in cases.into_iter().enumerate() {
+        let url = format!("grpc://pending-{i}.invalid:50051");
+        let kind = [WorkerType::Regular, WorkerType::Prefill][usize::from(i == 8)];
+        let worker = worker_of_type(kind, &url, "llama-3", ConnectionMode::Grpc);
+        registry.register(Arc::clone(&worker)).expect("register");
+        for (at, (rank, record)) in (0..).zip(&pushes) {
+            monitor.apply_pushed_load(&worker, *rank, record, t0 + Duration::from_millis(at));
+        }
+        monitor.flush_pushed();
+        let pending = || {
+            let snap = monitor.load_snapshot();
+            let row = snap.scored_row_for(worker.as_ref()).expect("a scored row");
+            let more = row.summary.prefill_pending_plus_one;
+            more.map(|more| more.get() - 1)
+        };
+        assert_eq!(pending(), stated, "case {i}: {pushes:?}");
+
+        let poll = |asked| {
+            let answer = WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot::default()],
+                ..Default::default()
+            };
+            publish_poll_at(&monitor, &worker, asked, answer);
+        };
+        if i == 0 {
+            let asked = t0 + Duration::from_millis(5);
+            let next = record(one, Some(5_000));
+            monitor.apply_pushed_load(&worker, 0, &next, asked + Duration::from_millis(5));
+            poll(asked);
+            assert_eq!(pending(), Some(5_000), "pushed behind the poll's ask");
+            poll(asked + Duration::from_millis(20));
+            assert_eq!(pending(), Some(5_000), "no push says that it changed");
+            PushedLoadSink::stream_ended(monitor.as_ref(), &worker);
+            poll(asked + Duration::from_millis(30));
+            assert_eq!(pending(), None, "its stream is down");
+        }
+    }
 }
