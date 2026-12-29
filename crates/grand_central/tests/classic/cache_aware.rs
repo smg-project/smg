@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{ops::Range, time::Instant};
 
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 use serde::Deserialize;
@@ -1256,7 +1256,7 @@ fn a_request_placed_nowhere_fails_its_row() {
 }
 
 #[test]
-fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
+fn a_reported_backlog_spills_a_prefix_hit() {
     let idle = Report {
         dp_rank_count: None,
         running: 0,
@@ -1300,14 +1300,14 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
             0,
         ),
         (
-            "existing local-count decision",
+            "an own request on the holder",
             [Some(long_queue), Some(idle)],
-            0,
+            1,
         ),
         (
             "queue-free peer still running",
             [Some(long_queue), Some(queue_free_but_running)],
-            0,
+            1,
         ),
         ("external queue", [Some(long_queue), Some(idle)], 1),
     ] {
@@ -1326,7 +1326,7 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
                 .into_iter()
                 .enumerate()
                 .map(|(worker, report)| WorkerState {
-                    in_flight: u32::from(worker == 0 && case == "existing local-count decision"),
+                    in_flight: u32::from(worker == 0 && case == "an own request on the holder"),
                     state: State::Free,
                     report,
                 })
@@ -1358,6 +1358,102 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
             [expected],
             "{case}"
         );
+    }
+}
+
+/// A worker that runs eight requests of all hosts, two of them this host's.
+fn busy(queued: u32, waiting_tokens: u32) -> Report {
+    Report {
+        dp_rank_count: None,
+        running: 8,
+        queued,
+        resident_tokens: None,
+        waiting_tokens,
+        throughput: 0,
+        kv_usage_permille: 400,
+    }
+}
+
+fn picks_beside(
+    name: &str,
+    reports: [Report; 5],
+    holders: Range<usize>,
+    (stored, asked): ([u32; 2], u32),
+    picks: usize,
+) -> impl Iterator<Item = Vec<usize>> {
+    let stores = holders.map(|worker| Step::Stored {
+        worker,
+        prompt: vec![stored],
+    });
+    let asks = (0..picks).map(|at| Step::Pick {
+        prompt: vec![stored, [500_000 + 10_000 * at as u32, asked]],
+        tried: Vec::new(),
+    });
+    let row = Row {
+        name: name.to_owned(),
+        matcher: Matcher::Events,
+        config: NAMED,
+        workers: reports
+            .into_iter()
+            .map(|report| WorkerState {
+                in_flight: 2,
+                state: State::Free,
+                report: Some(report),
+            })
+            .collect(),
+        steps: stores.chain(asks).collect(),
+        outcome: Outcome::Sequence(Vec::new()),
+    };
+    let spec = row.spec().expect("valid cache-aware policy");
+    (0..8).map(move |seed| run(&row, &spec, seed).expect("placements"))
+}
+
+#[test]
+fn shared_instructions_reach_a_new_worker_and_a_long_session_stays() {
+    let (backlog, free) = (busy(6, 20_000), busy(0, 0));
+    let (instructions, session) = ([1_000, 1_120], [1_000, 16_000]);
+    for (case, stored, holders, asked, reports, expected) in [
+        (
+            "four holders with a backlog and one worker without",
+            instructions,
+            0..4,
+            1_984,
+            [backlog, backlog, backlog, backlog, free],
+            4..5,
+        ),
+        (
+            "every worker with a backlog",
+            instructions,
+            0..4,
+            1_984,
+            [backlog, backlog, backlog, backlog, busy(5, 16_000)],
+            0..4,
+        ),
+        (
+            "a long session and a few new tokens",
+            session,
+            0..1,
+            256,
+            [backlog, free, free, free, free],
+            0..1,
+        ),
+    ] {
+        for picked in picks_beside(case, reports, holders, (stored, asked), 1) {
+            assert!(expected.contains(&picked[0]), "{case}: {picked:?}");
+        }
+    }
+}
+
+/// The report lists eight requests at the free worker and this host has two there, so its first
+/// six sends would not show in the difference.
+#[test]
+fn a_host_counts_its_sends_to_a_free_worker_behind_the_requests_of_other_hosts() {
+    let backlog = busy(6, 20_000);
+    let reports = [backlog, backlog, backlog, backlog, busy(0, 0)];
+    let instructions = ([1_000, 1_120], 1_984);
+    for picked in picks_beside("one report interval", reports, 0..4, instructions, 13) {
+        let moved = picked.iter().filter(|&&worker| worker == 4).count();
+        assert_eq!(moved, 5, "{picked:?}");
     }
 }
 

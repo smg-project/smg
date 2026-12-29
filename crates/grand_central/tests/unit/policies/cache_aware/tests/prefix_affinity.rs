@@ -83,7 +83,7 @@ fn a_holder_over_the_spill_gate_yields_to_the_rows_under_it() {
 
 #[test]
 fn a_local_spill_does_not_mask_a_holders_backend_queue() {
-    let stage = affinity(None).with_backend_queue(true);
+    let stage = affinity(None).with_backend_queue(Some(sent([])));
     let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0), candidate(2, 40, 0)];
     pool[0].0.load = Some(LoadRow {
         queue_complete: true,
@@ -98,6 +98,256 @@ fn a_local_spill_does_not_mask_a_holders_backend_queue() {
         ..LoadRow::default()
     });
     assert_eq!(scores(&stage, &facts(16), &pool), vec![0.0, 0.5, 0.0]);
+}
+
+const SAMPLED: u64 = 1_000;
+
+/// A host's count that took, for each row, `requests` sends of `tokens` tokens behind or ahead of
+/// the row's report.
+fn sent<const ROWS: usize>(sends: [(u32, u32, bool); ROWS]) -> Arc<DispatchCredit> {
+    let count = DispatchCredit::new(SentSettings::default());
+    for (position, (requests, tokens, behind)) in (0..).zip(sends) {
+        let lease = Lease {
+            issued_micros: if behind { SAMPLED + 1 } else { SAMPLED - 1 },
+            tokens,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: candidate(position, 0, 0).0.id,
+            ..Target::default()
+        };
+        for _ in 0..requests {
+            count.dispatched(&lease, &target, Side::Single, 0, || true);
+        }
+    }
+    Arc::new(count)
+}
+
+/// A row with `in_flight` requests of this host whose report lists `running` and `queued` ones and
+/// `waiting` unread tokens.
+fn reported(
+    (position, in_flight, blocks): (u32, u32, u32),
+    [running, queued, waiting]: [u32; 3],
+) -> Held {
+    let (mut row, held) = candidate(position, in_flight, blocks);
+    row.load_sampled_at_micros = SAMPLED;
+    row.load = Some(LoadRow {
+        queue_complete: true,
+        running,
+        queued,
+        waiting_uncached_tokens: waiting,
+        ..LoadRow::default()
+    });
+    (row, held)
+}
+
+/// `stage` over the rows by each feed: a column, the rows named, those of a draw.
+fn scores_by_each_feed(
+    stage: &dyn Scorer,
+    size: u32,
+    pool: &[Held],
+    holders: &[AffinityHolder],
+) -> [Vec<f32>; 3] {
+    let facts = RequestFacts {
+        prompt_tokens: size,
+        seed: 7,
+        ..RequestFacts::default()
+    };
+    let whole = named(holders, &[], false);
+    let drawn = AffinityRows {
+        mean_in_flight: Some(2.0),
+        ..whole
+    };
+    [
+        scores(stage, &facts, pool),
+        scores_named(stage, &facts, &rows(pool), whole),
+        scores_named(stage, &facts, &rows(pool), drawn),
+    ]
+}
+
+#[test]
+fn every_pass_leaves_a_holder_only_where_the_move_costs_less_than_its_queue() {
+    let params = |proportional, decay| PrefixAffinityParams {
+        proportional: Some(proportional),
+        decay,
+        ..PrefixAffinityParams::default()
+    };
+    let plain = |params: PrefixAffinityParams, sent: &Arc<DispatchCredit>| {
+        PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
+            .with_backend_queue(Some(Arc::clone(sent)))
+    };
+    let decaying = params(false, Some(0.5));
+    let none = (0, 0, true);
+    let (busy, running) = ([8, 6, 20_000], [8, 0, 0]);
+    let (agent, own) = (3_104, |requests| (requests, 3_104, true));
+    for (case, size, (open, blocks, sends, load), (peer_open, peer_sends, peer), leaves) in [
+        (
+            "another worker has no queue",
+            agent,
+            (2, 70, none, busy),
+            (2, none, running),
+            true,
+        ),
+        (
+            "a queue nearly as long",
+            agent,
+            (2, 70, none, busy),
+            (2, none, [8, 5, 16_000]),
+            false,
+        ),
+        (
+            "a queue half as long",
+            agent,
+            (2, 70, none, busy),
+            (2, none, [8, 3, 8_000]),
+            true,
+        ),
+        (
+            "a long text to read again",
+            16_256,
+            (2, 1_000, none, busy),
+            (2, none, running),
+            false,
+        ),
+        (
+            "a text held whole",
+            384,
+            (2, 24, none, busy),
+            (2, none, running),
+            true,
+        ),
+        (
+            "less than is held",
+            agent,
+            (2, 70, none, [8, 1, 1_110]),
+            (2, none, running),
+            false,
+        ),
+        (
+            "a short lead",
+            agent,
+            (2, 1, none, [8, 1, 1_500]),
+            (2, none, [8, 1, 600]),
+            false,
+        ),
+        (
+            "no tokens stated",
+            agent,
+            (2, 70, none, busy),
+            (2, none, [8, 4, 0]),
+            false,
+        ),
+        (
+            "sends listed",
+            agent,
+            (5, 70, (5, agent, false), [5, 0, 900]),
+            (0, none, running),
+            false,
+        ),
+        (
+            "sends unlisted",
+            agent,
+            (5, 70, own(5), [0, 0, 900]),
+            (0, none, running),
+            true,
+        ),
+        (
+            "beside other hosts",
+            agent,
+            (5, 70, own(5), [14, 1, 900]),
+            (0, none, running),
+            true,
+        ),
+        (
+            "short sends",
+            agent,
+            (5, 70, (5, 40, true), [1, 0, 900]),
+            (0, none, running),
+            false,
+        ),
+        (
+            "held prompts sent to the holder",
+            16_256,
+            (5, 1_000, (5, 30_000, true), running),
+            (2, none, running),
+            false,
+        ),
+        (
+            "sends that ended",
+            agent,
+            (0, 70, own(5), [1, 0, 900]),
+            (0, none, running),
+            false,
+        ),
+        (
+            "whole prompts to the other",
+            agent,
+            (2, 70, none, busy),
+            (5, own(5), running),
+            false,
+        ),
+    ] {
+        let count = sent([sends, peer_sends]);
+        let decayed =
+            PrefixAffinity::tempered(&decaying, Gates::of(Some(&decaying), None, Some(16)))
+                .with_backend_queue(Some(Arc::clone(&count)));
+        let stages: [&dyn Scorer; 3] = [
+            &plain(params(false, None), &count),
+            &plain(params(true, None), &count),
+            &decayed,
+        ];
+        let pool = [
+            reported((0, open, blocks), load),
+            reported((1, peer_open, 0), peer),
+        ];
+        let holders = [holder(0, blocks)];
+        let expected = if leaves { [0.0, 0.5] } else { [1.0, 0.5] };
+        for (at, stage) in stages.into_iter().enumerate() {
+            for (feed, scored) in (0..).zip(scores_by_each_feed(stage, size, &pool, &holders)) {
+                assert_eq!(scored, expected, "{case}: stage {at}, feed {feed}");
+            }
+            if 10 * 16 * blocks <= 3 * size {
+                continue;
+            }
+            for mean_in_flight in [None, Some(2.0)] {
+                let tree = AffinityRows {
+                    tree: Some(TreeMatch::new(16 * blocks, size)),
+                    mean_in_flight,
+                    ..named(&holders, &[], false)
+                };
+                let facts = RequestFacts {
+                    prompt_tokens: size,
+                    seed: 7,
+                    ..RequestFacts::default()
+                };
+                let scored = scores_named(stage, &facts, &rows(&pool), tree);
+                assert_eq!(
+                    scored, expected,
+                    "{case}: stage {at}, tree {mean_in_flight:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_runner_up_leaves_behind_a_queue_that_the_deepest_holder_waits_in() {
+    let params = PrefixAffinityParams {
+        proportional: Some(true),
+        ..PrefixAffinityParams::default()
+    };
+    let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
+        .with_backend_queue(Some(sent([])));
+    let busy = [8, 6, 20_000];
+    let pool = [
+        reported((0, 2, 1_000), busy),
+        reported((1, 2, 100), busy),
+        reported((2, 2, 0), [8, 0, 0]),
+    ];
+    let holders = [holder(0, 1_000), holder(1, 100)];
+    for scored in scores_by_each_feed(&stage, 16_256, &pool, &holders) {
+        assert_eq!(scored, [1.0, 0.0, 0.5]);
+    }
 }
 
 #[test]

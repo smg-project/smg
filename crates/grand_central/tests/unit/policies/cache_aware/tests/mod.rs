@@ -6,7 +6,9 @@ use crate::{
         framework::{Engine, Scratch},
         prefix_pass::tests::forget_prefix_pass,
         view::{AffinityHolder, Cap, Constraints, Health, LoadRow, PoolFacts},
+        Target,
     },
+    tracking::{dispatch_credit::SentSettings, Lease, Side},
 };
 
 mod accounted;
@@ -506,7 +508,6 @@ fn named<'a>(holders: &'a [AffinityHolder], warming: &'a [u32], thin: bool) -> A
         warming,
         thin,
         mean_in_flight: None,
-        drawn_idle_peer: false,
         tree: None,
         cap: Cap::Unsaid,
     }

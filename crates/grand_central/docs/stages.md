@@ -232,10 +232,22 @@ Excess active KV already allocated for pre-enqueue transfers is absorbed before 
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
-The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also lets an eligible idle peer take a hit.
-A holder with no gateway-local requests in flight yields only when its complete backend report shows more waiting uncached tokens than both the retained prefix's token price and 1,024 tokens.
-The peer must have no local requests and no backend running or queued requests, according to its complete report.
-Missing or partial reports do not trigger this rule.
+The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also leaves a holder for its queue.
+The holder then scores 0, where both of these are true:
+
+- Its backlog is above the least one of the rows compared by more than 1,024 tokens.
+
+- `(new + 1024) * (2 * here + new + 1024)` is above `(whole + 1024) * (2 * least + whole + 1024)`.
+  `whole` is the request's tokens, `new` those the holder lacks, `here` its backlog and `least` the least one.
+  The difference is then above the held tokens too.
+  A decode pick counts no text as held: `new` is `whole` there, and the first test alone decides.
+
+A row's backlog is the waiting uncached tokens of its complete report, plus the prompts [this host sent it since that report](route-by-load.md#requests-sent-since-the-last-report).
+They count whole in `least`, since a worker that lacks a prompt reads all of it.
+In `here` each one counts 1,024 at most, since a holder has most of what it was sent.
+A row where this host has no request open adds none.
+
+A row whose report is missing or partial, or lists a queue without its tokens, has none: it is not left, and no holder is compared with it.
 Other scorer sequences do not opt into this rule by reading load reports for another purpose.
 
 Under a `decay` above zero a holder's backlog takes from its match:

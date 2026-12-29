@@ -18,7 +18,6 @@ fn named(holders: &[AffinityHolder], cap: Cap) -> AffinityRows<'_> {
         warming: &[],
         thin: false,
         mean_in_flight: None,
-        drawn_idle_peer: false,
         tree: None,
         cap,
     }

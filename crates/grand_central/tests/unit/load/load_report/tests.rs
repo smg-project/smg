@@ -709,6 +709,7 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
         },
         policies::cache_aware::{Gates, PrefixAffinity},
         stages::scorers::DEFAULT_MEAN_PREFILL_TOKENS,
+        tracking::dispatch_credit::{DispatchCredit, SentSettings},
     };
 
     let registry = Arc::new(WorkerRegistry::new());
@@ -747,7 +748,7 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     let stage = {
         let params = PrefixAffinityParams::default();
         PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
-            .with_backend_queue(true)
+            .with_backend_queue(Some(Arc::new(DispatchCredit::new(SentSettings::default()))))
     };
     let hashes = [0u64; 16];
     let column = [
