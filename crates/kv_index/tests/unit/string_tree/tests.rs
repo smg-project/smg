@@ -2863,7 +2863,7 @@ fn a_repaired_path_leaves_a_requests_hash_in_place_and_names_an_unnamed_node() {
     let request = crate::hash_node_path("hello world?");
     let repair = crate::hash_node_path("hello world");
     tree.insert_text_with_hash("hello world", "t1", request);
-    tree.insert_text_with_hash_unless_named("hello world", "t2", repair);
+    tree.insert_text_with_hash_unless_named("hello world", "t2", repair, None);
     assert_eq!(tree.hashed_paths(), 1);
     assert_eq!(tree.tenant_char_size(&tenant("t2")), 11 + NODE_WEIGHT);
     assert!(tree.insert_tenant_by_hash(request, "t3"));
@@ -2874,6 +2874,7 @@ fn a_repaired_path_leaves_a_requests_hash_in_place_and_names_an_unnamed_node() {
         "other text",
         "t2",
         crate::hash_node_path("other text"),
+        None,
     );
     assert_eq!(tree.hashed_paths(), 2);
     assert!(tree.insert_tenant_by_hash(crate::hash_node_path("other text"), "t3"));
@@ -3031,7 +3032,7 @@ fn the_empty_text_names_nothing() {
     let tree = Tree::new();
     let empty = crate::hash_node_path("");
     tree.insert_text_with_hash("", "t1", empty);
-    tree.insert_text_with_hash_unless_named("", "t1", empty);
+    tree.insert_text_with_hash_unless_named("", "t1", empty, None);
     tree.match_and_insert_with_hash("", Some(empty), |_| Some("t1"));
     assert_eq!(tree.hashed_paths(), 0);
     assert!(!tree.insert_tenant_by_hash(empty, "t2"));
@@ -6691,7 +6692,7 @@ fn leaf_touch_purge_still_registers_hash_for_surviving_owner() {
 
         match mode {
             Mode::RepairUnlessNamed => {
-                tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash);
+                tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash, None);
             }
             Mode::InsertWithHash => {
                 tree.insert_text_with_hash("hello", "tenant-a", hash);
@@ -6737,7 +6738,7 @@ fn leaf_touch_purge_still_registers_hash_for_surviving_owner() {
         if use_match_and_insert {
             solo_tree.match_and_insert_with_hash("hello", Some(hash), |_| Some("tenant-a"));
         } else {
-            solo_tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash);
+            solo_tree.insert_text_with_hash_unless_named("hello", "tenant-a", hash, None);
         }
         assert_eq!(
             solo_tree.hashed_paths(),
