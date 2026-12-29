@@ -26,9 +26,9 @@ use super::super::{
     KvEventMonitor,
 };
 use crate::{
+    kv_events::index_backend::KvIndex,
     policies::{
-        kv_index::index_backend::KvIndex, CacheAwareConfig, CacheAwarePolicy, CacheNamespace,
-        LoadBalancingPolicy, SelectWorkerInfo,
+        CacheAwareConfig, CacheAwarePolicy, CacheNamespace, LoadBalancingPolicy, SelectWorkerInfo,
     },
     routers::{common::snapshot::RoutingPool, grpc::backend_client::BasicWorkerBuilder},
 };

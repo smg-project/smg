@@ -9,6 +9,7 @@ mod discovery_host;
 pub mod endpoints;
 #[cfg(feature = "gateway-api")]
 pub mod gateway_api;
+pub mod kv_events;
 pub mod mesh;
 pub mod middleware;
 pub mod observability;

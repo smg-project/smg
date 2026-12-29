@@ -60,8 +60,9 @@ use crate::{
             },
             prefill_admission::{
                 acquire_prefill, PrefillAcquireError, PrefillAdmission, PrefillAdmissionRejection,
-                PrefillAhead, PrefillCandidateError, PrefillSelectionContext,
+                PrefillCandidateError, PrefillSelectionContext,
             },
+            prefill_load::PrefillAhead,
             retry::mark_non_retryable,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
@@ -4603,9 +4604,8 @@ mod tests {
             common::{
                 attempt_ledger::{mark_upstream_answer, AttemptLedger},
                 placement::tests::{overload_fallbacks, Refusing},
-                prefill_admission::{
-                    test_support::select_worker, PrefillLoadGuard, PrefillReservation,
-                },
+                prefill_admission::{test_support::select_worker, PrefillReservation},
+                prefill_load::PrefillLoadGuard,
                 retry::is_retryable_response,
             },
             grpc::{
@@ -21411,7 +21411,7 @@ mod tests {
                 tests::{hearing_pairs_on, pairs_of, MODEL},
                 PlacedPair, PlacementInputs, Stated,
             },
-            prefill_admission::hold_unbounded,
+            prefill_load::hold_unbounded,
         };
 
         let registry = WorkerRegistry::new();

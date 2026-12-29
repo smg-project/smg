@@ -9,7 +9,7 @@ use smg_worker::{
 use tracing::{debug, info, warn};
 
 use super::KvEventMonitor;
-use crate::policies::kv_index::{
+use crate::kv_events::{
     event_monitor::{
         port::{BatchFacts, ResyncReason},
         recovery::{Admission, RankState},
@@ -487,5 +487,5 @@ impl KvEventMonitor {
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/unit/policies/kv_index/event_monitor/admission/tests.rs"]
+#[path = "../../../tests/unit/kv_events/event_monitor/admission/tests.rs"]
 mod tests;

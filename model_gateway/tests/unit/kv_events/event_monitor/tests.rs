@@ -10,8 +10,7 @@ use tracing_test::traced_test;
 
 use super::*;
 use crate::{
-    policies::kv_index::index_backend::WorkerBlocks,
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    kv_events::index_backend::WorkerBlocks, routers::grpc::backend_client::BasicWorkerBuilder,
 };
 
 mod concurrent_recovery;

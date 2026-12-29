@@ -1409,6 +1409,10 @@ impl StreamUsageObserver {
         }
     }
 
+    pub(crate) fn output_tokens(&self) -> Option<u64> {
+        self.tracker.reported().map(|usage| usage.output_tokens)
+    }
+
     pub(crate) fn finish_clean(self) {
         if let Some(target) = self.target {
             target.record(self.tracker.finish_clean());
