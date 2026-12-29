@@ -515,7 +515,7 @@ fn a_decode_shadow_does_not_overwrite_the_live_decode_turn_under_overload() {
     let engine = filtered(DecodePick::WithPrefill, &["not-overloaded"], |document| {
         let shadow = document.profiles["decode"].clone();
         document.profiles.insert("shadow_decode".into(), shadow);
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(BTreeMap::from([(
+        document.bindings[0].compare = Some(ShadowSpec::Sides(BTreeMap::from([(
             "decode".to_owned(),
             "shadow_decode".to_owned(),
         )])));
@@ -1349,7 +1349,7 @@ fn a_prefill_shadow_does_not_overwrite_the_live_prefill_turn_under_overload() {
     let engine = filtered(DecodePick::WithPrefill, &["not-overloaded"], |document| {
         let shadow = document.profiles["prefill"].clone();
         document.profiles.insert("shadow_prefill".into(), shadow);
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(BTreeMap::from([(
+        document.bindings[0].compare = Some(ShadowSpec::Sides(BTreeMap::from([(
             "prefill".to_owned(),
             "shadow_prefill".to_owned(),
         )])));

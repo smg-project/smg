@@ -162,8 +162,7 @@ impl FloorTurn {
 
 struct Hosted {
     tables: Arc<KvTables>,
-    sink: Arc<KvAdapter>,
-    rows: Vec<WorkerId>,
+    feeds: Vec<(Arc<KvAdapter>, WorkerId)>,
     _host: KvHost<Members>,
 }
 
@@ -193,7 +192,7 @@ impl Hosted {
         }
         let host = KvHost::new(Arc::clone(&objects));
         let held = stored(prefix, None);
-        let feeds: Vec<_> = (0..workers)
+        let feeds = (0..workers)
             .map(|worker| {
                 let object = objects.registry().get_by_url(&url(worker));
                 let object = object.expect("the row's object");
@@ -204,11 +203,9 @@ impl Hosted {
                 (sink, row)
             })
             .collect();
-        let sink = Arc::clone(&feeds.first().expect("a worker").0);
         Self {
             tables,
-            sink,
-            rows: feeds.into_iter().map(|(_, row)| row).collect(),
+            feeds,
             _host: host,
         }
     }
@@ -216,6 +213,7 @@ impl Hosted {
 
 /// Store and eviction must use the worker's next two sequence numbers.
 struct AdapterTurn {
+    sink: Arc<KvAdapter>,
     row: WorkerId,
     stored: KvEventBatch,
     evicted: KvEventBatch,
@@ -225,9 +223,9 @@ struct AdapterTurn {
 impl AdapterTurn {
     fn new(hosted: &Hosted, writer: usize, parent: i64, blocks: usize) -> Self {
         let turn = turn_of(writer, blocks);
-        let row = hosted.rows[writer];
+        let (sink, row) = hosted.feeds[writer].clone();
         let (stored, evicted) = (stored(&turn, Some(parent)), evicted(&turn));
-        let (sink, tables) = (&hosted.sink, &hosted.tables);
+        let tables = &hosted.tables;
         assert_eq!(sink.admit(row, 0, facts(2), &stored), BatchOutcome::Applied);
         assert_eq!(tables.indexed_blocks(row, 0), PREFIX + blocks);
         assert_eq!(
@@ -236,6 +234,7 @@ impl AdapterTurn {
         );
         assert_eq!(tables.indexed_blocks(row, 0), PREFIX);
         Self {
+            sink,
             row,
             stored,
             evicted,
@@ -243,16 +242,17 @@ impl AdapterTurn {
         }
     }
 
-    fn run(&mut self, sink: &KvAdapter) -> (BatchOutcome, BatchOutcome) {
+    fn run(&mut self) -> (BatchOutcome, BatchOutcome) {
         self.sequence += 2;
         (
-            sink.admit(
+            self.sink.admit(
                 self.row,
                 0,
                 facts(self.sequence - 1),
                 black_box(&self.stored),
             ),
-            sink.admit(self.row, 0, facts(self.sequence), black_box(&self.evicted)),
+            self.sink
+                .admit(self.row, 0, facts(self.sequence), black_box(&self.evicted)),
         )
     }
 
@@ -281,7 +281,7 @@ fn turns(c: &mut Criterion) {
             group.bench_function(
                 BenchmarkId::new(format!("adapter/{blocks}"), workers),
                 |b| {
-                    b.iter(|| written.run(&hosted.sink));
+                    b.iter(|| written.run());
                 },
             );
             written.check(&hosted.tables);

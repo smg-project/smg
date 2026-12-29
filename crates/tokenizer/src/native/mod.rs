@@ -581,6 +581,7 @@ fn escape_literal(literal: &str) -> String {
     out
 }
 
+/// Word at a time: in `stretches`, 64-byte chunks slow short runs.
 fn first_non_ascii(bytes: &[u8]) -> Option<usize> {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
     let (words, _) = bytes.as_chunks::<8>();

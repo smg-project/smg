@@ -71,30 +71,30 @@ fn a_canarys_profile_takes_the_form_its_bindings_plan_asks() {
 #[test]
 fn a_shadow_takes_the_form_its_bindings_plan_asks() {
     let bad = |value: &str, reason| SpecError::BadField {
-        path: "bindings[0].shadow".to_owned(),
+        path: "bindings[0].compare".to_owned(),
         value: value.to_owned(),
         reason,
     };
     for (plan, sides) in [("pd-pair", PAIR), ("epd", EPD)] {
         let named = refused(&format!(
-            r#"{{"plan":"{plan}","profile":{sides},"shadow":"p"}}"#
+            r#"{{"plan":"{plan}","profile":{sides},"compare":"p"}}"#
         ));
         assert_eq!(
             named,
-            bad("p", "a map of shadow profiles by side"),
+            bad("p", "a map of compare profiles by side"),
             "{plan}"
         );
     }
-    let sided = refused(r#"{"profile":"q","shadow":{"prefill":"p","decode":"p"}}"#);
-    assert_eq!(sided, bad("a map", "one shadow profile's name"));
+    let sided = refused(r#"{"profile":"q","compare":{"prefill":"p","decode":"p"}}"#);
+    assert_eq!(sided, bad("a map", "one compare profile's name"));
     assert_eq!(
         sided.to_string(),
-        "bindings[0].shadow = a map is not one shadow profile's name"
+        "bindings[0].compare = a map is not one compare profile's name"
     );
-    let single = spec_with_binding(r#"{"profile":"q","shadow":"p"}"#);
+    let single = spec_with_binding(r#"{"profile":"q","compare":"p"}"#);
     assert_eq!(single.validate().err(), None);
     let by_side = r#"{"prefill":"p","decode":"p"}"#;
-    let pair = format!(r#"{{"plan":"pd-pair","profile":{PAIR},"shadow":{by_side}}}"#);
+    let pair = format!(r#"{{"plan":"pd-pair","profile":{PAIR},"compare":{by_side}}}"#);
     assert_eq!(spec_with_binding(&pair).validate().err(), None);
 }
 

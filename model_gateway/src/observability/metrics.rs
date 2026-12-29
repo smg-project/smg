@@ -910,11 +910,11 @@ pub(crate) fn init_metrics() {
          completion never arrived, by policy"
     );
     describe_counter!(
-        "smg_policy_shadow_decisions_total",
-        "Shadow decisions of Grand Central beside live ones, by the binding's place in the \
+        "smg_policy_compare_decisions_total",
+        "Compare profiles' decisions beside the live ones, by the binding's place in the \
          policy document from 0 (15 stands for every binding from the sixteenth on), by the side \
-         the shadow is asked beside (single, prefill, decode, decode-again) and by kind \
-         (agreed, other-target, other-outcome, skipped); a shadow that panicked is not counted"
+         the profile is asked beside (single, prefill, decode, decode-again) and by kind \
+         (agreed, other-target, other-outcome, skipped); a decision that panicked is not counted"
     );
     describe_counter!(POLICY_FAULTS_TOTAL, POLICY_FAULTS_HELP);
     describe_histogram!(
@@ -1151,7 +1151,7 @@ pub(super) fn record_policy_shadow_activity(engine: &InProcess, published: &Shad
         let grew = count.count.saturating_sub(*last);
         *last = count.count;
         counter!(
-            "smg_policy_shadow_decisions_total",
+            "smg_policy_compare_decisions_total",
             "binding" => count.binding.to_string(),
             "side" => count.side.as_str(),
             "kind" => count.kind.as_str()

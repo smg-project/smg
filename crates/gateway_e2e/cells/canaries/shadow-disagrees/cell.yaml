@@ -1,4 +1,4 @@
-shows: Where the live profile picks the overloaded worker its shadow filters out, the shadow series counts another target, and an agreement elsewhere.
+shows: Where the live profile picks the overloaded worker its compare profile filters out, the compare series counts another target, and an agreement elsewhere.
 
 workers:
   - name: a
@@ -22,15 +22,15 @@ expect:
   # twin picks a every time: it agrees with the live turns to a and names
   # another target beside each turn to b.
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: agreed }
       is: 4
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: other-target }
       is: 4
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: other-outcome }
       is: 0
   # No request to the gateway stays open, so it reads every body whole.

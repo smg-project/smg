@@ -4644,20 +4644,38 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
             Ok(()),
         );
         let _ = trim_pool();
-        let big_raw: Vec<u8> = (0..650_usize * 500 * 3).map(|i| (i % 251) as u8).collect();
+        let big_raw: Vec<u8> = (0..1030_usize * 780 * 3).map(|i| (i % 251) as u8).collect();
         let big_f = RgbFrameRef {
-            width: 650,
-            height: 500,
+            width: 1030,
+            height: 780,
             data: &big_raw,
         };
-        let out = qwen
-            .preprocess_video_rgb(&[big_f, big_f], &VideoClipOptions::sampled_at(2.0))
-            .expect("pool2");
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let warm = qwen
+            .preprocess_video_rgb(&[big_f, big_f], &clip)
+            .expect("pool2 warm");
+        drop(warm);
+        let _ = trim_pool();
+        let (out, count) = counted(|| {
+            qwen.preprocess_video_rgb(&[big_f, big_f], &clip)
+                .expect("pool2")
+        });
         let leaked = trim_pool();
         assert_eq!(
             leaked, 0,
             "split ClipResizeScratch left {leaked} B in buffer_pool"
         );
+        if cfg!(target_arch = "x86_64") {
+            let frame_bytes = 1024 * 768 * 3;
+            let slots_and_out = 2 * frame_bytes + buffer_pool::allocation_capacity(2 * frame_bytes);
+            assert_eq!(out.item_sizes, vec![(1030, 780)]);
+            assert!(
+                count.bytes < slots_and_out + 256 * 1024,
+                "expected split Pool(2) resize to keep ClipResizeScratch::mid off the calling \
+                 thread, got {} B (slots+out={slots_and_out})",
+                count.bytes
+            );
+        }
         drop(out);
         let _ = trim_pool();
         std::fs::write(&completed, b"ok").expect("record child completion");

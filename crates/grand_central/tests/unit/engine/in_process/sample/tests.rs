@@ -480,7 +480,7 @@ fn a_singles_record_holds_what_its_shadow_said() {
         .and_then(ProfileNames::one);
     let twin = document.profiles[live.expect("a binding of one profile")].clone();
     document.profiles.insert("twin".into(), twin);
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let engine = hosted(&document);
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
