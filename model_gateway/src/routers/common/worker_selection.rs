@@ -3677,6 +3677,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_model_id_that_two_providerless_proxies_share_stays_on_its_own_providers_router() {
+        let proxy = |url: &str, provider| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .runtime_type(RuntimeType::External)
+                    .model(ModelCard::new("shared").with_provider(provider))
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let registry = WorkerRegistry::new();
+        let claude = proxy("http://127.0.0.1:18236", ProviderType::Anthropic);
+        let gpt = proxy("http://127.0.0.1:18237", ProviderType::OpenAI);
+        for worker in [&claude, &gpt] {
+            registry.register(Arc::clone(worker)).expect("register");
+        }
+        let selector = WorkerSelector::new(&registry);
+        let pick = async |router| {
+            let picked = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "shared",
+                    router: Some(router),
+                    ..Default::default()
+                })
+                .await;
+            let picked = picked.map(|worker| worker.url().to_owned());
+            picked.map_err(|refusal| refusal.status().as_u16())
+        };
+
+        claude.increment_load();
+        let busy = [pick(known::ANTHROPIC).await, pick(known::OPENAI).await];
+        claude.decrement_load();
+        gpt.increment_load();
+        let quiet = [pick(known::ANTHROPIC).await, pick(known::OPENAI).await];
+        for _ in 0..10 {
+            claude.record_circuit_breaker_outcome(false);
+        }
+        assert!(claude.is_healthy() && !claude.is_available());
+        let broken = [pick(known::ANTHROPIC).await, pick(known::OPENAI).await];
+
+        let (claude, gpt) = (Ok(claude.url().to_owned()), Ok(gpt.url().to_owned()));
+        assert_eq!(busy, [claude.clone(), gpt.clone()]);
+        assert_eq!(quiet, [claude.clone(), claude]);
+        assert_eq!(broken, [Err(503), gpt]);
+    }
+
+    #[tokio::test]
     async fn select_worker_uses_effective_card_provider_over_worker_default_even_when_less_loaded()
     {
         let make_ant_default = |url: &str, card_provider: ProviderType| -> Arc<dyn Worker> {

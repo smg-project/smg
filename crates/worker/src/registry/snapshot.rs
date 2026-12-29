@@ -831,7 +831,7 @@ impl RoutingSnapshot {
     }
 
     /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`, or `None` on a
-    /// per-model snapshot built without [`Self::of_fleet`]. The router filter applies only when
+    /// per-model snapshot built without [`Self::of_fleet`]. The router filter applies when
     /// the filtered workers' default providers differ or a worker with a default has a card for
     /// another provider (a providerless worker's cards never count); it then keeps workers `takes`
     /// accepts by effective provider, plus providerless workers when `takes(None)` holds.
@@ -850,15 +850,20 @@ impl RoutingSnapshot {
             wt.is_none_or(|x| w == x) && cm.is_none_or(|x| c == x) && rt.is_none_or(|x| r == x)
         };
         let mut first = None;
-        let takes = takes.filter(|_| {
-            index.providers.iter().any(|((w, wire), prov)| {
-                ok(*w, *wire) && prov.as_ref().is_none_or(|p| *first.get_or_insert(p) != p)
-            })
+        let mixed = index.providers.iter().any(|((w, wire), prov)| {
+            ok(*w, *wire) && prov.as_ref().is_none_or(|p| *first.get_or_insert(p) != p)
         });
         let by_id = index.model_providers.get(model_id).into_iter().flatten();
+        // Where a card of its own provider lists the model, a router that is no fallback leaves out
+        // the cards that name another one.
+        let takes = takes.filter(|f| {
+            let mut listed = by_id.clone().filter(|((b, ..), _)| ok(b.0, b.1));
+            mixed || (!f(None) && listed.any(|((_, provider, _), _)| f(provider.as_ref())))
+        });
         let groups = by_id.chain(&index.wildcard_workers);
         let groups = groups.filter(move |((bucket, provider, fallback), _)| {
-            let taken = |f: &F| f(provider.as_ref()) || (*fallback && f(None));
+            let unnamed = provider.is_none() && !mixed;
+            let taken = |f: &F| unnamed || f(provider.as_ref()) || (*fallback && f(None));
             ok(bucket.0, bucket.1) && takes.as_ref().is_none_or(taken)
         });
         Some(groups.flat_map(|(_, workers)| workers))
