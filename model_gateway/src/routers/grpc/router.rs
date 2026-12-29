@@ -17,7 +17,8 @@ use openai_protocol::{
     generate::GenerateRequest,
     messages::{
         CountMessageTokensRequest, CountMessageTokensResponse, CreateMessageRequest, Message,
-        MessageDelta, MessageDeltaUsage, MessageStreamEvent, StopReason, ToolChoice, Usage,
+        MessageDelta, MessageDeltaUsage, MessageStreamEvent, OutputConfig, StopReason, ToolChoice,
+        Usage,
     },
     profile::ProviderProfile,
     responses::ResponsesRequest,
@@ -446,7 +447,7 @@ impl GrpcRouter {
             if let Some(refusal) = effort_refusal {
                 return match self
                     .pipeline
-                    .check_responses_validation_scope(tenant_meta, model_id)
+                    .check_text_validation_scope(tenant_meta, model_id)
                 {
                     Ok(()) => refusal,
                     Err(scope_refusal) => scope_refusal,
@@ -621,21 +622,81 @@ impl GrpcRouter {
         .await
     }
 
+    /// Puts the level the resolved model takes in the place of a Messages `output_config.effort`.
+    /// A missing worker is answered ahead of an effort the model refuses.
+    fn settle_messages_effort(
+        &self,
+        tenant_meta: &TenantRequestMeta,
+        config: &mut Option<Box<OutputConfig>>,
+        requested: &str,
+        canonical: Option<&str>,
+    ) -> Result<(), Response> {
+        let Some(effort) = config.as_mut().and_then(|config| config.effort.as_mut()) else {
+            return Ok(());
+        };
+        let provider = ProviderProfile::for_resolved_model(requested, canonical);
+        match provider.validate_messages_effort(requested, canonical, effort) {
+            Ok(level) if level == effort.as_str() => Ok(()),
+            Ok(level) => {
+                *effort = level.to_owned();
+                Ok(())
+            }
+            Err(error) => self
+                .pipeline
+                .check_text_validation_scope(tenant_meta, canonical.unwrap_or(requested))
+                .and_then(|()| {
+                    Err(openai_protocol::validated::validation_error_response(
+                        &error,
+                    ))
+                }),
+        }
+    }
+
     fn messages_request_for_pipeline(
         &self,
+        tenant_meta: &TenantRequestMeta,
         mut body: Arc<CreateMessageRequest>,
         model_id: &str,
-    ) -> (Arc<CreateMessageRequest>, String, MessagesTools) {
+    ) -> Result<(Arc<CreateMessageRequest>, String, MessagesTools), Response> {
         debug!("Processing messages request for model: {}", model_id);
 
-        let model_id_cloned = self.resolve_canonical_model_id(model_id);
+        let canonical = self.worker_registry.resolve_model_alias(model_id);
+        let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_owned();
         // The handler's `Arc` is the only handle here, so this borrows the request in place.
         let canonical_body = Arc::make_mut(&mut body);
+        if let Err(refusal) = self.settle_messages_effort(
+            tenant_meta,
+            &mut canonical_body.output_config,
+            model_id,
+            canonical.as_deref(),
+        ) {
+            const ENDPOINT: &str = metrics_labels::ENDPOINT_MESSAGES;
+            let stream = canonical_body.stream.unwrap_or(false);
+            self.messages_pipeline
+                .record_request(ENDPOINT, &model_id_cloned, stream);
+            self.messages_pipeline
+                .record_error(Some(ENDPOINT), &model_id_cloned, &refusal);
+            return Err(refusal);
+        }
         canonical_body.model.clone_from(&model_id_cloned);
         // The request's own `tools` reads `None` from here on; the tools, and whether they were
         // set, travel beside the request in `MessagesTools`.
         let tools = MessagesTools::take_from(canonical_body);
-        (body, model_id_cloned, tools)
+        Ok((body, model_id_cloned, tools))
+    }
+
+    fn settle_count_request(
+        &self,
+        tenant_meta: &TenantRequestMeta,
+        body: &mut CountMessageTokensRequest,
+        model_id: &str,
+    ) -> Result<(), Response> {
+        let canonical = self.worker_registry.resolve_model_alias(model_id);
+        let canonical = canonical.as_deref();
+        canonical.unwrap_or(model_id).clone_into(&mut body.model);
+        self.pipeline
+            .check_inference_pool_scope(Some(tenant_meta), &body.model)?;
+        self.settle_messages_effort(tenant_meta, &mut body.output_config, model_id, canonical)
     }
 
     async fn route_messages_impl(
@@ -1158,7 +1219,11 @@ impl RouterTrait for GrpcRouter {
         body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
-        let (body, model_id, tools) = self.messages_request_for_pipeline(body, model_id);
+        let (body, model_id, tools) =
+            match self.messages_request_for_pipeline(tenant_meta, body, model_id) {
+                Ok(ready) => ready,
+                Err(refusal) => return refusal,
+            };
         self.route_messages_impl(headers, tenant_meta, body, model_id, tools)
             .await
     }
@@ -1170,11 +1235,7 @@ impl RouterTrait for GrpcRouter {
         mut body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
-        body.model = self.resolve_canonical_model_id(model_id);
-        if let Err(refusal) = self
-            .pipeline
-            .check_inference_pool_scope(Some(tenant_meta), &body.model)
-        {
+        if let Err(refusal) = self.settle_count_request(tenant_meta, &mut body, model_id) {
             return refusal;
         }
         self.route_messages_count_tokens_impl(&body).await

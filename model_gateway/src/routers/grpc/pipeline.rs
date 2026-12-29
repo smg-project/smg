@@ -401,7 +401,7 @@ impl RequestPipeline {
         Ok(())
     }
 
-    pub(super) fn check_responses_validation_scope(
+    pub(super) fn check_text_validation_scope(
         &self,
         tenant: &TenantRequestMeta,
         model: &str,

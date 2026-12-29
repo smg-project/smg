@@ -467,10 +467,31 @@ impl ProviderProfile {
         canonical: Option<&str>,
         effort: &'a str,
     ) -> Result<&'a str, validator::ValidationError> {
+        self.prompt_effort("reasoning.effort", requested, canonical, effort)
+    }
+
+    /// The level a prompt takes for a Messages `output_config.effort`, or its refusal, by the rule
+    /// of [`Self::validate_responses_reasoning_effort`].
+    pub fn validate_messages_effort<'a>(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &'a str,
+    ) -> Result<&'a str, validator::ValidationError> {
+        self.prompt_effort("output_config.effort", requested, canonical, effort)
+    }
+
+    fn prompt_effort<'a>(
+        self,
+        field: &str,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &'a str,
+    ) -> Result<&'a str, validator::ValidationError> {
         if self == Self::Zai
             && self.is_resolved_series(requested, canonical, zai::is_forced_thinking_name)
         {
-            return zai::glm53_level(effort).ok_or_else(zai::invalid_responses_effort);
+            return zai::glm53_level(effort).ok_or_else(|| zai::invalid_prompt_effort(field));
         }
         Ok(effort)
     }
@@ -1932,6 +1953,10 @@ mod tests {
                 .expect_err("GLM-5.3 must reject Responses effort none");
             assert_eq!(err.code, "reasoning_effort_not_allowed", "{model}");
             assert_eq!(zai.responses_reasoning_effort(model, None, "none"), "none");
+            let err = zai
+                .validate_messages_effort(model, None, "none")
+                .expect_err("GLM-5.3 must reject Messages effort none");
+            assert!(err.to_string().contains("output_config.effort"), "{err}");
         }
 
         let mut req = chat("restore-defaults/glm-5.4", json!({"do_sample": false}));

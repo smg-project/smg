@@ -721,6 +721,77 @@ async fn direct_and_aliased_glm53_responses_refuse_effort_none() {
     }
 }
 
+fn messages_body<T: serde::de::DeserializeOwned>(model: &str, effort: &str) -> T {
+    serde_json::from_value(json!({
+        "model": model,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": effort},
+    }))
+    .expect("a Messages request")
+}
+
+#[tokio::test]
+async fn glm53_messages_map_efforts_and_refuse_none_as_responses_do() {
+    const DIRECT: &str = "messages-glm53/glm-5.3";
+    const ALIAS: &str = "messages-glm53/fast";
+    const CARD_GLM54: &str = "messages-glm53/glm-5.4";
+    const PROD: &str = "messages-glm53/prod";
+    const OLDER: &str = "messages-glm53/glm-5.2";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(DIRECT).with_alias(ALIAS)).await;
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(CARD_GLM54)).await;
+    serve(&ctx, &seen, ModelCard::new(OLDER)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for model in [DIRECT, ALIAS, CARD_GLM54] {
+        for (effort, level) in [("minimal", LOW_ID), ("medium", HIGH_ID), ("xhigh", MAX_ID)] {
+            let body = Arc::new(messages_body(model, effort));
+            let response = router.route_messages(None, &tenant, body, model).await;
+            assert_eq!(response.status(), StatusCode::OK, "{model} {effort}");
+            assert_eq!(
+                prompt_sent(&seen).expect("the message reached the engine"),
+                [EFFORT_ID, level],
+                "{model} {effort}"
+            );
+        }
+        let body = Arc::new(messages_body(model, "none"));
+        let response = router.route_messages(None, &tenant, body, model).await;
+        assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+        let response = router
+            .route_messages_count_tokens(None, &tenant, messages_body(model, "none"), model)
+            .await;
+        assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+    }
+
+    let body = Arc::new(messages_body(OLDER, "minimal"));
+    let response = router.route_messages(None, &tenant, body, OLDER).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(prompt_sent(&seen), Some(vec![EFFORT_ID, MINIMAL_ID]));
+}
+
+#[tokio::test]
+async fn a_refused_messages_effort_does_not_hide_a_missing_decode_worker() {
+    const MODEL: &str = "messages-partial/glm-5.3";
+    let ctx = grpc_ctx(pd_routing_mode()).await;
+    let seen = Seen::default();
+    serve_role(&ctx, &seen, ModelCard::new(MODEL), WorkerType::Prefill).await;
+    let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for (model, status) in [
+        (MODEL, StatusCode::SERVICE_UNAVAILABLE),
+        ("messages-partial/unserved-glm-5.3", StatusCode::NOT_FOUND),
+    ] {
+        let body = Arc::new(messages_body(model, "none"));
+        let response = router.route_messages(None, &tenant, body, model).await;
+        assert_eq!(response.status(), status, "{model}");
+    }
+}
+
 #[tokio::test]
 async fn an_active_glm53_alias_over_a_shadowed_minimax_alias_maps_minimal_effort_to_low() {
     const FAST: &str = "active-glm53-chain/fast";

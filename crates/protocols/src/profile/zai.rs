@@ -237,10 +237,10 @@ pub(super) fn validate_thinking(
     )
 }
 
-pub(super) fn invalid_responses_effort() -> validator::ValidationError {
+pub(super) fn invalid_prompt_effort(field: &str) -> validator::ValidationError {
     pinned(
         "reasoning_effort_not_allowed",
-        "reasoning.effort",
+        field,
         FORCED_THINKING_EFFORTS_HINT,
     )
 }
