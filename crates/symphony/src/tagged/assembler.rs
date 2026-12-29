@@ -772,6 +772,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }])
     }
 
@@ -946,6 +947,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }]);
         let call = "<function=f>\n<parameter=metrics>\n[]\n</parameter>\n</function>";
         let mut assembler = Assembler::new(0, ids(), Placement::OwnLine);

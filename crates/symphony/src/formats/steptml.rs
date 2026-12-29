@@ -68,6 +68,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }];
         let run = |output: &str| {
             drive(

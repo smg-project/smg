@@ -14,9 +14,9 @@ use super::{
         deserialize_null_as_true, empty_tool_name, invalid, invalid_at, is_false, is_true,
         json_type_name, on_field, push_custom_error, push_range_error, schema_validation_error,
         validate_json_schema_shape, validate_logit_bias, validate_stop, CachePartition,
-        ChatLogProbs, ContentPart, Function, FunctionCall, FunctionCallResponse, FunctionChoice,
-        GenerationRequest, ResponseFormat, StreamOptions, StringOrArray, Tool, ToolCall,
-        ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
+        ChatLogProbs, ContentPart, ExtraFields, Function, FunctionCall, FunctionCallResponse,
+        FunctionChoice, GenerationRequest, MapOrSeq, ResponseFormat, StreamOptions, StringOrArray,
+        Tool, ToolCall, ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
     },
     sampling_params::{validate_top_k_value, validate_top_p_value},
 };
@@ -47,6 +47,9 @@ pub enum ChatMessage {
         name: Option<String>,
         #[serde(flatten)]
         ext: KimiSystemExt,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     #[serde(rename = "user")]
     User {
@@ -55,6 +58,9 @@ pub enum ChatMessage {
         #[serde(flatten)]
         #[schemars(skip)]
         ext: KimiUserExt,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     /// An earlier model turn, replayed by the client. The refusal, the audio
     /// reference and the deprecated function call are carried as the client
@@ -80,20 +86,29 @@ pub enum ChatMessage {
         #[serde(flatten)]
         #[schemars(skip)]
         ext: KimiAssistantExt,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
-    #[serde(rename = "tool")]
+    #[serde(rename = "tool", deserialize_with = "read_tool_fields")]
     Tool {
         content: MessageContent,
         tool_call_id: String,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     /// The deprecated function result: its content is a string or null, as
     /// the public API has it, and the key is required there, so a `null`
     /// stays on the wire when the request is written back for an upstream.
-    #[serde(rename = "function")]
+    #[serde(rename = "function", deserialize_with = "read_function_fields")]
     Function {
         #[serialize_always]
         content: Option<String>,
         name: String,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     #[serde(rename = "developer")]
     Developer {
@@ -101,6 +116,9 @@ pub enum ChatMessage {
         name: Option<String>,
         #[serde(flatten)]
         ext: KimiDeveloperExt,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     /// MiniMax extension: top-priority instruction message, above system.
     /// Hoisted to the front for dispatch (several merge into one), where the
@@ -109,12 +127,9 @@ pub enum ChatMessage {
     ///
     /// The vendor's chat templates read a date and a location off this
     /// message beside its content and print one line for each behind the
-    /// text of the slot it fills. Both are plain fields with a default, not
-    /// a flattened struct: a variant with a flattened field is no longer
-    /// read from the array form of a message, which this one is. A date or
-    /// a location that is no string is dropped, as a key the message does
-    /// not know is: the request is not refused for it.
-    #[serde(rename = "root")]
+    /// text of the slot it fills. A date or a location that is no string is
+    /// dropped: the request is not refused for it.
+    #[serde(rename = "root", deserialize_with = "read_root_fields")]
     Root {
         content: MessageContent,
         name: Option<String>,
@@ -124,6 +139,9 @@ pub enum ChatMessage {
         /// The text behind `Current location: ` in the rendered prompt.
         #[serde(default, deserialize_with = "crate::chat::deserialize_text_or_none")]
         current_location: Option<String>,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
 }
 
@@ -304,11 +322,13 @@ const _: fn(&ChatMessage) = |msg| match msg {
         content: _,
         name: _,
         ext: KimiSystemExt { tools: _ },
+        extra: _,
     }
     | ChatMessage::User {
         content: _,
         name: _,
         ext: KimiUserExt { tools: _ },
+        extra: _,
     }
     | ChatMessage::Assistant {
         content: _,
@@ -319,25 +339,30 @@ const _: fn(&ChatMessage) = |msg| match msg {
         function_call: _,
         reasoning: AssistantReasoning { text: _ },
         ext: KimiAssistantExt { tools: _ },
+        extra: _,
     }
     | ChatMessage::Tool {
         content: _,
         tool_call_id: _,
+        extra: _,
     }
     | ChatMessage::Function {
         content: _,
         name: _,
+        extra: _,
     }
     | ChatMessage::Developer {
         content: _,
         name: _,
         ext: KimiDeveloperExt { tools: _ },
+        extra: _,
     }
     | ChatMessage::Root {
         content: _,
         name: _,
         current_date: _,
         current_location: _,
+        extra: _,
     } => {}
 };
 
@@ -345,7 +370,7 @@ enum ContentNameToolsField {
     Content,
     Name,
     Tools,
-    Other,
+    Other(String),
 }
 
 // Parameterized by `A` so `kind_read::hand_key` and `Rest::next_key_seed` each
@@ -374,7 +399,7 @@ impl<'de, A> de::Visitor<'de> for UserSystemKeySeed<A> {
             "content" => ContentNameToolsField::Content,
             "name" => ContentNameToolsField::Name,
             "tools" => ContentNameToolsField::Tools,
-            _ => ContentNameToolsField::Other,
+            _ => ContentNameToolsField::Other(value.to_owned()),
         })
     }
 }
@@ -405,10 +430,15 @@ fn read_cold_user_or_system_tools<'de, A: de::MapAccess<'de>>(
     Ok(())
 }
 
+/// Keeps a key the message does not model, for the request written back.
 #[cold]
 #[inline(never)]
-fn skip_unknown_message_field<'de, A: de::MapAccess<'de>>(map: &mut A) -> Result<(), A::Error> {
-    map.next_value::<de::IgnoredAny>()?;
+fn read_unknown_message_field<'de, A: de::MapAccess<'de>>(
+    map: &mut A,
+    key: String,
+    extra: &mut Map<String, Value>,
+) -> Result<(), A::Error> {
+    extra.insert(key, map.next_value()?);
     Ok(())
 }
 
@@ -418,6 +448,7 @@ fn push_message_with_cold_tools<S: crate::kind_read::Sink<ChatMessage>>(
     content: MessageContent,
     name: Option<String>,
     tools: ColdMessageTools,
+    extra: ExtraFields,
     out: &mut S,
     fit: bool,
 ) {
@@ -429,6 +460,7 @@ fn push_message_with_cold_tools<S: crate::kind_read::Sink<ChatMessage>>(
                 content,
                 name,
                 ext: KimiUserExt { tools },
+                extra,
             },
             false,
         ),
@@ -438,6 +470,7 @@ fn push_message_with_cold_tools<S: crate::kind_read::Sink<ChatMessage>>(
                 content,
                 name,
                 ext: KimiSystemExt { tools },
+                extra,
             },
             false,
         ),
@@ -447,6 +480,7 @@ fn push_message_with_cold_tools<S: crate::kind_read::Sink<ChatMessage>>(
                 content,
                 name,
                 ext: KimiSystemExt { tools: None },
+                extra,
             },
             false,
         ),
@@ -488,6 +522,7 @@ fn push_user_or_system_message<
             let mut content: Option<MessageContent> = None;
             let mut name: Option<String> = None;
             let mut tools = ColdMessageTools::None;
+            let mut extra = Map::new();
 
             while let Some(key) =
                 map.next_key_seed(UserSystemKeySeed::<A>(std::marker::PhantomData))?
@@ -509,8 +544,8 @@ fn push_user_or_system_message<
                     ContentNameToolsField::Tools => {
                         read_cold_user_or_system_tools(&mut map, &mut seen, is_user, &mut tools)?;
                     }
-                    ContentNameToolsField::Other => {
-                        skip_unknown_message_field(&mut map)?;
+                    ContentNameToolsField::Other(key) => {
+                        read_unknown_message_field(&mut map, key, &mut extra)?;
                     }
                 }
             }
@@ -520,8 +555,9 @@ fn push_user_or_system_message<
             } else {
                 content.unwrap_or_default()
             };
+            let extra = ExtraFields::from(extra);
             if !matches!(tools, ColdMessageTools::None) {
-                push_message_with_cold_tools(content, name, tools, self.out, self.fit);
+                push_message_with_cold_tools(content, name, tools, extra, self.out, self.fit);
                 return Ok(());
             }
             let out = self.out.ensure_vec(self.fit);
@@ -532,6 +568,7 @@ fn push_user_or_system_message<
                         content,
                         name,
                         ext: KimiUserExt { tools: None },
+                        extra,
                     },
                     false,
                 );
@@ -542,6 +579,7 @@ fn push_user_or_system_message<
                         content,
                         name,
                         ext: KimiSystemExt { tools: None },
+                        extra,
                     },
                     false,
                 );
@@ -575,7 +613,7 @@ enum AssistantField {
     ReasoningContent,
     Reasoning,
     Tools,
-    Other,
+    Other(String),
 }
 
 struct AssistantKeySeed<A>(std::marker::PhantomData<fn() -> A>);
@@ -608,7 +646,7 @@ impl<'de, A> de::Visitor<'de> for AssistantKeySeed<A> {
             "reasoning_content" => AssistantField::ReasoningContent,
             "reasoning" => AssistantField::Reasoning,
             "tools" => AssistantField::Tools,
-            _ => AssistantField::Other,
+            _ => AssistantField::Other(value.to_owned()),
         })
     }
 }
@@ -622,13 +660,19 @@ fn read_rare_assistant_field<'de, A: de::MapAccess<'de>>(
     audio: &mut Option<ChatAssistantAudio>,
     function_call: &mut Option<Box<FunctionCallResponse>>,
     tools: &mut Option<Box<Value>>,
+    extra: &mut Map<String, Value>,
 ) -> Result<u16, A::Error> {
     let (bit, label) = match field {
         AssistantField::Audio => (1 << 4, "audio"),
         AssistantField::FunctionCall => (1 << 5, "function_call"),
         AssistantField::Tools => (1 << 8, "tools"),
+        AssistantField::Other(key) => {
+            read_unknown_message_field(map, key, extra)?;
+            return Ok(seen);
+        }
+        // The common fields are read by the caller and never reach here.
         _ => {
-            skip_unknown_message_field(map)?;
+            map.next_value::<de::IgnoredAny>()?;
             return Ok(seen);
         }
     };
@@ -685,6 +729,7 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
             let mut reasoning_content: Option<String> = None;
             let mut reasoning: Option<String> = None;
             let mut tools: Option<Box<Value>> = None;
+            let mut extra = Map::new();
 
             while let Some(key) =
                 map.next_key_seed(AssistantKeySeed::<A>(std::marker::PhantomData))?
@@ -733,6 +778,7 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
                             &mut audio,
                             &mut function_call,
                             &mut tools,
+                            &mut extra,
                         )?;
                     }
                 }
@@ -755,6 +801,7 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
                     function_call,
                     reasoning,
                     ext: KimiAssistantExt { tools },
+                    extra: extra.into(),
                 },
                 false,
             );
@@ -768,7 +815,7 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
 enum ToolField {
     Content,
     ToolCallId,
-    Other,
+    Other(String),
 }
 
 struct ToolKeySeed<A>(std::marker::PhantomData<fn() -> A>);
@@ -794,7 +841,7 @@ impl<'de, A> de::Visitor<'de> for ToolKeySeed<A> {
         Ok(match value {
             "content" => ToolField::Content,
             "tool_call_id" => ToolField::ToolCallId,
-            _ => ToolField::Other,
+            _ => ToolField::Other(value.to_owned()),
         })
     }
 }
@@ -821,6 +868,7 @@ fn push_tool_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
         fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut content: Option<MessageContent> = None;
             let mut tool_call_id: Option<String> = None;
+            let mut extra = Map::new();
 
             while let Some(key) = map.next_key_seed(ToolKeySeed::<A>(std::marker::PhantomData))? {
                 match key {
@@ -839,7 +887,7 @@ fn push_tool_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
                             Some(map.next_value()?),
                         );
                     }
-                    ToolField::Other => skip_unknown_message_field(&mut map)?,
+                    ToolField::Other(key) => read_unknown_message_field(&mut map, key, &mut extra)?,
                 }
             }
 
@@ -851,6 +899,7 @@ fn push_tool_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
                 ChatMessage::Tool {
                     content,
                     tool_call_id,
+                    extra: extra.into(),
                 },
                 false,
             );
@@ -870,6 +919,7 @@ fn push_tool_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
                 ChatMessage::Tool {
                     content,
                     tool_call_id,
+                    extra: ExtraFields::default(),
                 },
                 false,
             );
@@ -884,6 +934,70 @@ fn push_tool_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
     )
 }
 
+type PushOne<'de, D> =
+    fn(D, &mut Vec<ChatMessage>, bool) -> Result<(), <D as Deserializer<'de>>::Error>;
+
+/// Reads one message with `push`, for a derived variant read by the same
+/// reader as a request's message.
+fn read_one<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    push: PushOne<'de, D>,
+) -> Result<ChatMessage, D::Error> {
+    let mut one = Vec::with_capacity(1);
+    push(deserializer, &mut one, true)?;
+    one.pop()
+        .ok_or_else(|| de::Error::custom("no chat message read"))
+}
+
+fn read_tool_fields<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(MessageContent, String, ExtraFields), D::Error> {
+    match read_one(deserializer, push_tool_message)? {
+        ChatMessage::Tool {
+            content,
+            tool_call_id,
+            extra,
+        } => Ok((content, tool_call_id, extra)),
+        _ => Err(de::Error::custom("no tool message read")),
+    }
+}
+
+fn read_function_fields<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(Option<String>, String, ExtraFields), D::Error> {
+    match read_one(deserializer, push_function_message)? {
+        ChatMessage::Function {
+            content,
+            name,
+            extra,
+        } => Ok((content, name, extra)),
+        _ => Err(de::Error::custom("no function message read")),
+    }
+}
+
+type RootFieldsRead = (
+    MessageContent,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    ExtraFields,
+);
+
+fn read_root_fields<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RootFieldsRead, D::Error> {
+    match read_one(deserializer, push_root_message)? {
+        ChatMessage::Root {
+            content,
+            name,
+            current_date,
+            current_location,
+            extra,
+        } => Ok((content, name, current_date, current_location, extra)),
+        _ => Err(de::Error::custom("no root message read")),
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn push_function_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMessage>>(
@@ -896,13 +1010,18 @@ fn push_function_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<Ch
         content: Option<String>,
         name: String,
     }
-    let fields = FunctionFields::deserialize(rest)?;
+    let (fields, extra) = rest.deserialize_struct(
+        "FunctionFields",
+        &["content", "name"],
+        MapOrSeq::<FunctionFields>(std::marker::PhantomData),
+    )?;
     let out = out.ensure_vec(fit);
     crate::kind_read::Sink::push(
         out,
         ChatMessage::Function {
             content: fields.content,
             name: fields.name,
+            extra,
         },
         false,
     );
@@ -916,26 +1035,72 @@ fn push_developer_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
     out: &mut S,
     fit: bool,
 ) -> Result<(), D::Error> {
-    #[derive(Deserialize)]
-    struct DeveloperFields {
-        content: MessageContent,
-        name: Option<String>,
-        tools: Option<DeclaredTools>,
+    struct DeveloperVisitor<'a, S> {
+        out: &'a mut S,
+        fit: bool,
     }
-    let fields = DeveloperFields::deserialize(rest)?;
-    let out = out.ensure_vec(fit);
-    crate::kind_read::Sink::push(
-        out,
-        ChatMessage::Developer {
-            content: fields.content,
-            name: fields.name,
-            ext: KimiDeveloperExt {
-                tools: fields.tools,
-            },
-        },
-        false,
-    );
-    Ok(())
+
+    impl<'de, S: crate::kind_read::Sink<ChatMessage>> de::Visitor<'de> for DeveloperVisitor<'_, S> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a developer chat message")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut seen: u8 = 0;
+            let mut content: Option<MessageContent> = None;
+            let mut name: Option<String> = None;
+            let mut tools: Option<DeclaredTools> = None;
+            let mut extra = Map::new();
+
+            while let Some(key) =
+                map.next_key_seed(UserSystemKeySeed::<A>(std::marker::PhantomData))?
+            {
+                match key {
+                    ContentNameToolsField::Content => {
+                        if content.is_some() {
+                            return Err(dup_message_field("content"));
+                        }
+                        content = Some(map.next_value()?);
+                    }
+                    ContentNameToolsField::Name => {
+                        if seen & 1 != 0 {
+                            return Err(dup_message_field("name"));
+                        }
+                        seen |= 1;
+                        name = map.next_value()?;
+                    }
+                    ContentNameToolsField::Tools => {
+                        if seen & 2 != 0 {
+                            return Err(dup_message_field("tools"));
+                        }
+                        seen |= 2;
+                        tools = map.next_value()?;
+                    }
+                    ContentNameToolsField::Other(key) => {
+                        read_unknown_message_field(&mut map, key, &mut extra)?;
+                    }
+                }
+            }
+
+            let content = content.ok_or_else(|| missing_message_field("content"))?;
+            let out = self.out.ensure_vec(self.fit);
+            crate::kind_read::Sink::push(
+                out,
+                ChatMessage::Developer {
+                    content,
+                    name,
+                    ext: KimiDeveloperExt { tools },
+                    extra: extra.into(),
+                },
+                false,
+            );
+            Ok(())
+        }
+    }
+
+    rest.deserialize_map(DeveloperVisitor { out, fit })
 }
 
 #[cold]
@@ -954,7 +1119,11 @@ fn push_root_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
         #[serde(default, deserialize_with = "crate::chat::deserialize_text_or_none")]
         current_location: Option<String>,
     }
-    let fields = RootFields::deserialize(rest)?;
+    let (fields, extra) = rest.deserialize_struct(
+        "RootFields",
+        &["content", "name", "current_date", "current_location"],
+        MapOrSeq::<RootFields>(std::marker::PhantomData),
+    )?;
     let out = out.ensure_vec(fit);
     crate::kind_read::Sink::push(
         out,
@@ -963,6 +1132,7 @@ fn push_root_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
             name: fields.name,
             current_date: fields.current_date,
             current_location: fields.current_location,
+            extra,
         },
         false,
     );
@@ -2355,7 +2525,7 @@ mod fast_json {
     }
 
     macro_rules! msg_ctors {
-        ($($idx:literal => $v:ident;)*) => { #[inline(always)] fn push_msg(msgs: &mut Vec<ChatMessage>, role: u8, c: Option<MessageContent>, name: Option<String>, text: Option<String>, tool_calls: Option<Vec<ToolCall>>) -> Option<()> { if msgs.capacity() == 0 { write_fresh_field(msgs, Vec::with_capacity(4)); } let (refusal, audio, function_call, ext) = Default::default(); Some(msgs.push(match role { $($idx => ChatMessage::$v { content: c?, name, ext: Default::default() },)* 4 => ChatMessage::Tool { content: c?, tool_call_id: name? }, _ => ChatMessage::Assistant { content: c, refusal, name, audio, tool_calls, function_call, reasoning: AssistantReasoning { text }, ext } })) } };
+        ($($idx:literal => $v:ident;)*) => { #[inline(always)] fn push_msg(msgs: &mut Vec<ChatMessage>, role: u8, c: Option<MessageContent>, name: Option<String>, text: Option<String>, tool_calls: Option<Vec<ToolCall>>) -> Option<()> { if msgs.capacity() == 0 { write_fresh_field(msgs, Vec::with_capacity(4)); } let (refusal, audio, function_call, ext) = Default::default(); Some(msgs.push(match role { $($idx => ChatMessage::$v { content: c?, name, ext: Default::default(), extra: Default::default() },)* 4 => ChatMessage::Tool { content: c?, tool_call_id: name?, extra: Default::default() }, _ => ChatMessage::Assistant { content: c, refusal, name, audio, tool_calls, function_call, reasoning: AssistantReasoning { text }, ext, extra: Default::default() } })) } };
     }
     msg_ctors! { 0 => User; 1 => System; 3 => Developer; }
 
@@ -2600,14 +2770,21 @@ mod fast_json {
                     more = self.next_or_end(b'}')?;
                 }
                 match (kind, text, img) {
-                    (1, Some(t), None) => Some(ContentPart::Text { text: dec(t)? }),
+                    (1, Some(t), None) => Some(ContentPart::Text {
+                        text: dec(t)?,
+                        extra: Default::default(),
+                    }),
                     (2, None, Some((u, d, max_long_side_pixel))) => {
                         let image_url = crate::common::ImageUrl {
                             url: Arc::new(dec(u)?),
                             detail: dec_opt(d)?,
                             max_long_side_pixel,
+                            extra: Default::default(),
                         };
-                        Some(ContentPart::ImageUrl { image_url })
+                        Some(ContentPart::ImageUrl {
+                            image_url,
+                            extra: Default::default(),
+                        })
                     }
                     _ => None,
                 }
@@ -2814,12 +2991,14 @@ mod fast_json {
                                             content,
                                             name,
                                             ext: Default::default(),
+                                            extra: Default::default(),
                                         }
                                     } else {
                                         ChatMessage::System {
                                             content,
                                             name,
                                             ext: Default::default(),
+                                            extra: Default::default(),
                                         }
                                     });
                                 } else {
@@ -4138,6 +4317,7 @@ impl ChatCompletionRequest {
                 .map(|func| Tool {
                     tool_type: "function".to_string(),
                     function: func.clone(),
+                    extra: Default::default(),
                 })
                 .collect()
         });
@@ -4157,7 +4337,10 @@ impl ChatCompletionRequest {
             FunctionCall::Auto => ToolChoice::Value(ToolChoiceValue::Auto),
             FunctionCall::Function { name } => ToolChoice::Function {
                 tool_type: "function".to_string(),
-                function: FunctionChoice { name: name.clone() },
+                function: FunctionChoice {
+                    name: name.clone(),
+                    extra: Default::default(),
+                },
             },
         });
         self.function_call = None;
@@ -4293,11 +4476,11 @@ fn push_part_marker(buffer: &mut String, part: &ContentPart) {
 fn part_digest(part: &ContentPart) -> u64 {
     let mut budget = PART_DIGEST_BYTES;
     let (kind, reference) = match part {
-        ContentPart::ImageUrl { image_url } => ("image_url", image_url.url.as_str()),
-        ContentPart::AudioUrl { audio_url } => ("audio_url", audio_url.url.as_str()),
-        ContentPart::InputAudio { input_audio } => ("input_audio", input_audio.data.as_str()),
-        ContentPart::VideoUrl { video_url } => ("video_url", video_url.url.as_str()),
-        ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
+        ContentPart::ImageUrl { image_url, .. } => ("image_url", image_url.url.as_str()),
+        ContentPart::AudioUrl { audio_url, .. } => ("audio_url", audio_url.url.as_str()),
+        ContentPart::InputAudio { input_audio, .. } => ("input_audio", input_audio.data.as_str()),
+        ContentPart::VideoUrl { video_url, .. } => ("video_url", video_url.url.as_str()),
+        ContentPart::Text { text, .. } | ContentPart::Refusal { refusal: text, .. } => {
             ("text", text.as_str())
         }
         ContentPart::Unknown(fields) => return fold_members(FNV_OFFSET, fields, &mut budget),
@@ -6017,7 +6200,9 @@ mod request_contract_tests {
         let message: ChatMessage =
             serde_json::from_value(json!({"role": "function", "name": "f", "content": null}))
                 .expect("a function message");
-        assert!(matches!(&message, ChatMessage::Function { content: None, name } if name == "f"));
+        assert!(
+            matches!(&message, ChatMessage::Function { content: None, name, .. } if name == "f")
+        );
         assert_eq!(
             serde_json::to_value(&message).expect("json"),
             json!({"role": "function", "name": "f", "content": null})

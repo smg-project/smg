@@ -1139,6 +1139,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }];
         let format = table(named(Pattern::default()));
         for (at_least_one, reasoning_open) in [(true, false), (false, false), (true, true)] {
@@ -1737,6 +1738,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }]);
         let events = run_declared(
             &format,
@@ -2080,6 +2082,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }])
     }
 

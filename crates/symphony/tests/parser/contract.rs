@@ -47,6 +47,7 @@ fn qwen3_tagged() -> Box<dyn Parser> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
     ))
 }
@@ -71,6 +72,7 @@ fn seed_oss() -> Box<dyn Parser> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
     ))
 }
@@ -96,6 +98,7 @@ fn keyed_tools() -> Declared {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     }])
 }
 
@@ -281,6 +284,7 @@ fn minimax_m3() -> Box<dyn Parser> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
     ))
 }
@@ -360,6 +364,7 @@ fn tool(name: &str, parameters: serde_json::Value) -> Tool {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     }
 }
 

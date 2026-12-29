@@ -172,11 +172,13 @@ assistant:
             content: MessageContent::Text("You are helpful".to_string()),
             name: None,
             ext: Default::default(),
+            extra: Default::default(),
         },
         ChatMessage::User {
             ext: Default::default(),
             content: MessageContent::Text("Hello".to_string()),
             name: None,
+            extra: Default::default(),
         },
     ];
 
@@ -212,6 +214,7 @@ fn test_chat_template_with_tokens_unit_test() {
         ext: Default::default(),
         content: MessageContent::Text("Test".to_string()),
         name: None,
+        extra: Default::default(),
     }];
 
     // Convert to JSON values like the router does

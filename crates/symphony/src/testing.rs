@@ -682,6 +682,7 @@ pub(crate) fn tool(name: &str, parameters: Value) -> Tool {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     }
 }
 

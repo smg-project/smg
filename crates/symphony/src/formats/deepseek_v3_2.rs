@@ -463,6 +463,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }];
         let grammar = deepseek_v3_2()
             .grammar(&tools, true, false)

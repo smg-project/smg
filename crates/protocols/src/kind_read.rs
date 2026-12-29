@@ -2004,6 +2004,8 @@ mod tests {
             r#"{"role":"function","content":null,"name":"f"}"#,
             r#"{"role":"developer","content":"rules"}"#,
             r#"{"role":"root","content":"r","name":null}"#,
+            r#"{"role":"function","content":null,"name":"f","zz":1}"#,
+            r#"{"zz":[1,{"a":2}],"role":"root","content":"r"}"#,
             r#"{"role":"assistant","tool_calls":null}"#,
             r#"{"tool_calls":[],"role":"assistant"}"#,
             r#"{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"g","arguments":"{}"},"zz":1}]}"#,
@@ -3375,6 +3377,7 @@ mod tests {
                     content: MessageContent::Text(String::new()),
                     name: None,
                     ext: Default::default(),
+                    extra: Default::default(),
                 },
                 false,
             );

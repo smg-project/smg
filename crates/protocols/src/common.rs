@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet},
     sync::{Arc, LazyLock},
 };
@@ -1032,23 +1033,107 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
     Ok(())
 }
 
+/// The keys of a nested object of a request that its type does not model,
+/// written back in the client's order beside the modelled ones, as `other` is
+/// at the top level.
+///
+/// It is the last flattened field of its type: a flattened struct takes its
+/// own keys, and a flattened map takes every key left. Empty, it holds no
+/// allocation, since every message and every part carries one. A request's
+/// clones share it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "Map<String, Value>")]
+pub struct ExtraFields(Option<Arc<Map<String, Value>>>);
+
+thread_local! {
+    static LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+impl ExtraFields {
+    /// Runs `f` with every `ExtraFields` written as no key, and copies nothing
+    /// to do it. A chat template is rendered so: the engines' own chat utils
+    /// pass it no key a message or a part does not model.
+    pub fn left_out<R>(f: impl FnOnce() -> R) -> R {
+        /// Puts the switch back when `f` ends, also by a panic.
+        struct Restore(bool);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LEFT_OUT.set(self.0);
+            }
+        }
+
+        let _restore = Restore(LEFT_OUT.replace(true));
+        f()
+    }
+}
+
+impl From<Map<String, Value>> for ExtraFields {
+    fn from(fields: Map<String, Value>) -> Self {
+        Self((!fields.is_empty()).then(|| Arc::new(fields)))
+    }
+}
+
+impl From<ExtraFields> for Map<String, Value> {
+    fn from(extra: ExtraFields) -> Self {
+        extra.0.map(Arc::unwrap_or_clone).unwrap_or_default()
+    }
+}
+
+impl Serialize for ExtraFields {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = self.0.as_deref().filter(|_| !LEFT_OUT.get());
+        serializer.collect_map(fields.into_iter().flatten())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum ContentPart {
     #[serde(rename = "text")]
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "image_url")]
-    ImageUrl { image_url: ImageUrl },
+    ImageUrl {
+        image_url: ImageUrl,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "audio_url")]
-    AudioUrl { audio_url: AudioUrl },
+    AudioUrl {
+        audio_url: AudioUrl,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "input_audio")]
-    InputAudio { input_audio: InputAudio },
+    InputAudio {
+        input_audio: InputAudio,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "video_url")]
-    VideoUrl { video_url: VideoUrl },
+    VideoUrl {
+        video_url: VideoUrl,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     /// An assistant turn's refusal, as the public API returns one and a client
     /// replays it in the history; the renderers read it as the turn's text.
     #[serde(rename = "refusal")]
-    Refusal { refusal: String },
+    Refusal {
+        refusal: String,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
+    },
     /// Pass through unknown content objects to HTTP backends; gRPC backends
     /// reject this variant. A known `type` whose body does not fit it is no
     /// unknown part: it refuses with serde's reason for the field.
@@ -1062,17 +1147,41 @@ pub enum ContentPart {
 #[serde(tag = "type")]
 enum KnownContentPart {
     #[serde(rename = "text")]
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "image_url")]
-    ImageUrl { image_url: ImageUrl },
+    ImageUrl {
+        image_url: ImageUrl,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "audio_url")]
-    AudioUrl { audio_url: AudioUrl },
+    AudioUrl {
+        audio_url: AudioUrl,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "input_audio")]
-    InputAudio { input_audio: InputAudio },
+    InputAudio {
+        input_audio: InputAudio,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "video_url")]
-    VideoUrl { video_url: VideoUrl },
+    VideoUrl {
+        video_url: VideoUrl,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "refusal")]
-    Refusal { refusal: String },
+    Refusal {
+        refusal: String,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
 }
 
 impl KnownContentPart {
@@ -1088,12 +1197,14 @@ impl KnownContentPart {
 impl From<KnownContentPart> for ContentPart {
     fn from(part: KnownContentPart) -> Self {
         match part {
-            KnownContentPart::Text { text } => Self::Text { text },
-            KnownContentPart::ImageUrl { image_url } => Self::ImageUrl { image_url },
-            KnownContentPart::AudioUrl { audio_url } => Self::AudioUrl { audio_url },
-            KnownContentPart::InputAudio { input_audio } => Self::InputAudio { input_audio },
-            KnownContentPart::VideoUrl { video_url } => Self::VideoUrl { video_url },
-            KnownContentPart::Refusal { refusal } => Self::Refusal { refusal },
+            KnownContentPart::Text { text, extra } => Self::Text { text, extra },
+            KnownContentPart::ImageUrl { image_url, extra } => Self::ImageUrl { image_url, extra },
+            KnownContentPart::AudioUrl { audio_url, extra } => Self::AudioUrl { audio_url, extra },
+            KnownContentPart::InputAudio { input_audio, extra } => {
+                Self::InputAudio { input_audio, extra }
+            }
+            KnownContentPart::VideoUrl { video_url, extra } => Self::VideoUrl { video_url, extra },
+            KnownContentPart::Refusal { refusal, extra } => Self::Refusal { refusal, extra },
         }
     }
 }
@@ -1142,7 +1253,9 @@ impl ContentPart {
     /// turn's text); none for a media or an unknown part.
     pub fn text(&self) -> Option<&str> {
         match self {
-            ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => Some(text),
+            ContentPart::Text { text, .. } | ContentPart::Refusal { refusal: text, .. } => {
+                Some(text)
+            }
             _ => None,
         }
     }
@@ -1182,6 +1295,9 @@ pub struct ImageUrl {
     /// connector's positive-multiple-of-28 restriction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_long_side_pixel: Option<u32>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: ExtraFields,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
@@ -1189,6 +1305,9 @@ pub struct AudioUrl {
     /// The clip's URL or `data:` URL, shared with its readers.
     #[serde(deserialize_with = "deserialize_arc_string")]
     pub url: Arc<String>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: ExtraFields,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
@@ -1198,6 +1317,9 @@ pub struct InputAudio {
     pub data: Arc<String>,
     /// Encoded audio format. The OpenAI Chat API supports `wav` and `mp3`.
     pub format: String,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: ExtraFields,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
@@ -1224,6 +1346,9 @@ pub struct VideoUrl {
     /// Must be a multiple of the vision patch factor (28) within 150..=3584.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_long_side_pixel: Option<u32>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: ExtraFields,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -2060,7 +2185,8 @@ mod tool_choice_de {
     };
 
     use super::{
-        wire::AllowedToolReference, FunctionChoice, ToolChoice, ToolChoiceValue, ToolReference,
+        insert_function_extra, wire::AllowedToolReference, FieldKeySeed, FunctionChoice,
+        ToolChoice, ToolChoiceValue, ToolReference,
     };
 
     const UNTAGGED_ERR: &str = "data did not match any variant of untagged enum ToolChoice";
@@ -2181,18 +2307,19 @@ mod tool_choice_de {
             let Some(Some(name)) = seq.next_element_seed(OptString)? else {
                 return drain_seq(seq).map(|()| None);
             };
-            Ok(no_more(seq)?.then_some(FunctionChoice { name }))
+            Ok(no_more(seq)?.then_some(FunctionChoice { name, extra: serde_json::Map::new() }))
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut name = None;
-            while let Some(k) = map.next_key_seed(KeyFn(|k| u8::from(k == "name")))? {
-                if k == 1 {
+            let (mut name, mut extra, mut unknown_key) = (None, serde_json::Map::new(), None);
+            let name_field = |k: &str| (k == "name").then_some(0);
+            while let Some(k) = map.next_key_seed(FieldKeySeed(name_field, &mut unknown_key))? {
+                if k.is_some() {
                     put(&mut name, map.next_value_seed(OptString)?);
                 } else {
-                    map.next_value_seed(OptNull)?;
+                    insert_function_extra(&mut extra, &mut unknown_key, &mut map)?;
                 }
             }
-            Ok(name.flatten().map(|name| FunctionChoice { name }))
+            Ok(name.flatten().map(|name| FunctionChoice { name, extra }))
         }
     });
 
@@ -2337,10 +2464,63 @@ mod tool_choice_de {
     }
 }
 
+/// Fields `S` of an object, with the keys beside them it does not model.
+#[derive(Deserialize)]
+struct WithExtra<S> {
+    #[serde(flatten)]
+    fields: S,
+    #[serde(flatten)]
+    extra: ExtraFields,
+}
+
+/// Reads fields `S` from an object, keeping its other keys, or from an array
+/// of them in order: the derive reads no array for a struct with a flattened
+/// field, and these objects are read from one.
+pub(crate) struct MapOrSeq<S>(pub(crate) std::marker::PhantomData<fn() -> S>);
+
+impl<'de, S: Deserialize<'de>> Visitor<'de> for MapOrSeq<S> {
+    type Value = (S, ExtraFields);
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object or an array of its fields")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        WithExtra::<S>::deserialize(de::value::MapAccessDeserializer::new(map))
+            .map(|read| (read.fields, read.extra))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        S::deserialize(SeqAccessDeserializer::new(seq))
+            .map(|fields| (fields, ExtraFields::default()))
+    }
+}
+
 /// Function choice specification for ToolChoice::Function
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct FunctionChoice {
     pub name: String,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for FunctionChoice {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Name {
+            name: String,
+        }
+        let (Name { name }, extra) = deserializer.deserialize_struct(
+            "FunctionChoice",
+            &["name"],
+            MapOrSeq::<Name>(std::marker::PhantomData),
+        )?;
+        Ok(Self {
+            name,
+            extra: extra.into(),
+        })
+    }
 }
 
 /// Tool reference for ToolChoice::AllowedTools
@@ -2418,11 +2598,15 @@ pub struct Tool {
     #[serde(rename = "type")]
     pub tool_type: String, // "function"
     pub function: Function,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Map<String, Value>,
 }
 
 const _: fn(&Tool) = |Tool {
                           tool_type: _,
                           function: _,
+                          extra: _,
                       }| {};
 
 #[cold]
@@ -2596,11 +2780,13 @@ macro_rules! set_unique_slot {
 
 impl<'de> Deserialize<'de> for Tool {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        define_struct_field_seed!(
-            Field,
-            FieldSeed,
-            [(Type, "type", 0), (Function, "function", 1)]
-        );
+        fn tool_field(v: &str) -> Option<u8> {
+            match v {
+                "type" => Some(0),
+                "function" => Some(1),
+                _ => None,
+            }
+        }
 
         struct ToolVisitor;
         impl<'de> Visitor<'de> for ToolVisitor {
@@ -2621,6 +2807,7 @@ impl<'de> Deserialize<'de> for Tool {
                 Ok(Tool {
                     tool_type,
                     function,
+                    extra: Map::new(),
                 })
             }
 
@@ -2628,17 +2815,18 @@ impl<'de> Deserialize<'de> for Tool {
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Tool, A::Error> {
                 let (mut tool_type, mut function, mut seen) =
                     (String::new(), empty_function(), 0u8);
-                while let Some(field) = map.next_key_seed(FieldSeed)? {
+                let (mut extra, mut unknown_key) = (Map::new(), None);
+                while let Some(field) =
+                    map.next_key_seed(FieldKeySeed(tool_field, &mut unknown_key))?
+                {
                     match field {
-                        Field::Type => {
+                        Some(0) => {
                             set_unique_slot!(seed seen, 1, "type", map, WriteStringSlot::<1>(&mut tool_type));
                         }
-                        Field::Function => {
+                        Some(_) => {
                             set_unique_slot!(seed seen, 2, "function", map, WriteFunction(&mut function));
                         }
-                        Field::Ignore => {
-                            let _: de::IgnoredAny = map.next_value()?;
-                        }
+                        None => insert_function_extra(&mut extra, &mut unknown_key, &mut map)?,
                     }
                 }
                 if seen != 3 {
@@ -2647,6 +2835,7 @@ impl<'de> Deserialize<'de> for Tool {
                 Ok(Tool {
                     tool_type,
                     function,
+                    extra,
                 })
             }
         }
@@ -2874,33 +3063,35 @@ fn store_unknown_key(slot: &mut Option<String>, v: &str) {
     *slot = Some(v.to_owned());
 }
 
-struct FunctionKeySeed<'a>(&'a mut Option<String>);
-impl<'de> DeserializeSeed<'de> for FunctionKeySeed<'_> {
+/// Reads a key to the id `F` gives it, or to `None` with the key kept in the
+/// slot, for an object whose unknown keys are kept.
+struct FieldKeySeed<'a, F>(F, &'a mut Option<String>);
+impl<'de, F: Fn(&str) -> Option<u8>> DeserializeSeed<'de> for FieldKeySeed<'_, F> {
     type Value = Option<u8>;
     #[inline(always)]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
-impl Visitor<'_> for FunctionKeySeed<'_> {
+impl<F: Fn(&str) -> Option<u8>> Visitor<'_> for FieldKeySeed<'_, F> {
     type Value = Option<u8>;
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("a field name")
     }
     #[inline(always)]
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        if let Some(id) = function_field(v) {
+        if let Some(id) = (self.0)(v) {
             return Ok(Some(id));
         }
-        store_unknown_key(self.0, v);
+        store_unknown_key(self.1, v);
         Ok(None)
     }
     #[inline]
     fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-        if let Some(id) = function_field(&v) {
+        if let Some(id) = (self.0)(&v) {
             return Ok(Some(id));
         }
-        *self.0 = Some(v);
+        *self.1 = Some(v);
         Ok(None)
     }
 }
@@ -2974,7 +3165,7 @@ impl<'de> Visitor<'de> for WriteFunction<'_> {
         const NAMES: [&str; 4] = ["name", "description", "parameters", "strict"];
         let mut seen = 0u8;
         let mut unknown_key = None;
-        while let Some(field) = map.next_key_seed(FunctionKeySeed(&mut unknown_key))? {
+        while let Some(field) = map.next_key_seed(FieldKeySeed(function_field, &mut unknown_key))? {
             let Some(id) = field else {
                 insert_function_extra(&mut self.0.extra, &mut unknown_key, &mut map)?;
                 continue;
@@ -3024,7 +3215,6 @@ impl Function {
 mod fast_tools {
     use std::{borrow::Cow, sync::Arc};
 
-    use serde::de;
     use serde_json::{Map, Number, Value};
 
     use super::{empty_function, Function, Tool};
@@ -3105,14 +3295,6 @@ mod fast_tools {
         let n = st.byte_offset();
         (n < usize::from(rem) * 2).then_some(())?;
         Some((val, obj_start.get(n..)?))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn skip_ignored_val(s: &str) -> Option<&str> {
-        let mut st = serde_json::Deserializer::from_str(s).into_iter::<de::IgnoredAny>();
-        st.next()?.ok()?;
-        s.get(st.byte_offset()..)
     }
 
     #[cold]
@@ -3253,8 +3435,9 @@ mod fast_tools {
         k: Cow<'a, str>,
         r: &'a str,
         extra: &mut Map<String, Value>,
+        rem: u8,
     ) -> Option<&'a str> {
-        let (v, rest) = parse_param_val(r, 124)?;
+        let (v, rest) = parse_param_val(r, rem)?;
         extra.insert(k.into_owned(), v);
         Some(rest)
     }
@@ -3302,7 +3485,7 @@ mod fast_tools {
                         .or_else(|| r.strip_prefix("null").map(|x| (None, x)))?;
                 }
                 Some(_) => return None,
-                None => s = parse_function_extra(k, r, &mut f.extra)?,
+                None => s = parse_function_extra(k, r, &mut f.extra, 124)?,
             }
             s = ws(s);
             let Some(next) = s.strip_prefix(',') else {
@@ -3315,10 +3498,11 @@ mod fast_tools {
     }
 
     #[inline(always)]
-    fn mk_tool(tool_type: String, function: Function) -> Tool {
+    fn mk_tool(tool_type: String, function: Function, extra: Map<String, Value>) -> Tool {
         Tool {
             tool_type,
             function,
+            extra,
         }
     }
 
@@ -3334,11 +3518,12 @@ mod fast_tools {
             if let Some(a) = s.strip_prefix('[') {
                 let (t0, a) = read_str_val(ws(a))?;
                 let (f0, a) = parse_function(ws(ws(a).strip_prefix(',')?))?;
-                return Some((mk_tool(t0, f0), ws(a).strip_prefix(']')?));
+                return Some((mk_tool(t0, f0, Map::new()), ws(a).strip_prefix(']')?));
             }
             s = ws(s.strip_prefix('{')?);
             (!s.starts_with('}')).then_some(())?;
         }
+        let mut extra = Map::new();
         loop {
             let (k, r) = read_key_cow(s)?;
             match &*k {
@@ -3351,7 +3536,8 @@ mod fast_tools {
                     (f, s) = parse_function(r)?;
                 }
                 "type" | "function" => return None,
-                _ => s = skip_ignored_val(r)?,
+                // A tool's key is one level above a function's.
+                _ => s = parse_function_extra(k, r, &mut extra, 125)?,
             }
             s = ws(s);
             let Some(next) = s.strip_prefix(',') else {
@@ -3360,7 +3546,7 @@ mod fast_tools {
             };
             s = ws(next);
         }
-        (m == 3).then_some((mk_tool(t, f), s))
+        (m == 3).then_some((mk_tool(t, f, extra), s))
     }
 
     #[inline(always)]
@@ -3369,7 +3555,7 @@ mod fast_tools {
             let (f, rest) = parse_function(ws(r))?;
             let (rest, t) = (ws(rest), String::from("function"));
             if let Some(after) = rest.strip_prefix('}') {
-                return Some((mk_tool(t, f), after));
+                return Some((mk_tool(t, f, Map::new()), after));
             }
             return parse_tool_general(ws(rest.strip_prefix(',')?), t, f, 3);
         }
@@ -5326,7 +5512,9 @@ mod tests {
             ContentPart::AudioUrl {
                 audio_url: AudioUrl {
                     url: "https://example.com/audio.wav".to_string().into(),
+                    extra: Default::default()
                 },
+                extra: Default::default()
             }
         );
     }
@@ -5373,24 +5561,31 @@ mod tests {
         let samples = [
             ContentPart::Text {
                 text: "t".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "u".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::AudioUrl {
                 audio_url: AudioUrl {
                     url: "u".to_string().into(),
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::InputAudio {
                 input_audio: InputAudio {
                     data: "d".to_string().into(),
                     format: "wav".to_string(),
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::VideoUrl {
                 video_url: VideoUrl {
@@ -5398,10 +5593,13 @@ mod tests {
                     detail: Some("high".to_string()),
                     fps: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             ContentPart::Refusal {
                 refusal: "r".to_string(),
+                extra: Default::default(),
             },
         ];
         for part in samples {
@@ -5479,7 +5677,9 @@ mod tests {
                 input_audio: InputAudio {
                     data: "UklGRg==".to_string().into(),
                     format: "wav".to_string(),
+                    extra: Default::default()
                 },
+                extra: Default::default()
             }
         );
         assert_eq!(serde_json::to_value(part).unwrap(), value);
@@ -5931,7 +6131,8 @@ mod tests {
         assert_eq!(
             part,
             ContentPart::Refusal {
-                refusal: "I cannot help with that.".to_string()
+                refusal: "I cannot help with that.".to_string(),
+                extra: Default::default()
             }
         );
         assert_eq!(part.text(), Some("I cannot help with that."));
@@ -6750,11 +6951,15 @@ mod tests {
             "[".repeat(124),
             "]".repeat(124)
         );
-        let unknown_tool_depth_130 = format!(
-            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"u"}},"ignored":{}{}}}]}}"#,
-            "[".repeat(130),
-            "]".repeat(130)
-        );
+        let unknown_tool_depth_case = |depth: usize| {
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"u"}},"kept":{}{}}}]}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        let unknown_tool_depth_124_ok = unknown_tool_depth_case(124);
+        let unknown_tool_depth_125_err = unknown_tool_depth_case(125);
         let non_leading_sentinel_over_248 = format!(
             r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"s8","parameters":{{"pad":"{}","a":1,"b":2,"c":3,"$serde_json::private::RawValue":"[]"}}}}}}]}}"#,
             "x".repeat(260)
@@ -6794,7 +6999,7 @@ mod tests {
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[["function",{"name":"seq_tool","description":"positional","parameters":{"type":"object"}}]]}"#,
             &depth_123_ok,
             &depth_obj_122_ok,
-            &unknown_tool_depth_130,
+            &unknown_tool_depth_124_ok,
             &non_leading_sentinel_over_248,
             &ten_tools,
         ];
@@ -6841,6 +7046,7 @@ mod tests {
         let err_cases: &[&[u8]] = &[
             depth_124_err.as_bytes(),
             depth_obj_123_err.as_bytes(),
+            unknown_tool_depth_125_err.as_bytes(),
             sentinel_num_dup_123_err.as_bytes(),
             sentinel_num_dup_124_err.as_bytes(),
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[["function",{"name":"f"},"extra"]]}"#,

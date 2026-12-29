@@ -42,6 +42,7 @@ fn chained(entries: usize, wrap: impl Fn(Value) -> Value, last: &Value) -> Tool 
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     }
 }
 

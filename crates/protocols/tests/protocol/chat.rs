@@ -2547,7 +2547,7 @@ fn tool_choice_direct_deserialize_covers_strings_objects_fallbacks_and_refusals(
         ),
         (
             r#"{"function":{"name":"get_weather","extra":1},"type":"function","mode":99}"#,
-            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+            r#"{"type":"function","function":{"name":"get_weather","extra":1}}"#,
         ),
         (
             r#"{"type":"function","function":["get_weather"]}"#,

@@ -59,6 +59,7 @@ mod tests {
                     strict: None,
                     extra: Default::default(),
                 },
+                extra: Default::default(),
             },
             Tool {
                 tool_type: "function".to_string(),
@@ -69,6 +70,7 @@ mod tests {
                     strict: None,
                     extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]
     }

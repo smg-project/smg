@@ -1209,6 +1209,7 @@ mod tests {
                     strict: None,
                     extra: Default::default(),
                 },
+                extra: Default::default(),
             };
             Declared::of(&[
                 tool(
@@ -1565,6 +1566,7 @@ mod tests {
                     strict: None,
                     extra: Default::default(),
                 },
+                extra: Default::default(),
             }]),
         )
     }
@@ -1705,6 +1707,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         };
         vec![
             tool(

@@ -1409,12 +1409,21 @@ fn tool_and_function_parameters_deserialize_parity_with_serde_value() {
         r#"["function",{"name":"seq_tool","description":"from seq","parameters":{"type":"object"}}]"#,
     ];
 
+    // The tool's own unknown keys are kept (#10949); the reference model has
+    // none, so they are compared without them.
+    let modelled = |tool: &Tool| {
+        let mut written = serde_json::to_value(tool).unwrap();
+        for key in tool.extra.keys() {
+            written.as_object_mut().unwrap().remove(key);
+        }
+        written.to_string()
+    };
     for raw in valid_tools {
         let got: Tool =
             serde_json::from_str(raw).unwrap_or_else(|e| panic!("Tool failed on {raw}: {e}"));
         let want: RefTool = serde_json::from_str(raw).unwrap();
         assert_eq!(
-            serde_json::to_string(&got).unwrap(),
+            modelled(&got),
             serde_json::to_string(&want).unwrap(),
             "wire parity mismatch on {raw}"
         );
@@ -1422,11 +1431,16 @@ fn tool_and_function_parameters_deserialize_parity_with_serde_value() {
         let got_val: Tool = serde_json::from_value(val.clone()).unwrap();
         let want_val: RefTool = serde_json::from_value(val).unwrap();
         assert_eq!(
-            serde_json::to_string(&got_val).unwrap(),
+            modelled(&got_val),
             serde_json::to_string(&want_val).unwrap(),
             "from_value parity mismatch on {raw}"
         );
     }
+    let kept: Tool = serde_json::from_str(valid_tools[13]).unwrap();
+    assert_eq!(
+        kept.extra["ignored_tool_key"],
+        serde_json::json!([1, {"k": "v"}])
+    );
 
     let mut deep = String::new();
     for _ in 0..48 {

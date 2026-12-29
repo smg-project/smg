@@ -6,6 +6,19 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- A chat request written back keeps the keys its nested objects carry that their types do not
+  model (#10949): the keys of a message of every role, of a content part of every known kind, of
+  its `image_url`, `audio_url`, `input_audio` and `video_url` (`min_pixels`, `max_frames`,
+  `sample_rate`, ...), of a tool and of a named tool choice's `function`. The HTTP router writes a
+  buffered request back from its types, so a worker got none of them; a provider backend now gets
+  them as it gets the request's top-level keys. The chat template the gRPC router renders gets no
+  key of a message or a part. A tool's keys and a named tool choice's reach it, as a function's
+  already do. An `image_url`, `audio_url`, `input_audio` or `video_url` object written as a JSON
+  array of its fields is refused; a message of role `tool`, `function` or `root`, a tool and a
+  tool choice's `function` written so are still read. A request with an unknown key nested over 124 levels deep in a tool is refused, as
+  one in a function already was. Breaking: `ChatMessage` (every role), `ContentPart` (every known
+  kind), `ImageUrl`, `AudioUrl`, `InputAudio`, `VideoUrl`, `Tool` and `FunctionChoice` carry an
+  `extra` field.
 - Chat requests for a Kimi K3.1 model such as `moonshotai/Kimi-K3.1-Pro` now accept
   `thinking.effort: "medium"` on every route. Kimi K3 still takes `low`, `high` or `max`.
   Between two configured K3-family names the target determines the version. A K2 name

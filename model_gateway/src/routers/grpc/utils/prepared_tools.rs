@@ -277,6 +277,7 @@ fn write_key(key: &mut Vec<u8>, tools: &[Tool]) -> Result<(), serde_json::Error>
                     strict,
                     extra,
                 },
+            extra: tool_extra,
         } = tool;
         key_text(key, tool_type);
         key_text(key, name);
@@ -297,6 +298,7 @@ fn write_key(key: &mut Vec<u8>, tools: &[Tool]) -> Result<(), serde_json::Error>
             None => ABSENT,
         });
         key_map(key, extra)?;
+        key_map(key, tool_extra)?;
     }
     Ok(())
 }
