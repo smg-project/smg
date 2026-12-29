@@ -3,6 +3,7 @@
 //! aliases, as it says where a request for a name goes now.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
@@ -75,16 +76,16 @@ impl ServedModel {
 #[derive(Clone)]
 pub(super) struct Live {
     /// The model that a request for the name reaches.
-    pub(super) model: Arc<str>,
+    model: Arc<str>,
     pub(super) profile: ProviderProfile,
     /// The release the workers of the model loaded, where that decides the rules.
-    pub(super) loaded: Option<&'static str>,
+    loaded: Option<&'static str>,
 }
 
 impl Live {
     pub(super) fn holds(&self, name: &str, matches: impl Fn(&str) -> bool) -> bool {
         self.profile
-            .is_live_series(name, Some(&self.model), Some(self), matches)
+            .is_live_series(name, Some(&self.model), self.loaded, matches)
     }
 }
 
@@ -98,15 +99,30 @@ pub(super) fn live(name: &str) -> Option<Live> {
     served.get(name).cloned()
 }
 
-/// The entry that tells the rules of the model the route found behind `requested`: its own. One
-/// that took its name over from an alias has the alias's until the next event. The request was
-/// parsed under that, so it counts where the names of the model leave its rules open.
-pub(super) fn found(requested: &str, canonical: Option<&str>) -> Option<Live> {
+/// The model that the route found behind a name, and the release its workers loaded.
+pub(super) struct Found<'a> {
+    /// `None` where the request was parsed as this very model.
+    pub(super) model: Option<Cow<'a, str>>,
+    pub(super) loaded: Option<&'static str>,
+}
+
+/// A model that took its name over from an alias has the alias's entry until the next event, and
+/// the request was parsed as the alias. So it goes on as one: of the model itself where the names
+/// of that tell its rules, else of the one the alias had.
+pub(super) fn found<'a>(requested: &'a str, canonical: Option<&'a str>) -> Found<'a> {
     let model = canonical.unwrap_or(requested);
-    live(model).filter(|live| {
-        let open = || Named::of(model).leaves_open(live.profile);
-        *live.model == *model || (canonical.is_none() && open())
-    })
+    let (model, loaded) = match live(model) {
+        Some(own) if *own.model == *model => (canonical.map(Cow::Borrowed), own.loaded),
+        Some(alias) if canonical.is_none() => {
+            if Named::of(requested).leaves_open(alias.profile) {
+                (Some(alias.model.to_string().into()), alias.loaded)
+            } else {
+                (Some(requested.into()), None)
+            }
+        }
+        _ => (canonical.map(Cow::Borrowed), None),
+    };
+    Found { model, loaded }
 }
 
 pub(super) fn versioned(release: &str) -> bool {
@@ -625,9 +641,12 @@ mod tests {
     #[test]
     fn a_model_that_took_over_an_alias_has_the_rules_of_its_names_or_else_of_the_alias() {
         use ProviderProfile::{Kimi, Zai};
-        const CONFIGURED: &str = "served-handoff/configured";
         const PRO: &str = "deepseek-v4-pro";
-        ProviderProfile::register_model_aliases([("served-handoff/kimi-k3-fast", CONFIGURED)]);
+        ProviderProfile::register_model_aliases([
+            ("served-handoff/kimi-k3-fast", "served-handoff/configured"),
+            ("served-handoff/glm-prod", "served-handoff/kimi-k3-away"),
+        ]);
+        let cold = json!({"temperature": 0.3});
         let greedy = json!({"top_p": 0});
         let medium = json!({"thinking": {"type": "enabled", "effort": "medium"}});
         let too_low = Some("decimal_below_min_value");
@@ -639,6 +658,7 @@ mod tests {
             ("kimi-k3", "bar", "kimi-k3.1", &medium, Kimi, not_of_k3),
             ("configured", "bar", "kimi-k3.1", &medium, Kimi, not_of_k3),
             ("glm-5.3", PRO, PRO, &json!({}), Zai, None),
+            ("glm-prod", "baz", "minimax-m3", &cold, Zai, None),
         ] {
             let [name, owner] = [name, owner].map(|name| format!("served-handoff/{name}"));
             set(&owner, &told([checkpoint], [&name]));
@@ -657,6 +677,20 @@ mod tests {
                 assert_eq!((request.top_p, request.top_k), sampling, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_model_that_took_over_an_alias_reads_the_request_again() {
+        const PRO: &str = "served-reread/deepseek-v4-pro";
+        set("served-reread/foo", &told(["minimax-m3"], [PRO]));
+        let off = json!({"thinking": {"type": "disabled"}, "reasoning_effort": "high"});
+        let mut request = parse(PRO, &off).expect("MiniMax takes it");
+        let routed = ProviderProfile::for_resolved_model(PRO, None);
+        let prepared = routed.prepare_resolved_chat(&mut request, PRO, None);
+        assert_eq!(prepared, Ok(()));
+        // DeepSeek's template reads the effort before the toggle, unless this says no.
+        let kwargs = request.chat_template_kwargs.unwrap_or_default();
+        assert_eq!(kwargs.get("thinking"), Some(&json!(false)));
     }
 
     #[test]

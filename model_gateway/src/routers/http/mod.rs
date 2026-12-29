@@ -43,7 +43,7 @@ impl<'a> ResolvedModel<'a> {
         let provider = if canonical.is_some() {
             ProviderProfile::for_resolved_model(self.requested, canonical)
         } else {
-            ProviderProfile::for_model(&body.model)
+            ProviderProfile::for_resolved_model(&body.model, None)
         };
         // A registered K3.1 mapping may have been shadowed by a directly served K3 id.
         if canonical.is_some() || (provider == ProviderProfile::Kimi && body.thinking.is_some()) {
