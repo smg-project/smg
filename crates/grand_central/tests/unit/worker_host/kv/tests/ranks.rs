@@ -1,9 +1,11 @@
 use super::*;
+use crate::worker_host::kv_tables::INDEX_WORKERS;
 
 pub(super) const UPPER: &str = "http://a:8000#1";
 const BESIDE: &str = "http://a:8000#0";
 
 pub(super) const OTHER: &str = "http://b:8000";
+const AGAIN: &str = "http://a:8000#1-again";
 const THIRD: &str = "http://a:8000#2";
 const FOURTH: &str = "http://b:8000#1";
 const FIFTH: &str = "http://b:8000#2";
@@ -186,6 +188,111 @@ fn a_batch_of_a_rank_with_no_row_is_passed_over() {
     let upper = f.upper();
     assert_eq!(f.admit(1, 1, store), BatchOutcome::Applied);
     assert_eq!(f.blocks(upper), (0, 1));
+}
+
+/// The blocks that two rows of rank 1 hold once its stream has brought three.
+fn fed(f: &Ranked, rows: [WorkerId; 2]) -> [usize; 2] {
+    for (sequence, hash) in [(0, 1), (1, 2), (2, 3)] {
+        f.admit(1, sequence, Data::Stored(wide_store(hash, 16)));
+    }
+    rows.map(|row| f.tables.indexed_blocks(row, 1))
+}
+
+#[test]
+fn a_row_with_a_lane_is_fed_ahead_of_one_of_its_rank_without() {
+    let silent = |key| WorkerFacts {
+        signals: Signals::default(),
+        ..rank_facts(key, URL, 1)
+    };
+
+    let f = Ranked::new();
+    let rows = [f.write(silent(UPPER)), f.write(rank_facts(AGAIN, URL, 1))];
+    assert_eq!(fed(&f, rows), [0, 3], "the row without a lane came first");
+
+    let f = Ranked::new();
+    let rows = [f.upper(), f.write(silent(AGAIN))];
+    f.write(silent(UPPER));
+    assert_eq!(f.upper(), rows[0]);
+    assert_eq!(fed(&f, rows), [3, 0], "its events were off for a while");
+
+    let f = Ranked::new();
+    let rows = [f.upper(), f.write(rank_facts(AGAIN, URL, 1))];
+    f.write(silent(UPPER));
+    assert_eq!(fed(&f, rows), [0, 3], "its events are off");
+    f.upper();
+    let routed = f.host.objects.rank_row(f.lower, 1);
+    assert_eq!(routed, Some(rows[1]), "the row that is fed stays");
+}
+
+#[test]
+fn a_row_that_finds_a_place_in_a_full_index_is_fed_ahead_of_one_that_has_none() {
+    let of_full = |key: &str, engine: &str, rank| WorkerFacts {
+        models: vec!["full".into()],
+        ..rank_facts(key, engine, rank)
+    };
+    let f = Ranked::new();
+    let mut filled = Vec::new();
+    for n in 0..INDEX_WORKERS {
+        let url = format!("http://full-{n}:8000");
+        let row = f.store.upsert(of_full(&url, &url, 0)).id();
+        f.tables.member(&f.store.row(row).expect("the row"));
+        filled.push(row);
+    }
+    let rows = [UPPER, AGAIN].map(|key| f.write(of_full(key, URL, 1)));
+    assert_eq!(fed(&f, rows), [0, 0], "neither has a place");
+
+    f.tables.forget(filled[0]);
+    let mut stated = of_full(AGAIN, URL, 1);
+    stated.labels.insert("zone".into(), "a".into());
+    assert_eq!(f.write(stated), rows[1]);
+    assert_eq!(fed(&f, rows), [0, 3]);
+}
+
+#[test]
+fn a_rank_row_stated_again_beside_a_duplicate_keeps_its_ranks_events() {
+    let f = Ranked::new();
+    let rows = [f.upper(), f.write(rank_facts(AGAIN, URL, 1))];
+    assert_eq!(fed(&f, rows), [3, 0]);
+    let mut stated = rank_facts(UPPER, URL, 1);
+    stated.labels.insert("zone".into(), "a".into());
+    assert_eq!(f.write(stated), rows[0]);
+    f.admit(1, 3, Data::Stored(wide_store(4, 16)));
+    let blocks = rows.map(|row| f.tables.indexed_blocks(row, 1));
+    assert_eq!(blocks, [4, 0]);
+
+    assert_eq!(f.write(rank_facts(UPPER, URL, 2)), rows[0]);
+    let routed = [1, 2].map(|rank| f.host.objects.rank_row(f.lower, rank));
+    assert_eq!(routed, [Some(rows[1]), Some(rows[0])], "it moved to rank 2");
+    let ranked = f.host.objects.rank_rows(f.lower);
+    assert_eq!(ranked.len(), 3, "each row once");
+}
+
+#[cfg(all(feature = "in-process", feature = "follower"))]
+#[test]
+fn a_batch_amid_a_snapshot_goes_to_the_row_that_keeps_its_lane() {
+    let f = Arc::new(Ranked::new());
+    let rows = [f.upper(), f.write(rank_facts(AGAIN, URL, 1))];
+    let other = f.other(OTHER);
+    let mut cut = f.host.objects.checkpoint(&f.store);
+    for row in &mut cut.rows {
+        if row.id == other {
+            row.facts.labels.insert("zone".into(), "a".into());
+        } else if row.id == rows[0] {
+            row.facts.signals = Signals::default();
+        }
+    }
+    // A row of another engine is stated first: the lane is free by then, and its row not stated.
+    cut.rows.sort_by_key(|row| row.id != other);
+    let amid = Arc::new(Mutex::new(None));
+    let (at, seen) = (Arc::clone(&f), Arc::clone(&amid));
+    let hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+        if done == 1 {
+            *seen.lock() = Some(fed(&at, rows));
+        }
+    });
+    assert!(f.host.objects.watch_from(&f.store, cut));
+    drop(hook);
+    assert_eq!(*amid.lock(), Some([0, 3]));
 }
 
 #[test]
