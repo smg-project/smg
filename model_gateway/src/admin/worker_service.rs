@@ -23,7 +23,7 @@ use smg_worker::{
     labels::has_control_character,
     registry::WorkerId,
     worker::JobStatus,
-    workflow::find_workers_by_url,
+    workflow::{find_workers_by_url, WorkerRemovalRequest},
 };
 use tracing::warn;
 
@@ -724,9 +724,10 @@ impl WorkerService {
             });
         }
 
-        // The id for the 202, reserved behind the claim. A mapping found here has no job behind it:
-        // a data-parallel group leaves its base URL's. It is not adopted: the removal of that group
-        // gives it back when it ends.
+        // The stable id for the 202, reserved behind the claim. A mapping
+        // found here has no job behind it: a reservation left over (a
+        // data-parallel registration leaves its base URL's once its ranks are
+        // registered under their own URLs). That group's removal gives it back: it is not adopted.
         self.worker_registry.release_reservation(&worker_url);
         let worker_id = self.worker_registry.reserve_id_for_url(&worker_url);
 
@@ -948,10 +949,10 @@ impl WorkerService {
             })?;
         let job_queue = self.get_job_queue()?;
 
-        // An id with no worker is a data-parallel group's, or a POST's registration still in
-        // flight; removing that cancels its job, which releases the id and the URL when it ends.
-        let group = self.worker_registry.get(&worker_id).is_none();
-        if group {
+        // An id with no worker is a group's, or a POST's still in flight: removing that cancels its
+        // job, which releases the id and the URL when it ends.
+        let mut in_flight = false;
+        if self.worker_registry.get(&worker_id).is_none() {
             let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
@@ -960,32 +961,26 @@ impl WorkerService {
                     worker_id: worker_id_raw.to_string(),
                 });
             }
+            in_flight = job_queue.has_registration_in_flight(&url);
         }
 
         #[cfg(test)]
         registration_hold::honour(worker_id.as_str()).await;
         // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
-        // goes, one registered under a fresh id stays. With a registration in flight, a group's id
-        // is pinned alone: the removal finds after its end whether the ranks are this id's.
-        let in_flight = group && job_queue.has_registration_in_flight(&url);
-        let mut entries = (!in_flight)
-            .then(|| find_workers_by_url(&self.worker_registry, &url))
+        // goes, one registered under a fresh id stays.
+        let mut entries = find_workers_by_url(&self.worker_registry, &url)
             .into_iter()
-            .flatten()
             .filter_map(|worker| {
                 let id = self.worker_registry.get_id_by_url(worker.url())?;
                 Some((id.as_str().to_string(), None))
             })
             .collect::<HashMap<String, Option<u64>>>();
-        // Read after the ranks: once the id is given back, they are another registration's. An id
-        // without a rank is given back here: a removal of it alone would take ranks to come.
-        let named = self.worker_registry.get_id_by_url_or_reservation(&url);
-        if group && !in_flight && (entries.is_empty() || named.as_ref() != Some(&worker_id)) {
-            job_queue.clear_cancel_mark(&worker_id);
-            self.worker_registry
-                .release_reservation_if_id(&url, &worker_id);
-            return Ok(DeleteWorkerResult { worker_id, url });
+        // These can be another registration's: once the id is given back, or while one is in
+        // flight. The removal waits for its end, and then takes the group if it is this id's.
+        if in_flight || self.worker_registry.get_url_by_id(&worker_id).is_none() {
+            entries.clear();
         }
+        entries.extend(in_flight.then(|| (WorkerRemovalRequest::group_pin(&worker_id), None)));
         // The named worker's own id, not one read back through the URL: a registration landing at
         // the URL between the two reads is not this request's to remove.
         entries.insert(worker_id.as_str().to_string(), None);

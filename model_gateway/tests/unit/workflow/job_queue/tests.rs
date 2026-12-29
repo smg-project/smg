@@ -497,12 +497,18 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
         };
         let (result, ()) =
             tokio::join!(execute_job(&job, &context, &marks, Some(&id)), finish_write,);
-        assert!(result
-            .unwrap_err()
-            .contains("leave through a queued removal"));
+        let failure = result.unwrap_err();
+        assert!(failure.contains("leave through a"), "{failure}");
+        let mut cleanup = next_job();
+        if cancelled {
+            // The DELETE's own removal is the first; the job's cleanup waits behind it.
+            let queue = context.worker_job_queue.get().unwrap();
+            let kept = QueueTest::state(queue).kept.get(url).unwrap();
+            cleanup = kept.removals.front().unwrap().clone();
+        }
         assert!(
             matches!(
-                next_job(),
+                cleanup,
                 Job::RemoveWorker { asker, expected_revisions: Some(_), .. } if asker == expected
             ),
             "{url}"
@@ -2830,6 +2836,7 @@ async fn a_delete_after_the_jobs_last_read_of_its_mark_removes_the_group() {
 #[tokio::test]
 async fn a_groups_id_stays_while_a_rank_stands_after_its_removal() {
     use openai_protocol::worker::{HealthCheckConfig, WorkerStatus};
+    use smg_worker::workflow::WorkerRemovalRequest;
 
     use crate::{
         app_context::testing::live_app_context, routers::grpc::backend_client::BasicWorkerBuilder,
@@ -2854,7 +2861,7 @@ async fn a_groups_id_stays_while_a_rank_stands_after_its_removal() {
     let first = register(0);
     let removal = Job::RemoveWorker {
         url: base.to_string(),
-        expected_revisions: Some([(id.as_str().to_string(), None)].into()),
+        expected_revisions: Some([(WorkerRemovalRequest::group_pin(&id), None)].into()),
         asker: WorkerJobAsker::Api,
     };
     let no_marks = DashSet::new();

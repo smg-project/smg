@@ -788,8 +788,9 @@ impl JobHost for AppContext {
                     .worker_removal
                     .wait_for_completion(instance_id, &Job::workflow_label(url), removal_wait())
                     .await;
-                // The registrations that it waited for have ended: a mark for a group's id stands
-                // for no job, and with no worker left at the URL the id names nothing.
+                // The registrations that it waited for have ended. A mark of an id that is still
+                // bound goes alone: a failure is kept only as its id goes back. With no worker left
+                // at the URL, the id names nothing.
                 let registry = &context.worker_registry;
                 let pin = |id: &WorkerId| expected_revisions.as_ref()?.get(id.as_str()).copied();
                 let named = registry.get_id_by_url_or_reservation(url);

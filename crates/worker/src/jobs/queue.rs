@@ -473,9 +473,8 @@ impl<H: JobHost> JobQueue<H> {
     pub async fn submit_claimed(&self, job: H::Job) -> Result<(), String> {
         let own_id = self.host().and_then(|host| host.mark_id(&job));
         let own = own_id.map(|id| (job.clone(), id));
-        // Declared before the guard, so in a dropped wait the claim frees the URL after the id is
-        // given back: a removal kept for that id then finds nothing. A refusal frees it first, and
-        // the queue runs no removal any more.
+        // Declared before the guard, so in a dropped wait the claim frees the URL after the id that
+        // the job held is given back. A refusal frees it first: the queue takes no retry.
         let submission = pin!(self.submit_inner(job, true, None));
         let mut unsent = Unsent { queue: self, own };
         submission.await?;
@@ -885,7 +884,7 @@ impl<H: JobHost> JobQueue<H> {
         if *count.get() > 0 {
             return self.cancelled_before_start.contains(id);
         }
-        let stood = self.cancelled_before_start.remove(id).is_some();
+        let stood = Self::end_mark(&self.status_map, &self.cancelled_before_start, id);
         count.remove();
         stood
     }
@@ -1018,10 +1017,16 @@ impl<H: JobHost> JobQueue<H> {
 
     /// A mark still set was set after the job's reads by a `DELETE` told it ended the registration,
     /// so the failure kept under the id goes with it.
-    fn end_mark(status_map: &DashMap<String, JobStatus>, marks: &DashSet<WorkerId>, id: &WorkerId) {
-        if marks.remove(id).is_some() {
+    fn end_mark(
+        status_map: &DashMap<String, JobStatus>,
+        marks: &DashSet<WorkerId>,
+        id: &WorkerId,
+    ) -> bool {
+        let stood = marks.remove(id).is_some();
+        if stood {
             status_map.remove(id.as_str());
         }
+        stood
     }
 
     fn record_job_completion(

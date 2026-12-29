@@ -656,6 +656,24 @@ async fn a_take_back_tells_whether_its_mark_still_stood() {
     assert!(marks.is_empty() && queue.mark_holders.is_empty());
 }
 
+#[tokio::test]
+async fn a_mark_taken_back_takes_the_failure_kept_under_its_id() {
+    type Queue = JobQueue<Script<Work>>;
+    let queue = ScriptQueue::<Work>::new(false).queue;
+    let (statuses, marks) = (&queue.status_map, &queue.cancelled_before_start);
+    let id = WorkerId::new();
+    Queue::keep_own_failure(statuses, marks, &id, false, "Other", "one-key", "refused");
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id));
+    assert!(
+        statuses.contains_key(id.as_str()),
+        "another `DELETE` still holds the mark"
+    );
+    assert!(queue.take_back_cancel_mark(&id));
+    assert!(statuses.is_empty() && marks.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_port_states_the_callers_asker_on_the_job() {
     let ScriptQueue {

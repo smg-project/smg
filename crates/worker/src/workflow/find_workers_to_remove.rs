@@ -19,9 +19,17 @@ use crate::identity::{
 pub struct WorkerRemovalRequest {
     pub url: String,
     /// Revision guards by registry worker id; a worker missing from the map is left alone, an id
-    /// mapped to `None` is removed at any revision, and a `None` map removes every match. Alone and
-    /// mapped to `None`, an id that names the URL and has no worker is a group's: every rank goes.
+    /// mapped to `None` is removed at any revision, and a `None` map removes every match.
+    /// [`Self::group_pin`] pins a whole group.
     pub expected_revisions: Option<HashMap<String, Option<u64>>>,
+}
+
+impl WorkerRemovalRequest {
+    /// The pin that asks for a data-parallel group, whatever is pinned beside it: every worker at
+    /// the URL goes if `id` names the URL when the removal runs and has no worker of its own.
+    pub fn group_pin(id: &crate::registry::WorkerId) -> String {
+        format!("group:{}", id.as_str())
+    }
 }
 
 /// Selects the registered workers at the removal's URL or under it as their DP base URL, keeping
@@ -60,11 +68,10 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
                 }
             }
             // Read when the removal runs: a registration that failed has given its id back by then.
-            let group = (expected_revisions.len() == 1)
-                .then(|| registry.get_id_by_url_or_reservation(&request.url))
-                .flatten()
-                .filter(|id| registry.get(id).is_none());
-            if group.is_some_and(|id| expected_revisions.get(id.as_str()) == Some(&None)) {
+            let named = registry.get_id_by_url_or_reservation(&request.url);
+            let group = named.filter(|id| registry.get(id).is_none());
+            let pin = group.map(|id| WorkerRemovalRequest::group_pin(&id));
+            if pin.is_some_and(|pin| expected_revisions.contains_key(&pin)) {
                 let ranks = workers_to_remove.iter();
                 let ids = ranks.filter_map(|rank| registry.get_id_by_url(rank.url()));
                 expected_revisions.extend(ids.map(|id| (id.as_str().to_owned(), None)));
@@ -226,28 +233,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_groups_id_takes_its_ranks_as_they_stand_and_no_other_id_does() {
+    async fn a_groups_pin_takes_its_ranks_as_they_stand_and_its_id_alone_takes_none() {
         let url = "http://group:8000";
         for (case, left) in [
-            ("the group's id", 0),
-            ("the group's id, a rank rebuilt since the selection", 0),
-            ("the group's id at a revision", 2),
-            ("the group's id beside a rank's", 1),
-            ("an id that was given back", 2),
+            ("the group's pin", 0),
+            ("the group's pin, a rank rebuilt since the selection", 0),
+            ("the group's pin beside a rank's and another id's", 0),
+            ("the id alone", 2),
+            ("the id beside a rank's", 1),
+            ("the group's pin of an id that was given back", 2),
         ] {
             let registry = Arc::new(WorkerRegistry::new());
             let id = registry.reserve_id_for_url(url);
             let ids: Vec<_> = (0..2)
                 .map(|at| registry.register(rank(at)).unwrap())
                 .collect();
-            if case == "an id that was given back" {
+            if case.ends_with("was given back") {
                 registry.release_reservation_if_id(url, &id);
                 registry.reserve_id_for_url(url);
             }
-            let revision = (case == "the group's id at a revision").then_some(0);
-            let mut pins = HashMap::from([(id.as_str().to_owned(), revision)]);
-            if case == "the group's id beside a rank's" {
+            let mut pins = HashMap::from([(id.as_str().to_owned(), None)]);
+            if case.starts_with("the group's pin") {
+                pins.insert(WorkerRemovalRequest::group_pin(&id), None);
+            }
+            if case.contains("beside a rank's") {
                 pins.insert(ids[0].as_str().to_owned(), None);
+                pins.insert("another id".to_owned(), None);
             }
             remove_pinned(&registry, pins, || {
                 if case.ends_with("since the selection") {
@@ -265,7 +276,8 @@ mod tests {
         let worker = BasicWorkerBuilder::new("http://group:8000").build();
         let id = registry.register(Arc::new(worker)).unwrap();
         registry.register(rank(0)).unwrap();
-        let pins = HashMap::from([(id.as_str().to_owned(), None)]);
+        let pins = [id.as_str().to_owned(), WorkerRemovalRequest::group_pin(&id)];
+        let pins = pins.into_iter().map(|pin| (pin, None)).collect();
         remove_pinned(&registry, pins, || ()).await;
         assert_eq!(registry.len(), 1);
         assert!(registry.get(&id).is_none());
