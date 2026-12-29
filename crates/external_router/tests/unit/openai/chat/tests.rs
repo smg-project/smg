@@ -1,6 +1,5 @@
 use async_trait::async_trait;
-use axum::{body::to_bytes, http::header::AUTHORIZATION};
-use openai_protocol::worker::ProviderType;
+use axum::body::to_bytes;
 
 use super::*;
 use crate::{
@@ -8,8 +7,8 @@ use crate::{
     retry::REQUEST_TIMEOUT_CODE,
     tenant::TenantKey,
     test_support::{
-        answering, counting_alloc, http_client, keeping_credentials, text_of, upstream,
-        RefusedAddress, StubWorker,
+        answering, counting_alloc, http_client, keeping_credentials, text_of, two_credentials,
+        upstream, RefusedAddress, StubWorker, CREDENTIAL_CASES,
     },
     worker::{ExternalWorker, WorkerStats},
 };
@@ -274,28 +273,25 @@ async fn a_failed_chat_send_answers_without_the_workers_address() {
 }
 
 #[tokio::test]
-async fn a_chat_request_carries_the_credential_as_the_declared_provider_reads_it() {
-    let (addr, seen) = keeping_credentials("{}").await;
-    // The address alone reads as another provider's.
-    let worker = StubWorker::declaring(&format!("http://{addr}/anthropic"), ProviderType::OpenAI);
-    let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(worker));
+async fn a_chat_request_carries_the_credential_as_the_models_provider_reads_it() {
     let provider_registry = ProviderRegistry::new();
-    let deps = ChatRouterContext {
-        workers: &workers,
-        provider_registry: &provider_registry,
-        retry_config: &RetryConfig::default(),
-    };
     let tenant = TenantRequestMeta::new(TenantKey::new("t"));
-    let headers =
-        HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static("Bearer caller-key"))]);
+    for (provider, path, expected) in CREDENTIAL_CASES {
+        let (addr, seen) = keeping_credentials("{}").await;
+        let worker = StubWorker::declaring(&format!("http://{addr}{path}"), provider);
+        let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(worker));
+        let deps = ChatRouterContext {
+            workers: &workers,
+            provider_registry: &provider_registry,
+            retry_config: &RetryConfig::default(),
+        };
+        let headers = two_credentials();
 
-    let response = route_chat(&deps, Some(&headers), &tenant, chat_request(1), "m").await;
+        let response = route_chat(&deps, Some(&headers), &tenant, chat_request(1), "m").await;
 
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        *seen.lock().expect("the credentials"),
-        ["authorization: Bearer caller-key"]
-    );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*seen.lock().expect("the credentials"), [expected]);
+    }
 }
 
 const HOSTED_BUDGET_REFUSAL: &str = r#"{"error":{"code":"1210","message":"The max_tokens parameter is illegal.：限制数值范围[1,131072]"}}"#;

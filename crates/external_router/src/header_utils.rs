@@ -9,6 +9,8 @@ use http::header::HeaderName;
 use openai_protocol::{messages::MessagesBetas, worker::ProviderType};
 
 use crate::error::HEADER_X_SMG_ERROR_CODE;
+#[cfg(feature = "openai")]
+use crate::worker::ExternalWorker;
 
 static HEADER_TARGET_WORKER: HeaderName = HeaderName::from_static("x-smg-target-worker");
 static HEADER_ROUTING_KEY: HeaderName = HeaderName::from_static("x-smg-routing-key");
@@ -291,6 +293,13 @@ impl ApiProvider {
         }
 
         req
+    }
+
+    /// Both a request's credential and its header follow this: the provider of the model's card,
+    /// else the worker's, else the one `url` names.
+    #[cfg(feature = "openai")]
+    pub(crate) fn for_model(worker: &dyn ExternalWorker, model: &str, url: &str) -> Self {
+        Self::resolve(worker.effective_provider_for_model(model).as_ref(), url)
     }
 }
 

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode};
-use openai_protocol::{responses::ResponsesRequest, worker::ProviderType};
+use axum::http::StatusCode;
+use openai_protocol::responses::ResponsesRequest;
 use serde_json::json;
 use smg_data_connector::{
     MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage, ResponseId,
@@ -19,8 +19,8 @@ use crate::{
     },
     tenant::{RouteRequestMeta, TenantKey},
     test_support::{
-        answering, keeping_credentials, text_of, RefusedAddress, StubWorker,
-        CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
+        answering, keeping_credentials, text_of, two_credentials, RefusedAddress, StubWorker,
+        CREDENTIALED_WORKER_URL, CREDENTIAL_CASES, MASKED_WORKER_URL,
     },
 };
 
@@ -140,9 +140,7 @@ async fn an_answer_under_an_id_of_another_tenant_leaves_its_record() {
 }
 
 #[tokio::test]
-async fn each_responses_path_sends_the_credential_as_the_declared_provider_reads_it() {
-    let headers =
-        HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static("Bearer caller-key"))]);
+async fn each_responses_path_sends_the_credential_as_the_models_provider_reads_it() {
     let hosted_search = Some((BuiltinToolType::WebSearchPreview, "search"));
     let components = Arc::new(ResponsesComponents {
         mcp_orchestrator: Arc::new(internal_orchestrator(hosted_search).await),
@@ -153,23 +151,27 @@ async fn each_responses_path_sends_the_credential_as_the_declared_provider_reads
     });
 
     let mut wrong = Vec::new();
-    for tools in [json!([]), json!([{"type": "web_search_preview"}])] {
-        for stream in [false, true] {
+    for (tools, stream) in [
+        (json!([]), false),
+        (json!([]), true),
+        (json!([{"type": "web_search_preview"}]), false),
+        (json!([{"type": "web_search_preview"}]), true),
+    ] {
+        for (provider, path, expected) in CREDENTIAL_CASES {
             let (addr, seen) = keeping_credentials("{}").await;
-            // The address alone reads as another provider's.
-            let worker_url = format!("http://{addr}/anthropic");
+            let worker_url = format!("http://{addr}{path}");
             let request: ResponsesRequest = serde_json::from_value(
                 json!({"model": "m", "input": "hi", "stream": stream, "store": false, "tools": tools}),
             )
             .expect("a request");
             let mut ctx = RequestContext::for_responses(
                 Arc::new(request),
-                Some(headers.clone()),
+                Some(two_credentials()),
                 Some("m".to_string()),
                 ComponentRefs::Responses(Arc::clone(&components)),
             );
             ctx.state.worker = Some(WorkerSelection {
-                worker: StubWorker::declaring(&worker_url, ProviderType::OpenAI),
+                worker: StubWorker::declaring(&worker_url, provider),
                 provider: Arc::new(OpenAIProvider),
             });
             ctx.state.payload = Some(PayloadState {
@@ -185,8 +187,10 @@ async fn each_responses_path_sends_the_credential_as_the_declared_provider_reads
             text_of(response).await;
 
             let sent = seen.lock().expect("the credentials").clone();
-            if sent != ["authorization: Bearer caller-key"] {
-                wrong.push(format!("stream {stream}, tools {tools}: {sent:?}"));
+            if sent != [expected] {
+                wrong.push(format!(
+                    "stream {stream}, tools {tools}: {sent:?}, not {expected}"
+                ));
             }
         }
     }

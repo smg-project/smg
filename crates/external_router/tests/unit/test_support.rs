@@ -140,6 +140,34 @@ pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) 
     addr
 }
 
+/// The provider of the requested model's card, the path of the worker's address, and the one
+/// credential of [`two_credentials`] that goes upstream.
+#[cfg(feature = "openai")]
+pub(crate) const CREDENTIAL_CASES: [(ProviderType, &str, &str); 3] = [
+    // The address alone reads as another provider's.
+    (
+        ProviderType::OpenAI,
+        "/anthropic",
+        "authorization: Bearer caller-key",
+    ),
+    (ProviderType::OpenAI, "", "authorization: Bearer caller-key"),
+    (ProviderType::Gemini, "", "x-goog-api-key: native-key"),
+];
+
+#[cfg(feature = "openai")]
+pub(crate) fn two_credentials() -> HeaderMap {
+    HeaderMap::from_iter([
+        (
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer caller-key"),
+        ),
+        (
+            http::HeaderName::from_static("x-goog-api-key"),
+            http::HeaderValue::from_static("native-key"),
+        ),
+    ])
+}
+
 /// An upstream that answers `answer` to every request and keeps the credential headers of each.
 #[cfg_attr(
     not(feature = "openai"),
@@ -200,6 +228,7 @@ impl StubWorker {
         not(feature = "openai"),
         expect(dead_code, reason = "read by the OpenAI paths' tests alone")
     )]
+    /// A worker of Anthropic's whose card for its own model names `provider`.
     pub(crate) fn declaring(url: &str, provider: ProviderType) -> Arc<dyn ExternalWorker> {
         Arc::new(Self {
             url: url.to_string(),
@@ -255,12 +284,13 @@ impl ExternalWorker for StubWorker {
         self.healthy
     }
 
-    fn default_provider(&self) -> Option<&ProviderType> {
-        self.declared.as_ref()
-    }
-
-    fn provider_for_model(&self, _model_id: &str) -> Option<&ProviderType> {
-        None
+    fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        let declared = self.declared.as_ref()?;
+        Some(if model_id == self.model_id() {
+            declared
+        } else {
+            &ProviderType::Anthropic
+        })
     }
 
     fn record_outcome(&self, _status_code: u16) {}
