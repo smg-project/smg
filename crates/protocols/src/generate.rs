@@ -11,7 +11,7 @@ use validator::{Validate, ValidateArgs, ValidationError, ValidationErrors};
 use super::{
     common::{
         default_true, deserialize_null_as_false, invalid, invalid_at, is_false, join_ids, on_field,
-        validate_batch_len, CachePartition, GenerationRequest, InputIds, SecondSend,
+        validate_batch_len, CachePartition, GenerationRequest, InputIds,
     },
     sampling_params::SamplingParams,
 };
@@ -1469,9 +1469,10 @@ impl GenerateRequest {
 }
 
 impl GenerationRequest for GenerateRequest {
-    fn second_send(&self) -> SecondSend {
-        let handed_over = self.bootstrap_host.is_some() || self.bootstrap_room.is_some();
-        SecondSend::judged(handed_over, &self.other)
+    fn second_send(&self) -> crate::common::SecondSend {
+        let sampling = self.sampling_params.as_ref();
+        let inner = sampling.and_then(|own| own.custom_params.as_ref());
+        crate::second_send::judged(self, &[Some(&self.other), inner])
     }
 
     fn rid(&self) -> Option<&str> {

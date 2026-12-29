@@ -4,7 +4,7 @@ use serde::{de, ser::SerializeStruct, Deserialize, Deserializer, Serialize, Seri
 use serde_json::Value;
 use validator::{Validate, ValidateArgs, ValidationError, ValidationErrors};
 
-use super::common::{default_true, GenerationRequest, SecondSend, StringOrArray, UsageInfo};
+use super::common::{default_true, GenerationRequest, StringOrArray, UsageInfo};
 
 fn default_rerank_object() -> String {
     "rerank".to_string()
@@ -636,8 +636,8 @@ pub(crate) mod fast_json {
 }
 
 impl GenerationRequest for RerankRequest {
-    fn second_send(&self) -> SecondSend {
-        SecondSend::Harmless
+    fn second_send(&self) -> crate::common::SecondSend {
+        crate::second_send::judged(self, &[])
     }
 
     fn rid(&self) -> Option<&str> {

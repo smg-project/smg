@@ -1130,7 +1130,7 @@ These calls belong to a host's own code, not to a spec.
   That document holds only the bindings with a `shadow`, so it can pick no live worker.
   Validate it as the call returns it: read back from text, it no longer says that it is for copies.
 
-- The document holds only the profiles and sessions rules that its bindings name.
+- The document holds only the profiles and sessions rules that its bindings name, and the plugins of those profiles.
   Where a new spec gives an equal one (`PolicySpec::digest`), the second engine needs no change.
 
 - At a request's first send it asks the live engine: `InProcess::copied_under`, with the `PlaceRequest` that placed the request.

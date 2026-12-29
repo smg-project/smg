@@ -11,7 +11,7 @@ use serde_json::Value;
 use validator::{Validate, ValidationErrors};
 
 use super::{
-    common::{routing_text_of_input, GenerationRequest, SecondSend, UsageInfo},
+    common::{routing_text_of_input, GenerationRequest, UsageInfo},
     embedding::{impl_input_request_deserialize, input_validation_errors, validate_input},
     validated::Normalizable,
 };
@@ -82,8 +82,8 @@ fn validate_classify_request_slow(req: &ClassifyRequest) -> Result<(), Validatio
 impl Normalizable for ClassifyRequest {}
 
 impl GenerationRequest for ClassifyRequest {
-    fn second_send(&self) -> SecondSend {
-        SecondSend::judged(false, &self.other)
+    fn second_send(&self) -> crate::common::SecondSend {
+        crate::second_send::judged(self, &[Some(&self.other)])
     }
 
     fn rid(&self) -> Option<&str> {

@@ -313,39 +313,17 @@ impl CachePartition<'_> {
     }
 }
 
-/// What it would do to send a request to a second server too, as a host does to try that server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What it would do to send a request to a second server too, the worst last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum SecondSend {
     /// The second server does the model's work again, and nothing else.
     Harmless,
-    /// The second server would get a credential of the client, call a service that the request
-    /// calls already, or take over the cache that another server holds for the request.
-    ReachesOut,
-    /// Nobody has judged this kind of request.
+    /// Nobody has judged this kind of request, or something in it.
     Unjudged,
-}
-
-/// The fields that a request keeps in its `other` map and by which it reaches out.
-const REACHING_OUT: [&str; 6] = [
-    "bootstrap_host",
-    "bootstrap_room",
-    "ec_transfer_params",
-    "kv_transfer_params",
-    "mcp_servers",
-    "web_search_options",
-];
-
-impl SecondSend {
-    /// The answer for a request whose typed fields reach out where `typed` is true.
-    pub(crate) fn judged(typed: bool, other: &Map<String, Value>) -> Self {
-        let written = |name: &&str| other.get(*name).is_some_and(|value| !value.is_null());
-        if typed || REACHING_OUT.iter().any(written) {
-            Self::ReachesOut
-        } else {
-            Self::Harmless
-        }
-    }
+    /// The second server would get a credential of the client, call a service or fetch a file that
+    /// the request names, or take over the cache that another server holds for it.
+    ReachesOut,
 }
 
 /// Trait for unified access to generation request properties

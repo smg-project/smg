@@ -13,10 +13,7 @@ use serde_json::{Number, Value};
 use validator::Validate;
 
 use super::{
-    common::{
-        invalid, routing_text_of_input, validate_batch_len, GenerationRequest, SecondSend,
-        UsageInfo,
-    },
+    common::{invalid, routing_text_of_input, validate_batch_len, GenerationRequest, UsageInfo},
     validated::Normalizable,
 };
 
@@ -1184,8 +1181,8 @@ fn validate_input_shapes(
 }
 
 impl GenerationRequest for EmbeddingRequest {
-    fn second_send(&self) -> SecondSend {
-        SecondSend::judged(false, &self.other)
+    fn second_send(&self) -> crate::common::SecondSend {
+        crate::second_send::judged(self, &[Some(&self.other)])
     }
 
     fn rid(&self) -> Option<&str> {

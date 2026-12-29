@@ -106,7 +106,7 @@ impl PolicySpec {
         };
         let bindings: Vec<_> = self.bindings.iter().filter_map(copied).collect();
         // What no copy is placed by is left out, so an edit of it leaves this document as it is.
-        let mut read = self.clone();
+        let mut read = (!bindings.is_empty()).then(|| self.clone())?;
         read.profiles.retain(|name, _| {
             let names = bindings.iter().flat_map(|binding| &binding.profile);
             names.flat_map(ProfileNames::names).any(|own| own == name)
@@ -116,7 +116,14 @@ impl PolicySpec {
                 .iter()
                 .any(|own| own.sessions.as_ref() == Some(name))
         });
-        (!bindings.is_empty()).then(|| Self {
+        read.plugins.retain(|name, _| {
+            read.profiles.values().any(|profile| {
+                profile.filter.iter().any(|stage| stage.name() == name)
+                    || profile.score.iter().any(|stage| stage.name() == name)
+                    || profile.pick.name() == name
+            })
+        });
+        Some(Self {
             for_copies: true,
             bindings,
             admissions: Default::default(),

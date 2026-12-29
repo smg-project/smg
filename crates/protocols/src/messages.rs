@@ -23,7 +23,7 @@ use validator::Validate;
 pub use crate::messages_validation::validate_with_betas;
 use crate::{
     chat::deserialize_reasoning_effort,
-    common::{self, invalid, CachePartition, GenerationRequest, SecondSend},
+    common::{self, invalid, CachePartition, GenerationRequest},
     model_card::ModelCard,
     profile::ProviderProfile,
     routing_marker::{
@@ -1498,18 +1498,9 @@ impl CreateMessageRequest {
 }
 
 impl GenerationRequest for CreateMessageRequest {
-    fn second_send(&self) -> SecondSend {
-        // The server runs a tool of any other kind itself, or may.
-        let by_client = |tool: &Tool| match tool {
-            Tool::Custom(tool) => tool
-                .tool_type
-                .as_deref()
-                .is_none_or(|kind| kind == "custom"),
-            _ => false,
-        };
-        let by_server = !self.tools.iter().flatten().all(by_client);
-        let reaches_out = self.mcp_server_configs().is_some() || self.container.is_some();
-        SecondSend::judged(by_server || reaches_out, &self.other)
+    fn second_send(&self) -> common::SecondSend {
+        let inner = self.output_config.as_ref().map(|own| &own.other);
+        crate::second_send::judged(self, &[Some(&self.other), inner])
     }
 
     fn cache_partition(&self) -> CachePartition<'_> {

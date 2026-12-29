@@ -15,8 +15,8 @@ use super::{
         json_type_name, on_field, push_custom_error, push_range_error, schema_validation_error,
         validate_json_schema_shape, validate_logit_bias, validate_stop, CachePartition,
         ChatLogProbs, ContentPart, Function, FunctionCall, FunctionCallResponse, FunctionChoice,
-        GenerationRequest, ResponseFormat, SecondSend, StreamOptions, StringOrArray, Tool,
-        ToolCall, ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
+        GenerationRequest, ResponseFormat, StreamOptions, StringOrArray, Tool, ToolCall,
+        ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
     },
     sampling_params::{validate_top_k_value, validate_top_p_value},
 };
@@ -4179,9 +4179,9 @@ impl<'v_a> ValidateArgs<'v_a> for ChatCompletionRequest {
 }
 
 impl GenerationRequest for ChatCompletionRequest {
-    fn second_send(&self) -> SecondSend {
-        let mut tools = self.tools.iter().flat_map(|tools| tools.iter());
-        SecondSend::judged(tools.any(|tool| tool.tool_type != "function"), &self.other)
+    fn second_send(&self) -> crate::common::SecondSend {
+        let inner = self.stream_options.as_ref().map(|own| &own.other);
+        crate::second_send::judged(self, &[Some(&self.other), inner])
     }
 
     fn rid(&self) -> Option<&str> {
