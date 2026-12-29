@@ -190,6 +190,15 @@ class PerItemEmbeddingCache:
             evicted, self._pending_evictions = self._pending_evictions, []
             return evicted, resident
 
+    def inflight_keys(self, keys):
+        """Return deduplicated keys from ``keys`` with an active off-loop D2H copy."""
+        if not keys:
+            return []
+        with self._lock:
+            if self._closed or not self._inflight:
+                return []
+            return list(dict.fromkeys(key for key in keys if key in self._inflight))
+
     async def wait_inflight(self, keys, timeout=None):
         """Await completion of any in-flight D2H copies for ``keys`` up to ``timeout`` seconds."""
         if not keys or (timeout is not None and timeout <= 0):

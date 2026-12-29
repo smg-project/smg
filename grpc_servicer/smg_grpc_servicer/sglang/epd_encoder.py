@@ -1520,6 +1520,7 @@ _TP_CACHE_FALLBACK = 0
 _TP_CACHE_MANAGED = 1
 _TP_CACHE_ERROR = 2
 _TP_CPU_SYNC_UNSET = object()
+_INFLIGHT_D2H_WAIT_SECONDS = 0.05
 
 
 def _is_dist_initialized(torch_mod):
@@ -1718,10 +1719,25 @@ def _resolve_prestage_target(encoder, ctx, preproc, item_count, keep_on_gpu):
     )
 
 
-def _prepare_rank0_cache_plan(
+def _dedup_miss_indices(keys, token_counts, miss_indices):
+    """Map each unique miss representative index to all batch indices sharing its identity."""
+    groups = {}
+    first_by_identity = {}
+    for idx in miss_indices:
+        identity = (keys[idx], token_counts[idx])
+        rep = first_by_identity.get(identity)
+        if rep is None:
+            first_by_identity[identity] = idx
+            groups[idx] = [idx]
+        else:
+            groups[rep].append(idx)
+    return groups
+
+
+async def _prepare_rank0_cache_plan(
     encoder, ctx, preproc, token_counts, smg_keys, pinned_embs, has_cache_hit, protected_keys
 ):
-    """Resolve rank-0 cache hits and misses, returning ``(mode, cache, keys, items, misses)``."""
+    """Resolve rank-0 cache hits and deduplicated misses, awaiting in-flight D2H before ViT."""
     rank0_cache_error = getattr(preproc, "_smg_rank0_cache_error", None)
     if rank0_cache_error is not None:
         raise ValueError(rank0_cache_error)
@@ -1750,37 +1766,66 @@ def _prepare_rank0_cache_plan(
                 raise ValueError("partial-pixel cache-hit batch is missing valid per-item keys")
             return _TP_CACHE_FALLBACK, cache, None, None, None
 
-        reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
-        can_pin = (
-            reserve_cpu is not None
-            and cache is not None
-            and callable(getattr(cache, "unpin_keys", None))
-        )
-
-        def _lookup_cached(key):
-            val = cache.get(key, pin=True) if can_pin else cache.get(key)
-            if val is not None and can_pin:
-                try:
-                    protected_keys.append(key)
-                except BaseException:
-                    cache.unpin_keys((key,))
-                    raise
-            return val
-
         if pinned_embs is not None:
             if len(pinned_embs) != len(keys):
                 raise ValueError("partial-pixel cache-hit batch pinned embeddings length mismatch")
             cached_items = list(pinned_embs)
-            if cache is not None:
-                for idx, existing in enumerate(cached_items):
-                    if existing is None:
-                        cached_items[idx] = _lookup_cached(keys[idx])
         elif has_cache_hit:
             raise ValueError("partial-pixel cache-hit batch is missing pinned embeddings")
         elif cache is not None:
-            cached_items = [_lookup_cached(key) for key in keys]
+            cached_items = [None] * len(keys)
         else:
             return _TP_CACHE_FALLBACK, cache, None, None, None
+
+        resolved_hits = {
+            (keys[idx], token_counts[idx]): existing
+            for idx, existing in enumerate(cached_items)
+            if existing is not None
+        }
+        if resolved_hits:
+            for idx, existing in enumerate(cached_items):
+                if existing is None:
+                    reused = resolved_hits.get((keys[idx], token_counts[idx]))
+                    if reused is not None:
+                        cached_items[idx] = reused
+
+        if cache is not None:
+            # Wait for active off-loop D2H copies before probing so requests arriving during
+            # the D2H window reuse the published host tensor and skip ViT forward.
+            unresolved_keys = [
+                keys[idx] for idx, existing in enumerate(cached_items) if existing is None
+            ]
+            inflight_fn = getattr(cache, "inflight_keys", None)
+            wait_fn = getattr(cache, "wait_inflight", None)
+            if unresolved_keys and callable(inflight_fn) and callable(wait_fn):
+                inflight = inflight_fn(unresolved_keys)
+                if inflight:
+                    await wait_fn(inflight, timeout=_INFLIGHT_D2H_WAIT_SECONDS)
+
+            reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
+            can_pin = reserve_cpu is not None and callable(getattr(cache, "unpin_keys", None))
+            missed_identities = set()
+            for idx, existing in enumerate(cached_items):
+                if existing is not None:
+                    continue
+                identity = (keys[idx], token_counts[idx])
+                if identity in resolved_hits:
+                    cached_items[idx] = resolved_hits[identity]
+                    continue
+                if identity in missed_identities:
+                    continue
+                val = cache.get(keys[idx], pin=True) if can_pin else cache.get(keys[idx])
+                if val is not None:
+                    if can_pin:
+                        try:
+                            protected_keys.append(keys[idx])
+                        except BaseException:
+                            cache.unpin_keys((keys[idx],))
+                            raise
+                    resolved_hits[identity] = val
+                    cached_items[idx] = val
+                else:
+                    missed_identities.add(identity)
 
         miss_indices = [i for i, cached in enumerate(cached_items) if cached is None]
         pixel_item_indices = getattr(preproc, "_smg_pixel_item_indices", None)
@@ -1789,7 +1834,8 @@ def _prepare_rank0_cache_plan(
             or (pixel_item_indices is None and bool(getattr(preproc, "_smg_has_cache_hit", False)))
         ):
             raise ValueError("partial-pixel cache-hit batch is missing pixel slices for misses")
-        return _TP_CACHE_MANAGED, cache, keys, cached_items, miss_indices
+        miss_groups = _dedup_miss_indices(keys, token_counts, miss_indices)
+        return _TP_CACHE_MANAGED, cache, keys, cached_items, miss_groups
     except BaseException:
         if protected_keys and cache is not None:
             cache.unpin_keys(protected_keys)
@@ -1833,7 +1879,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
     try:
         if rank == 0:
             try:
-                mode, cache, keys, cached_items, miss_indices = _prepare_rank0_cache_plan(
+                mode, cache, keys, cached_items, miss_groups = await _prepare_rank0_cache_plan(
                     encoder,
                     ctx,
                     preproc,
@@ -1849,25 +1895,29 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
                     torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
                 raise
         else:
-            mode, miss_indices = _TP_CACHE_FALLBACK, ()
+            mode, miss_groups = _TP_CACHE_FALLBACK, None
 
         if tp_size > 1:
             if rank == 0:
                 decision[0] = mode
                 if mode == _TP_CACHE_MANAGED:
-                    for idx in miss_indices:
+                    for idx in miss_groups:
                         decision[idx + 1] = 1
             torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
             mode = int(decision[0].item())
             if mode == _TP_CACHE_MANAGED:
-                miss_indices = [i for i in range(n_items) if int(decision[i + 1].item()) != 0]
+                forward_indices = [i for i in range(n_items) if int(decision[i + 1].item()) != 0]
+            else:
+                forward_indices = ()
+        else:
+            forward_indices = list(miss_groups) if miss_groups else ()
 
         if mode == _TP_CACHE_ERROR:
             raise ValueError("rank 0 item cache preparation failed")
         if mode == _TP_CACHE_FALLBACK:
             return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
 
-        if not miss_indices:
+        if not forward_indices:
             if rank != 0:
                 return None
             hit_count = len(keys)
@@ -1897,7 +1947,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
         pixel_item_indices = getattr(preproc, "_smg_pixel_item_indices", None)
         if pixel_item_indices is not None:
             index_pos = {orig_idx: pos for pos, orig_idx in enumerate(pixel_item_indices)}
-            remapped_miss_indices = [index_pos[i] for i in miss_indices]
+            remapped_forward_indices = [index_pos[i] for i in forward_indices]
             compact_grid = preproc.grid_thw[pixel_item_indices]
             compact_mm_inputs = dict(preproc.mm_inputs)
             compact_mm_inputs["image_grid_thw"] = compact_grid
@@ -1920,23 +1970,23 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
                 grid_thw=compact_grid,
                 token_counts=[token_counts[i] for i in pixel_item_indices],
             )
-            build_indices = remapped_miss_indices
+            build_indices = remapped_forward_indices
         else:
             build_preproc = preproc
-            build_indices = miss_indices
+            build_indices = forward_indices
 
         mm_items = encoder._build_model_mm_items(
             ctx.mm_feature, build_preproc, build_indices, ctx.modality
         )
-        miss_token_counts = [token_counts[i] for i in miss_indices]
+        forward_token_counts = [token_counts[i] for i in forward_indices]
         forward_start = time.perf_counter()
         with torch.inference_mode():
             miss_embedding = _normalize_feature_output(
-                ctx.get_feature_fn(mm_items), expected_token_counts=miss_token_counts
+                ctx.get_feature_fn(mm_items), expected_token_counts=forward_token_counts
             )
             if rank == 0 and not keep_on_gpu:
                 miss_embedding = miss_embedding.cpu()
-        if miss_embedding.shape[0] != sum(miss_token_counts):
+        if miss_embedding.shape[0] != sum(forward_token_counts):
             if has_cache_hit:
                 raise ValueError(
                     "partial-pixel cache-hit batch miss embedding token count mismatch"
@@ -1947,7 +1997,8 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
         if rank != 0:
             return None
 
-        hit_count = len(keys) - len(miss_indices)
+        miss_count = sum(len(indices) for indices in miss_groups.values())
+        hit_count = len(keys) - miss_count
         hit_tokens = sum(
             token_counts[i] for i, cached in enumerate(cached_items) if cached is not None
         )
@@ -1987,9 +2038,12 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
             elif protected_keys:
                 cache.unpin_keys(protected_keys)
                 protected_keys.clear()
-        miss_pairs = list(zip(torch.split(miss_embedding, miss_token_counts, dim=0), miss_indices))
-        for slice_tensor, item_idx in miss_pairs:
-            cached_items[item_idx] = slice_tensor
+        miss_pairs = list(
+            zip(torch.split(miss_embedding, forward_token_counts, dim=0), forward_indices)
+        )
+        for slice_tensor, rep_idx in miss_pairs:
+            for item_idx in miss_groups[rep_idx]:
+                cached_items[item_idx] = slice_tensor
         evictions = _schedule_miss_cache_inserts(
             encoder, cache_for_insert, keys, miss_pairs, target_device, reserve_cpu
         )
@@ -1998,7 +2052,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
             ctx, cache, hit_count, hit_tokens, total_tokens, evictions=evictions
         )
 
-        if not hit_count and not fused_prestage:
+        if not hit_count and not fused_prestage and len(forward_indices) == miss_count:
             return miss_embedding if miss_embedding.is_contiguous() else miss_embedding.contiguous()
         return await _assemble_embedding_slices(
             cached_items,
