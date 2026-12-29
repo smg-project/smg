@@ -22,7 +22,7 @@ bindings:
   - match: { model: mock-model }
     profile: default
     admission: batch
-    shadow: bare
+    compare: bare
     override: allowed
   - match: { model: "*" }
     profile: default

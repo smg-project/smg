@@ -706,7 +706,7 @@ fn with_second(
             document.bindings[0].canary = Some(serde_json::from_str(&text).expect("a canary"));
         }
         None => {
-            document.bindings[0].shadow = Some(ShadowSpec::Profile("next".into()));
+            document.bindings[0].compare = Some(ShadowSpec::Profile("next".into()));
         }
     }
     document
@@ -1225,7 +1225,7 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         .insert("power_of_two".into(), p2_profile.clone());
     sessions_doc.profiles.insert("next".into(), p2_profile);
     sessions_doc.bindings[0].profile = Some(ProfileNames::One("power_of_two".into()));
-    sessions_doc.bindings[0].shadow = Some(ShadowSpec::Profile("next".into()));
+    sessions_doc.bindings[0].compare = Some(ShadowSpec::Profile("next".into()));
     check_shadow(
         "shadow-sessions-keyed",
         sessions_doc,

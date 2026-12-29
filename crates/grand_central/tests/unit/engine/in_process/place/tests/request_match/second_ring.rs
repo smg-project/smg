@@ -124,7 +124,7 @@ fn a_canary_a_shadow_and_a_named_profile_of_the_models_rule_read_its_places() {
     let left = asking(MODEL, &ids, &none, &ring, &members);
     assert_eq!(went(&list, engine.place(&left)), (0, "ring"));
     assert_eq!(engine.faults(), 0, "no fault under a canary");
-    let shadow = r#""profile":"ring","shadow":"zone""#;
+    let shadow = r#""profile":"ring","compare":"zone""#;
     let engine = hosted(engine_of(&two_rings(256, &by_size(shadow, "idle"))));
     let asked = asking(MODEL, &ids, &none, &ring, &members);
     assert_eq!(went(&list, engine.place(&asked)), (0, "ring"));
@@ -303,7 +303,7 @@ fn a_shadow_of_another_rule_is_lent_no_ring_beside_a_request_match() {
     let members = PublishedList::new(Arc::clone(&list));
     let ids: Vec<u32> = (0..1024).collect();
     let none: [(&str, &str); 0] = [];
-    let shadowed = r#""profile":"ring","shadow":"zone""#;
+    let shadowed = r#""profile":"ring","compare":"zone""#;
     let asked = |depth: u32| {
         let engine = hosted(engine_of(&two_rings(depth, &by_size(shadowed, "idle"))));
         let ring = owned_by(&list[0]);

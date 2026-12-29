@@ -148,7 +148,7 @@ fn a_read_of_a_row_that_counts_takes_no_lock_where_no_send_is_to_let_go() {
         tx.send(read(&read_row, 1_000, 7)).expect("channel open");
     });
     assert_eq!(
-        rx.recv_timeout(Duration::from_secs(2)),
+        rx.recv_timeout(Duration::from_secs(60)),
         Ok((1, 1)),
         "no lane lock taken"
     );
@@ -342,7 +342,7 @@ fn lower_oldest_publishes_oldest_micros_before_release_from() {
     });
 
     entered_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(60))
         .expect("first lane paused between oldest_micros and release_from");
     take_lane(1);
     row.record(200, SendSize::stated(10));

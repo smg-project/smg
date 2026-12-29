@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
@@ -17,8 +17,8 @@ use crate::{
     },
 };
 
-/// Queues a tokenizer load for each model of each new local gRPC or ZMQ worker, unless tokenizer
-/// autoload is off.
+/// Queues one tokenizer load for each model and chat template of a registration's local gRPC or
+/// ZMQ workers, unless tokenizer autoload is off.
 pub struct SubmitTokenizerJobStep;
 
 #[async_trait]
@@ -59,6 +59,7 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
 
         let default_tpl = app_context.router_config.chat_template.as_deref();
         let cfg_models = &context.data.config.models;
+        let mut submitted = HashSet::new();
         for worker in workers {
             let cards = worker.models();
             for model_id in worker_model_ids(worker) {
@@ -73,7 +74,11 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
                     })
                     .or(default_tpl)
                     .map(str::to_owned);
-                submit_tokenizer_job(app_context, job_queue, &model_id, labels, tpl, None).await;
+                // A failed load is not kept: a job for each rank would repeat all its retries.
+                if submitted.insert((model_id.clone(), tpl.clone())) {
+                    submit_tokenizer_job(app_context, job_queue, &model_id, labels, tpl, None)
+                        .await;
+                }
             }
         }
 

@@ -552,7 +552,7 @@ async fn an_encode_requests_item_is_placed_by_the_encode_profile_of_the_binding_
 
 fn shadowed_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let sides = |named: bool| {
-        let shadow = r#","shadow":{"prefill":"twin","decode":"twin"}"#;
+        let shadow = r#","compare":{"prefill":"twin","decode":"twin"}"#;
         let shadow = if named { shadow } else { "" };
         let profiles = r#"{"encode":"items","prefill":"first","decode":"later"}"#;
         format!(r#""plan":"epd","profile":{profiles}{shadow}"#)

@@ -255,6 +255,13 @@ impl InProcess {
         Engine::render_placed_without_controller(&self.placed_by_host.rows(), out);
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn render_preempt_tries(&self, out: &mut String) {
+        let document = self.in_force();
+        let engine = document.spec.engine();
+        engine.render_preempt_tries(self.tickets.tries.read(), out);
+    }
+
     pub(crate) fn render_hosts(&self, out: &mut String) {
         let document = self.in_force();
         let admitted = document.spec.engine().admitted();

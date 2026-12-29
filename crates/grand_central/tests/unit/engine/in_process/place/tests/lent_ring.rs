@@ -349,7 +349,7 @@ fn a_document_with_another_reader_hashes_a_request_a_lent_ring_places() {
         let twin = document.profiles.values().next().cloned();
         let twin = twin.expect("the preset's profile");
         document.profiles.insert("twin".into(), twin);
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     };
     let named = beside(ScoreStage::PrefixAffinity(PrefixAffinityParams::default()).into());
     // `warmup-slice` reads overlap without declaring hashes.

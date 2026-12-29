@@ -26,10 +26,6 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
-use tracing::{
-    subscriber::{DefaultGuard, NoSubscriber},
-    Dispatch,
-};
 
 use super::{super::Generations, election, ring_warm::on_outside_warm, sent, yaml, LEAST_LOAD};
 use crate::{
@@ -51,6 +47,7 @@ use crate::{
         memory::seam, GatewayId, Journal, MembershipChange, MemoryStore, Position, Reachability,
         Registrant, Signals, WorkerFacts, WorkerRow, WorkerStatus,
     },
+    tests::logs::{subscribe, ThreadSubscriber},
     worker_host::{KvFeed, KvHost, KvTables, Members, Objects, DISCOVERY},
 };
 
@@ -117,8 +114,7 @@ fn catalog() -> Arc<StageRegistry> {
 
 struct Lines {
     written: Logged,
-    _beside: Dispatch,
-    _kept: DefaultGuard,
+    _kept: ThreadSubscriber,
 }
 
 impl Lines {
@@ -131,8 +127,7 @@ impl Lines {
             .finish();
         Self {
             written,
-            _beside: Dispatch::new(NoSubscriber::default()),
-            _kept: tracing::subscriber::set_default(subscriber),
+            _kept: subscribe(subscriber),
         }
     }
 

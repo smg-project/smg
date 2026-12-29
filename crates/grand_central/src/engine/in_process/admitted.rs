@@ -214,6 +214,22 @@ impl<'d> Loaded<'_, 'd> {
         })
     }
 
+    /// Whether a verdict refuses any worker of the list's room. A list's first ask enters its
+    /// workers and judges them.
+    #[inline(never)]
+    pub(super) fn refuses_one(
+        self,
+        facts: &RequestFacts<'_>,
+        members: &PoolMembers,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> bool {
+        members.admits_ahead(&self.document.spec, facts.model, facts.phase)
+            && self
+                .worker_limits(facts, (&[members], None), loads, now)
+                .is_some_and(|(_, limits)| limits.refuses_one())
+    }
+
     fn worker_limits<'m>(
         self,
         facts: &RequestFacts<'_>,
@@ -427,7 +443,7 @@ pub(super) fn pair_keeping<'m>(
 
 /// The hold takes the ticket after this step reads it, so a request that hands its ticket back
 /// ahead of its turn may be charged twice; two requests handing one turned ticket back at once
-/// both pass uncharged.
+/// both pass uncharged, and behind a push the end of each gives back what the one charge left.
 #[cold]
 #[inline(never)]
 pub(super) fn charge(
@@ -636,23 +652,25 @@ fn charge_at(
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
             let (tickets, model) = (&own.tickets, facts.model);
-            let (under, filed_under) = tickets.own_under(id, asker.gateway, named, model, pools)?;
+            let (under, filed_under, first) =
+                tickets.own_under(id, asker.gateway, named, model, pools)?;
             // No refund under a later term: a copy may have replaced the counters that charged it.
-            Some((under, filed_under == asker.minted_under))
+            Some((under, filed_under == asker.minted_under, first))
         }),
         None => late.and_then(|made| {
-            let ticket = made.ticket()?;
-            let (under, _, charged_here) =
-                own.tickets.turned_charged(ticket.id, facts.model, pools)?;
+            let (ticket, named) = (made.ticket()?, admitted.limited_of(at)?.2);
+            let (under, _, charged_here, first) =
+                own.tickets
+                    .turned_charged(ticket.id, named, facts.model, pools)?;
             if !charged_here {
                 made.mark_uncharged();
             }
-            Some((under, charged_here))
+            Some((under, charged_here, first))
         }),
     };
-    if let Some((under, this_term)) = issued {
-        let again = |gives| again(gives && this_term);
-        return Ok(turned(under, Rooms::number(own.document), again));
+    if let Some(issued) = issued {
+        let word = |place| turned(own, issued, list, place, (tenant, body_tokens));
+        return Ok(place.map_or(Charged::NONE, word));
     }
     let request = requested(late);
     if already_paid(request, admitted, at) {
@@ -684,12 +702,23 @@ fn charge_at(
 }
 
 /// A ticket that states [`TRUED_UP`] is a put-back whose charge a good end trued up first; its turn
-/// takes no word, so the request is charged what the trued-up run used.
-fn turned(under: u64, in_force: u64, again: impl FnOnce(bool) -> Charged) -> Charged {
+/// takes no word, so the request is charged what the trued-up run used. Behind a push, `first` says
+/// which limits charged the ticket; a ticket without it is given nothing back.
+fn turned(
+    own: Loaded<'_, '_>,
+    (under, charged_here, first): (u64, bool, Charged),
+    list: &[Limit],
+    place: usize,
+    (tenant, tokens): (u64, u32),
+) -> Charged {
     if under == TRUED_UP {
         return Charged::NONE;
     }
-    again(under == in_force)
+    let same = under == Rooms::number(own.document);
+    if !same && charged_here && first.any() {
+        return Charged::turned(list, place, (under, first), (tenant, tokens));
+    }
+    Charged::again(list, place, tenant, tokens, same && charged_here)
 }
 
 pub(super) enum Looked<'d> {
@@ -748,13 +777,21 @@ pub(super) fn charge_looking<'d>(
         .zip(late.and_then(|made| Some((made, made.ticket()?))))
         .filter(|_| first());
     let turn = turn.and_then(|(place, (made, ticket))| {
-        let (under, cached, charged_here) =
-            own.tickets.turned_charged(ticket.id, facts.model, pools)?;
+        let named = admitted.limited_of(at)?.2;
+        let (under, cached, charged_here, first) =
+            own.tickets
+                .turned_charged(ticket.id, named, facts.model, pools)?;
         if !charged_here {
             made.mark_uncharged();
         }
-        let again = |gives| Charged::again(list, place, tenant, body_tokens, gives && charged_here);
-        Some(turned(under, Rooms::number(own.document), again).holding(cached))
+        let issued = (under, charged_here, first);
+        let word = turned(own, issued, list, place, (tenant, body_tokens));
+        // No estimate stands beside a kept first charge.
+        Some(if cached == 0 {
+            word
+        } else {
+            word.holding(cached)
+        })
     });
     if let Some(word) = turn {
         return Ok(Looked::Kept(word));
@@ -1037,6 +1074,7 @@ impl InProcess {
         if let Some(admitted) = document.spec.engine().admitted() {
             let (deferred, faults) = admitted.swept(&self.clock, now);
             self.note_upkeep(faults);
+            admitted.limits_swept(&self.clock, now);
             return deferred;
         }
         admission::DeferredDrops::default()

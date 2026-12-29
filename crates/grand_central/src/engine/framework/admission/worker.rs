@@ -168,10 +168,7 @@ impl Verdicts<'_> {
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
-        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
-        if word & UNREPORTED != 0 {
-            word &= !self.limits.report_rules;
-        }
+        let word = self.limits.verdict_word(member.load.over.load(SeqCst));
         Some(
             has_room(word, self.level)
                 .then_some((&**member, pool))
@@ -420,7 +417,21 @@ impl LoadLimits {
         gained
     }
 
+    /// The marks of `over` that a verdict reads: not readiness, and no report-only rule's on a
+    /// worker with no report.
+    #[inline(always)]
+    const fn verdict_word(&self, over: u64) -> u64 {
+        let reported = over & UNREPORTED == 0;
+        over & !NOT_READY & if reported { !0 } else { !self.report_rules }
+    }
+
     pub(super) fn moved_over(&self, was: u64, is: u64) {
+        let vetoes = UNCOUNTED | OVER_MASK;
+        let refused = |w: u64| w & RETIRED == 0 && self.verdict_word(w) & vetoes != 0;
+        let by = i32::from(refused(is)) - i32::from(refused(was));
+        if by != 0 {
+            self.refused.fetch_add(by, SeqCst);
+        }
         if !self.takes_ends {
             return;
         }

@@ -318,6 +318,15 @@ impl Node {
         self.tenant_last_access_time.matched_tenants()
     }
 
+    /// Raises `tenant`'s stamp to an `epoch` drawn before the call, or lowers a stamp ahead of the
+    /// local clock to a fresh draw. A newer local stamp stays.
+    #[inline(always)]
+    fn touch_drawn(&self, tenant: &TenantKey, epoch: u64) {
+        hook!(on_touch_drawn);
+        self.tenant_last_access_time
+            .restamp_drawn(tenant, epoch, get_epoch);
+    }
+
     /// Returns true when this call newly attached the tenant, the atomic winner under concurrency,
     /// so char accounting tied to it is exact.
     fn attach_tenant_if_absent(&self, tenant: &TenantKey, timestamp: u64) -> bool {
@@ -926,9 +935,7 @@ impl Tree {
         // Loop exited normally (remaining empty) - prev is the leaf node
         // Update its timestamp for LRU ordering
         hook!(on_leaf_touch);
-        let epoch = get_epoch();
-        prev.tenant_last_access_time
-            .store_existing(&tenant_id, epoch);
+        prev.touch_drawn(&tenant_id, get_epoch());
         self.record_if_live(&prev, naming);
     }
 
@@ -1182,8 +1189,7 @@ impl Tree {
                 Some(i) => &path[i],
                 None => &self.root,
             };
-            leaf.tenant_last_access_time
-                .store_existing(&tenant_id, epoch);
+            leaf.touch_drawn(&tenant_id, epoch);
             self.record_if_live(leaf, path_hash.map_or(Naming::None, Naming::Newest));
         } else {
             let resume = current.map(|i| {
@@ -1226,9 +1232,8 @@ impl Tree {
         // tenant so it never enters the tree.
         let epoch = get_epoch();
         if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
-            match_node
-                .tenant_last_access_time
-                .store_existing(&tenant, epoch);
+            // By a copy: the cold path takes an address, which would spill `tenant` on every match.
+            match_node.touch_drawn(&tenant.clone(), epoch);
         }
 
         PrefixMatchResult {

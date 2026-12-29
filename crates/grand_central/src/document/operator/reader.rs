@@ -187,6 +187,10 @@ fn renamed(path: &serde_path_to_error::Path) -> Option<String> {
         [Some(Some("admissions")), Some(Some(_)), Some(Some("scheduler")), Some(Some("mode")), None] => {
             Some("the key `mode` was removed: a written `scheduler` always enforces".to_owned())
         }
+        [Some(Some("bindings")), Some(None), Some(Some("shadow")), None, None] => Some(
+            "the key `shadow` is written `compare`, with the same value: the second profile's decisions are only counted, as before"
+                .to_owned(),
+        ),
         [Some(Some("sessions")), Some(Some(_)), Some(Some(key @ ("sticky_header" | "headers"))), None, None] => {
             Some(format!(
                 "the key `{key}` moved to `view.routing_key.sources`"

@@ -146,8 +146,13 @@ This holds there in this build:
   It knows so at a later decision of the request's first call.
   So it is at the first decision of a ticket's turn, under the spec that issued its ticket.
 
+- Behind a pushed spec, it knows so for each limit that charged the ticket and that the push carried over.
+
 - A retry is given no tokens back, and pays what it used beyond the size it states.
-  So do a ticket's turn behind a pushed spec and an ask that states `PlaceRequest::asked_again`.
+  So does an ask that states `PlaceRequest::asked_again`.
+
+- So does a ticket's turn behind a pushed spec where an ask of it was charged with a cached part.
+  So does the turn of a request that was put out and queued again.
 
 - A request that no limit of tokens charges is placed and leased as under a spec that states none.
   Its binding names no admission, or one whose limits count no token.
@@ -210,9 +215,9 @@ It decides a later decode off a file of leases, which keeps whether the canary t
 The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions).
 It has those of [a pair's canary](policy-spec.md#a-canary-profile) and of [an issued id](policy-spec.md#a-session-id-the-engine-issues) too.
 
-A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a shadow.
+A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a compare profile.
 Any other profile keys by its own blocks, and its depths are held to them.
-A shadow is held by its name alone, at its live profile's own depth too.
+A compare profile is held by its name alone, at its live profile's own depth too.
 
 ### What a host says a spec cannot hold
 
@@ -559,7 +564,7 @@ So does `least-cost` where its `unreported` says `over-least`, or its `margin` i
 So does `consistent-hash` where it sets `bounded_load`.
 
 A stock picker that draws two workers spares a first attempt with no demand and no budget that cost: the draw asks the rule of the workers it lands on.
-It does so in a spec whose every single place is such a draw, over sixteen workers or more, none of several ranks.
+It does so in a spec whose every single place is such a draw under no load limit, over sixteen workers or more, none of several ranks.
 
 A pair and an encode request that state a rule are held the same way, where the scorer orders a prefill's rows or a decode's (`orders_at`).
 That costs one call of the rule for each prefill and for each decode, ahead of the first decision.

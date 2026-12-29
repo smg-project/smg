@@ -834,7 +834,7 @@ It builds the protocol and the clients, and no part of the controller.
 - One spec the gateway runs already is applied once more: the one it started under, where a `share` of `auto` stood as one host alone.
   Its first push puts it in force under the controller's count of gateways.
 
-- A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's shadows, under profile names that begin with `audit/`.
+- A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's compare profiles, under profile names that begin with `audit/`.
   The gateway checks it as it checks every pushed spec.
 
 - One reader takes the pushes.

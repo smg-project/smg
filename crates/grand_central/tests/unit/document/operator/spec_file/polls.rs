@@ -118,6 +118,7 @@ fn a_file_that_is_gone_or_over_the_bound_is_a_rejected_state() {
     ));
     assert_eq!(file.poll(), Look::Same);
     assert_eq!((bed.rejected(), bed.generation()), (1, 1));
+    assert!(bed.generations.file_faulted(), "gone");
 
     let over = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits") + 5;
     fs::write(&bed.path, vec![b'#'; over]).expect("the file");
@@ -127,10 +128,12 @@ fn a_file_that_is_gone_or_over_the_bound_is_a_rejected_state() {
     );
     assert_eq!(file.poll(), Look::Same);
     assert_eq!((bed.rejected(), bed.generation()), (2, 1));
+    assert!(bed.generations.file_faulted(), "over the bound");
 
     replace(&bed.path, RANDOM.as_bytes());
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(2)));
     assert_eq!(bed.rejected(), 2);
+    assert!(!bed.generations.file_faulted(), "put right");
 }
 
 #[test]
