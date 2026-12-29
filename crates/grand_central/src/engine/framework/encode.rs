@@ -80,6 +80,12 @@ impl Asked {
     }
 }
 
+impl RequestFacts<'_> {
+    pub(crate) fn pinned_retry(&self, prefill: Option<&[u32]>, decode: Option<&[u32]>) -> bool {
+        !self.tried.is_empty() && matches!((prefill, decode), (Some([_]), Some([_])))
+    }
+}
+
 impl EncodeItems<'_> {
     /// Whether the request's decode is held to the decodes that take images: by its demand, or by
     /// its references where `pixels` holds.
@@ -758,8 +764,7 @@ impl Engine {
         let mut key_cx = encode_cx;
         let mut held_off = false;
         // A retry keeping its pair must skip refused encoders even without healthy.
-        let pinned_retry = !facts.tried.is_empty()
-            && matches!((cx.places, decode_cx.places), (Some([_]), Some([_])));
+        let pinned_retry = facts.pinned_retry(cx.places, decode_cx.places);
         let open = |cx: &Constraints<'_>, row: &Candidate| {
             if pinned_retry && cx.held.binary_search(&row.position).is_ok() {
                 return false;

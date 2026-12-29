@@ -180,7 +180,9 @@ fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
     use crate::engine::records::RECORDS_WRITTEN;
 
     let mut hosts = [(); 2].map(|()| rested("round_robin", [3, 3, 2]));
-    let said = (&[of(1), of(1)][..], &[1, 1, 1][..]);
+    let mut prepared = of(1);
+    prepared.handoff = EncodeHandoff::PreparedInput;
+    let said = (&[prepared; 2][..], &[1, 1, 1][..]);
     let keys = [Identity::plain("item-a")];
     let named = |host: &Host, keys: &[Identity<'_>]| {
         let mut placed = EncodePlaced::new();
@@ -213,6 +215,9 @@ fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
     let ((_, _, encoders), written) = named(&hosts[0], &keys);
     assert_eq!(encoders, [1]);
     assert_eq!(written, 2, "a held encoder leaves the pair's rows at rest");
+
+    hosts[0].places = [None, None];
+    assert_eq!(named(&hosts[0], &keys).1, 8, "unpinned retry");
 }
 
 #[test]
