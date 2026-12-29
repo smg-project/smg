@@ -440,7 +440,12 @@ fn a_send_reads_no_label_of_a_shadow_however_many_a_spec_has() {
         let own = document.bindings[0].clone();
         let each = (0..shadows).map(|at| {
             let mut binding = own.clone();
-            binding.matcher.model = format!("model-{at}");
+            // The last one takes the request.
+            binding.matcher.model = if at + 1 == shadows {
+                MODEL.to_owned()
+            } else {
+                format!("model-{at}")
+            };
             let copies = binding.shadow.as_mut().expect("a shadow");
             let apart = [format!("a{}", at % 20), format!("b{}", at / 20)];
             copies.labels.extend(apart);

@@ -69,15 +69,18 @@ pub(super) fn check_shadows(
             return Err(own.bad("labels", format!("{:?}", shadow.labels), ONE_VALUE));
         }
         for (index, live) in bindings() {
-            let mut by_model = Match::default();
-            by_model.model.clone_from(&live.matcher.model);
-            if live.matcher != by_model {
-                deferred.note(at(index).field("match"), BESIDE_A_MATCH);
-            }
             if !apart(&live.labels, &shadow.labels) {
                 let labels = format!("{:?} beside {path} = {:?}", live.labels, shadow.labels);
                 return Err(at(index).bad("labels", labels, APART));
             }
+        }
+    }
+    let shadowed = spec.bindings.iter().any(|binding| binding.shadow.is_some());
+    for (index, live) in bindings().filter(|_| shadowed) {
+        let mut by_model = Match::default();
+        by_model.model.clone_from(&live.matcher.model);
+        if live.matcher != by_model {
+            deferred.note(at(index).field("match"), BESIDE_A_MATCH);
         }
     }
     Ok(())
