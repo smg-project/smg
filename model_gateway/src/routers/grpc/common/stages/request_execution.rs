@@ -267,11 +267,7 @@ pub(crate) fn execute_plan<'a>(
 
         // Admission runs before this attempt claims anything else: a request waiting in the
         // engine's queue would burn the prefill's bootstrap deadline and strand both rooms.
-        let admission = match ctx
-            .workers
-            .as_ref()
-            .and_then(WorkerSelection::decode_worker)
-        {
+        let admission = match ctx.workers.as_ref().and_then(WorkerSelection::decode) {
             Some(decode) => {
                 let never_fits = || {
                     selection.widest_decode_short_of(
@@ -280,9 +276,16 @@ pub(crate) fn execute_plan<'a>(
                         |runtime| plan_sub_requests_on(&execution_plan, Some(runtime)),
                     )
                 };
-                let admission =
-                    pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests)
-                        .await?;
+                // The wait may outlast the dispatch deadline of a controller's lease.
+                let on_queue = || decode.held_back();
+                let admission = pd_admission::admit_decode(
+                    decode.worker(),
+                    never_fits,
+                    &ctx.model_id,
+                    sub_requests,
+                    on_queue,
+                )
+                .await?;
                 if admission.as_ref().is_some_and(|claim| claim.waited) {
                     pair_still_registered(ctx.workers.as_ref(), selection.worker_registry())?;
                 }

@@ -202,6 +202,37 @@ async fn each_word_of_a_pairs_host_refuses_a_target_by_itself() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pair_its_host_holds_back_keeps_its_lease_by_the_word_of_an_encode() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let pair = PairHost::new(1, &peer);
+    let request = PairHost::request(ID, pair.lists(&Open));
+    let told = pairs_of(&[pair.rows(0)]);
+    let (_, asked) = pair.host.asked(&mut peer, &request, told).await;
+    let placement = asked.place(&request).expect("a placement");
+    let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    let side_of = |frame: Frame| {
+        let Frame::Dispatched(said) = frame else {
+            panic!("a dispatch: {frame:?}");
+        };
+        (said.lease_id, proto::Side::try_from(said.side))
+    };
+
+    pair.decode.held_back();
+    let held = side_of(report(&mut peer).await);
+    assert_eq!(held, (LEASE, Ok(proto::Side::Encode)));
+
+    let (worker, unsent, _) = pair.prefill.unsent();
+    let mut unsent = unsent.expect("the prefill owes its send");
+    let guard = unsent.ahead(worker, None);
+    let _sent = unsent.sent(guard);
+    let sent = side_of(report(&mut peer).await);
+    assert_eq!(sent, (LEASE, Ok(proto::Side::Prefill)));
+    pair.decode.held_back();
+    assert!(silent(&mut peer), "a pair on its way is not held back");
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_answer_of_another_kind_than_its_request_is_given_up() {
     let mut peer = Peer::new(2);
     peer.read_hello().await;

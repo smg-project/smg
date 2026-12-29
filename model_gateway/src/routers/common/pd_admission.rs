@@ -259,12 +259,14 @@ async fn claim_within(
 }
 
 /// `Ok(None)` leaves admission to the engine; a plan wider than the window is a 400 when
-/// `never_fits` gives `(rooms needed there, widest window)`, else a shed.
+/// `never_fits` gives `(rooms needed there, widest window)`, else a shed. A request that has to
+/// wait calls `on_queue` first.
 pub(crate) async fn admit_decode(
     decode: &Arc<dyn Worker>,
     never_fits: impl FnOnce() -> Option<(usize, usize)>,
     model_id: &str,
     rooms: usize,
+    on_queue: impl FnOnce(),
 ) -> Result<Option<PdAdmissionGuard>, Response> {
     // `None` (unreported, or a nonsense zero) leaves admission to the engine.
     let Some(mut window) = admission_window(decode.as_ref()).map(usize::from) else {
@@ -301,6 +303,7 @@ pub(crate) async fn admit_decode(
             None => Claim::Refused,
             Some((place, wake)) => {
                 let place = Place::from_queued(decode.as_ref(), place, Instant::now());
+                on_queue();
                 claim_within(wait, wake.as_deref(), || {
                     let (tried, read) = place.claim(rooms, || window_now(decode.as_ref(), window));
                     window = read;

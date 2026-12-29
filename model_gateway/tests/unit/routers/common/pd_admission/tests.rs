@@ -37,7 +37,7 @@ async fn admit_alone(
             .max_running_requests()
             .map(|window| (rooms, usize::from(window)))
     };
-    admit_decode(decode, alone, "m", rooms).await
+    admit_decode(decode, alone, "m", rooms, || ()).await
 }
 
 fn decode_worker(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
@@ -113,6 +113,29 @@ async fn a_free_room_is_one_no_claim_and_no_waiting_place_has_taken() {
         "a released room is free again"
     );
     drop(second);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_request_that_has_to_wait_says_so() {
+    let _wait = wait_for_thread(Duration::from_secs(1));
+    let decode = decode_worker("grpc://says-so:9000", Some(1));
+    let said = AtomicUsize::new(0);
+    let admit = || {
+        admit_decode(
+            &decode,
+            || None,
+            "m",
+            1,
+            || {
+                said.fetch_add(1, AtomicOrdering::Relaxed);
+            },
+        )
+    };
+    let claim = admit().await.expect("no shed").expect("a claim");
+    assert_eq!(said.load(AtomicOrdering::Relaxed), 0, "a room was free");
+    admit().await.expect_err("the window stays full");
+    assert_eq!(said.load(AtomicOrdering::Relaxed), 1);
+    drop(claim);
 }
 
 #[test]
@@ -230,7 +253,7 @@ async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
 
     // Five rooms on this decode; the widest decode that could serve the
     // request runs another runtime, which needs ten of its eight.
-    let response = admit_decode(&decode, || Some((10, 8)), "m", 5)
+    let response = admit_decode(&decode, || Some((10, 8)), "m", 5, || ())
         .await
         .expect_err("refused");
 
@@ -308,7 +331,7 @@ async fn only_a_503_increments_both_admission_shed_counters() {
         let recorder = PrometheusBuilder::new().build_recorder();
         let result = {
             let _guard = metrics::set_default_local_recorder(&recorder);
-            admit_decode(&decode, ask, "m", 5).await
+            admit_decode(&decode, ask, "m", 5, || ()).await
         };
         let shed = expected == Err(StatusCode::SERVICE_UNAVAILABLE);
         let outcome = match &result {

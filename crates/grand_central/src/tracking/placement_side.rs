@@ -202,6 +202,13 @@ impl Of {
         }
     }
 
+    #[cfg(feature = "follower")]
+    fn held_back(&self, now: Instant) {
+        if let Self::Shared(pair) = self {
+            pair.lock().placement.encode_out(now);
+        }
+    }
+
     fn ended(&mut self, side: Side, end: End) {
         match self {
             Self::Whole(placement) => say(placement, side, end),
@@ -407,6 +414,14 @@ impl PlacementSide {
         match &self.kept {
             Kept::Own(of) => of.dispatch_deadline(),
             Kept::Told(told) => told.lock().of.dispatch_deadline(),
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn held_back(&self, now: Instant) {
+        match &self.kept {
+            Kept::Own(of) => of.held_back(now),
+            Kept::Told(told) => told.lock().of.held_back(now),
         }
     }
 

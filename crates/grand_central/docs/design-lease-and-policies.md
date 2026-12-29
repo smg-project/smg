@@ -82,6 +82,7 @@ That `Dispatched` dispatches no side, books nothing and reaches no stage.
 The hold ends at the prefill's own dispatch, at a release, and with the lease's gateway.
 It has no bound of its own, as a dispatched side has none.
 The crate's client says the word where it places an encode request by its controller's answer (`Asked::place`), so its host says nothing more.
+A host that holds a pair back for another reason, such as a full decode window, says the same word by `Placed::held_back`.
 In a host's own process no deadline runs, and nothing is said.
 
 A host can send a request later than that deadline: it waited for something ahead of its send.

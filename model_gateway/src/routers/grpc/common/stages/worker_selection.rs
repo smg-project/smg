@@ -7744,7 +7744,8 @@ mod tests {
                             decode.worker(),
                             || None,
                             MODEL,
-                            1
+                            1,
+                            || ()
                         ));
                         assert!(poll_pending(&mut wait).await);
                         assert_eq!(decode.worker().pd_waiting_rooms(), 1);
@@ -7773,6 +7774,87 @@ mod tests {
                         placed_without_controller(&app, &["reason=\"no-target-held\""]),
                         0
                     );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_pair_that_waits_for_a_decode_window_stays_counted_past_its_dispatch_deadline() {
+            use smg_grpc_client::sglang_proto as sglang;
+
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8452", "grpc://127.0.0.1:8453"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "sglang");
+                    tell_decode_window(&holder, &store, PAIR[1], "1");
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+                    let mut ctx = dispatch_ctx(MODEL, followed_wire(&app));
+                    let request = sglang::GenerateRequest {
+                        sampling_params: Some(sglang::SamplingParams {
+                            n: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Sglang(
+                        Box::new(request),
+                    ));
+                    let (asked, own) = reselect_recorded(&stage, &mut ctx, &plan)
+                        .await
+                        .expect("pair kept while decode window full");
+                    assert!(asked > 0 && own == 0);
+                    assert_eq!(store.live(gw), 1);
+                    {
+                        let mut sends = std::pin::pin!(execute_plan(
+                            &mut ctx,
+                            plan,
+                            true,
+                            None,
+                            GroupedDpSticky::Off,
+                            &stage
+                        ));
+                        assert!(poll_pending(&mut sends).await);
+                        assert_eq!(decode_worker.pd_waiting_rooms(), 1);
+                        tokio::time::sleep(DISPATCH_TTL + Duration::from_secs(2)).await;
+                        assert_eq!(store.live(gw), 1, "the waiting pair stays counted");
+                    }
+                    drop(ctx);
+                    until("a pair given up leaves", || store.live(gw) == 0).await;
 
                     stop.send(()).expect("the controller still serves");
                 };
@@ -7836,8 +7918,13 @@ mod tests {
                                 .and_then(WorkerSelection::decode_worker)
                                 .expect("decode worker"),
                         );
-                        let mut wait =
-                            std::pin::pin!(pd_admission::admit_decode(&decode, || None, MODEL, 1));
+                        let mut wait = std::pin::pin!(pd_admission::admit_decode(
+                            &decode,
+                            || None,
+                            MODEL,
+                            1,
+                            || ()
+                        ));
                         assert!(poll_pending(&mut wait).await);
                         assert_eq!(decode.pd_waiting_rooms(), 1);
                     }
@@ -7861,7 +7948,7 @@ mod tests {
                                 .and_then(WorkerSelection::decode_worker)
                                 .expect("decode worker"),
                         );
-                        let err = pd_admission::admit_decode(&decode, || None, MODEL, 1)
+                        let err = pd_admission::admit_decode(&decode, || None, MODEL, 1, || ())
                             .await
                             .expect_err("timed out");
                         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -8054,7 +8141,8 @@ mod tests {
                             decode.worker(),
                             || None,
                             MODEL,
-                            1
+                            1,
+                            || ()
                         ));
                         assert!(poll_pending(&mut wait).await);
                         assert_eq!(decode.worker().pd_waiting_rooms(), 1);
@@ -8224,10 +8312,11 @@ mod tests {
                             DECODES[4],
                             "turn {turn}: zero-wait must land on the open decode"
                         );
-                        let claim = pd_admission::admit_decode(decode.worker(), || None, MODEL, 1)
-                            .await
-                            .expect("immediate claim succeeds on open decode")
-                            .expect("claim");
+                        let claim =
+                            pd_admission::admit_decode(decode.worker(), || None, MODEL, 1, || ())
+                                .await
+                                .expect("immediate claim succeeds on open decode")
+                                .expect("claim");
                         let decode_guard = decode.guard(None);
                         let (prefill_guard, count) = ahead.sent();
                         count.count();
@@ -8339,7 +8428,8 @@ mod tests {
                         let (prefill, decode) = selected_pair(ctx.state.workers.take());
                         assert_eq!(prefill, PREFILL);
                         let admitted =
-                            pd_admission::admit_decode(decode.worker(), || None, MODEL, 2).await;
+                            pd_admission::admit_decode(decode.worker(), || None, MODEL, 2, || ())
+                                .await;
                         assert!(
                             admitted.is_ok(),
                             "turn {turn}: 2-room admission on {} failed with status {:?}",

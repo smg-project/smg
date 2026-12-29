@@ -963,6 +963,18 @@ impl Placed {
         engine.side.lock().as_unsent()?.dispatch_deadline()
     }
 
+    /// Its host holds this decode's pair back ahead of its prefill's send, as behind a full decode
+    /// window: a controller that placed the pair keeps its lease past the dispatch deadline.
+    #[cfg(feature = "follower")]
+    pub fn held_back(&self) {
+        let Some(engine) = self.engine.as_deref().and_then(Kept::engine) else {
+            return;
+        };
+        if let Some(side) = engine.side.lock().as_unsent() {
+            side.held_back(Instant::now());
+        }
+    }
+
     /// What the request stated for the engine alone ([`Stated`]) at the decision that made this
     /// answer; only a pair's decode the engine placed holds more than nothing.
     #[inline]

@@ -482,6 +482,9 @@ A pick carries a **lease** that books its worker.
   It is held until the prefill's dispatch, a release, or the end of the gateway.
   The crate's client says so for an encode request that its controller placed.
 
+- A pair that waits at its gateway for its decode worker's running window is held the same way.
+  A host of your own says so by `Placed::held_back`.
+
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight.
   A dispatch said in that time files it again.
 
