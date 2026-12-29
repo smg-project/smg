@@ -393,8 +393,8 @@ The HTTP route records no time that its stream does not show:
   The gRPC routers do record an answer that ended in `abort`.
 
 The gateway looks for a failure in a stream's events up to the first output, or the first that it cannot read, and in 16 at most.
-On `/v1/messages`, with `echo` and with the reasoning turned off as above, output does not end that search.
-A failure behind them is not seen, and that answer's times are recorded.
+On `/v1/messages`, with `echo` and with the reasoning turned off as above, neither ends that search: it reads the 16.
+A failure behind the end of the search is not seen, and that answer's times are recorded.
 
 Many workers send the usage of a stream only when the request asks for it.
 The gateway asks for it itself on chat and completions, under a spec that limits tokens.

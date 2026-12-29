@@ -209,6 +209,12 @@ fn a_failure_is_read_behind_all_that_does_not_end_the_search() {
         (MESSAGES, false, delta("a").repeat(15), error),
         (MESSAGES, false, String::new(), named),
         ("/v1/completions", true, prompt, error),
+        (
+            "/v1/completions",
+            true,
+            "data: {not json\n\n".to_owned(),
+            error,
+        ),
         (CHAT, false, "data:\n\n".to_owned(), error),
         (CHAT, false, "event: ping\n\n: a\n\n".to_owned(), error),
     ] {

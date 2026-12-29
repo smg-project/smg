@@ -292,6 +292,23 @@ fn a_chunk_over_the_limit_passes_in_parts_and_a_frame_over_it_does_not() {
 }
 
 #[test]
+fn a_cut_inside_a_crlf_takes_no_room_from_the_next_frame() {
+    let mut dec = SseDecoder::with_max_size(21);
+    let last = b"data: {\"text\":\"ab\"}\n\n";
+    assert_eq!(last.len(), 21);
+    let stream = [&b"data: {}\n\ndata: {}\r\n\r\n"[..], last].concat();
+    let mut chunk = &stream[..];
+    let mut data = Vec::new();
+    while !chunk.is_empty() {
+        dec.push_part(&mut chunk).unwrap();
+        while let Some(frame) = dec.next_frame() {
+            data.push(frame.unwrap().data.into_owned());
+        }
+    }
+    assert_eq!(data, ["{}", "{}", "{\"text\":\"ab\"}"]);
+}
+
+#[test]
 fn test_decode_compact() {
     let mut dec = SseDecoder::new();
     dec.push(b"data: first\n\ndata: second\n\npartial").unwrap();

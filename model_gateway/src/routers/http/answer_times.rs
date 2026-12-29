@@ -13,9 +13,9 @@ const MAX_EVENTS: u8 = 16;
 
 pub(crate) struct AnswerTimes {
     sent: Instant,
-    /// True for messages too, as their thinking can be held back. No event is parsed then.
+    /// True for messages too, as their thinking can be held back. No event is read for output then.
     hides_first_token: bool,
-    /// The events still to read for the first token: none once it is seen or given up.
+    /// The events still to search, for the first token or a failure: none once the search ends.
     left: u8,
     events: Option<SseDecoder>,
     first_token: Option<Duration>,
