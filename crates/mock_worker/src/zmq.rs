@@ -329,6 +329,21 @@ fn lockstep_group(handshake_address: &str, size: usize) -> Arc<LockstepGroup> {
     group
 }
 
+/// Creates a dedicated full-size group for a cohort built together so an earlier stray unpolled
+/// future at the same address cannot split the cohort across two barriers.
+fn lockstep_cohort_group(handshake_address: &str, size: usize) -> Arc<LockstepGroup> {
+    let group = LockstepGroup::new(size);
+    {
+        let mut state = group.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.joined = size;
+    }
+    lockstep_groups()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(handshake_address.to_string(), group.clone());
+    group
+}
+
 fn forget_lockstep_group(handshake_address: &str, group: &Arc<LockstepGroup>) {
     let mut groups = lockstep_groups()
         .lock()
@@ -839,54 +854,42 @@ async fn close_kv(kv: Option<kv_zmq::Bound>) {
     }
 }
 
-trait RankSpawner {
-    fn spawn_rank(&mut self, rank: impl Future<Output = ()> + Send + 'static);
-}
-
-impl RankSpawner for JoinSet<()> {
-    fn spawn_rank(&mut self, rank: impl Future<Output = ()> + Send + 'static) {
-        self.spawn(rank);
-    }
-}
-
-/// Builds every rank future in a ZMQ cohort before spawning any onto `workers`, so every
-/// lockstep seat is reserved before any rank can run or exit early.
-pub fn spawn_cohort_until<F, Fut>(
-    workers: &mut JoinSet<()>,
-    cfg: &Arc<Config>,
-    handshake_address: &str,
-    make_shutdown: F,
-) where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    spawn_cohort_with(workers, cfg, handshake_address, make_shutdown);
-}
-
-fn spawn_cohort_with<S, F, Fut>(
-    spawner: &mut S,
+/// Builds every rank future in a ZMQ cohort before any is spawned, sharing one dedicated lockstep
+/// group when `--zmq-lockstep` is enabled so no early exit or stray future can strand or split it.
+pub fn cohort_until<F, Fut>(
     cfg: &Arc<Config>,
     handshake_address: &str,
     mut make_shutdown: F,
-) where
-    S: RankSpawner,
+) -> Vec<impl Future<Output = ()> + Send + 'static>
+where
     F: FnMut() -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let ranks: Vec<_> = (0..cfg.zmq_count)
+    let group_size = (cfg.zmq_lockstep && cfg.zmq_count > 0).then(|| usize::from(cfg.zmq_count));
+    let cohort_group = group_size.map(|size| lockstep_cohort_group(handshake_address, size));
+    (0..cfg.zmq_count)
         .map(|i| {
-            let engine_index = cfg.zmq_start_index + u32::from(i);
-            serve_until(
+            let engine_index = cfg.zmq_start_index.saturating_add(u32::from(i));
+            let member = cohort_group.as_ref().map(|group| {
+                (
+                    group.clone(),
+                    Membership {
+                        group: group.clone(),
+                        handshake_address: handshake_address.to_string(),
+                    },
+                )
+            });
+            run_rank_until_with_kv(
                 Arc::clone(cfg),
                 handshake_address.to_string(),
                 engine_index,
+                None,
                 make_shutdown(),
+                group_size,
+                member,
             )
         })
-        .collect();
-    for rank in ranks {
-        spawner.spawn_rank(rank);
-    }
+        .collect()
 }
 
 pub fn serve(
@@ -909,7 +912,8 @@ pub fn serve_until(
 /// Serve one mock ZMQ EngineCore rank, optionally using a pre-bound KV-event publisher.
 ///
 /// For a lockstep rank (`--zmq-lockstep`), takes its seat synchronously before returning the
-/// future, which owns the seat until it ends or is dropped.
+/// future; dropping the future before writer handoff (including before its first poll) releases
+/// the seat, and once connected the output writer holds the seat until it ends.
 pub fn serve_until_with_kv(
     cfg: Arc<Config>,
     handshake_address: String,
@@ -10166,33 +10170,6 @@ mod tests {
             PullSocket, RouterSocket, ZmqMessage,
         };
 
-        struct RecordingSpawner {
-            hs: String,
-            expected: usize,
-            spawned: usize,
-            workers: JoinSet<()>,
-        }
-
-        impl RankSpawner for RecordingSpawner {
-            fn spawn_rank(&mut self, rank: impl Future<Output = ()> + Send + 'static) {
-                let group = lockstep_groups()
-                    .lock()
-                    .unwrap()
-                    .get(&self.hs)
-                    .cloned()
-                    .expect("lockstep group created before spawning");
-                let state = group.state.lock().unwrap();
-                assert_eq!(
-                    (state.joined, state.members),
-                    (self.expected, self.expected),
-                    "every cohort seat must be reserved before any rank is spawned"
-                );
-                drop(state);
-                self.spawned += 1;
-                self.workers.spawn(rank);
-            }
-        }
-
         let order_hs = "ipc://lockstep-cohort-order-check".to_string();
         let mut order_cfg = linear_cfg(false, 0.0);
         order_cfg.zmq_count = 2;
@@ -10200,18 +10177,36 @@ mod tests {
         order_cfg.zmq_step_ms = 5;
         order_cfg.zmq_lockstep = true;
         let order_cfg = Arc::new(order_cfg);
-        let mut recorder = RecordingSpawner {
-            hs: order_hs.clone(),
-            expected: 2,
-            spawned: 0,
-            workers: JoinSet::new(),
-        };
-        spawn_cohort_with(&mut recorder, &order_cfg, &order_hs, pending);
-        assert_eq!(recorder.spawned, 2);
-        recorder.workers.abort_all();
-        while recorder.workers.join_next().await.is_some() {}
+        let ranks = cohort_until(&order_cfg, &order_hs, pending);
+        assert_eq!(ranks.len(), 2);
+        {
+            let group = lockstep_groups()
+                .lock()
+                .unwrap()
+                .get(&order_hs)
+                .cloned()
+                .expect("lockstep group created before spawning");
+            let state = group.state.lock().unwrap();
+            assert_eq!(
+                (state.joined, state.members),
+                (2, 2),
+                "every cohort seat must be reserved before any rank is spawned"
+            );
+        }
+        drop(ranks);
+        assert!(!lockstep_groups().lock().unwrap().contains_key(&order_hs));
 
-        // End-to-end check of spawn_cohort_until (used by main.rs): rank 4664 hits a synchronous
+        let empty_hs = "ipc://lockstep-cohort-empty-check".to_string();
+        let mut empty_cfg = linear_cfg(false, 0.0);
+        empty_cfg.zmq_count = 0;
+        empty_cfg.zmq_lockstep = true;
+        assert!(cohort_until(&Arc::new(empty_cfg), &empty_hs, pending).is_empty());
+        assert!(
+            !lockstep_groups().lock().unwrap().contains_key(&empty_hs),
+            "a zero-rank lockstep cohort must not register an abandoned group"
+        );
+
+        // End-to-end check of cohort_until (used by main.rs): rank 4664 hits a synchronous
         // IP-literal bootstrap bind collision on its very first poll while rank 4665 survives.
         let dir = tempfile::tempdir().expect("tempdir");
         let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
@@ -10244,13 +10239,15 @@ mod tests {
 
         let (stop, stop_rx) = watch::channel(false);
         let mut workers = JoinSet::new();
-        spawn_cohort_until(&mut workers, &pf_cfg, &hs, || {
+        for rank in cohort_until(&pf_cfg, &hs, || {
             let mut rx = stop_rx.clone();
             async move {
                 let _ = rx.wait_for(|done| *done).await;
             }
-        });
-        within(workers.join_next(), "rank 4664 exits on first poll")
+        }) {
+            workers.spawn(rank);
+        }
+        within(workers.join_next(), "colliding rank exits on first poll")
             .await
             .expect("some task exited")
             .expect("clean exit");
@@ -10317,6 +10314,158 @@ mod tests {
         while let Some(res) = within(workers.join_next(), "drain cohort").await {
             res.expect("clean stop");
         }
+    }
+
+    #[tokio::test]
+    async fn a_stray_unpolled_future_does_not_split_a_cohort_across_two_barriers() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, encode_msgpack},
+            protocol::handshake::ReadyMessage,
+        };
+        use zeromq::{
+            prelude::{Socket, SocketRecv, SocketSend},
+            PullSocket, RouterSocket, ZmqMessage,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let hs = ep("hs-stray.sock");
+        let mut hs_sock = RouterSocket::new();
+        within(hs_sock.bind(&hs), "hs").await.expect("hs");
+
+        let mut in0 = RouterSocket::new();
+        let mut out0 = PullSocket::new();
+        let mut in1 = RouterSocket::new();
+        let mut out1 = PullSocket::new();
+        let in0_addr = within(in0.bind(&ep("in-s0.sock")), "in0")
+            .await
+            .expect("in0")
+            .to_string();
+        let out0_addr = within(out0.bind(&ep("out-s0.sock")), "out0")
+            .await
+            .expect("out0")
+            .to_string();
+        let in1_addr = within(in1.bind(&ep("in-s1.sock")), "in1")
+            .await
+            .expect("in1")
+            .to_string();
+        let out1_addr = within(out1.bind(&ep("out-s1.sock")), "out1")
+            .await
+            .expect("out1")
+            .to_string();
+
+        let mut cfg = linear_cfg(false, 0.0);
+        cfg.zmq_count = 2;
+        cfg.zmq_start_index = 4_671;
+        cfg.zmq_step_ms = 5;
+        cfg.zmq_lockstep = true;
+        cfg.output_tokens = 2;
+        let cfg = Arc::new(cfg);
+
+        // Hold an earlier stray unpolled future at the same address while building the cohort,
+        // then drop the stray future before running the cohort.
+        let stray = serve(Arc::clone(&cfg), hs.clone(), 4_670);
+        let (stop, stop_rx) = watch::channel(false);
+        let mut workers = JoinSet::new();
+        for rank in cohort_until(&cfg, &hs, || {
+            let mut rx = stop_rx.clone();
+            async move {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        }) {
+            workers.spawn(rank);
+        }
+        drop(stray);
+
+        let id0 = EngineId::from_engine_index(4_671);
+        let id1 = EngineId::from_engine_index(4_672);
+        let mut ready_count = 0;
+        while ready_count < 2 {
+            let msg = within(hs_sock.recv(), "handshake")
+                .await
+                .expect("hs recv")
+                .into_vec();
+            let status = decode_msgpack::<ReadyMessage>(&msg[1])
+                .expect("status")
+                .status;
+            match status.as_deref() {
+                Some("HELLO") => {
+                    let (i_addr, o_addr) = if msg[0] == id0.to_frame() {
+                        (in0_addr.clone(), out0_addr.clone())
+                    } else {
+                        assert_eq!(msg[0], id1.to_frame());
+                        (in1_addr.clone(), out1_addr.clone())
+                    };
+                    let init = init_message(vec![i_addr], vec![o_addr], None, None, None);
+                    let mut reply = ZmqMessage::from(msg[0].clone());
+                    reply.push_back(encode_msgpack(&init).expect("init").into());
+                    within(hs_sock.send(reply), "INIT").await.expect("init");
+                }
+                Some("READY") => ready_count += 1,
+                other => panic!("unexpected handshake status {other:?}"),
+            }
+        }
+        let reg0 = within(in0.recv(), "reg0").await.expect("reg0").into_vec();
+        let reg1 = within(in1.recv(), "reg1").await.expect("reg1").into_vec();
+        let layout0 = VllmProtocol::read_layout(
+            &decode_msgpack::<EngineCoreReadyResponse>(&reg0[1]).expect("r0"),
+        );
+        let layout1 = VllmProtocol::read_layout(
+            &decode_msgpack::<EngineCoreReadyResponse>(&reg1[1]).expect("r1"),
+        );
+        let (mut in0_send, _in0_recv) = in0.split();
+        let (mut in1_send, _in1_recv) = in1.split();
+
+        send_raw_add(&mut in0_send, &id0, &layout0, "c0", &[1, 2, 3], 2).await;
+        send_raw_add(&mut in1_send, &id1, &layout1, "c1", &[4, 5, 6], 2).await;
+        send_raw_wave(&mut in0_send, &id0, 0).await;
+        send_raw_wave(&mut in1_send, &id1, 0).await;
+        let (t0, t1) = tokio::join!(
+            drain_raw_wave(&mut out0, Some("c0"), 0),
+            drain_raw_wave(&mut out1, Some("c1"), 0),
+        );
+        assert_eq!((t0, t1), (2, 2));
+
+        let _ = stop.send(true);
+        while let Some(res) = within(workers.join_next(), "drain cohort").await {
+            res.expect("clean stop");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cohort_with_overflowing_start_index_does_not_panic_or_serve_any_rank() {
+        use zeromq::{
+            prelude::{Socket, SocketRecv},
+            RouterSocket,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hs = format!("ipc://{}", dir.path().join("hs-overflow.sock").display());
+        let mut hs_sock = RouterSocket::new();
+        within(hs_sock.bind(&hs), "hs").await.expect("hs");
+
+        let mut cfg = linear_cfg(false, 0.0);
+        cfg.zmq_start_index = u32::MAX;
+        cfg.zmq_count = 2;
+        cfg.zmq_step_ms = 5;
+        cfg.zmq_lockstep = true;
+        let cfg = Arc::new(cfg);
+
+        let ranks = cohort_until(&cfg, &hs, pending);
+        assert_eq!(ranks.len(), 2);
+        for rank in ranks {
+            within(rank, "overflowing rank exits at once").await;
+        }
+        assert!(
+            !lockstep_groups().lock().unwrap().contains_key(&hs),
+            "rejected overflowing cohort must leave no lockstep group in the registry"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), hs_sock.recv())
+                .await
+                .is_err(),
+            "overflowing ranks must not dial or serve"
+        );
     }
 
     #[tokio::test]

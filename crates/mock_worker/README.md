@@ -400,11 +400,13 @@ answers `200`, the rank still completes its handshake when a frontend binds,
 and then sends the frame as its first message and ends (`GET /admin/zmq/{worker}`
 still answers `404` for that rank until it has connected). A lockstep rank
 reserves its group seat synchronously when `zmq::serve`, `zmq::serve_until`, or
-`zmq::serve_until_with_kv` is called (the returned future owns the seat and
-releases it when it returns or is dropped, even before its first poll), and the
-`mock-worker` binary builds every rank's future in the cohort before spawning
-any, so a rank that exits early (for example on a bind failure or a pre-armed
-`engine-dead`) never strands a sibling that has not been polled yet. A library
+`zmq::serve_until_with_kv` is called (dropping the returned future before
+writer handoff — including before its first poll — releases the seat; once
+connected, the rank's output writer holds the seat until it ends), and the
+`mock-worker` binary builds every rank's future in the cohort via
+`zmq::cohort_until` before spawning any, so a rank that exits early (for
+example on a bind failure or a pre-armed `engine-dead`) never strands a sibling
+that has not been polled yet. A library
 caller that constructs a rank's future only after another member of the same
 cohort has already left still gets a group of its own that waits for
 `--zmq-count` members, and its seat in the cohort's group stays empty, so
