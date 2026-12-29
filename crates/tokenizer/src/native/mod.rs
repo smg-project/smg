@@ -3521,6 +3521,11 @@ impl NativeEncoder {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn unit_count_for_test(&self, text: &str, chunked: bool, added: bool) -> usize {
+        self.units(text, chunked, added).as_slice().len()
+    }
+
     fn units<'t>(&self, text: &'t str, chunked: bool, added: bool) -> Units<'t> {
         let mut units = Units::new();
         if !added {
@@ -5268,3 +5273,5 @@ impl NativeEncoder {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::byte_level_tokenizer_without_0x7f;

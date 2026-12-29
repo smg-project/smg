@@ -7498,6 +7498,69 @@ fn callers_of_long_texts_alone_are_not_counted() {
     assert!(native.threads.load(Ordering::Relaxed) > 0);
     assert_eq!(native.callers.load(Ordering::Relaxed), 0);
     assert!(native.learned.get().is_none(), "no table is made");
+
+    // Same invariant through the segmented PieceSession entry: opening a session that is
+    // dropped unused (e.g. a single long checkpoint piece in tiktoken.rs) must never touch
+    // thread caches or count callers, even on a one-thread pool.
+    let (_unused_tok, unused_native) = waiting_fixture();
+    let unused_share = unused_native.piece_cache_share();
+    let unused_barrier = &std::sync::Barrier::new(LEARNED_FROM_THREADS);
+    let unused_ref = &unused_native;
+    let text_len = text.len();
+    std::thread::scope(|scope| {
+        for _ in 0..LEARNED_FROM_THREADS {
+            scope.spawn(move || {
+                unused_barrier.wait();
+                let session = unused_ref.open_piece_session(text_len);
+                drop(session);
+            });
+        }
+    });
+    assert_eq!(unused_native.threads.load(Ordering::Relaxed), 0);
+    assert_eq!(unused_native.callers.load(Ordering::Relaxed), 0);
+    assert_eq!(unused_native.piece_cache_share(), unused_share);
+
+    // When the global pool has >1 worker, pool-only PieceSessions also leave callers at 0.
+    if NativeEncoder::worth_the_pool(&text) {
+        let (seg_tok, seg_native) = waiting_fixture();
+        let seg_model = seg_tok.get_model();
+        let seg_barrier = &std::sync::Barrier::new(LEARNED_FROM_THREADS);
+        let seg_native_ref = &seg_native;
+        let text_ref = text.as_str();
+        let one_ref = one.as_slice();
+        std::thread::scope(|scope| {
+            for _ in 0..LEARNED_FROM_THREADS {
+                scope.spawn(move || {
+                    seg_barrier.wait();
+                    let mut session = seg_native_ref.open_piece_session(text_ref.len());
+                    let mut ids = Vec::new();
+                    session
+                        .encode_into(Some(seg_model), text_ref, true, true, &mut ids)
+                        .expect("pool-only session encode_into");
+                    assert_eq!(ids, one_ref, "pool-only session ids must match flat encode");
+                });
+            }
+        });
+        let pool_threads = seg_native.threads.load(Ordering::Relaxed);
+        assert!(pool_threads > 0);
+        let unquartered =
+            (PIECE_CACHE_TOTAL_CAPACITY / pool_threads).clamp(1, PIECE_CACHE_CAPACITY);
+        assert_eq!(
+            seg_native.callers.load(Ordering::Relaxed),
+            0,
+            "pool-only PieceSessions must not count non-pool callers"
+        );
+        assert!(
+            !seg_native.enough_callers(),
+            "pool-only sessions must not trip enough_callers"
+        );
+        assert_eq!(
+            seg_native.piece_cache_share(),
+            unquartered,
+            "cache share must stay unquartered"
+        );
+        assert!(seg_native.learned.get().is_none(), "no learned table made");
+    }
 }
 
 #[test]
@@ -9338,6 +9401,8 @@ fn plain_segments_match_tokenizers_without_its_added_vocabulary_for_every_senten
                 "{}: empty (at_start {at_start})",
                 shape.name
             );
+            let mut cases = Vec::with_capacity(121);
+            cases.push((String::new(), Vec::new()));
             for round in 0..120 {
                 let mut text = random_text(&mut state, 1 + round % 60, &added);
                 if round % 3 == 1 {
@@ -9350,10 +9415,27 @@ fn plain_segments_match_tokenizers_without_its_added_vocabulary_for_every_senten
                     .to_vec();
                 assert_eq!(
                     native.encode_plain(Some(model), &text, at_start),
-                    Ok(expected),
+                    Ok(expected.clone()),
                     "{}: {text:?} (at_start {at_start})",
                     shape.name
                 );
+                cases.push((text, expected));
+            }
+            {
+                let mut ids = vec![7];
+                let mut session = native.open_piece_session(1 << 12);
+                for (text, expected) in &cases {
+                    let from = ids.len();
+                    session
+                        .encode_into(Some(model), text, false, at_start, &mut ids)
+                        .expect("session ids");
+                    assert_eq!(
+                        &ids[from..],
+                        expected.as_slice(),
+                        "session {}: {text:?} (at_start {at_start})",
+                        shape.name
+                    );
+                }
             }
         }
     }
@@ -11546,8 +11628,14 @@ fn chain_walk_splits_window_long_and_edge_keys() {
     );
 }
 
-#[test]
-fn piece_session_added_else_loop_rollback_and_waiting_clear() {
+/// Builds a regex-splitting `ByteLevel` HuggingFace tokenizer whose vocabulary holds every byte
+/// except `0x7F` (ids `0..=255`), so `"ok \x7F"` writes `"ok"` before declining `" \x7F"`.
+/// When `unk_in_vocab` is true, `unk_token` is inserted at id `256`; `specials` start at id `257`.
+pub(crate) fn byte_level_tokenizer_without_0x7f(
+    unk_token: Option<&str>,
+    unk_in_vocab: bool,
+    specials: &[&str],
+) -> tokenizers::Tokenizer {
     use tokenizers::{
         decoders::byte_level::ByteLevel as HfByteLevelDecoder,
         models::bpe::{Merges, Vocab, BPE},
@@ -11564,7 +11652,7 @@ fn piece_session_added_else_loop_rollback_and_waiting_clear() {
         {
             char::from(b)
         } else {
-            let c = char::from_u32(next_escape).unwrap();
+            let c = char::from_u32(next_escape).expect("valid escape scalar");
             next_escape += 1;
             c
         };
@@ -11572,18 +11660,34 @@ fn piece_session_added_else_loop_rollback_and_waiting_clear() {
             vocab.insert(ch.to_string(), u32::from(b));
         }
     }
-    vocab.insert("<unk>".to_owned(), 256);
-    vocab.insert("<|sp|>".to_owned(), 257);
-    let mut bpe = BPE::builder()
-        .vocab_and_merges(vocab, Merges::new())
-        .unk_token("<unk>".to_owned())
-        .build()
-        .unwrap();
-    bpe.unk_token = Some("<unk>".to_owned());
+    if let Some(unk) = unk_token.filter(|_| unk_in_vocab) {
+        vocab.insert(unk.to_owned(), 256);
+    }
+    for (idx, sp) in specials.iter().enumerate() {
+        vocab.insert((*sp).to_owned(), 257 + idx as u32);
+    }
+    let mut builder = BPE::builder().vocab_and_merges(vocab, Merges::new());
+    if let Some(unk) = unk_token.filter(|_| unk_in_vocab) {
+        builder = builder.unk_token(unk.to_owned());
+    }
+    let mut bpe = builder.build().expect("byte-level BPE");
+    bpe.unk_token = unk_token.map(str::to_owned);
     let mut hf = HfTokenizer::new(bpe);
     hf.with_pre_tokenizer(Some(HfByteLevelPre::new(false, true, true)));
     hf.with_decoder(Some(HfByteLevelDecoder::new(false, true, true)));
-    let _ = hf.add_special_tokens([AddedToken::from("<|sp|>", true)]);
+    if !specials.is_empty() {
+        let added: Vec<AddedToken> = specials
+            .iter()
+            .map(|sp| AddedToken::from(*sp, true))
+            .collect();
+        let _ = hf.add_special_tokens(added);
+    }
+    hf
+}
+
+#[test]
+fn piece_session_waiting_pieces_clear_on_rollback_at_all_positions() {
+    let hf = byte_level_tokenizer_without_0x7f(Some("<unk>"), true, &["<|sp|>"]);
     let mut native = NativeEncoder::from_tokenizer(&hf).unwrap();
     native.misses_wait = true;
 
@@ -11648,8 +11752,6 @@ fn piece_session_parallel_branch_preserves_added_and_at_start() {
 
     let long_plain = "a ".repeat(40_000);
     let long_added = format!("{}<|strip|> {}", "a ".repeat(20_000), "a ".repeat(20_000));
-    assert!(NativeEncoder::worth_the_pool(&long_plain));
-    assert!(NativeEncoder::worth_the_pool(&long_added));
     assert!(
         native.units(&long_plain, true, false).as_slice().len() >= 2,
         "long_plain must cut into >= 2 units so encode_units takes its parallel branch"
@@ -11695,6 +11797,8 @@ fn piece_session_parallel_branch_preserves_added_and_at_start() {
         .build()
         .expect("4-thread pool");
     pool.install(|| {
+        assert!(NativeEncoder::worth_the_pool(&long_plain));
+        assert!(NativeEncoder::worth_the_pool(&long_added));
         for (label, text, added, at_start, want) in [
             (
                 "long_plain_at_start",
@@ -11774,4 +11878,120 @@ fn piece_session_parallel_branch_preserves_added_and_at_start() {
             .expect("leaf encode_into");
         assert_eq!(ids, want, "leaf {label}");
     }
+}
+
+#[test]
+fn piece_session_pool_handoff_releases_inside_guard_at_64kib() {
+    let (hf, mut native) = waiting_fixture();
+    native.processors = 1;
+    let model = hf.get_model();
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("4-thread pool");
+    pool.install(|| {
+        for len in [
+            PARALLEL_MIN_BYTES - 1,
+            PARALLEL_MIN_BYTES,
+            PARALLEL_MIN_BYTES + 1,
+        ] {
+            let text = "a".repeat(len);
+            if len == PARALLEL_MIN_BYTES {
+                assert!(NativeEncoder::worth_the_pool(&text));
+                assert_eq!(
+                    native.units(&text, true, false).as_slice().len(),
+                    1,
+                    "64 KiB plain ASCII qualifies for pool handoff yet stays one unit"
+                );
+            }
+            let mut ids = Vec::new();
+            let mut session = native.open_piece_session(len + 16);
+            assert_eq!(
+                native.inside.load(Ordering::Relaxed),
+                0,
+                "open_piece_session must not increment inside before first serial piece"
+            );
+            session
+                .encode_into(Some(model), "hi", false, true, &mut ids)
+                .expect("warm serial piece");
+            assert_eq!(native.inside.load(Ordering::Relaxed), 1);
+            session
+                .encode_into(Some(model), &text, false, false, &mut ids)
+                .expect("boundary piece");
+            if len >= PARALLEL_MIN_BYTES {
+                assert_eq!(
+                    native.inside.load(Ordering::Relaxed),
+                    0,
+                    "pool handoff must release the session's inside guard (len={len})"
+                );
+                assert!(
+                    native.piece_cache_for_call().last_long.is_none(),
+                    "single-thread handoff at len={len} must not see self as contention"
+                );
+                // Resuming serial work re-acquires the inside guard once.
+                session
+                    .encode_into(Some(model), "ok", false, false, &mut ids)
+                    .expect("resume serial");
+                assert_eq!(native.inside.load(Ordering::Relaxed), 1);
+            } else {
+                assert_eq!(native.inside.load(Ordering::Relaxed), 1);
+            }
+            drop(session);
+            assert_eq!(native.inside.load(Ordering::Relaxed), 0);
+        }
+    });
+}
+
+#[test]
+fn piece_session_resume_does_not_repeat_calls_to_read_or_reads_back() {
+    // Audit check 1 (`warmed`): resuming serial work after a rollback releases the borrow must
+    // not decrement `calls_to_read` a second time for the same prompt.
+    let hf_dec = byte_level_tokenizer_without_0x7f(Some("<missing>"), false, &[]);
+    let dec = NativeEncoder::from_tokenizer(&hf_dec).unwrap();
+    dec.piece_cache_for_call().calls_to_read = 5;
+    {
+        let mut ids = Vec::new();
+        let mut session = dec.open_piece_session(128);
+        session
+            .encode_into(Some(hf_dec.get_model()), "ok", false, true, &mut ids)
+            .expect("first serial decrements calls_to_read once");
+        assert!(session
+            .encode_into(Some(hf_dec.get_model()), "ok \x7F", false, false, &mut ids)
+            .is_err());
+        session
+            .encode_into(Some(hf_dec.get_model()), "ok", false, false, &mut ids)
+            .expect("resumed serial must not decrement calls_to_read again");
+    }
+    assert_eq!(
+        dec.piece_cache_for_call().calls_to_read,
+        4,
+        "calls_to_read must decrement at most once per PieceSession"
+    );
+
+    // Audit check 2 (`read_back_done`): resuming serial work after a rollback on a long prompt
+    // must not invoke `reads_back` (updating `last_long`) a second time.
+    let mut dec_rb = NativeEncoder::from_tokenizer(&hf_dec).unwrap();
+    dec_rb.processors = 1;
+    {
+        let mut ids = Vec::new();
+        let mut session = dec_rb.open_piece_session(READ_BACK_MIN_BYTES + 64);
+        session
+            .encode_into(Some(hf_dec.get_model()), "ok", false, true, &mut ids)
+            .expect("first serial clears last_long when uncontended");
+        assert!(session
+            .encode_into(Some(hf_dec.get_model()), "ok \x7F", false, false, &mut ids)
+            .is_err());
+        // Simulate another active encoder before resuming serial work on the same session:
+        // because `read_back_done` is already true, `reads_back` must not fire a second time.
+        let _other = Inside(&dec_rb.inside);
+        dec_rb.inside.fetch_add(1, Ordering::Relaxed);
+        session
+            .encode_into(Some(hf_dec.get_model()), "ok", false, false, &mut ids)
+            .expect("resumed serial skips second reads_back");
+    }
+    assert!(
+        dec_rb.piece_cache_for_call().last_long.is_none(),
+        "reads_back must run at most once per PieceSession"
+    );
 }

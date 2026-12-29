@@ -7044,46 +7044,12 @@ mod tests {
     }
 
     #[test]
-    fn piece_session_fallback_rollback_borrow_release_parallel_and_64_thread_race() {
-        use std::sync::{Arc, Barrier};
-
+    fn piece_session_fallback_rollback_in_encode_segments() {
         let k3 = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
         // Regex-splitting ByteLevel native encoder missing 0x7F so `"ok \x7F"` pushes
         // `"ok"` into `ids` before declining on `" \x7F"`, exercising mid-piece rollback.
-        let declining = {
-            use tokenizers::{
-                decoders::byte_level::ByteLevel as HfByteLevelDecoder,
-                models::bpe::{Merges, Vocab, BPE},
-                pre_tokenizers::byte_level::ByteLevel as HfByteLevelPre,
-                Tokenizer as HfTokenizer,
-            };
-            let mut vocab = Vocab::default();
-            let mut next_escape = 0x100u32;
-            for b in 0u8..=255 {
-                let ch = if (b'!'..=b'~').contains(&b)
-                    || (0xA1..=0xAC).contains(&b)
-                    || (0xAE..=0xFF).contains(&b)
-                {
-                    char::from(b)
-                } else {
-                    let c = char::from_u32(next_escape).unwrap();
-                    next_escape += 1;
-                    c
-                };
-                if b != 0x7F {
-                    vocab.insert(ch.to_string(), u32::from(b));
-                }
-            }
-            let mut bpe = BPE::builder()
-                .vocab_and_merges(vocab, Merges::new())
-                .build()
-                .unwrap();
-            bpe.unk_token = Some("<unk>".to_owned());
-            let mut hf = HfTokenizer::new(bpe);
-            hf.with_pre_tokenizer(Some(HfByteLevelPre::new(false, true, true)));
-            hf.with_decoder(Some(HfByteLevelDecoder::new(false, true, true)));
-            NativeEncoder::from_tokenizer(&hf).unwrap()
-        };
+        let hf = crate::native::byte_level_tokenizer_without_0x7f(Some("<unk>"), false, &[]);
+        let declining = NativeEncoder::from_tokenizer(&hf).unwrap();
         assert!(declining.encode(None, "ok", false).is_ok());
         assert!(declining.encode(None, "ok \x7F", false).is_err());
 
@@ -7149,26 +7115,32 @@ mod tests {
             assert_eq!(got, base, "fallback rollback at {pos}: vs fallback base");
             assert_eq!(got, *want_lit, "fallback rollback at {pos}: vs literals");
         }
+    }
 
-        {
-            let mut ids = Vec::new();
-            let mut session = declining.open_piece_session(32);
-            session
-                .encode_into(None, "ok", false, false, &mut ids)
-                .unwrap();
-            assert_eq!(ids, [b'o' as u32, b'k' as u32]);
-            assert!(session
-                .encode_into(None, "ok \x7F", false, false, &mut ids)
-                .is_err());
-            assert_eq!(ids, [b'o' as u32, b'k' as u32], "exact rollback on Err");
-            let re = declining.encode(None, "ok", false).unwrap();
-            assert_eq!(
-                re,
-                [b'o' as u32, b'k' as u32],
-                "re-entry after Err borrow release"
-            );
-        }
+    #[test]
+    fn piece_session_direct_rollback_and_reentry() {
+        let hf = crate::native::byte_level_tokenizer_without_0x7f(Some("<unk>"), false, &[]);
+        let declining = NativeEncoder::from_tokenizer(&hf).unwrap();
+        let mut ids = Vec::new();
+        let mut session = declining.open_piece_session(32);
+        session
+            .encode_into(None, "ok", false, false, &mut ids)
+            .unwrap();
+        assert_eq!(ids, [b'o' as u32, b'k' as u32]);
+        assert!(session
+            .encode_into(None, "ok \x7F", false, false, &mut ids)
+            .is_err());
+        assert_eq!(ids, [b'o' as u32, b'k' as u32], "exact rollback on Err");
+        let re = declining.encode(None, "ok", false).unwrap();
+        assert_eq!(
+            re,
+            [b'o' as u32, b'k' as u32],
+            "re-entry after Err borrow release"
+        );
+    }
 
+    #[test]
+    fn piece_session_parallel_handoff_in_four_thread_pool() {
         let cut_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             cut_dir.path().join("tiktoken.model"),
@@ -7194,12 +7166,16 @@ mod tests {
         let k3_cut = TiktokenTokenizer::from_dir(cut_dir.path()).unwrap();
         let native = k3_cut.native.as_deref().expect("k3 byte vocab uses native");
         let long = "a ".repeat(40_000);
-        assert!(NativeEncoder::worth_the_pool(&long));
+        assert!(
+            native.unit_count_for_test(&long, true, false) >= 2,
+            "long text must cut into >= 2 units so encode_units takes its parallel branch"
+        );
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()
             .unwrap();
         pool.install(|| {
+            assert!(NativeEncoder::worth_the_pool(&long));
             let mut ids = Vec::new();
             let mut session = native.open_piece_session(long.len() + 4);
             session
@@ -7212,6 +7188,11 @@ mod tests {
             want.extend(long.bytes().map(u32::from));
             assert_eq!(ids, want);
         });
+    }
+
+    #[test]
+    fn piece_session_64_thread_cold_tokenizer_race() {
+        use std::sync::{Arc, Barrier};
 
         let make_k3_dir = |tag_base: u32, extra_merge: &[u8]| {
             let dir = tempfile::tempdir().unwrap();
