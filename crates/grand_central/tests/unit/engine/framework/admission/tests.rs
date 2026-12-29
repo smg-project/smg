@@ -42,6 +42,7 @@ use crate::{
 
 mod charged;
 mod drift;
+pub(super) mod due_refresh;
 mod follows;
 pub(super) mod index;
 mod interleaved;
@@ -2546,7 +2547,7 @@ async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_sweep() {
+async fn dropping_a_pool_before_a_join_prunes_its_index_entries_and_deadlines() {
     use std::sync::atomic::AtomicUsize;
 
     const EXISTING: usize = 16;
@@ -2607,10 +2608,15 @@ async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_
         0,
         "the join's pass must drop the index entries of the keys it retires"
     );
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        0,
+        "and their deadlines"
+    );
     assert!(index::index_matches_bindings(&admitted));
 
-    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune the old
-    // deadline while keeping worker 0's current binding and deadline.
+    // Rejoin worker 0 with a later deadline before the sweep, which must keep worker 0's
+    // current binding and deadline.
     let t1 = t0 + Duration::from_secs(1);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t1);
     monitor.flush_pushed_for_test();
@@ -2633,7 +2639,7 @@ async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_
         assert_eq!(
             kept.expiries.len(),
             1,
-            "sweep must prune departed and superseded deadlines"
+            "only the rejoined worker's deadline is indexed"
         );
     }
     assert!(index::index_matches_bindings(&admitted));
@@ -2823,8 +2829,8 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     admitted.refresh(&clock, t_old);
     assert_eq!(
         admitted.kept.lock().expiries.len(),
-        EXISTING * 2,
-        "refresh at a retired deadline must not run restate_expired or pop obsolete entries"
+        EXISTING,
+        "a join takes the retired deadlines out, and a refresh at one of them ends no live one"
     );
 
     let t2 = t1 + MAX_AGE + Duration::from_secs(1);
@@ -2890,7 +2896,7 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() {
+async fn a_live_expiry_beside_a_retired_batch_meets_no_retired_deadline() {
     const RETIRED: usize = 16;
     let registry = Arc::new(WorkerRegistry::new());
     let mut retired: Vec<Arc<dyn Worker>> = Vec::with_capacity(RETIRED);
@@ -2959,7 +2965,11 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
     admitted.staffed(&lim_c, 0, (&empty, &[], None), None, &clock, t2);
-    assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
+    assert_eq!(
+        admitted.kept.lock().expiries.len(),
+        2,
+        "the join must take the retired deadlines out, so that no request drains them"
+    );
     assert!(admitted.valid_through.load(Relaxed) < clock.micros(t1 + MAX_AGE));
 
     let restates_live1 = admitted
@@ -2999,12 +3009,12 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     );
     assert_eq!(
         admitted.kept.lock().expiries.len(),
-        RETIRED + 2,
-        "refreshing a live expiry must not drain retired future deadlines from expiries"
+        1,
+        "refreshing a live expiry must take that deadline out and no other"
     );
 
     admitted.refresh(&clock, t1 + MAX_AGE + Duration::from_millis(1));
-    assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
+    assert_eq!(admitted.kept.lock().expiries.len(), 1);
     assert_eq!(
         admitted
             .verdicts(&lim_b, Some(-100))
@@ -3023,15 +3033,15 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
     assert_eq!(
         admitted.kept.lock().expiries.len(),
-        RETIRED + 2,
-        "second live expiry before sweep must still leave retired entries for sweep"
+        0,
+        "the second live expiry must leave no deadline"
     );
 
     admitted.swept(&clock, t2 + MAX_AGE + Duration::from_millis(10));
     assert_eq!(
         admitted.kept.lock().expiries.len(),
         0,
-        "sweep must prune retired and expired deadlines off the request path"
+        "sweep must add no deadline of a worker whose value ended"
     );
 }
 
