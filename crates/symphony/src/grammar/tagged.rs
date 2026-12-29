@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     format::Whitespace,
-    tagged::{assembler::TAGS, Spelling},
+    tagged::{assembler::TAGS, Placement, Spelling},
 };
 
 const FUNCTION_OPEN: &str = TAGS[0];
@@ -25,11 +25,13 @@ pub(super) fn calls(
     markers: &CallMarkers<'_>,
     ways_in: &[WayIn<'_>],
     spelling: Spelling,
+    placement: Placement,
     tools: &[&Tool],
     count: Count<'_>,
 ) -> Grammar {
     let values = Values {
         spelling,
+        placement,
         call_exits: &markers.call_exits,
     };
     let calls = tools.iter().map(|tool| {
@@ -48,6 +50,7 @@ pub(super) fn calls(
 /// The engine takes the table's out-of-arguments terminals wherever they stand inside a call.
 struct Values<'a> {
     spelling: Spelling,
+    placement: Placement,
     call_exits: &'a [&'a str],
 }
 
@@ -78,6 +81,12 @@ impl Values<'_> {
         };
         match shape(property, definitions, || self.text().value) {
             Some(("string", Grammar::AnyText { .. })) => self.text(),
+            // Direct placement keeps every byte between the tags, so a string enum takes no
+            // framing newlines.
+            Some(("string", value)) => Slot {
+                value,
+                newlines: self.placement == Placement::OwnLine,
+            },
             Some(("boolean", _)) => pinned(words(json!({"type": "boolean"}), ["True", "False"])),
             Some(("null", _)) => pinned(words_only(["null", "None"])),
             Some(("object" | "array", value)) => match self.spelling {
@@ -167,7 +176,7 @@ mod tests {
     use serde_json::json as value;
 
     use super::*;
-    use crate::{format::CallSyntax, formats, tagged::Placement, testing::tool};
+    use crate::{format::CallSyntax, formats, testing::tool};
 
     fn weather_tools() -> Vec<Tool> {
         vec![
@@ -306,6 +315,36 @@ mod tests {
             slots[3]["content"]["elements"][3], text,
             "an object as Python's text"
         );
+    }
+
+    #[test]
+    fn direct_placement_leaves_string_enums_without_framing_newlines() {
+        let units = value!({"type": "or", "elements": [
+            {"type": "const_string", "value": "c"},
+            {"type": "const_string", "value": "f"},
+        ]});
+        let days =
+            value!({"type": "json_schema", "json_schema": {"type": "integer", "minimum": 1}});
+        for format in [
+            formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct)),
+            formats::seed_oss(),
+        ] {
+            let payload = format
+                .grammar(&weather_tools(), false, false)
+                .expect("a grammar")
+                .payload();
+            let slots = payload["format"]["tags"][0]["content"]["elements"]
+                .as_array()
+                .expect("five slots");
+            let key = value!({"type": "const_string", "value": "units"});
+            assert_eq!(
+                slots[4]["content"],
+                text_slot(key, units.clone()),
+                "{}",
+                format.name()
+            );
+            assert_eq!(slots[1], slot("days", days.clone()), "{}", format.name());
+        }
     }
 
     #[test]

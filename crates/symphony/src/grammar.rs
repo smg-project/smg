@@ -865,11 +865,11 @@ impl Format {
                 let ways_in = self.ways_into_block(markers, options);
                 (keyed::calls(markers, &ways_in, tags, &named, count), true)
             }
-            CallSyntax::Tagged(spelling, _) => {
+            CallSyntax::Tagged(spelling, placement) => {
                 let markers = markers?;
                 let ways_in = self.ways_into_block(markers, options);
                 (
-                    tagged::calls(markers, &ways_in, *spelling, &named, count),
+                    tagged::calls(markers, &ways_in, *spelling, *placement, &named, count),
                     true,
                 )
             }
