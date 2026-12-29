@@ -1355,7 +1355,7 @@ fn model_worker_snapshot_isolates_native_realtime_index_per_model() {
             .connection_mode(ConnectionMode::Grpc)
             .health_config(no_health_check())
             .models(WorkerModels::Multi(vec![
-                ModelCard::new("model-a"),
+                ModelCard::new("model-a").with_alias("alias-a"),
                 ModelCard::new("model-b"),
             ]))
             .label(REALTIME_NATIVE_CAPABILITIES_LABEL, encoded)
@@ -1372,6 +1372,12 @@ fn model_worker_snapshot_isolates_native_realtime_index_per_model() {
     assert_eq!(view_a.worker_count(), 1);
     assert_eq!(view_a.worker_facts().len(), 1);
     assert!(view_a.member_index().is_some());
+    assert!(snap_a.routing().native_realtime_view("alias-a").is_some());
+    assert!(registry
+        .get_routing_snapshot("alias-a")
+        .routing()
+        .native_realtime_view("alias-a")
+        .is_some());
     assert!(snap_a.routing().native_realtime_view("model-b").is_none());
 
     let snap_b = registry.get_routing_snapshot("model-b");
