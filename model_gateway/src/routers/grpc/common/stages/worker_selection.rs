@@ -3204,6 +3204,7 @@ impl WorkerSelectionStage {
             if !pool.is_empty() {
                 let processing: Vec<&Arc<dyn Worker>> = pool
                     .iter()
+                    .filter(|w| !is_moriio_worker(w.as_ref()))
                     .filter(|w| accepts_media_refs(w.as_ref()) || media.exempts(w.as_ref()))
                     .collect();
                 if processing.is_empty() {
@@ -6473,6 +6474,59 @@ mod tests {
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
+        }
+
+        #[test]
+        fn a_controllers_pick_goes_to_a_pair_that_grpc_can_run() {
+            use smg_worker::identity::basic::MORIIO_CONNECTOR;
+
+            counted_alone(|_| async move {
+                const MORIIO: [&str; 2] = ["grpc://127.0.0.1:8425", "grpc://127.0.0.1:8426"];
+                const NIXL: [&str; 2] = ["grpc://127.0.0.1:8427", "grpc://127.0.0.1:8428"];
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+                let tell = |pair: [&str; 2], connector: &str| {
+                    for (url, role) in pair.into_iter().zip([Role::Prefill, Role::Decode]) {
+                        let label = Some(("kv_connector", connector));
+                        tell_labelled(&holder, &store, url, role, ("vllm", 0), label);
+                    }
+                };
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell(MORIIO, MORIIO_CONNECTOR);
+                    let app = gateway_following_a_pair(address, MORIIO).await;
+                    tell(NIXL, NIXL_CONNECTOR);
+                    let all = || {
+                        let workers = app.worker_registry.get_all();
+                        workers.len() == 4 && workers.iter().all(|worker| worker.is_healthy())
+                    };
+                    until("the second pair the controller told", all).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    // The controller deals its pairs in turn, so some of its picks name MoRIIO first.
+                    let mut by_the_controller = 0;
+                    for _ in 0..8 {
+                        let mut ctx = generate_ctx(&app);
+                        let counted = execute_recorded(&stage, &mut ctx).await;
+                        let (asked, own) = counted.expect("a pair");
+                        let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                        assert_eq!([prefill.as_str(), decode.url()], NIXL, "({asked}, {own})");
+                        by_the_controller += usize::from(asked > 0 && own == 0);
+                    }
+                    assert!(by_the_controller >= 4, "{by_the_controller} of 8");
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
         }
 
         #[test]
@@ -19511,6 +19565,147 @@ mod tests {
             error::extract_error_code_from_response(&refusal),
             "context_length_exceeded"
         );
+    }
+
+    #[tokio::test]
+    async fn references_that_moriio_workers_alone_process_are_refused_for_good() {
+        use smg_worker::identity::basic::MORIIO_CONNECTOR;
+
+        let (moriio, nixl) = (Some(MORIIO_CONNECTOR), Some(NIXL_CONNECTOR));
+        let refs = || with_refs(VISION_ENCODER);
+        let plain = || VISION_ENCODER.to_vec();
+        let registry = refs_pool(
+            "test-model",
+            &[
+                (9040, WorkerType::Prefill, refs(), moriio, None),
+                (9041, WorkerType::Decode, refs(), moriio, None),
+                (9042, WorkerType::Prefill, plain(), nixl, None),
+                (9043, WorkerType::Decode, plain(), nixl, None),
+            ],
+        );
+        let single = serde_json::json!({"n": 1});
+        let answer = selected_refs_pairs(&registry, &refs_plan(true), single).await;
+        let refusal = answer.expect_err("no pair that gRPC can run takes it");
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "no_media_ref_capable_worker"
+        );
+        assert!(!is_retryable_response(&refusal));
+    }
+
+    #[tokio::test]
+    async fn a_text_request_goes_to_a_moriio_pair_only_where_no_other_pair_is() {
+        use smg_worker::{identity::basic::MORIIO_CONNECTOR, settings::PdPairingMode};
+
+        use crate::{
+            config::types::RoutingKeyOverrideConfig,
+            routers::common::placement::tests::hearing_pairs_on,
+        };
+
+        let side = |port, role, connector| (port, role, Vec::new(), Some(connector), None);
+        let moriio = [
+            side(9030, WorkerType::Prefill, MORIIO_CONNECTOR),
+            side(9032, WorkerType::Decode, MORIIO_CONNECTOR),
+        ];
+        let nixl = [
+            side(9031, WorkerType::Prefill, NIXL_CONNECTOR),
+            side(9033, WorkerType::Decode, NIXL_CONNECTOR),
+        ];
+        let model_id = "test-model";
+        let alone = refs_pool(model_id, &moriio);
+        let mixed = refs_pool(model_id, &[moriio, nixl].concat());
+        let (prefill_decode, with_encoders) = (
+            WorkerSelectionMode::PrefillDecode,
+            WorkerSelectionMode::EncodePrefillDecode,
+        );
+        for (engine, pairing, mode) in [
+            (false, PdPairingMode::Lenient, prefill_decode),
+            (false, PdPairingMode::Off, prefill_decode),
+            (false, PdPairingMode::Lenient, with_encoders),
+            (true, PdPairingMode::Lenient, prefill_decode),
+            (true, PdPairingMode::Off, prefill_decode),
+        ] {
+            for (registry, placed) in [(&alone, pair_at(9030, 9032)), (&mixed, pair_at(9031, 9033))]
+            {
+                let policies = PolicyRegistry::for_engine(
+                    PolicyConfig::RoundRobin,
+                    RoutingKeyOverrideConfig::default(),
+                );
+                let policies = if engine {
+                    policies
+                } else {
+                    PolicyRegistry::new(PolicyConfig::RoundRobin)
+                };
+                let policies = policies.with_pd_pairing_mode(pairing);
+                let _heard = engine.then(|| hearing_pairs_on(&policies, false));
+                let stage =
+                    WorkerSelectionStage::new(Arc::clone(registry), Arc::new(policies), mode, None);
+                let mut seen = std::collections::BTreeSet::new();
+                for _ in 0..4 {
+                    let mut first = prepared_ctx(Arc::clone(registry), None);
+                    stage.execute(&mut first).await.expect("a pair");
+                    let mut again = dispatch_ctx(model_id, grpc_wire(RuntimeType::Vllm));
+                    let request = ProtoGenerateRequest::Vllm(Box::default());
+                    let plan = ExecutionPlan::PrefillDecode(request);
+                    stage.reselect(&mut again, &plan).await.expect("a pair");
+                    for workers in [first.state.workers, again.workers] {
+                        let workers = workers.expect("the selection");
+                        let sides = (workers.prefill_worker(), workers.decode_worker());
+                        let (Some(prefill), Some(decode)) = sides else {
+                            panic!("both sides of a pair");
+                        };
+                        seen.insert((prefill.url().to_owned(), decode.url().to_owned()));
+                    }
+                }
+                let what = format!("engine {engine}, {pairing:?}, {mode:?}");
+                assert_eq!(seen, [placed].into(), "{what}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_moriio_worker_does_not_stop_the_overload_fallback() {
+        use smg_worker::identity::basic::MORIIO_CONNECTOR;
+
+        use crate::{
+            config::types::RoutingKeyOverrideConfig,
+            routers::common::placement::tests::hearing_pairs_on,
+        };
+
+        let side = |port, role, connector| (port, role, Vec::new(), Some(connector), None);
+        let fleet = [
+            side(9030, WorkerType::Prefill, MORIIO_CONNECTOR),
+            side(9031, WorkerType::Prefill, NIXL_CONNECTOR),
+            side(9032, WorkerType::Decode, MORIIO_CONNECTOR),
+            side(9033, WorkerType::Decode, NIXL_CONNECTOR),
+        ];
+        for engine in [false, true] {
+            for overloaded in ["grpc://127.0.0.1:9031", "grpc://127.0.0.1:9033"] {
+                let registry = refs_pool("test-model", &fleet);
+                let worker = registry.get_by_url(overloaded).expect("registered");
+                registry.set_worker_overloaded(&worker, true);
+                let policies = if engine {
+                    let keys = RoutingKeyOverrideConfig::default();
+                    PolicyRegistry::for_engine(PolicyConfig::RoundRobin, keys)
+                } else {
+                    PolicyRegistry::new(PolicyConfig::RoundRobin)
+                };
+                let _heard = engine.then(|| hearing_pairs_on(&policies, false));
+                let stage = WorkerSelectionStage::new(
+                    Arc::clone(&registry),
+                    Arc::new(policies),
+                    WorkerSelectionMode::PrefillDecode,
+                    None,
+                );
+                let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+                let placed = stage.execute(&mut ctx).await;
+                let what = format!("engine {engine}, {overloaded} overloaded");
+                assert!(placed.is_ok(), "{what}: {:?}", placed.err());
+                let workers = ctx.state.workers.expect("the selection");
+                let decode = workers.decode_worker().expect("a pair's decode");
+                assert_eq!(decode.url(), "grpc://127.0.0.1:9033", "{what}");
+            }
+        }
     }
 
     fn off_pairing_pd_stage(worker_registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {

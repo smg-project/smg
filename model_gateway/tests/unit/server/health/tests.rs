@@ -1158,6 +1158,8 @@ async fn text_fallback_respects_the_whole_decode_pool_and_runtime() {
         }
         assert!(ready(&config));
         if runtime == RuntimeType::Vllm {
+            add(9505, WorkerType::Decode, "a", runtime, true);
+            assert!(ready(&config), "beside an idle MoRIIO decode");
             registry.remove_by_url(PREPARED_DECODE).unwrap();
             add(9503, WorkerType::Decode, "a", runtime, true);
             assert!(!ready(&config));
