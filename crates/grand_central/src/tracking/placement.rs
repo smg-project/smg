@@ -1058,6 +1058,11 @@ impl Placement<'_> {
     }
 
     #[cfg(feature = "follower")]
+    pub(super) fn is_remote_link(&self) -> bool {
+        self.held.guard().is_some_and(DecisionGuard::is_remote_link)
+    }
+
+    #[cfg(feature = "follower")]
     pub(super) fn try_sent_on_session(
         &mut self,
         side: Side,
@@ -1225,38 +1230,6 @@ impl Placement<'_> {
             ..outcome
         };
         self.end(side, outcome, || at);
-    }
-
-    #[cfg(feature = "follower")]
-    pub(super) fn reported_prefill_deferred(
-        &mut self,
-        outcome: Outcome,
-        at: Instant,
-    ) -> Option<DeferredClose> {
-        let Some(held) = self.held.guard() else {
-            self.encoders
-                .riders_end(Side::Prefill, Some(&outcome), || at);
-            return None;
-        };
-        let outcome = Outcome {
-            duration_micros: held.since_sent(Side::Prefill, at),
-            ..outcome
-        };
-        if self.encoders.rides() {
-            let told = Outcome {
-                side: Side::Prefill,
-                served: WorkerId(0),
-                ..outcome
-            };
-            self.encoders.riders_end(Side::Prefill, Some(&told), || at);
-        }
-        let held = self.held.guard_mut()?;
-        let outcome = Outcome {
-            side: Side::Prefill,
-            served: held.target().id,
-            ..outcome
-        };
-        held.completed_prefill_deferred(&outcome, at)
     }
 
     fn end(&mut self, side: Side, outcome: Outcome, at: impl FnOnce() -> Instant + Copy) {

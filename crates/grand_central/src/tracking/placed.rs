@@ -1365,7 +1365,7 @@ impl ByEngine {
         guard: WorkerLoadGuard,
         expected: u64,
     ) -> Result<WorkerLoadGuard, (WorkerLoadGuard, SessionGone)> {
-        let (taken, primary, teardown) = {
+        let (taken, primary) = {
             let mut slot = self.side.lock();
             match &mut *slot {
                 SideSlot::DropOnly(t) => {
@@ -1379,6 +1379,11 @@ impl ByEngine {
                     return Ok(Self::attach_sent_guard(guard, target));
                 }
                 SideSlot::Unsent(side) => {
+                    if !side.is_remote_link() {
+                        let taken = slot.take_for_send();
+                        drop(slot);
+                        return Ok(self.finish_taken_send(guard, taken, false));
+                    }
                     // Record the primary guard ahead of `try_sent_on_session`, matching `send()`.
                     let target = side.in_flight_target();
                     let primary = target.and_then(|(door, (worker, rank), lease)| {
@@ -1389,31 +1394,26 @@ impl ByEngine {
                             InProcess::primary_guard_added(door, worker, rank, lease)
                         }
                     });
-                    let teardown = match side.try_sent_on_session(expected) {
-                        Ok(teardown) => teardown,
-                        Err((gone, teardown)) => {
-                            debug_assert!(
-                                target.is_none(),
-                                "only remote link guards reject on session"
-                            );
-                            drop(slot);
-                            if let Some(teardown) = teardown {
-                                teardown.finish();
-                            }
-                            return Err((guard, gone));
+                    if let Err((gone, teardown)) = side.try_sent_on_session(expected) {
+                        debug_assert!(
+                            target.is_none(),
+                            "only remote link guards reject on session"
+                        );
+                        drop(slot);
+                        if let Some(teardown) = teardown {
+                            teardown.finish();
                         }
-                    };
-                    (slot.take_for_send(), primary, teardown)
+                        return Err((guard, gone));
+                    }
+                    (slot.take_for_send(), primary)
                 }
             }
         };
-        if let Some(teardown) = teardown {
-            teardown.finish();
-        }
-        let (side, target) = match taken {
+        let (mut side, target) = match taken {
             Ok(pair) => pair,
             Err(target) => return Ok(Self::attach_sent_guard(guard, target)),
         };
+        side.flush_held_prefill();
         Ok(self.finish_sent_side(guard, side, target, primary, false))
     }
 
@@ -1467,15 +1467,12 @@ impl ByEngine {
         }
     }
 
-    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
-        let taken = {
-            let mut slot = self.side.lock();
-            if let SideSlot::DropOnly(t) = *slot {
-                drop(slot);
-                return attach_in_flight(t, guard);
-            }
-            slot.take_for_send()
-        };
+    fn finish_taken_send(
+        &self,
+        guard: WorkerLoadGuard,
+        taken: Result<(Box<PlacementSide>, Option<InFlightTarget>), Option<InFlightTarget>>,
+        keeping_end: bool,
+    ) -> WorkerLoadGuard {
         match taken {
             Ok((mut side, target)) => {
                 // Record the primary guard ahead of `side.sent()` so flipping `Listed::sent` never
@@ -1493,6 +1490,18 @@ impl ByEngine {
             }
             Err(target) => Self::attach_sent_guard(guard, target),
         }
+    }
+
+    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
+        let taken = {
+            let mut slot = self.side.lock();
+            if let SideSlot::DropOnly(t) = *slot {
+                drop(slot);
+                return attach_in_flight(t, guard);
+            }
+            slot.take_for_send()
+        };
+        self.finish_taken_send(guard, taken, keeping_end)
     }
 
     #[inline(never)]

@@ -610,25 +610,237 @@ async fn paired_decode_send_flushing_held_prefill_on_full_queue_does_not_deadloc
         }
     }
 
+    for with_outcome in [false, true] {
+        let mut peer = Peer::speaking(4, 2);
+        peer.read_hello().await;
+        let session = peer.link.session().expect("open session");
+        let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+        document.generation = 1;
+        document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        let pair = PairHost::of(engine_of(&document), 2, 0, &peer).paired_with_all();
+        let request = again(&pair);
+        let told = pairs_under(&[pair.rows(1), pair.rows(0)], &[proto::Side::Prefill]);
+        let (_, asked) = pair.host.asked(&mut peer, &request, told).await;
+        let placement = asked.place(&request).expect("controller pair placement");
+        let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+
+        // Finish prefill while decode is still `Later` so the pair holds the prefill end for decode.
+        if with_outcome {
+            let pre_guard = answers.prefill.guard_keeping_end(None);
+            let _ = report(&mut peer).await;
+            answers.prefill.ended(200, || true);
+            drop(pre_guard);
+        } else {
+            let pre_guard = answers.prefill.guard(None);
+            let _ = report(&mut peer).await;
+            drop(pre_guard);
+        }
+        drop(answers.prefill);
+        assert!(silent(&mut peer), "prefill end is held until decode sends");
+
+        let decode = Arc::new(answers.decode);
+        let dec_ahead = decode.ahead(None);
+        let inspector = Arc::new(ReenterDecodeOnWake {
+            decode: Arc::clone(&decode),
+            woke: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&inspector));
+        let mut cx = Context::from_waker(&waker);
+        let mut closed = Box::pin(peer.link.closed());
+        assert!(closed.as_mut().poll(&mut cx).is_pending());
+
+        let filler = Frame::Released(proto::Released::default());
+        for _ in 0..(FRAME_QUEUE - 1) {
+            peer.link.queue_frame(filler.clone());
+        }
+        assert_eq!(
+            peer.link.session(),
+            Some(session),
+            "leaving one slot open keeps the session standing"
+        );
+        assert!(
+            !inspector.woke.load(Ordering::SeqCst),
+            "only the flushed held prefill completion overflows the queue"
+        );
+
+        // Decode's Dispatched fills slot `FRAME_QUEUE`; flushing the held prefill overflows the
+        // queue after `self.side` is unlocked.
+        let Ok(_dec_guard) = decode.try_sent_on_session(dec_ahead, session) else {
+            panic!("decode dispatch taking the last queue slot must succeed");
+        };
+        assert!(
+            inspector.woke.load(Ordering::SeqCst),
+            "closed waker ran (with_outcome={with_outcome})"
+        );
+        assert!(peer.link.session().is_none(), "overflow closed the session");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn paired_decode_send_retiring_preemption_mark_on_nonfull_queue_does_not_deadlock() {
+    use std::{
+        future::Future as _,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        task::{Context, Wake, Waker},
+    };
+
+    use serde_json::json;
+
+    use crate::{document::spec::Admission, tracking::Placed};
+
+    struct DropReenterDecode {
+        decode: Arc<Placed>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Wake for DropReenterDecode {
+        fn wake(self: Arc<Self>) {
+            let _ = self.decode.dispatch_deadline();
+        }
+    }
+
+    impl Drop for DropReenterDecode {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+            let _ = self.decode.dispatch_deadline();
+        }
+    }
+
     let mut peer = Peer::speaking(4, 2);
     peer.read_hello().await;
     let session = peer.link.session().expect("open session");
-    let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
-    document.generation = 1;
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-    let pair = PairHost::of(engine_of(&document), 2, 0, &peer).paired_with_all();
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "prefill": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }],
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "size": 8,
+            "queues": [
+                { "priority": 100, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+                { "priority": 0, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+            ],
+        },
+    }))
+    .expect("admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    document.generation = 1;
+    let catalog = StageRegistry::builtin().holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let pair = PairHost::of(InProcess::new(applied), 2, 0, &peer).paired_with_all();
     let request = again(&pair);
     let told = pairs_under(&[pair.rows(1), pair.rows(0)], &[proto::Side::Prefill]);
     let (_, asked) = pair.host.asked(&mut peer, &request, told).await;
-    let placement = asked.place(&request).expect("controller pair placement");
+    let (placed, wait) = pair.host.engine.preemptible(|| asked.place(&request));
+    let placement = placed.expect("controller pair placement");
+    let wait = wait.expect("preemptible pair wait");
     let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
 
-    // Finish prefill while decode is still `Later` so the pair holds the prefill end for decode.
-    let pre_guard = answers.prefill.guard(None);
+    let pre_guard = answers.prefill.guard_keeping_end(None);
     let _ = report(&mut peer).await;
+    answers.prefill.ended(200, || true);
     drop(pre_guard);
     drop(answers.prefill);
     assert!(silent(&mut peer), "prefill end is held until decode sends");
+
+    let decode = Arc::new(answers.decode);
+    // Timeout a decode_asked attempt so `DecisionGuard::out()` skips decode dispatch on send.
+    let ask = decode
+        .decode_asked(|side, _| side.decode_asked(&pair.host.objects, &request, Duration::ZERO))
+        .expect("decode ask starts");
+    drop(ask);
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    {
+        let waker = Waker::from(Arc::new(DropReenterDecode {
+            decode: Arc::clone(&decode),
+            dropped: Arc::clone(&dropped),
+        }));
+        let mut cx = Context::from_waker(&waker);
+        let mut preempted = Box::pin(wait.preempted());
+        assert!(preempted.as_mut().poll(&mut cx).is_pending());
+        drop(preempted);
+        drop(wait);
+    }
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "mark still holds the waker until held prefill retires the lease"
+    );
+
+    let dec_ahead = decode.ahead(None);
+    let Ok(_dec_guard) = decode.try_sent_on_session(dec_ahead, session) else {
+        panic!("decode send on open non-full queue must succeed");
+    };
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "retiring preemption mark must drop its waker after unlocking decode side"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_paired_decode_send_flushing_held_prefill_wakes_queued_ticket_without_deadlock() {
+    use std::{
+        future::Future as _,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        task::{Context, Wake, Waker},
+    };
+
+    use serde_json::json;
+
+    use crate::{document::spec::Admission, tracking::Placed};
+
+    struct ReenterDecodeOnWake {
+        decode: Arc<Placed>,
+        woke: AtomicBool,
+    }
+
+    impl Wake for ReenterDecodeOnWake {
+        fn wake(self: Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            let _ = self.decode.dispatch_deadline();
+        }
+    }
+
+    let mut peer = Peer::speaking(4, 2);
+    peer.read_hello().await;
+    let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 1, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    document.generation = 1;
+    let catalog = StageRegistry::builtin().holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let pair = PairHost::of(InProcess::new(applied), 1, 0, &peer).paired_with_all();
+    let request = again(&pair);
+
+    let placement = pair.host.engine.place(&request).expect("local pair 1");
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    // Drop unsent prefill so its release is held until decode sends, keeping the admission slot.
+    drop(answers.prefill);
+
+    let Err(Unplaced::Held(ticket)) = pair.host.engine.place(&request) else {
+        panic!("second request must wait on the single prefill admission slot");
+    };
 
     let decode = Arc::new(answers.decode);
     let dec_ahead = decode.ahead(None);
@@ -638,28 +850,15 @@ async fn paired_decode_send_flushing_held_prefill_on_full_queue_does_not_deadloc
     });
     let waker = Waker::from(Arc::clone(&inspector));
     let mut cx = Context::from_waker(&waker);
-    let mut closed = Box::pin(peer.link.closed());
-    assert!(closed.as_mut().poll(&mut cx).is_pending());
+    let mut turn = Box::pin(pair.host.engine.turn(ticket));
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+    assert!(!inspector.woke.load(Ordering::SeqCst));
 
-    let filler = Frame::Released(proto::Released::default());
-    for _ in 0..(FRAME_QUEUE - 1) {
-        peer.link.queue_frame(filler.clone());
-    }
-    assert_eq!(
-        peer.link.session(),
-        Some(session),
-        "leaving one slot open keeps the session standing"
-    );
-    assert!(
-        !inspector.woke.load(Ordering::SeqCst),
-        "only the flushed held prefill completion overflows the queue"
-    );
-
-    // Decode's Dispatched fills slot `FRAME_QUEUE`; flushing the held prefill overflows the queue
-    // and must run session teardown after releasing the side and pair locks.
-    let Ok(_dec_guard) = decode.try_sent_on_session(dec_ahead, session) else {
-        panic!("decode dispatch taking the last queue slot must succeed");
+    let Ok(_dec_guard) = decode.try_sent_on_session(dec_ahead, 1) else {
+        panic!("local decode send must succeed");
     };
-    assert!(inspector.woke.load(Ordering::SeqCst), "closed waker ran");
-    assert!(peer.link.session().is_none(), "overflow closed the session");
+    assert!(
+        inspector.woke.load(Ordering::SeqCst),
+        "flushed local prefill release must wake queued ticket after unlocking decode side"
+    );
 }

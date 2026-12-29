@@ -395,13 +395,6 @@ impl Link {
         self.shared.report(frame, false);
     }
 
-    pub(crate) fn queue_frame_deferred(
-        &self,
-        frame: gateway_frame::Frame,
-    ) -> Option<DeferredClose> {
-        self.shared.report_deferred(frame, false)
-    }
-
     #[cfg(test)]
     pub(crate) fn queue_dispatched_on_session(
         &self,

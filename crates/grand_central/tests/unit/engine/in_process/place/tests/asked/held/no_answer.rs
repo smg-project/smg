@@ -616,3 +616,73 @@ async fn no_fallback_unanswered_releases_engine_issued_ticket_on_one_slot_queue(
         .expect("single slot is immediately free after hold_without_fallback");
     drop(final_slot);
 }
+
+#[tokio::test(start_paused = true)]
+async fn no_fallback_unanswered_host_own_ticket_counts_client_end_only() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let request = host.request();
+
+    // Host-minted `own_ticket` sits on the asked file (`OWN | UNANSWERED`); unanswered
+    // no-fallback retries must release it via `given_up` (`end="client"`), not `end="turn"`.
+    let own1 = own_ticket(&host, &mut peer, &request).await;
+    assert_ne!(own1.id & LeaseId::OWN, 0);
+    assert!(host.engine.asked_waiter(own1.id).is_some());
+    let retry1 = PlaceRequest {
+        ticket: Some(own1),
+        ..host.request()
+    };
+    let asked1 = host
+        .engine
+        .place_asked(&host.link, &host.objects, &retry1, Duration::ZERO)
+        .await;
+    assert!(asked1.by_host().is_some());
+    let (res1, gave_up1) = asked1.place_saying_without_fallback(&retry1);
+    assert!(matches!(res1, Err(Unplaced::Shed { .. })), "got {res1:?}");
+    assert_eq!(gave_up1, None);
+
+    let mut page1 = String::new();
+    host.engine.render_series(&mut page1);
+    let waiting = r#"smg_policy_admission_held{admission="batch"} 0"#;
+    let client_one =
+        r#"smg_policy_admission_tickets_total{admission="batch",band="0",end="client"} 1"#;
+    let turn_zero =
+        r#"smg_policy_admission_tickets_total{admission="batch",band="0",end="turn"} 0"#;
+    assert!(page1.lines().any(|row| row == waiting), "leaked1: {page1}");
+    assert!(
+        page1.lines().any(|row| row == client_one),
+        "expected end=client=1 for host own_ticket: {page1}"
+    );
+    assert!(
+        page1.lines().any(|row| row == turn_zero),
+        "unanswered place_saying_without_fallback must not count end=turn: {page1}"
+    );
+
+    let own2 = own_ticket(&host, &mut peer, &request).await;
+    assert_ne!(own2.id & LeaseId::OWN, 0);
+    assert!(host.engine.asked_waiter(own2.id).is_some());
+    let retry2 = PlaceRequest {
+        ticket: Some(own2),
+        ..host.request()
+    };
+    let asked2 = host
+        .engine
+        .place_asked(&host.link, &host.objects, &retry2, Duration::ZERO)
+        .await;
+    assert!(asked2.hold_without_fallback(&retry2).is_none());
+
+    let mut page2 = String::new();
+    host.engine.render_series(&mut page2);
+    let client_two =
+        r#"smg_policy_admission_tickets_total{admission="batch",band="0",end="client"} 2"#;
+    assert!(page2.lines().any(|row| row == waiting), "leaked2: {page2}");
+    assert!(
+        page2.lines().any(|row| row == client_two),
+        "expected end=client=2 for host own_ticket: {page2}"
+    );
+    assert!(
+        page2.lines().any(|row| row == turn_zero),
+        "unanswered hold_without_fallback must not count end=turn: {page2}"
+    );
+}
