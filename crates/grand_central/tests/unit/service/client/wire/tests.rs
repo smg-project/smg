@@ -502,6 +502,7 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         references_unless_stripped: References::Worker,
         media_hints: true,
         media_detail: true,
+        native_realtime: true,
     };
     let stated = proto::Demands {
         runtime: 7,
@@ -517,6 +518,7 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         references_unless_stripped: proto::demands::References::Worker.into(),
         media_hints: true,
         media_detail: true,
+        native_realtime: true,
     };
     assert_eq!(read(whole), (Some(stated), whole));
     let none = Demands::default();
@@ -546,6 +548,10 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         Demands {
             references: References::Any,
             media_detail: true,
+            ..none
+        },
+        Demands {
+            native_realtime: true,
             ..none
         },
         Demands {

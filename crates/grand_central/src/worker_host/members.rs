@@ -36,6 +36,8 @@ pub struct Members {
     summaries: [Option<Arc<PoolRoutingSummary>>; 4],
     #[cfg(feature = "controller")]
     staged_reach: Option<Arc<[ListReach; 4]>>,
+    #[cfg(feature = "controller")]
+    model: Option<Arc<str>>,
     #[cfg(feature = "in-process")]
     by_role: OnceLock<ByRole>,
     #[cfg(feature = "controller")]
@@ -64,6 +66,8 @@ impl Members {
             summaries,
             #[cfg(feature = "controller")]
             staged_reach: None,
+            #[cfg(feature = "controller")]
+            model: None,
             #[cfg(feature = "in-process")]
             by_role: OnceLock::new(),
             #[cfg(feature = "controller")]
@@ -82,7 +86,10 @@ impl Generation for Members {
 
     #[cfg(feature = "controller")]
     fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
-        let this = Self::uninitialized(Arc::clone(members));
+        let mut this = Self::uninitialized(Arc::clone(members));
+        if members.iter().any(|m| m.is_native_realtime_capable()) {
+            this.model = Some(Arc::from(model_id));
+        }
         this.init_staged(Some(model_id));
         Some(this)
     }
@@ -116,6 +123,8 @@ impl Generation for Members {
                 .is_none()
                 .then(|| self.staged_reach.clone())
                 .flatten(),
+            #[cfg(feature = "controller")]
+            model: self.model.clone(),
             #[cfg(feature = "in-process")]
             by_role: by_role
                 .map(|by_role| self.with_cells(Arc::clone(&by_role.cut)))
@@ -715,7 +724,7 @@ impl Members {
         CUT_PARTS_CALLS.with(|n| n.set(n.get() + 1));
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
-        let mut facts: [Vec<FixedFacts>; 4] = Default::default();
+        let mut facts_out: [Vec<FixedFacts>; 4] = Default::default();
         let mut reach: [Vec<Reach>; 4] = Default::default();
         let mut decode_members = DecodeMembers::default();
         for (member, stated) in self.members.iter().zip(stated) {
@@ -726,13 +735,28 @@ impl Members {
             if at == place(Role::Decode) {
                 decode_members.add_worker(member.as_ref());
             }
+            #[cfg(feature = "controller")]
+            let facts = {
+                let mut facts = stated.facts;
+                if facts.demands.support.native_realtime
+                    && self
+                        .model
+                        .as_deref()
+                        .is_some_and(|model| !member.supports_native_realtime_model(model))
+                {
+                    facts.demands.support.native_realtime = false;
+                }
+                facts
+            };
+            #[cfg(not(feature = "controller"))]
+            let facts = stated.facts;
             workers[at].push(Arc::clone(member));
-            facts[at].push(stated.facts);
+            facts_out[at].push(facts);
             reach[at].push(stated.reach);
         }
         CutParts {
             workers,
-            facts,
+            facts: facts_out,
             reach,
             decode_members,
         }
