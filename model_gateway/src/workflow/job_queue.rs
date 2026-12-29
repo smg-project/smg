@@ -24,6 +24,8 @@ use wfaas::{
     WorkflowInstanceId, WorkflowStatus,
 };
 
+#[cfg(test)]
+use crate::workflow::steps::shared::registration_hold;
 use crate::{
     app_context::AppContext,
     config::{RouterConfig, RoutingMode},
@@ -256,7 +258,8 @@ enum CleanupRemoval {
     Behind,
 }
 
-/// Returns how many registrations the `DELETE` ended. Two cases count as one: a mark left for a
+/// Returns how many registrations the `DELETE` ended, and whether a job or its end took its mark:
+/// with the id released later, that job ended too. Two cases count as one ended: a mark left for a
 /// job that has not saved its state yet, and a mark that is gone when the second listing finds
 /// that the id no longer names the URL. `None` when a listing finds that and no job took this
 /// `DELETE`'s mark: the id was released while the `DELETE` waited, and the registrations at the
@@ -265,7 +268,7 @@ pub(crate) async fn cancel_registration(
     queue: &JobQueue,
     worker_url: &str,
     worker_id: &WorkerId,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<(usize, bool)>, String> {
     let Some(context) = queue.host() else {
         return Err(format!(
             "Job queue shutting down: {} dropped",
@@ -278,7 +281,7 @@ pub(crate) async fn cancel_registration(
         return Ok(None);
     };
     if cancelled > 0 || upsert_running || !add_worker_in_flight(queue, worker_url) {
-        return Ok(Some(cancelled));
+        return Ok(Some((cancelled, false)));
     }
     // The job may have saved its state since the listing above: a second listing catches that, and
     // the job's own read after its save catches the rest.
@@ -292,18 +295,18 @@ async fn cancel_registration_marked(
     context: &AppContext,
     worker_url: &str,
     worker_id: &WorkerId,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<(usize, bool)>, String> {
     let found = cancel_registration_states(context, worker_url, worker_id).await;
     // The mark stays for the job when this listing ended nothing and the job is still to start.
     if matches!(found, Ok(Some((0, false)))) && add_worker_in_flight(queue, worker_url) {
-        return Ok(Some(1));
+        return Ok(Some((1, false)));
     }
     // A mark that is gone was taken by the job or by its end. With the id released as well, that
     // job ended without a worker: this `DELETE` ended the registration.
     let taken = !queue.take_back_cancel_mark(worker_id);
     Ok(match found? {
-        None if taken => Some(1),
-        found => found.map(|(cancelled, _)| cancelled),
+        None if taken => Some((1, true)),
+        found => found.map(|(cancelled, _)| (cancelled, taken)),
     })
 }
 
@@ -379,6 +382,8 @@ async fn cancel_registration_states(
             WorkflowStatus::Paused | WorkflowStatus::Completed | WorkflowStatus::Failed => {}
         }
     }
+    #[cfg(test)]
+    registration_hold::honour(&format!("listed {}", worker_id.as_str())).await;
     Ok(Some((cancelled, upsert_running)))
 }
 

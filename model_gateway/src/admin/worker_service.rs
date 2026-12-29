@@ -27,6 +27,8 @@ use smg_worker::{
 };
 use tracing::warn;
 
+#[cfg(test)]
+use crate::workflow::steps::shared::registration_hold;
 use crate::{
     config::{
         unused_credentials_warning, validate_worker_url, validation::ConfigValidator,
@@ -948,11 +950,11 @@ impl WorkerService {
 
         // An id with no worker is a POST's registration still in flight; removing it cancels that
         // job, which releases the id and the URL when it ends.
-        if self.worker_registry.get(&worker_id).is_none() {
+        let ended_registration = if self.worker_registry.get(&worker_id).is_none() {
             let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
-            let Some(cancelled) = ended else {
+            let Some((cancelled, mark_taken)) = ended else {
                 return Err(WorkerServiceError::NotFound {
                     worker_id: worker_id_raw.to_string(),
                 });
@@ -960,8 +962,13 @@ impl WorkerService {
             if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
                 return Ok(DeleteWorkerResult { worker_id, url });
             }
-        }
+            cancelled > 0 || mark_taken
+        } else {
+            false
+        };
 
+        #[cfg(test)]
+        registration_hold::honour(worker_id.as_str()).await;
         // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
         // goes, one registered under a fresh id stays.
         let mut entries = find_workers_by_url(&self.worker_registry, &url)
@@ -971,6 +978,18 @@ impl WorkerService {
                 Some((id.as_str().to_string(), None))
             })
             .collect::<HashMap<String, Option<u64>>>();
+        // Read after the workers: a retry among them registered once the id had left the URL.
+        let named = self.worker_registry.get_id_by_url_or_reservation(&url);
+        if named.as_ref() != Some(&worker_id) {
+            // The registration that this request ended releases the id, and removes the worker it
+            // had registered.
+            if ended_registration {
+                return Ok(DeleteWorkerResult { worker_id, url });
+            }
+            return Err(WorkerServiceError::NotFound {
+                worker_id: worker_id_raw.to_string(),
+            });
+        }
         // The named worker's own id, not one read back through the URL: a registration landing at
         // the URL between the two reads is not this request's to remove.
         entries.insert(worker_id.as_str().to_string(), None);

@@ -1150,7 +1150,7 @@ async fn a_delete_whose_mark_the_job_took_ended_the_registration_of_the_released
     assert_eq!(registry.get_id_by_url_or_reservation(url), None);
     assert_eq!(
         cancel_registration_marked(queue, &context, url, &taken).await,
-        Ok(Some(1)),
+        Ok(Some((1, true))),
         "the DELETE whose mark the job took ended that registration"
     );
 
@@ -1170,7 +1170,7 @@ async fn a_delete_whose_mark_the_job_took_ended_the_registration_of_the_released
     marks.remove(&kept);
     assert_eq!(
         cancel_registration_marked(queue, &context, url, &kept).await,
-        Ok(Some(0)),
+        Ok(Some((0, true))),
         "a mark that a successful job's end took ended nothing: the removal goes on"
     );
 }
@@ -1192,7 +1192,7 @@ async fn a_delete_ends_nothing_for_a_released_id_and_marks_the_job_of_its_own() 
     );
     assert_eq!(
         cancel_registration(queue, url, &standing).await,
-        Ok(Some(0)),
+        Ok(Some((0, false))),
         "the standing id with nothing in flight ends nothing: the removal goes on"
     );
     QueueTest::hold_url_for_tests(queue, url, Job::REGISTRATION_TYPE);
@@ -1203,7 +1203,7 @@ async fn a_delete_ends_nothing_for_a_released_id_and_marks_the_job_of_its_own() 
 
     assert_eq!(
         cancel_registration(queue, url, &standing).await,
-        Ok(Some(1)),
+        Ok(Some((1, false))),
         "the mark left for a job that is still to start counts as one ended"
     );
     assert!(marks.contains(&standing));
