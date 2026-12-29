@@ -277,12 +277,12 @@ impl SseDecoder {
     /// Callers must drain `next_frame()` to `None` first, or this returns
     /// `Err(SseDecodeError::IncompleteFlush)`.
     pub fn flush(&mut self) -> Option<Result<SseFrame<'static>, SseDecodeError>> {
-        if find_frame_boundary(&self.buf[self.consumed..]).is_some() {
+        if find_frame_boundary(self.rest()).is_some() {
             return Some(Err(SseDecodeError::IncompleteFlush));
         }
 
         self.searched = 0;
-        let remaining = &self.buf[self.consumed..];
+        let remaining = self.rest();
         if remaining.is_empty() {
             return None;
         }
