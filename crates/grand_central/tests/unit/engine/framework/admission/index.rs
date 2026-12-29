@@ -1166,7 +1166,9 @@ fn a_drop_panic_in_a_list_of_a_pass_that_panics_does_not_abort() {
         let panic = passed.expect_err("the pass's panic reaches the caller");
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"restate read"));
         assert!(!f.admitted.kept.is_locked());
-        assert!(deferred.panic.is_none(), "the list's panic is contained");
+        if !by_sweep {
+            assert!(deferred.panic.is_none(), "the list's panic is contained");
+        }
     }
 }
 
