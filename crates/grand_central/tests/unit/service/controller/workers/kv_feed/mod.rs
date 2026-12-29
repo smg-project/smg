@@ -164,11 +164,16 @@ mod tests {
             .collector()
             .on_worker_added(&old, SubscriptionKind::Events)
             .await;
+        let old = f.streaming(FIRST).await;
+        let permits = removals_held().await;
         f.lay(facts(FIRST, WireModes::GRPC, true));
         f.check(async {
-            assert!(f.feed.collector().slot_ids(FIRST).await.1.is_some());
+            while f.feed.collector().slot_ids(FIRST).await != (None, Some(old)) {
+                sleep(POLL).await;
+            }
             f.lay(facts(SECOND, WireModes::GRPC, true));
             f.new_slot(SECOND, None).await;
+            drop(permits);
         })
         .await
         .expect("the worker laid during the first turn takes a slot");
@@ -200,13 +205,11 @@ mod tests {
             assert!(!f.feed.collector().task_ended(FIRST).await);
             assert_eq!(f.lay(facts(FIRST, WireModes::HTTP, true)), row);
             assert_eq!(f.objects.object(row).as_ref(), Some(&id));
-            f.lay(facts(SECOND, WireModes::GRPC, true));
-            f.new_slot(SECOND, None).await;
-            assert_eq!(f.feed.collector().slot_ids(FIRST).await, (None, None));
+            f.freed(FIRST).await;
             assert!(f.feed.collector().task_ended(FIRST).await);
         })
         .await
-        .expect("the feed starts and processes the next worker");
+        .expect("the feed ends the former stream");
     }
 
     #[tokio::test]
@@ -469,6 +472,36 @@ mod tests {
         .await
         .expect("the add behind a slow removal takes its slot");
         assert_eq!(f.feed.collector().slot_ids(FIRST).await, (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_replacement_behind_a_slow_teardown_holds_up_no_other_worker() {
+        let f = Fixture::new();
+        f.lay(facts(FIRST, WireModes::GRPC, true));
+        f.check(async {
+            let old = f.streaming(FIRST).await;
+            let permits = removals_held().await;
+            f.lay(facts(FIRST, WireModes::GRPC, true));
+            while f.feed.collector().slot_ids(FIRST).await != (None, Some(old)) {
+                sleep(POLL).await;
+            }
+            f.lay(facts(SECOND, WireModes::GRPC, true));
+            f.new_slot(SECOND, None).await;
+            assert_eq!(f.feed.collector().slot_ids(FIRST).await, (None, Some(old)));
+
+            // Both wait for the first worker's turn, and only the last one streams.
+            f.lay(facts(FIRST, WireModes::HTTP, true));
+            f.lay(facts(FIRST, WireModes::GRPC, true));
+            drop(permits);
+            let new = f.new_slot(FIRST, Some(old)).await;
+            let registry = f.objects.registry();
+            let id = registry.get_id_by_url(FIRST).expect("the last worker's id");
+            let last = registry.get_by_url(FIRST).expect("the last worker");
+            f.feed.tell(&id, &last).await;
+            assert_eq!(f.feed.collector().slot_ids(FIRST).await, (Some(new), None));
+        })
+        .await
+        .expect("the second worker streams while the first one's teardown waits");
     }
 
     #[tokio::test]

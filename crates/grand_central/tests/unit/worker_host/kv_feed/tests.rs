@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     sync::{Arc, OnceLock},
 };
 
@@ -13,12 +13,13 @@ use smg_worker::{
         kv_cache_event::Data, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared,
         KvCacheEvent, KvEventBatch, KvSnapshotChunk,
     },
+    identity::{basic::Worker, builder::BasicWorkerBuilder},
     kv_events::{port::KvCursor, KvEventCollector},
-    registry::Generation,
+    registry::{self, Generation},
 };
 use tokio::task::JoinSet;
 
-use super::KvFeed;
+use super::{note, Ask, KvFeed, Waiting};
 use crate::{
     engine::view::WorkerId,
     worker_host::{kv_tables::KvSummary, KvHost, KvTables, Objects},
@@ -87,7 +88,15 @@ impl<G: Generation> KvFeed<G> {
     }
 
     pub(crate) async fn reconcile_signals_for_test(&self, told: &mut HashSet<String>) {
-        self.reconcile_signals(told).await;
+        let mut waiting = Waiting::new();
+        self.reconcile_signals(told, &mut waiting);
+        self.apply_all(waiting).await;
+    }
+
+    async fn apply_all(&self, waiting: Waiting) {
+        for changes in waiting.into_values() {
+            self.apply(changes).await;
+        }
     }
 
     pub(crate) async fn reconcile_for_test(
@@ -95,8 +104,26 @@ impl<G: Generation> KvFeed<G> {
         told: &mut HashSet<String>,
         removals: &mut JoinSet<()>,
     ) {
-        self.reconcile(told, removals).await;
+        let mut waiting = Waiting::new();
+        self.reconcile(told, removals, &mut waiting);
+        self.apply_all(waiting).await;
     }
+}
+
+#[test]
+fn a_reset_that_waits_outlives_later_changes_of_its_worker() {
+    let worker: Arc<dyn Worker> = Arc::new(<BasicWorkerBuilder>::new("grpc://127.0.0.1:1").build());
+    let mut waiting = Waiting::new();
+    for ask in [Ask::Told, Ask::Reset, Ask::Signals, Ask::Told] {
+        let id = registry::WorkerId::new();
+        note(&mut waiting, id, Arc::clone(&worker), ask);
+    }
+    let changes: Vec<_> = waiting
+        .into_values()
+        .flat_map(BTreeMap::into_values)
+        .collect();
+    assert_eq!(changes.len(), 1, "one change waits for one worker");
+    assert!(changes[0].ask == Ask::Reset);
 }
 
 pub(super) fn block_tokens(id: u32) -> [u32; BLOCK_SIZE as usize] {
