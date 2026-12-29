@@ -281,7 +281,9 @@ async fn a_store_that_keeps_none_answers_and_forgets_each_turn() {
         } else {
             answer("msg_1", json!([{"type": "text", "text": "hello"}]))
         };
-        let answered = threads.stored(turn.expect("a turn"), sent).await;
+        let turn = turn.expect("a turn");
+        assert!(turn.record.is_none(), "the request is not copied");
+        let answered = threads.stored(turn, sent).await;
         assert_eq!(answered.status(), StatusCode::OK);
         let body = to_bytes(answered.into_body(), usize::MAX)
             .await

@@ -555,27 +555,36 @@ async fn test_v1_messages_thread_store_follows_the_operator_memory_bounds() {
 }
 
 #[tokio::test]
-async fn test_v1_messages_thread_is_answered_and_not_kept_under_history_backend_none() {
-    let config = RouterConfig::builder().history_backend(HistoryBackend::None);
-    let (app, ctx) = Box::pin(app_from_config(config, 18309)).await;
-    let turn = |thread: Value| {
-        json!({
-            "model": "mock-model",
-            "max_tokens": 64,
-            "messages": [{"role": "user", "content": "first"}],
-            "thread": thread
-        })
-    };
+async fn test_v1_messages_thread_is_kept_unless_the_history_backend_is_none() {
+    for (backend, port, continued) in [
+        (HistoryBackend::None, 18309, StatusCode::NOT_FOUND),
+        (HistoryBackend::Oracle, 18310, StatusCode::OK),
+        (HistoryBackend::Postgres, 18311, StatusCode::OK),
+        (HistoryBackend::Redis, 18312, StatusCode::OK),
+    ] {
+        // Both launchers set the memory bounds whatever the backend.
+        let config = RouterConfig::builder()
+            .history_backend(backend.clone())
+            .memory_config(MemoryConfig::default());
+        let (app, ctx) = Box::pin(app_from_config(config, port)).await;
+        let turn = |thread: Value| {
+            json!({
+                "model": "mock-model",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "first"}],
+                "thread": thread
+            })
+        };
 
-    let (status, created) = post(&app, "/v1/messages", &turn(json!({"type": "create"}))).await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    let next = turn(json!({"type": "continue", "previous_message_id": created["id"]}));
-    let (status, refused) = post(&app, "/v1/messages", &next).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
-    assert_eq!(
-        refused["error"]["details"]["error_code"],
-        "thread_not_found"
-    );
+        let (status, created) = post(&app, "/v1/messages", &turn(json!({"type": "create"}))).await;
+        assert_eq!(status, StatusCode::OK, "{backend:?}: {created}");
+        let next = turn(json!({"type": "continue", "previous_message_id": created["id"]}));
+        let (status, answer) = post(&app, "/v1/messages", &next).await;
+        assert_eq!(status, continued, "{backend:?}: {answer}");
+        if continued == StatusCode::NOT_FOUND {
+            assert_eq!(answer["error"]["details"]["error_code"], "thread_not_found");
+        }
 
-    ctx.shutdown().await;
+        ctx.shutdown().await;
+    }
 }
