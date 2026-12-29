@@ -11,7 +11,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use kv_index::TenantId;
 use rand::seq::IndexedRandom;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use smg_mesh::{DrainHandle, StreamNamespace, MAX_STREAM_CHUNK_BYTES};
 use smg_worker::identity::endpoint::Endpoint;
 use tracing::{debug, error, trace, warn};
@@ -106,11 +106,27 @@ pub struct TreeRepairPage {
     pub entries: Vec<RepairEntry>,
     pub next_cursor: Option<Vec<u8>>,
     pub is_last: bool,
+    /// For each entry, how many seconds ago each of its tenants last used it: a duration, so the
+    /// gateways' clocks need not agree. Empty from a gateway that predates the field.
+    #[serde(deserialize_with = "trailing")]
+    pub idle_secs: Vec<Vec<u32>>,
 }
 
+/// A page without the last field ends early, and bincode reads that as an error.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "serde's `deserialize_with` signature"
+)]
+fn trailing<'de, D: Deserializer<'de>>(page: D) -> Result<Vec<Vec<u32>>, D::Error> {
+    Ok(Vec::deserialize(page).unwrap_or_default())
+}
+
+/// An entry with the idle seconds of its tenants, in their order.
+pub type AgedRepairEntry = (RepairEntry, Vec<u32>);
+
 struct PagingIter {
-    stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
-    deferred: Option<RepairEntry>,
+    stream: Box<dyn Iterator<Item = AgedRepairEntry> + Send>,
+    deferred: Option<AgedRepairEntry>,
     session_id: Uuid,
     model_id: String,
     tree_kind: TreeKind,
@@ -123,7 +139,7 @@ struct PagingIter {
 
 impl PagingIter {
     fn new(
-        mut stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
+        mut stream: Box<dyn Iterator<Item = AgedRepairEntry> + Send>,
         session_id: Uuid,
         model_id: String,
         tree_kind: TreeKind,
@@ -166,10 +182,10 @@ impl PagingIter {
     /// gets a page to itself unless it exceeds `REPAIR_ENTRY_HARD_CEILING` and is dropped.
     fn try_pack_entry(
         &mut self,
-        entries: &mut Vec<RepairEntry>,
+        entries: &mut Vec<AgedRepairEntry>,
         size: &mut usize,
-        entry: RepairEntry,
-    ) -> Option<RepairEntry> {
+        entry: AgedRepairEntry,
+    ) -> Option<AgedRepairEntry> {
         let entry_size = repair_entry_size(&entry);
 
         if entry_size > REPAIR_ENTRY_HARD_CEILING {
@@ -220,7 +236,7 @@ impl Iterator for PagingIter {
             return None;
         }
 
-        let mut entries: Vec<RepairEntry> = Vec::new();
+        let mut entries: Vec<AgedRepairEntry> = Vec::new();
         let mut size: usize = 0;
         let mut hit_budget = false;
 
@@ -247,6 +263,7 @@ impl Iterator for PagingIter {
             Some(bincode::serialize(&self.cumulative_consumed).unwrap_or_default())
         };
 
+        let (entries, idle_secs) = entries.into_iter().unzip();
         let page = TreeRepairPage {
             session_id: self.session_id,
             model_id: self.model_id.clone(),
@@ -255,6 +272,7 @@ impl Iterator for PagingIter {
             entries,
             next_cursor,
             is_last,
+            idle_secs,
         };
 
         self.page_index += 1;
@@ -265,7 +283,7 @@ impl Iterator for PagingIter {
     }
 }
 
-fn repair_entry_size(entry: &RepairEntry) -> usize {
+fn repair_entry_size(entry: &AgedRepairEntry) -> usize {
     bincode::serialized_size(entry).unwrap_or(REPAIR_ENTRY_HARD_CEILING as u64) as usize
 }
 
@@ -650,7 +668,7 @@ impl TreeSyncAdapter {
             );
             return;
         }
-        let stream: Box<dyn Iterator<Item = RepairEntry> + Send> = self
+        let stream: Box<dyn Iterator<Item = AgedRepairEntry> + Send> = self
             .tree
             .open_repair_stream(&request.model_id, request.tree_kind)
             .unwrap_or_else(|| Box::new(std::iter::empty()));

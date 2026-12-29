@@ -716,19 +716,39 @@ A request for such a model goes to the provider's router, which picks the worker
 The gateway charges it first, in the rate limits of the admission that its binding names.
 Over a limit in `enforce` it is refused as any request is, and the provider is not called.
 
-- **It counts by its estimated input alone.**
-  A limit of tokens charges such a request the gateway's estimate of its input, and nothing corrects that charge yet.
-  Its output is not counted, whatever usage the answer states.
+- **It is charged once, ahead of the call.**
+  A limit of tokens charges the gateway's estimate of its input.
+  The provider router's retries are inside that charge, and the charge stands after an error.
+
+- **On `/v1/responses` the answer corrects that charge**, whole or streamed, with a tool loop or without.
+  The usage that the provider states takes the place of the estimate, stored history that it read included.
+  A tool loop calls the provider several times: each further call is added, as soon as the gateway has read its end.
+
+- **A request that a worker's router handed back** after it paid there is only corrected upward.
+
+- **On every other route the estimate stands.**
+  The output is not counted there, whatever usage the answer states.
   So `tokens_per_minute` bounds less than the provider bills.
 
 - **What each budget of tokens takes.**
-  `tokens_per_minute`, `input_tokens_per_minute` and `uncached_tokens_per_minute` take the estimate.
-  `cached_tokens_per_minute` and `output_tokens_per_minute` take nothing.
-  They still refuse such a request while a local model's answers have them in debt.
+  Ahead of the call, `tokens_per_minute`, `input_tokens_per_minute` and `uncached_tokens_per_minute` take the estimate.
+  `cached_tokens_per_minute` and `output_tokens_per_minute` take nothing until an answer corrects the charge.
+  They refuse such a request only while they are in debt.
 
-- **It is charged once, ahead of the call.**
-  The provider router's retries are inside that charge.
-  The charge stands whatever the answer is, an error too.
+- **A call that states no usage changes nothing.**
+  That is an error, an answer that failed, whole or streamed, a stream that is cut ahead of its last event, or an answer whose caller leaves ahead of its end.
+  A first call without a usage leaves the estimate, and the later calls of its tool loop are added to that.
+  A later call without one is not counted.
+  With `store` on and no tool loop, a stream goes on without its caller, and counts.
+
+- **At the tool call limit**, that of `max_tool_calls` or the gateway's own, the client gets its answer at once.
+  The gateway reads the provider's stream on for up to 30 seconds, for the usage of that call alone.
+  A call that takes longer states none.
+
+- **An event that does not end within 8 MiB** in a provider's stream leaves that call without a usage.
+  The client still gets the whole event.
+
+- **Behind a spec pushed under the request** a call that ends later is not counted, as for a worker's request.
 
 - **A request that the provider's router declines with 501 is charged as well.**
   That is one on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/v1/interactions` which that router does not serve.
