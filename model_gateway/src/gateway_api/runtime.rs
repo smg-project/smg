@@ -197,6 +197,7 @@ impl GatewayApiRuntimeOptions {
                     router_config.header_read_timeout_secs,
                     router_config.idle_connection_timeout_secs,
                 ),
+                http2_connection_window_bytes: router_config.http2_connection_window_bytes,
                 max_connections: router_config.max_connections,
                 graceful_shutdown_timeout: drain_timeout,
                 ..ListenerSetConfig::default()
@@ -639,6 +640,7 @@ impl GatewayApiRuntime {
         shutdown: CancellationToken,
         #[cfg(test)] on_targets_published: Option<TargetPublishObserver>,
     ) -> Result<Self, GatewayApiRuntimeError> {
+        options.listener_config.validate()?;
         let initial_state = snapshot.load_full();
         let (_, initial_scoped) = plan_listeners(
             &initial_state,
