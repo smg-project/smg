@@ -809,7 +809,8 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    A plain request that states a rule and no budget is drawn among the workers its rule takes, over 16 workers or more with no such ranks (step 1).
 
    A place whose admission states report-only load limits and nothing else is drawn too, where the engine ends no send under them ([admission-spec.md](admission-spec.md) names the terms).
-   One count of the admission's room says how many workers such a limit refuses, and each write of a worker's marks keeps it.
+   One count of the admission's room says how many workers the verdicts refuse, and each write of a worker's marks keeps it.
+   It reads the marks as a verdict does, so a worker refused for want of a first judgment counts too.
    At zero the draw stands as above.
    Else the decision runs whole at that seed, under the verdicts.
    A request that states a rule is asked its decision there.

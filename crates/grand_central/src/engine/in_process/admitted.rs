@@ -214,8 +214,8 @@ impl<'d> Loaded<'_, 'd> {
         })
     }
 
-    /// Whether a report puts any worker of the list's room over a load limit. A list's first ask
-    /// enters its workers and judges them.
+    /// Whether a verdict refuses any worker of the list's room. A list's first ask enters its
+    /// workers and judges them.
     #[inline(never)]
     pub(super) fn refuses_one(
         self,

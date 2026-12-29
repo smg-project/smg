@@ -643,7 +643,8 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     request_rules: u64,
     report_rules: u64,
-    /// How many members a report-only rule refuses, at any level ([`Self::moved_over`]).
+    /// How many members a verdict refuses at some level, for want of a first judgment too. Only
+    /// [`Self::moved_over`] writes it.
     refused: AtomicI32,
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
@@ -2458,6 +2459,8 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
+            // Ahead of its publication, for a verdict reads these marks until its first judgment.
+            load_limits.moved_over(RETIRED, UNCOUNTED | UNREPORTED);
             if resumed_key.is_some() {
                 since.reactivate();
             }

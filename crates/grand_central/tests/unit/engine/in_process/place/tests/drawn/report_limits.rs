@@ -1,7 +1,16 @@
 //! Draws under the gateway's default worker overload protection: load limits that read reports alone.
 
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::atomic::{AtomicU8, Ordering},
+};
+
 use serde_json::{json, Value};
-use smg_worker::{load::state::LoadSnapshot, runtime::PoolRoutingSummary};
+use smg_worker::{
+    load::state::LoadSnapshot,
+    runtime::PoolRoutingSummary,
+    test_support::{panicking_reads, PANIC_ROUTING_STATE},
+};
 
 use super::{super::bare::of_tokens, *};
 use crate::{
@@ -129,7 +138,7 @@ fn only_a_document_whose_limits_a_draw_can_honor_is_drawn_under_them() {
         ("the gateway's default", protected(false), true),
         ("one that sheds", protected(true), true),
         ("one report limit", limited(single(&["load.queued"])), true),
-        ("a request match beside", matched_by_size(), true),
+        ("a request match beside", matched_by_size(false), true),
         ("a rate limit beside", limited(rated), false),
         (
             "the request's prompt",
@@ -199,8 +208,9 @@ fn only_a_document_whose_limits_a_draw_can_honor_is_drawn_under_them() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-fn matched_by_size() -> PolicySpec {
-    let mut document = protected(false);
+/// Two bindings: the first takes a prompt of 8 tokens or more, the second any other.
+fn matched_by_size(shed: bool) -> PolicySpec {
+    let mut document = protected(shed);
     let mut binding = document.bindings[0].clone();
     let size = json!({ "model": "*", "prompt_tokens": { "min": 8 } });
     binding.matcher = serde_json::from_value::<Match>(size).expect("a match");
@@ -290,18 +300,54 @@ fn a_ruled_or_passed_request_under_report_limits_is_answered_as_its_decision_ans
 }
 
 #[test]
-fn a_request_matched_by_its_size_is_drawn_past_a_worker_over_its_limit() {
-    let engine = hosted(engine_of(&matched_by_size()));
-    let list = pool(8);
-    let members = standing(&list);
-    place(engine, &members);
-    report(engine, &list, &[5]);
-    let over = worker_id(list[5].as_ref());
-    for tokens in [&[7; 4][..], &[7; 32]] {
-        for _ in 0..64 {
-            let placed = engine.place(&stated(&members, of_tokens(tokens)));
-            assert_ne!(placed.expect("a placement").id(), over);
+fn only_the_prompt_size_whose_binding_names_the_limits_is_held_to_them() {
+    for limited in [0, 1] {
+        let mut document = matched_by_size(true);
+        document.bindings[1 - limited].admission = None;
+        let engine = hosted(engine_of(&document));
+        assert_eq!(first_under(engine), SingleFirst::Drawn);
+        let list = pool(8);
+        let members = standing(&list);
+        let over = worker_id(list[5].as_ref());
+        let every: Vec<_> = (0..8).collect();
+        for (at, tokens) in [&[7; 32][..], &[7; 4]].into_iter().enumerate() {
+            let what = format!("binding {at}, limits on {limited}");
+            let asked = || engine.place(&stated(&members, of_tokens(tokens)));
+            report(engine, &list, &[5]);
+            let mut placed = (0..64).map(|_| asked().expect("a placement").id());
+            assert_eq!(placed.any(|id| id == over), at != limited, "{what}");
+            report(engine, &list, &every);
+            assert_eq!(
+                shed(&asked()),
+                at == limited,
+                "{what}: every worker is over"
+            );
         }
+    }
+}
+
+/// A second live list brings in a new registration, and its first judgment panics. The first
+/// list's summary still says that the worker stands.
+#[test]
+fn a_worker_that_no_judgment_has_reached_is_refused_as_its_decision_refuses_it() {
+    for size in [8, DRAW_FROM] {
+        let engine = hosted(engine_of(&protected(false)));
+        let list = pool(size);
+        let members = standing(&list);
+        place(engine, &members);
+        let mask = Arc::new(AtomicU8::new(0));
+        let mut others = list.to_vec();
+        others[3] = panicking_reads(ready_worker(list[3].url(), MODEL), Arc::clone(&mask));
+        let others = standing(&others.into());
+        mask.store(PANIC_ROUTING_STATE, Ordering::SeqCst);
+        let asked = || drop(engine.place(&stated(&others, Prompt::NONE)));
+        let _unwound = catch_unwind(AssertUnwindSafe(asked));
+        let (placed, _) = held_among(engine, &members);
+        assert!(!placed.contains(&3) && placed.len() > 1, "{placed:?}");
+        mask.store(0, Ordering::SeqCst);
+        engine.upkeep(Instant::now());
+        let (placed, _) = held_among(engine, &members);
+        assert!(placed.contains(&3), "judged by the sweep: {placed:?}");
     }
 }
 

@@ -1,6 +1,10 @@
-//! The room's count of members that a report-only rule refuses, beside a recount by verdict.
+//! The room's count of members that a verdict refuses, beside a recount by verdict.
 
-use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::atomic::{AtomicU8, Ordering::SeqCst},
+};
 
 use smg_worker::test_support::{panicking_reads, PANIC_ROUTING_STATE};
 
@@ -21,6 +25,20 @@ impl Bed {
         Self { room, start }
     }
 
+    /// [`Self::new`], with a first worker whose readiness read panics while the mask is up.
+    fn panicking() -> (Self, Arc<AtomicU8>) {
+        let mask = Arc::new(AtomicU8::new(0));
+        let mut bed = Self::new();
+        let mut workers = bed.room.workers.to_vec();
+        workers[0] = panicking_reads(Arc::clone(&workers[0]), Arc::clone(&mask));
+        bed.room.workers = workers.into();
+        (bed, mask)
+    }
+
+    fn listed(&self) -> (List, Vec<WorkerId>) {
+        (Arc::clone(&self.room.workers), self.room.ids.clone())
+    }
+
     fn at(&self, second: u64) -> Instant {
         self.start + Duration::from_secs(second)
     }
@@ -29,6 +47,13 @@ impl Bed {
         let (admitted, clock) = (&self.room.admitted, &self.room.clock);
         let of = &self.room.load_limits;
         admitted.staffed(of, 0, (list, ids, None), None, clock, self.at(second));
+    }
+
+    fn published(&self, list: &List, live: &Arc<()>, second: u64) {
+        let (admitted, clock) = (&self.room.admitted, &self.room.clock);
+        let (of, ids) = (&self.room.load_limits, &*self.room.ids);
+        let list = (list, Some(live), ids, None, 0);
+        admitted.staffed_published(of, 0, list, None, clock, self.at(second));
     }
 
     fn report(&self, queued: [i32; 4], second: u64) {
@@ -58,7 +83,7 @@ fn told(admitted: &Admitted, limits: &Arc<LoadLimits>, ids: &[WorkerId]) -> (i32
 #[test]
 fn the_count_of_refused_members_is_a_recount_by_verdict_behind_each_change() {
     let bed = Bed::new();
-    let (all, ids) = (Arc::clone(&bed.room.workers), bed.room.ids.clone());
+    let (all, ids) = bed.listed();
     bed.joins(&all, &ids, 0);
     assert_eq!(bed.told(), (0, 0), "no report");
     bed.report([9, 1, 9, 1], 1);
@@ -90,22 +115,16 @@ fn the_count_of_refused_members_is_a_recount_by_verdict_behind_each_change() {
 #[test]
 fn a_member_that_returns_or_is_replaced_is_counted_by_its_own_reports() {
     let bed = Bed::new();
-    let (all, ids) = (Arc::clone(&bed.room.workers), bed.room.ids.clone());
-    let (of, clock) = (&bed.room.load_limits, &bed.room.clock);
-    let publish = |live: &Arc<()>, second| {
-        let list = (&all, Some(live), &*ids, None, 0);
-        let admitted = &bed.room.admitted;
-        admitted.staffed_published(of, 0, list, None, clock, bed.at(second));
-    };
+    let (all, ids) = bed.listed();
     let first = Arc::new(());
-    publish(&first, 0);
+    bed.published(&all, &first, 0);
     bed.report([9, 9, 1, 1], 1);
     assert_eq!(bed.told(), (2, 2));
     drop(first);
     bed.sweep(2);
     assert_eq!(bed.told(), (0, 0), "each member is parked");
     let again = Arc::new(());
-    publish(&again, 3);
+    bed.published(&all, &again, 3);
     assert_eq!(
         bed.told(),
         (2, 2),
@@ -123,12 +142,8 @@ fn a_member_that_returns_or_is_replaced_is_counted_by_its_own_reports() {
 
 #[test]
 fn a_member_whose_judgment_panics_keeps_its_place_in_the_count() {
-    let mask = Arc::new(AtomicU8::new(0));
-    let mut bed = Bed::new();
-    let mut workers = bed.room.workers.to_vec();
-    workers[0] = panicking_reads(Arc::clone(&workers[0]), Arc::clone(&mask));
-    bed.room.workers = workers.into();
-    let (all, ids) = (Arc::clone(&bed.room.workers), bed.room.ids.clone());
+    let (bed, mask) = Bed::panicking();
+    let (all, ids) = bed.listed();
     bed.joins(&all, &ids, 0);
     bed.report([1, 9, 1, 1], 1);
     mask.store(PANIC_ROUTING_STATE, SeqCst);
@@ -145,22 +160,107 @@ fn a_member_whose_judgment_panics_keeps_its_place_in_the_count() {
     assert_eq!(bed.told(), (0, 0));
 }
 
-/// The pass refuses such a worker, for a word that no judgment has written yet. No report says that
-/// it is over a limit, so a draw may take it.
 #[test]
-fn a_member_whose_first_judgment_panics_is_not_counted() {
-    let mask = Arc::new(AtomicU8::new(PANIC_ROUTING_STATE));
-    let bed = Bed::new();
-    let mut workers = bed.room.workers.to_vec();
-    workers[0] = panicking_reads(Arc::clone(&workers[0]), Arc::clone(&mask));
-    let list: List = workers.into();
-    bed.joins(&list, &bed.room.ids, 0);
-    let limits = &bed.room.load_limits;
-    assert_eq!(limits.refused.load(SeqCst), 0);
-    assert!(bed.room.overloaded(0), "the verdict of the pass");
-    mask.store(0, SeqCst);
+fn a_member_that_joins_is_refused_until_its_first_judgment() {
+    let (bed, mask) = Bed::panicking();
+    let (all, ids) = bed.listed();
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    bed.joins(&all, &ids, 0);
+    assert_eq!(bed.told(), (1, 1), "its first judgment panicked");
     bed.sweep(1);
+    assert_eq!(bed.told(), (1, 1), "and its second");
+    mask.store(0, SeqCst);
+    bed.sweep(2);
     assert_eq!(bed.told(), (0, 0));
+
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    let second: List = all.to_vec().into();
+    bed.joins(&second, &ids, 3);
+    assert_eq!(
+        bed.told(),
+        (0, 0),
+        "a second list of its worker begins none"
+    );
+}
+
+#[test]
+fn a_registration_in_anothers_place_is_refused_until_its_first_judgment() {
+    let (bed, mask) = Bed::panicking();
+    let (all, ids) = bed.listed();
+    let mut others = all.to_vec();
+    others[0] = ready_worker(all[0].url(), MODEL);
+    let others: List = others.into();
+    bed.joins(&others, &ids, 0);
+    assert_eq!(bed.told(), (0, 0));
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    bed.joins(&all, &ids, 1);
+    assert_eq!(bed.told(), (1, 1), "by the first ask of a second live list");
+    mask.store(0, SeqCst);
+    bed.sweep(2);
+    assert_eq!(bed.told(), (0, 0));
+
+    bed.joins(&others, &ids, 3);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    drop(others);
+    bed.sweep(4);
+    assert_eq!(bed.told(), (1, 1), "by the sweep behind the other's list");
+    mask.store(0, SeqCst);
+    bed.sweep(5);
+    assert_eq!(bed.told(), (0, 0));
+}
+
+/// A booking can hold a member whose list is gone. The list's next ask takes that member back.
+#[test]
+fn a_parked_member_that_returns_is_refused_until_its_first_judgment() {
+    let (bed, mask) = Bed::panicking();
+    let (all, ids) = bed.listed();
+    let publish = |second| {
+        let live = Arc::new(());
+        bed.published(&all, &live, second);
+        live
+    };
+    let member = || {
+        let member = bed
+            .room
+            .admitted
+            .member_of(&bed.room.load_limits, 0, (ids[0], 0));
+        member.expect("a load limit counts the worker")
+    };
+    let live = publish(0);
+    let booked = member();
+    drop(live);
+    bed.sweep(1);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    let live = publish(2);
+    assert!(
+        Arc::ptr_eq(&member(), &booked),
+        "the member that was parked"
+    );
+    assert_eq!(bed.told(), (1, 1), "back, and its judgment panicked");
+    drop(live);
+    bed.sweep(3);
+    assert_eq!(bed.told(), (0, 0), "it left with no judgment");
+    mask.store(0, SeqCst);
+    let _live = publish(4);
+    assert!(Arc::ptr_eq(&member(), &booked));
+    assert_eq!(bed.told(), (0, 0));
+}
+
+#[test]
+fn a_member_is_refused_inside_the_pass_that_enters_it() {
+    let bed = Rc::new(Bed::new());
+    let (all, ids) = bed.listed();
+    let mut others = all.to_vec();
+    others[2] = ready_worker(all[2].url(), MODEL);
+    let others: List = others.into();
+    for (list, second, entered) in [(&all, 0, (4, 4)), (&others, 1, (1, 1))] {
+        let seen = Rc::new(Cell::new(None));
+        let (inside, told) = (Rc::clone(&bed), Rc::clone(&seen));
+        look::on_the_look_step(move || told.set(Some(inside.told())));
+        bed.joins(list, &ids, second);
+        assert_eq!(seen.get(), Some(entered), "not judged yet");
+        assert_eq!(bed.told(), (0, 0), "and judged behind it");
+    }
 }
 
 #[test]

@@ -179,7 +179,7 @@ It does so in a host's own process: a served controller is sent no rule, and dec
 The `power_of_two` preset spares a first attempt that states no demand and no budget that cost, over sixteen workers or more.
 Its two workers are drawn among the ones the rule takes: the rule is asked of each worker a draw lands on, and of no other.
 Where it takes too few workers for two draws to hold, or under load limits, it is asked of the list as above.
-So it is over a list that holds a worker of several ranks, under a spec that names another kind of single place beside such a profile.
+So it is over a list that holds a worker of several ranks, and under a spec that names another kind of single place beside such a profile.
 
 A rule that takes few workers runs its draws out often.
 So behind draws that did not hold, the list's next requests under a rule try no draw: one, then three, seven and fifteen, until a draw holds again.

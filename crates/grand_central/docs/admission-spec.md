@@ -250,7 +250,7 @@ Higher bands skip the queue and still use both worker verdicts.
 - **Such a spec draws two workers while none is over a limit**, in the gateway's own process.
   Its admission states no rate limit and no `request.` metric.
   No binding names a label or a canary, and each profile is like the `power_of_two` preset's ([policy-spec.md](policy-spec.md) says which are).
-  While one worker of the model is over a limit, each request takes the decision that any other spec's takes, which reads the verdicts.
+  While the verdicts refuse one worker of the model, for a limit or for want of a first judgment, each request takes the decision that any other spec's takes, which reads them.
 
 - **A controller ends no send under such a spec either**, though it files a lease for each pick.
   What it saves is the telling of the end.
