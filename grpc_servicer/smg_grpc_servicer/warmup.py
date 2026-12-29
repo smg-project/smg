@@ -130,6 +130,8 @@ REQUEST_TIMEOUT_FLOOR_SECS = 1.0
 #: blocks to a host cache: a refused flush is asked again this often, this long.
 FLUSH_RETRY_SECS = 0.25
 FLUSH_WAIT_SECS = 5.0
+#: How long the first ask may take; a later one gets what is left of the wait.
+FLUSH_TIMEOUT_SECS = 60.0
 #: The running window the staircase assumes when the engine's configuration
 #: does not state one (the engines' common default).
 DEFAULT_WINDOW = 128
@@ -728,14 +730,13 @@ class WarmupWire(Protocol):
 
     def generate(self, request: WarmupRequest, timeout: float) -> Any: ...
 
-    def flush_cache(self) -> Any: ...
+    def flush_cache(self, timeout: float) -> Any: ...
 
     def close(self) -> Any: ...
 
 
 class FlushRefused(RuntimeError):
-    """An engine's answer that it does not flush now: worth asking again,
-    unlike an error."""
+    """An engine's answer that it does not flush now: asked again, unlike an error."""
 
 
 #: The finishes with which an engine ends a request it did not run to its
@@ -1027,20 +1028,40 @@ def _one_line(text: str) -> str:
 def _flush(wire: WarmupWire, log: logging.Logger) -> tuple[bool, str | None]:
     """The engine's cache flushed, best effort; the outcome is logged, never
     raised. Returns whether it was, and the refusal's words when it was not."""
-    started = time.monotonic()
-    while True:
-        again, refusal = True, None
+    deadline = time.monotonic() + FLUSH_WAIT_SECS
+    timeout, refusal = FLUSH_TIMEOUT_SECS, None
+    while timeout > 0:
         try:
-            if wire.flush_cache():
+            if wire.flush_cache(timeout):
                 return True, None
+        except FlushRefused as error:
+            refusal = _refusal(error)
         except Exception as error:  # noqa: BLE001 -- the flush is a courtesy to the next requests
-            again, refusal = isinstance(error, FlushRefused), _refusal(error)
-        secs = time.monotonic() - started
-        if not again or secs >= FLUSH_WAIT_SECS:
-            words = refusal or "no reason given"
-            log.info("The warm-up's cache flush was not accepted: %s (in %.1f s)", words, secs)
-            return False, refusal
-        time.sleep(FLUSH_RETRY_SECS)
+            refusal = f"{refusal}, then {_refusal(error)}" if refusal else _refusal(error)
+            break
+        time.sleep(min(FLUSH_RETRY_SECS, max(0.0, deadline - time.monotonic())))
+        timeout = deadline - time.monotonic()
+    log.info("The warm-up's cache flush was not accepted: %s", refusal or "no reason given")
+    return False, refusal
+
+
+async def _flush_async(wire: WarmupWire) -> bool:
+    """:func:`_flush` over an asynchronous wire, all its asks in one wait."""
+
+    async def accepted() -> bool:
+        while not await wire.flush_cache(FLUSH_WAIT_SECS):
+            await asyncio.sleep(FLUSH_RETRY_SECS)
+        return True
+
+    # Not wait_for: a TimeoutError of the engine's own would read as ours.
+    task = asyncio.ensure_future(accepted())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=FLUSH_WAIT_SECS)
+    finally:
+        task.cancel()
+    if not done:
+        raise FlushRefused(f"not flushed within {FLUSH_WAIT_SECS:g} s")
+    return task.result()
 
 
 def run_warmup(
@@ -1107,7 +1128,7 @@ async def run_warmup_async(
     flushed = refusal = None
     if run.report.results:
         try:
-            flushed = bool(await wire.flush_cache())
+            flushed = await _flush_async(wire)
         except Exception as error:  # noqa: BLE001 -- the flush is a courtesy to the next requests
             flushed, refusal = False, _refusal(error)
             log.info("The warm-up's cache flush was not accepted: %s", refusal)

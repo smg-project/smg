@@ -252,10 +252,10 @@ class GrpcWire:
             # request, not a covered step.
             raise error
 
-    def flush_cache(self) -> bool:
+    def flush_cache(self, timeout: float) -> bool:
         from smg_grpc_proto.generated import common_pb2
 
-        response = self._stub.FlushCache(common_pb2.FlushCacheRequest(), timeout=60)
+        response = self._stub.FlushCache(common_pb2.FlushCacheRequest(), timeout=timeout)
         success = bool(getattr(response, "success", True))
         if not success and (message := str(getattr(response, "message", "") or "")):
             # The servicer answered the refusal with its reason: raised, the

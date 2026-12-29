@@ -542,7 +542,7 @@ class _Wire:
             with self._lock:
                 self.inflight -= 1
 
-    def flush_cache(self):
+    def flush_cache(self, timeout=None):
         self.flushes += 1
         return True
 
@@ -688,7 +688,7 @@ def test_the_end_line_names_the_step_that_opened_the_run_past_a_partly_failed_on
 def test_a_flush_the_engine_refuses_is_a_line_not_a_failure(caplog):
     caplog.set_level(logging.INFO, logger="smg_grpc_servicer.warmup")
     wire = _Wire()
-    wire.flush_cache = lambda: (_ for _ in ()).throw(RuntimeError("UNIMPLEMENTED"))
+    wire.flush_cache = lambda timeout=None: (_ for _ in ()).throw(RuntimeError("UNIMPLEMENTED"))
     report = run_warmup(plan_warmup(SMALL, "fast"), wire, budget_secs=30)
     assert report.flushed is False and "was not flushed" in report.summary()
     # The end line says why, in the wire's words; so does the line at the refusal.
@@ -708,18 +708,18 @@ def test_a_flush_the_servicer_answers_as_refused_raises_its_message(module, monk
         success=False, message="KV prefix cache reset refused; requests may be in flight"
     )
     wire._stub = SimpleNamespace(FlushCache=lambda request, timeout=None: refused)
-    with pytest.raises(RuntimeError, match="requests may be in flight"):
-        wire.flush_cache()
+    with pytest.raises(warmup.FlushRefused, match="requests may be in flight"):
+        wire.flush_cache(1)
     flushed, refusal = warmup._flush(wire, logging.getLogger("test"))
     assert (flushed, refusal) == (False, "KV prefix cache reset refused; requests may be in flight")
     wire._stub = SimpleNamespace(
         FlushCache=lambda request, timeout=None: common_pb2.FlushCacheResponse(success=False)
     )
-    assert wire.flush_cache() is False
+    assert wire.flush_cache(1) is False
     wire._stub = SimpleNamespace(
         FlushCache=lambda request, timeout=None: common_pb2.FlushCacheResponse(success=True)
     )
-    assert wire.flush_cache() is True
+    assert wire.flush_cache(1) is True
 
 
 class _BusyEngine(sgl_grpc.SglangSchedulerServicer):
@@ -756,7 +756,7 @@ def _warm_up_busy(engine):
 def test_a_flush_a_busy_engine_refuses_is_asked_again_until_it_is_accepted(monkeypatch, caplog):
     """An engine with a host cache refuses a flush while the last blocks are
     still being copied out: a moment later it accepts the same call."""
-    monkeypatch.setattr(warmup, "FLUSH_RETRY_SECS", 0.01, raising=False)
+    monkeypatch.setattr(warmup, "FLUSH_RETRY_SECS", 0.01)
     caplog.set_level(logging.INFO, logger="smg_grpc_servicer.warmup")
     engine = _BusyEngine(refusals=3)
     report, _ = _warm_up_busy(engine)
@@ -764,17 +764,59 @@ def test_a_flush_a_busy_engine_refuses_is_asked_again_until_it_is_accepted(monke
     assert "not flushed" not in report.summary() and "not accepted" not in caplog.text
 
 
+class _Clock:
+    """The warm-up's clock under a test's hand: a sleep only moves it."""
+
+    def __init__(self, monkeypatch):
+        self.now = 0.0
+        monkeypatch.setattr(warmup, "time", self)
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, secs):
+        self.now += secs
+
+
 def test_a_flush_refused_for_ever_ends_after_the_wait_with_one_line(monkeypatch, caplog):
-    monkeypatch.setattr(warmup, "FLUSH_WAIT_SECS", 0.3, raising=False)
-    monkeypatch.setattr(warmup, "FLUSH_RETRY_SECS", 0.02, raising=False)
     caplog.set_level(logging.INFO, logger="smg_grpc_servicer.warmup")
-    engine = _BusyEngine(refusals=10**6)
-    report, secs = _warm_up_busy(engine)
+    clock, asks, wire = _Clock(monkeypatch), [], _Wire()
+
+    def flush_cache(timeout=None):
+        asks.append(clock.now)
+        raise warmup.FlushRefused("failed")
+
+    wire.flush_cache = flush_cache
+    report = run_warmup(plan_warmup(SMALL, "fast"), wire, budget_secs=30)
     assert report.covered == len(report.plan.steps) and report.flushed is False
-    assert engine.asks > 2 and 0.3 <= secs < 5
+    assert len(asks) > 2 and asks[-1] < clock.now == warmup.FLUSH_WAIT_SECS
     assert report.summary().endswith("(the warm-up's blocks stay cached): failed")
     lines = [m for r in caplog.records if "not accepted" in (m := r.getMessage())]
-    assert len(lines) == 1 and "not accepted: failed (in 0.3 s)" in lines[0]
+    assert lines == ["The warm-up's cache flush was not accepted: failed"]
+
+
+@pytest.mark.parametrize("refused_after, asks", [(0.1, 2), (4.9, 1)])
+@pytest.mark.parametrize("module", [vllm_warmup, sglang_warmup, tokenspeed_warmup])
+def test_an_ask_after_a_refusal_gets_only_what_is_left_of_the_wait(
+    monkeypatch, module, refused_after, asks
+):
+    """The first ask is refused; every one after it runs into its timeout."""
+    clock, timeouts = _Clock(monkeypatch), []
+
+    def flush(request, timeout):
+        timeouts.append(timeout)
+        if len(timeouts) > 1:
+            clock.now += timeout
+            raise RuntimeError("Deadline Exceeded")
+        clock.now += refused_after
+        return common_pb2.FlushCacheResponse(success=False, message="failed")
+
+    wire = module.GrpcWire.__new__(module.GrpcWire)
+    wire._stub = SimpleNamespace(FlushCache=flush)
+    flushed, refusal = warmup._flush(wire, logging.getLogger("test"))
+    assert flushed is False and clock.now == pytest.approx(warmup.FLUSH_WAIT_SECS)
+    assert len(timeouts) == asks and timeouts[0] == 60
+    assert refusal == ("failed" if asks == 1 else "failed, then Deadline Exceeded")
 
 
 def test_a_flush_that_errors_is_not_asked_again():
@@ -784,17 +826,28 @@ def test_a_flush_that_errors_is_not_asked_again():
     assert engine.asks == 1
 
 
-@pytest.mark.parametrize("answers", ["later", "never", "silence"])
-def test_the_in_process_vllm_wire_asks_again_within_the_wait(monkeypatch, answers):
-    """The engine accepts its third reset, refuses every one, or answers none."""
-    monkeypatch.setattr(vllm_warmup, "FLUSH_WAIT_SECS", 0.1, raising=False)
-    monkeypatch.setattr(vllm_warmup, "FLUSH_RETRY_SECS", 0.01, raising=False)
+@pytest.mark.parametrize(
+    "answers, refusal",
+    [
+        ("later", None),
+        ("never", "not flushed within 0.1 s"),
+        ("silence", "not flushed within 0.1 s"),
+        ("timeout", "rank 2 IPC timed out"),
+    ],
+)
+def test_the_in_process_vllm_wire_asks_again_within_the_wait(monkeypatch, answers, refusal):
+    """The engine accepts its third reset, refuses every one, answers none, or
+    raises a timeout of its own, which keeps its words and is not asked again."""
+    monkeypatch.setattr(warmup, "FLUSH_WAIT_SECS", 0.1)
+    monkeypatch.setattr(warmup, "FLUSH_RETRY_SECS", 0.01)
     asks = []
 
     async def reset_prefix_cache(**kwargs):
         asks.append(kwargs)
         if answers == "silence":
             await asyncio.Event().wait()
+        if answers == "timeout":
+            raise TimeoutError("rank 2 IPC timed out")
         return answers == "later" and len(asks) == 3
 
     async def generate(request, timeout):
@@ -809,9 +862,8 @@ def test_the_in_process_vllm_wire_asks_again_within_the_wait(monkeypatch, answer
 
     report = asyncio.run(bounded())
     assert report.covered == len(report.plan.steps)
-    accepted = answers == "later"
-    assert report.flushed is accepted and (len(asks) > 2 or answers == "silence")
-    assert report.flush_refusal == (None if accepted else "not reset within 0.1 s")
+    assert report.flushed is (refusal is None) and report.flush_refusal == refusal
+    assert len(asks) == 1 if answers in ("silence", "timeout") else len(asks) > 2
 
 
 def test_a_status_with_empty_details_is_worded_by_its_code():
@@ -830,7 +882,7 @@ def test_a_status_with_empty_details_is_worded_by_its_code():
 
     assert warmup._refusal(_Status()) == "UNAVAILABLE"
     wire = _Wire()
-    wire.flush_cache = lambda: (_ for _ in ()).throw(_Status())
+    wire.flush_cache = lambda timeout=None: (_ for _ in ()).throw(_Status())
     flushed, refusal = warmup._flush(wire, logging.getLogger("test"))
     assert (flushed, refusal) == (False, "UNAVAILABLE") and "\n" not in refusal
 
@@ -861,7 +913,7 @@ def test_a_multi_line_refusal_is_worded_on_one_line():
     assert warmup._refusal(_Status(" \n\t ")) == "FAILED_PRECONDITION"
     assert warmup._refusal(RuntimeError("line one\nline two")) == "line one line two"
     wire = _Wire()
-    wire.flush_cache = lambda: (_ for _ in ()).throw(_Status("a\nb"))
+    wire.flush_cache = lambda timeout=None: (_ for _ in ()).throw(_Status("a\nb"))
     report = run_warmup(plan_warmup(SMALL, "fast"), wire, budget_secs=30)
     assert report.flush_refusal == "a b"
     assert "\n" not in report.summary() and report.summary().endswith(": a b")
@@ -879,7 +931,7 @@ def test_a_refused_flush_is_worded_by_the_status_details_not_its_repr():
             return "FlushCache is not available through this servicer: the wire carries no flush"
 
     wire = _Wire()
-    wire.flush_cache = lambda: (_ for _ in ()).throw(_Status())
+    wire.flush_cache = lambda timeout=None: (_ for _ in ()).throw(_Status())
     report = run_warmup(plan_warmup(SMALL, "fast"), wire, budget_secs=30)
     assert report.flushed is False
     assert report.flush_refusal == (
@@ -894,7 +946,7 @@ def test_the_async_pass_words_a_refused_flush_the_same_way():
         async def generate(self, request, timeout):
             return None
 
-        async def flush_cache(self):
+        async def flush_cache(self, timeout=None):
             raise RuntimeError("UNIMPLEMENTED")
 
         async def close(self):
@@ -917,7 +969,7 @@ def test_the_async_pass_matches_the_blocking_one():
             self.requests.append(request)
             await asyncio.sleep(0)
 
-        async def flush_cache(self):
+        async def flush_cache(self, timeout=None):
             self.flushes += 1
             return True
 
@@ -949,7 +1001,7 @@ def test_a_requests_timeout_is_the_callers_clamped_to_what_is_left_of_the_budget
         async def generate(self, request, timeout):
             self.timeouts.append(timeout)
 
-        async def flush_cache(self):
+        async def flush_cache(self, timeout=None):
             return True
 
         async def close(self):

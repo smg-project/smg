@@ -41,8 +41,6 @@ from typing import Any
 
 from smg_grpc_servicer.vllm.config_view import EngineConfigView
 from smg_grpc_servicer.warmup import (
-    FLUSH_RETRY_SECS,
-    FLUSH_WAIT_SECS,
     FlushRefused,
     WarmupInputs,
     WarmupPlan,
@@ -140,10 +138,10 @@ class GrpcWire:
             # request, not a covered step.
             raise error
 
-    def flush_cache(self) -> bool:
+    def flush_cache(self, timeout: float) -> bool:
         from smg_grpc_proto.generated import common_pb2
 
-        response = self._stub.FlushCache(common_pb2.FlushCacheRequest(), timeout=60)
+        response = self._stub.FlushCache(common_pb2.FlushCacheRequest(), timeout=timeout)
         success = bool(getattr(response, "success", True))
         if not success and (message := str(getattr(response, "message", "") or "")):
             # The servicer answered the refusal with its reason: raised, the
@@ -202,18 +200,10 @@ class EngineWire:
 
         await asyncio.wait_for(consume(), timeout)
 
-    async def flush_cache(self) -> bool:
+    async def flush_cache(self, timeout: float) -> bool:
         from smg_grpc_servicer.vllm.admin import _reset_prefix_cache
 
-        async def reset() -> None:
-            while not await _reset_prefix_cache(self._engine):
-                await asyncio.sleep(FLUSH_RETRY_SECS)
-
-        try:
-            await asyncio.wait_for(reset(), FLUSH_WAIT_SECS)
-        except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041 -- two classes on 3.10
-            raise FlushRefused(f"not reset within {FLUSH_WAIT_SECS:g} s") from None
-        return True
+        return bool(await _reset_prefix_cache(self._engine))
 
     async def close(self) -> None:
         return None
