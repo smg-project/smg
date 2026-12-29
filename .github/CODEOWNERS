@@ -21,6 +21,10 @@
 /model_gateway/src/config @slin1237 @CatherineSue @smg-project-bot
 /model_gateway/tests/unit/config @slin1237 @CatherineSue @smg-project-bot
 /model_gateway/src/core @slin1237 @CatherineSue @smg-project-bot
+/model_gateway/src/engine_host @slin1237 @smg-project-bot
+/model_gateway/tests/unit/engine_host @slin1237 @smg-project-bot
+/model_gateway/src/kv_events @slin1237 @smg-project-bot
+/model_gateway/tests/unit/kv_events @slin1237 @smg-project-bot
 /model_gateway/src/policies @slin1237 @smg-project-bot
 /model_gateway/tests/unit/policies @slin1237 @smg-project-bot
 /model_gateway/src/routers @CatherineSue @key4ng @slin1237 @hello-alexmcc @smg-project-bot

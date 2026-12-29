@@ -1,0 +1,7 @@
+apiVersion: smg.policy/v1
+profiles:
+  main: { pick: round-robin }
+  next: { pick: random }
+bindings:
+  - profile: main
+    shadow: next

@@ -643,6 +643,9 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     request_rules: u64,
     report_rules: u64,
+    /// How many members a verdict refuses at some level, for want of a first judgment too. Only
+    /// [`Self::moved_over`] writes it.
+    refused: AtomicI32,
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
@@ -733,6 +736,7 @@ impl LoadLimits {
             queue_rules,
             request_rules,
             report_rules,
+            refused: AtomicI32::new(0),
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
             takes_ends,
@@ -849,6 +853,11 @@ impl LoadLimits {
         self.request_pools != 0
     }
 
+    #[inline(always)]
+    pub(crate) fn refuses_one(&self) -> bool {
+        self.refused.load(SeqCst) != 0
+    }
+
     pub(crate) const fn holds(&self, priority: i32) -> bool {
         self.bands.0 <= priority && priority <= self.bands.1
     }
@@ -896,6 +905,15 @@ impl LoadLimits {
     fn encoders_absent(&self) -> bool {
         let members = self.members[Self::ENCODERS].load(Relaxed);
         members < 2 || members & UNLISTED != 0
+    }
+
+    /// The pool was listed and no list of it lives: the next request brings the next list, so a
+    /// count of no worker says nothing of the workers that stay. A request can leave out the
+    /// encoders' list, so their pool is never between two.
+    fn between_lists(&self, pool: usize, lists: &[Listed]) -> bool {
+        pool != Self::ENCODERS
+            && self.members[pool].load(Relaxed) & !UNLISTED != 0
+            && !lists.iter().any(listed_live)
     }
 
     /// Read the latch before the counts. A concurrent close invalidates that read
@@ -1111,14 +1129,15 @@ impl LoadLimits {
 
     /// Preserve [`Self::members`] between lists. Set [`UNLISTED`] even on zero if no pool
     /// was asked, so a ticket requests a list. A never-asked pool beside one that was
-    /// asked needs no list for this model.
-    fn staff(&self, pool: usize, stand: Option<usize>, unasked: bool) {
+    /// asked needs no list for this model. The mark gives a turn with nothing booked, so for a
+    /// queued pool the upkeep alone sets it.
+    fn staff(&self, pool: usize, stand: Option<usize>, unasked: bool, upkeep: bool) {
         let members = &self.members[pool];
         let Some(stand) = stand else {
-            if members.load(Relaxed) & !UNLISTED != 0 || unasked {
-                members.fetch_or(UNLISTED, Relaxed);
-            } else {
+            if members.load(Relaxed) & !UNLISTED == 0 && !unasked {
                 members.fetch_and(!UNLISTED, Relaxed);
+            } else if upkeep || pool == Self::ENCODERS {
+                members.fetch_or(UNLISTED, Relaxed);
             }
             return;
         };
@@ -2450,6 +2469,8 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
+            // Ahead of its publication, for a verdict reads these marks until its first judgment.
+            load_limits.moved_over(RETIRED, UNCOUNTED | UNREPORTED);
             if resumed_key.is_some() {
                 since.reactivate();
             }
@@ -2925,7 +2946,8 @@ enum Update<'a> {
     Publication,
     /// A named value aged out: restate those workers alone.
     Refresh,
-    Sweep,
+    /// `true` for the early check.
+    Sweep(bool),
 }
 
 type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
@@ -3300,6 +3322,12 @@ impl Admitted {
 
     pub(crate) fn named_at(&self, at: u32) -> bool {
         self.of_binding(at).is_some() || !self.limits_of(at).is_empty()
+    }
+
+    pub(crate) fn reads_reports_alone_at(&self, at: u32) -> bool {
+        let of = self.of_binding(at).and_then(|of| self.admissions.get(of));
+        let by_report = |rule: &LoadLimitRule| !rule.reads_sends() && !rule.reads_request();
+        self.limits_of(at).is_empty() && of.is_some_and(|of| of.rules.iter().all(by_report))
     }
 
     pub(crate) fn has_load_limits(&self) -> bool {
@@ -3788,10 +3816,19 @@ impl Admitted {
         faults
     }
 
-    /// Once a second, refresh health and list membership. Sweep ended eviction
-    /// entries after restating, even for lists nobody visits. Outside the restate lock,
-    /// drop refilled rate counters and report once why a request passed uncounted.
+    /// Once a second, refresh health and list membership. Sweep ended eviction entries after
+    /// restating, even for lists nobody visits. The early check calls [`Self::swept_as`].
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
+        self.swept_as(false, clock, now)
+    }
+
+    /// `early` leaves to the upkeep the turn that asks a pool's next list, with nothing booked.
+    pub(crate) fn swept_as(
+        &self,
+        early: bool,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> (DeferredDrops, u64) {
         let mut deferred = DeferredDrops::default();
         {
             let DeferredDrops {
@@ -3804,7 +3841,7 @@ impl Admitted {
             let mut kept = self.kept.lock();
             let _ = self.restated(
                 &mut kept,
-                Update::Sweep,
+                Update::Sweep(early),
                 Some((workers, reopened, rooms)),
                 defer.sink(),
                 clock,
@@ -3812,6 +3849,11 @@ impl Admitted {
             );
         }
         let faults = deferred.payloads.faults;
+        (deferred, faults)
+    }
+
+    /// Once a second, drop refilled rate counters and report once why a request passed uncounted.
+    pub(crate) fn limits_swept(&self, clock: &DecisionClock, now: Instant) {
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
@@ -3819,7 +3861,6 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
-        (deferred, faults)
     }
 
     /// Set during validation when an automatic share gets the whole amount because the
@@ -3950,12 +3991,13 @@ impl Admitted {
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
         let whole = deferred.is_some();
-        debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep));
+        debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep(_)));
+        let upkeep = matches!(update, Update::Sweep(false));
         let (given, published, is_sweep, mut first_panic) = match update {
             Update::Join(loads, panic) => (loads, latest, false, Some(panic)),
             Update::Publication => (None, latest, false, None),
             Update::Refresh => (None, None, false, None),
-            Update::Sweep => (None, None, true, None),
+            Update::Sweep(_) => (None, None, true, None),
         };
         if let Some((deferred_workers, deferred_reopened, _)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
@@ -3986,7 +4028,7 @@ impl Admitted {
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
-                    known.load_limits.staff(pool, stand, unasked);
+                    known.load_limits.staff(pool, stand, unasked, upkeep);
                 }
                 if !is_sweep && known.load_limits.has_waiters() && known.load_limits.unstaffed() {
                     **deferred_reopened = true;
@@ -4446,7 +4488,8 @@ impl Admitted {
         for known in known {
             if let Some(admission) = self.admissions.get(known.admission) {
                 let (load_limits, said) = (&known.load_limits, &mut known.said);
-                load_limits.say(said, &admission.name, &known.model, payloads);
+                let between = |pool: usize| load_limits.between_lists(pool, &known.lists[pool]);
+                load_limits.say(said, between, &admission.name, &known.model, payloads);
             }
         }
     }
@@ -4689,6 +4732,15 @@ impl Admitted {
         }
     }
 
+    /// Call before [`Self::succeed`], which keeps the older stamps of the limits it carries over.
+    pub(crate) fn held_under(&self, number: u64) {
+        for limited in &self.limited {
+            for limit in &limited.limits {
+                limit.held_under(number);
+            }
+        }
+    }
+
     /// Call before the first decision because load limits take counters at creation.
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {
@@ -4873,7 +4925,8 @@ impl Admitted {
             };
             let load_limits = &known.load_limits;
             for (load_limit, (rule, counted)) in load_limits.limits().enumerate() {
-                if load_limits.counts_nothing(rule) {
+                let between = || load_limits.between_lists(rule.pool, &known.lists[rule.pool]);
+                if load_limits.counts_nothing(rule) || (counted.load(Relaxed) == 0 && between()) {
                     continue;
                 }
                 let (used, ceiling, without_window) = kept.held(load_limits, load_limit, rule);

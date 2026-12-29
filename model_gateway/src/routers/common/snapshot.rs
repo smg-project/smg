@@ -19,7 +19,7 @@ use symphony::grammar::GrammarStart;
 
 use crate::{
     endpoints::models::ServedModels,
-    policies::hash_ring::HashRing,
+    engine_host::hash_ring::HashRing,
     routers::{
         common::{
             pair_index::{PdPairIndex, PdWire},

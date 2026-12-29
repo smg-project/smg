@@ -244,8 +244,13 @@ Higher bands skip the queue and still use both worker verdicts.
 - **A spec of draws of two under report-only load limits ends no send.**
   A request placed in the gateway's own process then takes no lease.
   Every profile picks by `power-of-two` or `power-of-two-count-first`, and every binding places single requests.
-  No binding names a shadow, no rate limit counts tokens, and no decision is sampled.
+  No binding names a compare profile, no rate limit counts tokens, and no decision is sampled.
   No sessions rule or stage takes a lease's events.
+
+- **Such a spec draws two workers while none is over a limit**, in the gateway's own process.
+  Its admission states no rate limit and no `request.` metric.
+  No binding names a label or a canary, and each profile is like the `power_of_two` preset's ([policy-spec.md](policy-spec.md) says which are).
+  While the verdicts refuse one worker of the model, for a limit or for want of a first judgment, each request takes the decision that any other spec's takes, which reads them.
 
 - **A controller ends no send under such a spec either**, though it files a lease for each pick.
   What it saves is the telling of the end.

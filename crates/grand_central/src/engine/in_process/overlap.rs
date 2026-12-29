@@ -833,6 +833,7 @@ struct RecordRead {
     tick: u16,
     blocks: u32,
     depth: u32,
+    cut: bool,
     whole: bool,
     fresh: bool,
     epochs: RecordEpochs,
@@ -1405,7 +1406,7 @@ impl Table {
             table.placed = Some(Placed {
                 map,
                 boundaries: spec.boundaries().iter().map(tokens).collect(),
-                ttl: Duration::from_secs(u64::from(settings.ttl_s)),
+                ttl: Duration::from_secs(u64::from(settings.ttl_seconds())),
             });
             table.by_address = kept.by_address(workers);
         }
@@ -1866,6 +1867,7 @@ impl Table {
         *depth = NamedDepth {
             overlap: max_overlap,
             predicted: max_predicted,
+            cut: read.is_some_and(|read| read.cut),
             complete: index_complete,
         };
         read
@@ -2007,6 +2009,14 @@ impl Table {
         depth.map_or(0, count)
     }
 
+    /// Whether a match of `depth` blocks ends at the last hash of a prompt that goes on for a whole
+    /// block or more, so it may be longer.
+    fn cut(&self, depth: u32, facts: &RequestFacts<'_>) -> bool {
+        let block = facts.block_size_or(self.block).max(1);
+        depth as usize == facts.block_hashes.len()
+            && blocks_within(facts.prompt_size(), facts.hash_kind, block) > depth
+    }
+
     fn read_record(
         &self,
         record: &PrefixRecord,
@@ -2024,6 +2034,7 @@ impl Table {
                 tick,
                 blocks: 0,
                 depth: 0,
+                cut: false,
                 whole: true,
                 fresh: false,
                 epochs: record.epochs(),
@@ -2132,10 +2143,12 @@ impl Table {
             fresh = false;
             committed = 0;
         }
+        let depth = self.depth_of(blocks, facts);
         let read = RecordRead {
             tick,
             blocks,
-            depth: self.depth_of(blocks, facts),
+            depth,
+            cut: self.cut(depth, facts),
             whole: blocks as usize == keys.len(),
             fresh,
             // Acquire against the leaves' Release: a raise read here was
@@ -2420,7 +2433,7 @@ impl Table {
                 continue;
             };
             if let Some(entry) = column.write(row) {
-                entry.predicted_blocks = blocks;
+                (entry.predicted_blocks, entry.cut) = (blocks, read.cut);
                 column.note(row, blocks, mask);
             }
         }
@@ -6275,12 +6288,14 @@ impl Table {
             drawn_idle_peer: false,
             tree: None,
             cap: Cap::Unsaid,
+            cut: buffers.depth.cut,
         }
     }
 
     fn named_with<'b>(&self, buffers: &'b Buffers, tree: Option<TreeMatch>) -> AffinityRows<'b> {
         AffinityRows {
             tree,
+            cut: false,
             ..self.named_rows(buffers)
         }
     }

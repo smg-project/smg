@@ -5,6 +5,8 @@ use crate::{
 };
 
 mod busy_checks;
+#[cfg(feature = "in-process")]
+mod placeholder;
 
 pub(crate) fn filters_of(set: u8) -> Vec<Box<dyn Filter>> {
     let all: [fn() -> Box<dyn Filter>; 5] = [

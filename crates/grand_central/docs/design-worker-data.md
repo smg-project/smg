@@ -252,7 +252,10 @@ For what it sent itself it keeps a record of its own: a hash table behind one lo
 That record has three faults, each seen on a cluster (section 13.3):
 
 1. It holds at most the first `view.max_block_hashes` blocks of a prompt: 4,096 by default, 65,536 tokens at 16 tokens a block.
-   A match needs a 0.3 share of the prompt, so past 218,453 tokens a prompt stops matching (the cluster saw this at the earlier default of 256 blocks, past 13,653 tokens).
+   It cannot say where a match of them all ends in a longer prompt, so such a match counts as the whole prompt.
+   A long conversation goes back to its holder at any length.
+   So does another prompt that shares those blocks alone, where a tree would see the smaller share.
+   A match that ends ahead of the last block counts by its share of the prompt.
 
 2. Its write waits for no lock.
    On the cluster a write that met the lock held was lost, so writes were lost when many requests arrived at once.

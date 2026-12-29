@@ -25,10 +25,6 @@ use tokio::{
     time::{self, sleep, timeout},
 };
 use tonic::Status;
-use tracing::{
-    subscriber::{DefaultGuard, NoSubscriber},
-    Dispatch,
-};
 
 use super::{
     super::{host::Host, Discovery, Started},
@@ -51,6 +47,7 @@ use crate::{
         replication::{Event, Log},
     },
     store::{MemoryStore, Position, Registrant, WorkerFacts, WorkerRow},
+    tests::logs::{subscribe, ThreadSubscriber},
     worker_host::{
         KvFeed, KvHost, Members, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter,
         Objects, Over, Precondition, Remover, RowRevision, DISCOVERY,
@@ -469,9 +466,7 @@ async fn served(mut serving: impl Future<Output = ()> + Unpin, times: usize) {
 
 struct Lines {
     written: Logged,
-    /// A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
-    _beside: Dispatch,
-    _kept: DefaultGuard,
+    _kept: ThreadSubscriber,
 }
 
 impl Lines {
@@ -484,8 +479,7 @@ impl Lines {
             .finish();
         Self {
             written,
-            _beside: Dispatch::new(NoSubscriber::default()),
-            _kept: tracing::subscriber::set_default(subscriber),
+            _kept: subscribe(subscriber),
         }
     }
 

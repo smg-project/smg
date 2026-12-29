@@ -201,7 +201,8 @@ async fn the_scrape_shows_the_shadow_decisions_the_stores_engine_counted() {
         store: Arc::clone(&store),
         outside: Arc::new(|| [0; 2]),
     });
-    let agreed = "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"}";
+    let agreed =
+        "smg_policy_compare_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"}";
     let (_, _, scrape) = get(app.clone(), "/metrics").await;
     assert!(scrape.contains(&format!("{agreed} 0\n")), "{scrape}");
     count_shadows(&store, ShadowKind::Agreed, 3);
@@ -238,6 +239,8 @@ async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
         r#"smg_policy_admission_requests_total{admission="batch",band="0",result="passed"} 0"#,
         r#"smg_policy_admission_requests_total{admission="batch",band="0",result="held"} 0"#,
         r#"smg_policy_admission_held{admission="batch"} 0"#,
+        "# TYPE smg_policy_admission_preempt_tries_total counter",
+        r#"smg_policy_admission_preempt_tries_total{result="sent"} 0"#,
     ] {
         assert!(scrape.contains(row), "{row}: {scrape}");
     }

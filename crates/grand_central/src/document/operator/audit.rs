@@ -20,13 +20,13 @@ const PLACES: &str =
 const TWIN: &str =
     "an audit's binding differs from the standing spec's binding at its place in its profiles alone";
 const OWN_SHADOW: &str =
-    "the standing binding names a shadow of its own, and a binding takes one: an audit adds none beside it";
+    "the standing binding names a compare profile of its own, and a binding takes one: an audit adds none beside it";
 const ENCODE: &str =
-    "the encode side takes no shadow: an audit runs the standing encode profile under its name";
+    "the encode side takes no compare profile: an audit runs the standing encode profile under its name";
 const PLUGIN: &str = "an audit names a plugin of the standing spec as the standing spec states it";
-const NOTHING: &str = "an audit whose profiles are the standing spec's shadows nothing";
+const NOTHING: &str = "an audit whose profiles are the standing spec's compares nothing";
 const BESIDE: &str =
-    "a canary or a shadow of the standing spec names this profile, and an audit runs no other in their place: write it as the standing spec states it";
+    "a canary or a compare profile of the standing spec names this profile, and an audit runs no other in their place: write it as the standing spec states it";
 const UNRUN: &str =
     "no binding names this profile for its live decisions, so an audit runs it nowhere: write it as the standing spec states it, or leave it out";
 
@@ -44,10 +44,10 @@ fn of_an_audit(shadow: &ShadowSpec) -> bool {
     }
 }
 
-/// An older store record may contain a shadow under [`AUDIT_PREFIX`]; it counts as an audit
+/// A store record may contain a compare profile under [`AUDIT_PREFIX`]; it counts as an audit
 /// from startup until another spec is enforced.
 pub(super) fn marked(spec: &PolicySpec) -> bool {
-    let mut shadows = spec.bindings.iter().filter_map(|b| b.shadow.as_ref());
+    let mut shadows = spec.bindings.iter().filter_map(|b| b.compare.as_ref());
     shadows.any(of_an_audit)
 }
 
@@ -61,8 +61,8 @@ fn names(profile: &ProfileSpec, stage: &str) -> bool {
 fn base(standing: &PolicySpec) -> PolicySpec {
     let mut base = standing.clone();
     for binding in &mut base.bindings {
-        if binding.shadow.as_ref().is_some_and(of_an_audit) {
-            binding.shadow = None;
+        if binding.compare.as_ref().is_some_and(of_an_audit) {
+            binding.compare = None;
         }
     }
     base.profiles
@@ -185,6 +185,7 @@ fn differs(stands: &BindingSpec, twin: &BindingSpec) -> Option<&'static str> {
         labels,
         overload,
         sessions,
+        compare,
         shadow,
         canary,
         profile_override,
@@ -199,6 +200,7 @@ fn differs(stands: &BindingSpec, twin: &BindingSpec) -> Option<&'static str> {
         ("labels", *labels != twin.labels),
         ("overload", *overload != twin.overload),
         ("sessions", *sessions != twin.sessions),
+        ("compare", *compare != twin.compare),
         ("shadow", *shadow != twin.shadow),
         ("canary", *canary != twin.canary),
         ("override", *profile_override != twin.profile_override),
@@ -219,7 +221,7 @@ fn sides(binding: &BindingSpec) -> BTreeMap<&str, &str> {
 fn beside(binding: &BindingSpec) -> impl Iterator<Item = &str> {
     let canary = binding.canary.iter();
     let canary = canary.flat_map(|canary| canary.profile.names());
-    let shadow = binding.shadow.iter().flat_map(|shadow| match shadow {
+    let shadow = binding.compare.iter().flat_map(|shadow| match shadow {
         ShadowSpec::Profile(name) => vec![name.as_str()],
         ShadowSpec::Sides(sides) => sides.values().map(String::as_str).collect(),
     });
@@ -265,8 +267,8 @@ pub(super) fn composed(
         if due.is_empty() {
             continue;
         }
-        if stands.shadow.is_some() {
-            return Err(refused(at("shadow"), OWN_SHADOW));
+        if stands.compare.is_some() {
+            return Err(refused(at("compare"), OWN_SHADOW));
         }
         if due.contains_key("encode") {
             return Err(refused(at("profile.encode"), ENCODE));
@@ -286,7 +288,7 @@ pub(super) fn composed(
             composed.profiles.insert(copy.clone(), profile.clone());
             shadow.insert(side.to_owned(), copy);
         }
-        stands.shadow = match shadow.remove("single") {
+        stands.compare = match shadow.remove("single") {
             Some(single) => Some(ShadowSpec::Profile(single)),
             None => Some(ShadowSpec::Sides(shadow)),
         };
@@ -295,7 +297,7 @@ pub(super) fn composed(
     let aside: BTreeSet<_> = twins.iter().flat_map(beside).collect();
     let overrides = written.iter().any(|binding| {
         binding.profile_override == Override::Allowed
-            && binding.shadow.as_ref().is_some_and(of_an_audit)
+            && binding.compare.as_ref().is_some_and(of_an_audit)
     });
     for (name, profile) in &audited.profiles {
         if composed.profiles.get(name) != Some(profile) {

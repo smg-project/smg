@@ -18,6 +18,7 @@ fn a_number_is_asked_for_and_taken_back_under_the_one_lock_of_the_writes() {
         identity: "0a".into(),
         inference_pool: None,
         domain: None,
+        side: None,
     };
     let joined_as = |number: Option<u32>| {
         let number = || {

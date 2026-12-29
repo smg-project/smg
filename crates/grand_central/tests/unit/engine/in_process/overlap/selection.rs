@@ -444,6 +444,60 @@ fn selection_class_classifies_predictor_only_hash_profile_by_predicted_depth() {
     );
 }
 
+/// Four hashes of a prompt of twenty blocks: 0.2 of it, under the threshold.
+#[test]
+fn selection_class_counts_a_match_of_every_hash_as_the_stage_does() {
+    let (affinity, _, _) = hosted(false);
+    let spec = alone_sampled_as(2, |mut document| {
+        document.view.max_block_hashes = 4;
+        keyed_by_block(document)
+    });
+    let seeds = HashSeeds::PLAIN;
+    let long = tokens(5_000, 20);
+    let asked = PromptHashes::under_document(&spec, Some(BLOCK), Some(&long), None, seeds);
+    assert_eq!(hashes_of(&asked).len(), 4);
+    let bed = Bed::new(affinity, spec, 2);
+    let rows = records(&bed.ids);
+    let pool = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let class = |seed| class_of(&decide_real(&bed, &rows, &pool, None, &asked, seed, &[]));
+    let miss = SelectionClass::new(B::ExpectedWaitFallback, O::Miss);
+    assert_eq!(class(1), Some(miss));
+    let hit = SelectionClass::new(B::TreeMatch, O::DeepestHolder);
+    for seed in 2..10 {
+        assert_eq!(class(seed), Some(hit), "seed {seed}");
+    }
+}
+
+/// The thread still holds the word of the record it read last when a tree names the next rows.
+#[test]
+fn a_record_names_its_rows_as_cut_and_a_tree_never_does() {
+    let cut = |bed: &Bed, toks: Option<&[u32]>, hashes: &PromptHashes| {
+        let mut cut = None;
+        run_decide(bed, toks, hashes, 7, |request| {
+            cut = request.named.map(|rows| (rows.holders.len(), rows.cut));
+            picked(0, bed.ids[0])
+        });
+        cut.expect("rows named")
+    };
+    let spec = alone_sampled_as(2, |mut document| {
+        document.view.max_block_hashes = 4;
+        keyed_by_block(document)
+    });
+    let long = tokens(5_000, 20);
+    let seeds = HashSeeds::PLAIN;
+    let asked = PromptHashes::under_document(&spec, Some(BLOCK), Some(&long), None, seeds);
+    let recorded = Bed::new(hosted(false).0, spec, 2);
+    let lent = Bed::new(lending(false).0, preset("cache_aware"), 2);
+    assert_eq!(cut(&lent, Some(&long), &asked), (0, false));
+    assert_eq!(cut(&recorded, None, &asked), (0, false));
+    assert_eq!(cut(&recorded, None, &asked), (1, true));
+    assert_eq!(cut(&lent, Some(&long), &asked), (1, false));
+}
+
 #[test]
 fn superseded_predictor_only_hash_lookup_reports_expected_wait_fallback() {
     let (affinity, _, _) = hosted(false);
