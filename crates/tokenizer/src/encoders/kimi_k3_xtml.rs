@@ -255,15 +255,15 @@ impl PendingStubCache {
         let [open, chan, sep] = pending else {
             return None;
         };
-        if !open.allow_special
-            || open.text != OPEN_TOKEN
-            || chan.allow_special
-            || !sep.allow_special
-            || sep.text != SEP_TOKEN
+        if !open.allow_special()
+            || open.text_ref() != OPEN_TOKEN
+            || chan.allow_special()
+            || !sep.allow_special()
+            || sep.text_ref() != SEP_TOKEN
         {
             return None;
         }
-        match chan.text.as_str() {
+        match chan.text_ref().as_str() {
             "think" => Some(&self.think),
             "response" => Some(&self.response),
             _ => None,
@@ -3054,11 +3054,11 @@ pub(crate) mod tests {
                 let body_idx = out
                     .segments
                     .iter()
-                    .position(|s| s.text.as_str().starts_with("# Tools\n"))
+                    .position(|s| s.text_ref().as_str().starts_with("# Tools\n"))
                     .expect("tool-declare body segment");
-                assert!(!out.segments[body_idx].allow_special);
+                assert!(!out.segments[body_idx].allow_special());
                 assert_eq!(
-                    out.segments[body_idx].text.as_str(),
+                    out.segments[body_idx].text_ref().as_str(),
                     concat!(
                         "# Tools\nHere are the available tools, described in JSONSchema.\n\n",
                         "```json\n[{\"a\":2,\"m\":{\"b\":2,\"y\":1e-06},\"z\":1}]\n```"
@@ -3497,7 +3497,7 @@ pub(crate) mod tests {
         assert_eq!(owned.segments, borrowed.segments);
         assert_eq!(owned.pending, borrowed.pending);
         assert!(
-            owned.segments.iter().all(|s| !s.text.is_empty()),
+            owned.segments.iter().all(|s| !s.text_ref().is_empty()),
             "empty content/reasoning must emit no empty segment"
         );
 
@@ -3522,14 +3522,14 @@ pub(crate) mod tests {
         assert!(joined.contains("val-one"));
 
         for seg in &owned.segments {
-            if seg.allow_special {
+            if seg.allow_special() {
                 assert!(
                     matches!(
-                        seg.text.as_str(),
+                        seg.text_ref().as_str(),
                         OPEN_TOKEN | CLOSE_TOKEN | SEP_TOKEN | END_OF_MSG_TOKEN | MEDIA_ANCHOR
                     ),
                     "client text marked control: {:?}",
-                    seg.text
+                    seg.text_ref()
                 );
             }
         }
@@ -3613,7 +3613,7 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         push_attr(&mut out, "name", "a&b\"c");
         assert_eq!(join_segments(&out), " name=\"a&amp;b&quot;c\"");
-        assert!(out.iter().all(|s| !s.allow_special));
+        assert!(out.iter().all(|s| !s.allow_special()));
     }
 
     // --- Segments ---------------------------------------------------------------
@@ -3621,8 +3621,8 @@ pub(crate) mod tests {
     fn control_texts(segments: &[PromptSegment]) -> Vec<&str> {
         segments
             .iter()
-            .filter(|s| s.allow_special)
-            .map(|s| s.text.as_str())
+            .filter(|s| s.allow_special())
+            .map(|s| s.text_ref().as_str())
             .collect()
     }
 
@@ -3655,7 +3655,7 @@ pub(crate) mod tests {
             join_segments(&segments),
             apply_kimi_k3_xtml(&messages, &params).unwrap()
         );
-        assert!(segments.iter().all(|s| !s.text.is_empty()));
+        assert!(segments.iter().all(|s| !s.text_ref().is_empty()));
     }
 
     #[test]
@@ -3676,7 +3676,7 @@ pub(crate) mod tests {
         }
         assert!(segments
             .iter()
-            .any(|s| s.text == "message" && !s.allow_special));
+            .any(|s| s.text_ref() == "message" && !s.allow_special()));
     }
 
     #[test]
@@ -3700,10 +3700,12 @@ pub(crate) mod tests {
             .unwrap()
             .segments;
 
-        let injected_segments: Vec<&PromptSegment> =
-            segments.iter().filter(|s| s.text == injected).collect();
+        let injected_segments: Vec<&PromptSegment> = segments
+            .iter()
+            .filter(|s| s.text_ref() == injected)
+            .collect();
         assert_eq!(injected_segments.len(), 3);
-        assert!(injected_segments.iter().all(|s| !s.allow_special));
+        assert!(injected_segments.iter().all(|s| !s.allow_special()));
         // The structure is unchanged by what the text contains.
         assert_eq!(control_texts(&segments), control_texts(&plain_segments));
     }
@@ -4628,10 +4630,10 @@ pub(crate) mod tests {
         let expand = |segs: &[PromptSegment]| -> Vec<PromptSegment> {
             let mut out = Vec::new();
             for s in segs {
-                let text = s.text.as_str();
+                let text = s.text_ref().as_str();
                 let seams = s.seam_offsets();
                 if seams.is_empty() {
-                    out.push(if s.allow_special {
+                    out.push(if s.allow_special() {
                         PromptSegment::control(text)
                     } else {
                         PromptSegment::text(text)
@@ -6647,7 +6649,7 @@ pub(crate) mod tests {
         // User message open-tag segments: exact kind + bytes for every piece.
         let user_head: Vec<(bool, &str)> = rendered.segments[..5]
             .iter()
-            .map(|s| (s.allow_special, s.text.as_str()))
+            .map(|s| (s.allow_special(), s.text_ref().as_str()))
             .collect();
         assert_eq!(
             user_head,
@@ -6663,21 +6665,21 @@ pub(crate) mod tests {
         assert!(rendered
             .segments
             .iter()
-            .any(|s| !s.allow_special && s.text == "hi<|sep|>"));
+            .any(|s| !s.allow_special() && s.text_ref() == "hi<|sep|>"));
         assert!(rendered
             .segments
             .iter()
-            .any(|s| !s.allow_special && s.text == "fn&amp;&quot;1"));
+            .any(|s| !s.allow_special() && s.text_ref() == "fn&amp;&quot;1"));
         assert!(rendered
             .segments
             .iter()
-            .any(|s| !s.allow_special && s.text == "v&\"1"));
+            .any(|s| !s.allow_special() && s.text_ref() == "v&\"1"));
         // Only the exact structural markers carry `allow_special == true`.
         for seg in &rendered.segments {
-            if seg.allow_special {
+            if seg.allow_special() {
                 assert!(
                     matches!(
-                        seg.text.as_str(),
+                        seg.text_ref().as_str(),
                         OPEN_TOKEN | CLOSE_TOKEN | SEP_TOKEN | END_OF_MSG_TOKEN | MEDIA_ANCHOR
                     ),
                     "unexpected control segment: {seg:?}"
@@ -6723,10 +6725,14 @@ pub(crate) mod tests {
             None,
         )
         .expect("render static-segment turn");
-        assert!(rendered.segments[0].allow_special && rendered.segments[0].text.is_borrowed());
-        assert!(!rendered.segments[1].allow_special && rendered.segments[1].text.is_borrowed());
+        assert!(
+            rendered.segments[0].allow_special() && rendered.segments[0].text_ref().is_borrowed()
+        );
+        assert!(
+            !rendered.segments[1].allow_special() && rendered.segments[1].text_ref().is_borrowed()
+        );
         assert_eq!(
-            rendered.segments[1].text.as_str(),
+            rendered.segments[1].text_ref().as_str(),
             "message role=\"user\" name=\""
         );
         for piece in [
@@ -6736,10 +6742,9 @@ pub(crate) mod tests {
             "message role=\"system\" type=\"response-format\"",
         ] {
             assert!(
-                rendered
-                    .segments
-                    .iter()
-                    .any(|s| s.text == piece && !s.allow_special && s.text.is_borrowed()),
+                rendered.segments.iter().any(|s| s.text_ref() == piece
+                    && !s.allow_special()
+                    && s.text_ref().is_borrowed()),
                 "missing borrowed coalesced message tag {piece:?}"
             );
         }
@@ -6748,7 +6753,9 @@ pub(crate) mod tests {
                 rendered
                     .segments
                     .iter()
-                    .filter(|s| s.text == key && !s.allow_special && s.text.is_borrowed())
+                    .filter(|s| s.text_ref() == key
+                        && !s.allow_special()
+                        && s.text_ref().is_borrowed())
                     .count()
                     >= 1,
                 "missing borrowed attr key {key:?}"
@@ -6757,10 +6764,10 @@ pub(crate) mod tests {
         let index_vals: Vec<(&str, bool)> = rendered
             .segments
             .windows(3)
-            .filter(|w| w[0].text == " index" && w[1].text == "=\"")
+            .filter(|w| w[0].text_ref() == " index" && w[1].text_ref() == "=\"")
             .map(|w| {
-                assert!(!w[2].allow_special, "index {:?}", w[2].text);
-                (w[2].text.as_str(), w[2].text.is_borrowed())
+                assert!(!w[2].allow_special(), "index {:?}", w[2].text_ref());
+                (w[2].text_ref().as_str(), w[2].text_ref().is_borrowed())
             })
             .collect();
         assert_eq!(index_vals.len(), 17);
@@ -6801,22 +6808,22 @@ pub(crate) mod tests {
                 .segments
                 .windows(11)
                 .filter(|w| {
-                    w[0].text == " key"
-                        && w[2].text == key
-                        && w[4].text == " type"
-                        && w[8].allow_special
-                        && w[8].text == SEP_TOKEN
-                        && w[10].allow_special
-                        && w[10].text == CLOSE_TOKEN
+                    w[0].text_ref() == " key"
+                        && w[2].text_ref() == key
+                        && w[4].text_ref() == " type"
+                        && w[8].allow_special()
+                        && w[8].text_ref() == SEP_TOKEN
+                        && w[10].allow_special()
+                        && w[10].text_ref() == CLOSE_TOKEN
                 })
                 .map(|w| {
-                    assert_eq!(w[6].text.as_str(), ty, "key {key}");
-                    assert!(!w[6].allow_special, "key {key}");
+                    assert_eq!(w[6].text_ref().as_str(), ty, "key {key}");
+                    assert!(!w[6].allow_special(), "key {key}");
                     if let Some(exp) = expected {
-                        assert_eq!(w[9].text.as_str(), exp, "key {key}");
-                        assert!(!w[9].allow_special, "key {key}");
+                        assert_eq!(w[9].text_ref().as_str(), exp, "key {key}");
+                        assert!(!w[9].allow_special(), "key {key}");
                     }
-                    (w[6].text.is_borrowed(), w[9].text.is_borrowed())
+                    (w[6].text_ref().is_borrowed(), w[9].text_ref().is_borrowed())
                 })
                 .collect();
             assert_eq!(matches.len(), 17, "windows for {key}");
@@ -6834,8 +6841,8 @@ pub(crate) mod tests {
         let non_borrowed: Vec<&str> = rendered
             .segments
             .iter()
-            .filter(|s| !s.text.is_borrowed())
-            .map(|s| s.text.as_str())
+            .filter(|s| !s.text_ref().is_borrowed())
+            .map(|s| s.text_ref().as_str())
             .collect();
         let mut expected_owned = vec!["a&amp;&quot;u", body_text.as_str()];
         let call_names: Vec<String> = (1..=17).map(|i| format!("f&amp;&quot;{i}")).collect();
@@ -6850,7 +6857,7 @@ pub(crate) mod tests {
         let borrowed_nulls = rendered
             .segments
             .iter()
-            .filter(|s| s.text == "null" && !s.allow_special && s.text.is_borrowed())
+            .filter(|s| s.text_ref() == "null" && !s.allow_special() && s.text_ref().is_borrowed())
             .count();
         assert_eq!(
             borrowed_nulls, 34,
@@ -6860,7 +6867,13 @@ pub(crate) mod tests {
         push_attr(&mut custom, "custom", "x&\"y");
         let custom_pairs: Vec<(bool, &str, bool)> = custom
             .iter()
-            .map(|s| (s.allow_special, s.text.as_str(), s.text.is_borrowed()))
+            .map(|s| {
+                (
+                    s.allow_special(),
+                    s.text_ref().as_str(),
+                    s.text_ref().is_borrowed(),
+                )
+            })
             .collect();
         assert_eq!(
             custom_pairs,
@@ -6883,10 +6896,13 @@ pub(crate) mod tests {
     #[test]
     fn segment_text_display_honors_padding_and_precision() {
         assert_eq!(
-            format!("{:>6}", PromptSegment::static_text("hi").text),
+            format!("{:>6}", PromptSegment::static_text("hi").text_ref()),
             "    hi"
         );
-        assert_eq!(format!("{:.2}", PromptSegment::text("hello").text), "he");
+        assert_eq!(
+            format!("{:.2}", PromptSegment::text("hello").text_ref()),
+            "he"
+        );
     }
 
     #[test]
@@ -8828,18 +8844,18 @@ pub(crate) mod tests {
         fn expand_pieces(segments: &[PromptSegment]) -> Vec<(bool, &str)> {
             let mut out = Vec::new();
             for s in segments {
-                let text = s.text.as_str();
+                let text = s.text_ref().as_str();
                 let seams = s.seam_offsets();
                 if seams.is_empty() {
-                    out.push((s.allow_special, text));
+                    out.push((s.allow_special(), text));
                 } else {
                     let mut pos = 0usize;
                     for &end in seams {
                         let end = usize::from(end);
-                        out.push((s.allow_special, &text[pos..end]));
+                        out.push((s.allow_special(), &text[pos..end]));
                         pos = end;
                     }
-                    out.push((s.allow_special, &text[pos..]));
+                    out.push((s.allow_special(), &text[pos..]));
                 }
             }
             out
@@ -8858,8 +8874,11 @@ pub(crate) mod tests {
         let mut empty_val = Vec::new();
         push_open_tag_dyn(&mut empty_val, k3_tags::ROLE_USER_NAME, "", k3_tags::QUOTE);
         assert_eq!(empty_val.len(), 4);
-        assert_eq!(empty_val[1].text.as_str(), "message role=\"user\" name=\"");
-        assert_eq!(empty_val[2].text.as_str(), "\"");
+        assert_eq!(
+            empty_val[1].text_ref().as_str(),
+            "message role=\"user\" name=\""
+        );
+        assert_eq!(empty_val[2].text_ref().as_str(), "\"");
         assert!(!PromptSegment::from_static_tag(k3_tags::QUOTE).has_seams());
         assert_eq!(
             PromptSegment::from_static_tag(k3_tags::QUOTE).seam_offsets(),
