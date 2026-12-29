@@ -341,21 +341,22 @@ fn spill_mean(
 }
 
 /// The unread tokens at a row by its report, if that is complete and states tokens for a queue.
-fn queued(row: &Candidate) -> Option<f32> {
+fn queued(row: &Candidate) -> Option<u64> {
     let load = read_load(row)?;
     let stated = load.complete_queue_tokens()?;
-    (stated > 0 || load.queued == 0).then_some(stated as f32)
+    (stated > 0 || load.queued == 0).then_some(u64::from(stated))
 }
 
 /// Whether a request leaves `here` tokens at a holder of `held` for `there` at another row: whether
 /// it adds less there to the sum of the squared queues, which grows as the time all waiting text
 /// waits. The text read again lengthens the queue there, and the sessions behind it would leave in
 /// turn. A mean prompt stands for the request itself, so one whose text is all held can leave too.
-fn leaves(facts: &RequestFacts<'_>, held: f32, here: f32, there: f32) -> bool {
-    let mean = DEFAULT_MEAN_PREFILL_TOKENS as f32;
-    let added = |text: f32, queue: f32| (text + mean) * (2.0 * queue + text + mean);
+fn leaves(facts: &RequestFacts<'_>, held: f32, here: u64, there: u64) -> bool {
+    let mean = DEFAULT_MEAN_PREFILL_TOKENS;
+    let added =
+        |text: f32, queue: u64| (text + mean as f32) * (2.0 * queue as f32 + text + mean as f32);
     let size = held.max(facts.prompt_size() as f32);
-    here - there > mean && added(size - held, here) > added(size, there)
+    here.saturating_sub(there) > u64::from(mean) && added(size - held, here) > added(size, there)
 }
 
 struct QueueGate<'a> {
@@ -363,29 +364,29 @@ struct QueueGate<'a> {
     facts: &'a RequestFacts<'a>,
     rows: (&'a [Candidate], &'a [u32]),
     anyone: Spill,
-    least: Option<f32>,
+    least: Option<u64>,
 }
 
 impl QueueGate<'_> {
     /// The queues of the rows under the gate are read once, behind a holder whose own report would
     /// move it to an empty one. What this host sent since counts on top at those rows, but on no
-    /// decode's pick, which reads no prompt, nor at a holder, which has most of what it was sent.
+    /// decode's pick, which reads no prompt. At the holder it waits for the next report: the count
+    /// does not say how much of it the holder had.
     #[inline(never)]
     fn over(&mut self, holder: &Candidate, held: f32) -> bool {
         let here = self.sent.and_then(|_| queued(holder));
-        let here = here.filter(|&here| leaves(self.facts, held, here, 0.0));
+        let here = here.filter(|&here| leaves(self.facts, held, here, 0));
         let Some(here) = here else { return false };
         let least = *self.least.get_or_insert_with(|| {
             let sent = self.sent.filter(|_| self.facts.phase != Phase::Decode);
             let pass = sent.map(|sent| sent.pass(self.facts));
-            let mut least = f32::INFINITY;
+            let mut least = u64::MAX;
             for row in self.rows.1.iter().map(|&i| &self.rows.0[i as usize]) {
                 let open = self.facts.in_flight(row);
                 let here = queued(row).filter(|&here| here < least);
                 if let Some(here) = here.filter(|_| !self.anyone.over(open as f32)) {
                     let pass = pass.as_ref().filter(|_| open > 0);
-                    least =
-                        least.min(here + pass.map_or(0.0, |pass| pass.counts(row).tokens as f32));
+                    least = least.min(here + pass.map_or(0, |pass| pass.counts(row).tokens));
                 }
             }
             least
@@ -625,7 +626,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 if matched > 0 && self.backend_queue.is_some() {
                     let held = self.queue_price(matched, facts);
                     let queue = queued(&candidates[i as usize]);
-                    no_holder_leaves &= queue.is_none_or(|here| !leaves(facts, held, here, 0.0));
+                    no_holder_leaves &= queue.is_none_or(|here| !leaves(facts, held, here, 0));
                 }
             }
         }

@@ -253,7 +253,10 @@ The holder then scores 0, where both of these are true:
 A row's backlog is the waiting uncached tokens of its complete report.
 `least` counts [the sent tokens](route-by-load.md#requests-sent-since-the-last-report) of this host's profile on top: whole, or under `spill.uncached_credit` the part left to prefill.
 It counts none for a row where this host has no request open, and none on a decode pick, which reads no prompt.
-`here` is the report's alone, since a holder has most of what it was sent: a holder whose report has no queue is not left.
+
+`here` is the report's alone, since the count does not say how much of a sent prompt the holder had.
+What this host sent a holder since that report counts from the next one on, and only the spill bounds limit the holder meanwhile.
+A holder whose report has no queue is not left.
 
 A row whose report is missing or partial, or lists a queue without its tokens, has no backlog: it is not left, and no holder is compared with it.
 Other scorer sequences do not opt into this rule by reading load reports for another purpose.

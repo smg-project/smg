@@ -359,6 +359,23 @@ fn two_holders_alike_stay_alike_whichever_row_comes_first() {
     }
 }
 
+/// The two queues differ by exactly a mean prompt, above the integers that an `f32` tells apart.
+#[test]
+fn a_lead_of_exactly_a_mean_prompt_leaves_no_long_queue() {
+    let count = sent([]);
+    let pool = [
+        reported((0, 2, 70), [8, 6, 16_778_239]),
+        reported((1, 2, 0), [8, 6, 16_777_215]),
+    ];
+    for (at, stage) in queue_stages(&count).iter().enumerate() {
+        let request = (3_104, Phase::Decode);
+        let by_feed = scores_by_each_feed(stage.as_ref(), request, &pool, &[holder(0, 70)]);
+        for (feed, scored) in by_feed.iter().enumerate() {
+            assert_eq!(scored, &[1.0, 0.5], "stage {at}, feed {feed}");
+        }
+    }
+}
+
 /// A decode reads no prompt, so the prompts sent beside it wait at no decode worker.
 #[test]
 fn a_decode_pick_counts_no_send_as_unread_text() {

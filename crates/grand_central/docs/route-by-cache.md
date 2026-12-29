@@ -138,7 +138,8 @@ Both of these must be true:
 
 For the second, the request counts at its holder with its new text alone, and at the other worker with its whole prompt.
 What this gateway sent the other worker since its last report counts as unread there too, as [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report) has it.
-The holder counts by its report alone, since it has most of what it was sent.
+The holder counts by its report alone, since that count does not say how much of a sent prompt the holder had.
+What it was sent since counts from its next report on, and only the spill bounds limit it meanwhile.
 For example:
 
 - A new agent task of 3,100 tokens, 1,100 of them shared instructions, leaves its holder once about 1,300 tokens wait there and none at another worker.
