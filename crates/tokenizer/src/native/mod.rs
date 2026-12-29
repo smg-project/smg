@@ -268,16 +268,11 @@ impl PieceSession<'_> {
         let words = text.len() >= WORD_SCAN_MIN_BYTES;
         let saved = ids.len();
         let res = if !added && self.encoder.normalizer == Normalizer::None {
-            let marker = self
-                .encoder
-                .chars
-                .as_ref()
-                .is_some_and(|chars| chars.prepends(true, at_start));
-            self.encoder.encode_unit(
+            self.encoder.encode_serial(
                 model,
-                &Segment::Text(text),
-                marker,
+                &[Segment::Text(text)],
                 words,
+                at_start,
                 &mut self.mapped,
                 ids,
                 cache,
@@ -289,24 +284,15 @@ impl PieceSession<'_> {
                 Some(gaps) => self.encoder.units_of(gaps, false, added),
                 None => self.encoder.units(text, false, added),
             };
-            let units = units.as_slice();
-            let mut err = Ok(());
-            for (index, unit) in units.iter().enumerate() {
-                let marker = self.encoder.marker_before(units, index, at_start);
-                if let Err(fb) = self.encoder.encode_unit(
-                    model,
-                    unit,
-                    marker,
-                    words,
-                    &mut self.mapped,
-                    ids,
-                    cache,
-                ) {
-                    err = Err(fb);
-                    break;
-                }
-            }
-            err
+            self.encoder.encode_serial(
+                model,
+                units.as_slice(),
+                words,
+                at_start,
+                &mut self.mapped,
+                ids,
+                cache,
+            )
         };
         if let Err(fb) = res {
             cache.waiting.clear();
@@ -315,7 +301,6 @@ impl PieceSession<'_> {
             self.inside = None;
             return Err(fb);
         }
-        self.encoder.answer_rest(ids, cache);
         Ok(())
     }
 }
@@ -3447,24 +3432,35 @@ impl NativeEncoder {
             Some(_) => cache.last_long = None,
             None => {}
         }
-        self.encode_serial(model, units, words, at_start, &mut ids, &mut cache)?;
+        let mut mapped = String::new();
+        self.encode_serial(
+            model,
+            units,
+            words,
+            at_start,
+            &mut mapped,
+            &mut ids,
+            &mut cache,
+        )?;
         ids.extend_from_slice(after);
         Ok(ids)
     }
 
+    #[inline(always)]
+    #[expect(clippy::too_many_arguments)]
     fn encode_serial(
         &self,
         model: Option<&ModelWrapper>,
         units: &[Segment<'_>],
         words: bool,
         at_start: bool,
+        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
-        let mut mapped = String::new();
         for (index, unit) in units.iter().enumerate() {
             let marker = self.marker_before(units, index, at_start);
-            self.encode_unit(model, unit, marker, words, &mut mapped, ids, cache)?;
+            self.encode_unit(model, unit, marker, words, mapped, ids, cache)?;
         }
         self.answer_rest(ids, cache);
         Ok(())
@@ -3477,11 +3473,20 @@ impl NativeEncoder {
             "Caf\u{e9} na\u{ef}ve \u{4f60}\u{597d} \u{2014} the user's question: what is 2 + 2?\n",
         ];
         let mut cache = PieceCache::with_share(self.piece_cache_share());
+        let mut mapped = String::new();
         for text in TEXTS {
             let units = self.units(text, false, true);
             let mut ids = Vec::with_capacity(text.len() / 3 + 8);
             if self
-                .encode_serial(model, units.as_slice(), false, true, &mut ids, &mut cache)
+                .encode_serial(
+                    model,
+                    units.as_slice(),
+                    false,
+                    true,
+                    &mut mapped,
+                    &mut ids,
+                    &mut cache,
+                )
                 .is_err()
             {
                 break;

@@ -1509,7 +1509,7 @@ impl TiktokenTokenizer {
             let native = native.as_deref();
             let mut allowed = LazySpecials::new(&bpe);
             let total_bytes: usize = segments.iter().map(|s| s.text_ref().len()).sum();
-            let mut ids = Vec::with_capacity(total_bytes / 3 + 8);
+            let mut ids = Vec::with_capacity(ids_capacity(total_bytes));
             let mut session = native.map(|n| n.open_piece_session(total_bytes));
             let (before, after) = (&segments[..pending.start], &segments[pending.end..]);
             encode_segments_with_session(
@@ -1883,39 +1883,33 @@ fn encode_segments(
     if segments.is_empty() {
         return Ok(Vec::new());
     }
-    let mut ids = Vec::with_capacity(ids_capacity(segments));
+    let total_bytes: usize = segments.iter().map(|s| s.text_ref().len()).sum();
+    let mut ids = Vec::with_capacity(ids_capacity(total_bytes));
     let mut allowed = LazySpecials::new(bpe);
-    encode_segments_into(&mut allowed, native, segments, checkpoint_pieces, &mut ids)?;
+    let mut session = native.map(|n| n.open_piece_session(total_bytes));
+    encode_segments_with_session(
+        &mut allowed,
+        session.as_mut(),
+        segments,
+        checkpoint_pieces,
+        &mut ids,
+    )?;
     Ok(ids)
 }
 
-/// Room for the ids of `segments` before any is encoded: one id per three
-/// bytes of text, the direct encoder's rule for prose and code. A prompt
-/// denser than that grows the buffer once; nothing grows it per segment.
-fn ids_capacity(segments: &[PromptSegment]) -> usize {
-    segments
-        .iter()
-        .map(|segment| segment.text_ref().len())
-        .sum::<usize>()
-        / 3
-        + 8
+/// Room for the ids of a prompt of `total_bytes` before any segment is
+/// encoded: one id per three bytes of text, the direct encoder's rule for
+/// prose and code. A denser prompt grows the buffer once; nothing grows it
+/// per segment.
+fn ids_capacity(total_bytes: usize) -> usize {
+    total_bytes / 3 + 8
 }
 
 /// [`encode_segments`], appending to `ids`, so a caller holding some segments'
 /// ids writes the rest around them into one buffer; pass one `allowed` for
-/// every slice of a prompt.
-fn encode_segments_into(
-    allowed: &mut LazySpecials<'_>,
-    native: Option<&NativeEncoder>,
-    segments: &[PromptSegment],
-    checkpoint_pieces: bool,
-    ids: &mut Vec<TokenIdType>,
-) -> Result<()> {
-    let total_bytes: usize = segments.iter().map(|s| s.text_ref().len()).sum();
-    let mut session = native.map(|n| n.open_piece_session(total_bytes));
-    encode_segments_with_session(allowed, session.as_mut(), segments, checkpoint_pieces, ids)
-}
-
+/// every slice of a prompt and a `session` opened from this prompt's own
+/// `open_piece_session(total_bytes)` (its byte total drives the read-back and
+/// `calls_to_read` choices).
 fn encode_segments_with_session(
     allowed: &mut LazySpecials<'_>,
     mut session: Option<&mut PieceSession<'_>>,
@@ -1973,9 +1967,8 @@ fn encode_segments_with_session(
     Ok(())
 }
 
-/// Encodes one piece on `session` when it takes the piece, else via fallible
-/// `CoreBPE::encode` so pattern-engine backtracking limits answer an error
-/// rather than panicking or being swallowed.
+/// Encodes one piece on `session` when it takes the piece, else via
+/// [`encode_piece_by_bpe`].
 #[inline(always)]
 fn encode_piece_with_session(
     allowed: &mut LazySpecials<'_>,
@@ -1985,25 +1978,19 @@ fn encode_piece_with_session(
     ids: &mut Vec<TokenIdType>,
 ) -> Result<()> {
     if let Some(session) = session {
+        // The start flag is the sentencepiece front's; no front on this path.
         match session.encode_into(None, piece, allow_special, false, ids) {
             Ok(()) => return Ok(()),
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
-    let none = HashSet::new();
-    let bpe = allowed.bpe()?;
-    let recognized: &HashSet<&str> = if allow_special {
-        allowed.recognized()
-    } else {
-        &none
-    };
-    let (ids_of_piece, _) = bpe
-        .encode(piece, recognized)
-        .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
-    ids.extend(ids_of_piece);
+    ids.extend(encode_piece_by_bpe(allowed, piece, allow_special)?);
     Ok(())
 }
 
+/// Encodes one piece on `native` when it takes the piece, else via fallible
+/// `CoreBPE::encode` so pattern-engine backtracking limits answer an error
+/// rather than panicking or being swallowed.
 #[inline(always)]
 fn encode_piece_ids(
     allowed: &mut LazySpecials<'_>,
@@ -2012,6 +1999,7 @@ fn encode_piece_ids(
     allow_special: bool,
 ) -> Result<Vec<TokenIdType>> {
     if let Some(native) = native {
+        // The start flag is the sentencepiece front's; no front on this path.
         let encoded = if allow_special {
             native.encode(None, piece, false)
         } else {
@@ -2022,6 +2010,14 @@ fn encode_piece_ids(
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
+    encode_piece_by_bpe(allowed, piece, allow_special)
+}
+
+fn encode_piece_by_bpe(
+    allowed: &mut LazySpecials<'_>,
+    piece: &str,
+    allow_special: bool,
+) -> Result<Vec<TokenIdType>> {
     let none = HashSet::new();
     let bpe = allowed.bpe()?;
     let recognized: &HashSet<&str> = if allow_special {
