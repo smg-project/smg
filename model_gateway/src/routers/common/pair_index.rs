@@ -75,8 +75,11 @@ pub(crate) struct PdPairIndex {
     pub prefill_pool: Arc<[Arc<dyn Worker>]>,
     pub decode_pool: Arc<[Arc<dyn Worker>]>,
     pub prefill: Arc<[Arc<dyn Worker>]>,
-    /// Compatible decodes in pool order, parallel to `prefill`. Equal descriptors share a list.
+    /// Compatible decodes in pool order, parallel to `prefill`. Equal lists are one list.
     pub partners: Vec<Arc<[Arc<dyn Worker>]>>,
+    /// Each list of `partners` with the prefills of one runtime and connection that share it. It
+    /// holds only what is fixed for a worker's life.
+    pub groups: Vec<(Vec<Arc<dyn Worker>>, Workers)>,
     /// Set when both pools have workers and no pair is compatible.
     pub refusal: Option<PairingRefusal>,
     generation: Arc<RoutingSnapshot>,
@@ -121,6 +124,7 @@ impl PdPairIndex {
         let mut by_descriptor: Vec<(&PdPairing, Workers)> = Vec::new();
         let mut prefill: Vec<Arc<dyn Worker>> = Vec::new();
         let mut partners: Vec<Workers> = Vec::new();
+        let mut groups: Vec<(Vec<Arc<dyn Worker>>, Workers)> = Vec::new();
         for worker in prefill_pool.iter() {
             let descriptor = worker.pd_pairing();
             let list = match by_descriptor.iter().find(|(d, _)| *d == descriptor) {
@@ -129,17 +133,27 @@ impl PdPairIndex {
                     let pairs = |d: &Arc<dyn Worker>| {
                         wire.mismatch(descriptor, d.pd_pairing(), mode).is_none()
                     };
-                    let list: Workers =
-                        if mode == PdPairingMode::Off && decode_pool.iter().all(pairs) {
-                            Arc::clone(&decode_pool)
-                        } else {
-                            decode_pool.iter().filter(|d| pairs(d)).cloned().collect()
-                        };
+                    let list: Workers = decode_pool.iter().filter(|d| pairs(d)).cloned().collect();
+                    let equal = |known: &&Workers| {
+                        let mut both = known.iter().zip(list.iter());
+                        known.len() == list.len() && both.all(|(a, b)| Arc::ptr_eq(a, b))
+                    };
+                    let lists = by_descriptor.iter().map(|(_, known)| known);
+                    let known = std::iter::once(&decode_pool).chain(lists).find(equal);
+                    let list = Arc::clone(known.unwrap_or(&list));
                     by_descriptor.push((descriptor, Arc::clone(&list)));
                     list
                 }
             };
             if !list.is_empty() {
+                let wire = |w: &Arc<dyn Worker>| RoutingSnapshot::wire_of(w.as_ref());
+                let known = groups.iter_mut().find(|(alike, shared)| {
+                    Arc::ptr_eq(shared, &list) && wire(&alike[0]) == wire(worker)
+                });
+                match known {
+                    Some((alike, _)) => alike.push(Arc::clone(worker)),
+                    None => groups.push((vec![Arc::clone(worker)], Arc::clone(&list))),
+                }
                 prefill.push(Arc::clone(worker));
                 partners.push(list);
             }
@@ -160,6 +174,7 @@ impl PdPairIndex {
                 prefill.into()
             },
             partners,
+            groups,
             refusal,
             generation,
             published: OnceLock::new(),
@@ -224,6 +239,7 @@ impl PdPairIndex {
             decode_pool: Arc::from([]),
             prefill: Arc::from([]),
             partners: Vec::new(),
+            groups: Vec::new(),
             refusal: None,
             generation: Arc::new(RoutingSnapshot::of(Arc::from([]))),
             published: OnceLock::new(),
@@ -361,6 +377,51 @@ mod tests {
         )]);
         let index = PdPairIndex::build(prefill, decode, PdWire::Grpc, PdPairingMode::Lenient);
         assert!(Arc::ptr_eq(&index.partners[0], &index.partners[1]));
+    }
+
+    #[test]
+    fn a_group_is_the_prefills_of_one_wire_that_share_equal_lists() {
+        use RuntimeType::{TokenSpeed, Unspecified, Vllm};
+        type Stated = (RuntimeType, ConnectionMode, &'static str, &'static str);
+        let (grpc, zmq) = (ConnectionMode::Grpc, ConnectionMode::Zmq);
+        let of = |side: &str, role: WorkerType, stated: &[Stated]| -> Workers {
+            let each = stated.iter().enumerate();
+            let build = |(at, (runtime, connection, connector, version)): (usize, &Stated)| {
+                let made = BasicWorkerBuilder::new(format!("grpc://{side}:{at}"))
+                    .model(ModelCard::new("m"))
+                    .worker_type(role)
+                    .connection_mode(*connection)
+                    .runtime_type(*runtime)
+                    .kv_connector(*connector)
+                    .label("version", *version)
+                    .health_config(no_health_check());
+                Arc::new(made.build()) as Arc<dyn Worker>
+            };
+            each.map(build).collect()
+        };
+        let (nixl, mooncake) = ("NixlConnector", "MooncakeConnector");
+        let groups = |prefills: &[Stated], decodes: &[Stated], mode| {
+            let decodes = of("d", WorkerType::Decode, decodes);
+            let prefills = of("p", WorkerType::Prefill, prefills);
+            let index = PdPairIndex::build(prefills, decodes, PdWire::Grpc, mode);
+            let ports = |workers: &[Arc<dyn Worker>]| -> String {
+                let ports = workers.iter().filter_map(|w| w.url().rsplit(':').next());
+                ports.collect()
+            };
+            let groups = index.groups.iter();
+            groups
+                .map(|(prefills, list)| format!("{} to {}", ports(prefills), ports(list)))
+                .collect::<Vec<_>>()
+        };
+        let (lenient, off) = (PdPairingMode::Lenient, PdPairingMode::Off);
+        let decodes = [(Vllm, grpc, nixl, "1"), (Vllm, grpc, mooncake, "1")];
+        let versions = [(Vllm, grpc, nixl, "1"), (Vllm, grpc, nixl, "2"), decodes[1]];
+        assert_eq!(groups(&versions, &decodes, lenient), ["01 to 0", "2 to 1"]);
+        assert_eq!(groups(&versions, &decodes, off), ["012 to 01"]);
+        let runtimes = [(Vllm, grpc, nixl, "1"), (Unspecified, grpc, nixl, "1")];
+        assert_eq!(groups(&runtimes, &decodes, off), ["0 to 01", "1 to 01"]);
+        let wires = [grpc, zmq, grpc].map(|wire| (TokenSpeed, wire, nixl, "1"));
+        assert_eq!(groups(&wires, &wires[..1], off), ["02 to 0", "1 to 0"]);
     }
 
     #[test]

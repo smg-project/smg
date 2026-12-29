@@ -4352,7 +4352,7 @@ fn pair_pass(
     let partner_open = |d: &Arc<dyn Worker>, runtime: Option<RuntimeType>| {
         eligible(d, lift_decode) && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
     };
-    // Prefills share lists of decodes: each list is asked once.
+    // Prefills share lists of decodes: each list is asked once for each runtime.
     let mut asked = FxHashMap::default();
     let mut can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
         let partners = &pairs.partners[i];
