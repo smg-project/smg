@@ -441,8 +441,8 @@ fn overload(fleet: &[Arc<dyn Worker>]) {
     }
 }
 
-/// `over_limit` leaves at least one worker of each pool over the default worker overload limit of
-/// 80 percent token usage; without it every worker reads under the limit.
+/// `over_limit` leaves at least one worker of each pool of two or more over the default worker
+/// overload limit of 80 percent token usage; without it every worker reads under the limit.
 fn reports(
     fleet: &[Arc<dyn Worker>],
     over_limit: bool,
@@ -452,13 +452,17 @@ fn reports(
         .map(|i| mix(i * 16 + 2) % usages)
         .collect();
     if over_limit {
-        let mut pools: HashMap<_, (usize, bool)> = HashMap::new();
+        let mut pools: HashMap<_, (usize, usize, bool)> = HashMap::new();
         for (i, worker) in fleet.iter().enumerate() {
             let pool = (worker.model_id(), worker.worker_type().as_str());
-            pools.entry(pool).or_insert((i, false)).1 |= usage[i] >= 80;
+            let (_, size, over) = pools.entry(pool).or_insert((i, 0, false));
+            *size += 1;
+            *over |= usage[i] >= 80;
         }
-        for (first, _) in pools.into_values().filter(|&(_, over)| !over) {
-            usage[first] = 90;
+        for (first, size, over) in pools.into_values() {
+            if size > 1 && !over {
+                usage[first] = 90;
+            }
         }
     }
     fleet

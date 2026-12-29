@@ -314,6 +314,7 @@ fn only_the_prompt_size_whose_binding_names_the_limits_is_held_to_them() {
             let what = format!("binding {at}, limits on {limited}");
             let asked = || engine.place(&stated(&members, of_tokens(tokens)));
             report(engine, &list, &[5]);
+            crate::same_seeds_each_run(0);
             let mut placed = (0..64).map(|_| asked().expect("a placement").id());
             assert_eq!(placed.any(|id| id == over), at != limited, "{what}");
             report(engine, &list, &every);
