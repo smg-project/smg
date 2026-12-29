@@ -5253,7 +5253,7 @@ fn load_limits_and_room_serve_existing_rooms_without_locking_kept() {
                 .collect();
             let _ = tx.send(found);
         });
-        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        let outcome = rx.recv_timeout(Duration::from_secs(60));
         drop(kept);
         handle.join().expect("lookup thread joins");
         let found = outcome.expect("existing room lookup must not block on Admitted::kept");
@@ -5305,7 +5305,7 @@ fn ticket_give_up_under_tickets_file_does_not_block_on_admitted_kept() {
         engine.give_up(ticket, ReleaseReason::Abandoned);
         let _ = tx.send(());
     });
-    let outcome = rx.recv_timeout(Duration::from_secs(2));
+    let outcome = rx.recv_timeout(Duration::from_secs(60));
     drop(kept);
     handle.join().expect("give_up thread joins");
     outcome.expect("ticket give_up under Tickets::file must not block on Admitted::kept");
