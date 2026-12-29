@@ -167,9 +167,13 @@ impl<'a> Made<'_, 'a> {
                 counted_on_decode: request.counted_on_decode,
                 demands: request.demands,
                 target_worker: self.named_decode,
-                allow_local_overflow: request
-                    .local_overflow
-                    .is_some_and(|ov| request.admits.is_none() || ov.admits.is_some()),
+                allow_local_overflow: request.local_overflow.is_some_and(|ov| {
+                    (request.admits.is_none() || ov.admits.is_some())
+                        && self.named_decode.is_none()
+                        && !self
+                            .of_call
+                            .is_some_and(|call| matches!(call.named, Named::Prefill | Named::Both))
+                }),
                 ..Constraints::default()
             },
         }

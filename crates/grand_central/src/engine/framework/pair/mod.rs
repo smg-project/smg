@@ -334,6 +334,16 @@ fn overflow_worker_load(facts: &RequestFacts<'_>, candidate: &Candidate) -> u32 
     active.saturating_add(candidate.load.map_or(0, |l| l.queued))
 }
 
+/// Cap per-request probes so overflow checks never scan an entire fleet.
+const MAX_OVERFLOW_PROBES: usize = 32;
+
+#[cfg(feature = "in-process")]
+#[inline]
+fn small_places(cx: &Constraints<'_>) -> bool {
+    cx.places
+        .is_some_and(|allowed| allowed.len() <= MAX_OVERFLOW_PROBES)
+}
+
 #[cfg(feature = "in-process")]
 #[inline]
 fn place_allowed(cx: &Constraints<'_>, pos: u32) -> bool {
@@ -348,8 +358,8 @@ fn decode_pool_surging(
     surge_permille: u16,
 ) -> bool {
     #[cfg(feature = "in-process")]
-    if let Some(lookup) = lookup {
-        for (_kv, slot) in lookup.index.by_kv() {
+    if let Some(lookup) = lookup.filter(|_| !small_places(decode_cx)) {
+        for (_kv, slot) in lookup.index.by_kv().take(MAX_OVERFLOW_PROBES) {
             let Some(pos) = lookup.position(slot, decodes.len()) else {
                 continue;
             };
@@ -370,7 +380,10 @@ fn decode_pool_surging(
         return false;
     }
     let mut alive = false;
-    for row in places::rows(decodes, decode_cx) {
+    for (probed, row) in places::rows(decodes, decode_cx).enumerate() {
+        if probed == MAX_OVERFLOW_PROBES {
+            return false;
+        }
         if !row.health.routable_ignoring_overload() || decode_cx.masks(row.position) {
             continue;
         }
@@ -391,8 +404,11 @@ fn prefill_pool_saturated(
 ) -> bool {
     let mut alive = false;
     #[cfg(feature = "in-process")]
-    if let Some(lookup) = lookup {
-        for (_load, slot) in lookup.index.by_load() {
+    if let Some(lookup) = lookup.filter(|_| !small_places(cx)) {
+        for (probed, (_load, slot)) in lookup.index.by_load().enumerate() {
+            if probed == MAX_OVERFLOW_PROBES {
+                return false;
+            }
             let Some(pos) = lookup.position(slot, prefills.len()) else {
                 continue;
             };
@@ -415,7 +431,10 @@ fn prefill_pool_saturated(
         }
         return alive;
     }
-    for row in places::rows(prefills, cx) {
+    for (probed, row) in places::rows(prefills, cx).enumerate() {
+        if probed == MAX_OVERFLOW_PROBES {
+            return false;
+        }
         if !row.health.routable_ignoring_overload() || cx.masks(row.position) {
             continue;
         }
@@ -449,15 +468,20 @@ fn select_overflow_targets(
     let mut eligible = 0u32;
     let mut stopped_early = false;
     #[cfg(feature = "in-process")]
+    let lookup = lookup.filter(|_| !small_places(cx));
+    #[cfg(feature = "in-process")]
     let sorted = lookup.is_some();
     #[cfg(not(feature = "in-process"))]
     let sorted = false;
     let mut consider = |row: &Candidate| -> bool {
-        let (kv, _) = load_stats(row);
+        let (kv, reported_load) = load_stats(row);
         if kv > ceiling_permille {
             return sorted;
         }
-        if sorted && len == MAX_TARGETS && best[MAX_TARGETS - 1].is_some_and(|last| kv > last.0) {
+        if sorted
+            && len == MAX_TARGETS
+            && best[MAX_TARGETS - 1].is_some_and(|last| (kv, reported_load) >= (last.0, last.1))
+        {
             stopped_early = true;
             return true;
         }
@@ -518,7 +542,11 @@ fn select_overflow_targets(
     };
     #[cfg(feature = "in-process")]
     if let Some(lookup) = lookup {
-        for (_kv, _load, slot) in lookup.index.targets_by_kv() {
+        for (probed, (_kv, _load, slot)) in lookup.index.targets_by_kv().enumerate() {
+            if probed == MAX_OVERFLOW_PROBES {
+                stopped_early = true;
+                break;
+            }
             let Some(pos) = lookup.position(slot, candidates.len()) else {
                 continue;
             };
@@ -530,14 +558,22 @@ fn select_overflow_targets(
             }
         }
     } else {
-        for row in places::rows(candidates, cx) {
+        for (probed, row) in places::rows(candidates, cx).enumerate() {
+            if probed == MAX_OVERFLOW_PROBES {
+                stopped_early = true;
+                break;
+            }
             if consider(row) {
                 break;
             }
         }
     }
     #[cfg(not(feature = "in-process"))]
-    for row in places::rows(candidates, cx) {
+    for (probed, row) in places::rows(candidates, cx).enumerate() {
+        if probed == MAX_OVERFLOW_PROBES {
+            stopped_early = true;
+            break;
+        }
         if consider(row) {
             break;
         }
@@ -582,6 +618,7 @@ fn try_pd_overflow(
     if !cx.allow_local_overflow
         || plan != super::Plan::PdPair
         || pools.part
+        || cx.target_worker.is_some()
         || decode_cx.target_worker.is_some()
     {
         return None;

@@ -1967,6 +1967,7 @@ impl LoadSnapshot {
                             entry.key.slot(),
                             worker_registered_models(worker),
                             summary,
+                            None,
                         ) {
                             overflow.insert(&ov);
                             entry.overflow_sample = Some(ov);
@@ -2081,13 +2082,14 @@ fn make_overflow_sample(
     slot: Option<NonZeroU32>,
     models: Arc<[Arc<str>]>,
     summary: ScoredSummary,
+    existing: Option<&Arc<OverflowSample>>,
 ) -> Option<Arc<OverflowSample>> {
     let side = OverflowSide::from_worker_type(*worker.worker_type())?;
     let slot = slot?;
     if models.is_empty() {
         return None;
     }
-    Some(Arc::new(OverflowSample {
+    let next = OverflowSample {
         side,
         models,
         member_tag: decode_member_tag(worker),
@@ -2095,7 +2097,13 @@ fn make_overflow_sample(
         kv_permille: summary.kv_usage_permille,
         reported_load: summary.running.saturating_add(summary.queued),
         local_overflow: supports_local_overflow(worker),
-    }))
+    };
+    if let Some(prev) = existing {
+        if prev.same_membership(&next) && prev.same_values(&next) {
+            return Some(Arc::clone(prev));
+        }
+    }
+    Some(Arc::new(next))
 }
 
 fn retire_overflow_entry(overflow: &mut OverflowPools, entry: &mut LoadEntry) {
@@ -2689,10 +2697,9 @@ impl<G: Generation> LoadState<G> {
             };
             let now_scored = sample.as_ref().is_some_and(Reading::scored);
             let kept_baseline_slot = sample.as_ref().and_then(|s| s.baseline_slot);
-            let load_key = snapshot
-                .entries
-                .get(url)
-                .map_or_else(|| key_for_worker(worker.as_ref()), |old| old.key.clone());
+            let existing = snapshot.entries.get(url);
+            let load_key =
+                existing.map_or_else(|| key_for_worker(worker.as_ref()), |old| old.key.clone());
             let mut entry = LoadEntry {
                 source: Arc::downgrade(&worker),
                 key: load_key,
@@ -2705,17 +2712,25 @@ impl<G: Generation> LoadState<G> {
             advance_complete(&mut snapshot.latest_complete_at, entry.sample.as_ref());
             let now_placeholder = entry.has_placeholder_waiting();
             let now_prefill_pending = entry.has_prefill_pending();
+            let existing_overflow = existing.and_then(|old| old.overflow_sample.as_ref());
             let pending_overflow = sync_scored_row(&mut snapshot.scored_rows, &entry)
                 .zip(report_models)
                 .and_then(|(summary, models)| {
-                    make_overflow_sample(worker.as_ref(), entry.key.slot(), models, summary)
+                    make_overflow_sample(
+                        worker.as_ref(),
+                        entry.key.slot(),
+                        models,
+                        summary,
+                        existing_overflow,
+                    )
                 });
             entry.overflow_sample = pending_overflow.as_ref().map(Arc::clone);
             snapshot.unread.adjust(entry.unread.as_ref(), 1);
             let mut was_scored = false;
+            let mut old_overflow: Option<Arc<OverflowSample>> = None;
             snapshot.entries.upsert(url, entry, |old| {
                 snapshot.counts.remove(old);
-                remove_overflow_entry(&mut snapshot.overflow, old);
+                old_overflow.clone_from(&old.overflow_sample);
                 snapshot.placeholder_waiting -= usize::from(old.has_placeholder_waiting());
                 snapshot.prefill_pending -= usize::from(old.has_prefill_pending());
                 snapshot.unread.adjust(old.unread.as_ref(), -1);
@@ -2724,8 +2739,11 @@ impl<G: Generation> LoadState<G> {
                 }
                 was_scored = old.is_scored();
             });
-            if let Some(ov) = pending_overflow {
-                snapshot.overflow.insert(&ov);
+            match (old_overflow.as_deref(), pending_overflow.as_deref()) {
+                (Some(old), Some(new)) => snapshot.overflow.replace(old, new),
+                (Some(old), None) => snapshot.overflow.remove(old),
+                (None, Some(new)) => snapshot.overflow.insert(new),
+                (None, None) => {}
             }
             snapshot.placeholder_waiting += usize::from(now_placeholder);
             snapshot.prefill_pending += usize::from(now_prefill_pending);

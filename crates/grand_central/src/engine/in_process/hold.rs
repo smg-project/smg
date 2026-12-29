@@ -257,7 +257,11 @@ impl Booking<'_> {
                 0
             }
         };
-        let local_side = decision.pick().and_then(Pick::local_side);
+        let local_side = if own.document.spec.pd_overflow().is_some() {
+            decision.pick().and_then(Pick::local_side)
+        } else {
+            None
+        };
         let heard = match local_side {
             Some(PairSide::Prefill) => pools & FIRST,
             Some(PairSide::Decode) => pools & DECODES,
@@ -324,7 +328,11 @@ impl Booking<'_> {
                 0
             }
         };
-        let local_side = decision.pick().and_then(Pick::local_side);
+        let local_side = if own.document.spec.pd_overflow().is_some() {
+            decision.pick().and_then(Pick::local_side)
+        } else {
+            None
+        };
         let heard = match local_side {
             Some(PairSide::Prefill) => pools & FIRST,
             Some(PairSide::Decode) => pools & DECODES,

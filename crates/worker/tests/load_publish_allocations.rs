@@ -250,6 +250,151 @@ async fn a_single_worker_load_publish_does_not_copy_the_whole_fleet() {
     );
 }
 
+struct VaryingKvRecord {
+    running: i32,
+    token_usage: f64,
+}
+
+impl LoadRecord for VaryingKvRecord {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: self.running,
+            token_usage: self.token_usage,
+            ..Default::default()
+        }
+    }
+
+    fn values_sent(&self) -> usize {
+        0
+    }
+
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
+fn measure_single_pd_publish(size: usize, rounds: usize) -> (f64, f64) {
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        model_card::ModelCard,
+        runtime::DecodeMembers,
+        test_support::no_health_check,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(size);
+    for index in 0..size {
+        let worker: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new(format!("grpc://10.0.1.1:{}", 30_000 + index))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new(MODEL))
+                .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(registry.register(Arc::clone(&worker)).is_some());
+        workers.push(worker);
+    }
+    let members = DecodeMembers::from_workers(&workers);
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(NoopSink),
+        60,
+        false,
+        false,
+    ));
+    let mut now = Instant::now();
+    for (index, worker) in workers.iter().enumerate() {
+        let seed = VaryingKvRecord {
+            running: 1,
+            token_usage: ((index % 500) as f64) / 1000.0,
+        };
+        monitor.apply_pushed_load(worker, 0, &seed, now);
+    }
+    monitor.flush_pushed_for_test();
+
+    let mut held = monitor.load_snapshot();
+    let mut total_calls = 0usize;
+    let mut total_bytes = 0usize;
+    for round in 0..rounds {
+        let worker = &workers[round % size];
+        now = (now + Duration::from_millis(1)).max(Instant::now() + Duration::from_millis(50));
+        let next_kv = (((round * 73) % 900) + 50) as u16;
+        let record = VaryingKvRecord {
+            running: ((round % 7) + 1) as i32,
+            token_usage: f64::from(next_kv) / 1000.0,
+        };
+        monitor.apply_pushed_load(worker, 0, &record, now);
+
+        let before_calls = CALLS.with(Cell::get);
+        let before_bytes = BYTES.with(Cell::get);
+        monitor.flush_pushed_for_test();
+        let next = monitor.load_snapshot();
+        total_calls += CALLS.with(Cell::get) - before_calls;
+        total_bytes += BYTES.with(Cell::get) - before_bytes;
+
+        assert!(held
+            .overflow_side_index(MODEL, WorkerType::Decode, members)
+            .is_some());
+        assert!(next
+            .overflow_side_index(MODEL, WorkerType::Decode, members)
+            .is_some());
+        drop(black_box(held));
+        held = next;
+    }
+    drop(held);
+    (
+        total_calls as f64 / rounds as f64,
+        total_bytes as f64 / rounds as f64,
+    )
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_single_pd_worker_load_publish_does_not_copy_the_whole_fleet() {
+    let mut rows = Vec::new();
+    for size in FLEET_SIZES {
+        let (calls, bytes) = measure_single_pd_publish(size, 256);
+        eprintln!("single-pd publish ({size} workers): {calls:.2} allocs, {bytes:.1} bytes");
+        rows.push((size, calls, bytes));
+    }
+    let (_, _, bytes_8) = rows[0];
+    let (_, _, bytes_64) = rows[1];
+    let (_, _, bytes_512) = rows[2];
+
+    assert!(
+        bytes_512 < bytes_8 * 3.0,
+        "512-worker PD publish allocated {bytes_512:.1} bytes vs {bytes_8:.1} at 8 workers (ratio {:.2}x)",
+        bytes_512 / bytes_8
+    );
+    assert!(
+        bytes_512 < bytes_64 * 2.0,
+        "512-worker PD publish allocated {bytes_512:.1} bytes vs {bytes_64:.1} at 64 workers (ratio {:.2}x)",
+        bytes_512 / bytes_64
+    );
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn cloning_a_populated_load_snapshot_allocates_nothing() {
     let (monitor, _) = build_fleet(64);

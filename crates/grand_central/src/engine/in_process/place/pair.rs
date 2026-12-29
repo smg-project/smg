@@ -183,7 +183,11 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
         return Err(Unplaced::PrefillsFull);
     }
     let now = dated.unwrap_or_else(Instant::now);
-    let local_side = decided.decision.pick().and_then(Pick::local_side);
+    let local_side = if engine.document.spec.pd_overflow().is_some() {
+        decided.decision.pick().and_then(Pick::local_side)
+    } else {
+        None
+    };
     let held = |target: &Target| match local_side {
         Some(side) => local_side_worker(request, lists, side, target),
         None => sides::<RULE>(request, lists, target, &kept),

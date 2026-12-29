@@ -949,6 +949,11 @@ impl Placement<'_> {
         self.held.guard().is_some()
     }
 
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn lease_side(&self) -> Option<Side> {
+        self.held.guard()?.lease().map(|l| l.lease.side)
+    }
+
     #[cfg(feature = "in-process")]
     pub(crate) fn listed_as(&self) -> Option<(u64, u64, crate::engine::Target)> {
         let held = self.held.guard()?;

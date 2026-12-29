@@ -1291,5 +1291,79 @@ async fn grpc_pd_worker_selection_bidirectional_overflow_and_load_guard_lifecycl
         "P->D must retain pair when decode lacks vision capability"
     );
 
+    // Direct ZMQ PD pool: D->P must not overflow an 8K output request onto a 4K ZMQ prefill.
+    let zmq_registry = Arc::new(WorkerRegistry::new());
+    let zmq_narrow_prefill = BasicWorkerBuilder::new("zmq://narrow-p:30000")
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Zmq)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL).with_context_length(4_096))
+        .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+        .health_config(no_health_check())
+        .build();
+    let zmq_wide_decode = BasicWorkerBuilder::new("zmq://wide-d:30001")
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Zmq)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL).with_context_length(32_768))
+        .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+        .health_config(no_health_check())
+        .build();
+    zmq_registry.register(Arc::new(zmq_narrow_prefill)).unwrap();
+    zmq_registry.register(Arc::new(zmq_wide_decode)).unwrap();
+    let (_z_feed, z_loads) = watch::channel(LoadSnapshot::from_loads_for_test(vec![
+        (
+            "zmq://narrow-p:30000".to_owned(),
+            one_rank_load_reqs_only(0, 0.20, 0.0),
+        ),
+        (
+            "zmq://wide-d:30001".to_owned(),
+            one_rank_load_reqs_only(2, 0.85, 0.0),
+        ),
+    ]));
+    let z_spec = config
+        .hosted_policy(&doc, &config.stage_table(None))
+        .expect("hosted zmq spec");
+    let z_members = Arc::clone(&zmq_registry) as Arc<dyn Members>;
+    let (z_engine, z_task) =
+        InProcess::start(z_spec, WorkerData::of(z_members, Some(z_loads), None));
+    let mut z_task = std::pin::pin!(z_task);
+    assert!(futures::poll!(&mut z_task).is_pending());
+    let z_policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    z_policies.set_engine(z_engine);
+    let z_stage = WorkerSelectionStage::new(
+        Arc::clone(&zmq_registry),
+        z_policies,
+        WorkerSelectionMode::PrefillDecode,
+        None,
+    );
+    let mut zctx = prepared_ctx_of(
+        zmq_registry,
+        None,
+        serde_json::json!({
+            "model": MODEL,
+            "text": "hi",
+            "sampling_params": { "max_new_tokens": 8192 }
+        }),
+    );
+    zctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; 64],
+    });
+    z_stage
+        .execute(&mut zctx)
+        .await
+        .expect("ZMQ pool stays paired instead of overflowing onto narrow ZMQ prefill");
+    let z_workers = zctx.state.workers.as_ref().expect("selected ZMQ workers");
+    assert!(
+        matches!(z_workers, WorkerSelection::Disaggregated { .. }),
+        "D->P must retain ZMQ pair when prefill window cannot hold max_new_tokens"
+    );
+    use crate::routers::grpc::common::stages::{enforce_context_length, enforce_output_budget};
+    assert!(
+        enforce_context_length(zctx.state.preparation.as_ref().unwrap(), z_workers, MODEL).is_ok()
+    );
+    assert!(enforce_output_budget(&zctx.input.request_type, z_workers, MODEL).is_ok());
+
     drop(feed);
 }

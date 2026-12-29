@@ -763,7 +763,7 @@ pub(super) fn stated_signals<'c>(
 }
 
 #[derive(Debug)]
-pub(crate) struct Reported {
+struct Reported {
     /// Named and not held, so the snapshot's place in memory is never taken by a later snapshot and
     /// the rows are never taken for another snapshot's.
     snapshot: Weak<LoadSnapshot>,
@@ -835,7 +835,57 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
         .collect()
 }
 
-pub(crate) type Held = Guard<Option<Arc<Reported>>>;
+type Held = Guard<Option<Arc<Reported>>>;
+
+#[derive(Debug)]
+struct OverflowSlots {
+    slots: FxHashMap<NonZeroU32, u32>,
+    /// Retains fallback leases for non-`BasicWorker` objects so their slots cannot be recycled.
+    _keys: Box<[LoadKey]>,
+}
+
+#[cold]
+#[inline(never)]
+fn init_overflow(
+    workers: &[Arc<dyn Worker>],
+    states: &[Arc<WorkerRuntime>],
+    fixed: &mut [Candidate],
+) -> (Option<Box<OverflowSlots>>, DecodeMembers) {
+    let mut has_pd = false;
+    for (row, worker) in fixed.iter_mut().zip(workers) {
+        row.local_overflow = spec_supports_local_overflow(&worker.metadata().spec);
+        has_pd |= matches!(row.role, Role::Prefill | Role::Decode);
+    }
+    if !has_pd || workers.is_empty() {
+        return (None, DecodeMembers::default());
+    }
+    let mut map = FxHashMap::with_capacity_and_hasher(workers.len(), Default::default());
+    let mut fallback_keys = Vec::new();
+    for (at, worker) in workers.iter().enumerate() {
+        let slot = match states.get(at) {
+            Some(state) => state.load_key().slot(),
+            None => {
+                let key = LoadKey::for_url(worker.url());
+                let slot = key.slot();
+                fallback_keys.push(key);
+                slot
+            }
+        };
+        let Some(slot) = slot else {
+            return (None, DecodeMembers::default());
+        };
+        if map.insert(slot, at as u32).is_some() {
+            return (None, DecodeMembers::default());
+        }
+    }
+    (
+        Some(Box::new(OverflowSlots {
+            slots: map,
+            _keys: fallback_keys.into_boxed_slice(),
+        })),
+        DecodeMembers::from_workers(workers),
+    )
+}
 
 /// One list of worker objects as the engine reads it: records built once per membership, and the
 /// list's reports as one load snapshot holds them.
@@ -871,7 +921,7 @@ pub struct PoolRecords {
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
-    overflow_slots: Option<Box<FxHashMap<NonZeroU32, u32>>>,
+    overflow_slots: Option<Box<OverflowSlots>>,
 }
 
 impl PoolRecords {
@@ -892,7 +942,6 @@ impl PoolRecords {
         mut facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> Self {
         let lists = spec.lists();
-        let overflow_enabled = spec.pd_overflow().is_some();
         let mut demand_facts: Option<Box<[DemandFacts]>> = None;
         let mut fixed: Box<[Candidate]> = workers
             .iter()
@@ -935,7 +984,6 @@ impl PoolRecords {
                     engine_kind: listed.map_or(0, |listed| listed.engine_kind),
                     labels: listed.map_or(0, |listed| listed.labels),
                     vision: facts.vision,
-                    local_overflow: overflow_enabled && spec_supports_local_overflow(spec),
                     // No admission window is the record's to know: both bits read open, and a
                     // caller that holds a window writes its own.
                     has_capacity: true,
@@ -982,33 +1030,8 @@ impl PoolRecords {
             RoundRobin::set_key(&fixed, places)
         });
         let states = states.unwrap_or_default();
-        let track_overflow = overflow_enabled
-            && fixed
-                .iter()
-                .any(|row| matches!(row.role, Role::Prefill | Role::Decode));
-        let (overflow_slots, decode_members) = if track_overflow {
-            let mut map = FxHashMap::with_capacity_and_hasher(workers.len(), Default::default());
-            for (at, worker) in workers.iter().enumerate() {
-                let slot = states
-                    .get(at)
-                    .and_then(|state| state.load_key().slot())
-                    .or_else(|| LoadKey::for_url(worker.url()).slot());
-                let Some(slot) = slot else {
-                    map.clear();
-                    break;
-                };
-                if map.insert(slot, at as u32).is_some() {
-                    map.clear();
-                    break;
-                }
-            }
-            let slots = (map.len() == workers.len() && !map.is_empty()).then(|| Box::new(map));
-            let members = if slots.is_some() {
-                DecodeMembers::from_workers(workers)
-            } else {
-                DecodeMembers::default()
-            };
-            (slots, members)
+        let (overflow_slots, decode_members) = if spec.pd_overflow().is_some() {
+            init_overflow(workers, &states, &mut fixed)
         } else {
             (None, DecodeMembers::default())
         };
@@ -1058,7 +1081,7 @@ impl PoolRecords {
     pub(crate) fn overflow_slots(&self) -> Option<(DecodeMembers, &FxHashMap<NonZeroU32, u32>)> {
         self.overflow_slots
             .as_deref()
-            .map(|slots| (self.decode_members, slots))
+            .map(|ov| (self.decode_members, &ov.slots))
     }
 
     pub(crate) fn set_decode_members(&mut self, members: DecodeMembers) {

@@ -589,3 +589,15 @@ fn a_lists_floor_answers_as_its_workers_do() {
         "{held} held, {refused} refused"
     );
 }
+
+#[test]
+fn admits_single_enforces_output_budget_on_zmq_prefill_workers() {
+    let zmq_prefill = kind(WorkerType::Prefill, ConnectionMode::Zmq, Some(4_096));
+    let zmq_decode = kind(WorkerType::Decode, ConnectionMode::Zmq, Some(32_768));
+    let large_output = ContextRequirements::of_counts(64, 8_192);
+    assert!(!large_output.admits_single(zmq_prefill.as_ref(), MODEL));
+    assert!(large_output.admits_single(zmq_decode.as_ref(), MODEL));
+
+    let fitting = ContextRequirements::of_counts(64, 4_096);
+    assert!(fitting.admits_single(zmq_prefill.as_ref(), MODEL));
+}

@@ -24,7 +24,7 @@ use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{
-            shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, SUBSET_HINT,
+            shed, Decision, PairSide, Pick, ShedReason, Target, BINDING_LABELS, SUBSET_HINT,
             TARGET_WORKER, WIRES,
         },
         decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
@@ -899,7 +899,7 @@ impl<'a> PairLists<'a> {
                 None => [None; 2],
             };
             let overflow_ctx =
-                (cx.allow_local_overflow && spec.pd_overflow().is_some()).then(|| {
+                (spec.pd_overflow().is_some() && cx.allow_local_overflow).then(|| {
                     build_pair_overflow(
                         loads,
                         facts.model,
@@ -1052,7 +1052,10 @@ impl<'a> PairLists<'a> {
                         ask_sides(loaded, request, sides, read, held, decision, scratch, said);
                     }
                 }
-                if holders == PrefillHolders::Stated {
+                if holders == PrefillHolders::Stated
+                    && (spec.pd_overflow().is_none()
+                        || decision.pick().and_then(Pick::local_side).is_none())
+                {
                     let column = Feed::Column(prefill_column);
                     overlap::state(decision, column, facts, spec.block_size());
                 }
@@ -1423,6 +1426,39 @@ fn decide_records(
     engine.decide_pair_into(facts, pool, pools, prefill_cx, decode_cx, scratch, room);
 }
 
+#[cold]
+#[inline(never)]
+fn issue_local_caught(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    decision: &Decision,
+    pick: &Pick,
+    id: LeaseId,
+) -> Option<(Lease, Session)> {
+    let first = pick.targets.first()?;
+    let lease = Lease {
+        id,
+        kind: LeaseKind::Credit,
+        side: Side::Single,
+        target_index: 0,
+        booked: first.id,
+        generation: pick.trace.generation,
+        session: facts.session(),
+        session_verdict: pick.session_verdict,
+        issued_micros: facts.now_micros,
+        tokens: facts.prompt_tokens,
+        chars: facts.prompt_chars,
+        bytes: facts.prompt_bytes,
+    };
+    if lease_events::stages_hear(decision, Side::Single) {
+        let engine = own.document.spec.engine();
+        keeping_turns(engine, || {
+            own.word_caught(|| engine.on_decision_issued(&lease, decision))
+        });
+    }
+    Some((lease, Session::NONE))
+}
+
 #[inline(always)]
 fn issue_caught(
     own: Loaded<'_, '_>,
@@ -1431,29 +1467,10 @@ fn issue_caught(
     id: LeaseId,
     later: bool,
 ) -> Option<(Lease, Session)> {
-    if let Some(pick) = decision.pick().filter(|pick| pick.local_side().is_some()) {
-        let first = pick.targets.first()?;
-        let lease = Lease {
-            id,
-            kind: LeaseKind::Credit,
-            side: Side::Single,
-            target_index: 0,
-            booked: first.id,
-            generation: pick.trace.generation,
-            session: facts.session(),
-            session_verdict: pick.session_verdict,
-            issued_micros: facts.now_micros,
-            tokens: facts.prompt_tokens,
-            chars: facts.prompt_chars,
-            bytes: facts.prompt_bytes,
-        };
-        if lease_events::stages_hear(decision, Side::Single) {
-            let engine = own.document.spec.engine();
-            keeping_turns(engine, || {
-                own.word_caught(|| engine.on_decision_issued(&lease, decision))
-            });
+    if own.document.spec.pd_overflow().is_some() {
+        if let Some(pick) = decision.pick().filter(|pick| pick.local_side().is_some()) {
+            return issue_local_caught(own, facts, decision, pick, id);
         }
-        return Some((lease, Session::NONE));
     }
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();

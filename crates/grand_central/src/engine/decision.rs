@@ -223,6 +223,10 @@ impl Targets {
     }
 
     pub(crate) fn state(&mut self, overlap: Overlap) {
+        debug_assert!(
+            self.local_side().is_none(),
+            "pair overlap must not overwrite a local-overflow side"
+        );
         self.overlap = overlap;
         self.placing &= Placing::MASK;
     }
