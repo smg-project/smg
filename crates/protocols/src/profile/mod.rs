@@ -663,11 +663,11 @@ impl ProviderProfile {
     /// Opaque names inherit this contract only when their vendor names agree.
     pub fn allows_small_initial_deltas(self, model: &str) -> bool {
         let is_flash = minimax::is_m31_flash_name;
-        let named = Self::from_model_segments(model) == self;
+        let named = || Self::from_model_segments(model) == self;
         self == Self::Minimax
             && match served::live(model) {
                 // An alias that names the vendor asks for the batching that its own name tells.
-                Some(live) if named && !live.is_of(model) => is_flash(model),
+                Some(live) if !live.is_of(model) && named() => is_flash(model),
                 Some(live) => live.holds(model, is_flash),
                 None => served_under_in(&REGISTRY, model, is_flash),
             }
@@ -1278,6 +1278,17 @@ impl ResolvedProfile<'_> {
         let model = self.found.model.as_deref();
         self.provider
             .is_live_series(self.requested, model, self.found.loaded, rule)
+    }
+
+    pub fn allows_small_initial_deltas(&self) -> bool {
+        let is_flash = minimax::is_m31_flash_name;
+        let named = || ProviderProfile::from_model_segments(self.requested) == self.provider;
+        self.provider == ProviderProfile::Minimax
+            && if self.found.model.is_some() && named() {
+                is_flash(self.requested)
+            } else {
+                self.is(is_flash)
+            }
     }
 
     pub fn responses_effort<'e>(&self, effort: &'e str) -> &'e str {

@@ -36,7 +36,6 @@ fn the_model_refines_only_the_selected_profile() {
     ] {
         assert_eq!(Wire::for_model(model, None), wire, "{model}");
     }
-    // Aliases of a card whose worker the parser has not heard of yet.
     for (alias, canonical, wire) in [
         ("unrecorded/fast", "MiniMax-M3", Wire::Minimax),
         (
@@ -53,6 +52,14 @@ fn the_model_refines_only_the_selected_profile() {
     ] {
         assert_eq!(Wire::for_model(alias, Some(canonical)), wire, "{alias}");
     }
+
+    const PROD: &str = "chained/prod";
+    ProviderProfile::register_model_aliases([
+        ("chained/MiniMax-M3", PROD),
+        (PROD, "chained/MiniMax-M3.1-Flash"),
+    ]);
+    let found = Wire::for_model("chained/fast", Some(PROD));
+    assert_eq!(found, Wire::Minimax);
 }
 
 #[test]

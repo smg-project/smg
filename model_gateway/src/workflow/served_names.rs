@@ -8,7 +8,7 @@ use openai_protocol::{
 };
 use smg_worker::{identity::basic::RuntimeType, registry::event::WorkerEvent};
 
-use crate::routers::common::snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt};
+use crate::routers::common::snapshot::{ModelWorkerSnapshot, WorkerRegistry};
 
 /// What the parser was last told of each model.
 #[derive(Default)]
@@ -32,7 +32,7 @@ impl ServedNames {
             return;
         }
         self.stale = false;
-        let served = served_models(registry);
+        let served = served_models(&registry.global_generation());
         let nothing = ServedModel::default();
         let left = self
             .told
@@ -48,13 +48,23 @@ impl ServedNames {
     }
 }
 
-/// Reads what is published, where an alias has the one model that a request for it reaches.
-fn served_models(registry: &WorkerRegistry) -> BTreeMap<String, ServedModel> {
-    let fleet = registry.global_generation();
+/// Reads one published fleet, in which an alias has the one model that a request for it reaches.
+fn served_models(fleet: &ModelWorkerSnapshot) -> BTreeMap<String, ServedModel> {
     let mut served = BTreeMap::<String, ServedModel>::new();
     for worker in fleet.iter() {
-        let spec = &worker.metadata().spec;
+        let metadata = worker.metadata();
+        let spec = &metadata.spec;
+        let mut tell = |name: &str, release| {
+            if name != UNKNOWN_MODEL_ID {
+                let model = served.entry(name.to_owned()).or_default();
+                model.checkpoints.insert(release);
+            }
+        };
+        // Requests for a name can go to a provider that has it too, which has rules of its own. It
+        // has the names it was registered under, and none by an inventory that it lists later.
         if spec.runtime_type == RuntimeType::External {
+            let names = metadata.model_ids().chain([metadata.model_id()]);
+            names.for_each(|name| tell(name, UNKNOWN_MODEL_ID));
             continue;
         }
         // An engine loads one checkpoint, whichever names its cards give it. TensorRT-LLM reports
@@ -62,20 +72,15 @@ fn served_models(registry: &WorkerRegistry) -> BTreeMap<String, ServedModel> {
         let label = |name: &str| spec.labels.get(name).map(String::as_str);
         let path = label("model_path").or_else(|| label("model_id"));
         worker.any_model(&mut |card| {
-            if card.id != UNKNOWN_MODEL_ID {
-                let model = served.entry(card.id.clone()).or_default();
-                let model_type = card.hf_model_type.as_deref();
-                let release = ProviderProfile::checkpoint_release(path, model_type);
-                model.checkpoints.insert(release);
-            }
+            let model_type = card.hf_model_type.as_deref();
+            let release = ProviderProfile::checkpoint_release(path, model_type);
+            tell(&card.id, release);
             false
         });
-    }
-    // Requests for a name can go to a provider that has it too, which has rules of its own.
-    for (name, model) in &mut served {
-        let route = registry.get_routing_snapshot(name);
-        if !route.pool(RoutingPool::External).is_empty() {
-            model.checkpoints.insert(UNKNOWN_MODEL_ID);
+        // Without cards it is registered under the name in its label.
+        if metadata.is_wildcard() {
+            let release = ProviderProfile::checkpoint_release(path, label("model_type"));
+            tell(metadata.model_id(), release);
         }
     }
     for alias in fleet.aliases().iter().filter(|alias| alias.self_hosted) {

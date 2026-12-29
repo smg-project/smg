@@ -262,8 +262,10 @@ impl ProviderProfile {
         // Searched under the shared lock, so that the parser waits for the change alone.
         let replaced = entries.get().map(|served| {
             let served = served.read().unwrap_or_else(|e| e.into_inner());
+            let aliases: BTreeSet<_> = told.values().flat_map(|told| &told.aliases).collect();
             let names = served.iter().filter(|(name, live)| {
-                told.contains_key(name.as_str()) || told.contains_key(&*live.model)
+                let told = |model: &str| told.contains_key(model);
+                told(name) || told(&live.model) || aliases.contains(name)
             });
             names.map(|(name, _)| name.clone()).collect::<Vec<_>>()
         });
@@ -695,6 +697,15 @@ mod tests {
         // DeepSeek's template reads the effort before the toggle, unless this says no.
         let kwargs = request.chat_template_kwargs.unwrap_or_default();
         assert_eq!(kwargs.get("thinking"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn a_name_that_becomes_an_alias_keeps_nothing_of_the_model_it_was() {
+        const PROD: &str = "served-became/prod";
+        set(PROD, &told(["kimi-k3"], []));
+        assert_eq!(ProviderProfile::for_model(PROD), ProviderProfile::Kimi);
+        set("served-became/llama", &told([UNKNOWN_MODEL_ID], [PROD]));
+        assert_eq!(ProviderProfile::for_model(PROD), ProviderProfile::Generic);
     }
 
     #[test]

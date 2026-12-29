@@ -187,20 +187,33 @@ fn an_inventory_of_a_provider_takes_no_name_from_the_workers() {
     assert!(fleet.registry.refresh_models(&provider, inventory));
     fleet.names.follow(&fleet.registry, None, false);
     assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Kimi);
+}
 
-    // A worker without cards is registered under the name in its label.
-    let provider = BasicWorkerBuilder::new("https://labelled:443")
-        .label("model_id", FOO)
-        .runtime_type(RuntimeType::External)
-        .build();
-    fleet.register(Arc::new(provider));
-    assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Generic);
+#[test]
+fn a_worker_without_cards_counts_under_the_name_in_its_label() {
+    const FOO: &str = "followed-label/foo";
+    let mut fleet = Fleet::new();
+    fleet.register(loaded("grpc://own:1", FOO, OPAQUE_PATH, "kimi_k3"));
+    for runtime in [RuntimeType::External, RuntimeType::Vllm] {
+        let bare = BasicWorkerBuilder::new("http://bare:1")
+            .label("model_id", FOO)
+            .label("model_path", "/mnt/llama")
+            .runtime_type(runtime);
+        let bare = fleet.register(Arc::new(bare.build()));
+        assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Generic);
+        fleet.remove(&bare);
+        assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Kimi);
+    }
 }
 
 #[test]
 fn an_external_worker_leaves_its_names_to_the_provider() {
     const FOO: &str = "followed-external/foo";
     const ALIAS: &str = "followed-external/prod";
+    // Another gateway of the same process served the name before.
+    let mut before = Fleet::new();
+    before.register(loaded("grpc://before:1", FOO, OPAQUE_PATH, "kimi_k3"));
+    assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Kimi);
     let mut fleet = Fleet::new();
     let card = ModelCard::new(FOO).with_hf_model_type("kimi_k3");
     let external = card.with_alias(ALIAS);
