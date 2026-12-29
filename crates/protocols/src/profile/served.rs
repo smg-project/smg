@@ -3,8 +3,8 @@
 //! aliases, as it says where a request for a name goes now.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    sync::{Arc, OnceLock, RwLock},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
 use super::{kimi, minimax, zai, ProviderProfile, REGISTRY};
@@ -75,16 +75,15 @@ impl ServedModel {
 #[derive(Clone)]
 pub(super) struct Live {
     /// The model that a request for the name reaches.
-    model: Arc<str>,
+    pub(super) model: Arc<str>,
     pub(super) profile: ProviderProfile,
     /// The release the workers of the model loaded, where that decides the rules.
-    loaded: Option<&'static str>,
+    pub(super) loaded: Option<&'static str>,
 }
 
 impl Live {
     pub(super) fn holds(&self, name: &str, matches: impl Fn(&str) -> bool) -> bool {
-        self.profile
-            .is_live_series(name, Some(&self.model), self.loaded, matches)
+        self.profile.is_live_series(name, None, Some(self), matches)
     }
 }
 
@@ -104,6 +103,43 @@ pub(super) fn loaded(model: &str) -> Option<&'static str> {
 
 pub(super) fn versioned(release: &str) -> bool {
     release.contains(|c: char| c.is_ascii_digit())
+}
+
+/// What the names of a model say of it: those it is configured under, else its own.
+struct Named {
+    vendor: ProviderProfile,
+    releases: Vec<&'static str>,
+}
+
+impl Named {
+    fn of(model: &str) -> Self {
+        let configured = REGISTRY.get().and_then(|names| {
+            let names = names.read().unwrap_or_else(|e| e.into_inner());
+            let held = names.get(model)?;
+            let releases = held.served_contract_names().iter();
+            Some(Self {
+                vendor: held.served_contract()?,
+                releases: releases
+                    .map(|name| ProviderProfile::release_named(name))
+                    .collect(),
+            })
+        });
+        configured.unwrap_or_else(|| Self {
+            vendor: ProviderProfile::from_model_segments(model),
+            releases: vec![ProviderProfile::release_named(model)],
+        })
+    }
+
+    fn tells_release(&self) -> bool {
+        self.releases.iter().any(|release| versioned(release))
+    }
+
+    fn contradicts(&self, loaded: &str) -> bool {
+        let vendor = ProviderProfile::from_model_segments(loaded);
+        let other_vendor = self.vendor.is_vendor_contract() && self.vendor != vendor;
+        other_vendor
+            || (self.tells_release() && versioned(loaded) && !self.releases.contains(&loaded))
+    }
 }
 
 impl ProviderProfile {
@@ -141,13 +177,16 @@ impl ProviderProfile {
     /// all of them at once. An empty [`ServedModel`] forgets the model. A version in the model's
     /// own name or in a configured alias ([`Self::register_model_aliases`]) comes before the
     /// checkpoints. An alias is judged as the route judges it.
-    pub fn set_served_models<'a>(told: impl IntoIterator<Item = (&'a str, &'a ServedModel)>) {
+    pub fn set_served_models(told: &BTreeMap<&str, &ServedModel>) {
+        // One writer at a time: the names it finds to replace are still there when it does.
+        static WRITER: Mutex<()> = Mutex::new(());
+        let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
         Self::set_served_models_in(&SERVED, told);
     }
 
-    fn set_served_models_in<'a>(
+    fn set_served_models_in(
         entries: &OnceLock<RwLock<Names>>,
-        told: impl IntoIterator<Item = (&'a str, &'a ServedModel)>,
+        told: &BTreeMap<&str, &ServedModel>,
     ) {
         let configured = |name: &str| {
             REGISTRY.get().is_some_and(|names| {
@@ -155,10 +194,8 @@ impl ProviderProfile {
                 names.contains_key(name)
             })
         };
-        let mut models = HashSet::new();
         let mut recorded = Vec::new();
-        for (model, told) in told {
-            models.insert(model);
+        for (&model, told) in told {
             let loaded = Self::loaded_release(model, told);
             let mut record = |name: &str| {
                 let live = Live {
@@ -183,38 +220,32 @@ impl ProviderProfile {
                 }
             }
         }
-        if models.is_empty() || (recorded.is_empty() && entries.get().is_none()) {
+        // Searched under the shared lock, so that the parser waits for the change alone.
+        let replaced = entries.get().map(|served| {
+            let served = served.read().unwrap_or_else(|e| e.into_inner());
+            let names = served.iter().filter(|(name, live)| {
+                told.contains_key(name.as_str()) || told.contains_key(&*live.model)
+            });
+            names.map(|(name, _)| name.clone()).collect::<Vec<_>>()
+        });
+        let replaced = replaced.unwrap_or_default();
+        if replaced.is_empty() && recorded.is_empty() {
             return;
         }
         let served = entries.get_or_init(RwLock::default);
         let mut served = served.write().unwrap_or_else(|e| e.into_inner());
-        served.retain(|name, live| {
-            !models.contains(name.as_str()) && !models.contains(live.model.as_ref())
-        });
+        for name in &replaced {
+            served.remove(name);
+        }
         served.extend(recorded);
     }
 
     /// The release that decides the rules of `model`: the one with the fewest rules of all that
     /// its workers loaded.
     fn loaded_release(model: &str, told: &ServedModel) -> Option<&'static str> {
-        // What the names it is configured under say of the model, else what its own says.
-        let contract = REGISTRY.get().and_then(|names| {
-            let names = names.read().unwrap_or_else(|e| e.into_inner());
-            let held = names.get(model)?;
-            let mut names = held.served_contract_names().iter();
-            let decided = names.any(|name| versioned(Self::release_named(name)));
-            Some((held.served_contract()?, decided))
-        });
-        let (said, decided) = contract.unwrap_or_else(|| {
-            let own = Self::from_model_segments(model);
-            (own, versioned(Self::release_named(model)))
-        });
-        let vendor = told.vendor();
-        if decided || (vendor.is_some() && said.is_vendor_contract() && vendor != Some(said)) {
-            return None;
-        }
-        let Some(vendor) = vendor else {
-            if told.checkpoints.len() > 1 {
+        let named = Named::of(model);
+        let Some(vendor) = told.vendor() else {
+            if !named.tells_release() && told.checkpoints.len() > 1 {
                 tracing::warn!(
                     model,
                     checkpoints = ?told.checkpoints,
@@ -224,14 +255,27 @@ impl ProviderProfile {
             }
             return None;
         };
+        let mut releases = RELEASES.iter().map(|(_, release, _)| *release);
+        let loaded = releases.find(|release| told.checkpoints.contains(release))?;
+        if named.contradicts(loaded) {
+            tracing::warn!(
+                model,
+                checkpoints = ?told.checkpoints,
+                "requests for this model follow its name or its configured aliases, not the \
+                 checkpoint its workers loaded"
+            );
+            return None;
+        }
+        if named.tells_release() {
+            return None;
+        }
         tracing::info!(
             model,
             ?vendor,
             checkpoints = ?told.checkpoints,
             "requests for this model follow the rules of its checkpoint's vendor"
         );
-        let mut releases = RELEASES.iter().map(|(_, release, _)| *release);
-        releases.find(|release| told.checkpoints.contains(release))
+        Some(loaded)
     }
 }
 
@@ -253,18 +297,22 @@ mod tests {
     }
 
     fn set(model: &str, told: &ServedModel) {
-        ProviderProfile::set_served_models([(model, told)]);
+        ProviderProfile::set_served_models(&BTreeMap::from([(model, told)]));
     }
 
-    fn refusal_code(model: &str, fields: &Value) -> Option<String> {
+    fn parse(model: &str, fields: &Value) -> Result<ChatCompletionRequest, String> {
         let mut body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
         let fields = fields.as_object().expect("fields").clone();
         body.as_object_mut().expect("a body").extend(fields);
         let mut request: ChatCompletionRequest = serde_json::from_value(body).expect("a request");
         let profile = ProviderProfile::for_model(model);
         profile.normalize_chat(&mut request);
-        let refused = profile.validate_chat(&request).err()?;
-        Some(refused.code.into_owned())
+        let refused = profile.validate_chat(&request).err();
+        refused.map_or(Ok(request), |refused| Err(refused.code.into_owned()))
+    }
+
+    fn refusal_code(model: &str, fields: &Value) -> Option<String> {
+        parse(model, fields).err()
     }
 
     #[test]
@@ -556,6 +604,44 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_became_a_model_keeps_the_rules_it_was_parsed_under_until_the_next_event() {
+        const PROD: &str = "served-handoff/prod";
+        for (owner, checkpoint) in [
+            ("served-handoff/foo", "glm-5.4"),
+            ("served-handoff/GLM-5.4", UNKNOWN_MODEL_ID),
+        ] {
+            set(owner, &told([checkpoint], [PROD]));
+            let mut request = parse(PROD, &json!({"top_p": 0})).expect("GLM-5.4 takes it");
+            let routed = ProviderProfile::for_resolved_model(PROD, None);
+            let prepared = routed.prepare_resolved_chat(&mut request, PROD, None);
+            assert_eq!(prepared, Ok(()), "{owner}");
+        }
+    }
+
+    #[test]
+    fn a_name_contradicts_a_checkpoint_of_another_vendor_or_release() {
+        const FOO: &str = "served-contradicts/foo";
+        ProviderProfile::register_model_aliases([("served-contradicts/kimi-k3", FOO)]);
+        for (model, checkpoint, contradicts) in [
+            (FOO, "kimi-k3", false),
+            (FOO, "kimi", false),
+            (FOO, "kimi-k3.1", true),
+            (FOO, "glm", true),
+            ("GLM-5.3", "glm-5.4", true),
+            ("kimi-prod", "kimi-k3", false),
+            ("kimi-prod", "glm-5.4", true),
+            ("llama-prod", "glm-5.4", false),
+        ] {
+            let named = Named::of(model);
+            assert_eq!(
+                named.contradicts(checkpoint),
+                contradicts,
+                "{model} on {checkpoint}"
+            );
+        }
+    }
+
+    #[test]
     fn models_whose_names_tell_their_rules_leave_the_table_unset() {
         let local = OnceLock::new();
         for (model, told) in [
@@ -566,10 +652,11 @@ mod tests {
             ),
             ("llama-prod", ServedModel::default()),
         ] {
-            ProviderProfile::set_served_models_in(&local, [(model, &told)]);
+            ProviderProfile::set_served_models_in(&local, &BTreeMap::from([(model, &told)]));
         }
         assert!(local.get().is_none());
-        ProviderProfile::set_served_models_in(&local, [("foo", &told(["kimi-k3"], []))]);
+        let foo = told(["kimi-k3"], []);
+        ProviderProfile::set_served_models_in(&local, &BTreeMap::from([("foo", &foo)]));
         assert!(local.get().is_some());
     }
 }

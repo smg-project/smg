@@ -520,8 +520,9 @@ impl ProviderProfile {
             crate::chat::validate_tool_choice(req, self, tool_choice)?;
         }
         // One reading of the live target for every version rule.
-        let loaded = served::loaded(canonical.unwrap_or(requested));
-        let is = |rule: fn(&str) -> bool| self.is_live_series(requested, canonical, loaded, rule);
+        let live = served::live(canonical.unwrap_or(requested));
+        let live = live.as_ref();
+        let is = |rule: fn(&str) -> bool| self.is_live_series(requested, canonical, live, rule);
         let flash = self == Self::Zai && is(zai::is_flash_name);
         let k3 = self == Self::Kimi && is(kimi::is_k3_name);
         let routed = canonical.is_some();
@@ -578,17 +579,22 @@ impl ProviderProfile {
         canonical: Option<&str>,
         matches: fn(&str) -> bool,
     ) -> bool {
-        let loaded = served::loaded(canonical.unwrap_or(requested));
-        self.is_live_series(requested, canonical, loaded, matches)
+        let live = served::live(canonical.unwrap_or(requested));
+        self.is_live_series(requested, canonical, live.as_ref(), matches)
     }
 
     fn is_live_series(
         self,
         requested: &str,
         canonical: Option<&str>,
-        loaded: Option<&str>,
+        live: Option<&served::Live>,
         matches: impl Fn(&str) -> bool,
     ) -> bool {
+        // The entry the request was parsed under. Where a model took over the name of an alias,
+        // that is the alias's until the next event.
+        let canonical = canonical.or_else(|| live.map(|live| &*live.model));
+        let live = live.filter(|live| canonical == Some(&*live.model));
+        let loaded = live.and_then(|live| live.loaded);
         // Only a live target can impose K3 rules on a K2 name or GLM-5.3 rules on a GLM-5.2
         // name. A K3.1 alias cannot give K3 a fourth effort level, nor can an alias grant Flash.
         let family = match self {
@@ -612,8 +618,6 @@ impl ProviderProfile {
             // accepted but cannot undo an earlier refusal. Opaque ids retain alias inference.
             return if family(requested) {
                 matches(requested)
-            } else if let Some(release) = loaded {
-                matches(release)
             } else {
                 served_under_in(&REGISTRY, requested, matches)
             };

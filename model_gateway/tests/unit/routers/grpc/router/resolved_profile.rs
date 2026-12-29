@@ -179,7 +179,7 @@ async fn a_worker_named_apart_from_its_checkpoint_keeps_the_vendors_fields() {
         checkpoints: ["kimi-k3"].into(),
         aliases: [ALIAS.to_owned()].into(),
     };
-    ProviderProfile::set_served_models([(FOO, &told)]);
+    ProviderProfile::set_served_models(&[(FOO, &told)].into());
 
     let ctx = grpc_ctx(regular_routing_mode()).await;
     let seen = Seen::default();
@@ -252,7 +252,7 @@ async fn the_parser_judges_a_live_alias_as_the_route_does() {
             checkpoints: [ProviderProfile::checkpoint_release(Some(path), None)].into(),
             aliases: [alias.to_owned()].into(),
         };
-        ProviderProfile::set_served_models([(model, &told)]);
+        ProviderProfile::set_served_models(&[(model, &told)].into());
 
         let chat: ChatCompletionRequest =
             serde_json::from_value(body.clone()).expect("a chat request");

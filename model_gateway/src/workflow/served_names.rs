@@ -43,7 +43,7 @@ impl ServedNames {
             .iter()
             .filter(|(model, now)| self.told.get(*model) != Some(*now))
             .map(|(model, now)| (model.as_str(), now));
-        ProviderProfile::set_served_models(left.chain(changed));
+        ProviderProfile::set_served_models(&left.chain(changed).collect());
         self.told = served;
     }
 }
