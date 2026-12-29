@@ -916,8 +916,7 @@ impl Node {
         newly_attached
     }
 
-    /// For a match that ends inside this edge: no stamp, as the rest an insert splits off would
-    /// share it.
+    /// For a match that ends inside this edge: no stamp, as the unused rest would share it.
     fn tenant_of_part(&self, track_lfu: bool) -> Option<TenantKey> {
         let tenant = self.get_any_tenant()?;
         if track_lfu {
@@ -1941,9 +1940,6 @@ impl TokenTree {
             matched_tenants,
         };
         let Some(tenant) = select(&result) else {
-            if let Some((node, tenant)) = &partial {
-                node.tenant_last_access_time.touch_existing(tenant, ts);
-            }
             return result;
         };
         let tenant_id = matched_key

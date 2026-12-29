@@ -10685,6 +10685,7 @@ fn an_idle_eviction_drops_the_rest_of_an_edge_a_later_prompt_left() {
     let branch = |start| [shared.clone(), make_tokens(start, 1)].concat();
     tree.insert_tokens(&branch(1000), "w1");
     let cutoff = TokenTree::next_stamp();
+    tree.match_and_insert_with(&shared, |_| None);
     tree.match_and_insert(&branch(2000), "w1");
     tree.match_prefix_with_counts(&branch(3000));
 

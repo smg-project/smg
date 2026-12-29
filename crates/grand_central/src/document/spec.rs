@@ -791,6 +791,10 @@ impl IndexKind {
 impl PolicySpec {
     /// A supplied document may state the lifetime that the settings leave to the default.
     pub(in crate::document) fn match_index_ttl_defaults(&mut self, given: &Self) {
+        // The settings write no entry that is all defaults.
+        if given.index.contains_key("*") {
+            self.index.entry("*".to_owned()).or_default();
+        }
         for (model, entry) in &mut self.index {
             if let Some(stated) = given.index.get(model) {
                 if entry.ttl_seconds() == stated.ttl_seconds() {

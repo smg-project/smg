@@ -102,8 +102,13 @@ fn a_side_policy_that_says_something_else_is_refused_with_both_values() {
 
 #[test]
 fn a_document_may_state_the_default_lifetime_that_the_flags_leave_out() {
-    for (kind, default) in [(IndexKind::Tree, 86_400), (IndexKind::Hash, 180)] {
-        let mut policy = cache_aware(0.5, 32, 1.1, 120, 1_000_000);
+    // The settings of the first case write no index entry.
+    for (kind, default, max_tree_size) in [
+        (IndexKind::Tree, 86_400, 67_108_864),
+        (IndexKind::Tree, 86_400, 1_000_000),
+        (IndexKind::Hash, 180, 67_108_864),
+    ] {
+        let mut policy = cache_aware(0.4, 32, 1.1, 120, max_tree_size);
         if let PolicySettings::CacheAware {
             cache_index,
             cache_boundaries,
@@ -117,12 +122,12 @@ fn a_document_may_state_the_default_lifetime_that_the_flags_leave_out() {
         let said = settings.policy_document().expect("the flags' document");
         let mut agrees = |ttl_s| {
             let mut stated = said.clone();
-            stated.index.get_mut("*").expect("an index entry").ttl_s = Some(ttl_s);
+            stated.index.entry("*".to_owned()).or_default().ttl_s = Some(ttl_s);
             settings.policy_spec = Some(stated.clone());
             settings.policy_document_in_force(&defaults()) == Ok(stated)
         };
-        assert!(agrees(default), "{kind:?}");
-        assert!(!agrees(default + 1), "{kind:?}");
+        assert!(agrees(default), "{kind:?}, {max_tree_size}");
+        assert!(!agrees(default + 1), "{kind:?}, {max_tree_size}");
     }
 }
 
