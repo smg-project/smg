@@ -399,15 +399,25 @@ worker that stops). The route knows a rank once it starts dialing the frontend
 answers `200`, the rank still completes its handshake when a frontend binds,
 and then sends the frame as its first message and ends (`GET /admin/zmq/{worker}`
 still answers `404` for that rank until it has connected). A lockstep rank
-reserves its group seat as soon as its task starts (before local binds, so a
-rank that exits on a bind failure releases its seat for surviving siblings),
-while a rank whose task starts after a cohort member has already left gets a
-group of its own that waits for `--zmq-count` members, and its seat in the
-cohort's group stays empty, so neither the late rank nor its surviving siblings
-complete a lockstep step. Each surviving rank still declares `--zmq-count` in
-its `HELLO`, so a frontend that takes the count from `HELLO` still waits for
-the failed rank, and so does a frontend given `--zmq-count` itself (the
-gateway's `dp_size`); only one told to expect the survivors' count is served.
+reserves its group seat synchronously when `zmq::serve`, `zmq::serve_until`, or
+`zmq::serve_until_with_kv` is called (dropping the returned future before
+writer handoff — including before its first poll — releases the seat; once
+connected, the rank's output writer holds the seat until it ends), and the
+`mock-worker` binary builds every rank's future in the cohort via
+`zmq::cohort_until` before spawning any (sharing one private lockstep group
+that is never placed in the per-address registry used by `zmq::serve*`), so a
+rank that exits early (for example on a bind failure or a pre-armed
+`engine-dead`) never strands a sibling that has not been polled yet, and a
+cohort never interferes with individually constructed ranks at the same
+address. A library caller that builds its ranks one at a time with
+`zmq::serve*` and constructs a rank's future only after another of those
+ranks has already left still gets a group of its own that waits for
+`--zmq-count` members, and its seat in the others' group stays empty, so
+neither the late rank nor its surviving siblings complete a lockstep step. Each
+surviving rank still declares `--zmq-count` in its `HELLO`, so a frontend that
+takes the count from `HELLO` still waits for the failed rank, and so does a
+frontend given `--zmq-count` itself (the gateway's `dp_size`); only one told to
+expect the survivors' count is served.
 Known limits: prefill ranks do not read `fail`,
 and structured `RequestError` causes (`validation_error`, `engine_paused`) are
 not emitted. A rank waits for the frontend to
